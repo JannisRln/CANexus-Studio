@@ -2120,13 +2120,20 @@ def start():
     #[test]
     #[ignore = "requires Python; executed by script-engine CI"]
     fn event_wait_batches_sparse_delivery_and_stop_do_not_block_capture() {
-        use crate::app_service::{AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::app_service::{
+            AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION,
+        };
         use crate::can::{CanFrame, CanFrameFlags, CanId};
         use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
         use crate::ingest::{BatchBudget, IngestConfig};
         use crate::script_ipc::ScriptCanChannel;
-        use crate::session::{provider::{CaptureProviders, ProviderId, StartedProvider}, FlushClock, SessionConfig};
-        use crate::time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution};
+        use crate::session::{
+            provider::{CaptureProviders, ProviderId, StartedProvider},
+            FlushClock, SessionConfig,
+        };
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
         use crate::SourceId;
 
         let fixture = Fixture::new();
@@ -2200,7 +2207,12 @@ while True:
             let Some(StartedProvider::Can(capture)) = host.capture(session) else {
                 panic!("expected CAN capture");
             };
-            (project, session, capture.input(), capture.subscribe(source, 1).unwrap())
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(source, 1).unwrap(),
+            )
         };
         let mut engine = ScriptEngine::default();
         engine
@@ -2231,7 +2243,10 @@ while True:
             .submit(
                 session.generation(),
                 Observed {
-                    id: RawEventId { source, sequence: 0 },
+                    id: RawEventId {
+                        source,
+                        sequence: 0,
+                    },
                     channel: ChannelId::new(1),
                     timestamp: EventTimestamp::new(
                         0,

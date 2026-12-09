@@ -555,7 +555,10 @@ impl Binding {
             // Authorize each dequeue. The bounded scan may consume a page of
             // unrelated observations sharing the same physical source.
             let (frames, overflow, pending) = state.take(query.limit as usize)?;
-            let remaining = query.wait.unwrap_or_default().saturating_sub(began.elapsed());
+            let remaining = query
+                .wait
+                .unwrap_or_default()
+                .saturating_sub(began.elapsed());
             if !frames.is_empty() || remaining.is_zero() {
                 let logical_channel = state.channel.name.clone();
                 drop(events);
@@ -1174,7 +1177,10 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) ->
         };
         let mut encoded = serde_json::to_vec(&reply)?;
         let response_limit = if matches!(request.method.as_str(), "wait_can" | "wait_signals") {
-            request.params.get("max_bytes").and_then(Value::as_u64)
+            request
+                .params
+                .get("max_bytes")
+                .and_then(Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok())
                 .filter(|value| (PAGE_ENVELOPE_BYTES..=MAX_RESPONSE_BYTES).contains(value))
                 .unwrap_or(MAX_RESPONSE_BYTES)
@@ -1380,10 +1386,19 @@ mod tests {
         assert_eq!(bounded_wait_limit(4, true, 16384), Ok(1));
         assert_eq!(bounded_wait_limit(32, false, MAX_RESPONSE_BYTES), Ok(32));
         assert_eq!(bounded_wait_limit(4, true, MAX_RESPONSE_BYTES), Ok(4));
-        assert_eq!(bounded_wait_limit(1, false, 1024), Err("invalid_byte_budget"));
-        assert_eq!(bounded_wait_limit(1, true, MAX_RESPONSE_BYTES + 1), Err("invalid_byte_budget"));
+        assert_eq!(
+            bounded_wait_limit(1, false, 1024),
+            Err("invalid_byte_budget")
+        );
+        assert_eq!(
+            bounded_wait_limit(1, true, MAX_RESPONSE_BYTES + 1),
+            Err("invalid_byte_budget")
+        );
         let event = Observed {
-            id: RawEventId { source: SourceId::new(u64::MAX), sequence: u64::MAX },
+            id: RawEventId {
+                source: SourceId::new(u64::MAX),
+                sequence: u64::MAX,
+            },
             channel: ChannelId::new(u32::MAX),
             timestamp: EventTimestamp::new(
                 u64::MAX,
@@ -1405,7 +1420,10 @@ mod tests {
         frame["logical_channel"] = json!("\"".repeat(128));
         let raw_len = serde_json::to_vec(&frame).unwrap().len();
         assert!(raw_len < RAW_FRAME_JSON_BYTES, "{raw_len}");
-        frame["signals"] = json!(vec!["x".repeat(MAX_SIGNAL_BYTES - 2); MAX_SIGNALS_PER_FRAME]);
+        frame["signals"] = json!(vec![
+            "x".repeat(MAX_SIGNAL_BYTES - 2);
+            MAX_SIGNALS_PER_FRAME
+        ]);
         frame["signals_omitted"] = json!(512);
         let decoded_len = serde_json::to_vec(&frame).unwrap().len();
         assert!(decoded_len < DECODED_FRAME_JSON_BYTES, "{decoded_len}");
@@ -1513,13 +1531,15 @@ mod tests {
                 client,
                 Scope::Session(session),
                 Permission::ReceiveCapture(source),
-            )
-            .unwrap();
+            );
         input
             .submit(
                 session.generation(),
                 Observed {
-                    id: RawEventId { source, sequence: 0 },
+                    id: RawEventId {
+                        source,
+                        sequence: 0,
+                    },
                     channel: ChannelId::new(1),
                     timestamp: EventTimestamp::new(
                         0,
