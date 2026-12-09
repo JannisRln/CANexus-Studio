@@ -807,7 +807,10 @@ fn target_tabs(page: &WorkspacePage) -> String {
 
 /// A drag carries the stable page identity, never an index into a mutable list.
 #[derive(Clone)]
-struct PageTabDrag(String);
+enum PageDrop {
+    Page(String),
+    Widget(WidgetTabDrag),
+}
 
 /// A transfer is scoped to the page from which the user initiated the drag.
 #[derive(Clone)]
@@ -1155,13 +1158,16 @@ impl ProjectPages {
                                     });
                                 }
                                 if ui.is_enabled() {
-                                    tab.dnd_set_drag_payload(PageTabDrag(page.id.clone()));
-                                    if let Some(source) = tab.dnd_release_payload::<PageTabDrag>() {
-                                        command =
-                                            reorder_page_on_tab(&self.model, &source.0, &page.id);
-                                    }
-                                    if let Some(source) = tab.dnd_release_payload::<WidgetTabDrag>() {
-                                        command = move_widget_on_tab(&self.model, &source, &page.id);
+                                    tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
+                                    if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
+                                        command = match source.as_ref() {
+                                            PageDrop::Page(source) => {
+                                                reorder_page_on_tab(&self.model, source, &page.id)
+                                            }
+                                            PageDrop::Widget(source) => {
+                                                move_widget_on_tab(&self.model, source, &page.id)
+                                            }
+                                        };
                                     }
                                 }
                                 tab.context_menu(|ui| {
@@ -1554,10 +1560,10 @@ impl ProjectPages {
                                 drag.clone()
                                     .on_hover_text("Drag to another page tab to move this widget");
                                 if ui.is_enabled() {
-                                    drag.dnd_set_drag_payload(WidgetTabDrag {
+                                    drag.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
                                         source: page.id.clone(),
                                         widget: widget.id.clone(),
-                                    });
+                                    }));
                                 }
                             });
                         }
@@ -1631,6 +1637,26 @@ mod tests {
     }
 
     #[test]
+    fn widget_transfer_respects_renderer_capacity() {
+        let trace = widget("source", "builtin.trace", "Trace");
+        let mut target = empty_page("target", "Target");
+        for index in 0..MAX_TRACES_PER_PAGE {
+            target.widgets.push(widget(
+                &format!("trace-{index}"),
+                "builtin.trace",
+                "Trace",
+            ));
+        }
+        assert!(!widget_room(&trace, &target));
+        target.widgets.pop();
+        assert!(widget_room(&trace, &target));
+        let inspector = widget("inspector", "builtin.inspector", "Inspector");
+        assert!(widget_room(&inspector, &target));
+        target.widgets.push(inspector.clone());
+        assert!(!widget_room(&inspector, &target));
+    }
+
+    #[test]
     fn catalog_search_matches_names_and_protocols_without_changing_widget_kinds() {
         assert!(catalog_matches(
             "builtin.xcp.monitor",
@@ -1661,6 +1687,7 @@ mod tests {
         .unwrap();
         let original = pages.model().clone();
         let context = egui::Context::default();
+        pages.widget_transfer_open = true;
         for width in [320.0, 740.0, 1280.0] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
