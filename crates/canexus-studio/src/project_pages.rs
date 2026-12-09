@@ -1057,7 +1057,11 @@ impl ProjectPages {
                 )
                 .labelled_by(title.id);
                 let valid = canexus_project::valid_page_name(&self.new_page_name);
-                let duplicate = self.model.pages().iter().any(|page| page.id == self.new_page_name);
+                let duplicate = self
+                    .model
+                    .pages()
+                    .iter()
+                    .any(|page| page.id == self.new_page_name);
                 if duplicate {
                     ui.label("This page file name already exists.");
                 }

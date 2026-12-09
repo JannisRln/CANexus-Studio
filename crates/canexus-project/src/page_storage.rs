@@ -118,9 +118,13 @@ fn decode_table(path: &Path, mut root: Table) -> Result<(WorkspacePage, Option<i
         return Err(invalid(path, "unknown page document keys"));
     }
     let mut page = parse_page(&value).map_err(|error| invalid(path, error))?;
-    if !valid_page_name(&page.id) || path.file_stem().and_then(|s| s.to_str()) != Some(page.id.as_str())
+    if !valid_page_name(&page.id)
+        || path.file_stem().and_then(|s| s.to_str()) != Some(page.id.as_str())
     {
-        return Err(invalid(path, "filename must match the user-defined portable page name"));
+        return Err(invalid(
+            path,
+            "filename must match the user-defined portable page name",
+        ));
     }
     // Validate before normalizing transient active-tab selection.
     WorkspaceDefinition::new(page.id.clone(), vec![page.clone()])

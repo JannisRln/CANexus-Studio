@@ -275,7 +275,20 @@ fn explicit_page_names_are_portable_and_collision_safe() {
     for valid in ["analysis", "engine-analysis", "can_fd_2"] {
         assert!(valid_page_name(valid), "{valid}");
     }
-    for invalid in ["", ".", "..", "Engine", "engine.toml", "engine/trace", "con", "aux", "com1", "lpt9", "2engine", "ä"] {
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "Engine",
+        "engine.toml",
+        "engine/trace",
+        "con",
+        "aux",
+        "com1",
+        "lpt9",
+        "2engine",
+        "ä",
+    ] {
         assert!(!valid_page_name(invalid), "{invalid}");
     }
     let dir = tempfile::tempdir().unwrap();
@@ -285,17 +298,28 @@ fn explicit_page_names_are_portable_and_collision_safe() {
     let mut draft = model(vec![page(A, "Engine")]);
     left.save(Some(&draft)).unwrap();
     assert!(page_path(dir.path(), A).is_file());
-    assert!(right.save(Some(&model(vec![page(A, "Other engine")]))).is_err());
-    assert!(draft.apply(WorkspaceCommand::AddPage {
-        id: A.into(),
-        name: "Duplicate".into(),
-    }).is_err());
+    assert!(right
+        .save(Some(&model(vec![page(A, "Other engine")])))
+        .is_err());
+    assert!(draft
+        .apply(WorkspaceCommand::AddPage {
+            id: A.into(),
+            name: "Duplicate".into(),
+        })
+        .is_err());
     let before = page_path(dir.path(), A);
-    draft.apply(WorkspaceCommand::RenamePage {
-        page: A.into(),
-        name: "Engine analysis".into(),
-    }).unwrap();
+    draft
+        .apply(WorkspaceCommand::RenamePage {
+            page: A.into(),
+            name: "Engine analysis".into(),
+        })
+        .unwrap();
     left.save(Some(&draft)).unwrap();
     assert!(before.is_file());
-    assert_eq!(fs::read_dir(dir.path().join("canexus/pages")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(dir.path().join("canexus/pages"))
+            .unwrap()
+            .count(),
+        1
+    );
 }
