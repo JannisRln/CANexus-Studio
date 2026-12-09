@@ -37,3 +37,14 @@
 - Which ECU identity mechanisms and ELF fingerprint contracts are authoritative; which optional metadata naming/conversion/version features are supported, and what to do when metadata is missing.
 - Automatic optimization/calibration strategy, deterministic results, simulation support and safe write sequencing.
 - CANopen CiA 301 versus future CANopen FD/profiles, node scanning policy and commissioning workflows.
+
+## CANopen management follow-up (owner direction 2026-12-09)
+
+The management workflow shall distinguish virtual and physical networks;
+allow an explicit node target or a channel-wide NMT broadcast; bind EDS/DCF
+descriptions to logical channel and Node-ID; persist portable references in
+the project; and present searchable typed OD read/write controls. Apply
+REQ-OPEN-006/007/008/009 without weakening host authorization, known device
+state, readback and persistence evidence. No TX consent is project-persistent.
+Implementation acceptance remains open for real-bus broadcast, multi-channel
+SDO and end-to-end project restore. See the CANopen plugin development notes.

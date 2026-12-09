@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 canexus-core = { path = "../canexus-core" }
+canexus-plugin-canopen = { path = "../canexus-plugin-canopen" }
 canexus-project = { path = "../canexus-project" }
 canexus-hardware = { path = "../canexus-hardware" }
 canexus-plugin-isotp = { path = "../canexus-plugin-isotp" }

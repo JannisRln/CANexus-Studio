@@ -298,7 +298,8 @@ fn read_view(
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
-            let value: CanopenPreferences = decode(config)?;
+            let mut value: CanopenPreferences = decode(config)?;
+            value.project_dir = Some(directory.to_path_buf());
             if !value.valid() { return Err("Invalid CANopen configuration".into()); }
             Ok(View::Canopen(value))
         }
@@ -343,7 +344,12 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Plot(value) | View::Numeric(value) => {
             encode(&portable_plot(value.clone(), directory)?)
         }
-        View::Canopen(value) => encode(value),
+        View::Canopen(value) => {
+            if !value.valid() {
+                return Err("Invalid CANopen configuration".into());
+            }
+            encode(value)
+        }
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
         View::Stateless | View::Unavailable(_) => Ok(String::new()),

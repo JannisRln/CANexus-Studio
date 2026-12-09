@@ -49,9 +49,6 @@ impl SourceId {
     }
 }
 
-/// Passive CANopen CC protocol analysis.
-pub mod canopen;
-
 #[cfg(test)]
 mod tests {
     use super::SourceId;
