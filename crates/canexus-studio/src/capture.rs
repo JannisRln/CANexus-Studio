@@ -65,6 +65,8 @@ const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
+/// One optional read-only J1939 subscription on the primary capture source.
+pub(crate) const J1939_QUEUE_BATCHES: usize = 16;
 /// Batches the spill writer may queue; reserved in the RAM headroom.
 const SPILL_QUEUE_BATCHES: usize = 8;
 /// Longest wait for the spill writer to drain and seal at capture stop.
@@ -2075,7 +2077,7 @@ fn run(
     service_ends: ServiceEnds,
 ) -> Result<(), String> {
     let config = SessionConfig {
-        ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 1).expect("fixed ingest limits"),
+        ingest: IngestConfig::new(4, CAPTURE_QUEUE_BATCHES, 2).expect("fixed ingest limits"),
         flush_after: Duration::from_millis(15),
         stop_grace: Duration::from_millis(300),
         clock: FlushClock::RealTime,
@@ -2104,10 +2106,15 @@ fn run(
         }
         _ => 0,
     };
-    let headroom =
-        (CAPTURE_QUEUE_BATCHES + 2 + spill_batches + relay_batches + RECORDING_HEADROOM_BATCHES)
-            .checked_mul(batch_bytes)
-            .ok_or("Capture queue headroom overflow")?;
+    let headroom = (CAPTURE_QUEUE_BATCHES
+        + 2
+        + J1939_QUEUE_BATCHES
+        + 1
+        + spill_batches
+        + relay_batches
+        + RECORDING_HEADROOM_BATCHES)
+        .checked_mul(batch_bytes)
+        .ok_or("Capture queue headroom overflow")?;
     let retention_bytes = budget
         .target_bytes()
         .checked_sub(headroom)

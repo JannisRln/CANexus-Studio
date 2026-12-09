@@ -73,3 +73,23 @@ Acceptance: load two DBCs defining CAN 0x123 differently; first wins as default 
 - **CANopen:** graphical node discovery and network-management workspace.
 
 These product features are Accepted; their details and milestone allocations are defined in [Diagnostics/Flashing/Simulation](13-diagnostics-flashing-simulation.md) and [XCP/CANopen](14-xcp-canopen.md). The existing base protocol requirements remain applicable. No unvalidated claim of complete support for arbitrary vendor file versions or ECU flashing recovery is made.
+
+
+## J1939 Classic CAN (owner-requested extension; proposed detail)
+
+The first increment is a trusted internal, passive protocol plugin. A project
+must explicitly select a source/channel route; arbitrary extended CAN traffic
+is not automatically classified as J1939. Active operations and public SDK
+stabilization remain subject to DEV-DEC-021 and REQ-NET-014.
+
+| ID | Priority | Status | Requirement / acceptance |
+|---|---|---|---|
+| REQ-J1939-001 | P1 | Proposed | Decode and encode 29-bit identifiers with canonical PDU1/PDU2 PGNs, priority, source and destination; verify identifier round trips and reject invalid inputs. |
+| REQ-J1939-002 | P1 | Proposed | Provide bounded passive J1939-21 BAM reassembly; verify exact payload, parallel senders, maximum size, timeout, malformed sequence and capture-loss invalidation. |
+| REQ-J1939-003 | P1 | Proposed | Decode global Address Claimed NAME, requested PGN and DM1 modern DTCs, retaining original capture provenance and reporting unsupported encodings. |
+| REQ-J1939-004 | P1 | Proposed | Expose route-scoped J1939 via the protocol host, with independent lifecycle and no transmit authority; verify discovery, disabled and stale handles and foreign-route exclusion. |
+| REQ-J1939-005 | P1 | Proposed | Integrate explicit logical-channel configuration, passive live/replay/Trace inspection, PGN-aware DBC/SPN definitions and diagnostic views; verify independent sessions and Windows/Linux workflows. |
+| REQ-J1939-006 | P2 | Proposed | Provide passive destination-specific RTS/CTS analysis, address-management and active requests; active operations only through authorized service and scheduler contracts. Qualify protocol timing and hardware interoperability separately. |
+
+J1939-22/CAN FD, ETP, the full J1939-73 diagnostic catalogue and licensed
+SAE Digital Annex data are outside this first increment.
