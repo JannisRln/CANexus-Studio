@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance};
+use crate::{
+    new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance,
+};
 
 pub const WIDGET_KIND: &str = "builtin.send";
 pub const CONFIG_VERSION: u32 = 1;
@@ -451,7 +453,11 @@ fn patch_payload(original: &str, desired: &str) -> Result<String, String> {
 }
 
 /// Three-way merge for supported provider payloads. Unknown schemas remain opaque.
-pub(crate) fn merge_payload(original: &str, desired: &str, external: &str) -> Result<String, String> {
+pub(crate) fn merge_payload(
+    original: &str,
+    desired: &str,
+    external: &str,
+) -> Result<String, String> {
     for text in [original, desired, external] {
         GeneratorConfig::decode(text)?;
     }

@@ -102,7 +102,10 @@ fn roundtrip_and_independent_instances() {
     let config = config();
     let text = config.encode().unwrap();
     assert_eq!(GeneratorConfig::decode(&text).unwrap(), config);
-    assert_eq!(GeneratorConfig::decode(&text).unwrap().encode().unwrap(), text);
+    assert_eq!(
+        GeneratorConfig::decode(&text).unwrap().encode().unwrap(),
+        text
+    );
     let first = config.new_widget("Generator A".into()).unwrap();
     let second = GeneratorConfig::duplicate_widget(&first).unwrap();
     let third = config.new_widget("Generator B".into()).unwrap();
@@ -134,7 +137,10 @@ fn roundtrip_and_independent_instances() {
         25
     );
     assert_eq!(GeneratorConfig::from_widget(&widgets[1]).unwrap(), config);
-    assert_eq!(fs::read(page_path(dir.path(), "body")).unwrap(), body_before);
+    assert_eq!(
+        fs::read(page_path(dir.path(), "body")).unwrap(),
+        body_before
+    );
     assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
 }
 
@@ -171,13 +177,10 @@ fn invalid_schema_paths_runtime_fields_and_payloads_are_refused() {
     let text = config.encode().unwrap();
     assert!(GeneratorConfig::decode("not TOML").is_err());
     assert!(
-        GeneratorConfig::decode(&text.replace("schema_version = 1", "schema_version = 2"))
-            .is_err()
+        GeneratorConfig::decode(&text.replace("schema_version = 1", "schema_version = 2")).is_err()
     );
     assert!(GeneratorConfig::decode(&format!("active_transmission = true\n{text}")).is_err());
-    assert!(
-        GeneratorConfig::decode(&format!("session_authorization = true\n{text}")).is_err()
-    );
+    assert!(GeneratorConfig::decode(&format!("session_authorization = true\n{text}")).is_err());
     for path in ["/tmp/a.dbc", "C:/a.dbc", "../a.dbc", "\\\\host\\a.dbc"] {
         let mut bad = config.clone();
         bad.messages[0].dbc.as_mut().unwrap().path = path.into();
@@ -198,7 +201,9 @@ fn invalid_schema_paths_runtime_fields_and_payloads_are_refused() {
         GeneratorConfig::from_widget(&widget).unwrap(),
         GeneratorConfig::default()
     );
-    assert!(!GeneratorConfig::default().update_widget(&mut widget).unwrap());
+    assert!(!GeneratorConfig::default()
+        .update_widget(&mut widget)
+        .unwrap());
     assert!(widget.configuration.is_empty());
     assert!(config.update_widget(&mut widget).unwrap());
     widget.configuration_version = 99;
@@ -251,11 +256,9 @@ fn legacy_send_list_requires_explicit_channel_mapping() {
         .export_send_list(&BTreeMap::from([("can1".into(), 0)]))
         .unwrap();
     assert!(GeneratorConfig::import_send_list(&exported, &BTreeMap::new()).is_err());
-    let mut imported = GeneratorConfig::import_send_list(
-        &exported,
-        &BTreeMap::from([(0, "can1".into())]),
-    )
-    .unwrap();
+    let mut imported =
+        GeneratorConfig::import_send_list(&exported, &BTreeMap::from([(0, "can1".into())]))
+            .unwrap();
     assert_ne!(imported.messages[0].id, config.messages[0].id);
     imported.messages[0].id = config.messages[0].id.clone();
     assert_eq!(imported, config);
