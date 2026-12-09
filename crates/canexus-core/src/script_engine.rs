@@ -19,7 +19,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use test_runner::{TestLimits, TestPhase, TestReport, TestRun};
+use test_runner::{TestLimits, TestPhase, TestReport, TestRun, TestSelection};
 
 /// Maximum number of retained sessions, including finished sessions.
 pub const MAX_SCRIPT_SESSIONS: usize = 16;
@@ -70,6 +70,7 @@ pub enum ScriptError {
     InvalidInterpreter,
     InvalidScript,
     InvalidTestLimits,
+    InvalidTestSelection,
     ProjectPath(ProjectPathError),
     Service(ErrorKind),
     Io(io::Error),
@@ -238,13 +239,14 @@ impl Drop for ScriptWorker {
 enum LaunchMode {
     Plain,
     Managed(ScriptAccess),
-    Tests(ScriptAccess, TestLimits),
+    Tests(TestLaunch),
 }
 
 /// Owner-selected permissions and deadlines for a function-test worker.
 pub struct TestLaunch {
     pub access: ScriptAccess,
     pub limits: TestLimits,
+    pub selection: TestSelection,
 }
 
 /// Bounded collection of independently owned Python processes.
@@ -321,7 +323,7 @@ impl ScriptEngine {
             script,
             interpreter,
             approval,
-            LaunchMode::Tests(launch.access, launch.limits),
+            LaunchMode::Tests(launch),
         )
     }
 
@@ -358,7 +360,19 @@ impl ScriptEngine {
         let (access, tests) = match mode {
             LaunchMode::Plain => (None, None),
             LaunchMode::Managed(access) => (Some(access), None),
-            LaunchMode::Tests(access, limits) => {
+            LaunchMode::Tests(launch) => {
+                let TestLaunch { access, limits, selection } = launch;
+                if !selection.valid() {
+                    return Err(ScriptError::InvalidTestSelection);
+                }
+                if selection == TestSelection::Discover
+                    && (access.session.is_some()
+                        || access.project_info
+                        || access.trace
+                        || !access.can_channels.is_empty())
+                {
+                    return Err(ScriptError::Service(ErrorKind::InvalidScope));
+                }
                 if !limits.valid() {
                     return Err(ScriptError::InvalidTestLimits);
                 }
@@ -368,7 +382,7 @@ impl ScriptEngine {
                     .and_then(Path::to_str)
                     .ok_or(ScriptError::InvalidScript)?
                     .replace(std::path::MAIN_SEPARATOR, "/");
-                let tests = Arc::new(Mutex::new(TestRun::new(relative, limits)));
+                let tests = Arc::new(Mutex::new(TestRun::new(relative, limits, selection)));
                 (Some(access), Some(tests))
             }
         };
@@ -1331,6 +1345,7 @@ if __name__ == "__main__":
                 TestLaunch {
                     access: test_access(&service, project),
                     limits: TestLimits::default(),
+                    selection: TestSelection::All,
                 },
             )
             .unwrap();
@@ -1418,6 +1433,7 @@ if __name__ == "__main__":
                     TestLaunch {
                         access: test_access(&service, project),
                         limits,
+                        selection: TestSelection::All,
                     },
                 )
                 .unwrap();

@@ -35,6 +35,45 @@ impl TestLimits {
     }
 }
 
+/// Owner-selected test discovery or execution mode.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum TestSelection {
+    #[default]
+    All,
+    Only(Vec<String>),
+    Discover,
+}
+
+impl TestSelection {
+    /// Validates bounded, unique, portable function identities before launch.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Only(names) => {
+                !names.is_empty()
+                    && names.len() <= MAX_TEST_CASES
+                    && names.iter().enumerate().all(|(index, name)| {
+                        valid_name(name) && !names[..index].contains(name)
+                    })
+            }
+            _ => true,
+        }
+    }
+
+    fn accepts(&self, name: &str) -> bool {
+        match self {
+            Self::Only(names) => names.iter().any(|selected| selected == name),
+            _ => true,
+        }
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.starts_with("test_")
+        && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Overall progress of one file's test execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +83,7 @@ pub enum TestPhase {
     AwaitingExit,
     Aborting,
     Finished,
+    Discovered,
     TimedOut,
     Cancelled,
     WorkerError,
@@ -78,6 +118,8 @@ pub struct TestCase {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TestReport {
     pub file: String,
+    /// Discovery never executes the project file.
+    pub discovery_only: bool,
     pub phase: TestPhase,
     pub cases: Vec<TestCase>,
     pub diagnostic: String,
@@ -105,6 +147,7 @@ impl TestReport {
                     Some(0)
                 }
             }
+            TestPhase::Discovered => Some(0),
             TestPhase::WorkerError => Some(2),
             TestPhase::TimedOut => Some(3),
             TestPhase::Cancelled => Some(4),
@@ -120,6 +163,9 @@ impl TestReport {
     /// JUnit XML for a terminal report. Logs remain in the bounded worker streams.
     #[must_use]
     pub fn junit_xml(&self) -> Option<String> {
+        if self.discovery_only {
+            return None;
+        }
         self.exit_code()?;
         let failures = self
             .cases
@@ -243,21 +289,24 @@ fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, &'static st
 pub(crate) struct TestRun {
     report: TestReport,
     limits: TestLimits,
+    selection: TestSelection,
     began: Instant,
     active: Option<(usize, Instant)>,
     next: usize,
 }
 
 impl TestRun {
-    pub(crate) fn new(file: String, limits: TestLimits) -> Self {
+    pub(crate) fn new(file: String, limits: TestLimits, selection: TestSelection) -> Self {
         Self {
             report: TestReport {
                 file,
+                discovery_only: selection == TestSelection::Discover,
                 phase: TestPhase::Discovering,
                 cases: Vec::new(),
                 diagnostic: String::new(),
             },
             limits,
+            selection,
             began: Instant::now(),
             active: None,
             next: 0,
@@ -282,15 +331,21 @@ impl TestRun {
             return Err("test_timeout");
         }
         match method {
+            "test_plan" if self.report.phase == TestPhase::Discovering => {
+                let _: Empty = params(value)?;
+                return Ok(json!({
+                    "discover": self.report.discovery_only,
+                    "cases": match &self.selection {
+                        TestSelection::Only(names) => Some(names),
+                        _ => None,
+                    },
+                }));
+            }
             "test_register" if self.report.phase == TestPhase::Discovering => {
                 let p: Register = params(value)?;
                 if self.report.cases.len() >= MAX_TEST_CASES
-                    || !p.name.starts_with("test_")
-                    || p.name.len() > 128
-                    || !p
-                        .name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || !valid_name(&p.name)
+                    || !self.selection.accepts(&p.name)
                     || p.line == 0
                     || self.report.cases.iter().any(|case| case.name == p.name)
                 {
@@ -304,10 +359,23 @@ impl TestRun {
                     detail: String::new(),
                 });
             }
-            "test_ready" if self.report.phase == TestPhase::Discovering => {
+            "test_discovered"
+                if self.report.phase == TestPhase::Discovering && self.report.discovery_only =>
+            {
+                let _: Empty = params(value)?;
+                self.report.phase = TestPhase::AwaitingExit;
+            }
+            "test_ready"
+                if self.report.phase == TestPhase::Discovering && !self.report.discovery_only =>
+            {
                 let _: Empty = params(value)?;
                 if self.report.cases.is_empty() {
                     return Err("no_tests");
+                }
+                if let TestSelection::Only(names) = &self.selection {
+                    if self.report.cases.len() != names.len() {
+                        return Err("missing_test_case");
+                    }
                 }
                 self.report.phase = TestPhase::Running;
             }
@@ -375,7 +443,11 @@ impl TestRun {
         if self.report.phase == TestPhase::Aborting {
             self.report.phase = TestPhase::WorkerError;
         } else if self.report.phase == TestPhase::AwaitingExit && success {
-            self.report.phase = TestPhase::Finished;
+            self.report.phase = if self.report.discovery_only {
+                TestPhase::Discovered
+            } else {
+                TestPhase::Finished
+            };
         } else if self.report.exit_code().is_none() {
             self.interrupt(
                 TestPhase::WorkerError,
@@ -418,7 +490,7 @@ mod tests {
 
     #[test]
     fn report_state_machine_and_junit() {
-        let mut run = TestRun::new("tests/a&b.py".into(), TestLimits::default());
+        let mut run = TestRun::new("tests/a&b.py".into(), TestLimits::default(), TestSelection::All);
         assert_eq!(
             run.request("test_finish", json!({})),
             Err("invalid_test_state")
@@ -450,7 +522,7 @@ mod tests {
 
     #[test]
     fn incomplete_worker_never_reports_success() {
-        let mut run = TestRun::new("case.py".into(), TestLimits::default());
+        let mut run = TestRun::new("case.py".into(), TestLimits::default(), TestSelection::All);
         run.request("test_register", json!({"name":"test_a","line":1}))
             .unwrap();
         run.request("test_register", json!({"name":"test_b","line":2}))

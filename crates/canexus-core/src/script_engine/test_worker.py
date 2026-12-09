@@ -25,6 +25,7 @@ def skip(reason="skipped"):
 def _execute_tests():
     sdk.skip = skip
     try:
+        plan = _call("test_plan", {})
         with open(script, "rb") as source:
             data = source.read(_MAX_TEST_SOURCE + 1)
         if len(data) > _MAX_TEST_SOURCE:
@@ -35,20 +36,32 @@ def _execute_tests():
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and node.name.startswith("test_")
         ]
-        if not 1 <= len(nodes) <= _MAX_TEST_CASES:
-            raise ValueError("expected 1..128 top-level test_ functions")
+        if len(nodes) > _MAX_TEST_CASES:
+            raise ValueError("expected at most 128 top-level test_ functions")
+        if not nodes and not plan["discover"]:
+            raise ValueError("no top-level test_ functions")
         names = [node.name for node in nodes]
         if len(set(names)) != len(names):
             raise ValueError("duplicate test function name")
         if any(not name.isascii() or len(name) > 128 for name in names):
             raise ValueError("test names must be ASCII and at most 128 bytes")
+        code = compile(tree, script, "exec")
+        if plan["cases"] is not None:
+            requested = set(plan["cases"])
+            missing = requested.difference(names)
+            if missing:
+                raise ValueError("unknown selected tests: " + ", ".join(sorted(missing)))
+            nodes = [node for node in nodes if node.name in requested]
         for node in nodes:
             _call("test_register", {"name": node.name, "line": node.lineno})
+        if plan["discover"]:
+            _call("test_discovered", {})
+            return
         sys.path.insert(0, os.path.dirname(script))
         module = types.ModuleType("__canexus_test__")
         module.__file__ = script
         sys.modules[module.__name__] = module
-        exec(compile(tree, script, "exec"), module.__dict__)
+        exec(code, module.__dict__)
         _call("test_ready", {})
     except BaseException as error:
         _call("test_abort", {"detail": _detail(error)})
