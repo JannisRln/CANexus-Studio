@@ -1,0 +1,11 @@
+[package]
+name = "canexus-native-sdk-preview"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
