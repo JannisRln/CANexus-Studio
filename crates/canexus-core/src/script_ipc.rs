@@ -683,6 +683,45 @@ impl Binding {
         }
     }
 
+    /// Inspect an authorized consumer without advancing its live cursor.
+    /// The control stream remains usable during a blocking data wait.
+    fn subscription_stats(&self, channel: Option<&str>) -> Result<Value, &'static str> {
+        let session = self.session.ok_or("invalid_scope")?;
+        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let service = shared_service.try_lock().map_err(|_| "unavailable")?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("unknown_client");
+        }
+        let mut events = self.events.lock().map_err(|_| "unavailable")?;
+        let index = channel_index(&events, channel, self.requires_channel)?;
+        let source = events[index].channel.source;
+        if let Err(error) =
+            service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
+        {
+            events.retain(|state| state.channel.source != source);
+            return Err(error_name(error.kind()));
+        }
+        let state = &events[index];
+        let status = state.subscription.status().ok_or("stale_handle")?;
+        let retained = state.retained_count() as u64;
+        Ok(json!({
+            "generation": session.generation().get(),
+            "subscription_id": status.id.get(),
+            "logical_channel": state.channel.name,
+            "queued_batches": status.delivery.queued_batches,
+            "queued_events": status.delivery.queued_events,
+            "received_events": status.received_events,
+            "overflow_events": status.overflow_events,
+            "discarded_events": status.discarded_events,
+            "dropped_batches": status.delivery.dropped_batches,
+            "pending_events": status.pending_events.saturating_add(retained),
+            "capture_pending_events": status.pending_events,
+            "retained_events": retained,
+            "peak_pending_batches": status.peak_pending_batches,
+            "queue_capacity_batches": 1,
+        }))
+    }
+
     fn channels(&self) -> Result<Value, &'static str> {
         let Some(session) = self.session else {
             return Ok(json!([]));
@@ -801,6 +840,11 @@ impl Binding {
                 serde_json::from_value::<EmptyParams>(request.params.clone())
                     .map_err(|_| "invalid_params")?;
                 self.channels()
+            }
+            "subscription_stats" => {
+                let params: SubscriptionStatsParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.subscription_stats(params.channel.as_deref())
             }
             "poll_can" => {
                 let params: PollParams =
@@ -936,6 +980,15 @@ struct ReceivedCanPage {
 type CanPage = (Vec<Observed<CanFrame>>, u64, u64);
 
 impl CanEvents {
+    fn retained_count(&self) -> usize {
+        self.batch.as_ref().map_or(0, |batch| {
+            batch.batch.events()[self.offset..]
+                .iter()
+                .filter(|event| event.channel == self.channel.channel)
+                .count()
+        })
+    }
+
     fn take(&mut self, limit: usize) -> Result<CanPage, &'static str> {
         let mut frames = Vec::with_capacity(limit);
         let mut scanned = 0;
@@ -969,12 +1022,7 @@ impl CanEvents {
             }
         }
         let status = self.subscription.status().ok_or("stale_handle")?;
-        let retained = self.batch.as_ref().map_or(0, |batch| {
-            batch.batch.events()[self.offset..]
-                .iter()
-                .filter(|event| event.channel == self.channel.channel)
-                .count()
-        });
+        let retained = self.retained_count();
         // A mixed batch can end with unrelated observations. Release it before
         // sleeping so that the next wake cannot collide with a stale tail.
         if retained == 0 {
@@ -1153,6 +1201,12 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionStatsParams {
+    channel: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
