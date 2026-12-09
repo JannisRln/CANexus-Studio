@@ -40,10 +40,10 @@ use canexus_core::{
 const SOURCE: SourceId = SourceId::new(7);
 const DOMAIN: ClockDomainId = ClockDomainId::new(9);
 const WAIT: Duration = Duration::from_secs(10);
-// Concurrent disk-heavy fixtures can take longer to seal and read back
+// Concurrent disk-heavy fixtures can take longer to drain and seal
 // every segment on shared Windows CI runners. This is a correctness wait,
 // not a throughput or production stop-latency target.
-const SPILL_DRAIN_WAIT: Duration = Duration::from_secs(60);
+const DISK_DRAIN_WAIT: Duration = Duration::from_secs(60);
 const IDS: [u32; 4] = [0x100, 0x200, 0x300, 0x400];
 const BATCH_EVENTS: usize = 8;
 const BATCHES: u64 = 400;
@@ -218,7 +218,7 @@ fn recorder(root: &TempRoot, filter: CanRecordingFilter) -> RollingRecorder {
 }
 
 fn drain_spill(spill: &TraceSpill) -> SpillStats {
-    let stats = spill.stop(SPILL_DRAIN_WAIT);
+    let stats = spill.stop(DISK_DRAIN_WAIT);
     assert!(!stats.stop_timed_out, "spill drain timed out: {stats:?}");
     assert_eq!(stats.phase, SpillPhase::Stopped, "{stats:?}");
     assert_eq!(stats.queued_batches, 0, "{stats:?}");
@@ -360,7 +360,8 @@ fn off_on_writes_only_the_recording_and_ram_keeps_recent_trace() {
         recorder.try_submit(data.clone()).unwrap();
         trace.append(&data);
     }
-    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    let status = recorder.finish(DISK_DRAIN_WAIT);
+    assert_eq!(status.phase, RecordingPhase::Complete, "{status:?}");
     recorder.publish_completion().unwrap();
 
     assert!(!root.cache().exists());
@@ -402,7 +403,8 @@ fn on_on_recording_filter_does_not_filter_trace_and_cache_clear_keeps_recording(
         recorder.try_submit(data.clone()).unwrap();
         trace.append(&data);
     }
-    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    let status = recorder.finish(DISK_DRAIN_WAIT);
+    assert_eq!(status.phase, RecordingPhase::Complete, "{status:?}");
     recorder.publish_completion().unwrap();
     for index in half..BATCHES {
         trace.append(&batch(index));
@@ -492,7 +494,8 @@ fn spill_destination_failure_is_counted_and_recording_is_unaffected() {
         recorder.try_submit(data.clone()).unwrap();
         trace.append(&data);
     }
-    assert_eq!(recorder.finish(WAIT).phase, RecordingPhase::Complete);
+    let status = recorder.finish(DISK_DRAIN_WAIT);
+    assert_eq!(status.phase, RecordingPhase::Complete, "{status:?}");
     recorder.publish_completion().unwrap();
     let stats = drain_spill(trace.spill.as_ref().unwrap());
 
@@ -537,7 +540,7 @@ fn recording_destination_failure_is_reported_and_spill_is_unaffected() {
         let _ = failing.try_submit(data.clone());
         trace.append(&data);
     }
-    let status = failing.finish(WAIT);
+    let status = failing.finish(DISK_DRAIN_WAIT);
     assert_eq!(
         status.phase,
         RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
@@ -739,7 +742,7 @@ fn recording_storage_full_mid_stream_is_reported_and_spill_and_trace_continue() 
         let _ = failing.try_submit(data.clone());
         trace.append(&data);
     }
-    let status = failing.finish(WAIT);
+    let status = failing.finish(DISK_DRAIN_WAIT);
     assert_eq!(
         status.phase,
         RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
@@ -775,7 +778,7 @@ fn rolling_recording_failure_after_closed_segment_keeps_it_intact() {
         let _ = rolling.try_submit(data.clone());
         trace.append(&data);
     }
-    let status = rolling.finish(WAIT);
+    let status = rolling.finish(DISK_DRAIN_WAIT);
     assert!(matches!(status.phase, RecordingPhase::Incomplete(_)));
     let segment = rolling.segment_status();
     assert_eq!(segment.sealed_segments, 1);
@@ -857,7 +860,7 @@ fn real_volume_pcapng_failure_preserves_sealed_segments_and_healthy_trace() {
         let _ = rolling.try_submit(data.clone());
         trace.append(&data);
     }
-    let status = rolling.finish(WAIT);
+    let status = rolling.finish(DISK_DRAIN_WAIT);
     assert_eq!(
         status.phase,
         RecordingPhase::Incomplete(RecordingFailure::Write(io::ErrorKind::StorageFull))
@@ -929,7 +932,8 @@ fn real_volume_cache_failure_recovers_without_interrupting_recording() {
         rolling.try_submit(data.clone()).unwrap();
         trace.append(&data);
     }
-    assert_eq!(rolling.finish(WAIT).phase, RecordingPhase::Complete);
+    let status = rolling.finish(DISK_DRAIN_WAIT);
+    assert_eq!(status.phase, RecordingPhase::Complete, "{status:?}");
     rolling.publish_completion().unwrap();
     let recorded = read_recording(&healthy.recording());
     assert_eq!(recorded.len() as u64, total_events());
@@ -1052,7 +1056,8 @@ fn native_mdf4_four_storage_modes_preserve_independent_history_and_recording() {
             }
             if index + 1 == half {
                 if let Some(writer) = durable.as_mut() {
-                    assert_eq!(writer.finish(WAIT).phase, RecordingPhase::Complete);
+                    let status = writer.finish(DISK_DRAIN_WAIT);
+                    assert_eq!(status.phase, RecordingPhase::Complete, "{status:?}");
                     writer.publish_completion().unwrap();
                     assert_eq!(writer_budget.live_bytes(), 0);
                 }

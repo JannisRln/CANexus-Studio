@@ -1,6 +1,7 @@
 //! Built-in J1939 desktop view. The optional protocol consumer runs on a
 //! separate worker and borrows only the existing authorized capture service.
 
+mod timeline;
 mod workbench;
 
 use crate::{capture::J1939_QUEUE_BATCHES, service_link::LiveService};
@@ -76,6 +77,7 @@ struct View {
     expired: u64,
     traffic: workbench::Traffic,
     cannot_claim: Option<Claim>,
+    timeline: timeline::Timeline,
 }
 
 type SharedView = Arc<Mutex<Arc<View>>>;
@@ -85,6 +87,7 @@ struct ViewSink {
     view: View,
     changed: bool,
     last_publish: Instant,
+    journal: timeline::Journal,
 }
 
 impl ViewSink {
@@ -94,6 +97,7 @@ impl ViewSink {
             view: View::default(),
             changed: true,
             last_publish: Instant::now(),
+            journal: timeline::Journal::default(),
         }
     }
 
@@ -121,11 +125,24 @@ impl ViewSink {
 }
 
 impl Sink for ViewSink {
-    fn message(&mut self, message: &Message<'_>) {
+    fn observed(&mut self, message: &Message<'_>, monitor: &Monitor) {
+        self.changed |= self
+            .journal
+            .observe(&mut self.view.timeline, message, monitor);
         self.view.traffic.observe(message);
         if matches!(message.pgn.raw(), 0xee00 | 0xfeca | 0xfecb) {
             self.changed = true;
         }
+    }
+
+    fn loss(&mut self, sequence: u64) {
+        self.journal.loss(&mut self.view.timeline, sequence);
+        self.changed = true;
+    }
+
+    fn malformed(&mut self, sequence: u64) {
+        self.journal.malformed(&mut self.view.timeline, sequence);
+        self.changed = true;
     }
 
     fn batch(&mut self, monitor: &Monitor, report: Report) {
@@ -518,7 +535,7 @@ mod tests {
 
     const SOURCE: SourceId = SourceId::new(1);
 
-    fn event(sequence: u64, id: u32, bytes: &[u8]) -> Observed<CanFrame> {
+    pub(super) fn event(sequence: u64, id: u32, bytes: &[u8]) -> Observed<CanFrame> {
         Observed {
             id: RawEventId {
                 source: SOURCE,
@@ -660,6 +677,7 @@ mod tests {
                 .is_some_and(|row| row.active.is_some())
         });
         assert_eq!(panel.view.rows[&1].active.as_ref().unwrap().dtcs[0].spn, 1);
+        assert_eq!(panel.view.timeline.len(), 1);
         // Project/capture replacement must clear old evidence before the
         // worker finishes and must never implicitly reactivate it.
         panel.poll(&ctx, None);

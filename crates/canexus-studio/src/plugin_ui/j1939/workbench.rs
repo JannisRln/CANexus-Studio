@@ -65,6 +65,7 @@ enum Page {
     #[default]
     Diagnostics,
     Traffic,
+    Timeline,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -93,6 +94,7 @@ pub(super) struct Preferences {
     dtc_query: String,
     traffic_query: String,
     traffic_latest: bool,
+    timeline: super::timeline::Preferences,
 }
 
 fn uncertain(row: &Row) -> bool {
@@ -210,6 +212,7 @@ fn search(ui: &mut egui::Ui, query: &mut String, hint: &str) {
 impl Preferences {
     pub(super) fn clear_selection(&mut self) {
         self.selected = None;
+        self.timeline.clear_selection();
     }
 
     pub(super) fn render(&mut self, ui: &mut egui::Ui, view: &View, running: bool) {
@@ -238,11 +241,13 @@ impl Preferences {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.page, Page::Diagnostics, "ECUs & diagnostics");
             ui.selectable_value(&mut self.page, Page::Traffic, "PGN traffic");
+            ui.selectable_value(&mut self.page, Page::Timeline, "Diagnostic history");
         });
         ui.separator();
         match self.page {
             Page::Diagnostics => self.diagnostics(ui, view, running),
             Page::Traffic => self.traffic(ui, view, running),
+            Page::Timeline => self.timeline.render(ui, &view.timeline, running),
         }
     }
 
