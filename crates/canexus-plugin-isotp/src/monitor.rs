@@ -10,14 +10,14 @@ use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     plugin_host::capture::{Batch, Delivery},
-    protocol_plugin::{Error as HostError, Handle, OpenError, Registry, CONTRACT_VERSION},
+    protocol_plugin::{Error as HostError, OpenError, ProtocolPlugin},
     session::{CaptureBatch, Generation, SubscriptionId},
     time::EventTimestamp,
     SourceId,
 };
 
 use crate::{
-    plugin::{Config, Error as PluginError, Isotp, Mode, Observation, Route, MAX_PAYLOAD},
+    plugin::{Config, Error as PluginError, Instance, Isotp, Mode, Observation, Route, MAX_PAYLOAD},
     Addressing, Outcome, Progress, ReceiveError,
 };
 
@@ -120,7 +120,7 @@ fn prefix(addressing: Addressing) -> Option<u8> {
 }
 
 struct Stream {
-    handle: Handle,
+    instance: Instance,
     config: StreamConfig,
     first: Option<Provenance>,
     last_data: Duration,
@@ -132,11 +132,12 @@ struct Stream {
 /// and configured address byte. Only explicitly configured traffic is decoded.
 /// The source sequence is checked before filtering so interleaved unrelated
 /// frames do not create false discontinuities. Do not feed prefiltered input.
+/// Each stream holds typed local state directly; the enclosing runtime owns
+/// its lifecycle. No registry lookup or downcast occurs in the frame path.
 /// Independent sources use independent monitors; no state crosses generations.
 pub struct Monitor {
     generation: Generation,
     source: SourceId,
-    registry: Registry,
     streams: Vec<Stream>,
     index: HashMap<Key, usize>,
     last_sequence: Option<u64>,
@@ -148,7 +149,7 @@ pub struct Monitor {
 impl Monitor {
     /// Allocates bounded receiver storage once, rejecting ambiguous routes.
     /// The budget covers the sum of configured payload buffers; the stream
-    /// count separately bounds registry and routing metadata.
+    /// count separately bounds stream and routing metadata.
     pub fn new(
         generation: Generation,
         source: SourceId,
@@ -181,30 +182,24 @@ impl Monitor {
             }
         }
 
-        let mut registry = Registry::new(1, configs.len());
-        registry.register::<Isotp>().map_err(Error::Registry)?;
         let mut streams = Vec::with_capacity(configs.len());
         let mut index = HashMap::with_capacity(configs.len());
         for (i, config) in configs.iter().copied().enumerate() {
-            let handle = registry
-                .open::<Isotp>(
-                    CONTRACT_VERSION,
-                    Config {
-                        route: Route {
-                            source,
-                            channel: config.channel,
-                            direction: config.direction,
-                        },
-                        mode: Mode::Passive {
-                            id: config.id,
-                            addressing: config.addressing,
-                            capacity: config.capacity,
-                        },
-                    },
-                )
-                .map_err(Error::Open)?;
+            let instance = Isotp::create(Config {
+                route: Route {
+                    source,
+                    channel: config.channel,
+                    direction: config.direction,
+                },
+                mode: Mode::Passive {
+                    id: config.id,
+                    addressing: config.addressing,
+                    capacity: config.capacity,
+                },
+            })
+            .map_err(|error| Error::Open(OpenError::Factory(error)))?;
             streams.push(Stream {
-                handle,
+                instance,
                 config,
                 first: None,
                 last_data: Duration::ZERO,
@@ -222,7 +217,6 @@ impl Monitor {
         Ok(Self {
             generation,
             source,
-            registry,
             streams,
             index,
             last_sequence: None,
@@ -252,11 +246,7 @@ impl Monitor {
         emit: &mut impl FnMut(Notice<'_>),
     ) -> Result<(), Error> {
         let stream = &mut self.streams[i];
-        let progress = self
-            .registry
-            .get_mut::<Isotp>(stream.handle)
-            .map_err(Error::Registry)?
-            .abort_gap();
+        let progress = stream.instance.abort_gap();
         if let (Some(first), Some(progress)) = (stream.first.take(), progress) {
             emit(Notice::Reset {
                 stream: StreamId(i),
@@ -324,11 +314,6 @@ impl Monitor {
     pub fn close(&mut self, mut emit: impl FnMut(Notice<'_>)) -> Result<(), Error> {
         if !self.closed {
             self.reset_all(ResetReason::Stopped, &mut emit)?;
-            for stream in &self.streams {
-                self.registry
-                    .close(stream.handle)
-                    .map_err(Error::Registry)?;
-            }
             self.streams.clear();
             self.index.clear();
             self.closed = true;
@@ -469,10 +454,7 @@ impl Monitor {
         };
         self.expire_stream(i, now, &mut emit)?;
         let stream = &mut self.streams[i];
-        let instance = self
-            .registry
-            .get_mut::<Isotp>(stream.handle)
-            .map_err(Error::Registry)?;
+        let instance = &mut stream.instance;
         let current = Provenance::new(generation, event);
         let result = match instance.observe(event, now) {
             Ok(Observation::Passive(outcome)) => Ok(outcome),
