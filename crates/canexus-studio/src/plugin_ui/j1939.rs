@@ -4,7 +4,6 @@
 mod workbench;
 
 use crate::{capture::J1939_QUEUE_BATCHES, service_link::LiveService};
-use workbench::Preferences;
 use canexus_core::{
     app_service::{AppService, ErrorKind, Permission, Scope},
     event::ChannelId,
@@ -29,6 +28,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use workbench::Preferences;
 
 #[derive(Clone)]
 struct List {
@@ -357,8 +357,15 @@ impl Panel {
         let worker_ready = ready.clone();
         match thread::Builder::new()
             .name("canexus-j1939-monitor".into())
-            .spawn(move || worker(worker_live, config, worker_stop, worker_output, worker_ready))
-        {
+            .spawn(move || {
+                worker(
+                    worker_live,
+                    config,
+                    worker_stop,
+                    worker_output,
+                    worker_ready,
+                )
+            }) {
             Ok(thread) => {
                 self.job = Some(Job {
                     live,
@@ -424,10 +431,12 @@ impl Panel {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, live: Option<LiveService>) {
+        let capture_available = live.is_some();
         let route_valid = self.source.parse::<u64>().is_ok() && self.channel.parse::<u32>().is_ok();
-        let running = self.job.as_ref().is_some_and(|job| {
-            job.ready.load(Ordering::Acquire) && !self.retiring
-        });
+        let running = self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.ready.load(Ordering::Acquire) && !self.retiring);
         let status = if self.retiring {
             "Stopping"
         } else if running {
@@ -458,10 +467,7 @@ impl Panel {
                         .desired_width(60.0),
                 );
                 if ui
-                    .add_enabled(
-                        live.is_some() && route_valid,
-                        egui::Button::new("Connect"),
-                    )
+                    .add_enabled(live.is_some() && route_valid, egui::Button::new("Connect"))
                     .on_hover_text("Subscribe to the selected CAN capture without transmitting")
                     .clicked()
                 {
@@ -482,7 +488,7 @@ impl Panel {
         });
         if !route_valid {
             ui.label("Enter a decimal source ID and channel ID.");
-        } else if live.is_none() && self.job.is_none() {
+        } else if !capture_available && self.job.is_none() {
             ui.label("Start a CAN measurement, then connect to its J1939 route.");
         }
         ui.label(&self.notice);

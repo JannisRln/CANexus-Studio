@@ -96,13 +96,16 @@ pub(super) struct Preferences {
 }
 
 fn uncertain(row: &Row) -> bool {
-    row.claim.is_some_and(|claim| claim.uncertain || claim.contested)
+    row.claim
+        .is_some_and(|claim| claim.uncertain || claim.contested)
         || row.active.as_ref().is_some_and(|list| list.uncertain)
         || row.previous.as_ref().is_some_and(|list| list.uncertain)
 }
 
 fn active(row: &Row) -> bool {
-    row.active.as_ref().is_some_and(|list| !list.dtcs.is_empty())
+    row.active
+        .as_ref()
+        .is_some_and(|list| !list.dtcs.is_empty())
 }
 
 fn claim_label(claim: Option<Claim>) -> &'static str {
@@ -137,7 +140,9 @@ fn ecu_matches(address: u8, row: &Row, filter: EcuFilter, query: &str) -> bool {
         && (query.is_empty()
             || number_matches(u64::from(address), query)
             || row.claim.is_some_and(|claim| {
-                name_text(Some(claim.name)).to_ascii_lowercase().contains(query)
+                name_text(Some(claim.name))
+                    .to_ascii_lowercase()
+                    .contains(query)
             }))
 }
 
@@ -151,7 +156,9 @@ fn traffic_matches(key: TrafficKey, query: &str) -> bool {
     query.is_empty()
         || number_matches(u64::from(key.pgn), query)
         || number_matches(u64::from(key.source), query)
-        || key.destination.is_some_and(|address| number_matches(u64::from(address), query))
+        || key
+            .destination
+            .is_some_and(|address| number_matches(u64::from(address), query))
 }
 
 fn lamp_fields(lamps: u8, flash: u8, shift: u8) -> (&'static str, &'static str) {
@@ -191,7 +198,10 @@ fn search(ui: &mut egui::Ui, query: &mut String, hint: &str) {
                 .char_limit(64)
                 .desired_width(220.0),
         );
-        if ui.add_enabled(!query.is_empty(), egui::Button::new("Clear")).clicked() {
+        if ui
+            .add_enabled(!query.is_empty(), egui::Button::new("Clear"))
+            .clicked()
+        {
             query.clear();
         }
     });
@@ -266,13 +276,22 @@ impl Preferences {
             ui.selectable_value(&mut self.filter, EcuFilter::Uncertain, "Uncertain");
         });
         let query = self.ecu_query.trim().to_ascii_lowercase();
-        let rows: Vec<_> = view.rows.iter().filter(|(address, row)| {
-            ecu_matches(**address, row, self.filter, &query)
-        }).collect();
-        if self.selected.is_none_or(|address| !view.rows.contains_key(&address)) {
+        let rows: Vec<_> = view
+            .rows
+            .iter()
+            .filter(|(address, row)| ecu_matches(**address, row, self.filter, &query))
+            .collect();
+        if self
+            .selected
+            .is_none_or(|address| !view.rows.contains_key(&address))
+        {
             self.selected = rows.first().map(|(address, _)| **address);
         }
-        ui.small(format!("{} of {} ECUs · SA in decimal and hex", rows.len(), view.rows.len()));
+        ui.small(format!(
+            "{} of {} ECUs · SA in decimal and hex",
+            rows.len(),
+            view.rows.len()
+        ));
         if rows.is_empty() {
             ui.label("No ECUs match this filter.");
         }
@@ -280,28 +299,36 @@ impl Preferences {
             .id_salt("j1939-ecu-list")
             .max_height(280.0)
             .show(ui, |ui| {
-                egui::Grid::new("j1939-ecu-grid-v2").striped(true).show(ui, |ui| {
-                    for label in ["SA", "Claim / evidence", "DM1", "DM2"] {
-                        ui.strong(label);
-                    }
-                    ui.end_row();
-                    for (&address, row) in rows {
-                        if ui.selectable_label(
-                            self.selected == Some(address),
-                            format!("{address} / {address:02X}"),
-                        ).on_hover_text(name_text(row.claim.map(|claim| claim.name))).clicked() {
-                            self.selected = Some(address);
+                egui::Grid::new("j1939-ecu-grid-v2")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for label in ["SA", "Claim / evidence", "DM1", "DM2"] {
+                            ui.strong(label);
                         }
-                        ui.label(claim_label(row.claim));
-                        ui.label(list_count(row.active.as_ref()));
-                        ui.label(list_count(row.previous.as_ref()));
                         ui.end_row();
-                    }
-                });
+                        for (&address, row) in rows {
+                            if ui
+                                .selectable_label(
+                                    self.selected == Some(address),
+                                    format!("{address} / {address:02X}"),
+                                )
+                                .on_hover_text(name_text(row.claim.map(|claim| claim.name)))
+                                .clicked()
+                            {
+                                self.selected = Some(address);
+                            }
+                            ui.label(claim_label(row.claim));
+                            ui.label(list_count(row.active.as_ref()));
+                            ui.label(list_count(row.previous.as_ref()));
+                            ui.end_row();
+                        }
+                    });
             });
         ui.small("— not observed · ? uncertain list");
         if self.selected.is_some_and(|address| {
-            view.rows.get(&address).is_some_and(|row| !ecu_matches(address, row, self.filter, &query))
+            view.rows
+                .get(&address)
+                .is_some_and(|row| !ecu_matches(address, row, self.filter, &query))
         }) {
             ui.small("Selected ECU is hidden by the current filter.");
         }
@@ -312,7 +339,9 @@ impl Preferences {
             ui.label("Select an ECU.");
             return;
         };
-        let Some(row) = view.rows.get(&address) else { return; };
+        let Some(row) = view.rows.get(&address) else {
+            return;
+        };
         ui.heading(format!("ECU {address} (0x{address:02X})"));
         ui.horizontal_wrapped(|ui| {
             ui.monospace(name_text(row.claim.map(|claim| claim.name)));
@@ -324,13 +353,23 @@ impl Preferences {
         });
         ui.label(claim_label(row.claim));
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.detail, Detail::Active, format!("DM1 · {}", list_count(row.active.as_ref())));
-            ui.selectable_value(&mut self.detail, Detail::Previous, format!("DM2 · {}", list_count(row.previous.as_ref())));
+            ui.selectable_value(
+                &mut self.detail,
+                Detail::Active,
+                format!("DM1 · {}", list_count(row.active.as_ref())),
+            );
+            ui.selectable_value(
+                &mut self.detail,
+                Detail::Previous,
+                format!("DM2 · {}", list_count(row.previous.as_ref())),
+            );
             ui.selectable_value(&mut self.detail, Detail::Identity, "NAME");
         });
         match self.detail {
             Detail::Active => self.diagnostics_list(ui, row.active.as_ref(), "Active DTCs (DM1)"),
-            Detail::Previous => self.diagnostics_list(ui, row.previous.as_ref(), "Previously active DTCs (DM2)"),
+            Detail::Previous => {
+                self.diagnostics_list(ui, row.previous.as_ref(), "Previously active DTCs (DM2)")
+            }
             Detail::Identity => identity(ui, row.claim),
         }
     }
@@ -341,8 +380,16 @@ impl Preferences {
             ui.label("No diagnostic list observed. This does not mean there are no faults.");
             return;
         };
-        ui.label(if list.uncertain { "Uncertain evidence" } else { "Last observed list" });
-        ui.small(format!("Event {} · associated NAME {}", list.sequence, name_text(list.name)));
+        ui.label(if list.uncertain {
+            "Uncertain evidence"
+        } else {
+            "Last observed list"
+        });
+        ui.small(format!(
+            "Event {} · associated NAME {}",
+            list.sequence,
+            name_text(list.name)
+        ));
         ui.collapsing("Reported lamp states", |ui| {
             ui.small(format!(
                 "Status 0x{:02X} · flash 0x{:02X}; observed values, not live indicators",
@@ -375,14 +422,23 @@ impl Preferences {
         }
         search(ui, &mut self.dtc_query, "Filter SPN / FMI");
         let query = self.dtc_query.trim().to_ascii_lowercase();
-        let dtcs: Vec<_> = list.dtcs.iter().filter(|dtc| dtc_matches(dtc, &query)).collect();
+        let dtcs: Vec<_> = list
+            .dtcs
+            .iter()
+            .filter(|dtc| dtc_matches(dtc, &query))
+            .collect();
         ui.horizontal_wrapped(|ui| {
             ui.small(format!("{} of {} DTCs", dtcs.len(), list.dtcs.len()));
-            if ui.add_enabled(!dtcs.is_empty(), egui::Button::new("Copy filtered DTCs")).clicked() {
+            if ui
+                .add_enabled(!dtcs.is_empty(), egui::Button::new("Copy filtered DTCs"))
+                .clicked()
+            {
                 let mut text = String::from("SPN\tFMI\tOccurrence\n");
                 for dtc in &dtcs {
                     use std::fmt::Write as _;
-                    let occurrence = dtc.occurrence_count.map_or_else(|| "N/A".into(), |count| count.to_string());
+                    let occurrence = dtc
+                        .occurrence_count
+                        .map_or_else(|| "N/A".into(), |count| count.to_string());
                     let _ = writeln!(text, "{}\t{}\t{}", dtc.spn, dtc.fmi, occurrence);
                 }
                 ui.ctx().copy_text(text);
@@ -404,7 +460,10 @@ impl Preferences {
                     ui.horizontal(|ui| {
                         ui.add_sized([90.0, 20.0], egui::Label::new(dtc.spn.to_string()));
                         ui.add_sized([60.0, 20.0], egui::Label::new(dtc.fmi.to_string()));
-                        ui.label(dtc.occurrence_count.map_or_else(|| "N/A".into(), |count| count.to_string()));
+                        ui.label(
+                            dtc.occurrence_count
+                                .map_or_else(|| "N/A".into(), |count| count.to_string()),
+                        );
                     });
                 }
             });
@@ -413,18 +472,38 @@ impl Preferences {
     fn traffic(&mut self, ui: &mut egui::Ui, view: &View, running: bool) {
         ui.heading("Observed parameter groups");
         ui.small("Latest complete payload per PGN / source / destination. Not a raw trace or complete log.");
-        search(ui, &mut self.traffic_query, "PGN, source or destination (decimal / 0x)");
+        search(
+            ui,
+            &mut self.traffic_query,
+            "PGN, source or destination (decimal / 0x)",
+        );
         ui.checkbox(&mut self.traffic_latest, "Most recently observed first");
         let query = self.traffic_query.trim().to_ascii_lowercase();
-        let mut rows: Vec<_> = view.traffic.entries.iter().filter(|(key, _)| traffic_matches(**key, &query)).collect();
+        let mut rows: Vec<_> = view
+            .traffic
+            .entries
+            .iter()
+            .filter(|(key, _)| traffic_matches(**key, &query))
+            .collect();
         if self.traffic_latest {
             rows.sort_unstable_by_key(|(_, entry)| std::cmp::Reverse(entry.last_sequence));
         }
-        ui.small(format!("{} of {} groups · limit {MAX_TRAFFIC_KEYS} · untracked messages {}", rows.len(), view.traffic.entries.len(), view.traffic.omitted));
+        ui.small(format!(
+            "{} of {} groups · limit {MAX_TRAFFIC_KEYS} · untracked messages {}",
+            rows.len(),
+            view.traffic.entries.len(),
+            view.traffic.omitted
+        ));
         if rows.is_empty() {
             ui.label(if view.traffic.entries.is_empty() {
-                if running { "Waiting for complete J1939 messages." } else { "Connect to a measurement to inspect PGNs." }
-            } else { "No PGNs match this filter." });
+                if running {
+                    "Waiting for complete J1939 messages."
+                } else {
+                    "Connect to a measurement to inspect PGNs."
+                }
+            } else {
+                "No PGNs match this filter."
+            });
         }
         if view.dropped != 0 || view.gaps != 0 {
             ui.label("Counts and latest payloads may be incomplete after capture loss.");
@@ -443,7 +522,10 @@ impl Preferences {
                         "Last event",
                         "Payload prefix",
                     ]) {
-                        ui.add_sized([width, 20.0], egui::Label::new(egui::RichText::new(label).strong()));
+                        ui.add_sized(
+                            [width, 20.0],
+                            egui::Label::new(egui::RichText::new(label).strong()),
+                        );
                     }
                 });
                 ui.separator();
@@ -464,18 +546,22 @@ impl Preferences {
                                 let cells = [
                                     format!("0x{:05X}", key.pgn),
                                     key.source.to_string(),
-                                    key.destination.map_or_else(|| "—".into(), |value| value.to_string()),
+                                    key.destination
+                                        .map_or_else(|| "—".into(), |value| value.to_string()),
                                     entry.count.to_string(),
                                     entry.length.to_string(),
                                     entry.last_sequence.to_string(),
                                     prefix,
                                 ];
                                 for (width, value) in WIDTHS.into_iter().zip(cells) {
-                                    ui.add_sized([width, 20.0], egui::Label::new(egui::RichText::new(value).monospace()))
-                                        .on_hover_text(format!(
-                                            "First event: {} · latest priority: {:?}",
-                                            entry.first_sequence, entry.priority
-                                        ));
+                                    ui.add_sized(
+                                        [width, 20.0],
+                                        egui::Label::new(egui::RichText::new(value).monospace()),
+                                    )
+                                    .on_hover_text(format!(
+                                        "First event: {} · latest priority: {:?}",
+                                        entry.first_sequence, entry.priority
+                                    ));
                                 }
                             });
                         }
@@ -490,24 +576,40 @@ fn identity(ui: &mut egui::Ui, claim: Option<Claim>) {
         return;
     };
     let name = claim.name;
-    ui.small(format!("Claim event {} · {}", claim.observation.id.sequence, claim_label(Some(claim))));
-    egui::Grid::new("j1939-name-fields").striped(true).show(ui, |ui| {
-        for (label, value) in [
-            ("Manufacturer code", name.manufacturer_code().to_string()),
-            ("Identity number", name.identity_number().to_string()),
-            ("Function", name.function().to_string()),
-            ("Function instance", name.function_instance().to_string()),
-            ("ECU instance", name.ecu_instance().to_string()),
-            ("Vehicle system", name.vehicle_system().to_string()),
-            ("Vehicle system instance", name.vehicle_system_instance().to_string()),
-            ("Industry group", name.industry_group().to_string()),
-            ("Arbitrary address capable", if name.arbitrary_address_capable() { "Yes".into() } else { "No".into() }),
-        ] {
-            ui.label(label);
-            ui.monospace(value);
-            ui.end_row();
-        }
-    });
+    ui.small(format!(
+        "Claim event {} · {}",
+        claim.observation.id.sequence,
+        claim_label(Some(claim))
+    ));
+    egui::Grid::new("j1939-name-fields")
+        .striped(true)
+        .show(ui, |ui| {
+            for (label, value) in [
+                ("Manufacturer code", name.manufacturer_code().to_string()),
+                ("Identity number", name.identity_number().to_string()),
+                ("Function", name.function().to_string()),
+                ("Function instance", name.function_instance().to_string()),
+                ("ECU instance", name.ecu_instance().to_string()),
+                ("Vehicle system", name.vehicle_system().to_string()),
+                (
+                    "Vehicle system instance",
+                    name.vehicle_system_instance().to_string(),
+                ),
+                ("Industry group", name.industry_group().to_string()),
+                (
+                    "Arbitrary address capable",
+                    if name.arbitrary_address_capable() {
+                        "Yes".into()
+                    } else {
+                        "No".into()
+                    },
+                ),
+            ] {
+                ui.label(label);
+                ui.monospace(value);
+                ui.end_row();
+            }
+        });
     ui.small("Numeric NAME fields only; no licensed manufacturer or SPN dictionary is included.");
 }
 
@@ -518,7 +620,9 @@ mod tests {
         can::{CanFrame, CanFrameFlags, CanId},
         event::{ChannelId, EventDirection, Observed, RawEventId},
         protocol_plugin::j1939::{Config, Monitor, Outcome},
-        time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
         SourceId,
     };
     use std::time::Duration;
@@ -528,10 +632,21 @@ mod tests {
         let mut row = Row::default();
         assert!(ecu_matches(10, &row, EcuFilter::All, "0xa"));
         assert!(!ecu_matches(10, &row, EcuFilter::Active, ""));
-        row.active = Some(List { sequence: 1, name: None, uncertain: true, lamps: 0, flash: 0, dtcs: std::sync::Arc::from([]) });
+        row.active = Some(List {
+            sequence: 1,
+            name: None,
+            uncertain: true,
+            lamps: 0,
+            flash: 0,
+            dtcs: std::sync::Arc::from([]),
+        });
         assert!(ecu_matches(10, &row, EcuFilter::Uncertain, ""));
         assert_eq!(list_count(row.active.as_ref()), "0 ?");
-        row.active.as_mut().unwrap().dtcs = std::sync::Arc::from([Dtc { spn: 1234, fmi: 5, occurrence_count: None }]);
+        row.active.as_mut().unwrap().dtcs = std::sync::Arc::from([Dtc {
+            spn: 1234,
+            fmi: 5,
+            occurrence_count: None,
+        }]);
         assert!(ecu_matches(10, &row, EcuFilter::Active, ""));
         assert!(dtc_matches(&row.active.as_ref().unwrap().dtcs[0], "0x4d2"));
         assert!(dtc_matches(&row.active.as_ref().unwrap().dtcs[0], "5"));
@@ -545,32 +660,68 @@ mod tests {
         assert_eq!(lamp_fields(lamps, flash, 6), ("On", "Slow (1 Hz)"));
         assert_eq!(lamp_fields(lamps, flash, 4), ("Error", "Fast (2 Hz)"));
         assert_eq!(lamp_fields(lamps, flash, 2), ("Unavailable", "Reserved"));
-        assert_eq!(lamp_fields(lamps, flash, 0), ("Off", "Unavailable / no flash"));
+        assert_eq!(
+            lamp_fields(lamps, flash, 0),
+            ("Off", "Unavailable / no flash")
+        );
     }
 
     #[test]
     fn traffic_aggregate_is_bounded_and_existing_keys_keep_updating() {
         let source = SourceId::new(1);
         let channel = ChannelId::new(0);
-        let mut monitor = Monitor::new(Config { source, channel, max_transfers: 2 }).unwrap();
+        let mut monitor = Monitor::new(Config {
+            source,
+            channel,
+            max_transfers: 2,
+        })
+        .unwrap();
         let mut traffic = Traffic::default();
         for index in 0..=MAX_TRAFFIC_KEYS + 1 {
-            let key = if index == MAX_TRAFFIC_KEYS + 1 { 0 } else { index };
+            let key = if index == MAX_TRAFFIC_KEYS + 1 {
+                0
+            } else {
+                index
+            };
             let address = (key % 254) as u32;
             let pgn = 0xf000 + (key / 254) as u32;
             let event = Observed {
-                id: RawEventId { source, sequence: index as u64 },
+                id: RawEventId {
+                    source,
+                    sequence: index as u64,
+                },
                 channel,
                 direction: EventDirection::Rx,
-                timestamp: EventTimestamp::new(index as u64, ClockDomainId::new(1), TimestampResolution::new(1, 1).unwrap(), TimestampOrigin::Synthetic, TimestampQuality::Uncorrelated),
-                value: CanFrame::new(CanId::extended(0x18000000 | (pgn << 8) | address).unwrap(), CanFrameFlags::CLASSIC, 1, &[index as u8]).unwrap(),
+                timestamp: EventTimestamp::new(
+                    index as u64,
+                    ClockDomainId::new(1),
+                    TimestampResolution::new(1, 1).unwrap(),
+                    TimestampOrigin::Synthetic,
+                    TimestampQuality::Uncorrelated,
+                ),
+                value: CanFrame::new(
+                    CanId::extended(0x18000000 | (pgn << 8) | address).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[index as u8],
+                )
+                .unwrap(),
             };
-            let Outcome::Message(message) = monitor.observe(&event, Duration::from_millis(index as u64)).unwrap() else { panic!("ordinary PGN"); };
+            let Outcome::Message(message) = monitor
+                .observe(&event, Duration::from_millis(index as u64))
+                .unwrap()
+            else {
+                panic!("ordinary PGN");
+            };
             traffic.observe(&message);
         }
         assert_eq!(traffic.entries.len(), MAX_TRAFFIC_KEYS);
         assert_eq!(traffic.omitted, 1);
-        let entry = &traffic.entries[&TrafficKey { pgn: 0xf000, source: 0, destination: None }];
+        let entry = &traffic.entries[&TrafficKey {
+            pgn: 0xf000,
+            source: 0,
+            destination: None,
+        }];
         assert_eq!(entry.count, 2);
         assert_eq!(entry.first_sequence, 0);
         assert_eq!(entry.last_sequence, MAX_TRAFFIC_KEYS as u64 + 1);
