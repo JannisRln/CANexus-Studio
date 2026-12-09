@@ -154,6 +154,22 @@ fn traffic_matches(key: TrafficKey, query: &str) -> bool {
         || key.destination.is_some_and(|address| number_matches(u64::from(address), query))
 }
 
+fn lamp_fields(lamps: u8, flash: u8, shift: u8) -> (&'static str, &'static str) {
+    let status = match (lamps >> shift) & 3 {
+        0 => "Off",
+        1 => "On",
+        2 => "Error",
+        _ => "Unavailable",
+    };
+    let flashing = match (flash >> shift) & 3 {
+        0 => "Slow (1 Hz)",
+        1 => "Fast (2 Hz)",
+        2 => "Reserved",
+        _ => "Unavailable / no flash",
+    };
+    (status, flashing)
+}
+
 fn list_count(list: Option<&List>) -> String {
     list.map_or_else(
         || "—".into(),
@@ -327,7 +343,32 @@ impl Preferences {
         };
         ui.label(if list.uncertain { "Uncertain evidence" } else { "Last observed list" });
         ui.small(format!("Event {} · associated NAME {}", list.sequence, name_text(list.name)));
-        ui.label(format!("Lamp byte: 0x{:02X} · Flash byte: 0x{:02X}", list.lamps, list.flash));
+        ui.collapsing("Reported lamp states", |ui| {
+            ui.small(format!(
+                "Status 0x{:02X} · flash 0x{:02X}; observed values, not live indicators",
+                list.lamps, list.flash
+            ));
+            egui::Grid::new("j1939-lamp-states")
+                .striped(true)
+                .show(ui, |ui| {
+                    for label in ["Lamp", "Status", "Flash code"] {
+                        ui.strong(label);
+                    }
+                    ui.end_row();
+                    for (label, shift) in [
+                        ("Malfunction (MIL)", 6),
+                        ("Red stop (RSL)", 4),
+                        ("Amber warning (AWL)", 2),
+                        ("Protect (PL)", 0),
+                    ] {
+                        let (status, flashing) = lamp_fields(list.lamps, list.flash, shift);
+                        ui.label(label);
+                        ui.strong(status);
+                        ui.label(flashing);
+                        ui.end_row();
+                    }
+                });
+        });
         if list.dtcs.is_empty() {
             ui.label("Observed list contains no DTCs.");
             return;
@@ -388,26 +429,58 @@ impl Preferences {
         if view.dropped != 0 || view.gaps != 0 {
             ui.label("Counts and latest payloads may be incomplete after capture loss.");
         }
-        egui::ScrollArea::both().id_salt("j1939-traffic").max_height(430.0).show(ui, |ui| {
-            egui::Grid::new("j1939-traffic-grid").striped(true).show(ui, |ui| {
-                for label in ["PGN (hex)", "SA", "DA", "Count", "Bytes", "Last event", "Payload prefix"] {
-                    ui.strong(label);
-                }
-                ui.end_row();
-                for (key, entry) in rows {
-                    ui.monospace(format!("{:05X}", key.pgn));
-                    ui.label(key.source.to_string());
-                    ui.label(key.destination.map_or_else(|| "—".into(), |value| value.to_string()));
-                    ui.label(entry.count.to_string());
-                    ui.label(entry.length.to_string());
-                    ui.label(entry.last_sequence.to_string()).on_hover_text(format!("First event: {} · latest priority: {:?}", entry.first_sequence, entry.priority));
-                    let mut prefix = entry.preview[..entry.length.min(PREVIEW_BYTES)].iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(" ");
-                    if entry.length > PREVIEW_BYTES { prefix.push_str(" …"); }
-                    ui.monospace(prefix);
-                    ui.end_row();
-                }
+        const WIDTHS: [f32; 7] = [95.0, 44.0, 44.0, 120.0, 55.0, 120.0, 380.0];
+        egui::ScrollArea::horizontal()
+            .id_salt("j1939-traffic-horizontal")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (width, label) in WIDTHS.into_iter().zip([
+                        "PGN (hex)",
+                        "SA",
+                        "DA",
+                        "Count",
+                        "Bytes",
+                        "Last event",
+                        "Payload prefix",
+                    ]) {
+                        ui.add_sized([width, 20.0], egui::Label::new(egui::RichText::new(label).strong()));
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("j1939-traffic-rows")
+                    .max_height(380.0)
+                    .show_rows(ui, 20.0, rows.len(), |ui, range| {
+                        for (key, entry) in &rows[range] {
+                            let mut prefix = entry.preview[..entry.length.min(PREVIEW_BYTES)]
+                                .iter()
+                                .map(|byte| format!("{byte:02X}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if entry.length > PREVIEW_BYTES {
+                                prefix.push_str(" …");
+                            }
+                            ui.horizontal(|ui| {
+                                let cells = [
+                                    format!("0x{:05X}", key.pgn),
+                                    key.source.to_string(),
+                                    key.destination.map_or_else(|| "—".into(), |value| value.to_string()),
+                                    entry.count.to_string(),
+                                    entry.length.to_string(),
+                                    entry.last_sequence.to_string(),
+                                    prefix,
+                                ];
+                                for (width, value) in WIDTHS.into_iter().zip(cells) {
+                                    ui.add_sized([width, 20.0], egui::Label::new(egui::RichText::new(value).monospace()))
+                                        .on_hover_text(format!(
+                                            "First event: {} · latest priority: {:?}",
+                                            entry.first_sequence, entry.priority
+                                        ));
+                                }
+                            });
+                        }
+                    });
             });
-        });
     }
 }
 
@@ -463,6 +536,16 @@ mod tests {
         assert!(dtc_matches(&row.active.as_ref().unwrap().dtcs[0], "0x4d2"));
         assert!(dtc_matches(&row.active.as_ref().unwrap().dtcs[0], "5"));
         assert!(!dtc_matches(&row.active.as_ref().unwrap().dtcs[0], "999"));
+    }
+
+    #[test]
+    fn lamp_fields_preserve_all_status_and_flash_codes() {
+        let lamps = 0b01_10_11_00;
+        let flash = 0b00_01_10_11;
+        assert_eq!(lamp_fields(lamps, flash, 6), ("On", "Slow (1 Hz)"));
+        assert_eq!(lamp_fields(lamps, flash, 4), ("Error", "Fast (2 Hz)"));
+        assert_eq!(lamp_fields(lamps, flash, 2), ("Unavailable", "Reserved"));
+        assert_eq!(lamp_fields(lamps, flash, 0), ("Off", "Unavailable / no flash"));
     }
 
     #[test]

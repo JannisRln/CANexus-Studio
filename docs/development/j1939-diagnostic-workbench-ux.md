@@ -27,3 +27,13 @@ Project widget persistence, route discovery from the portable configuration,
 Signal Explorer, native J1939-specific accessibility and physical hardware
 acceptance remain separate. Existing native CI and focused unit tests must
 pass before integration; local Rust tooling is unavailable.
+
+## Lamp and traffic presentation
+
+The four reported lamp status and flash fields use the J1939 DM1 bit
+positions documented by Enovation Controls (https://support.enovationcontrols.com/hc/en-us/articles/4417542432275-Example-DM1-Lamp-Control)
+and Topcon (https://opus-update.topcon.com/projektor/2021_4_3/online_manual/dm1_dm2.html).
+Reserved/unavailable and error codes are explicit; the display does not blink
+or imply live vehicle warning status. A test covers all four two-bit values.
+The PGN overview virtualizes vertical rows and preserves horizontal column
+alignment; only visible payload prefixes are formatted.
