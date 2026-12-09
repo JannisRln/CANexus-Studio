@@ -1383,11 +1383,11 @@ mod tests {
         assert_eq!(bounded_wait_limit(1, false, 1024), Err("invalid_byte_budget"));
         assert_eq!(bounded_wait_limit(1, true, MAX_RESPONSE_BYTES + 1), Err("invalid_byte_budget"));
         let event = Observed {
-            id: RawEventId { source: SourceId::new(u32::MAX), sequence: u64::MAX },
+            id: RawEventId { source: SourceId::new(u64::MAX), sequence: u64::MAX },
             channel: ChannelId::new(u32::MAX),
             timestamp: EventTimestamp::new(
                 u64::MAX,
-                ClockDomainId::new(u32::MAX),
+                ClockDomainId::new(u64::MAX),
                 TimestampResolution::new(u64::MAX, u64::MAX).unwrap(),
                 TimestampOrigin::Synthetic,
                 TimestampQuality::Discontinuous,
@@ -1409,5 +1409,141 @@ mod tests {
         frame["signals_omitted"] = json!(512);
         let decoded_len = serde_json::to_vec(&frame).unwrap().len();
         assert!(decoded_len < DECODED_FRAME_JSON_BYTES, "{decoded_len}");
+    }
+
+    #[test]
+    fn blocking_wait_rechecks_revoked_grant_before_delivery() {
+        use crate::can::CanFrameFlags;
+        use crate::event::RawEventId;
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::session::{
+            provider::{CaptureProviders, ProviderId},
+            FlushClock, SessionConfig,
+        };
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+
+        let service = Arc::new(Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )));
+        let source = SourceId::new(1);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(source, 1).unwrap(),
+            )
+        };
+        let binding = Arc::new(
+            Binding::connect(
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: Some(session),
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_channels: vec![ScriptCanChannel {
+                        name: "test".into(),
+                        source,
+                        channel: ChannelId::new(1),
+                        dbc: None,
+                    }],
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let client = binding.client;
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let waiting = Arc::clone(&binding);
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            waiting.receive_can(CanQuery {
+                limit: 1,
+                decode: false,
+                selected: None,
+                channel: None,
+                wait: Some(Duration::from_secs(1)),
+            })
+        });
+        started_rx.recv().unwrap();
+        // Let the bridge enter the empty subscription's condition wait.
+        // The service stays usable while it waits.
+        thread::sleep(Duration::from_millis(30));
+        service
+            .lock()
+            .unwrap()
+            .revoke(
+                client,
+                Scope::Session(session),
+                Permission::ReceiveCapture(source),
+            )
+            .unwrap();
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId { source, sequence: 0 },
+                    channel: ChannelId::new(1),
+                    timestamp: EventTimestamp::new(
+                        0,
+                        ClockDomainId::new(1),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        1,
+                        &[42],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(worker.join().unwrap(), Err("permission_denied"));
+        let received = independent.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(received.batch.events()[0].value.data(), &[42]);
+        assert_eq!(independent.status().unwrap().overflow_events, 0);
+        binding.close();
+        service.lock().unwrap().stop_capture(session).unwrap();
     }
 }
