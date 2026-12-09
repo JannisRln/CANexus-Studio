@@ -324,9 +324,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
         return Err(Problem::InvalidDependency);
     }
     let mut dependencies = raw.dependencies;
-    dependencies.sort_by(|left, right| {
-        left.requirement().id.cmp(right.requirement().id)
-    });
+    dependencies.sort_by(|left, right| left.requirement().id.cmp(right.requirement().id));
     let mut dependency_ids = BTreeSet::new();
     for dependency in &dependencies {
         dependency.validate()?;
@@ -591,7 +589,9 @@ impl Catalog {
         requirements: &[Requirement<'_>],
         target: Target,
     ) -> Result<Vec<&Package>, PlanError<ResolveError>> {
-        dependencies::plan(requirements, |requirement| self.resolve(requirement, target))
+        dependencies::plan(requirements, |requirement| {
+            self.resolve(requirement, target)
+        })
     }
 
     /// Resolve exactly one ID across all roots. Even an invalid duplicate
@@ -978,7 +978,9 @@ pub fn update(
         });
     }
 
-    publish_replacement(&stage, &destination, &backup, |from, to| fs::rename(from, to))?;
+    publish_replacement(&stage, &destination, &backup, |from, to| {
+        fs::rename(from, to)
+    })?;
     package.directory = destination;
     Ok(Update {
         package,
@@ -1002,8 +1004,8 @@ fn publish_replacement(
     backup: &Path,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), UpdateError> {
-    let publish = ensure_absent(destination)
-        .and_then(|()| rename(stage, destination).map_err(Problem::from));
+    let publish =
+        ensure_absent(destination).and_then(|()| rename(stage, destination).map_err(Problem::from));
     if let Err(problem) = publish {
         let rollback = ensure_absent(destination)
             .and_then(|()| rename(backup, destination).map_err(Problem::from));
