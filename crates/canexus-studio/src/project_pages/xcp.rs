@@ -340,7 +340,10 @@ impl XcpView {
         self.request_id.len() <= 8
             && self.response_id.len() <= 8
             && self.source.len() <= 20
-            && self.logical_channel.as_ref().is_none_or(|value| !value.is_empty() && value.len() <= 512)
+            && self
+                .logical_channel
+                .as_ref()
+                .is_none_or(|value| !value.is_empty() && value.len() <= 512)
             && self.event.len() <= 5
             && self.list.len() <= 5
             && self.prescaler != 0
@@ -383,7 +386,13 @@ impl XcpView {
 
     fn route_controls(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         // Reject an over-budget edit without destroying the previous portable configuration.
-        let before = (self.channel, self.request_id.clone(), self.response_id.clone(), self.extended, self.source.clone());
+        let before = (
+            self.channel,
+            self.request_id.clone(),
+            self.response_id.clone(),
+            self.extended,
+            self.source.clone(),
+        );
         ui.horizontal_wrapped(|ui| {
             let channel = ui.label("Channel");
             ui.add(egui::DragValue::new(&mut self.channel))
@@ -423,21 +432,42 @@ impl XcpView {
                     for row in snapshot.rows.iter().rev() {
                         let route = (row.id.source.get(), row.channel.get());
                         if routes.insert(route) {
-                            if ui.button(format!("Source {} / channel {}", route.0, route.1)).clicked() {
+                            if ui
+                                .button(format!("Source {} / channel {}", route.0, route.1))
+                                .clicked()
+                            {
                                 self.source = route.0.to_string();
                                 self.channel = route.1;
                             }
-                            if routes.len() == 32 { break; }
+                            if routes.len() == 32 {
+                                break;
+                            }
                         }
                     }
-                    if routes.is_empty() { ui.label("No observed routes on the current page"); }
+                    if routes.is_empty() {
+                        ui.label("No observed routes on the current page");
+                    }
                 });
             if let Err(message) = self.route() {
                 ui.label(message);
             }
         });
-        if (self.channel, &self.request_id, &self.response_id, self.extended, &self.source) != (before.0, &before.1, &before.2, before.3, &before.4) && !self.valid() {
-            (self.channel, self.request_id, self.response_id, self.extended, self.source) = before;
+        if (
+            self.channel,
+            &self.request_id,
+            &self.response_id,
+            self.extended,
+            &self.source,
+        ) != (before.0, &before.1, &before.2, before.3, &before.4)
+            && !self.valid()
+        {
+            (
+                self.channel,
+                self.request_id,
+                self.response_id,
+                self.extended,
+                self.source,
+            ) = before;
             ui.label("Route edit exceeds the portable configuration or input limit.");
         }
     }
@@ -554,13 +584,18 @@ impl XcpView {
                         ui.selectable_value(&mut self.logical_channel, Some(name.clone()), name);
                     }
                 });
-            if self.logical_channel.as_ref().is_some_and(|name| !opened.definition.channels.contains_key(name)) {
+            if self
+                .logical_channel
+                .as_ref()
+                .is_some_and(|name| !opened.definition.channels.contains_key(name))
+            {
                 ui.label("Saved logical channel is missing");
             }
         });
         if old_channel != self.logical_channel && !self.valid() {
             self.logical_channel = old_channel;
-            state.message = Some("Logical channel exceeds the portable configuration limit.".into());
+            state.message =
+                Some("Logical channel exceeds the portable configuration limit.".into());
         }
         ui.small("Logical channel is a portable draft reference. The observed route above is not a verified mapping.");
         let before = self.artifact.clone();
@@ -643,8 +678,16 @@ impl XcpView {
                 }
                 ui.label(format!(
                     "{}–{} of {}",
-                    if page.candidates.is_empty() { 0 } else { page.request.offset + 1 },
-                    if page.candidates.is_empty() { 0 } else { page.request.offset + page.candidates.len() },
+                    if page.candidates.is_empty() {
+                        0
+                    } else {
+                        page.request.offset + 1
+                    },
+                    if page.candidates.is_empty() {
+                        0
+                    } else {
+                        page.request.offset + page.candidates.len()
+                    },
                     page.total
                 ));
                 if ui
@@ -736,14 +779,33 @@ impl XcpView {
         ui.separator();
         ui.strong("2  Measurement draft");
         ui.small("Event and list IDs are explicit ECU facts; no event period or address mapping is inferred from ELF.");
-        let old_assumptions = (self.event.clone(), self.list.clone(), self.prescaler, self.max_dto, self.timestamp_bytes);
+        let old_assumptions = (
+            self.event.clone(),
+            self.list.clone(),
+            self.prescaler,
+            self.max_dto,
+            self.timestamp_bytes,
+        );
         ui.horizontal_wrapped(|ui| {
             let event = ui.label("Event channel");
-            ui.add(egui::TextEdit::singleline(&mut self.event).char_limit(5).desired_width(66.0).hint_text("Unknown")).labelled_by(event.id);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.event)
+                    .char_limit(5)
+                    .desired_width(66.0)
+                    .hint_text("Unknown"),
+            )
+            .labelled_by(event.id);
             let list = ui.label("DAQ list");
-            ui.add(egui::TextEdit::singleline(&mut self.list).char_limit(5).desired_width(66.0).hint_text("Unknown")).labelled_by(list.id);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.list)
+                    .char_limit(5)
+                    .desired_width(66.0)
+                    .hint_text("Unknown"),
+            )
+            .labelled_by(list.id);
             let prescaler = ui.label("Prescaler");
-            ui.add(egui::DragValue::new(&mut self.prescaler).range(1..=255)).labelled_by(prescaler.id);
+            ui.add(egui::DragValue::new(&mut self.prescaler).range(1..=255))
+                .labelled_by(prescaler.id);
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Assumed MAX_DTO");
@@ -767,8 +829,27 @@ impl XcpView {
                     }
                 });
         });
-        if (&self.event, &self.list, self.prescaler, self.max_dto, self.timestamp_bytes) != (&old_assumptions.0, &old_assumptions.1, old_assumptions.2, old_assumptions.3, old_assumptions.4) && !self.valid() {
-            (self.event, self.list, self.prescaler, self.max_dto, self.timestamp_bytes) = old_assumptions;
+        if (
+            &self.event,
+            &self.list,
+            self.prescaler,
+            self.max_dto,
+            self.timestamp_bytes,
+        ) != (
+            &old_assumptions.0,
+            &old_assumptions.1,
+            old_assumptions.2,
+            old_assumptions.3,
+            old_assumptions.4,
+        ) && !self.valid()
+        {
+            (
+                self.event,
+                self.list,
+                self.prescaler,
+                self.max_dto,
+                self.timestamp_bytes,
+            ) = old_assumptions;
             ui.label("Draft edit exceeds the portable configuration or input limit.");
         }
         ui.small("Absolute PID, 1-byte header; packed scalar entries, no splitting. Assumptions only, not negotiated capabilities.");
@@ -910,11 +991,26 @@ impl XcpView {
         ui.separator();
         ui.strong("3  ECU readiness");
         let route = self.route().is_ok_and(|(_, _, source)| source.is_some());
-        let logical_channel = self.logical_channel.as_ref().is_some_and(|name| opened.definition.channels.contains_key(name));
-        ui.label(if logical_channel { "Project channel: selected, runtime mapping not verified" } else { "Project channel: not assigned or missing" });
+        let logical_channel = self
+            .logical_channel
+            .as_ref()
+            .is_some_and(|name| opened.definition.channels.contains_key(name));
+        ui.label(if logical_channel {
+            "Project channel: selected, runtime mapping not verified"
+        } else {
+            "Project channel: not assigned or missing"
+        });
         let target = self.event.parse::<u16>().is_ok() && self.list.parse::<u16>().is_ok();
-        ui.label(if route { "CAN route: explicit capture source, channel and IDs" } else { "CAN route: incomplete (select exact source and IDs)" });
-        ui.label(if target { "List/event: entered; ECU support unknown" } else { "List/event: not specified" });
+        ui.label(if route {
+            "CAN route: explicit capture source, channel and IDs"
+        } else {
+            "CAN route: incomplete (select exact source and IDs)"
+        });
+        ui.label(if target {
+            "List/event: entered; ECU support unknown"
+        } else {
+            "List/event: not specified"
+        });
         ui.label("ECU connection / identity / protection / DAQ capabilities: not established.");
         ui.label("DAQ configuration and live samples: unavailable until the capture worker is connected to the XCP host and the ECU layout is validated.");
         ui.small("Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
@@ -1072,7 +1168,11 @@ mod tests {
             &manifest,
             "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
         ).unwrap();
-        std::fs::write(dir.path().join("firmware.elf"), fixture::dwarf_fixture(0x2000)).unwrap();
+        std::fs::write(
+            dir.path().join("firmware.elf"),
+            fixture::dwarf_fixture(0x2000),
+        )
+        .unwrap();
 
         let ctx = egui::Context::default();
         let mut project = ProjectUi::with_store_path(None);
@@ -1126,16 +1226,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("canexus.toml");
         std::fs::write(&manifest, "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n").unwrap();
-        std::fs::write(dir.path().join("firmware.elf"), fixture::dwarf_fixture(0x2000)).unwrap();
+        std::fs::write(
+            dir.path().join("firmware.elf"),
+            fixture::dwarf_fixture(0x2000),
+        )
+        .unwrap();
         let project = canexus_project::load(&manifest).unwrap();
-        let selection = Selection { root: "speed".into(), unit: "motor.c".into(), scope: Vec::new() };
-        let request = Request { artifact: "firmware.elf".into(), filter: String::new(), offset: 0, selected: vec![selection.clone()] };
+        let selection = Selection {
+            root: "speed".into(),
+            unit: "motor.c".into(),
+            scope: Vec::new(),
+        };
+        let request = Request {
+            artifact: "firmware.elf".into(),
+            filter: String::new(),
+            offset: 0,
+            selected: vec![selection.clone()],
+        };
         let page = inspect(&project, request.clone()).unwrap();
         assert_eq!(page.total, 7);
         assert_eq!(page.facts(&selection).unwrap().as_ref().unwrap().bytes, 4);
-        assert!(page.candidates.iter().filter(|row| row.name == "duplicate").all(|row| row.facts.is_err()));
-        assert!(page.candidates.iter().find(|row| row.name == "register_only").unwrap().facts.is_err());
-        let search = Request { filter: "speed".into(), ..request.clone() };
+        assert!(page
+            .candidates
+            .iter()
+            .filter(|row| row.name == "duplicate")
+            .all(|row| row.facts.is_err()));
+        assert!(page
+            .candidates
+            .iter()
+            .find(|row| row.name == "register_only")
+            .unwrap()
+            .facts
+            .is_err());
+        let search = Request {
+            filter: "speed".into(),
+            ..request.clone()
+        };
         let page = inspect(&project, search).unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.candidates[0].selection.as_ref(), Some(&selection));
@@ -1145,7 +1271,16 @@ mod tests {
         std::fs::write(dir.path().join("firmware.elf"), bytes).unwrap();
         assert!(inspect(&project, request.clone()).is_err());
         let reloaded = canexus_project::load(&manifest).unwrap();
-        assert_eq!(inspect(&reloaded, request).unwrap().facts(&selection).unwrap().as_ref().unwrap().bytes, 4);
+        assert_eq!(
+            inspect(&reloaded, request)
+                .unwrap()
+                .facts(&selection)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .bytes,
+            4
+        );
     }
 
     #[test]
@@ -1155,11 +1290,11 @@ mod tests {
         let copy = view.clone();
         assert_eq!(copy.runtime.borrow().tab, Tab::Packets);
         assert!(Rc::ptr_eq(&view.runtime, &copy.runtime));
-        let duplicate: XcpView = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+        let duplicate: XcpView =
+            serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
         assert_eq!(duplicate.runtime.borrow().tab, Tab::Setup);
         assert!(!Rc::ptr_eq(&view.runtime, &duplicate.runtime));
     }
-
 
     #[test]
     fn legacy_monitor_settings_remain_readable() {

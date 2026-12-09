@@ -135,7 +135,7 @@ enum View {
     Canopen(CanopenPreferences),
     Stateless,
     Monitor(MonitorView),
-    Xcp(XcpView),
+    Xcp(Box<XcpView>),
     Unavailable(String),
 }
 
@@ -301,7 +301,7 @@ fn read_view(
         "builtin.xcp.monitor" => {
             let value: XcpView = decode(config)?;
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
-            Ok(View::Xcp(value))
+            Ok(View::Xcp(Box::new(value)))
         }
         _ if slot.is_some() && config.is_empty() => Ok(View::Stateless),
         _ if slot.is_some() => Err("This renderer does not support the saved configuration".into()),
