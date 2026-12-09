@@ -4,7 +4,8 @@
 //! The supervisor must apply and verify the resolved limits before activation.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Execution preference; all profiles use ordinary CPython.
@@ -68,6 +69,33 @@ pub struct RuntimeSelection {
     pub require_typed_can: bool,
     pub allow_experimental: bool,
     pub resources: ResourceBudget,
+}
+
+/// Exact compatibility inputs for a locally compiled artifact.
+///
+/// This is a key contract, not an artifact loader or a cache authorization.
+/// Store artifacts only in a trusted machine-local cache with a quota.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ArtifactCompatibility {
+    pub source_sha256: String,
+    pub runtime: RuntimeProbe,
+    pub compiler_identity: String,
+    pub target: String,
+    pub cpu_features: BTreeSet<String>,
+    pub flags: Vec<String>,
+    pub signature: String,
+    pub dependency_versions: BTreeMap<String, String>,
+}
+
+impl ArtifactCompatibility {
+    /// Compute a versioned deterministic key; every compatibility field matters.
+    pub fn key(&self) -> Result<String, serde_json::Error> {
+        let bytes = serde_json::to_vec(self)?;
+        let mut digest = Sha256::new();
+        digest.update(b"canexus-native-artifact-v1\\0");
+        digest.update(bytes);
+        Ok(format!("{:x}", digest.finalize()))
+    }
 }
 
 /// Explicitly resolved transport preference; no implicit SDK behavior change.
@@ -266,6 +294,28 @@ mod tests {
             selection.resolve(&probe, QualifiedCapabilities::default()),
             Err(RuntimeResolutionError::ExperimentalRuntime)
         );
+    }
+
+    #[test]
+    fn artifact_key_changes_with_signature_and_abi() {
+        let (_, probe) = fixture();
+        let mut artifact = ArtifactCompatibility {
+            source_sha256: "source".into(),
+            runtime: probe,
+            compiler_identity: "compiler".into(),
+            target: "target".into(),
+            cpu_features: BTreeSet::new(),
+            flags: Vec::new(),
+            signature: "i64 -> i64".into(),
+            dependency_versions: BTreeMap::new(),
+        };
+        let original = artifact.key().unwrap();
+        assert_eq!(original, artifact.key().unwrap());
+        artifact.signature = "f64 -> f64".into();
+        assert_ne!(original, artifact.key().unwrap());
+        let signature_key = artifact.key().unwrap();
+        artifact.runtime.soabi.push('t');
+        assert_ne!(signature_key, artifact.key().unwrap());
     }
 
     #[test]
