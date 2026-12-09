@@ -267,7 +267,22 @@ pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> Strin
             "configuration_version = {}",
             widget.configuration_version
         );
-        string_field(out, "configuration", &widget.configuration);
+        if widget.kind == crate::interactive_generator::WIDGET_KIND
+            && widget.configuration.contains('\n')
+        {
+            out.push_str("configuration = \"\"\"\n");
+            for (index, line) in widget.configuration.split('\n').enumerate() {
+                if index != 0 {
+                    out.push('\n');
+                }
+                let mut quoted = String::new();
+                quote(&mut quoted, line);
+                out.push_str(&quoted[1..quoted.len() - 1]);
+            }
+            out.push_str("\"\"\"\n");
+        } else {
+            string_field(out, "configuration", &widget.configuration);
+        }
     }
     for node in &page.nodes {
         out.push_str("\n[[page.nodes]]\n");
