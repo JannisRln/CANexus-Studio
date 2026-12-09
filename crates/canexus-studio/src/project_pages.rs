@@ -45,6 +45,14 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.access_audit", "Access & Audit"),
 ];
 
+fn catalog_matches(kind: &str, label: &str, query: &str) -> bool {
+    let label = label.to_ascii_lowercase();
+    let query = query.to_ascii_lowercase();
+    query
+        .split_whitespace()
+        .all(|word| kind.contains(word) || label.contains(word))
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct TraceView {
@@ -799,6 +807,7 @@ pub(crate) struct ProjectPages {
     slots: WidgetSlots,
     graph: Graph,
     name_input: String,
+    catalog_query: String,
     selected_widget: String,
     widget_title: String,
     target_page: String,
@@ -827,6 +836,7 @@ impl ProjectPages {
                 slots,
                 graph: projection.graph,
                 name_input,
+                catalog_query: String::new(),
                 selected_widget: String::new(),
                 widget_title: String::new(),
                 target_page: String::new(),
@@ -1007,19 +1017,32 @@ impl ProjectPages {
     /// The caller commits the live dock arrangement before applying a command.
     pub(crate) fn controls(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
         let mut command = None;
+        // Page tabs use a single scrolling row so many pages do not consume
+        // the engineering work area. Management remains outside the scroll.
+        egui::ScrollArea::horizontal()
+            .id_salt("workspace-page-tabs")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for page in self.model.pages() {
+                        ui.push_id(&page.id, |ui| {
+                            let active = page.id == self.model.active_page();
+                            if ui.selectable_label(active, &page.name).clicked() && !active {
+                                command = Some(WorkspaceCommand::SelectPage {
+                                    page: page.id.clone(),
+                                });
+                            }
+                        });
+                    }
+                });
+            });
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Pages");
-            for page in self.model.pages() {
-                if ui
-                    .selectable_label(page.id == self.model.active_page(), &page.name)
-                    .clicked()
-                    && page.id != self.model.active_page()
-                {
-                    command = Some(WorkspaceCommand::SelectPage {
-                        page: page.id.clone(),
-                    });
-                }
-            }
+            ui.strong(format!(
+                "{} | {} widgets",
+                active_page(&self.model).name,
+                active_page(&self.model).widgets.len()
+            ));
+            ui.separator();
             if ui
                 .add_enabled(
                     self.model.pages().len() < MAX_WORKSPACE_PAGES,
@@ -1034,13 +1057,31 @@ impl ProjectPages {
                 });
             }
             ui.menu_button("Add widget", |ui| {
+                let search_label = ui.label("Search widgets");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.catalog_query)
+                            .char_limit(128)
+                            .hint_text("Name or protocol")
+                            .desired_width(160.0),
+                    )
+                    .labelled_by(search_label.id);
+                    if ui.button("Clear search").clicked() {
+                        self.catalog_query.clear();
+                    }
+                });
                 let total: usize = self
                     .model
                     .pages()
                     .iter()
                     .map(|page| page.widgets.len())
                     .sum();
+                let mut matches = 0;
                 for &(kind, label) in CATALOG {
+                    if !catalog_matches(kind, label, &self.catalog_query) {
+                        continue;
+                    }
+                    matches += 1;
                     let page = active_page(&self.model);
                     let count = self
                         .bindings
@@ -1060,6 +1101,7 @@ impl ProjectPages {
                             available && total < MAX_WORKSPACE_WIDGETS,
                             egui::Button::new(label),
                         )
+                        .on_disabled_hover_text("Widget or workspace instance limit reached.")
                         .clicked()
                     {
                         command = Some(WorkspaceCommand::AddWidget {
@@ -1073,17 +1115,23 @@ impl ProjectPages {
                                 configuration: String::new(),
                             },
                         });
+                        self.catalog_query.clear();
                         ui.close();
                     }
+                }
+                if matches == 0 {
+                    ui.label("No matching widgets.");
                 }
             });
             ui.menu_button("Manage page", |ui| {
                 let page = active_page(&self.model);
+                let name_label = ui.label("Page name");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name_input)
                         .char_limit(128)
                         .hint_text("Page name"),
-                );
+                )
+                .labelled_by(name_label.id);
                 if ui.button("Rename page").clicked() {
                     command = Some(WorkspaceCommand::RenamePage {
                         page: page.id.clone(),
@@ -1174,11 +1222,13 @@ impl ProjectPages {
                         .find(|widget| widget.id == self.selected_widget)
                         .map_or_else(String::new, |widget| widget.title.clone());
                 }
+                let title_label = ui.label("Widget title");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.widget_title)
                         .char_limit(128)
                         .hint_text("Widget title"),
-                );
+                )
+                .labelled_by(title_label.id);
                 if ui
                     .add_enabled(
                         !self.selected_widget.is_empty(),
@@ -1261,6 +1311,49 @@ impl ProjectPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_search_matches_names_and_protocols_without_changing_widget_kinds() {
+        assert!(catalog_matches(
+            "builtin.xcp.monitor",
+            "XCP Measurement & Monitor",
+            "XCP monitor"
+        ));
+        assert!(catalog_matches(
+            "builtin.signals",
+            "Signal Explorer",
+            "explorer"
+        ));
+        assert!(catalog_matches("builtin.trace", "Trace", "  "));
+        assert!(!catalog_matches("builtin.trace", "Trace", "CANopen"));
+        assert!(!catalog_matches(
+            "builtin.xcp.monitor",
+            "XCP Measurement & Monitor",
+            "xcp trace"
+        ));
+    }
+
+    #[test]
+    fn rendering_page_controls_at_different_widths_preserves_the_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let original = pages.model().clone();
+        let context = egui::Context::default();
+        for width in [320.0, 740.0, 1280.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 420.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, |ui| {
+                assert!(pages.controls(ui).is_none());
+            });
+            output.textures_delta.clear();
+            assert_eq!(pages.model(), &original);
+        }
+    }
 
     #[test]
     fn default_workspace_has_editable_pages_and_round_trips_without_changes() {

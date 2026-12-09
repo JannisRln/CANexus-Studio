@@ -342,7 +342,7 @@ pub(crate) mod fixture {
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
         },
         trace_history::{HistoryLimits, TraceHistory},
-        trace_spill::SpillConfig,
+        trace_spill::{SpillConfig, SpillPhase},
         SourceId,
     };
     use std::{mem::size_of, path::Path, time::Duration};
@@ -432,7 +432,17 @@ pub(crate) mod fixture {
         for index in 0..batches {
             history.append(batch(index)).unwrap();
         }
-        spill.stop(Duration::from_secs(10));
+        // This fixture promises a fully drained spill, not a live snapshot.
+        // Windows CI can spend longer than ten seconds flushing segments.
+        let stats = spill.stop(Duration::from_secs(90));
+        assert!(!stats.stop_timed_out, "{stats:?}");
+        assert_eq!(stats.phase, SpillPhase::Stopped, "{stats:?}");
+        assert_eq!(stats.queued_batches, 0, "{stats:?}");
+        assert_eq!(
+            stats.written_batches,
+            batches.saturating_sub(RAM_BATCHES as u64),
+            "{stats:?}"
+        );
         (spill, history)
     }
 }

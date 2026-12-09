@@ -10,6 +10,7 @@ mod capture;
 mod channel_map_ui;
 mod dbc_library;
 mod demo_traffic;
+mod design_system;
 mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
@@ -74,6 +75,7 @@ use craft_ui::{
     },
     layout::{SplitAxis, SplitSize},
 };
+use design_system::configure_theme;
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
@@ -2852,6 +2854,10 @@ impl App {
                 self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
                 self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
                 self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
+                ui.separator();
+                self.menu_command(ui, CommandId::ShowBusStatistics, "Show Bus Statistics");
+                self.menu_command(ui, CommandId::ShowAccessAudit, "Show Access & Audit");
+                ui.separator();
                 if self.project.open_project().is_none()
                     && ui.button("Manage workspace panels").clicked()
                 {
@@ -4436,7 +4442,7 @@ impl eframe::App for App {
             .map(ResourceManager::recorder_budget);
         self.menu_bar(ui);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("CANexus Studio");
+            ui.strong("Measurement");
             ui.separator();
             let selectable = self.capture.is_none();
             let before = self.source_choice;
@@ -4510,11 +4516,27 @@ impl eframe::App for App {
             }
             ui.separator();
             let mut theme = ui.options(|options| options.theme_preference);
-            ui.selectable_value(&mut theme, egui::ThemePreference::System, "System theme");
-            ui.selectable_value(&mut theme, egui::ThemePreference::Dark, "Dark theme");
-            ui.selectable_value(&mut theme, egui::ThemePreference::Light, "Light theme");
+            ui.menu_button(
+                match theme {
+                    egui::ThemePreference::System => "Theme: System",
+                    egui::ThemePreference::Dark => "Theme: Dark",
+                    egui::ThemePreference::Light => "Theme: Light",
+                },
+                |ui| {
+                    for (value, label) in [
+                        (egui::ThemePreference::System, "System theme"),
+                        (egui::ThemePreference::Dark, "Dark theme"),
+                        (egui::ThemePreference::Light, "Light theme"),
+                    ] {
+                        if ui.selectable_value(&mut theme, value, label).clicked() {
+                            ui.close();
+                        }
+                    }
+                },
+            );
             ui.ctx().set_theme(theme);
         });
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.strong("Workspace");
             self.layout_controls(ui);
@@ -4582,7 +4604,17 @@ impl eframe::App for App {
                 Some(_) => "Capturing",
                 None => "Stopped",
             };
-            ui.strong(state);
+            match state {
+                "Capturing" => {
+                    ui.colored_label(design_system::success_color(ui.visuals()), state);
+                }
+                "Stopping" => {
+                    ui.colored_label(ui.visuals().warn_fg_color, state);
+                }
+                _ => {
+                    ui.strong(state);
+                }
+            }
             if snapshot.waiting_for_release {
                 ui.label("Waiting for previous capture memory release");
             }
@@ -4590,10 +4622,18 @@ impl eframe::App for App {
                 // A stray test variable must never silently shrink retention.
                 ui.label(cap);
             }
-            ui.label(format!(
+            let counters = format!(
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
-            ));
+            );
+            let counter_response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
+                ui.colored_label(ui.visuals().warn_fg_color, counters)
+            } else {
+                ui.label(counters)
+            };
+            counter_response.on_hover_text(
+                "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
+            );
             match &self.resource_manager {
                 Ok(manager) => {
                     let usage = manager.usage();
@@ -5009,37 +5049,6 @@ fn default_layout() -> Layout<Panel> {
         }),
         floating: Vec::new(),
     }
-}
-
-fn configure_theme(ctx: &egui::Context) {
-    let color = egui::Color32::from_rgb;
-    // Dark palette from docs/design/tokens.json.
-    let mut dark = egui::Visuals::dark();
-    dark.panel_fill = color(11, 18, 26);
-    dark.window_fill = color(16, 28, 39);
-    dark.faint_bg_color = color(21, 37, 50);
-    dark.extreme_bg_color = color(16, 28, 39);
-    dark.widgets.inactive.weak_bg_fill = color(21, 37, 50);
-    dark.widgets.hovered.weak_bg_fill = color(29, 51, 66);
-    dark.selection.bg_fill = color(29, 51, 66);
-    dark.selection.stroke.color = color(37, 211, 191);
-    ctx.set_visuals_of(egui::Theme::Dark, dark);
-
-    // Keep the entire desktop, not just dock bodies, on a readable light palette.
-    let mut light = egui::Visuals::light();
-    light.panel_fill = color(244, 247, 250);
-    light.window_fill = color(255, 255, 255);
-    light.faint_bg_color = color(235, 240, 245);
-    light.extreme_bg_color = color(255, 255, 255);
-    light.widgets.noninteractive.bg_fill = color(235, 240, 245);
-    light.widgets.noninteractive.bg_stroke.color = color(186, 199, 210);
-    light.widgets.noninteractive.fg_stroke.color = color(32, 45, 59);
-    light.widgets.inactive.weak_bg_fill = color(226, 234, 241);
-    light.widgets.inactive.fg_stroke.color = color(32, 45, 59);
-    light.widgets.hovered.weak_bg_fill = color(211, 226, 239);
-    light.selection.bg_fill = color(190, 223, 242);
-    light.selection.stroke.color = color(16, 74, 105);
-    ctx.set_visuals_of(egui::Theme::Light, light);
 }
 
 fn main() -> eframe::Result {

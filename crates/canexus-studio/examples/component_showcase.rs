@@ -1,5 +1,8 @@
 //! Standalone interactive component showcase with deterministic synthetic values.
 
+#[path = "../src/design_system.rs"]
+mod design_system;
+
 #[path = "../src/native_renderer.rs"]
 mod native_renderer;
 
@@ -37,12 +40,12 @@ impl DemoState {
         }
     }
 
-    fn color(self) -> egui::Color32 {
+    fn color(self, visuals: &egui::Visuals) -> egui::Color32 {
         match self {
-            Self::Ready => egui::Color32::from_rgb(76, 214, 161),
-            Self::Active => egui::Color32::from_rgb(37, 211, 191),
-            Self::Error => egui::Color32::from_rgb(255, 116, 136),
-            Self::Empty => egui::Color32::from_rgb(152, 175, 190),
+            Self::Ready => design_system::success_color(visuals),
+            Self::Active => visuals.hyperlink_color,
+            Self::Error => visuals.error_fg_color,
+            Self::Empty => visuals.weak_text_color(),
         }
     }
 }
@@ -168,7 +171,7 @@ impl App {
                                     }
                                 });
                             state_control.response.labelled_by(state_label.id);
-                            ui.colored_label(self.state.color(), self.state.message());
+                            ui.colored_label(self.state.color(ui.visuals()), self.state.message());
                         });
                     });
                     evidence.controls &= ui.is_rect_visible(status.response.rect);
@@ -200,7 +203,7 @@ impl App {
                                 });
                                 ui.label(format!("Applied: {} mV", self.applied_threshold_mv));
                                 if let Some(error) = &self.threshold_error {
-                                    ui.colored_label(DemoState::Error.color(), error);
+                                    ui.colored_label(DemoState::Error.color(ui.visuals()), error);
                                 }
                             });
                         evidence.threshold_editor =
@@ -307,7 +310,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "CANexus Studio | Component showcase",
         options,
-        Box::new(move |_| {
+        Box::new(move |creation| {
+            design_system::configure_theme(&creation.egui_ctx);
             Ok(Box::new(App {
                 theme: egui::ThemePreference::System,
                 state: DemoState::Active,

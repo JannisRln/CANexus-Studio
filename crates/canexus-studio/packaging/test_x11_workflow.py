@@ -1377,14 +1377,28 @@ def verify_floating_panels(app):
         check=True, timeout=5,
     )
     find(hint, "label")
-    click_at_screen_position("Light theme", "toggle button")
+    # The compact theme menu can be behind the centered command palette.
+    # Focus a real Trace input outside it and prove that focus actually moved.
+    click_at_screen_position("CAN ID", "entry")
+    poll(
+        lambda nodes: True if ("entry", "CAN ID") in focused_accessibles(nodes) else None,
+        "external Trace input did not receive focus while the palette was open",
+        process=app,
+    )
+    find(hint, "label")
     subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
     poll(
         lambda nodes: True if not any(name == hint for _, name, _ in nodes) else None,
         "Escape failed to dismiss the palette after external focus",
         process=app,
     )
+    # Theme changes are independently exercised with the palette closed.
+    click("Theme: System", "button")
+    click("Light theme", "toggle button")
+    find("Theme: Light", "button")
+    click("Theme: Light", "button")
     click("Dark theme", "toggle button")
+    find("Theme: Dark", "button")
 
     keyboard_command("Float Comparison Trace")
     poll(

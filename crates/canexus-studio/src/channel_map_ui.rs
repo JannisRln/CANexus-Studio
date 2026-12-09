@@ -494,13 +494,18 @@ impl ChannelMapUi {
             let Some(draft) = self.drafts.get_mut(&row.name) else {
                 continue;
             };
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&row.name);
-                ui.label(format!("[{}]", row.label.text()));
+            ui.push_id(&row.name, |ui| {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&row.name);
+                    let color = match row.label {
+                        StateLabel::Mapped => crate::design_system::success_color(ui.visuals()),
+                        StateLabel::Unmapped | StateLabel::Stale => ui.visuals().warn_fg_color,
+                        StateLabel::Ambiguous => ui.visuals().error_fg_color,
+                    };
+                    ui.colored_label(color, row.label.text());
+                });
                 ui.label(&row.detail);
-            });
-            ui.horizontal_wrapped(|ui| {
                 if row.declared {
                     let requires_fd =
                         project
@@ -510,43 +515,49 @@ impl ChannelMapUi {
                             .is_some_and(|definition| {
                                 definition.kind == canexus_project::ChannelKind::CanFd
                             });
-                    ui.add_enabled_ui(editable && !devices.is_empty(), |ui| {
-                        vector_picker(ui, &row.name, draft, devices, requires_fd);
+                    ui.add_enabled_ui(editable, |ui| {
+                        ui.add_enabled_ui(!devices.is_empty(), |ui| {
+                            vector_picker(ui, &row.name, draft, devices, requires_fd);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            backend_combo(ui, &row.name, &mut draft.backend);
+                            let device_label = ui.label("Device id");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.device)
+                                    .desired_width(110.0)
+                                    .hint_text("device id"),
+                            )
+                            .labelled_by(device_label.id);
+                            let channel_label = ui.label("Channel (optional)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.channel)
+                                    .desired_width(80.0)
+                                    .hint_text("channel"),
+                            )
+                            .labelled_by(channel_label.id);
+                        });
                     });
-                    backend_combo(ui, &row.name, &mut draft.backend);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.device)
-                            .desired_width(110.0)
-                            .hint_text("device id"),
-                    )
-                    .on_hover_text(format!("Device id for logical channel {}", row.name));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.channel)
-                            .desired_width(80.0)
-                            .hint_text("channel"),
-                    )
-                    .on_hover_text(format!(
-                        "Optional channel on the device for logical channel {}",
-                        row.name
-                    ));
-                    if ui
-                        .add_enabled(editable, egui::Button::new("Save mapping"))
-                        .on_hover_text(format!("Save the mapping of {}", row.name))
-                        .clicked()
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if row.declared
+                        && ui
+                            .add_enabled(editable, egui::Button::new("Save mapping"))
+                            .on_hover_text(format!("Save the mapping of {}", row.name))
+                            .clicked()
                     {
                         save = Some(row.name.clone());
                     }
-                }
-                if ui
-                    .add_enabled(
-                        editable && row.selector.is_some(),
-                        egui::Button::new("Remove mapping"),
-                    )
-                    .on_hover_text(format!("Remove the mapping of {}", row.name))
-                    .clicked()
-                {
-                    remove = Some(row.name.clone());
-                }
+                    if ui
+                        .add_enabled(
+                            editable && row.selector.is_some(),
+                            egui::Button::new("Remove mapping"),
+                        )
+                        .on_hover_text(format!("Remove the mapping of {}", row.name))
+                        .clicked()
+                    {
+                        remove = Some(row.name.clone());
+                    }
+                });
             });
         }
         if let Some(name) = save {
@@ -602,6 +613,7 @@ fn vector_picker(
 }
 
 fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
+    let label = ui.label("Backend");
     egui::ComboBox::from_id_salt(("channel-map-backend", channel))
         .selected_text(backend.as_str())
         .show_ui(ui, |ui| {
@@ -614,6 +626,7 @@ fn backend_combo(ui: &mut egui::Ui, channel: &str, backend: &mut String) {
             }
         })
         .response
+        .labelled_by(label.id)
         .on_hover_text(format!("Backend for logical channel {channel}"));
 }
 

@@ -171,7 +171,12 @@ function Wait-ForApplicationElement {
     while ([DateTime]::UtcNow -lt $deadline) {
         $window = Get-ApplicationWindow -Process $Process
         if ($null -ne $window) {
-            $element = Find-WindowElement -Window $window -Name $Name -ControlType $ControlType
+            if ($PSBoundParameters.ContainsKey('ControlType')) {
+                $element = Find-WindowElement -Window $window -Name $Name -ControlType $ControlType
+            }
+            else {
+                $element = Find-WindowElement -Window $window -Name $Name
+            }
             if ($null -ne $element) {
                 return $element
             }
@@ -1807,11 +1812,20 @@ public static class CanexusKeyboardNative {
         throw "The CAN ID input is present but disabled."
     }
 
-    foreach ($themeName in @('System theme', 'Dark theme', 'Light theme')) {
-        [void] (Wait-ForWindowElement -Window $window -Name $themeName -TimeoutSeconds $TimeoutSeconds)
+    # Verify the compact menu and every preference through native UI Automation.
+    $currentTheme = 'System'
+    foreach ($nextTheme in @('Dark', 'Light', 'System', 'Dark')) {
+        $themeMenu = Wait-ForApplicationElement -Process $application -Name "Theme: $currentTheme" -TimeoutSeconds $TimeoutSeconds
+        Invoke-WindowElement -Element $themeMenu -Name "Theme: $currentTheme"
+        foreach ($themeName in @('System theme', 'Dark theme', 'Light theme')) {
+            [void] (Wait-ForApplicationElement -Process $application -Name $themeName -TimeoutSeconds $TimeoutSeconds)
+        }
+        $choice = Wait-ForApplicationElement -Process $application -Name "$nextTheme theme" -TimeoutSeconds $TimeoutSeconds
+        Invoke-WindowElement -Element $choice -Name "$nextTheme theme"
+        [void] (Wait-ForApplicationElement -Process $application -Name "Theme: $nextTheme" -TimeoutSeconds $TimeoutSeconds)
+        $currentTheme = $nextTheme
     }
-    $darkTheme = Wait-ForWindowElement -Window $window -Name 'Dark theme' -TimeoutSeconds $TimeoutSeconds
-    Invoke-WindowElement -Element $darkTheme -Name 'Dark theme'
+    $window = Get-ApplicationWindow -Process $application
 
     $panels = Wait-ForWindowElement -Window $window -Name 'Workspace panels' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
