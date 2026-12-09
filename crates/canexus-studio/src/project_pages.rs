@@ -15,6 +15,10 @@ use craft_ui::{
     layout::{SplitAxis, SplitSize},
 };
 use eframe::egui;
+
+#[path = "page_windows.rs"]
+mod page_windows;
+pub(crate) use page_windows::{PageWindow, WindowCommand, WindowPlacement, WindowTarget};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -576,6 +580,95 @@ struct Projection {
     graph: Graph,
 }
 
+pub(crate) struct DetachedPage {
+    pub(crate) window: PageWindow,
+    pub(crate) layout: Layout<Panel>,
+    pub(crate) bindings: Vec<Binding>,
+    pub(crate) canopen: crate::canopen_panel::CanopenPanel,
+    pub(crate) inspector_source: Panel,
+    pub(crate) maximized: Option<Panel>,
+    pub(crate) initial_size: Option<[u32; 2]>,
+    pub(crate) initial_position: Option<[i32; 2]>,
+    graph: Graph,
+    views: Views,
+}
+
+fn empty_projection() -> Projection {
+    Projection {
+        layout: Layout { root: None, floating: Vec::new() },
+        bindings: Vec::new(),
+        views: Views::default(),
+        graph: Graph { root: None, nodes: Vec::new(), floating: Vec::new() },
+    }
+}
+
+fn root_projection(
+    model: &WorkspaceDefinition,
+    directory: &Path,
+    slots: &mut WidgetSlots,
+) -> Result<Projection, String> {
+    if WindowPlacement::root_has_pages(model) {
+        project(active_page(model), directory, slots)
+    } else {
+        Ok(empty_projection())
+    }
+}
+
+fn build_detached(
+    model: &WorkspaceDefinition,
+    windows: &WindowPlacement,
+    directory: &Path,
+    slots: &mut WidgetSlots,
+    previous: &mut Vec<DetachedPage>,
+) -> Result<Vec<DetachedPage>, String> {
+    // All projections must succeed before retiring any live window.
+    let projections = windows.groups().iter().map(|window| {
+        let page = model.pages().iter().find(|page| page.id == window.active)
+            .ok_or("Detached window has no active page")?;
+        Ok::<_, String>((window.clone(), project(page, directory, slots)?))
+    }).collect::<Result<Vec<_>, _>>()?;
+    Ok(projections.into_iter().map(|(window, projection)| {
+        let inspector = projection.views.extras.first().map_or(Panel::Trace, |(panel, _)| *panel);
+        let mut detached = previous.iter().position(|old| old.window.id == window.id)
+            .map(|index| previous.remove(index))
+            .unwrap_or_else(|| DetachedPage {
+                initial_size: window.size,
+                initial_position: window.position,
+                window: window.clone(),
+                layout: Layout { root: None, floating: Vec::new() },
+                bindings: Vec::new(),
+                graph: projection.graph.clone(),
+                views: Views::default(),
+                canopen: Default::default(),
+                inspector_source: inspector,
+                maximized: None,
+            });
+        if detached.window.active != window.active || detached.bindings.is_empty() {
+            detached.canopen.restore_view_preferences(projection.views.canopen.clone());
+            detached.inspector_source = inspector;
+            detached.maximized = None;
+        }
+        detached.window = window;
+        detached.layout = projection.layout;
+        detached.bindings = projection.bindings;
+        detached.graph = projection.graph;
+        detached.views = projection.views;
+        if !detached.layout.contains(&detached.inspector_source) {
+            detached.inspector_source = inspector;
+        }
+        detached.maximized = detached.maximized.filter(|panel| detached.layout.contains(panel));
+        detached
+    }).collect())
+}
+
+fn combined_views(mut root: Views, detached: &[DetachedPage]) -> Views {
+    for window in detached {
+        root.extras.extend(window.views.extras.iter().cloned());
+        root.graphics.extend(window.views.graphics.iter().cloned());
+    }
+    root
+}
+
 fn project(
     page: &WorkspacePage,
     directory: &Path,
@@ -934,6 +1027,95 @@ pub(crate) struct ProjectPages {
     remove_confirmed: bool,
     widget_transfer_open: bool,
     maximized: Option<Panel>,
+    windows: WindowPlacement,
+    pub(crate) detached: Vec<DetachedPage>,
+}
+
+fn capture_projection(
+    old_page: &WorkspacePage,
+    old_bindings: &[Binding],
+    old_graph: &Graph,
+    layout: &Layout<Panel>,
+    views: &Views,
+    directory: &Path,
+) -> Result<(WorkspacePage, Vec<Binding>, Graph), String> {
+    let mut bindings = old_bindings.to_vec();
+    bindings.retain(|binding| layout.contains(&binding.panel));
+    // Preserve the model's instance order; append newly opened legacy widgets.
+    for panel in layout.panels().into_iter().copied() {
+        if bindings.iter().any(|binding| binding.panel == panel) {
+            continue;
+        }
+        let kind = static_kind(panel).ok_or("Missing dynamic widget instance")?;
+        let id = fresh_id()?;
+        let instance = WidgetInstance {
+            id,
+            kind: kind.into(),
+            title: panel_label(&panel).into(),
+            configuration_version: 1,
+            configuration: String::new(),
+        };
+        let view = read_view(&instance, directory, Some(panel))?;
+        let baseline = encode_view(&view, directory)?;
+        bindings.push(Binding {
+            panel,
+            instance,
+            view,
+            baseline,
+        });
+    }
+    for binding in &mut bindings {
+        match binding.panel {
+            Panel::Trace => binding.view = View::Trace(Box::new(views.primary.clone())),
+            Panel::ComparisonTrace => {
+                binding.view = View::Trace(Box::new(views.comparison.clone()))
+            }
+            Panel::Plot => binding.view = View::Plot(views.plot.clone()),
+            Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
+            Panel::ProjectWidget(_)
+                if matches!(binding.view, View::Plot(_) | View::Numeric(_)) =>
+            {
+                if let Some((_, settings)) = views
+                    .graphics
+                    .iter()
+                    .find(|(panel, _)| *panel == binding.panel)
+                {
+                    binding.view = if matches!(binding.view, View::Numeric(_)) {
+                        View::Numeric(settings.clone())
+                    } else {
+                        View::Plot(settings.clone())
+                    };
+                }
+            }
+            Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
+                if let Some((_, settings)) = views
+                    .extras
+                    .iter()
+                    .find(|(panel, _)| *panel == binding.panel)
+                {
+                    binding.view = View::Trace(Box::new(settings.clone()));
+                }
+            }
+            _ => {}
+        }
+        let encoded = encode_view(&binding.view, directory)?;
+        if encoded != binding.baseline {
+            binding.instance.configuration.clone_from(&encoded);
+            binding.baseline = encoded;
+        }
+    }
+    let graph = graph(layout, &bindings)?;
+    let mut page = old_page.clone();
+    page.widgets = bindings
+        .iter()
+        .map(|binding| binding.instance.clone())
+        .collect();
+    if &graph != old_graph {
+        page.root.clone_from(&graph.root);
+        page.nodes.clone_from(&graph.nodes);
+        page.floating_groups.clone_from(&graph.floating);
+    }
+    Ok((page, bindings, graph))
 }
 
 impl ProjectPages {
@@ -941,13 +1123,24 @@ impl ProjectPages {
         model: Option<WorkspaceDefinition>,
         directory: PathBuf,
     ) -> Result<(Self, Layout<Panel>, Views), String> {
+        Self::open_with_windows(model, directory, WindowPlacement::default())
+    }
+
+    pub(crate) fn open_with_windows(
+        model: Option<WorkspaceDefinition>,
+        directory: PathBuf,
+        mut windows: WindowPlacement,
+    ) -> Result<(Self, Layout<Panel>, Views), String> {
         let unconfigured = model.is_none();
-        let model = match model {
+        let mut model = match model {
             Some(model) => model,
             None => unconfigured_workspace()?,
         };
+        windows.reconcile(&mut model)?;
         let mut slots = WidgetSlots::default();
-        let projection = project(active_page(&model), &directory, &mut slots)?;
+        let projection = root_projection(&model, &directory, &mut slots)?;
+        let detached = build_detached(&model, &windows, &directory, &mut slots, &mut Vec::new())?;
+        let views = combined_views(projection.views, &detached);
         let name_input = active_page(&model).name.clone();
         let file_name_input = active_page(&model).id.clone();
         Ok((
@@ -969,9 +1162,11 @@ impl ProjectPages {
                 remove_confirmed: false,
                 widget_transfer_open: false,
                 maximized: None,
+                windows,
+                detached,
             },
             projection.layout,
-            projection.views,
+            views,
         ))
     }
 
@@ -984,6 +1179,37 @@ impl ProjectPages {
     }
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
         &self.model
+    }
+
+    pub(crate) fn windows(&self) -> &WindowPlacement {
+        &self.windows
+    }
+
+    pub(crate) fn observe_window(
+        &mut self,
+        id: u64,
+        size: [u32; 2],
+        position: Option<[i32; 2]>,
+    ) {
+        self.windows.observe(id, size, position);
+    }
+
+    pub(crate) fn has_root_pages(&self) -> bool {
+        self.has_pages() && WindowPlacement::root_has_pages(&self.model)
+    }
+
+    pub(crate) fn contains_visible_panel(&self, root: &Layout<Panel>, panel: Panel) -> bool {
+        root.contains(&panel) || self.detached.iter().any(|page| page.layout.contains(&panel))
+    }
+
+    pub(crate) fn detached_trace_visible(&self, panel: Panel) -> bool {
+        self.detached.iter().any(|page| {
+            let visible = |target| page.maximized.map_or_else(
+                || crate::trace_panel_visible(&page.layout, target),
+                |maximized| maximized == target,
+            );
+            visible(panel) || (page.inspector_source == panel && visible(Panel::Inspector))
+        })
     }
 
     /// Maximization never changes the portable docking graph.
@@ -1011,6 +1237,7 @@ impl ProjectPages {
     pub(crate) fn graphics_panels(&self) -> impl Iterator<Item = (Panel, String, bool)> + '_ {
         self.bindings
             .iter()
+            .chain(self.detached.iter().flat_map(|page| &page.bindings))
             .filter(|binding| matches!(binding.view, View::Plot(_) | View::Numeric(_)))
             .map(|binding| {
                 (
@@ -1043,98 +1270,49 @@ impl ProjectPages {
                 Err("Create a project page before adding widgets".into())
             };
         }
-        let old_page = active_page(&self.model);
-        let mut bindings = self.bindings.clone();
-        bindings.retain(|binding| layout.contains(&binding.panel));
-        // Preserve the model's instance order; append newly opened legacy widgets.
-        for panel in layout.panels().into_iter().copied() {
-            if bindings.iter().any(|binding| binding.panel == panel) {
-                continue;
-            }
-            let kind = static_kind(panel).ok_or("Missing dynamic widget instance")?;
-            let id = fresh_id()?;
-            let instance = WidgetInstance {
-                id,
-                kind: kind.into(),
-                title: panel_label(&panel).into(),
-                configuration_version: 1,
-                configuration: String::new(),
-            };
-            let view = read_view(&instance, &self.directory, Some(panel))?;
-            let baseline = encode_view(&view, &self.directory)?;
-            bindings.push(Binding {
-                panel,
-                instance,
-                view,
-                baseline,
-            });
-        }
-        for binding in &mut bindings {
-            match binding.panel {
-                Panel::Trace => binding.view = View::Trace(Box::new(views.primary.clone())),
-                Panel::ComparisonTrace => {
-                    binding.view = View::Trace(Box::new(views.comparison.clone()))
-                }
-                Panel::Plot => binding.view = View::Plot(views.plot.clone()),
-                Panel::Canopen => binding.view = View::Canopen(views.canopen.clone()),
-                Panel::ProjectWidget(_)
-                    if matches!(binding.view, View::Plot(_) | View::Numeric(_)) =>
-                {
-                    if let Some((_, settings)) = views
-                        .graphics
-                        .iter()
-                        .find(|(panel, _)| *panel == binding.panel)
-                    {
-                        binding.view = if matches!(binding.view, View::Numeric(_)) {
-                            View::Numeric(settings.clone())
-                        } else {
-                            View::Plot(settings.clone())
-                        };
-                    }
-                }
-                Panel::ProjectWidget(_) if matches!(binding.view, View::Trace(_)) => {
-                    if let Some((_, settings)) = views
-                        .extras
-                        .iter()
-                        .find(|(panel, _)| *panel == binding.panel)
-                    {
-                        binding.view = View::Trace(Box::new(settings.clone()));
-                    }
-                }
-                _ => {}
-            }
-            let encoded = encode_view(&binding.view, &self.directory)?;
-            if encoded != binding.baseline {
-                binding.instance.configuration.clone_from(&encoded);
-                binding.baseline = encoded;
-            }
-        }
-        let graph = graph(layout, &bindings)?;
-        let mut page = old_page.clone();
-        page.widgets = bindings
-            .iter()
-            .map(|binding| binding.instance.clone())
-            .collect();
-        if graph != self.graph {
-            page.root.clone_from(&graph.root);
-            page.nodes.clone_from(&graph.nodes);
-            page.floating_groups.clone_from(&graph.floating);
-        }
         let (active, mut pages) = self.model.clone().into_parts();
-        let index = pages
-            .iter()
-            .position(|page| page.id == active)
-            .expect("validated active page");
-        pages[index] = page;
-        let model = self
-            .model
-            .replace_layout(active, pages)
-            .map_err(|e| e.to_string())?;
+        let root = if self.has_root_pages() {
+            let captured = capture_projection(
+                active_page(&self.model),
+                &self.bindings,
+                &self.graph,
+                layout,
+                views,
+                &self.directory,
+            )?;
+            let index = pages.iter().position(|page| page.id == active).expect("active page");
+            pages[index] = captured.0.clone();
+            Some((captured.1, captured.2))
+        } else {
+            if layout.root.is_some() || !layout.floating.is_empty() {
+                return Err("No page belongs to the main window".into());
+            }
+            None
+        };
+        let mut secondary = Vec::new();
+        for window in &self.detached {
+            let page = pages.iter_mut().find(|page| page.id == window.window.active)
+                .ok_or("Detached page disappeared")?;
+            let mut view = views.clone();
+            view.canopen = window.canopen.view_preferences();
+            let (updated, bindings, graph) = capture_projection(
+                page, &window.bindings, &window.graph, &window.layout, &view, &self.directory,
+            )?;
+            *page = updated;
+            secondary.push((bindings, graph));
+        }
+        let model = self.model.replace_layout(active, pages).map_err(|error| error.to_string())?;
         self.slots.retain(&model);
         self.model = model;
         self.maximized = self.maximized.filter(|panel| layout.contains(panel));
-        self.bindings = bindings;
-        self.graph = graph;
+        if let Some((bindings, graph)) = root {
+            self.bindings = bindings;
+            self.graph = graph;
+        }
+        for (window, (bindings, graph)) in self.detached.iter_mut().zip(secondary) {
+            window.bindings = bindings;
+            window.graph = graph;
+        }
         Ok(())
     }
 
@@ -1153,14 +1331,40 @@ impl ProjectPages {
             model.apply(command).map_err(|error| error.to_string())?;
             model
         };
+        self.install_model(model, self.windows.clone(), false)
+    }
+
+    pub(crate) fn apply_window(
+        &mut self,
+        command: WindowCommand,
+    ) -> Result<(Layout<Panel>, Views), String> {
+        if self.unconfigured {
+            return Err("Create a project page first".into());
+        }
+        let mut windows = self.windows.clone();
+        let mut model = self.model.clone();
+        windows.apply(&mut model, command)?;
+        self.install_model(model, windows, false)
+    }
+
+    fn install_model(
+        &mut self,
+        mut model: WorkspaceDefinition,
+        mut windows: WindowPlacement,
+        unconfigured: bool,
+    ) -> Result<(Layout<Panel>, Views), String> {
+        windows.reconcile(&mut model)?;
         let mut slots = self.slots.clone();
-        let projection = project(active_page(&model), &self.directory, &mut slots)?;
+        let projection = root_projection(&model, &self.directory, &mut slots)?;
+        let detached = build_detached(&model, &windows, &self.directory, &mut slots, &mut self.detached)?;
+        let views = combined_views(projection.views, &detached);
         slots.retain(&model);
         self.slots = slots;
-        // Switching or editing pages restores the normal dock presentation.
         self.maximized = None;
+        self.windows = windows;
+        self.detached = detached;
         self.model = model;
-        self.unconfigured = false;
+        self.unconfigured = unconfigured;
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
@@ -1168,7 +1372,7 @@ impl ProjectPages {
             .clone_from(&active_page(&self.model).id);
         self.remove_confirmed = false;
         self.widget_title.clear();
-        Ok((projection.layout, projection.views))
+        Ok((projection.layout, views))
     }
 
     pub(crate) fn restore_saved(
@@ -1180,21 +1384,7 @@ impl ProjectPages {
             Some(model) => model,
             None => unconfigured_workspace()?,
         };
-        let mut slots = self.slots.clone();
-        let projection = project(active_page(&model), &self.directory, &mut slots)?;
-        slots.retain(&model);
-        self.slots = slots;
-        self.maximized = None;
-        self.model = model;
-        self.unconfigured = unconfigured;
-        self.bindings = projection.bindings;
-        self.graph = projection.graph;
-        self.name_input.clone_from(&active_page(&self.model).name);
-        self.file_name_input
-            .clone_from(&active_page(&self.model).id);
-        self.remove_confirmed = false;
-        self.widget_title.clear();
-        Ok((projection.layout, projection.views))
+        self.install_model(model, self.windows.clone(), unconfigured)
     }
 
     /// The caller commits the live dock arrangement before applying a command.
