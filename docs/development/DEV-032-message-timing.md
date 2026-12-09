@@ -22,6 +22,14 @@ A session-owned analysis consumer constructs a fixed set of message keys from th
 
 No per-frame allocation or payload copy; storage scales with configured keys, not received identifiers or measurement length. Counters saturate; numeric period statistics are floating-point approximations of source-local tick differences. Prior valid periods survive gap fences, but no period bridges them. This is observation timing, not proof of missing physical transmissions or clock synchronization. No automatic discovery, histograms, missed-message estimation, or bus-load changes in this increment.
 
+## Offline command
+
+```sh
+canexus-cli message-timing capture.asc 0 0 123 standard rx classic 10 15
+```
+
+This selects source 0, logical channel 0, standard ID 0x123, RX classic data frames, nominal period 10 ms and timeout 15 ms. The existing streaming readers support ASC, BLF, MDF4 and PCAPNG files. Output gives observation count, valid-period statistics, skipped items, discontinuities and timeout status at the last observed frame on the selected route (not wall clock or file end). No matching frame, skipped input or discontinuity returns nonzero. Reader-visible skipped items fence the monitor; unknown upstream losses cannot be inferred. Three process fixtures cover known timings, skipped input and invalid/missing identity. No input modification or hardware access.
+
 ## Remaining product gates
 
 - Consumer binding to live and replay data, including loss and generation fencing.
