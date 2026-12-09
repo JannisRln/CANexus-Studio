@@ -436,6 +436,27 @@ impl Runtime {
         })
     }
 
+    /// Replaces the complete active signal set atomically for future slots.
+    /// A failed encoding leaves both the previous values and frame unchanged.
+    pub(crate) fn replace_signals(
+        &mut self,
+        values: Vec<(String, f64)>,
+    ) -> Option<Result<(), TxError>> {
+        let Self::Periodic(p) = self else { return None };
+        let signal = p.signal.as_mut()?;
+        let previous = std::mem::replace(&mut signal.values, values);
+        Some(match signal.encode() {
+            Ok(frame) => {
+                p.frame = frame;
+                Ok(())
+            }
+            Err(error) => {
+                signal.values = previous;
+                Err(error)
+            }
+        })
+    }
+
     pub(crate) fn channels(&self) -> Vec<ChannelId> {
         match self {
             Self::Periodic(p) => vec![p.channel],

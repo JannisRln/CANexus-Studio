@@ -430,6 +430,37 @@ impl TxScheduler {
         result
     }
 
+    /// Atomically replaces a signal-driven job's complete active signal set.
+    ///
+    /// The next slot requested by the scheduler uses the new encoded frame.
+    /// Already requested frames are unchanged. Job identity, phase, remaining
+    /// repetitions and counters are preserved. Failed encoding keeps the last
+    /// valid signal values and payload.
+    pub fn replace_signals(
+        &mut self,
+        job: JobId,
+        values: Vec<(String, f64)>,
+    ) -> Result<(), TxError> {
+        let result = match self.jobs.get_mut(&job) {
+            None => Err(TxError::UnknownJob(job)),
+            Some(entry) => entry
+                .runtime
+                .replace_signals(values)
+                .unwrap_or(Err(TxError::NotSignalDriven(job))),
+        };
+        if let Err(error) = &result {
+            self.emit(
+                TxTimestampKind::Report,
+                self.now,
+                TxEventKind::Rejected {
+                    job: Some(job),
+                    error: error.clone(),
+                },
+            );
+        }
+        result
+    }
+
     /// Stops one job.
     pub fn stop(&mut self, job: JobId) -> Result<(), TxError> {
         if self.jobs.remove(&job).is_none() {
