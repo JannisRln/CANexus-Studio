@@ -22,6 +22,7 @@ use crate::{
     capture::Snapshot,
     panel_label,
     plot::PlotPreferences,
+    plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
     trace_controls::TracePreferences,
     trace_projection::TraceMode,
     workspace_layout::{self, TraceColumns},
@@ -144,6 +145,7 @@ enum View {
     Stateless,
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
+    Native(NativeWidget),
     Unavailable(String),
 }
 
@@ -171,12 +173,14 @@ impl Binding {
         canopen: &crate::canopen_live::Snapshot,
         active: bool,
         project: &crate::project_ui::ProjectUi,
+        plugins: &mut PluginUi,
     ) {
         match &mut self.view {
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
             }
             View::Xcp(view) => view.show(ui, snapshot, project),
+            View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {
                 ui.heading(&self.instance.title);
                 ui.label(reason.as_str());
@@ -289,6 +293,14 @@ fn read_view(
     }
     let config = &instance.configuration;
     match instance.kind.as_str() {
+        NATIVE_WIDGET_KIND => {
+            let binding: NativeWidget =
+                serde_json::from_str(config).map_err(|error| error.to_string())?;
+            if !binding.valid() {
+                return Err("Invalid native plugin widget reference".into());
+            }
+            Ok(View::Native(binding))
+        }
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             for group in &mut value.preferences.groups.groups {
@@ -360,6 +372,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
+        View::Native(value) => encode(value),
         View::Stateless | View::Unavailable(_) => Ok(String::new()),
     }
 }
@@ -415,6 +428,7 @@ fn projected_binding(
         View::Unavailable(_)
         | View::Monitor(_)
         | View::Xcp(_)
+        | View::Native(_)
         | View::Trace(_)
         | View::Plot(_)
         | View::Numeric(_) => slots.panel(&instance.id)?,
@@ -1064,7 +1078,11 @@ impl ProjectPages {
     }
 
     /// The caller commits the live dock arrangement before applying a command.
-    pub(crate) fn controls(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
+    pub(crate) fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        native: &[NativeWidgetType],
+    ) -> Option<WorkspaceCommand> {
         let mut command = None;
         // Page tabs use a single scrolling row so many pages do not consume
         // the engineering work area. Management remains outside the scroll.
@@ -1214,6 +1232,46 @@ impl ProjectPages {
                                 title: label.into(),
                                 configuration_version: 1,
                                 configuration: String::new(),
+                            },
+                        });
+                        self.catalog_query.clear();
+                        ui.close();
+                    }
+                }
+                for widget in native {
+                    if !catalog_matches(&widget.binding.plugin, &widget.title, &self.catalog_query) {
+                        continue;
+                    }
+                    matches += 1;
+                    if ui
+                        .add_enabled(total < MAX_WORKSPACE_WIDGETS, egui::Button::new(&widget.title))
+                        .on_hover_text(&widget.binding.plugin)
+                        .clicked()
+                    {
+                        let id = match fresh_id() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
+                        let configuration = match encode(&widget.binding) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
+                        let page = active_page(&self.model);
+                        command = Some(WorkspaceCommand::AddWidget {
+                            page: page.id.clone(),
+                            tabs: target_tabs(page),
+                            widget: WidgetInstance {
+                                id,
+                                kind: NATIVE_WIDGET_KIND.into(),
+                                title: widget.title.clone(),
+                                configuration_version: 1,
+                                configuration,
                             },
                         });
                         self.catalog_query.clear();
@@ -1487,7 +1545,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = context.run_ui(input, |ui| {
-                assert!(pages.controls(ui).is_none());
+                assert!(pages.controls(ui, &[]).is_none());
             });
             output.textures_delta.clear();
             assert_eq!(pages.model(), &original);
