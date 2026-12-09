@@ -342,7 +342,10 @@ impl ActivePanel {
                     let before = previous.and_then(|old| {
                         old.views.iter().find(|view| view.saved.id() == id.as_str())
                     });
-                    let after = snapshot.views.iter().find(|view| view.saved.id() == id.as_str());
+                    let after = snapshot
+                        .views
+                        .iter()
+                        .find(|view| view.saved.id() == id.as_str());
                     matches!(
                         (before.map(|view| view.status), after.map(|view| view.status)),
                         (Some(Status::Bound(a)), Some(Status::Bound(b))) if a == b
@@ -843,7 +846,8 @@ impl PluginUi {
         match unsafe { Session::start_bound(move || prepare(project, config, pin), None, binding) }
         {
             Ok(session) => {
-                self.active.insert(id.clone(), ActivePanel::new(session, live));
+                self.active
+                    .insert(id.clone(), ActivePanel::new(session, live));
                 self.provider_messages.remove(&id);
                 self.message = None;
             }
@@ -981,7 +985,9 @@ impl PluginUi {
                         ui.label(format!("Manifest SHA-256: {}", pin.manifest_sha256()));
                         if ui
                             .add_enabled(
-                                row.activatable && self.consent && !self.active.contains_key(&row.id),
+                                row.activatable
+                                    && self.consent
+                                    && !self.active.contains_key(&row.id),
                                 egui::Button::new("Activate"),
                             )
                             .clicked()
@@ -1184,9 +1190,11 @@ mod tests {
             serde_json::to_vec(&other_manifest).unwrap(),
         )
         .unwrap();
-        let other_pin =
-            Pin::candidate(&plugin_package::inspect_package(&other_package).unwrap(), target)
-                .unwrap();
+        let other_pin = Pin::candidate(
+            &plugin_package::inspect_package(&other_package).unwrap(),
+            target,
+        )
+        .unwrap();
         let mut store = Store::default();
         store.approve(pin.clone()).unwrap();
         store.approve(other_pin.clone()).unwrap();
@@ -1225,8 +1233,12 @@ mod tests {
             None,
         );
         wait(&mut manager, &ctx);
-        let Status::Bound(token) =
-            manager.active["example.echo"].snapshot.as_ref().unwrap().views[0].status
+        let Status::Bound(token) = manager.active["example.echo"]
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .views[0]
+            .status
         else {
             panic!("panel was not bound");
         };
@@ -1239,7 +1251,11 @@ mod tests {
         );
         wait(&mut manager, &ctx);
         assert_eq!(
-            manager.active["example.echo"].last_reply.as_ref().unwrap().2,
+            manager.active["example.echo"]
+                .last_reply
+                .as_ref()
+                .unwrap()
+                .2,
             "[03]"
         );
 
@@ -1302,7 +1318,11 @@ mod tests {
         );
         wait(&mut manager, &ctx);
         assert_eq!(
-            manager.active["example.other"].last_reply.as_ref().unwrap().2,
+            manager.active["example.other"]
+                .last_reply
+                .as_ref()
+                .unwrap()
+                .2,
             "0"
         );
         assert!(manager.active["example.echo"].last_reply.is_none());
@@ -1356,7 +1376,9 @@ mod tests {
             manager.active["example.echo"].dock_replies[&first]["value"],
             "3"
         );
-        assert!(!manager.active["example.echo"].dock_replies.contains_key(&second));
+        assert!(!manager.active["example.echo"]
+            .dock_replies
+            .contains_key(&second));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             manager.render_docked(ui, "widget-a", &binding);
             manager.render_docked(ui, "widget-b", &binding);
@@ -1393,9 +1415,16 @@ mod tests {
         .unwrap();
         manager.prune_docked(&model);
         wait(&mut manager, &ctx);
-        assert!(!manager.active["example.echo"].dock_replies.contains_key(&first));
+        assert!(!manager.active["example.echo"]
+            .dock_replies
+            .contains_key(&first));
         assert_eq!(
-            manager.active["example.echo"].snapshot.as_ref().unwrap().views.len(),
+            manager.active["example.echo"]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .views
+                .len(),
             2
         );
         assert_eq!(token_for(&manager, &second), second_token);
@@ -1437,7 +1466,9 @@ mod tests {
         );
         wait(&mut manager, &ctx);
         assert!(manager.active["example.echo"].message.is_none());
-        assert!(manager.active["example.echo"].dock_errors.contains_key(&second));
+        assert!(manager.active["example.echo"]
+            .dock_errors
+            .contains_key(&second));
         assert!(manager.active["example.other"].dock_errors.is_empty());
         manager.active.get_mut("example.echo").unwrap().submit(
             Operation::Invoke {
@@ -1451,7 +1482,9 @@ mod tests {
             manager.active["example.echo"].dock_replies[&second]["value"],
             "0"
         );
-        assert!(!manager.active["example.echo"].dock_errors.contains_key(&second));
+        assert!(!manager.active["example.echo"]
+            .dock_errors
+            .contains_key(&second));
         manager
             .active
             .get_mut("example.echo")
