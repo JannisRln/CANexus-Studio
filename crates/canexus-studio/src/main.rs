@@ -5233,10 +5233,15 @@ impl eframe::App for App {
                 ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
                 Vec::new()
             } else {
-                DockArea::new(dock_id)
-                    .native_windows(project_page.is_none())
-                    .monitors(monitor_update.monitors.clone())
-                    .show_content(ui, rendered_layout, &style, &mut panels)
+                // Project widgets stay inside their Page. Standalone docking
+                // retains Craft's platform default, including Wayland fallback.
+                let area = DockArea::new(dock_id).monitors(monitor_update.monitors.clone());
+                let area = if project_page.is_some() {
+                    area.native_windows(false)
+                } else {
+                    area
+                };
+                area.show_content(ui, rendered_layout, &style, &mut panels)
                     .actions
             }
         };
