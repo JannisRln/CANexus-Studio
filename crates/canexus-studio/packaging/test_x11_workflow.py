@@ -336,8 +336,8 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
                     continue
             return node
 
-    # Both Trace views have the same Active filters button. Focus the anchor
-    # in the requested pane, not whichever happens to be enumerated first.
+    # Toolbar and settings actions can occur in multiple Trace views. Focus
+    # the anchor in the requested pane, not whichever is enumerated first.
     anchor = poll(matching_anchor, f"Tab anchor {anchor_name!r} missing in {panel or 'view'}")
     assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
     poll(lambda nodes: True if (
@@ -1160,7 +1160,12 @@ def verify_trace_live():
     print("Passed scroll-away pause, unseen count and Jump to Live", flush=True)
 
     # --- Keyboard sort pauses only the sorted view; Jump to Live resumes it. ---
-    tab_to_accessible("Active filters: 0", "Sequence ↑", panel="primary")
+    # The filter editor starts closed. Use the always-present toolbar action
+    # as a Tab anchor, rather than opening settings just to reach the table.
+    find("Filters", "toggle button")
+    poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
+         else None, "primary filter editor should remain closed during live navigation")
+    tab_to_accessible("Export…", "Sequence ↑", panel="primary")
     subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
     poll(lambda nodes: True if trace_sort_from_nodes(nodes, "primary") == ("Sequence", "↓") else None,
          "Space on the focused Sequence header did not sort descending")
