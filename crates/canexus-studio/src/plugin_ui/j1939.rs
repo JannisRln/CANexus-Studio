@@ -1,7 +1,10 @@
 //! Built-in J1939 desktop view. The optional protocol consumer runs on a
 //! separate worker and borrows only the existing authorized capture service.
 
+mod workbench;
+
 use crate::{capture::J1939_QUEUE_BATCHES, service_link::LiveService};
+use workbench::Preferences;
 use canexus_core::{
     app_service::{AppService, ErrorKind, Permission, Scope},
     event::ChannelId,
@@ -71,6 +74,8 @@ struct View {
     gaps: u64,
     pending: usize,
     expired: u64,
+    traffic: workbench::Traffic,
+    cannot_claim: Option<Claim>,
 }
 
 type SharedView = Arc<Mutex<Arc<View>>>;
@@ -108,6 +113,7 @@ impl ViewSink {
             });
         }
         self.view.rows = rows;
+        self.view.cannot_claim = monitor.last_cannot_claim();
         self.changed = false;
         self.last_publish = Instant::now();
         *self.output.lock().expect("J1939 view") = Arc::new(self.view.clone());
@@ -116,6 +122,7 @@ impl ViewSink {
 
 impl Sink for ViewSink {
     fn message(&mut self, message: &Message<'_>) {
+        self.view.traffic.observe(message);
         if matches!(message.pgn.raw(), 0xee00 | 0xfeca | 0xfecb) {
             self.changed = true;
         }
@@ -191,6 +198,7 @@ fn worker(
     config: Config,
     stop: Arc<AtomicBool>,
     output: SharedView,
+    ready: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut host = Host::new(live.project, Limits::default()).map_err(|e| format!("{e:?}"))?;
     let session = live.session;
@@ -235,6 +243,7 @@ fn worker(
                 .map_err(|e| format!("Cannot subscribe: {e:?}"))?;
             Ok((feed, baseline))
         })?;
+        ready.store(true, Ordering::Release);
         while !stop.load(Ordering::Acquire) {
             // The only callback under the short service lock is the trusted
             // built-in J1939 decoder. It has no service or GUI callback access.
@@ -275,6 +284,7 @@ struct Job {
     live: LiveService,
     stop: Arc<AtomicBool>,
     output: SharedView,
+    ready: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<(), String>>>,
 }
 
@@ -288,7 +298,7 @@ pub(super) struct Panel {
     open: bool,
     source: String,
     channel: String,
-    selected: u8,
+    preferences: Preferences,
     job: Option<Job>,
     retiring: bool,
     view: Arc<View>,
@@ -301,7 +311,7 @@ impl Default for Panel {
             open: false,
             source: "1".into(),
             channel: "0".into(),
-            selected: 0,
+            preferences: Preferences::default(),
             job: None,
             retiring: false,
             view: Arc::new(View::default()),
@@ -321,6 +331,7 @@ impl Panel {
             self.retiring = true;
         }
         self.view = Arc::new(View::default());
+        self.preferences.clear_selection();
         self.notice = "Monitor stopped; activate on the current capture.".into();
     }
 
@@ -342,19 +353,23 @@ impl Panel {
         let output = Arc::new(Mutex::new(Arc::new(View::default())));
         let (worker_live, worker_stop, worker_output) =
             (live.clone(), stop.clone(), output.clone());
+        let ready = Arc::new(AtomicBool::new(false));
+        let worker_ready = ready.clone();
         match thread::Builder::new()
             .name("canexus-j1939-monitor".into())
-            .spawn(move || worker(worker_live, config, worker_stop, worker_output))
+            .spawn(move || worker(worker_live, config, worker_stop, worker_output, worker_ready))
         {
             Ok(thread) => {
                 self.job = Some(Job {
                     live,
                     stop,
                     output,
+                    ready,
                     thread: Some(thread),
                 });
                 self.retiring = false;
-                self.notice = "Monitoring selected route; observations only.".into();
+                self.preferences.clear_selection();
+                self.notice = "Opening authorized capture subscription…".into();
             }
             Err(error) => self.notice = format!("Cannot start monitor: {error}"),
         }
@@ -372,6 +387,7 @@ impl Panel {
                 let result = job.thread.take().expect("worker thread").join();
                 self.retiring = false;
                 self.view = Arc::new(View::default());
+                self.preferences.clear_selection();
                 self.notice = match result {
                     Ok(Ok(())) => "Monitor ended; activate again to resume.".into(),
                     Ok(Err(error)) => error,
@@ -379,6 +395,9 @@ impl Panel {
                 };
             } else {
                 if !self.retiring {
+                    if job.ready.load(Ordering::Acquire) {
+                        self.notice = "Monitoring selected route; observations only.".into();
+                    }
                     if let Ok(view) = job.output.try_lock() {
                         self.view = view.clone();
                     }
@@ -395,7 +414,8 @@ impl Panel {
         let mut open = self.open;
         egui::Window::new("J1939 Network & Diagnostics")
             .open(&mut open)
-            .default_width(700.0)
+            .default_width(960.0)
+            .default_height(650.0)
             .show(ctx, |ui| self.render(ui, live));
         self.open = open;
         if !open {
@@ -404,9 +424,27 @@ impl Panel {
     }
 
     fn render(&mut self, ui: &mut egui::Ui, live: Option<LiveService>) {
-        ui.label("Passive J1939-21 / DM1 / DM2. Last observed evidence, not ECU liveness. No requests or CAN transmission.");
-        ui.add_enabled_ui(self.job.is_none(), |ui| {
-            ui.horizontal(|ui| {
+        let route_valid = self.source.parse::<u64>().is_ok() && self.channel.parse::<u32>().is_ok();
+        let running = self.job.as_ref().is_some_and(|job| {
+            job.ready.load(Ordering::Acquire) && !self.retiring
+        });
+        let status = if self.retiring {
+            "Stopping"
+        } else if running {
+            "Monitoring"
+        } else if self.job.is_some() {
+            "Connecting"
+        } else if live.is_some() {
+            "Ready to connect"
+        } else {
+            "No capture"
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(status);
+            ui.label("Read-only · J1939-21 · selected route");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(self.job.is_none(), |ui| {
                 ui.label("Source ID");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.source)
@@ -419,121 +457,38 @@ impl Panel {
                         .char_limit(10)
                         .desired_width(60.0),
                 );
+                if ui
+                    .add_enabled(
+                        live.is_some() && route_valid,
+                        egui::Button::new("Connect"),
+                    )
+                    .on_hover_text("Subscribe to the selected CAN capture without transmitting")
+                    .clicked()
+                {
+                    if let Some(live) = live {
+                        self.start(live);
+                    }
+                }
             });
             if ui
                 .add_enabled(
-                    live.is_some(),
-                    egui::Button::new("Activate read-only monitor"),
+                    self.job.is_some() && !self.retiring,
+                    egui::Button::new("Disconnect"),
                 )
                 .clicked()
             {
-                if let Some(live) = live {
-                    self.start(live);
-                }
+                self.retire();
             }
         });
-        if ui
-            .add_enabled(
-                self.job.is_some() && !self.retiring,
-                egui::Button::new("Deactivate"),
-            )
-            .clicked()
-        {
-            self.retire();
+        if !route_valid {
+            ui.label("Enter a decimal source ID and channel ID.");
+        } else if live.is_none() && self.job.is_none() {
+            ui.label("Start a CAN measurement, then connect to its J1939 route.");
         }
         ui.label(&self.notice);
-        ui.label(format!(
-            "PGNs {} | malformed {} | dropped {} | fenced {} | gaps {} | pending at last observation {} | expired {}",
-            self.view.messages, self.view.malformed, self.view.dropped, self.view.fenced,
-            self.view.gaps, self.view.pending, self.view.expired
-        ));
         ui.separator();
-        ui.heading("Observed ECUs");
-        egui::ScrollArea::vertical()
-            .id_salt("j1939-ecus")
-            .max_height(240.0)
-            .show(ui, |ui| {
-                egui::Grid::new("j1939-ecu-grid")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for title in ["SA", "NAME (last claim)", "Evidence", "DM1", "DM2"] {
-                            ui.strong(title);
-                        }
-                        ui.end_row();
-                        for (&address, row) in &self.view.rows {
-                            ui.selectable_value(&mut self.selected, address, address.to_string());
-                            ui.label(row.claim.map_or_else(
-                                || "Unknown".into(),
-                                |claim| format!("0x{:016X}", claim.name.0),
-                            ));
-                            ui.label(match row.claim {
-                                Some(claim) if claim.uncertain => "Uncertain",
-                                Some(claim) if claim.contested => "Contested",
-                                Some(_) => "Observed",
-                                None => "No claim observed",
-                            });
-                            ui.label(
-                                row.active
-                                    .as_ref()
-                                    .map_or_else(|| "-".into(), |list| list.dtcs.len().to_string()),
-                            );
-                            ui.label(
-                                row.previous
-                                    .as_ref()
-                                    .map_or_else(|| "-".into(), |list| list.dtcs.len().to_string()),
-                            );
-                            ui.end_row();
-                        }
-                    });
-            });
-        ui.separator();
-        ui.heading(format!("Diagnostics — SA {}", self.selected));
-        let Some(row) = self.view.rows.get(&self.selected) else {
-            ui.label("Select an observed ECU.");
-            return;
-        };
-        egui::ScrollArea::vertical()
-            .id_salt("j1939-dtcs")
-            .max_height(360.0)
-            .show(ui, |ui| {
-                for (label, list) in [
-                    ("DM1 — active", &row.active),
-                    ("DM2 — previously active", &row.previous),
-                ] {
-                    ui.strong(label);
-                    let Some(list) = list else {
-                        ui.label("No list observed.");
-                        continue;
-                    };
-                    ui.label(format!(
-                        "{} | event {} | NAME {:?} | lamps 0x{:02X} | flash 0x{:02X}",
-                        if list.uncertain {
-                            "Uncertain"
-                        } else {
-                            "Last observed"
-                        },
-                        list.sequence,
-                        list.name,
-                        list.lamps,
-                        list.flash
-                    ));
-                    egui::Grid::new(label).striped(true).show(ui, |ui| {
-                        for title in ["SPN", "FMI", "Occurrence"] {
-                            ui.strong(title);
-                        }
-                        ui.end_row();
-                        for dtc in list.dtcs.iter() {
-                            ui.label(dtc.spn.to_string());
-                            ui.label(dtc.fmi.to_string());
-                            ui.label(
-                                dtc.occurrence_count
-                                    .map_or_else(|| "N/A".into(), |count| count.to_string()),
-                            );
-                            ui.end_row();
-                        }
-                    });
-                }
-            });
+        let view = Arc::clone(&self.view);
+        self.preferences.render(ui, &view, running);
     }
 }
 
