@@ -31,8 +31,8 @@ use crate::{
     trace_controls::{Column, ModeControls, ModePreferences},
     trace_projection::TraceMode,
     trace_query::{
-        self, AppendInput, HistorySource, PageRows, Progress, QueryError, QueryRequest, QueryResult,
-        QuerySpec, RamSource, RowStat,
+        self, AppendInput, HistorySource, PageRows, Progress, QueryError, QueryRequest,
+        QueryResult, QuerySpec, RamSource, RowStat,
     },
 };
 
@@ -226,8 +226,10 @@ struct Shown {
     result: Arc<QueryResult>,
     gaps: Arc<[SpillGap]>,
     finished: Instant,
-    /// How long the scan took; automatic refreshes wait twice that.
+    /// Most recent full scan time; full refreshes wait twice that.
     scan_time: Duration,
+    /// Most recent append time; incremental updates have their own backoff.
+    append_time: Duration,
 }
 
 struct PageJob {
@@ -469,30 +471,38 @@ impl ViewQuery {
                     .as_ref()
                     .filter(|cached| cached.generation == shown.generation && cached.key == key)
                     .map_or_else(Arc::default, |cached| Arc::clone(&cached.rows.events));
-                shown.result.append_input(snapshot, self.page, previous_page)
+                shown
+                    .result
+                    .append_input(snapshot, self.page, previous_page)
             })
         } else {
             None
         };
-        let auto = live
+        let auto_delay = if live
             && !input.frozen
             && (input.mode == TraceMode::Fixed || input.follow_tail)
             && newer > 0
+            && !same_running
+            && !failed_here
             && self.page_job.is_none()
-            && self.shown.as_ref().is_some_and(|shown| {
-                let incremental = append.is_some();
-                let minimum = if incremental {
-                    LIVE_REFRESH
+        {
+            self.shown.as_ref().map(|shown| {
+                let interval = if append.is_some() {
+                    LIVE_REFRESH.max(shown.append_time * 2)
                 } else {
-                    AUTO_REFRESH
+                    AUTO_REFRESH.max(shown.scan_time * 2)
                 };
-                let backoff = if incremental == shown.result.incremental_events.is_some() {
-                    shown.scan_time * 2
-                } else {
-                    Duration::ZERO
-                };
-                shown.finished.elapsed() >= minimum.max(backoff)
-            });
+                interval.saturating_sub(shown.finished.elapsed())
+            })
+        } else {
+            None
+        };
+        let auto = auto_delay.is_some_and(|delay| delay.is_zero());
+        if let (Some(delay), Some(ctx)) = (auto_delay, repaint) {
+            if !delay.is_zero() {
+                ctx.request_repaint_after(delay);
+            }
+        }
         let manual = std::mem::take(&mut self.refresh_requested);
         if !same_running && (manual || !failed_here) && (!current || manual || auto) {
             if manual {
@@ -627,6 +637,15 @@ impl ViewQuery {
                     Ok(mut result) => {
                         let gaps: Arc<[SpillGap]> = result.gaps.clone().into();
                         let ready_page = result.ready_page.take();
+                        let elapsed = running.started.elapsed();
+                        let (scan_time, append_time) = if result.incremental_events.is_some() {
+                            (
+                                self.shown.as_ref().map_or(Duration::ZERO, |s| s.scan_time),
+                                elapsed,
+                            )
+                        } else {
+                            (elapsed, Duration::ZERO)
+                        };
                         self.failed = None;
                         let shown = Shown {
                             generation,
@@ -634,7 +653,8 @@ impl ViewQuery {
                             result: Arc::new(result),
                             gaps,
                             finished: Instant::now(),
-                            scan_time: running.started.elapsed(),
+                            scan_time,
+                            append_time,
                         };
                         let pages = shown.result.entries.len().div_ceil(ROW_LIMIT).max(1);
                         let target = if shown.key.keep_last {
@@ -1324,7 +1344,10 @@ mod tests {
             let mut reference = ViewQuery::with_max_results(250);
             let expected = settle(&mut reference, &archive_snapshot(10_100), 0, &input);
             let expected_query = expected.query[0].as_ref().unwrap();
-            assert_eq!(query.state.total_matches, expected_query.state.total_matches);
+            assert_eq!(
+                query.state.total_matches,
+                expected_query.state.total_matches
+            );
             assert_eq!(done.rows, expected.rows);
             let stats = |query: &QueryView| {
                 query

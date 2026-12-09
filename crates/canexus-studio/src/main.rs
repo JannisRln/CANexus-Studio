@@ -4732,16 +4732,17 @@ impl eframe::App for App {
                     ui.label(error);
                 }
             }
-            let (held, peak) = snapshot
-                .query
-                .iter()
-                .flatten()
-                .fold((0, 0), |(held, peak), query| {
-                    (
-                        held + query.state.memory_bytes,
-                        peak + query.state.peak_bytes,
-                    )
-                });
+            let (held, peak) =
+                snapshot
+                    .query
+                    .iter()
+                    .flatten()
+                    .fold((0, 0), |(held, peak), query| {
+                        (
+                            held + query.state.memory_bytes,
+                            peak + query.state.peak_bytes,
+                        )
+                    });
             if held > 0 {
                 const MIB: f64 = 1024.0 * 1024.0;
                 ui.label(format!(

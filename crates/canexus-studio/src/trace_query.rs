@@ -703,7 +703,10 @@ fn finish_scan<'a, K: SortKey<'a>>(
     if let Some(error) = spec.filters.group_error() {
         notes.push(format!("Pass/Stop filter unresolved: {error}"));
     }
-    scanner.progress.done.store(scanner.scanned, Ordering::Relaxed);
+    scanner
+        .progress
+        .done
+        .store(scanner.scanned, Ordering::Relaxed);
     let entries: Vec<Entry> = scanner.cands.iter().map(|cand| cand.entry).collect();
     let live = if allow_live {
         live::LiveState::from_scan(
@@ -732,7 +735,10 @@ fn finish_scan<'a, K: SortKey<'a>>(
         max_results: spec.max_results,
         kept_last: spec.keep_last,
         memory_bytes,
-        peak_bytes: scanner.peak_bytes.saturating_add(live_bytes).max(memory_bytes),
+        peak_bytes: scanner
+            .peak_bytes
+            .saturating_add(live_bytes)
+            .max(memory_bytes),
         live,
         incremental_events: None,
         ready_page: None,
