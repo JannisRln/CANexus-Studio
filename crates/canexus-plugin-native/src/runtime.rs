@@ -15,10 +15,11 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
         Arc, RwLock,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 /// Process-wide ceiling on native bridge threads, including startup/teardown.
@@ -32,6 +33,11 @@ pub const FAULT_WORKER: Fault = Fault(0x4e00_0003);
 pub const FAULT_WORKER_LIMIT: Fault = Fault(0x4e00_0004);
 pub const FAULT_TRUST: Fault = Fault(0x4e00_0005);
 pub const FAULT_BOUNDS: Fault = Fault(0x4e00_0006);
+pub const FAULT_TIMEOUT: Fault = Fault(0x4e00_0007);
+
+/// Maximum owner-worker wait for a native startup, call or teardown phase.
+/// A deadline does not cancel native code or guarantee that it has unloaded.
+pub const NATIVE_PHASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn native_fault(error: Error) -> Fault {
     match error {
@@ -158,7 +164,10 @@ type Response = Result<Vec<u8>, Fault>;
 struct NativeRuntime {
     requests: Option<SyncSender<Request>>,
     responses: Receiver<Response>,
+    finished: Receiver<()>,
     worker: Option<JoinHandle<()>>,
+    timeout: Duration,
+    terminal_fault: Option<Fault>,
 }
 
 impl NativeRuntime {
@@ -174,59 +183,104 @@ impl NativeRuntime {
             return Err(FAULT_UNAPPROVED);
         }
         let slot = WorkerSlot::acquire()?;
-        // Rendezvous channels allow exactly one synchronous in-flight call;
-        // there is no queued backlog or unbounded response storage.
-        let (send_request, requests) = mpsc::sync_channel(0);
-        let (responses, receive_response) = mpsc::sync_channel(0);
+        // One slot per direction lets the owner submit without blocking and
+        // lets a late reply drain after the owner has abandoned the worker.
+        // The owner still permits only one synchronous in-flight request.
+        let (send_request, requests) = mpsc::sync_channel(1);
+        let (responses, receive_response) = mpsc::sync_channel(1);
+        let (send_finished, finished) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("canexus-native-plugin".into())
             .spawn(move || {
-                let _slot = slot;
                 // SAFETY: start's caller guarantees the native trust contract.
                 unsafe { run_worker(image, trust, root, requests, responses) };
+                // Completion means the library and instance have been dropped.
+                drop(slot);
+                let _ = send_finished.send(());
             })
             .map_err(|_| FAULT_WORKER)?;
         let mut runtime = Self {
             requests: Some(send_request),
             responses: receive_response,
+            finished,
             worker: Some(worker),
+            timeout: NATIVE_PHASE_TIMEOUT,
+            terminal_fault: None,
         };
-        match runtime.responses.recv() {
-            Ok(Ok(_)) => Ok(runtime),
-            Ok(Err(fault)) => {
+        match runtime.receive() {
+            Ok(_) => Ok(runtime),
+            Err(fault) => {
                 runtime.requests.take();
                 runtime.join()?;
                 Err(fault)
             }
-            Err(_) => {
-                runtime.requests.take();
-                runtime.join()?;
-                Err(FAULT_WORKER)
+        }
+    }
+
+    fn abandon(&mut self, fault: Fault) {
+        self.terminal_fault = Some(fault);
+        // No subsequent request or late response can be delivered. A stuck
+        // native thread retains its worker slot and library until it exits.
+        self.requests.take();
+        self.worker.take();
+    }
+
+    fn receive(&mut self) -> Response {
+        match self.responses.recv_timeout(self.timeout) {
+            Ok(result) => result,
+            Err(error) => {
+                let fault = match error {
+                    RecvTimeoutError::Timeout => FAULT_TIMEOUT,
+                    RecvTimeoutError::Disconnected => FAULT_WORKER,
+                };
+                self.abandon(fault);
+                Err(fault)
             }
         }
     }
 
-    fn join(&mut self) -> Result<(), Fault> {
-        self.worker
-            .take()
-            .map_or(Ok(()), |worker| worker.join().map_err(|_| FAULT_WORKER))
+    fn request(&mut self, request: Request) -> Response {
+        let sender = self
+            .requests
+            .as_ref()
+            .ok_or(self.terminal_fault.unwrap_or(FAULT_WORKER))?;
+        if sender.try_send(request).is_err() {
+            self.abandon(FAULT_WORKER);
+            return Err(FAULT_WORKER);
+        }
+        self.receive()
     }
 
-    fn stop(&mut self) -> Result<(), Fault> {
-        let result = if let Some(sender) = self.requests.take() {
-            if sender.send(Request::Close).is_err() {
-                Err(FAULT_WORKER)
-            } else {
-                self.responses
-                    .recv()
-                    .map_err(|_| FAULT_WORKER)
-                    .and_then(|result| result.map(|_| ()))
+    fn join(&mut self) -> Result<(), Fault> {
+        if let Some(worker) = self.worker.take() {
+            // A Close reply alone does not prove that native library
+            // destructors have finished. Wait for the worker completion fence.
+            match self.finished.recv_timeout(self.timeout) {
+                Ok(()) => worker.join().map_err(|_| FAULT_WORKER),
+                Err(error) => {
+                    let fault = match error {
+                        RecvTimeoutError::Timeout => FAULT_TIMEOUT,
+                        RecvTimeoutError::Disconnected => FAULT_WORKER,
+                    };
+                    self.abandon(fault);
+                    Err(fault)
+                }
             }
         } else {
             Ok(())
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), Fault> {
+        if let Some(fault) = self.terminal_fault {
+            return Err(fault);
+        }
+        let result = if self.requests.is_some() {
+            self.request(Request::Close).map(|_| ())
+        } else {
+            Ok(())
         };
-        // Always join, including failure paths. A trusted native callback may
-        // block indefinitely; in-process threads cannot be forcibly killed.
+        self.requests.take();
         let joined = self.join();
         result.and(joined)
     }
@@ -246,16 +300,11 @@ impl Runtime for NativeRuntime {
         {
             return Err(FAULT_BOUNDS);
         }
-        self.requests
-            .as_ref()
-            .ok_or(FAULT_WORKER)?
-            .send(Request::Invoke {
-                action: action.to_owned(),
-                bytes: request.to_vec(),
-                capacity: reply.len(),
-            })
-            .map_err(|_| FAULT_WORKER)?;
-        let bytes = self.responses.recv().map_err(|_| FAULT_WORKER)??;
+        let bytes = self.request(Request::Invoke {
+            action: action.to_owned(),
+            bytes: request.to_vec(),
+            capacity: reply.len(),
+        })?;
         if bytes.len() > reply.len() {
             return Err(FAULT_BOUNDS);
         }
@@ -265,18 +314,17 @@ impl Runtime for NativeRuntime {
 
     fn on_capture(&mut self, delivery: Delivery<'_>) -> Result<(), Fault> {
         capture::deliver(delivery, |bytes| {
-            self.requests
-                .as_ref()
-                .ok_or(FAULT_WORKER)?
-                .send(Request::Capture(bytes))
-                .map_err(|_| FAULT_WORKER)?;
-            self.responses.recv().map_err(|_| FAULT_WORKER)??;
+            self.request(Request::Capture(bytes))?;
             Ok(())
         })
     }
 
     fn shutdown(&mut self) -> Result<(), Fault> {
         self.stop()
+    }
+
+    fn terminal_fault(&self) -> Option<Fault> {
+        self.terminal_fault
     }
 }
 
@@ -362,6 +410,29 @@ unsafe fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_abandons_worker_and_never_accepts_late_reply() {
+        let (requests, receive_request) = mpsc::sync_channel(1);
+        let (send_response, responses) = mpsc::sync_channel(1);
+        let (send_finished, finished) = mpsc::sync_channel(1);
+        let mut runtime = NativeRuntime {
+            requests: Some(requests),
+            responses,
+            finished,
+            worker: None,
+            timeout: Duration::ZERO,
+            terminal_fault: None,
+        };
+        // Keep both worker endpoints live but deliberately do not reply.
+        assert_eq!(runtime.request(Request::Close), Err(FAULT_TIMEOUT));
+        assert!(matches!(receive_request.try_recv(), Ok(Request::Close)));
+        send_response.send(Ok(vec![42])).unwrap();
+        assert_eq!(runtime.request(Request::Close), Err(FAULT_TIMEOUT));
+        assert_eq!(runtime.terminal_fault(), Some(FAULT_TIMEOUT));
+        assert_eq!(runtime.stop(), Err(FAULT_TIMEOUT));
+        drop(send_finished);
+    }
 
     #[test]
     fn worker_slots_are_bounded_and_reusable() {
