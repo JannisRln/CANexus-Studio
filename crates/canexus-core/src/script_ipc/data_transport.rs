@@ -34,7 +34,9 @@ impl DataTransport {
         token: &str,
     ) -> Result<u16, &'static str> {
         if token.len() != TOKEN_BYTES
-            || !token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
             return Err("invalid_params");
         }
@@ -42,9 +44,15 @@ impl DataTransport {
         if self.closed.load(Ordering::Acquire) || slot.is_some() {
             return Err("data_already_open");
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| "data_unavailable")?;
-        listener.set_nonblocking(true).map_err(|_| "data_unavailable")?;
-        let port = listener.local_addr().map_err(|_| "data_unavailable")?.port();
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| "data_unavailable")?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| "data_unavailable")?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| "data_unavailable")?
+            .port();
         let token = token.as_bytes().to_vec();
         let transport = Arc::clone(self);
         let binding = Arc::clone(binding);
@@ -89,8 +97,13 @@ impl DataTransport {
                     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
                     socket.set_nodelay(true)?;
                     {
-                        let mut slot = self.socket.lock().map_err(|_| io::Error::other("data socket"))?;
-                        if self.closed.load(Ordering::Acquire) || binding.closed.load(Ordering::Acquire) {
+                        let mut slot = self
+                            .socket
+                            .lock()
+                            .map_err(|_| io::Error::other("data socket"))?;
+                        if self.closed.load(Ordering::Acquire)
+                            || binding.closed.load(Ordering::Acquire)
+                        {
                             return Ok(());
                         }
                         *slot = Some(socket.try_clone()?);
@@ -132,9 +145,9 @@ impl DataTransport {
     }
 
     pub(super) fn finished(&self) -> bool {
-        self.thread.lock().is_ok_and(|slot| {
-            slot.as_ref().is_none_or(JoinHandle::is_finished)
-        })
+        self.thread
+            .lock()
+            .is_ok_and(|slot| slot.as_ref().is_none_or(JoinHandle::is_finished))
     }
 
     pub(super) fn failed(&self) -> bool {
@@ -146,11 +159,19 @@ fn read_before(socket: &mut TcpStream, mut buffer: &mut [u8], began: Instant) ->
     while !buffer.is_empty() {
         let remaining = HANDSHAKE_TIMEOUT.saturating_sub(began.elapsed());
         if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "data authentication deadline"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "data authentication deadline",
+            ));
         }
         socket.set_read_timeout(Some(remaining))?;
         match socket.read(buffer) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "data authentication EOF")),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "data authentication EOF",
+                ))
+            }
             Ok(count) => buffer = &mut buffer[count..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
@@ -161,7 +182,11 @@ fn read_before(socket: &mut TcpStream, mut buffer: &mut [u8], began: Instant) ->
 
 fn same_token(received: &[u8], token: &[u8]) -> bool {
     received.len() == token.len()
-        && received.iter().zip(token).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+        && received
+            .iter()
+            .zip(token)
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
 }
 
 #[cfg(test)]
@@ -183,9 +208,7 @@ mod tests {
         use crate::app_service::AppService;
         use crate::ingest::{BatchBudget, IngestConfig};
         use crate::script_ipc::{ScriptAccess, IPC_VERSION};
-        use crate::session::{
-            provider::CaptureProviders, FlushClock, SessionConfig,
-        };
+        use crate::session::{provider::CaptureProviders, FlushClock, SessionConfig};
         use crate::SourceId;
         use std::io::BufRead;
 
@@ -233,13 +256,18 @@ mod tests {
 
         // A wrong capability cannot consume the live stream.
         let mut wrong = connect();
-        wrong.write_all(format!("{}\n", "b".repeat(TOKEN_BYTES)).as_bytes()).unwrap();
+        wrong
+            .write_all(format!("{}\n", "b".repeat(TOKEN_BYTES)).as_bytes())
+            .unwrap();
         let mut response = Vec::new();
         // Windows may report reset rather than clean EOF.
         let result = wrong.read_to_end(&mut response);
         assert!(response.is_empty(), "{response:?}");
         if let Err(error) = result {
-            assert!(matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted));
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ));
         }
 
         let mut socket = connect();
@@ -248,9 +276,8 @@ mod tests {
         let mut ack = String::new();
         reader.read_line(&mut ack).unwrap();
         assert_eq!(ack, "OK\n");
-        let request = format!(
-            "{{\"version\":{IPC_VERSION},\"id\":1,\"method\":\"ping\",\"params\":{{}}}}\n"
-        );
+        let request =
+            format!("{{\"version\":{IPC_VERSION},\"id\":1,\"method\":\"ping\",\"params\":{{}}}}\n");
         socket.write_all(request.as_bytes()).unwrap();
         let mut reply = String::new();
         reader.read_line(&mut reply).unwrap();

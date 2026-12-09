@@ -3,7 +3,6 @@
 
 mod data_transport;
 
-use data_transport::DataTransport;
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
     SessionHandle, TraceQuery, TraceSelector, SERVICE_VERSION,
@@ -24,6 +23,7 @@ use crate::script_engine::{
 };
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
+use data_transport::DataTransport;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1162,7 +1162,10 @@ fn error_reply(id: u64, code: &str) -> Value {
 }
 
 fn is_data_method(method: &str) -> bool {
-    matches!(method, "poll_can" | "poll_signals" | "wait_can" | "wait_signals")
+    matches!(
+        method,
+        "poll_can" | "poll_signals" | "wait_can" | "wait_signals"
+    )
 }
 
 #[derive(Deserialize)]

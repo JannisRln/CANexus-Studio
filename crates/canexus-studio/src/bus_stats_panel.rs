@@ -4,10 +4,11 @@
 //! computed on the capture thread; this file only draws the latest published
 //! snapshot and never touches the capture queue.
 
+use canexus_hardware::BusState;
 use eframe::egui;
 
 use crate::{
-    bus_stats::{fps_text, load_text, state_text, BusStatsSnapshot},
+    bus_stats::{fps_text, load_text, state_text, BusStatsSnapshot, ChannelStats},
     capture::Snapshot,
 };
 
@@ -23,8 +24,34 @@ const HEADERS: [&str; 9] = [
     "Driver overflows",
 ];
 
+/// Switch to the comparison table only when the dock has enough logical space.
+const TABLE_WIDTH: f32 = 960.0;
+
 /// Placeholder of a value that does not exist for this source.
 const NONE: &str = "\u{2014}";
+
+fn use_table(width: f32) -> bool {
+    width >= TABLE_WIDTH
+}
+
+fn session_status(capture_active: bool, live: bool, has_channels: bool) -> &'static str {
+    match (capture_active, live, has_channels) {
+        (true, true, _) => "Live statistics",
+        (true, false, _) => "Waiting for current statistics",
+        (false, true, _) => "Waiting for final statistics",
+        (false, false, true) => "Last session (capture stopped)",
+        (false, false, false) => "No channel statistics",
+    }
+}
+
+fn capture_loss_detected(upstream: u64, rejected: u64) -> bool {
+    upstream != 0 || rejected != 0
+}
+
+fn load_fraction(load: Option<f64>) -> Option<f32> {
+    load.filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| (value / 100.0).min(1.0) as f32)
+}
 
 /// Draws the panel. `capture` carries the session-level loss counters.
 pub(crate) fn show(
@@ -38,45 +65,142 @@ pub(crate) fn show(
             .id_salt("bus-statistics")
             .accessibility_label("Bus Statistics"),
         |ui| {
-            if stats.channels.is_empty() {
-                ui.label(if capture_active {
-                    "Waiting for the first frame of each channel."
-                } else {
-                    "Start a capture to see per-channel rates, bus load and error counters."
+            // One vertical viewport contains the status, rows and explanations.
+            // A full-height table must not push loss information out of reach.
+            egui::ScrollArea::vertical()
+                .id_salt("bus-statistics-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.strong(session_status(
+                        capture_active,
+                        stats.live,
+                        !stats.channels.is_empty(),
+                    ));
+                    health(ui, stats, capture);
+                    ui.separator();
+
+                    if stats.channels.is_empty() {
+                        ui.label(if capture_active {
+                            "Waiting for the first frame of each channel."
+                        } else {
+                            "Start a capture to see per-channel rates, bus load and error counters."
+                        });
+                    } else if use_table(ui.available_width()) {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("bus-statistics-table")
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| grid(ui, stats));
+                    } else {
+                        for row in &stats.channels {
+                            ui.push_id(row.channel, |ui| compact_channel(ui, row));
+                            ui.separator();
+                        }
+                    }
+
+                    if !stats.live && !stats.channels.is_empty() {
+                        ui.label("Final totals are retained; rates are zero after Stop.");
+                    }
+                    ui.label(
+                        "\u{2014} means unavailable, not zero. Virtual and imported sources have no \
+                         controller; a load estimate requires known bit rates.",
+                    );
+                    ui.label(
+                        "Bus load is an estimate from delivered frames at the configured bit rate \
+                         (nominal bit stuffing); lost frames are not included. TX counts are echoes.",
+                    );
                 });
-            } else {
-                egui::ScrollArea::both()
-                    .id_salt("bus-statistics-scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| grid(ui, stats));
-            }
-            ui.separator();
-            if stats.channels.iter().any(|c| c.controller.is_none()) {
-                ui.label(
-                    "\u{2014} means not available: virtual and imported sources have no bit \
-                     rate or controller.",
-                );
-            }
-            ui.label(
-                "Bus load is an estimate from delivered frames at the configured bit rate \
-                 (nominal bit stuffing); lost frames are not included.",
-            );
-            ui.label(format!(
-                "Capture loss: upstream {} | rejected {} | evicted from history {}{}",
-                capture.receiver_loss,
-                capture.rejected,
-                capture.evicted,
-                if stats.unattributed_frames > 0 {
-                    format!(" | uncounted channel frames {}", stats.unattributed_frames)
-                } else {
-                    String::new()
-                }
-            ));
-            if !stats.live && !stats.channels.is_empty() {
-                ui.label("Capture stopped: totals of the last session, rates are zero.");
-            }
         },
     );
+}
+
+fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
+    let loss = format!(
+        "Capture loss: upstream {} | rejected {}",
+        capture.receiver_loss, capture.rejected
+    );
+    if capture_loss_detected(capture.receiver_loss, capture.rejected) {
+        ui.colored_label(ui.visuals().warn_fg_color, loss);
+    } else {
+        ui.label(loss);
+    }
+    ui.label(format!(
+        "Evicted from history: {} (retention, not acquisition loss)",
+        capture.evicted
+    ));
+    if stats.unattributed_frames > 0 {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!("Uncounted channel frames: {}", stats.unattributed_frames),
+        );
+    }
+    if let Some(error) = &capture.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+}
+
+fn channel_name(row: &ChannelStats) -> String {
+    let number = u64::from(row.channel) + 1;
+    if row.label.is_empty() {
+        format!("CAN {number}")
+    } else {
+        format!("CAN {number} ({})", row.label)
+    }
+}
+
+fn error_frames(row: &ChannelStats) -> String {
+    row.controller.map_or_else(
+        || NONE.to_owned(),
+        |controller| controller.error_frames.to_string(),
+    )
+}
+
+fn driver_overflows(row: &ChannelStats) -> String {
+    row.controller.map_or_else(
+        || NONE.to_owned(),
+        |controller| controller.driver_overflow_reports.to_string(),
+    )
+}
+
+fn bus_state(ui: &mut egui::Ui, row: &ChannelStats) {
+    let text = state_text(row.controller.as_ref());
+    match row.controller.map(|controller| controller.state) {
+        Some(BusState::BusOff) => {
+            ui.colored_label(ui.visuals().error_fg_color, text);
+        }
+        Some(BusState::ErrorWarning | BusState::ErrorPassive) => {
+            ui.colored_label(ui.visuals().warn_fg_color, text);
+        }
+        _ => {
+            ui.label(text);
+        }
+    }
+}
+
+fn metric(ui: &mut egui::Ui, label: &str, value: String) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        ui.monospace(value);
+    });
+}
+
+fn compact_channel(ui: &mut egui::Ui, row: &ChannelStats) {
+    ui.strong(channel_name(row));
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Bus state:");
+        bus_state(ui, row);
+    });
+    metric(ui, "RX rate:", fps_text(row.rx_fps));
+    metric(ui, "TX rate:", fps_text(row.tx_fps));
+    ui.label("Bus load (est.)");
+    if let Some(fraction) = load_fraction(row.bus_load_percent) {
+        ui.add(egui::ProgressBar::new(fraction).text(load_text(row.bus_load_percent)));
+    } else {
+        ui.monospace(NONE);
+    }
+    metric(ui, "RX frames:", row.rx_total.to_string());
+    metric(ui, "TX frames:", row.tx_total.to_string());
+    metric(ui, "Error frames:", error_frames(row));
+    metric(ui, "Driver overflows:", driver_overflows(row));
 }
 
 fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
@@ -89,27 +213,67 @@ fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
             }
             ui.end_row();
             for row in &stats.channels {
-                let name = if row.label.is_empty() {
-                    format!("CAN {}", row.channel + 1)
-                } else {
-                    format!("CAN {} ({})", row.channel + 1, row.label)
-                };
-                ui.label(name);
+                ui.label(channel_name(row));
                 ui.monospace(fps_text(row.rx_fps));
                 ui.monospace(fps_text(row.tx_fps));
                 ui.monospace(row.rx_total.to_string());
                 ui.monospace(row.tx_total.to_string());
-                ui.monospace(row.controller.map_or_else(
-                    || NONE.to_owned(),
-                    |controller| controller.error_frames.to_string(),
-                ));
+                ui.monospace(error_frames(row));
                 ui.monospace(load_text(row.bus_load_percent));
-                ui.label(state_text(row.controller.as_ref()));
-                ui.monospace(row.controller.map_or_else(
-                    || NONE.to_owned(),
-                    |controller| controller.driver_overflow_reports.to_string(),
-                ));
+                bus_state(ui, row);
+                ui.monospace(driver_overflows(row));
                 ui.end_row();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_switches_at_logical_width_boundary() {
+        assert!(!use_table(296.0));
+        assert!(!use_table(TABLE_WIDTH - 1.0));
+        assert!(use_table(TABLE_WIDTH));
+        assert!(use_table(1280.0));
+    }
+
+    #[test]
+    fn session_status_distinguishes_start_stop_and_empty_states() {
+        assert_eq!(session_status(true, true, true), "Live statistics");
+        assert_eq!(
+            session_status(true, false, true),
+            "Waiting for current statistics"
+        );
+        assert_eq!(
+            session_status(false, true, true),
+            "Waiting for final statistics"
+        );
+        assert_eq!(
+            session_status(false, false, true),
+            "Last session (capture stopped)"
+        );
+        assert_eq!(session_status(false, false, false), "No channel statistics");
+    }
+
+    #[test]
+    fn acquisition_loss_is_detected_without_combining_counters() {
+        assert!(!capture_loss_detected(0, 0));
+        assert!(capture_loss_detected(1, 0));
+        assert!(capture_loss_detected(0, 1));
+        assert!(capture_loss_detected(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn load_indicator_distinguishes_unavailable_from_zero_and_bounds_fill() {
+        assert_eq!(load_fraction(None), None);
+        assert_eq!(load_fraction(Some(f64::NAN)), None);
+        assert_eq!(load_fraction(Some(-1.0)), None);
+        assert_eq!(load_fraction(Some(0.0)), Some(0.0));
+        assert_eq!(load_fraction(Some(50.0)), Some(0.5));
+        assert_eq!(load_fraction(Some(100.0)), Some(1.0));
+        assert_eq!(load_fraction(Some(125.0)), Some(1.0));
+        assert_eq!(load_text(Some(125.0)), "125.0 %");
+    }
 }
