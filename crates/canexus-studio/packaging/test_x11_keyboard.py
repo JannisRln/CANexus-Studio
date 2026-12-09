@@ -176,6 +176,11 @@ def verify_keyboard_workflow(binary):
             print("Space froze the view")
 
             focus_by_tab(
+                lambda role, name: (role, name) == ("toggle button", "Filters"),
+                "Filters toolbar action",
+            )
+            key("space")
+            focus_by_tab(
                 lambda role, name: (role, name) == ("entry", "CAN ID"),
                 "CAN ID filter",
             )
