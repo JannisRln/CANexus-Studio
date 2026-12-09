@@ -1377,14 +1377,19 @@ def verify_floating_panels(app):
         check=True, timeout=5,
     )
     find(hint, "label")
+    click_at_screen_position("Theme: System", "button")
     click_at_screen_position("Light theme", "toggle button")
+    find("Theme: Light", "button")
+    find(hint, "label")
     subprocess.run(["xdotool", "key", "Escape"], check=True, timeout=5)
     poll(
         lambda nodes: True if not any(name == hint for _, name, _ in nodes) else None,
         "Escape failed to dismiss the palette after external focus",
         process=app,
     )
+    click("Theme: Light", "button")
     click("Dark theme", "toggle button")
+    find("Theme: Dark", "button")
 
     keyboard_command("Float Comparison Trace")
     poll(
