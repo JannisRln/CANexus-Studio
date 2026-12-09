@@ -9,6 +9,7 @@ Owner direction: reduce crowded Trace controls using meaningful icons and hover 
 - Reusable font-independent vector icons with at least 24 logical-pixel button size, standard egui button/toggle states, and hover/disabled tooltips.
 - Trace paging, refresh, jump to live, freeze/resume, filter and column editors, side tools, export, clear filters and preset apply/save use the shared component.
 - Keep Chronological/Fixed, Follow, bus events, deletion/reset and status text explicit. Active filters retain a visible marker and count in the status strip; no capture/recording behavior changes.
+- Filters and Columns are closed by default and open on demand from their respective toolbar icons in the side pane at widths of at least 740 logical pixels. Closing an editor retains all active filters and per-mode settings. The separate Side tools toggle is removed to reduce toolbar clutter; narrow Trace panels retain the existing inline fallback.
 - Exact column widths are disclosed on demand, independently per Trace UI and mode. No persisted configuration schema change; existing widths remain in the view model.
 - Native X11 column-width acceptance now opens both independent width editors. Existing accessibility labels and freeze button role retained.
 
@@ -21,6 +22,8 @@ Owner direction: reduce crowded Trace controls using meaningful icons and hover 
 | REQ-TRACE-011 | main.rs | Filter marker, count, accessible name and clear action; native filter checks required |
 | REQ-TRACE-018/023 | main.rs | Existing per-view freeze and settings; native independence tests required |
 | REQ-UX-003/012 | main.rs, trace_tools.rs | Stable control geometry; existing live status layout regression from #336 |
+
+On-demand side pane behavior was updated on this branch; a narrow-pane inline fallback remains an explicit UX limitation. A native screenshot and regression verification are still required.
 
 No requirement status promoted. No local Rust toolchain or graphical session available. Rustfmt, Clippy, workspace build/test, Windows/Linux native CI and visual acceptance remain required before integration. No physical hardware test claimed.
 
