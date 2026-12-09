@@ -7,67 +7,19 @@ use canexus_core::{
     time::TimestampQuality,
     SourceId,
 };
-use canexus_plugin_canopen::canopen::{sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence};
 use canexus_hardware::{worker::Health, BusState};
+use canexus_plugin_canopen::{
+    canopen::{sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
+    monitor::{default_pdo, transfer, PdoActivity},
+};
 use eframe::egui;
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-mod transfer;
-
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CHANNELS: usize = canexus_core::app_service::MAX_PHYSICAL_ENDPOINTS;
-
-/// Activity on the predefined PDO connection set, not a decoded mapping.
-#[derive(Clone, Copy, Debug, Default)]
-struct PdoActivity {
-    rx: [u64; 8],
-    tx: [u64; 8],
-    last: Option<PdoObservation>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PdoObservation {
-    sequence: u64,
-    cob_id: u32,
-    direction: EventDirection,
-    bytes: [u8; 8],
-    len: usize,
-}
-
-impl PdoActivity {
-    fn observe(&mut self, slot: usize, event: &Observed<CanFrame>) {
-        let counts = match event.direction {
-            EventDirection::Rx => &mut self.rx,
-            EventDirection::Tx => &mut self.tx,
-        };
-        counts[slot] = counts[slot].saturating_add(1);
-        let data = event.value.data();
-        let mut bytes = [0; 8];
-        bytes[..data.len()].copy_from_slice(data);
-        self.last = Some(PdoObservation {
-            sequence: event.id.sequence,
-            cob_id: event.value.id().raw(),
-            direction: event.direction,
-            bytes,
-            len: data.len(),
-        });
-    }
-
-    fn observed(&self) -> bool {
-        self.last.is_some()
-    }
-}
-
-/// Return the node and alternating TPDO/RPDO slots for default PDO1–4.
-fn default_pdo(raw: u32) -> Option<(usize, usize)> {
-    if !(0x181..=0x57f).contains(&raw) || raw & 0x7f == 0 {
-        return None;
-    }
-    Some(((raw & 0x7f) as usize - 1, (raw as usize >> 7) - 3))
-}
 
 fn pdo_counts(counts: &[u64; 8]) -> String {
     format!(
@@ -268,8 +220,8 @@ impl<'a> Collector<'a> {
             {
                 channel.transfers[(raw - 0x701) as usize].observe(event, now);
             }
-            if let Some((node, slot)) = default_pdo(raw) {
-                channel.pdo[node].observe(slot, event);
+            if let Some((node, _)) = default_pdo(raw) {
+                channel.pdo[node].observe(event, now);
                 continue;
             }
             let (node, side) = match raw {
@@ -503,10 +455,10 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                         ui.label(format!("{} / {}", row.sdo_requests, row.sdo_responses));
                         ui.label(row.sdo_last.map_or_else(|| "None observed".into(), sdo_text));
                         ui.label(row.transfer.text());
-                        ui.label(pdo_counts(&row.pdo.rx));
-                        ui.label(pdo_counts(&row.pdo.tx));
-                        if let Some(last) = row.pdo.last {
-                            ui.label(format!("0x{:03X} {:?} · seq {} · {:02X?}", last.cob_id, last.direction, last.sequence, &last.bytes[..last.len]));
+                        ui.label(pdo_counts(row.pdo.rx()));
+                        ui.label(pdo_counts(row.pdo.tx()));
+                        if let Some(last) = row.pdo.last() {
+                            ui.label(format!("0x{:03X} {:?} · seq {} · {:02X?}", last.event.value.id().raw(), last.event.direction, last.event.id.sequence, last.event.value.data()));
                         } else {
                             ui.label("None observed");
                         }
@@ -606,15 +558,15 @@ mod tests {
         assert_eq!(b.rows.len(), 1);
         let row = &a.rows[0];
         assert_eq!(row.node.get(), 3);
-        assert_eq!(row.pdo.rx, [1, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(row.pdo.tx, [0, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(b.rows[0].pdo.rx, [0, 0, 0, 0, 0, 0, 1, 0]);
-        assert_eq!(b.rows[0].pdo.tx, [0; 8]);
-        let last = row.pdo.last.unwrap();
-        assert_eq!(last.sequence, 1);
-        assert_eq!(last.cob_id, 0x203);
-        assert_eq!(last.direction, EventDirection::Tx);
-        assert_eq!(&last.bytes[..last.len], &[0x12, 0x34]);
+        assert_eq!(*row.pdo.rx(), [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(*row.pdo.tx(), [0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(*b.rows[0].pdo.rx(), [0, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(*b.rows[0].pdo.tx(), [0; 8]);
+        let last = row.pdo.last().unwrap();
+        assert_eq!(last.event.id.sequence, 1);
+        assert_eq!(last.event.value.id().raw(), 0x203);
+        assert_eq!(last.event.direction, EventDirection::Tx);
+        assert_eq!(last.event.value.data(), &[0x12, 0x34]);
         assert_eq!(presence(&snapshot, a, row, ms(100)), Presence::Unknown);
     }
 
