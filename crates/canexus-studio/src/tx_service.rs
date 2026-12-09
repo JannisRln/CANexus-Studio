@@ -521,11 +521,7 @@ impl TxGate {
     }
 
     /// Recheck the operation-specific grant before every scheduler pass.
-    pub(crate) fn reconcile_nmt(
-        &mut self,
-        service: &mut AppService,
-        engine: &mut TxEngine,
-    ) {
+    pub(crate) fn reconcile_nmt(&mut self, service: &mut AppService, engine: &mut TxEngine) {
         if let Some((client, _, permission)) = self.nmt {
             if let Err(error) = service.verify_approval(client, self.session, permission) {
                 engine.cancel_nmt(&format!("NMT approval lost: {}", describe(&error)));
@@ -2264,6 +2260,53 @@ pub(crate) mod tests {
             exclusive_bench: true,
             write_confirmed: write,
         }
+    }
+
+    #[test]
+    fn physical_nmt_grant_is_ephemeral_and_revocation_withdraws_work() {
+        use crate::send_engine::nmt::{Phase, Request};
+        use canexus_plugin_canopen::canopen::{NmtCommand, NmtTarget};
+        let mut rig = physical_rig(&[OpenMode::Transmit]);
+        let request = Request {
+            serial: 1,
+            channel: ChannelId::new(0),
+            target: NmtTarget::All,
+            command: NmtCommand::EnterPreOperational,
+            broadcast_confirmed: true,
+            heartbeat_timeout: Duration::from_secs(1),
+        };
+        assert!(rig.gate.begin_nmt(&mut rig.service, request).is_err());
+        rig.arm().unwrap();
+        let client = rig.gate.client().unwrap();
+        let permission = Permission::DiagnosticRequest(rig.gate.endpoints[0]);
+        let scope = Scope::Session(rig.session);
+        let mut unconfirmed = request;
+        unconfirmed.broadcast_confirmed = false;
+        assert!(rig.gate.begin_nmt(&mut rig.service, unconfirmed).is_err());
+        assert!(rig.service.verify_approval(client, rig.session, permission).is_err());
+        rig.gate.begin_nmt(&mut rig.service, request).unwrap();
+        rig.engine.begin_nmt(request, SOURCE, Duration::ZERO);
+        assert!(rig.engine.nmt_status().busy());
+        assert!(rig.gate.begin_canopen(&mut rig.service, physical_sdo_request(false)).is_err());
+        let frames = rig.engine.step(Duration::ZERO, 1);
+        assert_eq!(frames.len(), 1);
+        rig.service.revoke(client, scope, permission);
+        rig.gate.reconcile_nmt(&mut rig.service, &mut rig.engine);
+        assert!(!rig.engine.may_dispatch(frames[0].request));
+        assert!(matches!(rig.engine.nmt_status().phase, Phase::Failed(_)));
+        assert!(rig.gate.nmt.is_none());
+        assert!(rig.service.verify_approval(client, rig.session, permission).is_err());
+
+        // A new explicit action may proceed only with a fresh grant.
+        rig.gate.begin_nmt(&mut rig.service, request).unwrap();
+        rig.engine.begin_nmt(request, SOURCE, Duration::from_millis(1));
+        let frames = rig.engine.step(Duration::from_millis(1), 1);
+        assert_eq!(frames.len(), 1);
+        rig.engine.confirm_host(frames[0].request, Duration::from_millis(2));
+        rig.gate.finish_nmt(&mut rig.service, &mut rig.engine);
+        assert_eq!(rig.engine.nmt_status().phase, Phase::DriverAccepted);
+        assert!(rig.gate.nmt.is_none());
+        assert!(rig.service.verify_approval(client, rig.session, permission).is_err());
     }
 
     #[test]

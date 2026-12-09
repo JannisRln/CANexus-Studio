@@ -5,7 +5,9 @@
 use canexus_core::{
     event::ChannelId,
     time::TimestampOrigin,
-    transmit::{JobId, TxAuthorization, TxEvent, TxEventKind, TxJobSpec, TxScheduler, TxTimestampKind},
+    transmit::{
+        JobId, TxAuthorization, TxEvent, TxEventKind, TxJobSpec, TxScheduler, TxTimestampKind,
+    },
     SourceId,
 };
 use canexus_plugin_canopen::canopen::{nmt, NmtCommand, NmtTarget};
@@ -139,9 +141,7 @@ impl Controller {
             TxEventKind::Confirmed { job, .. } if *job == expected => {
                 self.job = None;
                 self.status.phase = match event.timestamp {
-                    TxTimestampKind::Confirmation(TimestampOrigin::Host) => {
-                        Phase::DriverAccepted
-                    }
+                    TxTimestampKind::Confirmation(TimestampOrigin::Host) => Phase::DriverAccepted,
                     _ => Phase::Failed("Missing physical driver acceptance".into()),
                 };
             }
@@ -167,7 +167,9 @@ pub(crate) fn healthy(health: &canexus_hardware::worker::Health) -> bool {
     health.phase == canexus_hardware::worker::Phase::Running
         && health.fault.is_none()
         && health.close_fault.is_none()
-        && health.caps.is_some_and(|caps| caps.transmit && !caps.shared_without_init)
+        && health
+            .caps
+            .is_some_and(|caps| caps.transmit && !caps.shared_without_init)
         && health.tx_armed
         && health.bus.state == canexus_hardware::BusState::ErrorActive
         && health.bus.chip_state_reports > 0

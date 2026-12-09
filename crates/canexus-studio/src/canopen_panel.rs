@@ -261,7 +261,9 @@ impl CanopenPanel {
                     ui.label("NMT pending driver confirmation");
                 }
                 nmt::Phase::DriverAccepted => {
-                    ui.label("NMT accepted by driver — check actual heartbeat; ECU state not verified");
+                    ui.label(
+                        "NMT accepted by driver — check actual heartbeat; ECU state not verified",
+                    );
                 }
                 nmt::Phase::Failed(reason) => {
                     ui.colored_label(ui.visuals().error_fg_color, reason);

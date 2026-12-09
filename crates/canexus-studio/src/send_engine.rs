@@ -942,7 +942,10 @@ impl TxEngine {
 
     /// Stops and disposes every job and refuses further starts (REQ-TX-009).
     pub fn dispose(&mut self, reason: DisposeReason) {
-        self.nmt.cancel(&mut self.scheduler, "Capture stopped before NMT confirmation");
+        self.nmt.cancel(
+            &mut self.scheduler,
+            "Capture stopped before NMT confirmation",
+        );
         self.canopen.cancel(&mut self.scheduler);
         self.sequences.stop_all(self.now, &mut self.scheduler);
         self.scheduler.dispose(reason);
@@ -1109,7 +1112,8 @@ impl TxEngine {
     }
 
     fn stop_every_job(&mut self) {
-        self.nmt.cancel(&mut self.scheduler, "NMT cancelled by Stop all or disarm");
+        self.nmt
+            .cancel(&mut self.scheduler, "NMT cancelled by Stop all or disarm");
         self.canopen.cancel(&mut self.scheduler);
         // Sequences first, so none can start another send after the stop.
         self.sequences.stop_all(self.now, &mut self.scheduler);
@@ -1596,8 +1600,16 @@ mod tests {
     fn physical_nmt_engine() -> TxEngine {
         TxEngine::with_target(&TxTarget::Physical {
             channels: vec![
-                PhysicalChannel { channel: 2, label: "test".into(), transmit: true },
-                PhysicalChannel { channel: 3, label: "listen".into(), transmit: false },
+                PhysicalChannel {
+                    channel: 2,
+                    label: "test".into(),
+                    transmit: true,
+                },
+                PhysicalChannel {
+                    channel: 3,
+                    label: "listen".into(),
+                    transmit: false,
+                },
             ],
         })
     }

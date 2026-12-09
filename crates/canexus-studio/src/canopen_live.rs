@@ -147,7 +147,9 @@ impl Snapshot {
                 .rows
                 .iter()
                 .find(|row| row.node == node)
-                .is_some_and(|row| matches!(presence(self, channel, row, timeout), Presence::Fresh { .. })),
+                .is_some_and(|row| {
+                    matches!(presence(self, channel, row, timeout), Presence::Fresh { .. })
+                }),
         }
     }
 
@@ -351,7 +353,11 @@ impl<'a> Collector<'a> {
         if !request.valid() || self.capture_loss != 0 {
             return false;
         }
-        let Some(channel) = self.channels.iter().find(|state| state.channel == request.channel) else {
+        let Some(channel) = self
+            .channels
+            .iter()
+            .find(|state| state.channel == request.channel)
+        else {
             return false;
         };
         if channel.uncertain() {
@@ -363,7 +369,9 @@ impl<'a> Collector<'a> {
                 .monitor
                 .node(node)
                 .and_then(|report| report.heartbeat)
-                .is_some_and(|report| now.saturating_sub(report.observed_at) < request.heartbeat_timeout),
+                .is_some_and(|report| {
+                    now.saturating_sub(report.observed_at) < request.heartbeat_timeout
+                }),
         }
     }
 
@@ -731,7 +739,10 @@ mod tests {
         let output = Mutex::new(Snapshot::default());
         let mut collector = Collector::new(
             SOURCE,
-            vec![(ChannelId::new(0), "A".into()), (ChannelId::new(1), "B".into())],
+            vec![
+                (ChannelId::new(0), "A".into()),
+                (ChannelId::new(1), "B".into()),
+            ],
             &output,
         );
         let mut request = crate::send_engine::nmt::Request {

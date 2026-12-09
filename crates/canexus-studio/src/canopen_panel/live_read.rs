@@ -93,7 +93,11 @@ impl Form {
                 None
             }
         });
-        let armed = tx.is_some_and(TxLink::canopen_armed);
+        let nmt_busy = tx.is_some_and(|link| link.nmt_status().busy());
+        let armed = tx.is_some_and(TxLink::canopen_armed) && !nmt_busy;
+        if nmt_busy {
+            ui.label("Wait for the pending NMT command before starting SDO.");
+        }
         if channel.is_none() {
             ui.label("Start a single physical transmit-capable channel to enable active SDO.");
         } else if !armed {

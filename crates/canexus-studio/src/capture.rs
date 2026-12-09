@@ -2388,7 +2388,11 @@ fn run(
         }
         // Recheck actual channel health and upstream loss before NMT dispatch.
         if runtime.engine.nmt_status().busy() {
-            let request = runtime.engine.nmt_status().request.expect("pending NMT request");
+            let request = runtime
+                .engine
+                .nmt_status()
+                .request
+                .expect("pending NMT request");
             let healthy = hw.as_deref().is_some_and(|hw| {
                 hw.channels.iter().any(|channel| {
                     channel.request.desktop_channel == request.channel.get()
