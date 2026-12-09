@@ -325,7 +325,9 @@ impl Binding {
         for channel in access.can_channels {
             let session = access.session.expect("validated CAN scope");
             let subscription = match service.capture(session) {
-                Some(StartedProvider::Can(capture)) => capture.subscribe(channel.source, 1),
+                Some(StartedProvider::Can(capture)) => {
+                    capture.subscribe_channel(channel.source, channel.channel, 1)
+                }
                 _ => {
                     service.disconnect(client);
                     return Err(ErrorKind::InvalidScope);
@@ -622,8 +624,8 @@ impl Binding {
                 }
                 first = false;
             }
-            // Authorize each dequeue. The bounded scan may consume a page of
-            // unrelated observations sharing the same physical source.
+            // Authorize each dequeue. Mixed-channel shared batches still
+            // require exact filtering before crossing the worker boundary.
             let (frames, overflow, pending) = state.take(query.limit as usize)?;
             let remaining = query
                 .wait
@@ -967,10 +969,18 @@ impl CanEvents {
             }
         }
         let status = self.subscription.status().ok_or("stale_handle")?;
-        let retained = self
-            .batch
-            .as_ref()
-            .map_or(0, |batch| batch.batch.len() - self.offset);
+        let retained = self.batch.as_ref().map_or(0, |batch| {
+            batch.batch.events()[self.offset..]
+                .iter()
+                .filter(|event| event.channel == self.channel.channel)
+                .count()
+        });
+        // A mixed batch can end with unrelated observations. Release it before
+        // sleeping so that the next wake cannot collide with a stale tail.
+        if retained == 0 {
+            self.batch = None;
+            self.offset = 0;
+        }
         Ok((
             frames,
             status.overflow_events,
