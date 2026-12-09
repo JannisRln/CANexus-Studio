@@ -287,7 +287,7 @@ fn virtual_trace_rows_keep_constant_pitch_at_different_scroll_positions() {
                 )),
                 ..Default::default()
             };
-            let _ = context.run_ui(input, |ui| {
+            let mut frame_output = context.run_ui(input, |ui| {
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
                     let pitch = LINE_HEIGHT + ui.spacing().item_spacing.y;
@@ -324,6 +324,7 @@ fn virtual_trace_rows_keep_constant_pitch_at_different_scroll_positions() {
                     assert!((output.content_size.y - expected_height).abs() < 1.0);
                 });
             });
+            frame_output.textures_delta.clear();
         }
     }
 }
