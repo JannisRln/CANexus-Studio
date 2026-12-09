@@ -76,6 +76,18 @@ jobs:
       - name: Test
         if: steps.workspace.outputs.present == 'true'
         run: cargo test --locked --workspace --all-targets
+      - name: Test desktop hardware capture against mock ABI
+        if: steps.workspace.outputs.present == 'true'
+        shell: bash
+        run: |
+          cmake -S crates/canexus-hardware/native -B build/native-contract -DCX_MOCK=ON
+          cmake --build build/native-contract --config Release
+          if [ "$RUNNER_OS" = Windows ]; then
+            export CANEXUS_TEST_SHIM="$PWD/build/native-contract/Release/canexus_mock.dll"
+          else
+            export CANEXUS_TEST_SHIM="$PWD/build/native-contract/libcanexus_mock.so"
+          fi
+          cargo test --locked -p canexus-studio capture::tests:: -- --ignored --test-threads=1
       - name: Check opt-in publication benchmark
         if: steps.workspace.outputs.present == 'true'
         run: |

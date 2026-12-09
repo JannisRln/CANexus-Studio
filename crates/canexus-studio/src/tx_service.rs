@@ -1,5 +1,5 @@
 //! Desktop side of the application service's active-operation contract
-//! (DEV-017, DEV-DEC-016, DEV-DEC-021).
+//! (DEV-017, DEV-DEC-021, DEV-DEC-027).
 //!
 //! The capture worker owns the [`AppService`]. This module holds everything
 //! the desktop adds around it:
@@ -7,16 +7,16 @@
 //! - [`DesktopTxAuthority`] is the [`TxAuthority`] hook: it applies arm,
 //!   disarm and stop-all to the adapters' transmit handles and tells the
 //!   worker (through [`GateShared`]) when the engine has to follow.
-//! - [`TxGate`] is the GUI client of that service. The Send panel's arm, the
-//!   Vector "Arm TX (real bus)" toggle, Disarm and Stop all go through it, and
-//!   it re-checks the service approval before every start and every worker
-//!   pass. The scheduler and adapter checks stay a second gate.
+//! - [`TxGate`] is the measurement owner's GUI client. It establishes TX
+//!   readiness at successful capture start and re-checks service approval
+//!   before every job start and worker pass. The scheduler and adapter
+//!   checks stay a second gate.
 //! - [`DesktopTraceProvider`] and [`DesktopProjectInfo`] serve the bounded
 //!   read-only queries of the service.
 //! - [`SdoGate`] gives the virtual CANopen explorer an approval on the capture
 //!   worker's own service and the operation registry for SDO request/response.
 //!
-//! Nothing here persists an approval and nothing arms by itself (DEV-DEC-016).
+//! Readiness and approvals are never persisted across measurements.
 
 use std::{
     sync::{
@@ -29,8 +29,8 @@ use std::{
 use canexus_core::{
     app_service::{
         AppService, ClientHandle, Command, ErrorKind, HostError, OperationId, Origin, Permission,
-        ProjectDetails, ProjectHandle, ProjectInfoProvider, Reply, ResourceInfo, ResourceStatus,
-        Scope, ServiceError, SessionHandle, TraceProvider, TraceQuery, TraceRow, TraceSelector,
+        ProjectDetails, ProjectHandle, ProjectInfoProvider, ResourceInfo, ResourceStatus, Scope,
+        ServiceError, SessionHandle, TraceProvider, TraceQuery, TraceRow, TraceSelector,
         TxArmRequest, TxAuthority, TxEndpoint, SERVICE_VERSION,
     },
     can::CanFrame,
@@ -1046,7 +1046,7 @@ pub(crate) mod tests {
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
 
     use canexus_core::{
-        app_service::{ApprovalInfo, PhysicalStartError, PhysicalStartRequest, PhysicalStarter},
+        app_service::{ApprovalInfo, PhysicalStartError, PhysicalStartRequest, PhysicalStarter, Reply},
         can::{CanFrameFlags, CanId},
         event::ChannelId,
         ingest::{BatchBudget, IngestConfig},
@@ -1969,6 +1969,22 @@ pub(crate) mod tests {
         );
         assert!(gate.complete(ticket, vec![9]).is_err(), "not twice either");
         assert!(!gate.is_approved(true) && !gate.is_approved(false));
+        assert!(gate.begin().is_err());
+    }
+
+    #[test]
+    fn measurement_stop_all_cancels_sdo_without_revoking_readiness() {
+        let rig = sdo_rig();
+        let mut gate = SdoGate::new();
+        gate.approve(Some(&rig.live)).unwrap();
+        let ticket = gate.begin().unwrap();
+        {
+            let mut service = rig.service.lock();
+            service.stop_measurement_tx_jobs(rig.live.session);
+            assert!(rig.gate.check_start(&service, &[0]).is_ok());
+        }
+        assert!(!gate.is_approved(true));
+        assert!(gate.complete(ticket, vec![9]).is_err());
         assert!(gate.begin().is_err());
     }
 
