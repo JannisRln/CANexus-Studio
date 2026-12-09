@@ -24,7 +24,8 @@ These are work boundaries, not claims that separate agents have been started. Cr
 ## Parallel implementation handoffs (2026-12-09)
 
 - [#349](https://github.com/JannisRln/CANexus-Studio/pull/349) is Agent 4's persistence draft, using `GeneratorConfig` and `builtin.interactive_generator`. Adopt the canonical key and legacy compatibility alias below. Review legacy sequence preservation, DBC revision validation and exact-head CI before adoption. Initial `38aa80d` source contains duplicated definitions/trailing fragments; reported to the owner, not merged.
-- [#350](https://github.com/JannisRln/CANexus-Studio/pull/350) is the independent atomic live DBC payload update increment (REQ-TX-023). It replaces active signal values in one scheduler encoding, keeps the old payload on failure and avoids multiplexor restart. Code and regression tests committed; CI not yet verified. New slots use the updated frame, already requested frames remain unchanged. No owner/session fence or workspace integration is claimed by that PR.
+- [#350](https://github.com/JannisRln/CANexus-Studio/pull/350) independently implemented atomic DBC payload replacement (REQ-TX-023), but is **closed, superseded and not merged**: Agent 1's runtime branch `feat/DEV-012-interactive-generator-runtime` at `7484cffe` implements the same replacement plus frame/on-change support and deterministic tests. Avoid duplicate patches; transfer useful regression scenarios (valid+invalid same-set edit, invalid mux switch, unchanged job identity) into the runtime review. CI still unverified.
+- [#351](https://github.com/JannisRln/CANexus-Studio/pull/351) is Agent 2's standalone UI draft: stable per-instance renderer, virtual rows and explicit intent output; host binding and DBC/sequence integration are not implemented. Review exact head and use the authoritative runtime/portable model; no independent scheduler.
 
 ## Design choices to implement and review
 
