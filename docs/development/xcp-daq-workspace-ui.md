@@ -10,7 +10,10 @@ extends the existing project-owned XCP widget; no active ECU worker binding.
    Packet monitor tabs. The existing `builtin.xcp.monitor` configuration
    remains compatible; old saved titles are preserved. Specify CAN IDs,
    channel and optional source ID. Source is mandatory for an exact route;
-   an empty source is explicitly a passive multi-source monitor only.
+   an empty source is explicitly a passive multi-source monitor only. Choose
+   from observed source/channel pairs. Source IDs remain runtime-only; a
+   portable logical project channel is selected separately and does not imply
+   a verified hardware mapping.
 2. Select a present project ELF and inspect a case-sensitive search page.
    Indexing uses the existing bounded project ELF snapshot, DWARF parser
    and exact qualified selector resolver on a resource worker, with no GUI
@@ -44,7 +47,9 @@ and physical ECU qualification remain open. No new requirement status.
 
 ## Verification
 
-Desktop unit tests cover legacy JSON, source-qualified route validation,
+Desktop unit tests cover actual portable DWARF fixture inspection, resource
+replacement refusal/reload, runtime-only source IDs and duplicate isolation,
+legacy JSON, source-qualified route validation,
 ODT byte-budget preview, unverified packet classifications and portable
 selection round-trip/duplicate rejection. Windows/Linux workspace and
 native desktop CI required. Manual/native feature-specific accessibility
