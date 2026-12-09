@@ -31,7 +31,10 @@ use crate::{
 /// Built-in catalog. A known type can still be unavailable in the current renderer.
 pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.trace", "Trace"),
-    ("builtin.measurement_configuration", "Measurement Configuration"),
+    (
+        "builtin.measurement_configuration",
+        "Measurement Configuration",
+    ),
     ("builtin.inspector", "Inspector"),
     ("builtin.graphics", "Graphics"),
     ("builtin.numeric", "Numeric Display"),
@@ -1776,9 +1779,14 @@ mod tests {
         let first_binding =
             projected_binding(first.clone(), &mut slots, &mut used, directory.path(), true)
                 .unwrap();
-        let second_binding =
-            projected_binding(second.clone(), &mut slots, &mut used, directory.path(), true)
-                .unwrap();
+        let second_binding = projected_binding(
+            second.clone(),
+            &mut slots,
+            &mut used,
+            directory.path(),
+            true,
+        )
+        .unwrap();
         assert!(first_binding.is_measurement_configuration());
         assert!(second_binding.is_measurement_configuration());
         assert_ne!(first_binding.panel(), second_binding.panel());
@@ -1788,9 +1796,14 @@ mod tests {
         target.widgets.push(first.clone());
         assert!(widget_room(&second, &target));
 
-        let restored =
-            projected_binding(first, &mut slots, &mut HashSet::new(), directory.path(), true)
-                .unwrap();
+        let restored = projected_binding(
+            first,
+            &mut slots,
+            &mut HashSet::new(),
+            directory.path(),
+            true,
+        )
+        .unwrap();
         assert_eq!(restored.panel(), first_binding.panel());
         let mut unsupported = second;
         unsupported.configuration = "{}".into();
@@ -1801,8 +1814,8 @@ mod tests {
     fn measurement_configuration_moves_duplicates_closes_and_restores() {
         let directory = tempfile::tempdir().unwrap();
         let kind = "builtin.measurement_configuration";
-        let (mut pages, _, _) =
-            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let project_dir = directory.path().to_path_buf();
+        let (mut pages, _, _) = ProjectPages::open(None, project_dir).unwrap();
         pages
             .apply(WorkspaceCommand::AddPage {
                 id: "setup".into(),
