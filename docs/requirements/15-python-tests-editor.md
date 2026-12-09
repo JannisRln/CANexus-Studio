@@ -43,12 +43,13 @@
 
 ## CPython preparation and activation (owner decision 2026-12-09)
 
-Canonical new requirements REQ-SCR-027–034 and native job ownership are in [Scripting and Automation](08-scripting-automation.md#owner-decision-2026-12-09--cpython-preparation-and-native-execution). This section defines the worker-side lifecycle for REQ-SCR-028; exact cache/IPC formats and worker reuse policy remain implementation details.
+Canonical new requirements REQ-SCR-027–041 and native job ownership are in [Scripting and Automation](08-scripting-automation.md#owner-decision-2026-12-09--cpython-preparation-and-native-execution). This section defines the worker-side lifecycle for REQ-SCR-028; exact cache/IPC formats and worker reuse policy remain implementation details.
 
 | Phase | Contract |
 |---|---|
 | Discover / Compile | Inspect configured source without executing it or importing project packages; validate syntax and compile source to reusable CPython code objects/bytecode on a bounded background worker. Report diagnostics with original file/line. No auto-run, package installation or generated project-side artifacts. |
 | Prepare | Only after explicit script trust/launch approval, start the isolated CPython worker; verify dependencies, execute initialization/imports, register typed callbacks, declare native jobs, allocate bounded buffers and resolve portable logical channel/signal bindings against the configuration. No application active operations during preparation. |
+| Warm-up / Bind | Optional, explicitly declared and authorized initialization hooks or supported native compilation of known signatures using local/synthetic inputs; allocate bounded buffers, bind logical references and report effective runtime/transport/profile and readiness. No arbitrary implicit calls, package installs or active application operations. See REQ-SCR-036–041. |
 | Ready | Freeze the source/dependency/configuration revision and registered declarations for the upcoming run; expose readiness, diagnostics and preparation time. Changes invalidate readiness. |
 | Activate / Running | A start barrier binds exact live project/session/generation/endpoint identities, installs subscriptions before first applicable events and activates only explicitly enabled, authorized jobs. Run prepared callbacks without application-controlled source compilation, startup or lazy imports on the hot path. Report dynamic Python compilation/imports if allowed by the user runtime; they never run in capture/recorder threads or provide native timing guarantees. |
 | Stop / Failed | Fence new commands, cancel native jobs, revoke grants, drain/report bounded pending results, release subscriptions and stop/reap workers or reset them to an explicitly clean state. Reject late events and results. Report timeout/crash and incomplete work; process-tree containment and OS resource controls remain required for stronger isolation. |
