@@ -776,17 +776,8 @@ fn active_page(model: &WorkspaceDefinition) -> &WorkspacePage {
         .expect("validated active page")
 }
 
-fn fresh_id(model: &WorkspaceDefinition, prefix: &str, reserved: &[Binding]) -> String {
-    (1..)
-        .map(|index| format!("{prefix}-{index}"))
-        .find(|id| {
-            !model
-                .pages()
-                .iter()
-                .any(|page| page.id == *id || page.widgets.iter().any(|widget| widget.id == *id))
-                && !reserved.iter().any(|binding| binding.instance.id == *id)
-        })
-        .expect("finite bounded workspace")
+fn fresh_id() -> Result<String, String> {
+    canexus_project::new_workspace_id()
 }
 
 fn target_tabs(page: &WorkspacePage) -> String {
@@ -807,6 +798,9 @@ pub(crate) struct ProjectPages {
     slots: WidgetSlots,
     graph: Graph,
     name_input: String,
+    file_name_input: String,
+    new_page_name: String,
+    new_page_title: String,
     catalog_query: String,
     selected_widget: String,
     widget_title: String,
@@ -826,6 +820,7 @@ impl ProjectPages {
         let mut slots = WidgetSlots::default();
         let projection = project(active_page(&model), &directory, &mut slots)?;
         let name_input = active_page(&model).name.clone();
+        let file_name_input = active_page(&model).id.clone();
         let initial = model.clone();
         Ok((
             Self {
@@ -836,6 +831,9 @@ impl ProjectPages {
                 slots,
                 graph: projection.graph,
                 name_input,
+                file_name_input,
+                new_page_name: String::new(),
+                new_page_title: String::new(),
                 catalog_query: String::new(),
                 selected_widget: String::new(),
                 widget_title: String::new(),
@@ -882,7 +880,9 @@ impl ProjectPages {
         self.slots.contains(panel)
     }
     pub(crate) fn dirty(&self, saved: Option<&WorkspaceDefinition>) -> bool {
-        &self.model != saved.unwrap_or(&self.initial)
+        !self
+            .model
+            .same_portable_layout(saved.unwrap_or(&self.initial))
     }
 
     pub(crate) fn capture(&mut self, layout: &Layout<Panel>, views: &Views) -> Result<(), String> {
@@ -895,7 +895,7 @@ impl ProjectPages {
                 continue;
             }
             let kind = static_kind(panel).ok_or("Missing dynamic widget instance")?;
-            let id = fresh_id(&self.model, "widget", &bindings);
+            let id = fresh_id()?;
             let instance = WidgetInstance {
                 id,
                 kind: kind.into(),
@@ -969,7 +969,10 @@ impl ProjectPages {
             .position(|page| page.id == active)
             .expect("validated active page");
         pages[index] = page;
-        let model = WorkspaceDefinition::new(active, pages).map_err(|e| e.to_string())?;
+        let model = self
+            .model
+            .replace_layout(active, pages)
+            .map_err(|e| e.to_string())?;
         self.slots.retain(&model);
         self.model = model;
         self.bindings = bindings;
@@ -991,6 +994,8 @@ impl ProjectPages {
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
+        self.file_name_input
+            .clone_from(&active_page(&self.model).id);
         self.remove_confirmed = false;
         self.widget_title.clear();
         Ok((projection.layout, projection.views))
@@ -1009,6 +1014,8 @@ impl ProjectPages {
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
+        self.file_name_input
+            .clone_from(&active_page(&self.model).id);
         self.remove_confirmed = false;
         self.widget_title.clear();
         Ok((projection.layout, projection.views))
@@ -1043,19 +1050,53 @@ impl ProjectPages {
                 active_page(&self.model).widgets.len()
             ));
             ui.separator();
-            if ui
-                .add_enabled(
-                    self.model.pages().len() < MAX_WORKSPACE_PAGES,
-                    egui::Button::new("+ Page"),
+            ui.menu_button("+ Page", |ui| {
+                let name = ui.label("Page file name (required)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_page_name)
+                        .char_limit(64)
+                        .hint_text("engine-analysis"),
                 )
-                .clicked()
-            {
-                let id = fresh_id(&self.model, "page", &[]);
-                command = Some(WorkspaceCommand::AddPage {
-                    name: format!("Page {}", self.model.pages().len() + 1),
-                    id,
-                });
-            }
+                .labelled_by(name.id);
+                ui.label("Lowercase letters, digits, - and _. Starts with a letter.");
+                let title = ui.label("Display title (optional)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_page_title)
+                        .char_limit(128)
+                        .hint_text("Engine analysis"),
+                )
+                .labelled_by(title.id);
+                let valid = canexus_project::valid_page_name(&self.new_page_name);
+                let duplicate = self
+                    .model
+                    .pages()
+                    .iter()
+                    .any(|page| page.id == self.new_page_name);
+                if duplicate {
+                    ui.label("This page file name already exists.");
+                }
+                if valid && !duplicate {
+                    ui.label(format!("canexus/pages/{}.toml", self.new_page_name));
+                }
+                if ui
+                    .add_enabled(
+                        valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
+                        egui::Button::new("Create page"),
+                    )
+                    .clicked()
+                {
+                    let id = self.new_page_name.clone();
+                    let name = if self.new_page_title.trim().is_empty() {
+                        id.clone()
+                    } else {
+                        self.new_page_title.trim().to_owned()
+                    };
+                    command = Some(WorkspaceCommand::AddPage { id, name });
+                    self.new_page_name.clear();
+                    self.new_page_title.clear();
+                    ui.close();
+                }
+            });
             ui.menu_button("Add widget", |ui| {
                 let search_label = ui.label("Search widgets");
                 ui.horizontal(|ui| {
@@ -1104,11 +1145,18 @@ impl ProjectPages {
                         .on_disabled_hover_text("Widget or workspace instance limit reached.")
                         .clicked()
                     {
+                        let id = match fresh_id() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
                         command = Some(WorkspaceCommand::AddWidget {
                             page: page.id.clone(),
                             tabs: target_tabs(page),
                             widget: WidgetInstance {
-                                id: fresh_id(&self.model, "widget", &self.bindings),
+                                id,
                                 kind: kind.into(),
                                 title: label.into(),
                                 configuration_version: 1,
@@ -1125,14 +1173,41 @@ impl ProjectPages {
             });
             ui.menu_button("Manage page", |ui| {
                 let page = active_page(&self.model);
-                let name_label = ui.label("Page name");
+                ui.label(format!("File: canexus/pages/{}.toml", page.id));
+                let file_label = ui.label("Page file name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.file_name_input)
+                        .char_limit(64)
+                        .hint_text("engine-analysis"),
+                )
+                .labelled_by(file_label.id);
+                let valid = canexus_project::valid_page_name(&self.file_name_input);
+                let duplicate = self
+                    .model
+                    .pages()
+                    .iter()
+                    .any(|other| other.id != page.id && other.id == self.file_name_input);
+                if ui
+                    .add_enabled(
+                        valid && !duplicate && self.file_name_input != page.id,
+                        egui::Button::new("Rename page file"),
+                    )
+                    .clicked()
+                {
+                    command = Some(WorkspaceCommand::RenamePageFile {
+                        page: page.id.clone(),
+                        new_id: self.file_name_input.clone(),
+                    });
+                    ui.close();
+                }
+                let name_label = ui.label("Display title");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name_input)
                         .char_limit(128)
                         .hint_text("Page name"),
                 )
                 .labelled_by(name_label.id);
-                if ui.button("Rename page").clicked() {
+                if ui.button("Rename display title").clicked() {
                     command = Some(WorkspaceCommand::RenamePage {
                         page: page.id.clone(),
                         name: self.name_input.clone(),
@@ -1287,9 +1362,16 @@ impl ProjectPages {
                         .add_enabled(room, egui::Button::new("Duplicate widget"))
                         .clicked()
                     {
+                        let new_id = match fresh_id() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
                         command = Some(WorkspaceCommand::DuplicateWidget {
                             widget: widget.id.clone(),
-                            new_id: fresh_id(&self.model, "widget", &self.bindings),
+                            new_id,
                             title: format!("{} copy", widget.title),
                             page: target.id.clone(),
                             tabs: target_tabs(target),

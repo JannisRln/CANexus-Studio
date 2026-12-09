@@ -46,7 +46,7 @@
 ## Scope guardrails
 
 - No GitHub Issues. Markdown in the CANexus-Studio repository is the source of truth.
-- CANexus is independently installed; only its single project file is required in an ECU repository.
+- CANexus is independently installed; only its root manifest is mandatory; optional modular files follow ADR-014 (2026-12-09).
 - No requirement to open multiple Git worktrees simultaneously.
 - Ethernet integration remains a later capability; architecture must accommodate it.
 - Priorities, benchmark reference hardware, file format choice, Python runtime packaging and safety model require separate technical decisions.

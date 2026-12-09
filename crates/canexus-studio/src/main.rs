@@ -22,6 +22,7 @@ mod native_renderer;
 mod offline_source;
 mod plot;
 mod plugin_ui;
+mod project_navigation;
 mod project_pages;
 mod project_ui;
 mod recording_controller;
@@ -3000,7 +3001,15 @@ impl App {
             }
             self.project_pages = None;
             match project_pages::ProjectPages::open(model, directory) {
-                Ok((pages, layout, views)) => {
+                Ok((mut pages, mut layout, mut views)) => {
+                    if let Some(navigation) = self.project.navigation() {
+                        let selected = navigation.apply(pages.model());
+                        if let Ok((restored, restored_views)) = pages.restore_saved(Some(selected))
+                        {
+                            layout = restored;
+                            views = restored_views;
+                        }
+                    }
                     self.project_pages = Some(pages);
                     self.install_workspace_page(layout, views, false);
                     self.layout_message = Some("Project workspace loaded".into());
@@ -3094,6 +3103,7 @@ impl App {
         let views = self.current_workspace_views();
         let pages = self.project_pages.as_mut().expect("checked above");
         pages.capture(&self.layout, &views)?;
+        self.project.queue_navigation(pages.model());
         let active = pages
             .graphics_panels()
             .filter(|(panel, _, _)| self.layout.contains(panel))
@@ -3144,6 +3154,7 @@ impl App {
         self.layout_message = Some(match pages.restore_saved(saved) {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views, false);
+                self.project.acknowledge_workspace_merge();
                 "Saved project layout restored; unsaved layout changes discarded".into()
             }
             Err(error) => format!("Unable to restore project layout: {error}"),
@@ -3160,6 +3171,9 @@ impl App {
         match result {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views, true);
+                if let Some(pages) = &self.project_pages {
+                    self.project.queue_navigation(pages.model());
+                }
                 self.layout_message = None;
             }
             Err(error) => {
@@ -3177,7 +3191,7 @@ impl App {
             return;
         }
         let dirty = self.project_workspace_dirty();
-        let busy = self.project.workspace_busy();
+        let busy = self.project.workspace_busy() || self.project.navigation_busy();
         if closing && (dirty || busy) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.workspace_exit_pending = true;
@@ -4288,6 +4302,34 @@ impl eframe::App for App {
             self.signals.apply_project_dbcs(dbcs);
             self.plugins.set_project(self.project.open_project());
             self.install_open_project_workspace();
+        }
+        if let Some((submitted, saved)) = self.project.take_workspace_merge() {
+            if self.sync_project_page().is_ok()
+                && self
+                    .project_pages
+                    .as_ref()
+                    .is_some_and(|pages| pages.model().same_portable_layout(&submitted))
+            {
+                if let Some(pages) = &mut self.project_pages {
+                    match pages.restore_saved(Some(saved)) {
+                        Ok((layout, views)) => {
+                            self.install_workspace_page(layout, views, true);
+                            self.project.acknowledge_workspace_merge();
+                            self.layout_message =
+                                Some("Independent external page edits merged".into());
+                        }
+                        Err(error) => {
+                            self.layout_message = Some(format!(
+                                "Merged layout saved but cannot be displayed: {error}"
+                            ))
+                        }
+                    }
+                }
+            } else {
+                self.layout_message = Some(
+                    "Merged layout saved; newer local edits retained. Restore saved layout to resolve before saving again.".into(),
+                );
+            }
         }
         // Invalidate ephemeral project modes even when Device setup is hidden.
         if self.source_choice == SourceChoice::Vector && self.project.hardware_setup().is_err() {

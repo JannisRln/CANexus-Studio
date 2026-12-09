@@ -1,4 +1,4 @@
-//! Explicit, optimistic workspace and logical-channel manifest updates (DEV-029).
+//! Explicit project page and logical-channel updates (DEV-029).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
+use crate::page_storage::PageStore;
+
 use crate::{
-    load_str, parse_definition, read_project_text, validate_channel_definitions, ChannelDefinition,
-    LoadError, LoadedProject, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
+    load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
+    ChannelDefinition, LoadError, LoadedProject, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
 };
 
 /// Whether the save changed the file.
@@ -34,8 +36,8 @@ impl fmt::Display for WorkspaceSaveError {
         match self {
             Self::Load(error) => write!(f, "{error}"),
             Self::Conflict => f.write_str("project changed on disk; reload before saving"),
-            Self::Edit(message) => write!(f, "cannot edit project manifest: {message}"),
-            Self::Io(error) => write!(f, "cannot save project manifest: {error}"),
+            Self::Edit(message) => write!(f, "cannot edit project configuration: {message}"),
+            Self::Io(error) => write!(f, "cannot save project configuration: {error}"),
         }
     }
 }
@@ -68,17 +70,20 @@ pub struct WorkspaceEdit {
     path: PathBuf,
     original: String,
     workspace: Option<WorkspaceDefinition>,
+    pages: PageStore,
 }
 
 impl WorkspaceEdit {
     /// Opens and validates a bounded existing manifest at an absolute path.
     pub fn open(path: &Path) -> Result<Self, LoadError> {
         let original = read_project_text(path)?;
-        let (definition, _) = parse_definition(&original)?;
+        parse_definition(&original)?;
+        let pages = PageStore::read(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             original,
-            workspace: definition.workspace,
+            workspace: pages.model()?,
+            pages,
         })
     }
 
@@ -86,11 +91,13 @@ impl WorkspaceEdit {
     /// Resource resolution and manifest parsing both occur on the caller's worker.
     pub fn open_project(path: &Path) -> Result<(LoadedProject, Self), LoadError> {
         let original = read_project_text(path)?;
-        let project = load_str(path, &original)?;
+        let pages = PageStore::read(path)?;
+        let project = load_str_with_pages(path, &original, pages.model()?)?;
         let editor = Self {
             path: path.to_path_buf(),
             original,
             workspace: project.definition.workspace.clone(),
+            pages,
         };
         Ok((project, editor))
     }
@@ -101,7 +108,7 @@ impl WorkspaceEdit {
         self.workspace.as_ref()
     }
 
-    /// Saves only the layout; `None` removes the workspace section.
+    /// Saves independently discovered pages; never rewrites the manifest.
     pub fn save(
         &mut self,
         workspace: Option<&WorkspaceDefinition>,
@@ -109,34 +116,41 @@ impl WorkspaceEdit {
         if read_project_text(&self.path)? != self.original {
             return Err(WorkspaceSaveError::Conflict);
         }
-        if workspace == self.workspace.as_ref() {
-            return Ok(WorkspaceSaveOutcome::Unchanged);
-        }
-
-        let edited = edit_document(&self.original, workspace)?;
-        if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
-            return Err(LoadError::TooLarge {
-                limit: MAX_PROJECT_FILE_BYTES,
+        let outcome = self.pages.save(&self.path, workspace)?;
+        self.workspace = self.pages.model()?;
+        if let (Some(saved), Some(draft)) = (&mut self.workspace, workspace) {
+            let (mut active, mut pages) = saved.clone().into_parts();
+            if pages.iter().any(|page| page.id == draft.active_page()) {
+                active = draft.active_page().to_owned();
             }
-            .into());
+            // Current tab selection is local to this edit session.
+            for page in &mut pages {
+                let Some(previous) = draft.pages().iter().find(|old| old.id == page.id) else {
+                    continue;
+                };
+                for node in &mut page.nodes {
+                    if let crate::DockNode::Tabs {
+                        id,
+                        widgets,
+                        active,
+                    } = node
+                    {
+                        if let Some(crate::DockNode::Tabs {
+                            widgets: old_widgets,
+                            active: old_active,
+                            ..
+                        }) = previous.nodes.iter().find(|node| node.id() == id.as_str())
+                        {
+                            if widgets == old_widgets {
+                                *active = *old_active;
+                            }
+                        }
+                    }
+                }
+            }
+            *saved = WorkspaceDefinition::new(active, pages)?;
         }
-
-        // Independently verify the generated manifest before touching disk.
-        let (definition, _) = parse_definition(&edited)?;
-        if definition.workspace.as_ref() != workspace {
-            return Err(WorkspaceSaveError::Edit(
-                "workspace round-trip failed".into(),
-            ));
-        }
-        if without_workspace(&self.original)? != without_workspace(&edited)? {
-            return Err(WorkspaceSaveError::Edit(
-                "unrelated project data would change".into(),
-            ));
-        }
-
-        self.persist_edit(edited)?;
-        self.workspace = workspace.cloned();
-        Ok(WorkspaceSaveOutcome::Updated)
+        Ok(outcome)
     }
 
     /// Saves portable logical channels without modifying the workspace,
@@ -219,10 +233,6 @@ impl WorkspaceEdit {
     }
 }
 
-fn without_workspace(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
-    without_section(text, "workspace")
-}
-
 fn without_section(text: &str, section: &str) -> Result<toml::Table, WorkspaceSaveError> {
     let mut table: toml::Table = text
         .strip_prefix('\u{feff}')
@@ -231,37 +241,6 @@ fn without_section(text: &str, section: &str) -> Result<toml::Table, WorkspaceSa
         .map_err(|error: toml::de::Error| WorkspaceSaveError::Edit(error.to_string()))?;
     table.remove(section);
     Ok(table)
-}
-
-fn edit_document(
-    original: &str,
-    workspace: Option<&WorkspaceDefinition>,
-) -> Result<String, WorkspaceSaveError> {
-    let bom = original.starts_with('\u{feff}');
-    let mut document: DocumentMut = original
-        .strip_prefix('\u{feff}')
-        .unwrap_or(original)
-        .parse()
-        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-    document.as_table_mut().remove("workspace");
-    if let Some(workspace) = workspace {
-        let mut text = String::new();
-        workspace.write_toml(&mut text);
-        let mut replacement: DocumentMut = text
-            .parse()
-            .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-        let item = replacement
-            .as_table_mut()
-            .remove("workspace")
-            .ok_or_else(|| WorkspaceSaveError::Edit("missing generated workspace".into()))?;
-        document.as_table_mut().insert("workspace", item);
-    }
-    let edited = document.to_string();
-    Ok(if bom {
-        format!("\u{feff}{edited}")
-    } else {
-        edited
-    })
 }
 
 /// Update individual fields instead of regenerating the entire channel section.

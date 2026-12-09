@@ -26,8 +26,11 @@ fi
 
 package=$(realpath "$1")
 
+# Allow slow Ubuntu mirrors to finish installing dependencies. The GUI
+# smoke itself retains its independent 20-second deadline.
+package_timeout_seconds=600
 echo "Checking Ubuntu package in pinned image $image"
-timeout --foreground 240s docker run --rm --platform linux/amd64 \
+timeout --foreground "${package_timeout_seconds}s" docker run --rm --platform linux/amd64 \
   --mount "type=bind,source=$package,target=/tmp/canexus-studio.deb,readonly" \
   --mount "type=bind,source=$host_ca_bundle,target=/tmp/host-ca-certificates.crt,readonly" \
   "$image" bash -euo pipefail -c '
@@ -77,7 +80,7 @@ timeout --foreground 240s docker run --rm --platform linux/amd64 \
   ' || {
     status=$?
     if [[ $status -eq 124 ]]; then
-      echo "Clean Ubuntu package check exceeded its 240 second timeout" >&2
+      echo "Clean Ubuntu package check exceeded its ${package_timeout_seconds} second timeout" >&2
     fi
     exit "$status"
   }

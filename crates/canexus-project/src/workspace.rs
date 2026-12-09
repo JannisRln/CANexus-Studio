@@ -73,6 +73,7 @@ pub struct FloatingGroup {
 /// A named, ordered workspace page, with its own dock tree and widgets.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkspacePage {
+    /// User-defined portable file stem; stable across display-title changes.
     pub id: String,
     pub name: String,
     pub floating: bool,
@@ -87,6 +88,8 @@ pub struct WorkspacePage {
 pub struct WorkspaceDefinition {
     pub(super) active_page: String,
     pub(super) pages: Vec<WorkspacePage>,
+    // Draft-only rename provenance, newest source first; never serialized.
+    pub(crate) page_renames: BTreeMap<String, Vec<String>>,
 }
 
 fn invalid(message: impl Into<String>) -> LoadError {
@@ -104,6 +107,35 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Validates a user-chosen page file stem for Windows, Linux and Git.
+///
+/// Names use 1–64 lowercase ASCII letters, digits, hyphens or underscores,
+/// start with a letter, and exclude Windows device names. They are never
+/// generated from a counter or UUID.
+#[must_use]
+pub fn valid_page_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.as_bytes()[0].is_ascii_lowercase()
+        || !name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return false;
+    }
+    if matches!(name, "con" | "prn" | "aux" | "nul") {
+        return false;
+    }
+    for prefix in ["com", "lpt"] {
+        if let Some(suffix) = name.strip_prefix(prefix) {
+            if suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_digit() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn valid_label(label: &str) -> bool {
     !label.trim().is_empty() && label.len() <= 256 && !label.chars().any(char::is_control)
 }
@@ -118,7 +150,9 @@ impl WorkspaceDefinition {
         let mut widget_ids = BTreeSet::new();
         let mut total_config = 0usize;
         for page in &pages {
-            if !valid_id(&page.id) || !page_ids.insert(page.id.as_str()) || !valid_label(&page.name)
+            if !valid_page_name(&page.id)
+                || !page_ids.insert(page.id.as_str())
+                || !valid_label(&page.name)
             {
                 return Err(invalid("invalid or duplicate page identity/name"));
             }
@@ -149,7 +183,11 @@ impl WorkspaceDefinition {
         if !page_ids.contains(active_page.as_str()) {
             return Err(invalid("active_page does not refer to an existing page"));
         }
-        Ok(Self { active_page, pages })
+        Ok(Self {
+            active_page,
+            pages,
+            page_renames: BTreeMap::new(),
+        })
     }
 
     #[must_use]
@@ -168,79 +206,112 @@ impl WorkspaceDefinition {
         (self.active_page, self.pages)
     }
 
-    pub(crate) fn write_toml(&self, out: &mut String) {
+    /// Replaces the validated layout while retaining pending file renames.
+    pub fn replace_layout(
+        &self,
+        active_page: String,
+        pages: Vec<WorkspacePage>,
+    ) -> Result<Self, LoadError> {
+        let mut updated = Self::new(active_page, pages)?;
+        updated.page_renames = self.page_renames.clone();
+        updated
+            .page_renames
+            .retain(|id, _| updated.pages.iter().any(|page| &page.id == id));
+        Ok(updated)
+    }
+
+    /// Compares the portable layout without current page or tab selection.
+    #[must_use]
+    pub fn same_portable_layout(&self, other: &Self) -> bool {
+        self.pages.len() == other.pages.len()
+            && self.pages.iter().zip(&other.pages).all(|(a, b)| {
+                let mut a = a.clone();
+                let mut b = b.clone();
+                clear_tab_selection(&mut a);
+                clear_tab_selection(&mut b);
+                a == b
+            })
+    }
+}
+
+/// Normalizes transient tab selection for portable storage.
+pub(crate) fn clear_tab_selection(page: &mut WorkspacePage) {
+    for node in &mut page.nodes {
+        if let DockNode::Tabs { active, .. } = node {
+            *active = 0;
+        }
+    }
+}
+
+pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> String {
+    let mut output = String::new();
+    let out = &mut output;
+    let _ = writeln!(out, "schema_version = {WORKSPACE_SCHEMA_VERSION}");
+    if let Some(order) = order {
+        let _ = writeln!(out, "order = {order}");
+    }
+    out.push_str("\n[page]\n");
+    string_field(out, "id", &page.id);
+    string_field(out, "name", &page.name);
+    let _ = writeln!(out, "floating = {}", page.floating);
+    if let Some(root) = &page.root {
+        string_field(out, "root", root);
+    }
+    for widget in &page.widgets {
+        out.push_str("\n[[page.widgets]]\n");
+        string_field(out, "id", &widget.id);
+        string_field(out, "type", &widget.kind);
+        string_field(out, "title", &widget.title);
         let _ = writeln!(
             out,
-            "\n[workspace]\nschema_version = {WORKSPACE_SCHEMA_VERSION}"
+            "configuration_version = {}",
+            widget.configuration_version
         );
-        string_field(out, "active_page", &self.active_page);
-        for page in &self.pages {
-            out.push_str("\n[[workspace.pages]]\n");
-            string_field(out, "id", &page.id);
-            string_field(out, "name", &page.name);
-            let _ = writeln!(out, "floating = {}", page.floating);
-            if let Some(root) = &page.root {
-                string_field(out, "root", root);
-            }
-            for widget in &page.widgets {
-                out.push_str("\n[[workspace.pages.widgets]]\n");
-                string_field(out, "id", &widget.id);
-                string_field(out, "type", &widget.kind);
-                string_field(out, "title", &widget.title);
-                let _ = writeln!(
-                    out,
-                    "configuration_version = {}",
-                    widget.configuration_version
-                );
-                string_field(out, "configuration", &widget.configuration);
-            }
-            for node in &page.nodes {
-                out.push_str("\n[[workspace.pages.nodes]]\n");
-                string_field(out, "id", node.id());
-                match node {
-                    DockNode::Tabs {
-                        widgets, active, ..
-                    } => {
-                        string_field(out, "kind", "tabs");
-                        let _ = writeln!(out, "active = {active}");
-                        out.push_str("widgets = [");
-                        for (index, widget) in widgets.iter().enumerate() {
-                            if index != 0 {
-                                out.push_str(", ");
-                            }
-                            quote(out, widget);
-                        }
-                        out.push_str("]\n");
+        string_field(out, "configuration", &widget.configuration);
+    }
+    for node in &page.nodes {
+        out.push_str("\n[[page.nodes]]\n");
+        string_field(out, "id", node.id());
+        match node {
+            DockNode::Tabs { widgets, .. } => {
+                string_field(out, "kind", "tabs");
+                out.push_str("widgets = [");
+                for (index, widget) in widgets.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
                     }
-                    DockNode::Split {
-                        axis,
-                        ratio_per_mille,
-                        first,
-                        second,
-                        ..
-                    } => {
-                        string_field(out, "kind", "split");
-                        string_field(
-                            out,
-                            "axis",
-                            match axis {
-                                DockAxis::Horizontal => "horizontal",
-                                DockAxis::Vertical => "vertical",
-                            },
-                        );
-                        let _ = writeln!(out, "ratio_per_mille = {ratio_per_mille}");
-                        string_field(out, "first", first);
-                        string_field(out, "second", second);
-                    }
+                    quote(out, widget);
                 }
+                out.push_str("]\n");
             }
-            for group in &page.floating_groups {
-                out.push_str("\n[[workspace.pages.floating_groups]]\n");
-                string_field(out, "root", &group.root);
-                let _ = writeln!(out, "width = {}\nheight = {}", group.width, group.height);
+            DockNode::Split {
+                axis,
+                ratio_per_mille,
+                first,
+                second,
+                ..
+            } => {
+                string_field(out, "kind", "split");
+                string_field(
+                    out,
+                    "axis",
+                    match axis {
+                        DockAxis::Horizontal => "horizontal",
+                        DockAxis::Vertical => "vertical",
+                    },
+                );
+                let _ = writeln!(out, "ratio_per_mille = {ratio_per_mille}");
+                string_field(out, "first", first);
+                string_field(out, "second", second);
             }
         }
     }
+    for group in &page.floating_groups {
+        out.push_str("\n[[page.floating_groups]]\n");
+        string_field(out, "root", &group.root);
+        let _ = writeln!(out, "width = {}\nheight = {}", group.width, group.height);
+    }
+    output
 }
 
 fn string_field(out: &mut String, key: &str, value: &str) {
@@ -398,7 +469,11 @@ fn parse_node(value: &Value) -> Result<DockNode, LoadError> {
             Ok(DockNode::Tabs {
                 id: string(t, "id")?,
                 widgets,
-                active: integer(t, "active")?,
+                active: if t.contains_key("active") {
+                    integer(t, "active")?
+                } else {
+                    0
+                },
             })
         }
         Some("split") => {
@@ -432,7 +507,7 @@ fn parse_group(value: &Value) -> Result<FloatingGroup, LoadError> {
     })
 }
 
-fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
+pub(crate) fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
     let t = table(
         value,
         &[
@@ -468,19 +543,4 @@ fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
             .map(parse_group)
             .collect::<Result<_, _>>()?,
     })
-}
-
-pub(crate) fn parse(value: Option<&Value>) -> Result<Option<WorkspaceDefinition>, LoadError> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let t = table(value, &["schema_version", "active_page", "pages"])?;
-    if integer::<u32>(t, "schema_version")? != WORKSPACE_SCHEMA_VERSION {
-        return Err(invalid("unsupported workspace schema version"));
-    }
-    let pages = array(t, "pages", MAX_WORKSPACE_PAGES)?
-        .iter()
-        .map(parse_page)
-        .collect::<Result<_, _>>()?;
-    WorkspaceDefinition::new(string(t, "active_page")?, pages).map(Some)
 }

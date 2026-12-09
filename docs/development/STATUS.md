@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-029/025 modular named page files — implementation branch
+
+- [#331](https://github.com/JannisRln/CANexus-Studio/pull/331) includes the ADR-014 documentation from #327, corrected per the owner: required user-defined unique page file names instead of generated UUIDs, without prototype migration. Code implements discovered page files, sparse order keys, field-level edits, three-way merge, cooperating writer lock, scoped publication and in-session retry, local navigation and Git fixtures. The earlier exact-head `ce13b950` Linux Rust CI passed, but predates the merge/recovery/navigation and name changes. Current-head CI is not yet verified; DEV-025/029 remain In Progress. See [traceability](DEV-029-modular-page-storage.md).
+
 ## DEV-032 message timing analysis — integrated increment
 
 - [#323](https://github.com/JannisRln/CANexus-Studio/pull/323) squash-merged as `9f767cafd4d19c41826a36b35f37b72155e00a7a` on 2026-12-09. Bounded source/channel/ID/direction-qualified cycle timing, jitter, timeout evidence and loss fences; streaming offline CLI for ASC/BLF/MDF4/PCAPNG.

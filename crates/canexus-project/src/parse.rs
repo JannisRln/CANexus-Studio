@@ -272,7 +272,13 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
     }
 
     let plugins = crate::plugin_requirements::parse(root.get("plugins"), &mut diagnostics)?;
-    let workspace = crate::workspace::parse(root.get("workspace"))?;
+    if root.contains_key("workspace") {
+        return Err(schema_error(
+            "workspace",
+            "obsolete inline prototype layout; recreate it as separate page files",
+        ));
+    }
+    let workspace = None;
     Ok((
         ProjectDefinition {
             name,

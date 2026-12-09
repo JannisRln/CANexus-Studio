@@ -1,10 +1,12 @@
 # Project Model & Portability
 
+**Owner clarification 2026-12-09:** [ADR-014](29-adr-014-modular-project-storage.md) supersedes the single-file layout constraint. No migration or compatibility converter for old prototype files is required.
+
 **Status:** Proposed · **Revision:** 0.6
 
 ## Confirmed product behavior
 
-CANexus-Studio itself is installed independently from ECU projects. In an existing ECU repository, the user wants **only one additional CANexus project file**, provisionally named `canexus.toml`; existing DBC, ELF build artifacts, optional A2L, EDS, scripts, diagnostic descriptions and source files remain in their existing locations. CANexus does not impose its own folder layout.
+CANexus-Studio itself is installed independently from ECU projects. In an existing ECU repository, the user wants **one mandatory root manifest, `canexus.toml`**, with optional modular configuration files; existing DBC, ELF build artifacts, optional A2L, EDS, scripts, diagnostic descriptions and source files remain in their existing locations. CANexus does not impose its own folder layout.
 
 For example:
 
@@ -29,7 +31,7 @@ elf = "build/firmware.elf"
 diagnostics = ["diagnostics/uds.yaml"]
 ```
 
-The file name and schema are **examples**, not yet approved.
+The root filename is decided by DEV-DEC-015; the modular format follows [ADR-014](29-adr-014-modular-project-storage.md).
 
 ## Requirements
 
@@ -38,9 +40,9 @@ The file name and schema are **examples**, not yet approved.
 | REQ-PROJ-001 | P0 | Proposed | All internal resource paths resolve relative to the CANexus project file, never the process working directory. |
 | REQ-PROJ-002 | P0 | Proposed | Moving or copying an ECU directory with its existing resources must not require path edits. |
 | REQ-PROJ-003 | P0 | Proposed | An ECU Git checkout/worktree must load resources belonging to that checkout, not another copy. |
-| REQ-PROJ-004 | P0 | Proposed | Only one CANexus-specific project configuration file is needed inside the ECU repository. |
+| REQ-PROJ-004 | P0 | Proposed | Only the root manifest is mandatory; optional page files are automatically discovered without a central include list. |
 | REQ-PROJ-005 | P0 | Proposed | CANexus binaries, plugins, caches, logs, trace recordings and personal settings live outside ECU repositories by default. |
-| REQ-PROJ-006 | P0 | Proposed | The project file is human-readable, versioned, deterministic to serialize, and Git-diff-friendly. |
+| REQ-PROJ-006 | P0 | Proposed | Shared project files are human-readable, independently versioned, deterministic to serialize, and Git-diff-friendly (ADR-014). |
 | REQ-PROJ-007 | P1 | Proposed | Missing files are reported individually with clear path and resolution actions; no fallback to files in other clones. |
 | REQ-PROJ-008 | P1 | Proposed | External file dependencies, when permitted, are explicitly identified as non-portable. |
 | REQ-PROJ-009 | P1 | Proposed | Project settings can be opened and edited without changing ECU source files. |
@@ -61,7 +63,6 @@ Script files may already exist in the ECU repository, or may be referenced throu
 
 ## Open decisions
 
-- Is `canexus.toml` the final filename?
 - Exact precedence and explicit promotion of personal presets into shared project configuration.
 - Permitted references outside the project directory.
 - Handling of OS-specific hardware aliases without saving machine-specific paths.
@@ -70,10 +71,10 @@ Script files may already exist in the ECU repository, or may be referenced throu
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-PROJ-011 | Accepted | The project window/workspace layout is stored directly in `canexus.toml` by default, including dock tree, tabs, stable panel instances, floating intent and portable per-panel configuration. Personal reusable presets, application preferences and physical monitor placement remain application-local. No separate project layout file is required. |
+| REQ-PROJ-011 | Accepted | Each shared workspace page is stored in an independently discovered file, including dock topology, stable panel instances, floating intent and portable configuration. Personal presets, transient state and monitor placement remain local. See ADR-014. |
 | REQ-PROJ-012 | Accepted | ECU project references portable logical channels; physical device mappings are machine-local. |
 
-Acceptance: two checkouts resolve distinct DBCs and restore their own project layouts; saving a changed layout modifies only the opened `canexus.toml`; personal preset edits and opening/closing an unchanged project leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings never auto-select a transmit device.
+Acceptance: two checkouts resolve distinct DBCs and restore their own project layouts; saving a changed layout modifies only affected page files; personal preset edits and opening/closing an unchanged project leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings never auto-select a transmit device.
 
 Local mapping identity and store: see DEV-DEC-020 in [DECISIONS.md](../development/DECISIONS.md) (key = canonical absolute project file path; moved or cloned projects are unmapped).
 
@@ -81,8 +82,8 @@ Open: named personal preset sharing/override schema (not project layout preceden
 
 ### Project layout persistence (owner direction, 2026-12-08)
 
-- Use a versioned, toolkit-neutral section of `canexus.toml` (see [ADR-013](28-adr-013-project-pages-widgets.md)); ordered pages, stable page/widget IDs, dock order, split ratios, active tabs, floating state, portable logical window sizes/relative positions and per-panel view settings are project configuration. Refer to separately defined dashboards by stable ID; do not duplicate their definitions.
+- Use independently versioned, toolkit-neutral page files per [ADR-014](29-adr-014-modular-project-storage.md); stable IDs, independent order keys, dock topology, floating intent and explicitly shared view defaults are project configuration. Current page/tab, focus and transient navigation are local. Refer to separately defined dashboards by stable ID; do not duplicate their definitions.
 - Restore the project layout on open or switch. A missing layout uses the application default, not another project's layout. With no project open, application-local layout remains available. Do not silently override an existing project layout with local state.
 - Persist on explicit project Save/Save As, with dirty-state tracking and save/discard/cancel on close/switch. Do not write during dragging or resizing; opening without edits is read-only. Save atomically, preserve unrelated TOML keys/comments, detect external edits, and refuse destructive writes to unsupported/malformed data. No implicit modification on monitor recovery.
 - Physical monitor identity, DPI-specific absolute geometry, physical channel mappings, recent files, theme, credentials, capture data and active-operation grants are not shared. Reconcile floating windows to a visible display when a saved monitor is unavailable; preserve logical layout and unavailable plugin placeholders.
-- Acceptance: round-trip a split/tab workspace with two independent Trace panels and floating windows; restore it in a second checkout and on Windows/Linux with different monitors; save project A without changing project B or any extra project files; verify no-op saves, legacy projects without layout, unknown panel types and unsupported schema versions. Never arm TX or execute scripts on restore. Implementation and native evidence are tracked by DEV-025/029/022.
+- Acceptance: round-trip a split/tab workspace with two independent Trace panels and floating windows; restore it in a second checkout and on Windows/Linux with different monitors; save project A without changing project B or unrelated project files; verify no-op saves, empty page directories, unknown panel types and unsupported schema versions. Never arm TX or execute scripts on restore. Implementation and native evidence are tracked by DEV-025/029/022.

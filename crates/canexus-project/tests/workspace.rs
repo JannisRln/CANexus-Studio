@@ -5,6 +5,14 @@ use canexus_project::{
 
 const PROJECT: &str = "schema_version = 1\n[project]\nname = \"ECU\"\n";
 
+const PAGE_A: &str = "engine";
+const PAGE_B: &str = "diagnostics";
+
+fn portable_page(mut page: WorkspacePage, id: &str) -> WorkspacePage {
+    page.id = id.into();
+    page
+}
+
 fn widget(id: &str, kind: &str, configuration: &str) -> WidgetInstance {
     WidgetInstance {
         id: id.into(),
@@ -84,15 +92,33 @@ fn legacy_project_has_no_workspace() {
 
 #[test]
 fn multi_page_round_trip_preserves_instances_and_unknown_providers() {
-    let (mut definition, _) = parse_definition(PROJECT).unwrap();
-    let workspace =
-        WorkspaceDefinition::new("calibration".into(), vec![page(), calibration()]).unwrap();
-    definition.workspace = Some(workspace.clone());
-    let text = definition.to_toml_string();
-    let (loaded, diagnostics) = parse_definition(&text).unwrap();
-    assert!(diagnostics.is_empty());
-    assert_eq!(loaded.workspace.as_ref(), Some(&workspace));
-    assert_eq!(loaded.to_toml_string(), text);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("canexus.toml");
+    std::fs::write(&path, PROJECT).unwrap();
+    let workspace = WorkspaceDefinition::new(
+        PAGE_B.into(),
+        vec![
+            portable_page(page(), PAGE_A),
+            portable_page(calibration(), PAGE_B),
+        ],
+    )
+    .unwrap();
+    let mut editor = canexus_project::WorkspaceEdit::open(&path).unwrap();
+    editor.save(Some(&workspace)).unwrap();
+    let loaded = canexus_project::load(&path)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
+    assert!(loaded.same_portable_layout(&workspace));
+    assert_eq!(loaded.active_page(), PAGE_A);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), PROJECT);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("canexus/pages"))
+            .unwrap()
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -156,14 +182,21 @@ fn independent_project_files_load_their_own_layouts() {
     std::fs::create_dir(&b).unwrap();
     let a = a.join("canexus.toml");
     let b = b.join("canexus.toml");
-    let (mut definition, _) = parse_definition(PROJECT).unwrap();
-    definition.workspace = Some(WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap());
-    let first = definition.to_toml_string();
-    std::fs::write(&a, &first).unwrap();
-    definition.workspace =
-        Some(WorkspaceDefinition::new("calibration".into(), vec![calibration()]).unwrap());
-    let second = definition.to_toml_string();
-    std::fs::write(&b, &second).unwrap();
+    std::fs::write(&a, PROJECT).unwrap();
+    std::fs::write(&b, PROJECT).unwrap();
+    let first =
+        WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
+    let second =
+        WorkspaceDefinition::new(PAGE_B.into(), vec![portable_page(calibration(), PAGE_B)])
+            .unwrap();
+    canexus_project::WorkspaceEdit::open(&a)
+        .unwrap()
+        .save(Some(&first))
+        .unwrap();
+    canexus_project::WorkspaceEdit::open(&b)
+        .unwrap()
+        .save(Some(&second))
+        .unwrap();
     let one = canexus_project::load(&a)
         .unwrap()
         .definition
@@ -174,10 +207,10 @@ fn independent_project_files_load_their_own_layouts() {
         .definition
         .workspace
         .unwrap();
-    assert_eq!(one.active_page(), "analysis");
-    assert_eq!(two.active_page(), "calibration");
-    assert_eq!(std::fs::read_to_string(a).unwrap(), first);
-    assert_eq!(std::fs::read_to_string(b).unwrap(), second);
+    assert_eq!(one.active_page(), PAGE_A);
+    assert_eq!(two.active_page(), PAGE_B);
+    assert_eq!(std::fs::read_to_string(a).unwrap(), PROJECT);
+    assert_eq!(std::fs::read_to_string(b).unwrap(), PROJECT);
 }
 
 #[test]
@@ -192,7 +225,8 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
     assert_eq!(edit.save(None).unwrap(), WorkspaceSaveOutcome::Unchanged);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
-    let model = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    let model =
+        WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
     assert_eq!(
         edit.save(Some(&model)).unwrap(),
         WorkspaceSaveOutcome::Updated
@@ -202,10 +236,11 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
     assert!(saved.contains("# Project comment"));
     assert!(saved.contains("extra = \"kept\""));
     assert!(saved.contains("name = 'ECU' # name comment"));
-    assert_eq!(
-        WorkspaceEdit::open(&path).unwrap().workspace(),
-        Some(&model)
-    );
+    assert!(WorkspaceEdit::open(&path)
+        .unwrap()
+        .workspace()
+        .unwrap()
+        .same_portable_layout(&model));
     assert_eq!(
         edit.save(Some(&model)).unwrap(),
         WorkspaceSaveOutcome::Unchanged
@@ -217,7 +252,12 @@ fn explicit_workspace_save_preserves_unrelated_data_and_noop_bytes() {
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("# name comment"));
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("canexus/pages"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -230,7 +270,8 @@ fn explicit_save_refuses_stale_or_unsupported_manifests() {
     let mut edit = WorkspaceEdit::open(&path).unwrap();
     let changed = format!("{PROJECT}# external edit\n");
     std::fs::write(&path, &changed).unwrap();
-    let model = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    let model =
+        WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
     assert!(matches!(
         edit.save(Some(&model)),
         Err(WorkspaceSaveError::Conflict)

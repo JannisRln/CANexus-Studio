@@ -208,7 +208,7 @@ jobs:
             bash packaging/run_atspi_wayland.sh installed/usr/bin/canexus-studio --floating-docking
       - name: Verify installation on clean Ubuntu
         if: runner.os == 'Linux'
-        timeout-minutes: 5
+        timeout-minutes: 12
         run: |
           package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
           bash packaging/check_clean_ubuntu.sh "$package"
