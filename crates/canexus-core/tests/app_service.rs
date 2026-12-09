@@ -627,8 +627,12 @@ fn physical_reservations_are_exclusive_across_projects_and_reusable_after_stop()
         (c2, p2, transmit),
         (c2, p2, independent),
     ] {
-        host.grant(client, Scope::Project(project), Permission::StartPhysical(ep))
-            .unwrap();
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartPhysical(ep),
+        )
+        .unwrap();
     }
 
     let first = start_physical_session(&mut host, c1, p1, read_only);
