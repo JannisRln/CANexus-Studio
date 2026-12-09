@@ -162,7 +162,6 @@ fn child_lines_are_capped_and_bounded() {
 #[test]
 fn expansion_is_bounded_and_cleared() {
     let mut state = Expansion::default();
-    state.set_enabled(true);
     for sequence in 0..(MAX_EXPANDED as u64 + 10) {
         state.toggle((SourceId::new(1), sequence));
     }
@@ -175,14 +174,29 @@ fn expansion_is_bounded_and_cleared() {
     assert_eq!(state.len(), 0);
     assert!(!state.active());
     state.toggle((SourceId::new(1), 5));
-    state.set_enabled(false);
-    assert_eq!(state.len(), 0, "disabling drops state");
+    assert!(state.active(), "expansion remains available after clear");
+}
+
+#[test]
+fn new_views_are_collapsed_and_expand_independently() {
+    let mut first = Expansion::default();
+    let mut second = Expansion::default();
+    let key = (SourceId::new(1), 3);
+    assert!(!first.active());
+    assert!(!first.is_expanded(&key));
+    first.toggle(key);
+    assert!(first.active());
+    assert!(first.is_expanded(&key));
+    assert!(!second.active());
+    second.toggle(key);
+    first.toggle(key);
+    assert!(!first.is_expanded(&key));
+    assert!(second.is_expanded(&key));
 }
 
 #[test]
 fn measured_child_count_replaces_the_estimate() {
     let mut state = Expansion::default();
-    state.set_enabled(true);
     let key = (SourceId::new(1), 3);
     state.toggle(key);
     assert_eq!(state.child_count(&key, 5), 5);

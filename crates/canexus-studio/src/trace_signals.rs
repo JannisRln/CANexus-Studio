@@ -1,7 +1,7 @@
 //! Decoded DBC signals in the Trace (REQ-TRACE-014, REQ-TRACE-056).
 //!
 //! Two consumers share one decoder: the Inspector lists every active signal of
-//! the selected frame, and optional expandable rows list `signal = value unit`
+//! the selected frame, and inline expandable rows list `signal = value unit`
 //! children below a frame row. Decoding runs per visible expanded row or per
 //! selected frame only, never per stored frame, and never panics: a payload
 //! that is too short fails the affected signals individually.
@@ -251,19 +251,18 @@ pub(crate) fn child_lines(signals: &FrameSignals) -> Vec<String> {
     }
 }
 
-/// Per-view expansion state: option flag, bounded expanded set and the last
-/// measured child line count of each expanded frame.
+/// Per-view expansion state: bounded expanded set and the last measured
+/// child line count of each expanded frame.
 #[derive(Debug, Default)]
 pub(crate) struct Expansion {
-    pub(crate) enabled: bool,
     order: VecDeque<FrameKey>,
     counts: HashMap<FrameKey, usize>,
 }
 
 impl Expansion {
-    /// Whether any frame is expanded and the option is on.
+    /// Whether any frame is expanded.
     pub(crate) fn active(&self) -> bool {
-        self.enabled && !self.order.is_empty()
+        !self.order.is_empty()
     }
 
     #[cfg(test)]
@@ -272,7 +271,7 @@ impl Expansion {
     }
 
     pub(crate) fn is_expanded(&self, key: &FrameKey) -> bool {
-        self.enabled && self.counts.contains_key(key)
+        self.counts.contains_key(key)
     }
 
     /// Expands or collapses `key`; the oldest expansion is dropped at the cap.
@@ -296,15 +295,7 @@ impl Expansion {
         self.counts.clear();
     }
 
-    /// Switches the option; turning it off also drops all expansions.
-    pub(crate) fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            self.clear();
-        }
-    }
-
-    /// Whether `key` is expanded (regardless of the option), for scans.
+    /// Expanded row keys for bounded layout scans.
     pub(crate) fn keys(&self) -> impl Iterator<Item = &FrameKey> {
         self.order.iter()
     }
