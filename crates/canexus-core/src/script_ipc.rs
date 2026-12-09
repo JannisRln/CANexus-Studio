@@ -1524,14 +1524,11 @@ mod tests {
         // Let the bridge enter the empty subscription's condition wait.
         // The service stays usable while it waits.
         thread::sleep(Duration::from_millis(30));
-        service
-            .lock()
-            .unwrap()
-            .revoke(
-                client,
-                Scope::Session(session),
-                Permission::ReceiveCapture(source),
-            );
+        service.lock().unwrap().revoke(
+            client,
+            Scope::Session(session),
+            Permission::ReceiveCapture(source),
+        );
         input
             .submit(
                 session.generation(),
