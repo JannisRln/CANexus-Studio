@@ -90,7 +90,11 @@ impl Draft {
         if !valid {
             return Err("CAN ID exceeds selected identifier width");
         }
-        if self.dbc.as_ref().is_some_and(|key| key.can_id != id || key.extended != self.extended) {
+        if self
+            .dbc
+            .as_ref()
+            .is_some_and(|key| key.can_id != id || key.extended != self.extended)
+        {
             return Err("DBC message identity does not match the frame");
         }
         if self.brs && !self.fd {
@@ -304,7 +308,9 @@ fn startable(row: &Message, channels: &[Channel]) -> bool {
         && row.problem.is_none()
         && row.draft.mode != Mode::Waveform
         && row.draft.validate().is_ok()
-        && channels.iter().any(|c| c.key == row.draft.channel && c.ready)
+        && channels
+            .iter()
+            .any(|c| c.key == row.draft.channel && c.ready)
 }
 
 fn removable(row: &Message) -> bool {
@@ -407,7 +413,10 @@ fn status_text(row: &Message, channels: &[Channel]) -> String {
         "Error".into()
     } else if row.status.active {
         "Active".into()
-    } else if !channels.iter().any(|c| c.key == row.draft.channel && c.ready) {
+    } else if !channels
+        .iter()
+        .any(|c| c.key == row.draft.channel && c.ready)
+    {
         "Not ready".into()
     } else if row.status.label.is_empty() {
         "Idle".into()
@@ -433,13 +442,19 @@ fn status_detail(row: &Message, channels: &[Channel]) -> String {
     if let Some(error) = &row.status.error {
         lines.push(error.clone());
     }
-    if !channels.iter().any(|c| c.key == row.draft.channel && c.ready) {
+    if !channels
+        .iter()
+        .any(|c| c.key == row.draft.channel && c.ready)
+    {
         lines.push("Logical channel is not TX-ready".into());
     }
     if let Some(delta) = row.status.last_lateness_us {
         lines.push(format!("Host scheduler lateness: {delta} µs"));
     }
-    lines.push(format!("Maximum host lateness: {} µs; request jitter: {} µs", row.status.max_lateness_us, row.status.max_request_jitter_us));
+    lines.push(format!(
+        "Maximum host lateness: {} µs; request jitter: {} µs",
+        row.status.max_lateness_us, row.status.max_request_jitter_us
+    ));
     if row.status.evidence_incomplete {
         lines.push("TX event evidence incomplete; counters may undercount".into());
     }
@@ -516,8 +531,10 @@ impl GeneratorUi {
         view: View<'_>,
         mut signal_editor: impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
     ) -> Vec<Action> {
-        ui.push_id(view.widget_key, |ui| self.render(ui, &view, &mut signal_editor))
-            .inner
+        ui.push_id(view.widget_key, |ui| {
+            self.render(ui, &view, &mut signal_editor)
+        })
+        .inner
     }
 
     fn render(
@@ -539,10 +556,12 @@ impl GeneratorUi {
             self.keyboard(ui, view, &order, row_focus.as_ref(), &mut actions);
         }
         // Never start from a stale pre-edit snapshot, including group starts.
-        if actions
-            .iter()
-            .any(|a| matches!(a, Action::Edit(..) | Action::SignalValue(..) | Action::SetGroup(..)))
-        {
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Edit(..) | Action::SignalValue(..) | Action::SetGroup(..)
+            )
+        }) {
             actions.retain(|a| !matches!(a, Action::Start(_)));
         }
         actions
@@ -602,7 +621,9 @@ impl GeneratorUi {
             });
             if ui
                 .add_enabled(can_start, egui::Button::new("Start selected"))
-                .on_disabled_hover_text("Select up to 32 enabled, valid, idle and TX-ready messages")
+                .on_disabled_hover_text(
+                    "Select up to 32 enabled, valid, idle and TX-ready messages",
+                )
                 .clicked()
             {
                 actions.push(Action::Start(
@@ -638,7 +659,8 @@ impl GeneratorUi {
                 .on_hover_text("Paste portable message definitions");
             if paste.clicked() {
                 paste.request_focus();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             focus_ids.push(paste.id);
             let select_all = ui.button("Select all");
@@ -646,7 +668,11 @@ impl GeneratorUi {
                 self.selected.clone_from(ids);
             }
             focus_ids.push(select_all.id);
-            ui.label(format!("{} / {} selected", self.selected.len(), view.rows.len()));
+            ui.label(format!(
+                "{} / {} selected",
+                self.selected.len(),
+                view.rows.len()
+            ));
         });
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui_with_layout(
@@ -742,13 +768,15 @@ impl GeneratorUi {
                 }
                 let height = ui.spacing().interact_size.y.max(HEIGHT);
                 let mut scroll = egui::ScrollArea::vertical().id_salt("messages");
-                if let Some(position) = self.focus_next.as_ref().and_then(|target| {
-                    order.iter().position(|&i| &view.rows[i].id == target)
-                }) {
-                        let line = if position == 0 { 0 } else { ends[position - 1] };
-                        scroll = scroll.vertical_scroll_offset(
-                            line as f32 * (height + ui.spacing().item_spacing.y),
-                        );
+                if let Some(position) = self
+                    .focus_next
+                    .as_ref()
+                    .and_then(|target| order.iter().position(|&i| &view.rows[i].id == target))
+                {
+                    let line = if position == 0 { 0 } else { ends[position - 1] };
+                    scroll = scroll.vertical_scroll_offset(
+                        line as f32 * (height + ui.spacing().item_spacing.y),
+                    );
                 }
                 scroll.show_rows(ui, height, total, |ui, visible| {
                     for line in visible {
@@ -822,7 +850,8 @@ impl GeneratorUi {
                         .on_hover_text("Select message (Ctrl/Shift for multi-selection)")
                 });
                 #[cfg(test)]
-                self.test_controls.insert((row.id.clone(), "select"), response.rect);
+                self.test_controls
+                    .insert((row.id.clone(), "select"), response.rect);
                 if self.focus_next.as_ref() == Some(&row.id) {
                     response.request_focus();
                     self.focus_next = None;
@@ -863,14 +892,18 @@ impl GeneratorUi {
                         .add_enabled(!row.signals.is_empty(), egui::Button::new(symbol))
                         .on_hover_text("Expand or collapse DBC signals");
                     #[cfg(test)]
-                    self.test_controls.insert((row.id.clone(), "expand"), toggle.rect);
+                    self.test_controls
+                        .insert((row.id.clone(), "expand"), toggle.rect);
                     if toggle.clicked() && !self.expanded.insert(row.id.clone()) {
                         self.expanded.remove(&row.id);
                     }
                 });
-                cell(ui, "name", NAME, |ui| edit_text(ui, &mut draft.name, 128, false));
+                cell(ui, "name", NAME, |ui| {
+                    edit_text(ui, &mut draft.name, 128, false)
+                });
                 cell(ui, "actions", COMMAND, |ui| {
-                    let start = ui.add_enabled(startable(row, view.channels), egui::Button::new("Start"));
+                    let start =
+                        ui.add_enabled(startable(row, view.channels), egui::Button::new("Start"));
                     if start.clicked() {
                         actions.push(Action::Start(vec![row.id.clone()]));
                     }
@@ -880,8 +913,10 @@ impl GeneratorUi {
                     }
                     #[cfg(test)]
                     {
-                        self.test_controls.insert((row.id.clone(), "start"), start.rect);
-                        self.test_controls.insert((row.id.clone(), "stop"), stop.rect);
+                        self.test_controls
+                            .insert((row.id.clone(), "start"), start.rect);
+                        self.test_controls
+                            .insert((row.id.clone(), "stop"), stop.rect);
                     }
                 });
                 cell(ui, "status", STATUS, |ui| {
@@ -891,7 +926,11 @@ impl GeneratorUi {
                     {
                         label.push_str(" · draft");
                     }
-                    label.push_str(&format!(" · {}/{}", row.status.confirmed(), row.status.requested));
+                    label.push_str(&format!(
+                        " · {}/{}",
+                        row.status.confirmed(),
+                        row.status.requested
+                    ));
                     if row.status.evidence_incomplete {
                         label.push_str(" · incomplete");
                     }
@@ -899,7 +938,10 @@ impl GeneratorUi {
                         label.push_str(&format!(" · {delta} µs late"));
                     }
                     let detail = status_detail(row, view.channels);
-                    let color = if row.problem.is_some() || row.status.error.is_some() || draft.validate().is_err() {
+                    let color = if row.problem.is_some()
+                        || row.status.error.is_some()
+                        || draft.validate().is_err()
+                    {
                         ui.visuals().error_fg_color
                     } else if row.status.pending {
                         ui.visuals().warn_fg_color
@@ -909,10 +951,13 @@ impl GeneratorUi {
                     ui.add(egui::Label::new(egui::RichText::new(label).color(color)).truncate())
                         .on_hover_text(detail);
                 });
-                cell(ui, "group", GROUP, |ui| group_picker(ui, &mut draft.group, view.groups));
+                cell(ui, "group", GROUP, |ui| {
+                    group_picker(ui, &mut draft.group, view.groups)
+                });
                 cell(ui, "use", USE, |ui| {
-                    ui.checkbox(&mut draft.enabled, "Use")
-                        .on_hover_text("Enable explicit TX starts; disabling withdraws active/pending work");
+                    ui.checkbox(&mut draft.enabled, "Use").on_hover_text(
+                        "Enable explicit TX starts; disabling withdraws active/pending work",
+                    );
                 });
                 cell(ui, "channel", CHANNEL, |ui| {
                     ui.add_enabled_ui(idle, |ui| {
@@ -926,7 +971,11 @@ impl GeneratorUi {
                             .selected_text(label)
                             .show_ui(ui, |ui| {
                                 for channel in view.channels {
-                                    ui.selectable_value(&mut draft.channel, channel.key.clone(), &channel.label);
+                                    ui.selectable_value(
+                                        &mut draft.channel,
+                                        channel.key.clone(),
+                                        &channel.label,
+                                    );
                                 }
                             });
                     });
@@ -938,7 +987,10 @@ impl GeneratorUi {
                 });
                 cell(ui, "flags", FLAGS, |ui| {
                     ui.add_enabled_ui(idle, |ui| {
-                        ui.add_enabled(draft.dbc.is_none(), egui::Checkbox::new(&mut draft.extended, "Ext"));
+                        ui.add_enabled(
+                            draft.dbc.is_none(),
+                            egui::Checkbox::new(&mut draft.extended, "Ext"),
+                        );
                         if ui.checkbox(&mut draft.fd, "FD").changed() && !draft.fd {
                             draft.brs = false;
                         }
@@ -946,17 +998,23 @@ impl GeneratorUi {
                     });
                 });
                 cell(ui, "dlc", DLC, |ui| {
-                    ui.add_enabled(idle && draft.dbc.is_none(), egui::DragValue::new(&mut draft.dlc)
+                    ui.add_enabled(
+                        idle && draft.dbc.is_none(),
+                        egui::DragValue::new(&mut draft.dlc)
                             .range(0..=15)
-                            .clamp_existing_to_range(false));
+                            .clamp_existing_to_range(false),
+                    );
                 });
                 cell(ui, "payload", PAYLOAD, |ui| {
                     edit_text(ui, &mut draft.payload, 256, true);
                 });
                 cell(ui, "cycle", CYCLE, |ui| {
-                    ui.add_enabled(idle, egui::DragValue::new(&mut draft.cycle_ms)
+                    ui.add_enabled(
+                        idle,
+                        egui::DragValue::new(&mut draft.cycle_ms)
                             .range(1..=3_600_000)
-                            .clamp_existing_to_range(false));
+                            .clamp_existing_to_range(false),
+                    );
                 });
                 cell(ui, "mode", MODE, |ui| {
                     ui.add_enabled_ui(idle && draft.mode != Mode::Waveform, |ui| {
@@ -1012,7 +1070,9 @@ impl GeneratorUi {
                 } => {
                     let rows = self.selected_rows(view.rows);
                     if !rows.is_empty() && rows.iter().all(|row| removable(row)) {
-                        actions.push(Action::Delete(rows.iter().map(|row| row.id.clone()).collect()));
+                        actions.push(Action::Delete(
+                            rows.iter().map(|row| row.id.clone()).collect(),
+                        ));
                     }
                 }
                 egui::Event::Key {
@@ -1029,9 +1089,9 @@ impl GeneratorUi {
                     modifiers,
                     ..
                 } => {
-                    if let Some(position) = row_focus.and_then(|id| {
-                        order.iter().position(|&i| &view.rows[i].id == id)
-                    }) {
+                    if let Some(position) =
+                        row_focus.and_then(|id| order.iter().position(|&i| &view.rows[i].id == id))
+                    {
                         let next = if key == egui::Key::ArrowUp {
                             position.checked_sub(1)
                         } else {
@@ -1083,20 +1143,28 @@ mod tests {
 
     #[test]
     fn selection_is_independent_and_survives_sorting() {
-        let rows: Vec<_> = (1..=3).map(|id| Message {
-            id: id.to_string(),
-            draft: Draft { name: format!("Row {}", 4 - id), ..Draft::default() },
-            signals: Vec::new(),
-            problem: None,
-            status: Status::default(),
-        }).collect();
+        let rows: Vec<_> = (1..=3)
+            .map(|id| Message {
+                id: id.to_string(),
+                draft: Draft {
+                    name: format!("Row {}", 4 - id),
+                    ..Draft::default()
+                },
+                signals: Vec::new(),
+                problem: None,
+                status: Status::default(),
+            })
+            .collect();
         let mut first = GeneratorUi::default();
         let second = GeneratorUi::default();
         let order = ordered(&rows, Sort::Name, false);
         assert_eq!(order, vec![2, 1, 0]);
         first.select("3".into(), &order, &rows, egui::Modifiers::NONE);
         first.select("1".into(), &order, &rows, egui::Modifiers::SHIFT);
-        assert_eq!(first.selected, BTreeSet::from(["1".into(), "2".into(), "3".into()]));
+        assert_eq!(
+            first.selected,
+            BTreeSet::from(["1".into(), "2".into(), "3".into()])
+        );
         assert!(second.selected.is_empty());
     }
 
@@ -1196,17 +1264,47 @@ mod tests {
             ]
         };
         let start = state.test_controls[&("frame".into(), "start")].center();
-        assert!(frame(&context, &mut state, &rows, &channels, width, click(start, true)).is_empty());
+        assert!(frame(
+            &context,
+            &mut state,
+            &rows,
+            &channels,
+            width,
+            click(start, true)
+        )
+        .is_empty());
         assert_eq!(
-            frame(&context, &mut state, &rows, &channels, width, click(start, false)),
+            frame(
+                &context,
+                &mut state,
+                &rows,
+                &channels,
+                width,
+                click(start, false)
+            ),
             vec![Action::Start(vec!["frame".into()])]
         );
         rows[0].status.active = true;
         assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
         let stop = state.test_controls[&("frame".into(), "stop")].center();
-        assert!(frame(&context, &mut state, &rows, &channels, width, click(stop, true)).is_empty());
+        assert!(frame(
+            &context,
+            &mut state,
+            &rows,
+            &channels,
+            width,
+            click(stop, true)
+        )
+        .is_empty());
         assert_eq!(
-            frame(&context, &mut state, &rows, &channels, width, click(stop, false)),
+            frame(
+                &context,
+                &mut state,
+                &rows,
+                &channels,
+                width,
+                click(stop, false)
+            ),
             vec![Action::Stop(vec!["frame".into()])]
         );
     }
@@ -1269,24 +1367,28 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                assert!(state.show(
-                    ui,
-                    View {
-                        widget_key: "widget",
-                        rows: &rows,
-                        channels: &channels,
-                        groups: &[],
-                        dbc: &[],
-                    },
-                    |ui, _, signal| {
-                        rendered += 1;
-                        ui.label(signal.value.to_string());
-                        None
-                    },
-                ).is_empty());
+                assert!(state
+                    .show(
+                        ui,
+                        View {
+                            widget_key: "widget",
+                            rows: &rows,
+                            channels: &channels,
+                            groups: &[],
+                            dbc: &[],
+                        },
+                        |ui, _, signal| {
+                            rendered += 1;
+                            ui.label(signal.value.to_string());
+                            None
+                        },
+                    )
+                    .is_empty());
             },
         );
-        assert!(rendered > 0 && rendered < 128, "{rendered} signals rendered");
+        assert!(
+            rendered > 0 && rendered < 128,
+            "{rendered} signals rendered"
+        );
     }
-
 }
