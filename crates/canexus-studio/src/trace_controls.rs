@@ -89,9 +89,14 @@ pub(crate) struct TracePreferences {
 impl Default for TracePreferences {
     fn default() -> Self {
         Self {
+            chronological: ModePreferences::default(),
+            fixed: ModePreferences::default(),
+            time_mode: TimeMode::default(),
+            number_base: NumberBase::default(),
+            time_utc: false,
             // Missing version in older files still means the old time grammar.
             time_filter_version: 0,
-            ..TraceControls::default().preferences()
+            groups: FilterGroups::starter(),
         }
     }
 }
