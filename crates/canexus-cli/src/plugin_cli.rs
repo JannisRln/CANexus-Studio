@@ -339,7 +339,7 @@ fn list_packages(root: PathBuf, trust: Option<&Path>, verify: bool) -> Result<()
     let catalog = plugin_package::discover(&[root])
         .map_err(|error| format!("catalog: {:?}: {:?}", error.path, error.problem))?;
     let mut clean = true;
-    println!("external package inventory; runtime and project authorization not queried");
+    println!("external package inventory; dependency plan, runtime and project authorization not queried");
     for entry in catalog.entries() {
         match &entry.result {
             Ok(package) => {
@@ -401,6 +401,13 @@ fn print_package(package: &Package) {
         package.manifest_digest()
     );
     println!("  requested-capabilities={:?}", manifest.capabilities());
+    for dependency in manifest.dependencies() {
+        let requirement = dependency.requirement();
+        println!(
+            "  requires {} minimum={:?} maximum-exclusive={:?}",
+            requirement.id, requirement.minimum, requirement.maximum_exclusive
+        );
+    }
     for artifact in manifest.artifacts() {
         println!(
             "{:?} {} bytes sha256={}",
@@ -430,6 +437,52 @@ fn inspect(directory: &Path) -> ExitCode {
     }
 }
 
+fn check_plan(
+    catalog: &plugin_package::Catalog,
+    roots: &[Requirement<'_>],
+    target: Target,
+    trust: &Store,
+    verify_integrity: bool,
+) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    let packages = match catalog.plan(roots, target) {
+        Ok(packages) => packages,
+        Err(error) => {
+            println!("dependency-plan unavailable: {error:?}");
+            return false;
+        }
+    };
+    println!("dependency-plan (metadata only; dependencies first):");
+    let mut clean = true;
+    for package in packages {
+        let id = package.manifest().id();
+        println!("  {id}");
+        if roots.iter().any(|root| root.id == id) {
+            // The project check below already reports each declared root.
+            continue;
+        }
+        let approved = Pin::candidate(package, target)
+            .is_ok_and(|pin| trust.is_approved(&pin));
+        println!(
+            "  {id} transitive {}",
+            if approved { "approved-metadata" } else { "unapproved" }
+        );
+        clean &= approved;
+        if verify_integrity {
+            match plugin_package::verify_integrity(package) {
+                Ok(()) => println!("  {id} integrity-verified"),
+                Err(error) => {
+                    println!("  {id} integrity-failed {error:?}");
+                    clean = false;
+                }
+            }
+        }
+    }
+    clean
+}
+
 fn check(options: Options) -> Result<bool, String> {
     let file = crate::project_cli::absolute_argument(&options.project)
         .map_err(|error| error.to_string())?;
@@ -444,7 +497,19 @@ fn check(options: Options) -> Result<bool, String> {
         .transpose()
         .map_err(|error| format!("local trust: {error:?}"))?
         .unwrap_or_default();
-    let mut clean = true;
+    let requirements: Vec<_> = project
+        .definition
+        .plugins
+        .iter()
+        .map(|requirement| requirement.requirement())
+        .collect();
+    let mut clean = check_plan(
+        &catalog,
+        &requirements,
+        target,
+        &trust,
+        options.verify_integrity,
+    );
     for diagnostic in &project.diagnostics {
         if diagnostic.severity == Severity::Error
             && (diagnostic.key_path == "plugins" || diagnostic.key_path.starts_with("plugins."))
