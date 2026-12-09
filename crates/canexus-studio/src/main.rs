@@ -1067,7 +1067,7 @@ impl Panels<'_> {
             } else {
                 "Freeze view — capture and recording continue."
             };
-            if toolbar_icon(ui, icon, label, tooltip, Some(frozen), true).clicked() {
+            if toolbar_icon(ui, icon, label, tooltip, None, true).clicked() {
                 *freeze_toggle = Some(*panel);
             }
             let mode = trace.mode;
@@ -1353,7 +1353,16 @@ impl Panels<'_> {
                         controls.descending,
                     );
                 }
-                if ui.button("Clear filters").on_hover_text("Clear column and text signal filters; named Pass/Stop groups are retained.").clicked() {
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::ClearFilter,
+                    "Clear filters",
+                    "Clear column and text signal filters; named Pass/Stop groups are retained.",
+                    None,
+                    true,
+                )
+                .clicked()
+                {
                     controls.clear_filters();
                 }
                 active_filter_menu(ui, controls, mode);
@@ -1418,9 +1427,15 @@ impl Panels<'_> {
                     .iter()
                     .find(|preset| preset.name == trace.selected_preset)
                     .cloned();
-                if ui
-                    .add_enabled(selected_preset.is_some(), egui::Button::new("Apply preset"))
-                    .clicked()
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::Apply,
+                    "Apply preset",
+                    "Apply the selected column preset to this Trace only.",
+                    None,
+                    selected_preset.is_some(),
+                )
+                .clicked()
                 {
                     if let Some(preset) = selected_preset.as_ref() {
                         apply_column_preset(trace, preset);
@@ -1456,7 +1471,16 @@ impl Panels<'_> {
                         .hint_text("New preset name")
                         .desired_width(150.0),
                 );
-                if ui.button("Save preset").clicked() {
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::Save,
+                    "Save preset",
+                    "Save the current columns and widths under the entered preset name.",
+                    None,
+                    true,
+                )
+                .clicked()
+                {
                     let name = preset_ui.name.trim().to_owned();
                     match workspace_layout::save_preset(preset_ui.presets, &name, &trace.columns) {
                         Ok(()) => {
@@ -1498,7 +1522,8 @@ impl Panels<'_> {
                 trace.reset_columns();
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Sequence stays selectable and can be moved.");
+                    ui.label("Visible columns")
+                        .on_hover_text("Sequence stays selectable and can be moved.");
                     for &(column, label, _) in &OPTIONAL_COLUMNS {
                         if !column.applies_in(mode) {
                             continue;
@@ -1508,20 +1533,37 @@ impl Panels<'_> {
                         }
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
-                        if !column.applies_in(mode) || !trace.columns.visible(column) {
-                            continue;
+                // Width editors are advanced presentation controls. Their disclosure
+                // is transient, scoped to this Trace and mode, not project data.
+                let widths_id = ui.make_persistent_id("trace-column-widths");
+                let mut widths_open = ui
+                    .data(|data| data.get_temp::<bool>(widths_id))
+                    .unwrap_or(false);
+                let widths = ui
+                    .selectable_label(widths_open, "Column widths")
+                    .on_hover_text("Show exact column width controls (40–500 px).");
+                if *panel == Panel::ComparisonTrace {
+                    widths.clone().accessible_name("Comparison Column widths");
+                }
+                if widths.clicked() {
+                    widths_open = !widths_open;
+                    ui.data_mut(|data| data.insert_temp(widths_id, widths_open));
+                }
+                if widths_open {
+                    ui.horizontal_wrapped(|ui| {
+                        for &(column, label, _) in COLUMNS.iter().chain(OPTIONAL_COLUMNS.iter()) {
+                            if !column.applies_in(mode) || !trace.columns.visible(column) {
+                                continue;
+                            }
+                            ui.label(label);
+                            ui.add(
+                                egui::DragValue::new(trace.columns.width_mut(column))
+                                    .range(40.0..=500.0)
+                                    .suffix(" px"),
+                            );
                         }
-                        ui.label(label);
-                        ui.add(
-                            egui::DragValue::new(trace.columns.width_mut(column))
-                                .range(40.0..=500.0)
-                                .suffix(" px"),
-                        );
-                    }
-                });
-                // Below the width fields so it never moves them.
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     let mut expandable = trace.expansion.enabled;
                     if ui
