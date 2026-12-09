@@ -221,11 +221,8 @@ pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> Strin
         out.push_str("\n[[page.nodes]]\n");
         string_field(out, "id", node.id());
         match node {
-            DockNode::Tabs {
-                widgets, ..
-            } => {
+            DockNode::Tabs { widgets, .. } => {
                 string_field(out, "kind", "tabs");
-                out.push_str("active = 0\n");
                 out.push_str("widgets = [");
                 for (index, widget) in widgets.iter().enumerate() {
                     if index != 0 {
@@ -420,7 +417,11 @@ fn parse_node(value: &Value) -> Result<DockNode, LoadError> {
             Ok(DockNode::Tabs {
                 id: string(t, "id")?,
                 widgets,
-                active: integer(t, "active")?,
+                active: if t.contains_key("active") {
+                    integer(t, "active")?
+                } else {
+                    0
+                },
             })
         }
         Some("split") => {

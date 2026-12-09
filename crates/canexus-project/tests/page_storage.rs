@@ -1,0 +1,172 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use canexus_project::{
+    load, new_workspace_id, WorkspaceCommand, WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
+    WorkspaceSaveError, WorkspaceSaveOutcome,
+};
+
+const ROOT: &str = "schema_version = 1\n[project]\nname = 'ECU' # keep\n";
+const A: &str = "74d04aa2-18b7-4ac5-a669-f53c57d90051";
+const B: &str = "48bb2211-5fb2-4ad1-b457-aa7311d72b75";
+const C: &str = "0c12e740-efbd-4cd7-8cb1-9981c315a234";
+
+fn page(id: &str, name: &str) -> WorkspacePage {
+    WorkspacePage {
+        id: id.into(),
+        name: name.into(),
+        floating: false,
+        root: None,
+        widgets: vec![],
+        nodes: vec![],
+        floating_groups: vec![],
+    }
+}
+
+fn model(pages: Vec<WorkspacePage>) -> WorkspaceDefinition {
+    WorkspaceDefinition::new(pages[0].id.clone(), pages).unwrap()
+}
+
+fn page_path(root: &Path, id: &str) -> std::path::PathBuf {
+    root.join("canexus/pages").join(format!("{id}.toml"))
+}
+
+fn init(root: &Path) -> std::path::PathBuf {
+    let manifest = root.join("canexus.toml");
+    fs::write(&manifest, ROOT).unwrap();
+    manifest
+}
+
+#[test]
+fn scoped_edits_selection_and_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let mut edit = WorkspaceEdit::open(&manifest).unwrap();
+    assert!(!dir.path().join("canexus").exists());
+    let mut draft = model(vec![page(A, "A")]);
+    edit.save(Some(&draft)).unwrap();
+    let path_a = page_path(dir.path(), A);
+    let initial_a = fs::read_to_string(&path_a).unwrap();
+    draft
+        .apply(WorkspaceCommand::AddPage { id: B.into(), name: "B".into() })
+        .unwrap();
+    edit.save(Some(&draft)).unwrap();
+    assert_eq!(fs::read_to_string(&path_a).unwrap(), initial_a);
+    let path_b = page_path(dir.path(), B);
+    let initial_b = fs::read_to_string(&path_b).unwrap();
+    draft
+        .apply(WorkspaceCommand::SelectPage { page: A.into() })
+        .unwrap();
+    assert_eq!(edit.save(Some(&draft)).unwrap(), WorkspaceSaveOutcome::Unchanged);
+    assert_eq!(fs::read_to_string(&path_b).unwrap(), initial_b);
+    draft
+        .apply(WorkspaceCommand::RenamePage { page: A.into(), name: "Renamed".into() })
+        .unwrap();
+    edit.save(Some(&draft)).unwrap();
+    assert_eq!(fs::read_to_string(&path_b).unwrap(), initial_b);
+    let before_a = fs::read_to_string(&path_a).unwrap();
+    draft
+        .apply(WorkspaceCommand::ReorderPage { page: B.into(), index: 0 })
+        .unwrap();
+    edit.save(Some(&draft)).unwrap();
+    let after_a = fs::read_to_string(&path_a).unwrap();
+    let after_b = fs::read_to_string(&path_b).unwrap();
+    assert_ne!((before_a == after_a), (initial_b == after_b));
+    let loaded = load(&manifest).unwrap().definition.workspace.unwrap();
+    assert!(loaded.same_portable_layout(&draft));
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
+}
+
+#[test]
+fn comments_and_external_edits_are_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let mut draft = model(vec![page(A, "A")]);
+    WorkspaceEdit::open(&manifest).unwrap().save(Some(&draft)).unwrap();
+    let path = page_path(dir.path(), A);
+    let text = fs::read_to_string(&path).unwrap().replace(
+        "name = \"A\"",
+        "name = 'A' # inline comment",
+    );
+    fs::write(&path, &text).unwrap();
+    let mut edit = WorkspaceEdit::open(&manifest).unwrap();
+    draft
+        .apply(WorkspaceCommand::RenamePage { page: A.into(), name: "B".into() })
+        .unwrap();
+    edit.save(Some(&draft)).unwrap();
+    let changed = fs::read_to_string(&path).unwrap();
+    assert!(changed.contains("# inline comment"));
+    let external = format!("{changed}# external edit\n");
+    fs::write(&path, &external).unwrap();
+    assert!(matches!(edit.save(Some(&draft)), Err(WorkspaceSaveError::Conflict)));
+    assert_eq!(fs::read_to_string(&path).unwrap(), external);
+}
+
+#[test]
+fn invalid_fragments_and_old_inline_layout_fail_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let draft = model(vec![page(A, "A")]);
+    WorkspaceEdit::open(&manifest).unwrap().save(Some(&draft)).unwrap();
+    let path = page_path(dir.path(), A);
+    let before = fs::read_to_string(&path).unwrap();
+    fs::write(page_path(dir.path(), B), &before).unwrap();
+    assert!(load(&manifest).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    fs::remove_file(page_path(dir.path(), B)).unwrap();
+    let old = format!("{ROOT}\n[workspace]\nschema_version = 1\n");
+    fs::write(&manifest, &old).unwrap();
+    assert!(WorkspaceEdit::open(&manifest).is_err());
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), old);
+}
+
+#[test]
+fn generated_ids_are_independent_uuid_v4() {
+    let first = new_workspace_id().unwrap();
+    let second = new_workspace_id().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(first.len(), 36);
+    assert_eq!(&first[14..15], "4");
+    assert!("89ab".contains(&first[19..20]));
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = Command::new("git").current_dir(root).args(args).output().unwrap();
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn independent_git_additions_merge_without_a_manifest_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    git(dir.path(), &["init", "-b", "main"]);
+    git(dir.path(), &["config", "user.email", "fixture@example.invalid"]);
+    git(dir.path(), &["config", "user.name", "Fixture"]);
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
+    git(dir.path(), &["add", "canexus.toml"]);
+    git(dir.path(), &["commit", "-m", "root"]);
+    git(dir.path(), &["checkout", "-b", "left"]);
+    let mut edit = WorkspaceEdit::open(&manifest).unwrap();
+    edit.save(Some(&model(vec![page(A, "A")]))).unwrap();
+    git(dir.path(), &["add", "canexus/pages"]);
+    git(dir.path(), &["commit", "-m", "left"]);
+    git(dir.path(), &["checkout", "main"]);
+    git(dir.path(), &["checkout", "-b", "right"]);
+    let mut edit = WorkspaceEdit::open(&manifest).unwrap();
+    edit.save(Some(&model(vec![page(B, "B")]))).unwrap();
+    git(dir.path(), &["add", "canexus/pages"]);
+    git(dir.path(), &["commit", "-m", "right"]);
+    git(dir.path(), &["merge", "--no-edit", "left"]);
+    let loaded = load(&manifest).unwrap().definition.workspace.unwrap();
+    assert_eq!(loaded.pages()[0].id, B);
+    assert_eq!(loaded.pages()[1].id, A);
+    let mut edit = WorkspaceEdit::open(&manifest).unwrap();
+    let mut draft = loaded;
+    draft
+        .apply(WorkspaceCommand::AddPage { id: C.into(), name: "C".into() })
+        .unwrap();
+    edit.save(Some(&draft)).unwrap();
+    git(dir.path(), &["diff", "--exit-code"]);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
+}

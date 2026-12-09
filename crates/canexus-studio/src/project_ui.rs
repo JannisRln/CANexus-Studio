@@ -338,7 +338,7 @@ impl ProjectUi {
                 self.workspace_edit = Some(editor);
                 match outcome {
                     WorkspaceSaveOutcome::Unchanged => "Project layout unchanged".into(),
-                    WorkspaceSaveOutcome::Updated => "Project layout saved in canexus.toml".into(),
+                    WorkspaceSaveOutcome::Updated => "Project layout saved in canexus/pages".into(),
                 }
             }
             Some((_, Err(error))) => format!("Unable to save project layout: {error}"),
@@ -984,9 +984,9 @@ mod tests {
         let mut signals = SignalWorkspace::new();
         open(&mut ui, &mut signals, &file);
         let model = WorkspaceDefinition::new(
-            "analysis".into(),
+            "00000000-0000-4000-8000-000000000001".into(),
             vec![WorkspacePage {
-                id: "analysis".into(),
+                id: "00000000-0000-4000-8000-000000000001".into(),
                 name: "Analysis".into(),
                 floating: false,
                 root: None,
@@ -1011,7 +1011,8 @@ mod tests {
             fs::canonicalize(&file).unwrap()
         );
         assert_eq!(current.definition.workspace.as_ref(), Some(&model));
-        assert!(fs::read_to_string(&file).unwrap().contains("# keep this"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert!(directory.path().join("canexus/pages/00000000-0000-4000-8000-000000000001.toml").is_file());
         assert_eq!(fs::read_to_string(&other).unwrap(), original);
 
         let external = format!("{}# external edit\n", fs::read_to_string(&file).unwrap());

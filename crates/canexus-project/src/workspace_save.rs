@@ -12,8 +12,7 @@ use crate::page_storage::PageStore;
 
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
-    ChannelDefinition,
-    LoadError, LoadedProject, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
+    ChannelDefinition, LoadError, LoadedProject, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
 };
 
 /// Whether the save changed the file.
@@ -37,8 +36,8 @@ impl fmt::Display for WorkspaceSaveError {
         match self {
             Self::Load(error) => write!(f, "{error}"),
             Self::Conflict => f.write_str("project changed on disk; reload before saving"),
-            Self::Edit(message) => write!(f, "cannot edit project manifest: {message}"),
-            Self::Io(error) => write!(f, "cannot save project manifest: {error}"),
+            Self::Edit(message) => write!(f, "cannot edit project configuration: {message}"),
+            Self::Io(error) => write!(f, "cannot save project configuration: {error}"),
         }
     }
 }

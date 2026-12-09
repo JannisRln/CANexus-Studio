@@ -46,7 +46,9 @@ pub fn new_workspace_id() -> Result<String, String> {
         u16::from_be_bytes([bytes[4], bytes[5]]),
         u16::from_be_bytes([bytes[6], bytes[7]]),
         u16::from_be_bytes([bytes[8], bytes[9]]),
-        u64::from_be_bytes([0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]]),
+        u64::from_be_bytes([
+            0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        ]),
     ))
 }
 
@@ -78,7 +80,8 @@ fn directory(path: &Path, create: bool) -> Result<Option<PathBuf>, LoadError> {
             }
             Err(error) => return Err(io_error(&directory, error)),
         }
-        let metadata = fs::symlink_metadata(&directory).map_err(|error| io_error(&directory, error))?;
+        let metadata =
+            fs::symlink_metadata(&directory).map_err(|error| io_error(&directory, error))?;
         if input::is_link(&metadata) || !metadata.is_dir() {
             return Err(invalid(&directory, "expected a real, non-linked directory"));
         }
@@ -122,7 +125,7 @@ fn decode(path: &Path, text: String) -> Result<PageFile, LoadError> {
         return Err(invalid(path, "unknown page document keys"));
     }
     let mut page = parse_page(&value).map_err(|error| invalid(path, error))?;
-    if !valid_uuid(&page.id) || path.file_stem().and_then(|s| s.to_str()) != Some(&page.id) {
+    if !valid_uuid(&page.id) || path.file_stem().and_then(|s| s.to_str()) != Some(page.id.as_str()) {
         return Err(invalid(path, "filename must match the lowercase page UUID"));
     }
     // Validate before normalizing transient active-tab selection.
@@ -251,7 +254,12 @@ impl PageStore {
         // All parsing, graph checks and serialization complete before any write.
         let dir = directory(project, true)?
             .ok_or_else(|| WorkspaceSaveError::Edit("missing page directory".into()))?;
-        let ids: BTreeSet<_> = self.files.keys().chain(candidate.files.keys()).cloned().collect();
+        let ids: BTreeSet<_> = self
+            .files
+            .keys()
+            .chain(candidate.files.keys())
+            .cloned()
+            .collect();
         let mut published = Vec::new();
         for id in ids {
             let previous = self.files.get(&id);
@@ -291,7 +299,9 @@ fn order_keys(
     let mut lengths = vec![0usize; pages.len()];
     let mut parent = vec![None; pages.len()];
     for (i, index) in indices.iter().enumerate() {
-        let Some(index) = index else { continue };
+        let Some(index) = index else {
+            continue;
+        };
         lengths[i] = 1;
         for j in 0..i {
             if indices[j].is_some_and(|earlier| earlier < *index)
@@ -306,7 +316,7 @@ fn order_keys(
     let mut cursor = lengths
         .iter()
         .enumerate()
-        .max_by_key(|(_, length)| *length)
+        .max_by_key(|(_, length)| **length)
         .and_then(|(i, length)| (*length > 0).then_some(i));
     while let Some(i) = cursor {
         keep[i] = true;
@@ -320,7 +330,9 @@ fn order_keys(
             start += 1;
             continue;
         }
-        let end = (start..pages.len()).find(|&i| keep[i]).unwrap_or(pages.len());
+        let end = (start..pages.len())
+            .find(|&i| keep[i])
+            .unwrap_or(pages.len());
         let left = if start == 0 { None } else { result[start - 1] };
         let right = (end < pages.len())
             .then(|| previous[&pages[end].id].order)
@@ -332,7 +344,11 @@ fn order_keys(
         }
         let count = (end - start) as i128;
         let low = left.map_or_else(
-            || right.map_or(0, |key| i128::from(key) - i128::from(ORDER_STEP) * (count + 1)),
+            || {
+                right.map_or(0, |key| {
+                    i128::from(key) - i128::from(ORDER_STEP) * (count + 1)
+                })
+            },
             i128::from,
         );
         let high = right.map_or(low + i128::from(ORDER_STEP) * (count + 1), i128::from);
@@ -366,9 +382,14 @@ fn edit_page(
     let generated = write_page_toml(page, order);
     let mut document = parse_edit(&old.text)?;
     let replacement = parse_edit(&generated)?;
-    let before = table(path, &old.text)?;
+    let before = table(path, &write_page_toml(&old.page, old.order))?;
     let after = table(path, &generated)?;
-    patch_table(document.as_table_mut(), replacement.as_table(), &before, &after);
+    patch_table(
+        document.as_table_mut(),
+        replacement.as_table(),
+        &before,
+        &after,
+    );
     let mut edited = document.to_string();
     if old.text.starts_with('\u{feff}') {
         edited.insert(0, '\u{feff}');
@@ -377,7 +398,8 @@ fn edit_page(
     if old.text.contains("\r\n") && !old.text.replace("\r\n", "").contains('\n') {
         edited = edited.replace("\r\n", "\n").replace('\n', "\r\n");
     }
-    if table(path, &edited)? != after {
+    let round_trip = decode(path, edited.clone())?;
+    if &round_trip.page != page || round_trip.order != order {
         return Err(invalid(path, "format-preserving edit did not round-trip").into());
     }
     Ok(edited)

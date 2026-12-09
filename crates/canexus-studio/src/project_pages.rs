@@ -723,14 +723,14 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
             tabs("comparison", &["trace-2", "signals-1"]),
             tabs("tools", &["inspector-1", "stats-1", "send-1", "trigger-1"]),
         ],
-        ..empty_page("analysis", "Analysis")
+        ..empty_page("00000000-0000-4000-8000-000000000001", "Analysis")
     };
     WorkspaceDefinition::new(
-        "analysis".into(),
+        "00000000-0000-4000-8000-000000000001".into(),
         vec![
             analysis,
             tab_page(
-                "measurement",
+                "00000000-0000-4000-8000-000000000002",
                 "Measurement",
                 vec![
                     widget("graphics-1", "builtin.graphics", "Graphics"),
@@ -738,7 +738,7 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
                 ],
             ),
             tab_page(
-                "xcp",
+                "00000000-0000-4000-8000-000000000003",
                 "XCP",
                 vec![widget(
                     "xcp-1",
@@ -747,7 +747,7 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
                 )],
             ),
             tab_page(
-                "canopen",
+                "00000000-0000-4000-8000-000000000004",
                 "CANopen",
                 vec![
                     widget("canopen-1", "builtin.canopen.monitor", "CANopen Monitor"),
@@ -755,7 +755,7 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
                 ],
             ),
             tab_page(
-                "diagnostics",
+                "00000000-0000-4000-8000-000000000005",
                 "Diagnostics",
                 vec![widget(
                     "diagnostics-1",
@@ -776,17 +776,8 @@ fn active_page(model: &WorkspaceDefinition) -> &WorkspacePage {
         .expect("validated active page")
 }
 
-fn fresh_id(model: &WorkspaceDefinition, prefix: &str, reserved: &[Binding]) -> String {
-    (1..)
-        .map(|index| format!("{prefix}-{index}"))
-        .find(|id| {
-            !model
-                .pages()
-                .iter()
-                .any(|page| page.id == *id || page.widgets.iter().any(|widget| widget.id == *id))
-                && !reserved.iter().any(|binding| binding.instance.id == *id)
-        })
-        .expect("finite bounded workspace")
+fn fresh_id() -> Result<String, String> {
+    canexus_project::new_workspace_id()
 }
 
 fn target_tabs(page: &WorkspacePage) -> String {
@@ -882,7 +873,7 @@ impl ProjectPages {
         self.slots.contains(panel)
     }
     pub(crate) fn dirty(&self, saved: Option<&WorkspaceDefinition>) -> bool {
-        &self.model != saved.unwrap_or(&self.initial)
+        !self.model.same_portable_layout(saved.unwrap_or(&self.initial))
     }
 
     pub(crate) fn capture(&mut self, layout: &Layout<Panel>, views: &Views) -> Result<(), String> {
@@ -895,7 +886,7 @@ impl ProjectPages {
                 continue;
             }
             let kind = static_kind(panel).ok_or("Missing dynamic widget instance")?;
-            let id = fresh_id(&self.model, "widget", &bindings);
+            let id = fresh_id()?;
             let instance = WidgetInstance {
                 id,
                 kind: kind.into(),
@@ -1050,7 +1041,13 @@ impl ProjectPages {
                 )
                 .clicked()
             {
-                let id = fresh_id(&self.model, "page", &[]);
+                let id = match fresh_id() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        ui.label(error);
+                        return;
+                    }
+                };
                 command = Some(WorkspaceCommand::AddPage {
                     name: format!("Page {}", self.model.pages().len() + 1),
                     id,
@@ -1104,11 +1101,18 @@ impl ProjectPages {
                         .on_disabled_hover_text("Widget or workspace instance limit reached.")
                         .clicked()
                     {
+                        let id = match fresh_id() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
                         command = Some(WorkspaceCommand::AddWidget {
                             page: page.id.clone(),
                             tabs: target_tabs(page),
                             widget: WidgetInstance {
-                                id: fresh_id(&self.model, "widget", &self.bindings),
+                                id,
                                 kind: kind.into(),
                                 title: label.into(),
                                 configuration_version: 1,
@@ -1287,9 +1291,16 @@ impl ProjectPages {
                         .add_enabled(room, egui::Button::new("Duplicate widget"))
                         .clicked()
                     {
+                        let new_id = match fresh_id() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
                         command = Some(WorkspaceCommand::DuplicateWidget {
                             widget: widget.id.clone(),
-                            new_id: fresh_id(&self.model, "widget", &self.bindings),
+                            new_id,
                             title: format!("{} copy", widget.title),
                             page: target.id.clone(),
                             tabs: target_tabs(target),
@@ -1404,7 +1415,7 @@ mod tests {
 
         let (_, analysis) = pages
             .apply(WorkspaceCommand::SelectPage {
-                page: "analysis".into(),
+                page: "00000000-0000-4000-8000-000000000001".into(),
             })
             .unwrap();
         assert_eq!(analysis.extras[0].0, first);
