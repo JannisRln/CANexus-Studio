@@ -18,6 +18,7 @@ use canexus_core::{
     ingest::{BatchBudget, IngestConfig},
     project_path::ProjectPathContext,
     script_engine::{
+        service::ScriptService,
         test_runner::{TestLimits, TestSelection},
         LaunchApproval, OutputStream, ScriptEngine, ScriptState, TestLaunch,
     },
@@ -244,8 +245,8 @@ fn execute(options: Options) -> Result<u8, String> {
         Vec::new()
     };
     let service = Arc::new(Mutex::new(host));
-    let mut engine = ScriptEngine::default();
-    engine
+    let mut scripts = ScriptService::new(project, Arc::clone(&service));
+    scripts
         .start_tests(
             WORKER,
             &context,
@@ -296,8 +297,8 @@ fn execute(options: Options) -> Result<u8, String> {
     let mut logs = Vec::new();
     let mut discarded = 0u64;
     loop {
-        drain_logs(&engine, &mut logs, &mut discarded)?;
-        if engine.poll(WORKER).map_err(debug)? != ScriptState::Running {
+        drain_logs(scripts.engine(), &mut logs, &mut discarded)?;
+        if scripts.poll(WORKER).map_err(debug)? != ScriptState::Running {
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -306,8 +307,9 @@ fn execute(options: Options) -> Result<u8, String> {
     // forever. The direct worker has already been reaped.
     let grace = Instant::now();
     loop {
-        drain_logs(&engine, &mut logs, &mut discarded)?;
-        if engine
+        drain_logs(scripts.engine(), &mut logs, &mut discarded)?;
+        if scripts
+            .engine()
             .output_status(WORKER, OutputStream::Stderr)
             .map_err(debug)?
             .finished
@@ -317,8 +319,9 @@ fn execute(options: Options) -> Result<u8, String> {
         }
         thread::sleep(Duration::from_millis(5));
     }
-    drain_logs(&engine, &mut logs, &mut discarded)?;
-    let output = engine
+    drain_logs(scripts.engine(), &mut logs, &mut discarded)?;
+    let output = scripts
+        .engine()
         .output_status(WORKER, OutputStream::Stderr)
         .map_err(debug)?;
     discarded = discarded.saturating_add(output.dropped_bytes);
@@ -329,7 +332,8 @@ fn execute(options: Options) -> Result<u8, String> {
     if discarded != 0 || !output.finished || output.read_failed {
         eprintln!("\ncanexus-cli: incomplete worker output: {discarded} bytes discarded; finished={}; read_failed={}", output.finished, output.read_failed);
     }
-    let report = engine
+    let report = scripts
+        .engine()
         .test_report(WORKER)
         .map_err(debug)?
         .ok_or("test report missing")?;
