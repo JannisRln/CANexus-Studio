@@ -181,7 +181,9 @@ fn scoped_sdk_protocol_and_panel_commands() {
         protocol
             .register(&mut host, protocol_trust, stage.clone())
             .unwrap();
-        panel.register(&mut host, panel_trust, stage.clone()).unwrap();
+        panel
+            .register(&mut host, panel_trust, stage.clone())
+            .unwrap();
     }
     let requirement = Requirement {
         id: protocol.manifest().id,
