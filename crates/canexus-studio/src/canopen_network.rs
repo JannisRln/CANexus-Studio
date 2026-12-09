@@ -443,7 +443,11 @@ impl Network {
                 }
             }
             NmtTarget::All => {
-                if self.devices.iter().all(|device| device.node.state().is_none()) {
+                if self
+                    .devices
+                    .iter()
+                    .all(|device| device.node.state().is_none())
+                {
                     return Err(OperationError::Offline);
                 }
             }
@@ -738,7 +742,9 @@ mod tests {
             Err(OperationError::Unauthorized)
         );
         network.authorize(true, Some(&rig.live)).unwrap();
-        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Start).unwrap();
+        network
+            .nmt(NmtTarget::Node(id(1)), NmtCommand::Start)
+            .unwrap();
         network.emergency(id(2), false).unwrap();
         let rows: Vec<_> = network.rows().collect();
         assert_eq!(
@@ -770,10 +776,18 @@ mod tests {
             row.snapshot.unwrap().heartbeat.unwrap().value == Heartbeat::Operational
                 && row.nmt_request == Some(NmtCommand::Start)
         }));
-        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Stop).unwrap();
+        network
+            .nmt(NmtTarget::Node(id(1)), NmtCommand::Stop)
+            .unwrap();
         let rows: Vec<_> = network.rows().collect();
-        assert_eq!(rows[0].snapshot.unwrap().heartbeat.unwrap().value, Heartbeat::Stopped);
-        assert_eq!(rows[1].snapshot.unwrap().heartbeat.unwrap().value, Heartbeat::Operational);
+        assert_eq!(
+            rows[0].snapshot.unwrap().heartbeat.unwrap().value,
+            Heartbeat::Stopped
+        );
+        assert_eq!(
+            rows[1].snapshot.unwrap().heartbeat.unwrap().value,
+            Heartbeat::Operational
+        );
     }
 
     #[test]
@@ -800,7 +814,9 @@ mod tests {
         );
         assert_eq!(network.read(id(1), POSITION), Ok(42));
         assert_eq!(network.read(id(2), POSITION), Ok(2));
-        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Start).unwrap();
+        network
+            .nmt(NmtTarget::Node(id(1)), NmtCommand::Start)
+            .unwrap();
         assert_eq!(
             network.rows().next().unwrap().last_pdo,
             Some(Value::Unsigned(42))
@@ -886,12 +902,16 @@ mod tests {
         let mut network = Network::new().unwrap();
         network.authorize(true, Some(&rig.live)).unwrap();
         network.write(id(1), POSITION, 77, Fault::None).unwrap();
-        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Stop).unwrap();
+        network
+            .nmt(NmtTarget::Node(id(1)), NmtCommand::Stop)
+            .unwrap();
         assert_eq!(
             network.read(id(1), POSITION),
             Err(OperationError::Protocol(client::Error::Unauthorized))
         );
-        network.nmt(NmtTarget::Node(id(1)), NmtCommand::ResetNode).unwrap();
+        network
+            .nmt(NmtTarget::Node(id(1)), NmtCommand::ResetNode)
+            .unwrap();
         network.advance().unwrap();
         assert_eq!(network.read(id(1), POSITION), Ok(1));
         assert_eq!(network.read(id(2), POSITION), Ok(2));

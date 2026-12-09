@@ -98,7 +98,10 @@ impl Loaded {
         Self::parse_file(path, file, format, node, limits)
     }
 
-    fn read_project(input: canexus_project::ProjectInput, node: Option<NodeId>) -> Result<Self, String> {
+    fn read_project(
+        input: canexus_project::ProjectInput,
+        node: Option<NodeId>,
+    ) -> Result<Self, String> {
         let path = input.path().to_path_buf();
         let format = match path.extension().and_then(|ext| ext.to_str()) {
             Some(ext) if ext.eq_ignore_ascii_case("eds") => Format::Eds,
@@ -113,7 +116,13 @@ impl Loaded {
         Self::parse_file(path, file, format, node, limits)
     }
 
-    fn parse_file(path: PathBuf, file: File, format: Format, node: Option<NodeId>, limits: Limits) -> Result<Self, String> {
+    fn parse_file(
+        path: PathBuf,
+        file: File,
+        format: Format,
+        node: Option<NodeId>,
+        limits: Limits,
+    ) -> Result<Self, String> {
         let description = Description::read(file, format, node, limits)
             .map_err(|error| format!("Description import: {error:?}"))?;
         let diagnostics = description.validate();
@@ -165,7 +174,10 @@ impl LoadJob {
         Ok(Self { receiver })
     }
 
-    fn start_project(input: canexus_project::ProjectInput, node: Option<NodeId>) -> Result<Self, String> {
+    fn start_project(
+        input: canexus_project::ProjectInput,
+        node: Option<NodeId>,
+    ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("canopen-project-description-load".into())
@@ -582,7 +594,11 @@ impl DescriptionWorkbench {
         self.project_dir.clone()
     }
 
-    pub(crate) fn restore_bindings(&mut self, project_dir: Option<PathBuf>, bindings: Vec<DeviceBinding>) {
+    pub(crate) fn restore_bindings(
+        &mut self,
+        project_dir: Option<PathBuf>,
+        bindings: Vec<DeviceBinding>,
+    ) {
         if self.project_dir == project_dir && self.bindings == bindings {
             return;
         }
@@ -605,14 +621,19 @@ impl DescriptionWorkbench {
                 return Err("Enter a portable EDS/DCF path and explicit Node ID.".into());
             }
             if self.bindings.len() >= MAX_BINDINGS
-                && !self.bindings.iter().any(|entry| (entry.channel, entry.node) == (binding.channel, binding.node))
+                && !self
+                    .bindings
+                    .iter()
+                    .any(|entry| (entry.channel, entry.node) == (binding.channel, binding.node))
             {
                 return Err("At most 16 device bindings per Network Explorer.".into());
             }
             let root = self.project_dir.as_ref().ok_or("Open a project first")?;
             let instance = canexus_project::ProjectInstance::new(&root.join("canexus.toml"))
                 .map_err(|error| error.to_string())?;
-            let input = instance.input(&binding.path).map_err(|error| format!("{error:?}"))?;
+            let input = instance
+                .input(&binding.path)
+                .map_err(|error| format!("{error:?}"))?;
             LoadJob::start_project(input, NodeId::new(binding.node))
         })();
         match result {
@@ -664,9 +685,12 @@ impl DescriptionWorkbench {
         match result {
             Ok(loaded) => {
                 if let Some(binding) = binding.filter(|_| loaded.errors == 0) {
-                    self.bindings.retain(|entry| (entry.channel, entry.node) != (binding.channel, binding.node));
+                    self.bindings.retain(|entry| {
+                        (entry.channel, entry.node) != (binding.channel, binding.node)
+                    });
                     self.bindings.push(binding.clone());
-                    self.bindings.sort_by_key(|entry| (entry.channel, entry.node));
+                    self.bindings
+                        .sort_by_key(|entry| (entry.channel, entry.node));
                     self.loaded_binding = Some(binding);
                 }
                 self.matching = loaded.filter(&self.filter);
@@ -706,17 +730,25 @@ impl DescriptionWorkbench {
             ui.label("Load a validated device assignment first.");
             return;
         }
-        let channel = self.loaded_binding.as_ref().map(|binding| ChannelId::new(binding.channel));
+        let channel = self
+            .loaded_binding
+            .as_ref()
+            .map(|binding| ChannelId::new(binding.channel));
         self.live_pdo.show(ui, loaded, snapshot, active, channel);
     }
 
     pub(crate) fn selected_route(&self) -> Option<(u32, u8)> {
-        self.loaded_binding.as_ref().map(|binding| (binding.channel, binding.node))
+        self.loaded_binding
+            .as_ref()
+            .map(|binding| (binding.channel, binding.node))
     }
 
     fn check_endpoint(&self, channel: ChannelId, node: NodeId) -> Result<(), String> {
-        if self.project_dir.is_some() && self.selected_route() != Some((channel.get(), node.get())) {
-            return Err("Load the EDS/DCF assigned to this exact logical channel and Node ID.".into());
+        if self.project_dir.is_some() && self.selected_route() != Some((channel.get(), node.get()))
+        {
+            return Err(
+                "Load the EDS/DCF assigned to this exact logical channel and Node ID.".into(),
+            );
         }
         Ok(())
     }
@@ -724,7 +756,13 @@ impl DescriptionWorkbench {
     pub(crate) fn object_summary(&self) -> Option<String> {
         let loaded = self.loaded.as_ref()?;
         let object = loaded.description.object(self.selected?)?;
-        Some(format!("{} · {} · {:?} · type 0x{:04X}", address_text(object.address), object.name, object.access, object.type_code))
+        Some(format!(
+            "{} · {} · {:?} · type 0x{:04X}",
+            address_text(object.address),
+            object.name,
+            object.access,
+            object.type_code
+        ))
     }
 
     pub(crate) fn show_object_picker(&mut self, ui: &mut egui::Ui) {
@@ -733,19 +771,32 @@ impl DescriptionWorkbench {
             return;
         };
         let label = ui.label("Find object");
-        if ui.add(egui::TextEdit::singleline(&mut self.filter).char_limit(MAX_FILTER)).labelled_by(label.id).changed() {
+        if ui
+            .add(egui::TextEdit::singleline(&mut self.filter).char_limit(MAX_FILTER))
+            .labelled_by(label.id)
+            .changed()
+        {
             self.matching = loaded.filter(&self.filter);
         }
-        egui::ScrollArea::vertical().id_salt("live-sdo-object-picker").max_height(150.0).show_rows(ui, 22.0, self.matching.len(), |ui, rows| {
-            for &address in &self.matching[rows] {
-                if let Some(object) = loaded.description.object(address) {
-                    let name: String = object.name.chars().take(100).collect();
-                    if ui.selectable_label(self.selected == Some(address), format!("{} · {name} · {:?}", address_text(address), object.access)).clicked() {
-                        self.selected = Some(address);
+        egui::ScrollArea::vertical()
+            .id_salt("live-sdo-object-picker")
+            .max_height(150.0)
+            .show_rows(ui, 22.0, self.matching.len(), |ui, rows| {
+                for &address in &self.matching[rows] {
+                    if let Some(object) = loaded.description.object(address) {
+                        let name: String = object.name.chars().take(100).collect();
+                        if ui
+                            .selectable_label(
+                                self.selected == Some(address),
+                                format!("{} · {name} · {:?}", address_text(address), object.access),
+                            )
+                            .clicked()
+                        {
+                            self.selected = Some(address);
+                        }
                     }
                 }
-            }
-        });
+            });
     }
 
     /// Snapshot a readable selected object; metadata is not TX permission.
@@ -866,7 +917,11 @@ impl DescriptionWorkbench {
         self.show_bindings(ui);
         ui.label("Read-only device description. A file is not evidence of a connected device.");
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label(if self.project_dir.is_some() { "Project-relative EDS/DCF" } else { "Absolute EDS/DCF file" });
+            let label = ui.label(if self.project_dir.is_some() {
+                "Project-relative EDS/DCF"
+            } else {
+                "Absolute EDS/DCF file"
+            });
             ui.add_enabled(
                 self.job.is_none(),
                 egui::TextEdit::singleline(&mut self.path)
@@ -876,9 +931,17 @@ impl DescriptionWorkbench {
             .labelled_by(label.id);
             if self.project_dir.is_some() {
                 let label = ui.label("Logical channel (zero-based)");
-                ui.add_enabled(self.job.is_none(), egui::DragValue::new(&mut self.binding_channel).range(0..=255)).labelled_by(label.id);
+                ui.add_enabled(
+                    self.job.is_none(),
+                    egui::DragValue::new(&mut self.binding_channel).range(0..=255),
+                )
+                .labelled_by(label.id);
             }
-            let label = ui.label(if self.project_dir.is_some() { "Node ID" } else { "Node ID (optional for DCF)" });
+            let label = ui.label(if self.project_dir.is_some() {
+                "Node ID"
+            } else {
+                "Node ID (optional for DCF)"
+            });
             ui.add_enabled(
                 self.job.is_none(),
                 egui::TextEdit::singleline(&mut self.node)
@@ -887,7 +950,14 @@ impl DescriptionWorkbench {
             )
             .labelled_by(label.id);
             if ui
-                .add_enabled(self.job.is_none(), egui::Button::new(if self.project_dir.is_some() { "Assign and load" } else { "Import description" }))
+                .add_enabled(
+                    self.job.is_none(),
+                    egui::Button::new(if self.project_dir.is_some() {
+                        "Assign and load"
+                    } else {
+                        "Import description"
+                    }),
+                )
                 .clicked()
             {
                 self.start();

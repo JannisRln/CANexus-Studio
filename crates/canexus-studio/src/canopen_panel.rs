@@ -19,6 +19,7 @@ use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
 use std::path::PathBuf;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -153,7 +154,8 @@ impl CanopenPanel {
         self.show_descriptions = preferences.descriptions;
         self.show_live = preferences.live;
         self.live_timeout_ms = preferences.timeout_ms;
-        self.descriptions.restore_bindings(preferences.project_dir, preferences.bindings);
+        self.descriptions
+            .restore_bindings(preferences.project_dir, preferences.bindings);
         self.reset_live_session();
     }
 
@@ -177,10 +179,7 @@ impl CanopenPanel {
         ui.heading("CANopen");
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(
-                    !self.show_descriptions && !self.show_live,
-                    "Simulation",
-                )
+                .selectable_label(!self.show_descriptions && !self.show_live, "Simulation")
                 .clicked()
             {
                 self.show_live = false;
