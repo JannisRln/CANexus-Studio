@@ -1641,14 +1641,12 @@ mod tests {
         let trace = widget("source", "builtin.trace", "Trace");
         let mut target = empty_page("target", "Target");
         for index in 0..MAX_TRACES_PER_PAGE {
-            target.widgets.push(widget(
-                &format!("trace-{index}"),
-                "builtin.trace",
-                "Trace",
-            ));
+            target
+                .widgets
+                .push(widget(&format!("trace-{index}"), "builtin.trace", "Trace"));
         }
         assert!(!widget_room(&trace, &target));
-        target.widgets.pop();
+        assert!(target.widgets.pop().is_some());
         assert!(widget_room(&trace, &target));
         let inspector = widget("inspector", "builtin.inspector", "Inspector");
         assert!(widget_room(&inspector, &target));
