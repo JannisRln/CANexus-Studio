@@ -4,6 +4,8 @@ Status: In Progress, dependent on PR #342 (reviewed head
 `086118e8ecde2918877e6a5b770830601a1e870b`). This stacked branch is limited
 to the standalone protocol crates and this handoff. Do not merge before the
 shared host dependency is integrated and the resulting head is verified.
+The draft targets main solely to trigger the repository's main-only PR CI;
+the owned delta is relative to the reviewed #342 head.
 
 ## Implemented scope
 
