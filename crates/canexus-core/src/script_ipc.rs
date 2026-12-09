@@ -12,7 +12,7 @@ use crate::dbc::{
     DbcCatalog,
 };
 use crate::event::{ChannelId, EventDirection, Observed};
-use crate::script_engine::test_runner::TestRun;
+use crate::script_engine::{test_runner::TestRun, ScriptStopReason};
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
 use serde::Deserialize;
@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, Weak,
+    Arc, Mutex, TryLockError, Weak,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -62,6 +62,7 @@ pub(super) struct Binding {
     client: ClientHandle,
     project: ProjectHandle,
     session: Option<SessionHandle>,
+    expires_at: Instant,
     closed: AtomicBool,
     events: Mutex<Vec<CanEvents>>,
     requires_channel: bool,
@@ -82,6 +83,9 @@ impl Binding {
         }
         validate_channels(&access.can_channels)?;
         let mut service = access.service.lock().map_err(|_| ErrorKind::Unavailable)?;
+        if access.session.is_some_and(|session| service.capture(session).is_none()) {
+            return Err(ErrorKind::StaleHandle);
+        }
         let client = service
             .connect(access.project, Origin::Script, access.expires_at)
             .map_err(|error| error.kind())?;
@@ -149,6 +153,7 @@ impl Binding {
             client,
             project: access.project,
             session: access.session,
+            expires_at: access.expires_at,
             closed: AtomicBool::new(false),
             events: Mutex::new(events),
             requires_channel,
@@ -170,6 +175,40 @@ impl Binding {
         if let Ok(mut events) = self.events.lock() {
             events.clear();
         }
+    }
+
+    // The control worker checks lifetime even for scripts that never poll
+    // CAN or call the SDK. A busy service is retried next control tick.
+    fn scope_end(&self) -> Option<ScriptStopReason> {
+        // EOF may precede normal child exit; the process supervisor owns exit.
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if Instant::now() >= self.expires_at {
+            return Some(ScriptStopReason::LeaseExpired);
+        }
+        let Some(service) = self.service.upgrade() else {
+            return Some(ScriptStopReason::ServiceUnavailable);
+        };
+        let service = match service.try_lock() {
+            Ok(service) => service,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(_)) => return Some(ScriptStopReason::ServiceUnavailable),
+        };
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if !service
+            .client_summaries()
+            .iter()
+            .any(|client| client.client == self.client && client.project == self.project)
+        {
+            return Some(ScriptStopReason::ProjectOrClientEnded);
+        }
+        if self.session.is_some_and(|session| service.capture(session).is_none()) {
+            return Some(ScriptStopReason::SessionEnded);
+        }
+        None
     }
 
     fn dispatch(&self, command: Command) -> Result<Reply, ErrorKind> {
@@ -778,6 +817,10 @@ impl Bridge {
 
     pub(super) fn close(&self) {
         self.binding.close();
+    }
+
+    pub(super) fn scope_end(&self) -> Option<ScriptStopReason> {
+        self.binding.scope_end()
     }
 
     pub(super) fn finished(&self) -> bool {

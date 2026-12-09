@@ -44,6 +44,28 @@ pub enum ScriptState {
     TimedOut,
 }
 
+/// Why a managed worker was cancelled by its owner or lifecycle fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptStopReason {
+    Owner,
+    SessionEnded,
+    ProjectOrClientEnded,
+    LeaseExpired,
+    ServiceUnavailable,
+}
+
+impl ScriptStopReason {
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Owner => "cancelled by owner",
+            Self::SessionEnded => "measurement session ended",
+            Self::ProjectOrClientEnded => "project closed or client disconnected",
+            Self::LeaseExpired => "script permission lease expired",
+            Self::ServiceUnavailable => "application service unavailable",
+        }
+    }
+}
+
 /// Independent, bounded output streams.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OutputStream {
@@ -146,6 +168,7 @@ struct ScriptWorker {
     stderr: OutputReader,
     bridge: Option<Bridge>,
     tests: Option<Arc<Mutex<TestRun>>>,
+    stop_reason: Option<ScriptStopReason>,
 }
 
 fn exited(status: ExitStatus) -> ScriptState {
@@ -166,7 +189,9 @@ impl ScriptWorker {
                 .as_ref()
                 .is_some_and(|tests| tests.lock().is_ok_and(|tests| tests.expired()))
             {
-                return self.terminate(ScriptState::TimedOut);
+                return self.terminate(ScriptState::TimedOut, None);
+            } else if let Some(reason) = self.bridge.as_ref().and_then(Bridge::scope_end) {
+                return self.terminate(ScriptState::Cancelled, Some(reason));
             }
         }
         if self.state != ScriptState::Running {
@@ -185,7 +210,11 @@ impl ScriptWorker {
         }
     }
 
-    fn terminate(&mut self, state: ScriptState) -> io::Result<ScriptState> {
+    fn terminate(
+        &mut self,
+        state: ScriptState,
+        reason: Option<ScriptStopReason>,
+    ) -> io::Result<ScriptState> {
         if let Err(error) = self.child.kill() {
             if let Some(status) = self.child.try_wait()? {
                 self.state = exited(status);
@@ -196,12 +225,13 @@ impl ScriptWorker {
         } else {
             self.child.wait()?;
             self.state = state;
+            self.stop_reason = reason;
             if let Some(tests) = &self.tests {
                 if let Ok(mut tests) = tests.lock() {
                     let (phase, detail) = if state == ScriptState::TimedOut {
                         (TestPhase::TimedOut, "test deadline exceeded")
                     } else {
-                        (TestPhase::Cancelled, "cancelled by owner")
+                        (TestPhase::Cancelled, reason.unwrap_or(ScriptStopReason::Owner).detail())
                     };
                     tests.interrupt(phase, detail);
                 }
@@ -215,7 +245,7 @@ impl ScriptWorker {
 
     fn stop(&mut self) -> io::Result<ScriptState> {
         if self.poll()? == ScriptState::Running {
-            return self.terminate(ScriptState::Cancelled);
+            return self.terminate(ScriptState::Cancelled, Some(ScriptStopReason::Owner));
         }
         Ok(self.state)
     }
@@ -458,6 +488,7 @@ impl ScriptEngine {
                 stderr,
                 bridge,
                 tests,
+                stop_reason: None,
             },
         );
         Ok(pid)
@@ -471,6 +502,24 @@ impl ScriptEngine {
             .get_mut(&id)
             .ok_or(ScriptError::UnknownSession)?
             .poll()?)
+    }
+
+    /// Drives all retained sessions on the script-control worker. Each result
+    /// is independent, so one worker error cannot prevent another lifecycle tick.
+    pub fn poll_all(&mut self) -> Vec<(u64, Result<ScriptState, ScriptError>)> {
+        self.sessions
+            .iter_mut()
+            .map(|(&id, worker)| (id, worker.poll().map_err(ScriptError::from)))
+            .collect()
+    }
+
+    /// Returns the reason for a cancelled session (None for natural exit/timeouts).
+    pub fn stop_reason(&self, id: u64) -> Result<Option<ScriptStopReason>, ScriptError> {
+        Ok(self
+            .sessions
+            .get(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .stop_reason)
     }
 
     /// Cancels and reaps a direct child; safe to repeat on a finished session.
