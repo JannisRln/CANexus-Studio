@@ -229,7 +229,7 @@ function Start-IsolatedApp {
     $previous = $env:LOCALAPPDATA
     try {
         $env:LOCALAPPDATA = $LocalState
-        Start-Process -FilePath $exe -PassThru
+        Start-Process -FilePath $exe -ArgumentList "--demo-workspace" -PassThru
     }
     finally {
         $env:LOCALAPPDATA = $previous

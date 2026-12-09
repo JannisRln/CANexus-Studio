@@ -48,7 +48,7 @@ dbus-run-session -- bash -euo pipefail -c '
   gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
     --method org.freedesktop.DBus.Properties.Set org.a11y.Status ScreenReaderEnabled "<true>" >/dev/null
 
-  "$app" >"$app_log" 2>&1 &
+  "$app" --demo-workspace >"$app_log" 2>&1 &
   app_pid=$!
   python3 "$checker" --app-pid "$app_pid" --app-path "$app"
   kill "$app_pid" 2>/dev/null || true

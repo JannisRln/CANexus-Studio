@@ -6,7 +6,7 @@
 
 ## Decision
 
-A project owns an ordered list of user-defined pages. Each page contains a dock tree and optional floating groups; the same widget type can be instantiated repeatedly with separate identities and configuration. Default Analysis, Measurement, XCP, CANopen and Diagnostics pages are ordinary editable templates. Global menus, capture control and project setup remain in the application shell.
+A project owns an ordered list of user-defined pages. Each page contains a dock tree and optional floating groups; the same widget type can be instantiated repeatedly with separate identities and configuration. Owner clarification 2026-12-09: new and root-only projects have no pages or widgets. Standard Analysis, Measurement, XCP, CANopen and Diagnostics templates are optional future explicit choices, not automatic defaults. Global menus, capture control and project setup remain in the application shell.
 
 Trace, Inspector, Graphics, Numeric Display, XCP Monitor/Calibration, CANopen Monitor, Diagnostics, Transmit, Bus Statistics, Signal Explorer, Logging/Replay and external widgets use the same registry. Registration describes supported configuration versions, binding types, factory, commands and capabilities. The registry does not own protocol sessions. A plugin cannot acquire active-operation permissions by loading or restoring a widget.
 
@@ -19,7 +19,7 @@ Trace, Inspector, Graphics, Numeric Display, XCP Monitor/Calibration, CANopen Mo
 - Widgets on inactive pages avoid recurring rendering and unnecessary view projections. An independently floating visible window remains visible even if another page is selected. Closing or switching pages cannot interrupt another consumer or recorder.
 - Common Graphics and Numeric widgets accept supported CAN/DBC, XCP, CANopen and future Ethernet signals via logical source bindings. Specialized protocol widgets expose management/diagnostic operations through the same command service. Optional link groups synchronize cursor/selection by logical source and clock quality.
 - Persist project-owned configuration in independently discovered page files (REQ-PROJ-011, ADR-014). Native monitor identities and absolute device geometry remain local. Missing providers render placeholders without rewriting their configuration. Separate reusable shared dashboard definitions remain supported by ADR-007.
-- Project save is explicit and atomic, must preserve unrelated keys/comments, detect external edits and not rewrite on no-op. Projects with no pages use an in-memory default; unsupported old prototype layouts are diagnosed without migration or destructive fallback.
+- Project save is explicit and atomic, must preserve unrelated keys/comments, detect external edits and not rewrite on no-op. Projects with no pages display an empty workspace and require an explicitly named first page; unsupported old prototype layouts are diagnosed without migration or destructive fallback.
 
 ## Incremental delivery
 

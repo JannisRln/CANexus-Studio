@@ -119,7 +119,7 @@ dbus-run-session -- bash -euo pipefail -c '
   timeout --signal=TERM --kill-after=2 10 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
     --method org.freedesktop.DBus.Properties.Set org.a11y.Status ScreenReaderEnabled "<true>" >/dev/null
 
-  "$app" >"$app_log" 2>&1 &
+  "$app" --demo-workspace >"$app_log" 2>&1 &
   app_pid=$!
   checker_args=(--app-pid "$app_pid" --app-path "$app")
   if [[ "$5" == true ]]; then checker_args+=(--floating-docking); fi
@@ -136,7 +136,7 @@ dbus-run-session -- bash -euo pipefail -c '
       echo "Saved layout changed on first process exit" >&2
       exit 1
     fi
-    "$app" >>"$app_log" 2>&1 &
+    "$app" --demo-workspace >>"$app_log" 2>&1 &
     app_pid=$!
     timeout --signal=TERM --kill-after=5 60 python3 "$checker" \
       --app-pid "$app_pid" --app-path "$app" --floating-docking-restart

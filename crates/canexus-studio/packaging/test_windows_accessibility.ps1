@@ -1717,7 +1717,7 @@ try {
         $originalLocalAppData = $env:LOCALAPPDATA
         try {
             $env:LOCALAPPDATA = $clipboardStateDirectory
-            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+            $application = Start-Process -FilePath $fullExecutablePath -ArgumentList "--demo-workspace" -PassThru
         }
         finally {
             $env:LOCALAPPDATA = $originalLocalAppData
@@ -1731,14 +1731,14 @@ try {
         $originalLocalAppData = $env:LOCALAPPDATA
         try {
             $env:LOCALAPPDATA = $floatingStateDirectory
-            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+            $application = Start-Process -FilePath $fullExecutablePath -ArgumentList "--demo-workspace" -PassThru
         }
         finally {
             $env:LOCALAPPDATA = $originalLocalAppData
         }
     }
     else {
-        $application = Start-Process -FilePath $fullExecutablePath -PassThru
+        $application = Start-Process -FilePath $fullExecutablePath -ArgumentList "--demo-workspace" -PassThru
     }
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
 
