@@ -25,8 +25,12 @@ struct Filter {
 impl Filter {
     fn matches(self, entry: &Entry) -> bool {
         (self.node == 0 || self.node == entry.node.get())
-            && self.channel.is_none_or(|channel| channel == entry.event.channel)
-            && self.direction.is_none_or(|direction| direction == entry.event.direction)
+            && self
+                .channel
+                .is_none_or(|channel| channel == entry.event.channel)
+            && self
+                .direction
+                .is_none_or(|direction| direction == entry.event.direction)
             && (!self.errors_only || entry.is_error())
     }
 }
@@ -63,11 +67,16 @@ pub(super) fn show_tabs(ui: &mut egui::Ui, snapshot: &Snapshot) -> bool {
 }
 
 fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut Filter) {
-    ui.label("Raw observed candidates on default identifiers, not verified device or transfer results.");
+    ui.label(
+        "Raw observed candidates on default identifiers, not verified device or transfer results.",
+    );
     if snapshot.capture_loss > 0 {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            format!("Capture loss: {}. History may be incomplete.", snapshot.capture_loss),
+            format!(
+                "Capture loss: {}. History may be incomplete.",
+                snapshot.capture_loss
+            ),
         );
     }
     ui.horizontal_wrapped(|ui| {
@@ -106,7 +115,7 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
         ui.label("No capture history available.");
         return;
     }
-    let mut matching = Vec::new();
+    let mut matching: Vec<&Entry> = Vec::new();
     for channel in &*snapshot.channels {
         if filter.channel.is_some_and(|id| id != channel.channel) {
             continue;

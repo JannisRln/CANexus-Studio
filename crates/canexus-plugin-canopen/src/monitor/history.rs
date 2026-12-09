@@ -49,7 +49,11 @@ impl Entry {
                     emcy.code,
                     emcy.register,
                     emcy.manufacturer,
-                    if emcy.code == 0 { " · error reset" } else { "" }
+                    if emcy.code == 0 {
+                        " · error reset"
+                    } else {
+                        ""
+                    }
                 ),
                 Err(error) => format!("Invalid EMCY: {error:?}"),
                 _ => "Not an EMCY frame".into(),
