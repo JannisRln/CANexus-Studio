@@ -670,6 +670,9 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         ));
     }
     notes.extend(undecodable_note(spec.filters.signal_undecodable()));
+    if let Some(error) = spec.filters.group_error() {
+        notes.push(format!("Pass/Stop filter unresolved: {error}"));
+    }
     progress.done.store(scanner.scanned, Ordering::Relaxed);
     let entries: Vec<Entry> = scanner.cands.iter().map(|cand| cand.entry).collect();
     let memory_bytes = entries.capacity() * size_of::<Entry>()
