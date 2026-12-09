@@ -1,7 +1,7 @@
 //! Dockable CANopen network explorer using a separate virtual controller.
 
 use canexus_plugin_canopen::canopen::{
-    dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence,
+    dictionary::Address, Heartbeat, NmtCommand, NmtTarget, NodeId, Presence,
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,9 @@ pub(crate) struct CanopenPanel {
     show_live: bool,
     live_timeout_ms: u32,
     live_read: live_read::Form,
+    nmt_all: bool,
+    nmt_confirm: bool,
+    nmt_command: NmtCommand,
 }
 
 impl Default for CanopenPanel {
@@ -81,6 +84,9 @@ impl Default for CanopenPanel {
             show_live: false,
             live_timeout_ms: 1000,
             live_read: live_read::Form::default(),
+            nmt_all: false,
+            nmt_confirm: false,
+            nmt_command: NmtCommand::Start,
         }
     }
 }
@@ -141,6 +147,8 @@ impl CanopenPanel {
     /// Clear ephemeral physical TX consent on a new capture.
     pub(crate) fn reset_live_session(&mut self) {
         self.live_read.reset_session();
+        self.nmt_all = false;
+        self.nmt_confirm = false;
         self.descriptions.reset_live_pdo();
     }
 
@@ -243,6 +251,7 @@ impl CanopenPanel {
                         for row in network.rows() {
                             if ui.selectable_label(self.selected == row.id.get(), format!("Node {}", row.id.get())).clicked() {
                                 self.selected = row.id.get();
+                                self.nmt_confirm = false;
                                 self.message = None;
                                 self.write.clear();
                                 self.fault = Fault::None;
@@ -282,17 +291,38 @@ impl CanopenPanel {
                         self.message = Some(outcome(network.reconnect(node), |()| "Reconnected; authorize again.".into()));
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
-                    for (command, label) in [
-                        (NmtCommand::Start, "NMT Start"),
-                        (NmtCommand::Stop, "NMT Stop"),
-                        (NmtCommand::EnterPreOperational, "NMT Pre-operational"),
-                        (NmtCommand::ResetNode, "NMT Reset node"),
-                        (NmtCommand::ResetCommunication, "NMT Reset communication"),
-                    ] {
-                        if ui.add_enabled(available && network.authorized() && row.connected, egui::Button::new(label)).clicked() {
-                            self.message = Some(outcome(network.nmt(node, command), |()| "NMT request delivered to virtual node; see reported heartbeat.".into()));
-                        }
+                ui.group(|ui| {
+                    ui.strong("Network management (NMT)");
+                    let previous = (self.nmt_all, self.nmt_command);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.nmt_all, false, format!("Node {}", node.get()));
+                        ui.selectable_value(&mut self.nmt_all, true, "All nodes (broadcast)");
+                        egui::ComboBox::from_id_salt("virtual-nmt-command")
+                            .selected_text(format!("{:?}", self.nmt_command))
+                            .show_ui(ui, |ui| {
+                                for (command, label) in [
+                                    (NmtCommand::Start, "Start"),
+                                    (NmtCommand::Stop, "Stop"),
+                                    (NmtCommand::EnterPreOperational, "Pre-operational"),
+                                    (NmtCommand::ResetNode, "Reset node"),
+                                    (NmtCommand::ResetCommunication, "Reset communication"),
+                                ] {
+                                    ui.selectable_value(&mut self.nmt_command, command, label);
+                                }
+                            });
+                    });
+                    if previous != (self.nmt_all, self.nmt_command) || !available || !network.authorized() {
+                        self.nmt_confirm = false;
+                    }
+                    if self.nmt_all {
+                        ui.checkbox(&mut self.nmt_confirm, "Confirm broadcast to every connected virtual node");
+                    }
+                    let target = if self.nmt_all { NmtTarget::All } else { NmtTarget::Node(node) };
+                    let reachable = if self.nmt_all { network.rows().any(|row| row.connected) } else { row.connected };
+                    let enabled = available && network.authorized() && reachable && (!self.nmt_all || self.nmt_confirm);
+                    if ui.add_enabled(enabled, egui::Button::new("Send NMT")).clicked() {
+                        self.message = Some(outcome(network.nmt(target, self.nmt_command), |()| "NMT frame delivered to virtual network. Check each node's reported heartbeat.".into()));
+                        self.nmt_confirm = false;
                     }
                 });
                 ui.separator();

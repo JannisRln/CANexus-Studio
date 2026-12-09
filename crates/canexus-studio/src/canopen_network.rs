@@ -427,15 +427,27 @@ impl Network {
             .map(|index| &self.devices[index].description)
     }
 
-    pub(crate) fn nmt(&mut self, node: NodeId, command: NmtCommand) -> Result<(), OperationError> {
-        let index = self.index(node)?;
+    /// Deliver one NMT frame to the selected virtual node or all connected nodes.
+    pub(crate) fn nmt(
+        &mut self,
+        target: NmtTarget,
+        command: NmtCommand,
+    ) -> Result<(), OperationError> {
         if !self.gate.verify_transmit() {
             return Err(OperationError::Unauthorized);
         }
-        if self.devices[index].node.state().is_none() {
-            return Err(OperationError::Offline);
+        match target {
+            NmtTarget::Node(node) => {
+                if self.devices[self.index(node)?].node.state().is_none() {
+                    return Err(OperationError::Offline);
+                }
+            }
+            NmtTarget::All => {
+                if self.devices.iter().all(|device| device.node.state().is_none()) {
+                    return Err(OperationError::Offline);
+                }
+            }
         }
-        let target = NmtTarget::Node(node);
         let proposal = nmt::plan(
             SOURCE,
             CHANNEL,
@@ -445,14 +457,14 @@ impl Network {
                 source: SOURCE,
                 channel: CHANNEL,
                 target,
-                allowed: true, // The live service checked the exact transmit grant above.
+                allowed: true, // The live service checked the transmit grant above.
             },
         )
         .map_err(|_| OperationError::Unauthorized)?;
         self.observe(proposal.frame, EventDirection::Tx)?;
-        let _ = self.devices[index]
-            .node
-            .receive(&proposal.frame, self.now)?;
+        for device in &mut self.devices {
+            let _ = device.node.receive(&proposal.frame, self.now)?;
+        }
         self.advance()
     }
 
@@ -722,11 +734,11 @@ mod tests {
             .iter()
             .all(|row| matches!(row.presence, Presence::Fresh { .. })));
         assert_eq!(
-            network.nmt(id(1), NmtCommand::Start),
+            network.nmt(NmtTarget::Node(id(1)), NmtCommand::Start),
             Err(OperationError::Unauthorized)
         );
         network.authorize(true, Some(&rig.live)).unwrap();
-        network.nmt(id(1), NmtCommand::Start).unwrap();
+        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Start).unwrap();
         network.emergency(id(2), false).unwrap();
         let rows: Vec<_> = network.rows().collect();
         assert_eq!(
@@ -742,6 +754,26 @@ mod tests {
             rows[1].snapshot.unwrap().emergency.unwrap().value.code,
             0x2310
         );
+    }
+
+    #[test]
+    fn broadcast_nmt_is_one_request_and_requires_authorization() {
+        let rig = crate::tx_service::tests::sdo_rig();
+        let mut network = Network::new().unwrap();
+        assert_eq!(
+            network.nmt(NmtTarget::All, NmtCommand::Start),
+            Err(OperationError::Unauthorized)
+        );
+        network.authorize(true, Some(&rig.live)).unwrap();
+        network.nmt(NmtTarget::All, NmtCommand::Start).unwrap();
+        assert!(network.rows().all(|row| {
+            row.snapshot.unwrap().heartbeat.unwrap().value == Heartbeat::Operational
+                && row.nmt_request == Some(NmtCommand::Start)
+        }));
+        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Stop).unwrap();
+        let rows: Vec<_> = network.rows().collect();
+        assert_eq!(rows[0].snapshot.unwrap().heartbeat.unwrap().value, Heartbeat::Stopped);
+        assert_eq!(rows[1].snapshot.unwrap().heartbeat.unwrap().value, Heartbeat::Operational);
     }
 
     #[test]
@@ -768,7 +800,7 @@ mod tests {
         );
         assert_eq!(network.read(id(1), POSITION), Ok(42));
         assert_eq!(network.read(id(2), POSITION), Ok(2));
-        network.nmt(id(1), NmtCommand::Start).unwrap();
+        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Start).unwrap();
         assert_eq!(
             network.rows().next().unwrap().last_pdo,
             Some(Value::Unsigned(42))
@@ -854,12 +886,12 @@ mod tests {
         let mut network = Network::new().unwrap();
         network.authorize(true, Some(&rig.live)).unwrap();
         network.write(id(1), POSITION, 77, Fault::None).unwrap();
-        network.nmt(id(1), NmtCommand::Stop).unwrap();
+        network.nmt(NmtTarget::Node(id(1)), NmtCommand::Stop).unwrap();
         assert_eq!(
             network.read(id(1), POSITION),
             Err(OperationError::Protocol(client::Error::Unauthorized))
         );
-        network.nmt(id(1), NmtCommand::ResetNode).unwrap();
+        network.nmt(NmtTarget::Node(id(1)), NmtCommand::ResetNode).unwrap();
         network.advance().unwrap();
         assert_eq!(network.read(id(1), POSITION), Ok(1));
         assert_eq!(network.read(id(2), POSITION), Ok(2));
