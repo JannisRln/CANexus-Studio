@@ -192,7 +192,10 @@ fn management_cli_keeps_installation_approval_and_update_separate() {
         bytes.len()
     );
     fs::write(source.join(MANIFEST_FILE), &manifest).unwrap();
-    let old = inspect_package(&source).unwrap().manifest_digest().to_string();
+    let old = inspect_package(&source)
+        .unwrap()
+        .manifest_digest()
+        .to_string();
     let old_digest = OsStr::new(&old);
     let id = OsStr::new("example.panel");
     let old_version = OsStr::new("1.0.0");
@@ -235,14 +238,20 @@ fn management_cli_keeps_installation_approval_and_update_separate() {
 
     let next = manifest.replace("[1,0,0]", "[2,0,0]");
     fs::write(source.join(MANIFEST_FILE), next).unwrap();
-    let new = inspect_package(&source).unwrap().manifest_digest().to_string();
+    let new = inspect_package(&source)
+        .unwrap()
+        .manifest_digest()
+        .to_string();
     let out = manage(
         "update",
         &[root.as_os_str(), source.as_os_str(), OsStr::new(&wrong)],
     );
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
-        inspect_package(&installed).unwrap().manifest_digest().to_string(),
+        inspect_package(&installed)
+            .unwrap()
+            .manifest_digest()
+            .to_string(),
         old
     );
     successful(manage(
@@ -287,10 +296,7 @@ fn management_cli_keeps_installation_approval_and_update_separate() {
 #[test]
 fn management_cli_refuses_relative_paths_and_noncanonical_versions() {
     let fixture = Fixture::new();
-    let out = manage(
-        "install",
-        &[fixture.0.as_os_str(), OsStr::new("relative")],
-    );
+    let out = manage("install", &[fixture.0.as_os_str(), OsStr::new("relative")]);
     assert_eq!(out.status.code(), Some(2));
     let digest = Sha256Digest::of(b"manifest").to_string();
     for version in ["1.0", "01.0.0", "1.0.0-alpha", "65536.0.0"] {
@@ -356,12 +362,7 @@ fn project_check_reports_transitive_dependencies_and_requires_their_own_pins() {
     store.approve(child).unwrap();
     fs::write(&store_file, store.encode().unwrap()).unwrap();
 
-    let out = run_with_options(
-        &project,
-        &root,
-        Some(&store_file),
-        &["--verify-integrity"],
-    );
+    let out = run_with_options(&project, &root, Some(&store_file), &["--verify-integrity"]);
     assert_eq!(out.status.code(), Some(0));
     let out = String::from_utf8_lossy(&out.stdout);
     assert!(out.contains("example.child transitive approved-metadata"));
