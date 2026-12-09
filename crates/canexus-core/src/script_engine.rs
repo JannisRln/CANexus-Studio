@@ -950,7 +950,7 @@ mod tests {
     fn natural_signal_exit_is_distinct_from_supervisor_cancellation() {
         let fixture = Fixture::new();
         fixture.write(
-            "signal.py",
+            "signal_exit.py",
             "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
         );
         let mut engine = ScriptEngine::default();
@@ -958,7 +958,7 @@ mod tests {
             .start(
                 1,
                 &fixture.project(),
-                "signal.py",
+                "signal_exit.py",
                 &python(),
                 LaunchApproval::TrustedScript,
             )
