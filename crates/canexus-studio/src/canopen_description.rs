@@ -870,29 +870,37 @@ impl DescriptionWorkbench {
         }
         let mut load = None;
         let mut remove = None;
-        egui::Grid::new("canopen-device-bindings").striped(true).show(ui, |ui| {
-            for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
-                ui.strong(heading);
-            }
-            ui.end_row();
-            for binding in &self.bindings {
-                ui.label(format!("CAN {}", binding.channel + 1));
-                ui.label(binding.node.to_string());
-                ui.label(&binding.path);
-                ui.horizontal(|ui| {
-                    if self.loaded_binding.as_ref() == Some(binding) {
-                        ui.strong("Active");
-                    }
-                    if ui.add_enabled(self.job.is_none(), egui::Button::new("Load")).clicked() {
-                        load = Some(binding.clone());
-                    }
-                    if ui.add_enabled(self.job.is_none(), egui::Button::new("Remove")).clicked() {
-                        remove = Some(binding.clone());
-                    }
-                });
+        egui::Grid::new("canopen-device-bindings")
+            .striped(true)
+            .show(ui, |ui| {
+                for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
+                    ui.strong(heading);
+                }
                 ui.end_row();
-            }
-        });
+                for binding in &self.bindings {
+                    ui.label(format!("CAN {}", binding.channel + 1));
+                    ui.label(binding.node.to_string());
+                    ui.label(&binding.path);
+                    ui.horizontal(|ui| {
+                        if self.loaded_binding.as_ref() == Some(binding) {
+                            ui.strong("Active");
+                        }
+                        if ui
+                            .add_enabled(self.job.is_none(), egui::Button::new("Load"))
+                            .clicked()
+                        {
+                            load = Some(binding.clone());
+                        }
+                        if ui
+                            .add_enabled(self.job.is_none(), egui::Button::new("Remove"))
+                            .clicked()
+                        {
+                            remove = Some(binding.clone());
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
         if let Some(binding) = remove {
             self.bindings.retain(|entry| entry != &binding);
             if self.loaded_binding.as_ref() == Some(&binding) {
@@ -930,12 +938,14 @@ impl DescriptionWorkbench {
             )
             .labelled_by(label.id);
             if self.project_dir.is_some() {
-                let label = ui.label("Logical channel (zero-based)");
+                let label = ui.label("Logical CAN channel");
+                let mut channel = self.binding_channel + 1;
                 ui.add_enabled(
                     self.job.is_none(),
-                    egui::DragValue::new(&mut self.binding_channel).range(0..=255),
+                    egui::DragValue::new(&mut channel).range(1..=256),
                 )
                 .labelled_by(label.id);
+                self.binding_channel = channel - 1;
             }
             let label = ui.label(if self.project_dir.is_some() {
                 "Node ID"
@@ -1132,9 +1142,15 @@ mod tests {
         assert!(workbench.error.is_none());
         assert_eq!(workbench.selected_route(), Some((0, 3)));
         assert_eq!(workbench.bindings().len(), 1);
-        assert!(workbench.check_endpoint(ChannelId::new(0), NodeId::new(3).unwrap()).is_ok());
-        assert!(workbench.check_endpoint(ChannelId::new(1), NodeId::new(3).unwrap()).is_err());
-        assert!(workbench.check_endpoint(ChannelId::new(0), NodeId::new(4).unwrap()).is_err());
+        assert!(workbench
+            .check_endpoint(ChannelId::new(0), NodeId::new(3).unwrap())
+            .is_ok());
+        assert!(workbench
+            .check_endpoint(ChannelId::new(1), NodeId::new(3).unwrap())
+            .is_err());
+        assert!(workbench
+            .check_endpoint(ChannelId::new(0), NodeId::new(4).unwrap())
+            .is_err());
 
         workbench.binding_channel = 1;
         workbench.start();

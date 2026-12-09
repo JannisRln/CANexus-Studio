@@ -28,6 +28,7 @@ pub(super) struct Form {
     write_consent: bool,
     confirmed_plan: Option<Plan>,
     notice: Option<String>,
+    assigned_route: Option<(u32, u8)>,
 }
 
 impl Default for Form {
@@ -43,6 +44,7 @@ impl Default for Form {
             write_consent: false,
             confirmed_plan: None,
             notice: None,
+            assigned_route: None,
         }
     }
 }
@@ -70,6 +72,7 @@ impl Form {
         self.write = false;
         self.value.clear();
         self.notice = None;
+        self.assigned_route = None;
     }
 
     pub(super) fn show(
@@ -101,6 +104,19 @@ impl Form {
             self.write_consent = false;
             self.confirmed_plan = None;
         }
+        let assigned = descriptions.selected_route();
+        if self.assigned_route != assigned {
+            self.assigned_route = assigned;
+            self.consent = false;
+            self.write_consent = false;
+            self.confirmed_plan = None;
+            self.write = false;
+            self.value.clear();
+            if let Some((_, node)) = assigned {
+                self.node = node;
+                self.described = true;
+            }
+        }
         ui.add_enabled_ui(!status.busy() && !status.used, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label("Live SDO node ID");
@@ -111,15 +127,28 @@ impl Form {
                 {
                     self.consent = false;
                 }
-                let raw = ui.selectable_value(&mut self.described, false, "Raw read").changed();
-                let typed = ui.selectable_value(&mut self.described, true, "EDS/DCF object").changed();
+                let raw = ui
+                    .selectable_value(&mut self.described, false, "Raw read")
+                    .changed();
+                let typed = ui
+                    .selectable_value(&mut self.described, true, "EDS/DCF object")
+                    .changed();
+                if raw {
+                    self.write = false;
+                }
                 if raw || typed {
                     self.consent = false;
                     self.write_consent = false;
                     self.confirmed_plan = None;
                 }
             });
-            if ui.checkbox(&mut self.write, "Write selected EDS/DCF object").changed() {
+            let previous_write = self.write;
+            ui.horizontal(|ui| {
+                ui.label("Operation");
+                ui.selectable_value(&mut self.write, false, "Read");
+                ui.selectable_value(&mut self.write, true, "Write");
+            });
+            if previous_write != self.write {
                 self.consent = false;
                 self.write_consent = false;
                 self.confirmed_plan = None;
@@ -133,7 +162,10 @@ impl Form {
             }
             if self.described {
                 if let Some((bound_channel, node)) = descriptions.selected_route() {
-                    ui.label(format!("Assigned device: CAN {} / node {node}", bound_channel + 1));
+                    ui.label(format!(
+                        "Assigned device: CAN {} / node {node}",
+                        bound_channel + 1
+                    ));
                     if ui.button("Use assigned node").clicked() {
                         self.node = node;
                         self.consent = false;

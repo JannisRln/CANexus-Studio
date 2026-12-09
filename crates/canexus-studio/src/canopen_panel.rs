@@ -19,7 +19,6 @@ use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
 use std::path::PathBuf;
-use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -442,7 +441,6 @@ impl CanopenPanel {
             });
     }
 }
-
 
 #[cfg(test)]
 mod preference_tests {
