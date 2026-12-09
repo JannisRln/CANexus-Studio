@@ -1582,6 +1582,74 @@ mod tests {
         (message.can_id, Arc::clone(&message.message))
     }
 
+    fn nmt_request(target: canexus_plugin_canopen::canopen::NmtTarget) -> nmt::Request {
+        nmt::Request {
+            serial: 1,
+            channel: ChannelId::new(2),
+            target,
+            command: canexus_plugin_canopen::canopen::NmtCommand::Start,
+            broadcast_confirmed: true,
+            heartbeat_timeout: Duration::from_secs(1),
+        }
+    }
+
+    fn physical_nmt_engine() -> TxEngine {
+        TxEngine::with_target(&TxTarget::Physical {
+            channels: vec![
+                PhysicalChannel { channel: 2, label: "test".into(), transmit: true },
+                PhysicalChannel { channel: 3, label: "listen".into(), transmit: false },
+            ],
+        })
+    }
+
+    #[test]
+    fn physical_nmt_uses_exact_scheduler_route_and_driver_evidence() {
+        use canexus_plugin_canopen::canopen::{NmtTarget, NodeId};
+        let mut engine = physical_nmt_engine();
+        let request = nmt_request(NmtTarget::Node(NodeId::new(7).unwrap()));
+        engine.begin_nmt(request, canexus_core::SourceId::new(1), at(0));
+        assert!(matches!(engine.nmt_status().phase, nmt::Phase::Failed(_)));
+        engine.apply(TxCommand::Arm(true), at(0));
+        engine.apply(TxCommand::CanopenNmt(request), at(0));
+        assert!(matches!(engine.nmt_status().phase, nmt::Phase::Failed(_)));
+        assert!(engine.step(at(0), 8).is_empty());
+        engine.begin_nmt(request, canexus_core::SourceId::new(1), at(1));
+        let emissions = engine.step(at(1), 8);
+        assert_eq!(emissions.len(), 1);
+        assert_eq!(emissions[0].channel, ChannelId::new(2));
+        assert_eq!(emissions[0].frame.id().raw(), 0);
+        assert_eq!(emissions[0].frame.data(), &[1, 7]);
+        assert!(engine.nmt_status().busy());
+        engine.confirm_host(emissions[0].request, at(2));
+        assert_eq!(engine.nmt_status().phase, nmt::Phase::DriverAccepted);
+        assert!(engine.step(at(3), 8).is_empty());
+    }
+
+    #[test]
+    fn physical_nmt_broadcast_requires_consent_and_stop_withdraws_pending() {
+        use canexus_plugin_canopen::canopen::NmtTarget;
+        let mut engine = physical_nmt_engine();
+        engine.apply(TxCommand::Arm(true), at(0));
+        let mut request = nmt_request(NmtTarget::All);
+        request.broadcast_confirmed = false;
+        engine.begin_nmt(request, canexus_core::SourceId::new(1), at(0));
+        assert!(engine.step(at(0), 8).is_empty());
+        request.broadcast_confirmed = true;
+        request.channel = ChannelId::new(3);
+        engine.begin_nmt(request, canexus_core::SourceId::new(1), at(1));
+        assert!(engine.step(at(1), 8).is_empty());
+        request.channel = ChannelId::new(2);
+        engine.begin_nmt(request, canexus_core::SourceId::new(1), at(2));
+        let emissions = engine.step(at(2), 8);
+        assert_eq!(emissions.len(), 1);
+        assert_eq!(emissions[0].frame.data(), &[1, 0]);
+        engine.apply(TxCommand::StopAll, at(3));
+        assert!(!engine.may_dispatch(emissions[0].request));
+        assert!(matches!(engine.nmt_status().phase, nmt::Phase::Failed(_)));
+        engine.confirm_host(emissions[0].request, at(4));
+        assert!(matches!(engine.nmt_status().phase, nmt::Phase::Failed(_)));
+    }
+
     #[test]
     fn generator_uses_the_same_arm_status_and_cancellation_path() {
         use canexus_core::{

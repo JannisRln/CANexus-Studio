@@ -13,7 +13,7 @@ use canexus_core::event::ChannelId;
 use nmt_toolbar::{Selection, Toolbar};
 
 use crate::capture::TxLink;
-use crate::send_engine::canopen::SdoStatus;
+use crate::send_engine::{canopen::SdoStatus, nmt, TxCommand};
 
 use crate::canopen_description::{
     binding::{valid_bindings, DeviceBinding},
@@ -22,7 +22,7 @@ use crate::canopen_description::{
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -81,6 +81,10 @@ pub(crate) struct CanopenPanel {
     live_read: live_read::Form,
     virtual_nmt: Toolbar,
     live_nmt: Toolbar,
+    nmt_serial: u64,
+    pending_nmt: Option<nmt::Request>,
+    nmt_status: nmt::Status,
+    nmt_notice: Option<String>,
 }
 
 impl Default for CanopenPanel {
@@ -101,6 +105,10 @@ impl Default for CanopenPanel {
             live_read: live_read::Form::default(),
             virtual_nmt: Toolbar::default(),
             live_nmt: Toolbar::default(),
+            nmt_serial: 0,
+            pending_nmt: None,
+            nmt_status: nmt::Status::default(),
+            nmt_notice: None,
         }
     }
 }
@@ -171,7 +179,95 @@ impl CanopenPanel {
         self.live_selection = Selection::default();
         self.virtual_nmt = Toolbar::default();
         self.live_nmt = Toolbar::default();
+        self.pending_nmt = None;
+        self.nmt_status = nmt::Status::default();
+        self.nmt_notice = None;
         self.descriptions.reset_live_pdo();
+    }
+
+    fn show_physical_nmt(
+        &mut self,
+        ui: &mut egui::Ui,
+        live: &crate::canopen_live::Snapshot,
+        active: bool,
+        read_status: &SdoStatus,
+        tx: Option<&TxLink>,
+    ) {
+        let selection = self.live_selection.target();
+        let physical_ready = tx.is_some_and(|link| {
+            link.target().is_physical()
+                && link.canopen_armed()
+                && selection.is_some_and(|(channel, _)| {
+                    link.target().channel_problem(channel.get()).is_none()
+                })
+        });
+        let timeout = Duration::from_millis(u64::from(self.live_timeout_ms));
+        let destination_ready = selection.is_some_and(|(channel, target)| {
+            live.nmt_destination_ready(channel, target, timeout)
+        });
+        let busy = self.pending_nmt.is_some() || self.nmt_status.busy() || read_status.busy();
+        let permitted = physical_ready && destination_ready && !busy;
+        let reason = if busy {
+            "Wait for the current CANopen operation"
+        } else if selection.is_none() {
+            "Select a channel or node below"
+        } else if !physical_ready {
+            "Selected channel is not ready for physical TX"
+        } else {
+            "Require a healthy channel and fresh selected-node heartbeat"
+        };
+        if let Some((target, command)) =
+            self.live_nmt.show(ui, self.live_selection, active, permitted, reason)
+        {
+            if let (Some(link), Some((channel, _))) = (tx, selection) {
+                self.nmt_serial = self.nmt_serial.wrapping_add(1);
+                let request = nmt::Request {
+                    serial: self.nmt_serial,
+                    channel,
+                    target,
+                    command,
+                    broadcast_confirmed: target == NmtTarget::All,
+                    heartbeat_timeout: timeout,
+                };
+                match link.send(TxCommand::CanopenNmt(request)) {
+                    Ok(()) => {
+                        self.pending_nmt = Some(request);
+                        self.nmt_notice = None;
+                    }
+                    Err(error) => {
+                        self.nmt_notice = Some(format!("NMT queue refused: {error:?}"));
+                    }
+                }
+            }
+        }
+        if let Some(notice) = &self.nmt_notice {
+            ui.colored_label(ui.visuals().error_fg_color, notice);
+        }
+        let request = self.pending_nmt.or(self.nmt_status.request);
+        if let Some(request) = request {
+            ui.label(format!(
+                "Last NMT: CAN {} / {:?} / {:?}",
+                request.channel.get() + 1,
+                request.target,
+                request.command
+            ));
+        }
+        if self.pending_nmt.is_some() {
+            ui.label("NMT queued — awaiting worker admission");
+        } else {
+            match &self.nmt_status.phase {
+                nmt::Phase::Idle => {}
+                nmt::Phase::Pending => {
+                    ui.label("NMT pending driver confirmation");
+                }
+                nmt::Phase::DriverAccepted => {
+                    ui.label("NMT accepted by driver — check actual heartbeat; ECU state not verified");
+                }
+                nmt::Phase::Failed(reason) => {
+                    ui.colored_label(ui.visuals().error_fg_color, reason);
+                }
+            }
+        }
     }
 
     pub(crate) fn show(
@@ -188,6 +284,18 @@ impl CanopenPanel {
         if !active {
             self.virtual_nmt.cancel();
             self.live_nmt.cancel();
+        }
+        if let Some(tx) = tx {
+            let status = tx.nmt_status();
+            if self.pending_nmt.is_none() || status.request == self.pending_nmt {
+                self.pending_nmt = None;
+                self.nmt_status = status;
+            }
+        }
+        if !active && (self.pending_nmt.take().is_some() || self.nmt_status.busy()) {
+            self.nmt_status.phase = nmt::Phase::Failed(
+                "Measurement stopped before observed driver confirmation".into(),
+            );
         }
         let previous_tab = (self.show_descriptions, self.show_live);
         ui.heading("CANopen");
@@ -224,13 +332,7 @@ impl CanopenPanel {
             }) {
                 self.live_selection = Selection::default();
             }
-            let _ = self.live_nmt.show(
-                ui,
-                self.live_selection,
-                active,
-                false,
-                "Physical NMT dispatch not yet available",
-            );
+            self.show_physical_nmt(ui, live, active, read_status, tx);
             ui.separator();
             self.descriptions.poll();
             ui.collapsing("Assigned devices", |ui| {

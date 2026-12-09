@@ -5,7 +5,7 @@
 use canexus_core::{
     event::ChannelId,
     time::TimestampOrigin,
-    transmit::{JobId, TxAuthorization, TxEvent, TxEventKind, TxJobSpec, TxScheduler},
+    transmit::{JobId, TxAuthorization, TxEvent, TxEventKind, TxJobSpec, TxScheduler, TxTimestampKind},
     SourceId,
 };
 use canexus_plugin_canopen::canopen::{nmt, NmtCommand, NmtTarget};
@@ -75,7 +75,7 @@ impl Controller {
         self.status.request = Some(request);
         if !request.valid() {
             self.reject("Invalid NMT target confirmation or heartbeat timeout");
-            return Err("Explicit broadcast confirmation required".into());
+            return Err("Invalid NMT target confirmation or heartbeat timeout".into());
         }
         let proposal = nmt::plan(
             source,
@@ -139,7 +139,7 @@ impl Controller {
             TxEventKind::Confirmed { job, .. } if *job == expected => {
                 self.job = None;
                 self.status.phase = match event.timestamp {
-                    canexus_core::transmit::TxTimestampKind::Confirmation(TimestampOrigin::Host) => {
+                    TxTimestampKind::Confirmation(TimestampOrigin::Host) => {
                         Phase::DriverAccepted
                     }
                     _ => Phase::Failed("Missing physical driver acceptance".into()),
