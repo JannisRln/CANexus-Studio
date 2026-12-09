@@ -33,6 +33,8 @@ struct Evidence {
     report: Report,
     uncertain: bool,
     closed: bool,
+    ordered: Vec<(&'static str, u64)>,
+    claim_visible_in_callback: bool,
 }
 
 struct Probe(Arc<Mutex<Evidence>>);
@@ -44,6 +46,20 @@ impl Sink for Probe {
             .unwrap()
             .messages
             .push(message.payload.to_vec());
+    }
+
+    fn observed(&mut self, message: &Message<'_>, monitor: &Monitor) {
+        self.message(message);
+        let mut evidence = self.0.lock().unwrap();
+        evidence.ordered.push(("message", message.last.id.sequence));
+        if message.pgn.raw() == 0xee00 {
+            evidence.claim_visible_in_callback =
+                monitor.claim(message.source).is_some_and(|claim| claim.name.0 == 42);
+        }
+    }
+
+    fn loss(&mut self, sequence: u64) {
+        self.0.lock().unwrap().ordered.push(("loss", sequence));
     }
 
     fn batch(&mut self, monitor: &Monitor, report: Report) {
@@ -216,7 +232,15 @@ fn live_j1939_feed_is_authorized_route_scoped_and_loss_fenced() {
         assert!(seen.uncertain);
     }
     deliver(&mut host, frame(5, CHANNEL, 0x18f00401, &[9; 8]));
-    assert_eq!(evidence.lock().unwrap().messages.len(), 2);
+    {
+        let seen = evidence.lock().unwrap();
+        assert_eq!(seen.messages.len(), 2);
+        assert!(seen.claim_visible_in_callback);
+        assert_eq!(
+            seen.ordered,
+            [("message", 0), ("loss", 4), ("message", 5)]
+        );
+    }
     host.revoke(
         &mut service,
         instance,
