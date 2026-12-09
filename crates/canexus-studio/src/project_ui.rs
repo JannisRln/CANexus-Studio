@@ -446,8 +446,8 @@ impl ProjectUi {
                 Ok((project, editor)) => {
                     self.workspace_edit = Some(editor);
                     self.workspace_message = None;
-            self.workspace_merge = None;
-            self.workspace_merge_pending = false;
+                    self.workspace_merge = None;
+                    self.workspace_merge_pending = false;
                     self.channel_draft = project.definition.channels.clone();
                     self.new_channel_name.clear();
                     self.channel_message = None;

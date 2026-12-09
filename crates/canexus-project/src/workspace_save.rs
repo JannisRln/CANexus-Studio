@@ -134,7 +134,7 @@ impl WorkspaceEdit {
                             widgets: old_widgets,
                             active: old_active,
                             ..
-                        }) = previous.nodes.iter().find(|node| node.id() == id) {
+                        }) = previous.nodes.iter().find(|node| node.id() == id.as_str()) {
                             if widgets == old_widgets {
                                 *active = *old_active;
                             }

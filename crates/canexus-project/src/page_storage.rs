@@ -140,9 +140,16 @@ fn decode_table(path: &Path, mut root: Table) -> Result<(WorkspacePage, Option<i
     Ok((page, order))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingSave {
+    submitted: Option<WorkspaceDefinition>,
+    files: BTreeMap<String, PageFile>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PageStore {
     files: BTreeMap<String, PageFile>,
+    pending: Option<PendingSave>,
 }
 
 fn ordered(files: &BTreeMap<String, PageFile>) -> Vec<&PageFile> {
@@ -190,7 +197,7 @@ impl PageStore {
                 return Err(invalid(&path, "duplicate page identity"));
             }
         }
-        Ok(Self { files })
+        Ok(Self { files, pending: None })
     }
 
     pub(crate) fn model(&self) -> Result<Option<WorkspaceDefinition>, LoadError> {
@@ -213,8 +220,105 @@ impl PageStore {
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
+        self.save_with(project, desired, publish)
+    }
+
+    fn save_with(
+        &mut self,
+        project: &Path,
+        desired: Option<&WorkspaceDefinition>,
+        mut publish_file: impl FnMut(
+            &Path,
+            &Path,
+            Option<&PageFile>,
+            Option<&PageFile>,
+        ) -> Result<(), WorkspaceSaveError>,
+    ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         let _lock = writer_lock(project)?;
         let current = Self::read_files(project)?;
+        let mut candidate = if let Some(pending) = &self.pending {
+            let same = match (&pending.submitted, desired) {
+                (Some(a), Some(b)) => a.same_portable_layout(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Err(WorkspaceSaveError::Edit(
+                    "a partial save is pending; retry its original draft or reload before editing".into(),
+                ));
+            }
+            Self {
+                files: pending.files.clone(),
+                pending: None,
+            }
+        } else {
+            self.prepare(desired)?
+        };
+        if current.files != self.files {
+            current.validate()?;
+            candidate = merge_stores(self, &candidate, &current)?;
+            candidate.validate()?;
+        }
+        // Do not advance the baseline on conflict; the caller retains its draft.
+        if candidate.files == current.files {
+            *self = current;
+            return Ok(WorkspaceSaveOutcome::Unchanged);
+        }
+
+        // All parsing, graph checks and serialization complete before any write.
+        // Retain the merged target even when publishing only a prefix succeeds.
+        // Retrying the same original draft cannot delete an externally added page.
+        *self = current;
+        self.pending = Some(PendingSave {
+            submitted: desired.cloned(),
+            files: candidate.files.clone(),
+        });
+        let dir = directory(project, true)?
+            .ok_or_else(|| WorkspaceSaveError::Edit("missing page directory".into()))?;
+        let ids: BTreeSet<_> = self
+            .files
+            .keys()
+            .chain(candidate.files.keys())
+            .cloned()
+            .collect();
+        let mut published = Vec::new();
+        for id in ids {
+            let previous = self.files.get(&id);
+            let next = candidate.files.get(&id).cloned();
+            if previous == next.as_ref() {
+                continue;
+            }
+            let path = dir.join(format!("{id}.toml"));
+            let result = publish_file(project, &path, previous, next.as_ref());
+            if let Err(error) = result {
+                if published.is_empty() {
+                    return Err(error);
+                }
+                return Err(WorkspaceSaveError::Edit(format!(
+                    "partial page save; published: {}; failed {id}: {error}; draft can be retried",
+                    published.join(", ")
+                )));
+            }
+            if let Some(file) = next {
+                self.files.insert(id.clone(), file);
+            } else {
+                self.files.remove(&id);
+            }
+            published.push(id);
+        }
+        if Self::read_files(project)?.files != self.files {
+            return Err(WorkspaceSaveError::Edit(
+                "pages changed during publication; saved entries retained, retry the draft".into(),
+            ));
+        }
+        self.pending = None;
+        Ok(WorkspaceSaveOutcome::Updated)
+    }
+
+    fn prepare(
+        &self,
+        desired: Option<&WorkspaceDefinition>,
+    ) -> Result<Self, WorkspaceSaveError> {
         let pages = desired.map_or(&[][..], WorkspaceDefinition::pages);
         let orders = order_keys(&self.files, pages)?;
         let mut candidate = Self::default();
@@ -252,58 +356,7 @@ impl PageStore {
                 "page order cannot be represented".into(),
             ));
         }
-        if current != *self {
-            current.validate()?;
-            candidate = merge_stores(self, &candidate, &current)?;
-            candidate.validate()?;
-        }
-        // Do not advance the baseline on conflict; the caller retains its draft.
-        if candidate == current {
-            *self = current;
-            return Ok(WorkspaceSaveOutcome::Unchanged);
-        }
-
-        // All parsing, graph checks and serialization complete before any write.
-        *self = current;
-        let dir = directory(project, true)?
-            .ok_or_else(|| WorkspaceSaveError::Edit("missing page directory".into()))?;
-        let ids: BTreeSet<_> = self
-            .files
-            .keys()
-            .chain(candidate.files.keys())
-            .cloned()
-            .collect();
-        let mut published = Vec::new();
-        for id in ids {
-            let previous = self.files.get(&id);
-            let next = candidate.files.get(&id).cloned();
-            if previous == next.as_ref() {
-                continue;
-            }
-            let path = dir.join(format!("{id}.toml"));
-            let result = publish(project, &path, previous, next.as_ref());
-            if let Err(error) = result {
-                if published.is_empty() {
-                    return Err(error);
-                }
-                return Err(WorkspaceSaveError::Edit(format!(
-                    "partial page save; published: {}; failed {id}: {error}; draft can be retried",
-                    published.join(", ")
-                )));
-            }
-            if let Some(file) = next {
-                self.files.insert(id.clone(), file);
-            } else {
-                self.files.remove(&id);
-            }
-            published.push(id);
-        }
-        if Self::read_files(project)? != *self {
-            return Err(WorkspaceSaveError::Edit(
-                "pages changed during publication; saved entries retained, retry the draft".into(),
-            ));
-        }
-        Ok(WorkspaceSaveOutcome::Updated)
+        Ok(candidate)
     }
 
     fn validate(&self) -> Result<(), WorkspaceSaveError> {
@@ -655,8 +708,7 @@ fn patch_table(
                 item.as_array_of_tables(),
             ) {
                 // In-place edits of existing widget/node fields preserve their
-                // table headers, comments and other keys. Structural changes
-                // replace only the affected collection.
+                // table headers, comments and other keys.
                 if a.len() == b.len()
                     && a.iter()
                         .zip(b)
@@ -667,6 +719,32 @@ fn patch_table(
                             patch_table(old, new, a, b);
                         }
                     }
+                    continue;
+                }
+                // Structural edits retain the complete decorated table for
+                // each unchanged identity. Reuse positions from the generated
+                // sequence so serialized ordering follows the requested model.
+                if a.iter().all(|value| identity(value).is_some())
+                    && b.iter().all(|value| identity(value).is_some())
+                {
+                    let mut tables = toml_edit::ArrayOfTables::new();
+                    for (index, new_table) in new.iter().enumerate() {
+                        let desired = &b[index];
+                        let mut entry = new_table.clone();
+                        if let Some(index) = a.iter().position(|old| identity(old) == identity(desired)) {
+                            if let Some(old_table) = old.get(index) {
+                                entry = old_table.clone();
+                                if let (Some(a), Some(b)) = (a[index].as_table(), desired.as_table()) {
+                                    patch_table(&mut entry, new_table, a, b);
+                                }
+                                if let Some(position) = new_table.position() {
+                                    entry.set_position(position);
+                                }
+                            }
+                        }
+                        tables.push(entry);
+                    }
+                    *old = tables;
                     continue;
                 }
             }
@@ -731,4 +809,74 @@ fn publish(
         let _ = directory.sync_all();
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(id: &str, name: &str) -> WorkspacePage {
+        WorkspacePage {
+            id: id.into(),
+            name: name.into(),
+            floating: false,
+            root: None,
+            widgets: vec![],
+            nodes: vec![],
+            floating_groups: vec![],
+        }
+    }
+
+    #[test]
+    fn partial_save_retry_preserves_external_page_and_exact_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("canexus.toml");
+        fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let a = "00000000-0000-4000-8000-000000000001";
+        let b = "00000000-0000-4000-8000-000000000002";
+        let c = "00000000-0000-4000-8000-000000000003";
+        let d = "00000000-0000-4000-8000-000000000004";
+        let original = WorkspaceDefinition::new(a.into(), vec![page(a, "A")]).unwrap();
+        let mut store = PageStore::read(&project).unwrap();
+        store.save(&project, Some(&original)).unwrap();
+        let mut external = PageStore::read(&project).unwrap();
+        let other = WorkspaceDefinition::new(a.into(), vec![page(a, "A"), page(d, "D")]).unwrap();
+        external.save(&project, Some(&other)).unwrap();
+
+        let draft = WorkspaceDefinition::new(
+            a.into(),
+            vec![page(a, "Renamed"), page(b, "B"), page(c, "C")],
+        )
+        .unwrap();
+        let mut count = 0;
+        let error = store.save_with(&project, Some(&draft), |project, path, old, new| {
+            count += 1;
+            if count == 2 {
+                return Err(io::Error::other("injected write failure").into());
+            }
+            publish(project, path, old, new)
+        }).unwrap_err();
+        assert!(error.to_string().contains("partial page save"));
+        assert_eq!(store.files, PageStore::read_files(&project).unwrap().files);
+        assert!(store.pending.is_some());
+        assert!(store.save(&project, Some(&original)).is_err());
+
+        store.save(&project, Some(&draft)).unwrap();
+        let reopened = PageStore::read(&project).unwrap();
+        assert_eq!(reopened.files.len(), 4);
+        assert_eq!(reopened.files[d].page.name, "D");
+        assert_eq!(reopened.files[a].page.name, "Renamed");
+        assert!(store.pending.is_none());
+    }
+
+    #[test]
+    fn cooperating_writer_lock_refuses_second_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("canexus.toml");
+        let first = writer_lock(&project).unwrap();
+        assert!(writer_lock(&project).is_err());
+        drop(first);
+        assert!(writer_lock(&project).is_ok());
+    }
 }

@@ -204,7 +204,17 @@ fn independent_git_additions_merge_without_a_manifest_inventory() {
         })
         .unwrap();
     edit.save(Some(&draft)).unwrap();
-    git(dir.path(), &["diff", "--exit-code"]);
+    git(dir.path(), &["add", "canexus/pages"]);
+    let status = Command::new("git")
+        .current_dir(dir.path())
+        .args(["diff", "--cached", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        format!("canexus/pages/{C}.toml")
+    );
     assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
 }
 
