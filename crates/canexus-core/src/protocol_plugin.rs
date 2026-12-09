@@ -5,6 +5,7 @@
 //! The owner wires typed subscribers and authorized commands separately.
 
 pub mod builtin;
+pub mod j1939;
 
 use std::{
     any::{Any, TypeId},
