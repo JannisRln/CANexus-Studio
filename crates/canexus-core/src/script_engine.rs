@@ -2170,12 +2170,67 @@ def receive(page):
     assert page["frames"][0]["data"] == [42]
     batches.append(page)
 canexus.run(on_batch=receive, batch_size=1, max_bytes=4096, stop=lambda: bool(batches))
+assert canexus.buffer_capabilities() == {"can": "can_le_v1", "read_only": True}
+empty = canexus.wait_can_buffer(timeout_ms=20)
+assert len(empty) == 0 and len(empty.buffer) == 0
+try:
+    canexus.wait_can_buffer(max_bytes=1167)
+except ValueError:
+    pass
+else:
+    raise AssertionError("undersize byte budget accepted")
+Path("binary_ready").touch()
+# The two encodings use one cursor; retain the immutable first view
+# while receiving a later batch into a distinct Python allocation.
+typed = []
+canexus.run_can_batches(typed.append, batch_size=128, max_bytes=1168,
+                         stop=lambda: bool(typed))
+first = typed.pop()
+assert len(first) == 1
+assert first.generation == batches[0]["generation"]
+assert first.logical_channel == "powertrain"
+assert first.buffer.readonly and len(first.buffer) == 144
+frame = first.frame(0)
+assert frame["sequence"] == 1 and frame["can_id"] == 0x123
+assert frame["fd"] and frame["brs"] and frame["extended"] is False
+assert frame["data"].readonly and bytes(frame["data"]) == bytes(range(64))
+assert frame["timestamp_ns"] == 3 and frame["ticks"] == 3
+assert frame["timestamp_origin"] == "Synthetic"
+held = first.buffer
+try:
+    held[80] = 9
+except TypeError:
+    pass
+else:
+    raise AssertionError("writable buffer")
+try:
+    first.as_numpy()
+except ImportError:
+    pass
+else:
+    array = first.as_numpy()
+    assert not array.flags.writeable
+    assert array.dtype.itemsize == 144 and array["sequence"][0] == 1
+    assert array["data"][0, 63] == 63
+    try:
+        array.setflags(write=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("writable NumPy view")
+del first
+Path("binary_first").touch()
+second = canexus.wait_can_buffer(timeout_ms=1000)
+assert len(second) == 1 and second.frame(0)["sequence"] == 2
+assert bytes(second.frame(0)["data"]) == b"\x99"
+assert held[80:144].tobytes() == bytes(range(64))
+assert not canexus.wait_can(timeout_ms=20)["frames"]
 Path("received").touch()
 # The owner can stop capture while the worker is in a live wait.
 Path("stopping").touch()
 while True:
     try:
-        canexus.wait_can(timeout_ms=1000)
+        canexus.wait_can_buffer(timeout_ms=1000)
     except canexus.ScriptApiError as error:
         if error.code == "unavailable":
             continue
@@ -2283,6 +2338,52 @@ while True:
         // consumers must wake from the capture-owned flush deadline.
         let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(received.batch.events()[0].id.sequence, 0);
+        wait_until(|| fixture.0.join("binary_ready").exists());
+        for sequence in 1..=2 {
+            let frame = if sequence == 1 {
+                CanFrame::new(
+                    CanId::standard(0x123).unwrap(),
+                    CanFrameFlags {
+                        bit_rate_switch: true,
+                        ..CanFrameFlags::FD
+                    },
+                    15,
+                    &std::array::from_fn::<_, 64, _>(|index| index as u8),
+                )
+                .unwrap()
+            } else {
+                CanFrame::new(
+                    CanId::standard(0x123).unwrap(),
+                    CanFrameFlags::CLASSIC,
+                    1,
+                    &[0x99],
+                )
+                .unwrap()
+            };
+            input
+                .submit(
+                    session.generation(),
+                    Observed {
+                        id: RawEventId { source, sequence },
+                        channel: ChannelId::new(1),
+                        timestamp: EventTimestamp::new(
+                            sequence * 3,
+                            ClockDomainId::new(1),
+                            TimestampResolution::new(1, 1).unwrap(),
+                            TimestampOrigin::Synthetic,
+                            TimestampQuality::Uncorrelated,
+                        ),
+                        direction: EventDirection::Rx,
+                        value: frame,
+                    },
+                )
+                .unwrap();
+            let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(received.batch.events()[0].id.sequence, sequence);
+            if sequence == 1 {
+                wait_until(|| fixture.0.join("binary_first").exists());
+            }
+        }
         wait_until(|| fixture.0.join("stopping").exists());
         assert!(fixture.0.join("received").exists());
         service.lock().unwrap().stop_capture(session).unwrap();

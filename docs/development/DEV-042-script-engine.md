@@ -228,3 +228,46 @@ The two streams have independent request IDs, locks, bounded JSON envelopes and 
 Regression fixtures verify a control ping completes during an empty live-data wait, invalid capability rejection, single-use negotiation, wrong-transport command refusal and cleanup. This remains a portable JSON baseline, not a low-copy or qualified high-performance transport. Native fixed-width buffers, optional fallback policy, explicit multi-channel subscription registration, resource accounting and comparative benchmarks remain open. No new dependency or alternate interpreter.
 
 Windows shutdown qualification: the accepted socket is explicitly blocking; a bounded idle-read timeout with an internal cancellation check prevents an indefinitely blocked reader if cloned-socket shutdown does not interrupt a pending Winsock read. Partial request bytes remain in the buffered reader across timeout retries. This is a socket cancellation deadline, not periodic CAN polling. Exact-head tests required.
+
+## Typed CAN/FD buffer baseline — eleventh increment
+
+REQ-SCR-037 partial implementation; the qualified split-stream architecture (#321, main `58283fb`, all three main workflows passed) remains intact. The optional `can_le_v1` capability is negotiated on the existing authenticated data stream. `wait_can_buffer()` requires it explicitly; unsupported hosts fail with `unsupported_can_buffer` rather than silently converting to JSON. Existing JSON CAN/DBC methods remain available and use the same authorized cursor. Prepared workers cannot receive buffers before activation. A compact versioned JSON metadata header is followed by exactly `binary_bytes` raw bytes, with no base64 or per-frame JSON construction. Request validation caps item count at 128 and total response at 1168–65536 bytes (1024-byte envelope allowance plus whole 144-byte records); malformed/truncated responses poison the Python wire. The Rust service reuses the established authorization/dequeue/wait logic, then encodes outside service locks. It sends copies, not shared native pointers.
+
+### Wire layout can_le_v1
+
+Little-endian, fixed record size 144 bytes; offsets aligned to field size, eight-byte record stride alignment. Transport/worker allocator base alignment is not guaranteed by the protocol; use explicit unaligned-safe decoding. All padding and unused payload bytes are zero.
+
+| Offset | Type | Field |
+|---:|---|---|
+| 0, 8 | u64 each | Source ID, source-local sequence |
+| 16, 24 | u64 each | Raw ticks, clock domain |
+| 32, 40 | u64 each | Resolution numerator (ns), denominator |
+| 48 | u64 | Elapsed ns; valid only if flag bit 6 set |
+| 56, 60 | u32 each | Runtime channel, arbitration ID |
+| 64 | u16 | Flags: bits 0 extended, 1 FD, 2 BRS, 3 ESI, 4 remote, 5 TX, 6 elapsed valid; other bits zero |
+| 66, 67 | u8 each | Wire DLC, stored payload length |
+| 68 | u8 | Origin: 0 hardware, 1 host, 2 synthetic, 3 imported |
+| 69 | u8 | Quality: 0 uncorrelated, 1 estimated, 2 synchronized, 3 discontinuous |
+| 70–79 | 10 bytes | Reserved zero |
+| 80–143 | u8[64] | Payload (only stored length meaningful) |
+
+Metadata includes generation, logical channel, cumulative overflow/pending counts, format, count and record size. Exact timestamp overflow is represented as invalid elapsed, not as zero elapsed. Per-source ordering and conservative shared-source loss accounting are unchanged.
+
+```python
+import canexus
+
+def handle(batch):
+    # No per-frame Python object creation unless explicitly requested.
+    view = batch.buffer
+    # Optional: records = batch.as_numpy()  # structured read-only view
+    if len(batch):
+        first = batch.frame(0)
+        print(first["sequence"], first["data"].hex())
+
+canexus.run_can_batches(handle, channel="powertrain", batch_size=128,
+                        max_bytes=32768)
+```
+
+`CanBatch.buffer` and per-frame payload slices use immutable Python bytes, so views can safely outlive their batch and later receives. NumPy is imported only by `as_numpy()`; it uses explicit dtype offsets and byte order with no array data copy. Neither the core nor other consumers retain memory on behalf of held Python views. Retained Python allocations count against worker memory; enforced worker RSS limits remain REQ-SCR-041 follow-up. At most one bounded transfer is in flight on the serial data stream. No zero-copy claim for Rust encoding, kernel transport or worker receive; zero-copy view creation within the worker is the intended property. Previously delivered observations cannot be recalled on revocation. DBC/XCP typed buffers, shared-memory transport, runtime profile policy, exact per-consumer export-loss accounting and performance comparison remain open. No benchmark or full REQ-SCR-037 verification claim.
+
+Tests: fixed-width serialization of full 64-byte FD, remote frame, exact u64 metadata and timestamp overflow; byte limits; real CPython empty wait, existing JSON cursor, FD and Classic typed batches, retained immutable view across receives, optional NumPy view (when installed), and stop with independent consumer. Windows/Linux CI must confirm.
