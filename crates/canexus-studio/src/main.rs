@@ -802,6 +802,15 @@ fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
     snapshot.query[index].is_some() || snapshot.retained == 0
 }
 
+/// Reserves one status line independently of the length of live feedback.
+fn stable_status_strip(ui: &mut egui::Ui, id: &str, content: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| ui.horizontal(content));
+}
+
 /// Accessible name of the Comparison Trace filter toggle; it reports the active count.
 fn comparison_filters_accessible_name(active: usize) -> String {
     match active {
@@ -872,7 +881,8 @@ impl Panels<'_> {
         frozen: bool,
     ) {
         if let Some(query) = &snapshot.query[index] {
-            ui.label(query.state.headline());
+            ui.label(query.state.headline())
+                .on_hover_text(format!("{} events indexed", query.state.scanned));
             for warning in query.state.warnings() {
                 ui.label(warning);
             }
@@ -1122,29 +1132,23 @@ impl Panels<'_> {
         trace: &mut Trace,
         panel: Panel,
     ) {
-        egui::ScrollArea::horizontal()
-            .id_salt("trace-status")
-            .auto_shrink([false, true])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
-                    ui.label(format!("Matching rows: {}", trace.matching_rows));
-                    if trace.mode == TraceMode::Fixed {
-                        ui.label(if whole_history_scope(snapshot, index) {
-                            "One row per message · counts over the whole retained history"
-                        } else {
-                            "One row per message · counts within current page"
-                        });
-                    }
-                    if let Some(text) = &trace.unseen_label {
-                        ui.label(text);
-                    }
-                    Self::page_status(ui, snapshot, trace, index, frozen);
-                    trace.tools.status(ui);
-                    trace.bookmarks.borrow_mut().status(ui, panel);
+        stable_status_strip(ui, "trace-status", |ui| {
+            trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
+            ui.label(format!("Matching rows: {}", trace.matching_rows));
+            if trace.mode == TraceMode::Fixed {
+                ui.label(if whole_history_scope(snapshot, index) {
+                    "One row per message · counts over the whole retained history"
+                } else {
+                    "One row per message · counts within current page"
                 });
-            });
+            }
+            if let Some(text) = &trace.unseen_label {
+                ui.label(text);
+            }
+            Self::page_status(ui, snapshot, trace, index, frozen);
+            trace.tools.status(ui);
+            trace.bookmarks.borrow_mut().status(ui, panel);
+        });
     }
 
     fn trace_view(
@@ -4653,25 +4657,11 @@ impl eframe::App for App {
                 ui.colored_label(ui.visuals().warn_fg_color, reason);
             }
         }
-        // One health line per hardware channel: phase, bus state, overflow
-        // and transmit counters.
-        for status in self
-            .capture
-            .as_ref()
-            .map(Capture::hardware_statuses)
-            .unwrap_or_default()
-        {
-            let line = status.line();
-            if status.health.tx_armed {
-                ui.colored_label(ui.visuals().warn_fg_color, line);
-            } else {
-                ui.label(line);
-            }
-        }
         if let Some(change) = self.recording.replay_bar(ui) {
             self.apply_view_change(change);
         }
-        ui.horizontal_wrapped(|ui| {
+        // Measurement counters must not wrap and move every docked panel.
+        stable_status_strip(ui, "measurement-status", |ui| {
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
                 Some(_) => "Capturing",
@@ -4707,6 +4697,27 @@ impl eframe::App for App {
             counter_response.on_hover_text(
                 "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
             );
+            self.recording.status(ui);
+            if self.frozen[0].is_some() {
+                ui.label("View frozen");
+            }
+            if self.frozen[1].is_some() {
+                ui.label("Comparison view frozen");
+            }
+            // Hardware status shares the non-wrapping measurement line.
+            for status in self
+                .capture
+                .as_ref()
+                .map(Capture::hardware_statuses)
+                .unwrap_or_default()
+            {
+                let line = status.line();
+                if status.health.tx_armed {
+                    ui.colored_label(ui.visuals().warn_fg_color, line);
+                } else {
+                    ui.label(line);
+                }
+            }
             match &self.resource_manager {
                 Ok(manager) => {
                     let usage = manager.usage();
@@ -4751,13 +4762,6 @@ impl eframe::App for App {
             if let Some(error) = self.spill_pager.error() {
                 ui.label(error);
             }
-            if self.frozen[0].is_some() {
-                ui.label("View frozen");
-            }
-            if self.frozen[1].is_some() {
-                ui.label("Comparison view frozen");
-            }
-            self.recording.status(ui);
             self.project.status(ui, self.signals.project_dbc_count());
             self.spill.status(ui, self.recording.directory());
         });
@@ -5199,9 +5203,11 @@ mod tests {
     fn live_status_changes_do_not_move_trace_controls_or_table() {
         for width in [340.0, 900.0] {
             let context = egui::Context::default();
-            let mut trace = Trace::default();
-            trace.mode = TraceMode::Fixed;
-            trace.filters_open = false;
+            let mut trace = Trace {
+                mode: TraceMode::Fixed,
+                filters_open: false,
+                ..Default::default()
+            };
             let mut snapshot = Snapshot::default();
             let mut expected = None;
             for step in 0..4 {

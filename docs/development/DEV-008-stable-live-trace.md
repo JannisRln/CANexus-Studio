@@ -8,6 +8,7 @@ Owner-reported regression: controls and Trace visibly flicker during capture; fi
 
 - Keep interactive Trace toolbar controls separate from all live paging, count, gap, loss, export and bookmark feedback. A one-line horizontally scrollable status strip reserves its geometry even when text grows. Keep the manual refresh button in a stable slot (disabled when not applicable). Preserve the names of existing status labels for accessibility.
 - Keep the filter scope label width fixed and move the search match counter after search buttons.
+- Use the same non-wrapping status strip for measurement and hardware counters above the docking workspace. Keep capture loss and recording state early in that line; other status text remains available by horizontal scrolling.
 - Publish a complete query page with its own counts, gaps and freshness metadata. During automatic tail-page rollover, keep the old page visible until the replacement is ready; never show new counts beside old rows. User-selected page changes and new query specifications retain their existing semantics.
 - egui is immediate-mode: this is stable layout and atomic data presentation, not a claim of independent framebuffer damage-region rendering.
 
