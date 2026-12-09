@@ -37,7 +37,7 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.signals", "Signal Explorer"),
     ("builtin.canopen.monitor", "CANopen Monitor"),
     ("builtin.canopen", "CANopen Network Explorer"),
-    ("builtin.xcp.monitor", "XCP CTO Monitor"),
+    ("builtin.xcp.monitor", "XCP Measurement & Monitor"),
     ("builtin.diagnostics", "Diagnostics"),
     ("builtin.send", "Transmit"),
     ("builtin.trigger", "Trigger"),
@@ -124,89 +124,8 @@ impl Default for MonitorView {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-struct XcpView {
-    channel: u32,
-    request_id: String,
-    response_id: String,
-    extended: bool,
-}
-
-impl XcpView {
-    fn valid(&self) -> bool {
-        self.request_id.len() <= 8 && self.response_id.len() <= 8
-    }
-
-    fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
-        ui.label("Passive XCP CTO monitor — current raw CAN page only. No connection or calibration commands are sent.");
-        ui.horizontal_wrapped(|ui| {
-            let channel = ui.label("Channel");
-            ui.add(egui::DragValue::new(&mut self.channel))
-                .labelled_by(channel.id);
-            let request = ui.label("Master CAN ID (hex)");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.request_id)
-                    .char_limit(8)
-                    .desired_width(80.0),
-            )
-            .labelled_by(request.id);
-            let response = ui.label("Slave CAN ID (hex)");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.response_id)
-                    .char_limit(8)
-                    .desired_width(80.0),
-            )
-            .labelled_by(response.id);
-            ui.checkbox(&mut self.extended, "Extended ID");
-        });
-        let parse = |value: &str| {
-            let id = u32::from_str_radix(value.trim(), 16).ok()?;
-            (id <= if self.extended { 0x1fff_ffff } else { 0x7ff }).then_some(id)
-        };
-        let (Some(request), Some(response)) = (parse(&self.request_id), parse(&self.response_id))
-        else {
-            ui.label("Enter the two configured XCP CAN identifiers to display matching packets.");
-            return;
-        };
-        if request == response {
-            ui.label("Master and slave identifiers must differ.");
-            return;
-        }
-        let mut count = 0;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for event in snapshot
-                .rows
-                .iter()
-                .rev()
-                .filter(|event| {
-                    let id = event.value.id();
-                    event.channel.get() == self.channel
-                        && id.is_extended() == self.extended
-                        && (id.raw() == request || id.raw() == response)
-                })
-                .take(64)
-            {
-                count += 1;
-                let direction = if event.value.id().raw() == request {
-                    "Master"
-                } else {
-                    "Slave"
-                };
-                ui.monospace(format!(
-                    "#{}  {}  {:X}  {}",
-                    event.id.sequence,
-                    direction,
-                    event.value.id().raw(),
-                    crate::diagnostics::hex(event.value.data())
-                ));
-            }
-        });
-        if count == 0 {
-            ui.label("No matching packets in the current page.");
-        }
-    }
-}
+mod xcp;
+use xcp::XcpView;
 
 #[derive(Clone)]
 enum View {
@@ -243,12 +162,13 @@ impl Binding {
         snapshot: &Snapshot,
         canopen: &crate::canopen_live::Snapshot,
         active: bool,
+        project: &crate::project_ui::ProjectUi,
     ) {
         match &mut self.view {
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
             }
-            View::Xcp(view) => view.show(ui, snapshot),
+            View::Xcp(view) => view.show(ui, snapshot, project),
             View::Unavailable(reason) => {
                 ui.heading(&self.instance.title);
                 ui.label(reason.as_str());
@@ -781,7 +701,7 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
             tab_page(
                 "xcp",
                 "XCP",
-                vec![widget("xcp-1", "builtin.xcp.monitor", "XCP CTO Monitor")],
+                vec![widget("xcp-1", "builtin.xcp.monitor", "XCP Measurement & Monitor")],
             ),
             tab_page(
                 "canopen",

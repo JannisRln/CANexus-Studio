@@ -220,6 +220,15 @@ impl ProjectUi {
         self.open.as_ref()
     }
 
+    /// True only while the project resource watcher has not reported a change.
+    /// A worker must still verify snapshot contents before publishing results.
+    pub(crate) fn elf_snapshot_current(&self, index: usize) -> bool {
+        self.job.is_none()
+            && !self.close_pending
+            && self.scan_error.is_none()
+            && !self.changes.contains_key(&(ResourceKind::Elf, index))
+    }
+
     pub(crate) fn workspace_busy(&self) -> bool {
         self.workspace_save.is_some()
             || self.channel_save.is_some()

@@ -1,0 +1,51 @@
+# XCP DAQ workspace — offline draft and packet inspector
+
+Owner branch: `feat/xcp-daq-workspace-ui`. DEV-025/029, REQ-XCP-003/007/008,
+REQ-XCP-ELF-006, REQ-WORK-002/009 and ADR-007/010/013. This increment
+extends the existing project-owned XCP widget; no active ECU worker binding.
+
+## Workflow
+
+1. Open a project with an ELF resource. The XCP page offers DAQ setup and
+   Packet monitor tabs. The existing `builtin.xcp.monitor` configuration
+   remains compatible; old saved titles are preserved. Specify CAN IDs,
+   channel and optional source ID. Source is mandatory for an exact route;
+   an empty source is explicitly a passive multi-source monitor only.
+2. Select a present project ELF and inspect a case-sensitive search page.
+   Indexing uses the existing bounded project ELF snapshot, DWARF parser
+   and exact qualified selector resolver on a resource worker, with no GUI
+   filesystem access. Two concurrent inspections maximum, 64 results per
+   page, 32 draft selections, 12 KiB widget configuration. Missing,
+   unsupported, ambiguous and non-UTF-8 selections are diagnosed.
+   Results remain offline artifact facts, never verified ECU bindings.
+3. Add supported static scalar roots, reorder/remove, validate persisted
+   selectors against the selected firmware. Unknown selections stay visible.
+   No pointer dereference, address export or inferred event period.
+4. Enter explicit event/list IDs, prescaler and hypothetical MAX_DTO/clock
+   width. Inspect estimated absolute-PID ODT placement and logical offsets,
+   with no split scalar and explicit failure when the timestamp prevents the
+   first entry from fitting. The preview is not an ECU's predefined layout
+   and must never be supplied to the DAQ decoder as such.
+5. Save layout stores only the portable selection and assumptions in the
+   existing project manifest widget configuration. No target commands,
+   permission, build addresses, cache, measured values or runtime state
+   are saved. The packet view keeps source-local sequence and timestamps,
+   labels possible CTO/event/service/DTO packets without claiming decoded
+   samples, and reports capture loss and bounded current-page coverage.
+
+## Remaining production gates
+
+Central capture worker / XCP host integration, confirmed ECU identity,
+negotiated DAQ/event discovery, dynamic allocation and WRITE_DAQ, exact
+predefined layout ownership, verified live sample delivery and shared
+Graphics/Numeric/recording subscriptions are not implemented here.
+Nested member/array selection, optional A2L, shared per-ECU configuration
+and physical ECU qualification remain open. No new requirement status.
+
+## Verification
+
+Desktop unit tests cover legacy JSON, source-qualified route validation,
+ODT byte-budget preview, unverified packet classifications and portable
+selection round-trip/duplicate rejection. Windows/Linux workspace and
+native desktop CI required. Manual/native feature-specific accessibility
+and large-ELF response-time qualification remain separate gates.
