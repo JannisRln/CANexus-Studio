@@ -13,7 +13,7 @@ use crate::project_path::{ProjectPathContext, ProjectPathError};
 use crate::script_ipc::{Binding, Bridge, ScriptAccess};
 use preparation::{PreparationRevision, PreparationStatus, PrepareLaunch};
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
@@ -511,7 +511,7 @@ impl ScriptEngine {
         let is_prepared = binding.as_ref().is_some_and(Binding::is_prepared);
         let mut command = Command::new(interpreter);
         command.args(["-E", "-B", "-u"]);
-        if binding.is_some() {
+        let bootstrap = if binding.is_some() {
             let bootstrap = if tests.is_some() {
                 concat!(
                     include_str!("script_engine/runtime_worker.py"),
@@ -535,12 +535,22 @@ impl ScriptEngine {
                     include_str!("script_engine/worker.py")
                 )
             };
-            command.args(["-I", "-c", bootstrap]);
+            // Windows limits the full process command line to 32,767 UTF-16
+            // units. Transfer the trusted embedded code before the IPC bridge
+            // starts, using the same buffered stdin that the worker will use.
+            command.args([
+                "-I",
+                "-c",
+                "import sys; exec(compile(sys.stdin.buffer.read(int(sys.argv.pop(1))), '<canexus-worker>', 'exec'))",
+            ]);
+            command.arg(bootstrap.len().to_string());
             command.stdin(Stdio::piped());
+            Some(bootstrap)
         } else {
             command.args(["-I", "-c", include_str!("script_engine/plain_worker.py")]);
             command.stdin(Stdio::null());
-        }
+            None
+        };
         command.arg(path);
         if tests.is_some() {
             command.arg("--canexus-tests");
@@ -563,10 +573,13 @@ impl ScriptEngine {
                 .ok_or_else(|| io::Error::other("missing script stderr pipe"))?;
             let stderr = OutputReader::spawn(stderr)?;
             let (stdout, bridge) = if let Some(binding) = binding {
-                let input = child
+                let mut input = child
                     .stdin
                     .take()
                     .ok_or_else(|| io::Error::other("missing script stdin pipe"))?;
+                if let Some(bootstrap) = bootstrap {
+                    input.write_all(bootstrap.as_bytes())?;
+                }
                 let bridge = Bridge::spawn(stdout, input, binding)?;
                 (OutputReader::spawn(io::empty())?, Some(bridge))
             } else {
