@@ -6,17 +6,17 @@ use std::collections::BTreeSet;
 
 use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
 use eframe::egui;
-use serde::{Deserialize, Serialize};
 
 const MAX_ROWS: usize = 64; // Agent 4 portable configuration limit.
-const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
-const WIDTH: f32 = 1450.0;
+const MAX_CLIPBOARD_BYTES: usize = 16 * 1024; // Agent 4 native codec limit.
+const HEIGHT: f32 = 24.0;
+const CELL_GAP: f32 = 2.0;
 
 /// A stable message key within the owning widget.
 pub type MessageId = String;
 
 /// The requested mode; the host implements its scheduling semantics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     OneShot,
@@ -38,8 +38,7 @@ impl Mode {
 }
 
 /// Editable projection, not the project's authoritative storage schema.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub name: String,
     pub group: Option<String>,
@@ -81,12 +80,7 @@ impl Default for Draft {
 impl Draft {
     /// Validate the literal frame representation before offering Start.
     pub fn validate(&self) -> Result<(), &'static str> {
-        let id = self.can_id.trim();
-        let id = id
-            .strip_prefix("0x")
-            .or_else(|| id.strip_prefix("0X"))
-            .unwrap_or(id);
-        let id = u32::from_str_radix(id, 16).map_err(|_| "Invalid hexadecimal CAN ID")?;
+        let id = parse_can_id(&self.can_id).ok_or("Invalid hexadecimal CAN ID")?;
         let valid = if self.extended {
             CanId::extended(id).is_some()
         } else {
@@ -128,8 +122,7 @@ impl Draft {
 }
 
 /// Exact DBC message identity, separate from a local adapter binding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbcKey {
     pub path: String,
     pub message: String,
@@ -206,7 +199,10 @@ pub enum Action {
     Delete(Vec<MessageId>),
     SetGroup(Vec<MessageId>, Option<String>),
     CreateGroup(String),
-    Paste(Vec<Draft>),
+    /// The host copies a lossless, versioned subset of its portable configuration.
+    Copy(Vec<MessageId>),
+    /// The host validates the native clipboard format before creating new identities.
+    Paste(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,6 +228,30 @@ pub struct GeneratorUi {
     new_group: String,
     dbc_filter: String,
     notice: Option<String>,
+    focus_next: Option<MessageId>,
+    #[cfg(test)]
+    test_controls: std::collections::BTreeMap<(MessageId, &'static str), egui::Rect>,
+}
+
+fn parse_can_id(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Complete input for a render pass. The host supplies immutable snapshots.
+pub struct View<'a> {
+    pub widget_key: &'a str,
+    pub rows: &'a [Message],
+    pub channels: &'a [Channel],
+    pub groups: &'a [Group],
+    pub dbc: &'a [DbcChoice],
 }
 
 fn ordered(rows: &[Message], sort: Sort, descending: bool) -> Vec<usize> {
@@ -245,12 +265,7 @@ fn ordered(rows: &[Message], sort: Sort, descending: bool) -> Vec<usize> {
                 Sort::Name => a.draft.name.cmp(&b.draft.name),
                 Sort::Group => a.draft.group.cmp(&b.draft.group),
                 Sort::Channel => a.draft.channel.cmp(&b.draft.channel),
-                Sort::Id => {
-                    let parse = |s: &str| {
-                        u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
-                    };
-                    parse(&a.draft.can_id).cmp(&parse(&b.draft.can_id))
-                }
+                Sort::Id => parse_can_id(&a.draft.can_id).cmp(&parse_can_id(&b.draft.can_id)),
                 Sort::Cycle => a.draft.cycle_ms.cmp(&b.draft.cycle_ms),
             };
             let result = if descending { result.reverse() } else { result };
@@ -273,31 +288,149 @@ fn removable(row: &Message) -> bool {
     !row.status.active && !row.status.pending
 }
 
-fn decode_clipboard(text: &str, remaining: usize) -> Result<Vec<Draft>, String> {
+fn paste_intent(text: String, remaining: usize) -> Result<Action, &'static str> {
     if text.len() > MAX_CLIPBOARD_BYTES {
-        return Err("Clipboard exceeds 64 KiB".into());
+        return Err("Clipboard exceeds the 16 KiB portable configuration limit");
     }
-    let rows: Vec<Draft> = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    if rows.is_empty() || rows.len() > remaining {
-        return Err("Clipboard row count exceeds available capacity".into());
+    if remaining == 0 || text.trim().is_empty() {
+        return Err("No room for pasted messages or clipboard is empty");
     }
-    for row in &rows {
-        row.validate().map_err(str::to_owned)?;
-        if row.dbc.is_some() || row.mode == Mode::Waveform || row.group.is_some() {
-            return Err("DBC, waveform and group references require the resource-aware host importer".into());
-        }
-        if row.name.len() > 256
-            || row.group.as_ref().is_some_and(|group| group.len() > 96)
-            || row.channel.len() > 256
-        {
-            return Err("Clipboard field exceeds its size limit".into());
-        }
-    }
-    Ok(rows)
+    Ok(Action::Paste(text))
 }
 
+// Fixed cells keep adjacent columns stable as values change. Start and Stop
+// precede the scrollable engineering fields so a narrow dock retains them.
+const SELECT: f32 = 26.0;
+const EXPAND: f32 = 24.0;
+const NAME: f32 = 118.0;
+const COMMAND: f32 = 112.0;
+const STATUS: f32 = 192.0;
+const GROUP: f32 = 108.0;
+const USE: f32 = 44.0;
+const CHANNEL: f32 = 116.0;
+const CAN_ID: f32 = 88.0;
+const FLAGS: f32 = 148.0;
+const DLC: f32 = 46.0;
+const PAYLOAD: f32 = 216.0;
+const CYCLE: f32 = 88.0;
+const MODE: f32 = 126.0;
+const WIDTH: f32 = SELECT
+    + EXPAND
+    + NAME
+    + COMMAND
+    + STATUS
+    + GROUP
+    + USE
+    + CHANNEL
+    + CAN_ID
+    + FLAGS
+    + DLC
+    + PAYLOAD
+    + CYCLE
+    + MODE
+    + 14.0 * CELL_GAP;
+
+fn cell<R>(
+    ui: &mut egui::Ui,
+    key: &'static str,
+    width: f32,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let height = ui.spacing().interact_size.y.max(HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(key)
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child.spacing_mut().item_spacing.x = CELL_GAP;
+    contents(&mut child)
+}
+
+fn group_picker(ui: &mut egui::Ui, group: &mut Option<String>, groups: &[Group]) {
+    let label = group.as_ref().map_or("None", |id| {
+        groups
+            .iter()
+            .find(|group| &group.id == id)
+            .map_or("Missing group", |g| g.name.as_str())
+    });
+    egui::ComboBox::from_id_salt("group")
+        .width(ui.available_width().max(0.0))
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(group, None, "None");
+            for entry in groups {
+                ui.selectable_value(group, Some(entry.id.clone()), &entry.name);
+            }
+        });
+}
+
+fn edit_text(ui: &mut egui::Ui, value: &mut String, limit: usize, mono: bool) {
+    let mut edit = egui::TextEdit::singleline(value)
+        .desired_width(ui.available_width().max(0.0))
+        .char_limit(limit);
+    if mono {
+        edit = edit.font(egui::TextStyle::Monospace);
+    }
+    ui.add(edit);
+}
+
+fn status_text(row: &Message) -> String {
+    if row.status.pending {
+        "Pending".into()
+    } else if row.problem.is_some() || row.status.error.is_some() || row.draft.validate().is_err() {
+        "Error".into()
+    } else if row.status.active {
+        "Active".into()
+    } else if row.status.label.is_empty() {
+        "Idle".into()
+    } else {
+        row.status.label.clone()
+    }
+}
+
+fn status_detail(row: &Message, channels: &[Channel]) -> String {
+    let mut lines = vec![
+        status_text(row),
+        format!("Confirmed: {} / requested: {}", row.status.confirmed, row.status.requested),
+        format!("Timestamp: {}", row.status.timestamp_quality.as_deref().unwrap_or("unknown")),
+    ];
+    if let Err(error) = row.draft.validate() {
+        lines.push(error.into());
+    }
+    if let Some(error) = &row.problem {
+        lines.push(error.clone());
+    }
+    if let Some(error) = &row.status.error {
+        lines.push(error.clone());
+    }
+    if !channels.iter().any(|c| c.key == row.draft.channel && c.ready) {
+        lines.push("Logical channel is not TX-ready".into());
+    }
+    if let Some(delta) = row.status.timing_deviation_us {
+        lines.push(format!("Timing deviation: {delta:+} µs"));
+    }
+    if let Some(payload) = &row.status.effective_payload {
+        lines.push(format!("Effective payload: {payload}"));
+        lines.push(format!(
+            "Requested revision: {:?}; effective revision: {:?}",
+            row.status.requested_revision, row.status.effective_revision
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Selection bookkeeping and navigation are independent of configuration order.
 impl GeneratorUi {
-    fn select(&mut self, id: MessageId, order: &[usize], rows: &[Message], modifiers: egui::Modifiers) {
+    fn select(
+        &mut self,
+        id: MessageId,
+        order: &[usize],
+        rows: &[Message],
+        modifiers: egui::Modifiers,
+    ) {
         if modifiers.shift {
             let anchor = self.anchor.as_ref().unwrap_or(&id);
             let a = order.iter().position(|&i| &rows[i].id == anchor);
@@ -306,7 +439,11 @@ impl GeneratorUi {
                 if !modifiers.command {
                     self.selected.clear();
                 }
-                self.selected.extend(order[a.min(b)..=a.max(b)].iter().map(|&i| rows[i].id.clone()));
+                self.selected.extend(
+                    order[a.min(b)..=a.max(b)]
+                        .iter()
+                        .map(|&i| rows[i].id.clone()),
+                );
                 return;
             }
         }
@@ -321,112 +458,194 @@ impl GeneratorUi {
         self.anchor = Some(id);
     }
 
-    fn header(&mut self, ui: &mut egui::Ui, sort: Sort, label: &str, width: f32) {
-        let text = if self.sort == sort {
-            format!("{label} {}", if self.descending { "↓" } else { "↑" })
-        } else {
-            label.to_owned()
-        };
-        if ui.add_sized([width, 22.0], egui::Button::new(text)).clicked() {
-            if self.sort == sort {
-                self.descending = !self.descending;
+    fn header(&mut self, ui: &mut egui::Ui, sort: Sort, label: &'static str, width: f32) {
+        cell(ui, label, width, |ui| {
+            let text = if self.sort == sort {
+                format!("{label} {}", if self.descending { "↓" } else { "↑" })
             } else {
-                self.sort = sort;
-                self.descending = false;
+                label.to_owned()
+            };
+            if ui.button(text).clicked() {
+                if self.sort == sort {
+                    self.descending = !self.descending;
+                } else {
+                    self.sort = sort;
+                    self.descending = false;
+                }
             }
-        }
+        });
     }
 
     /// Render a dockable view using the host's current theme and logical points.
-    /// The signal editor callback is invoked only for visible expanded signals;
-    /// it may emit a physical value but must not perform I/O.
+    /// The injected signal editor draws one line per visible signal and may
+    /// return a physical value. It must not perform I/O.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        widget_key: &str,
-        rows: &[Message],
-        channels: &[Channel],
-        groups: &[Group],
-        dbc: &[DbcChoice],
-        mut signal_editor: impl FnMut(&mut egui::Ui, &Signal) -> Option<f64>,
+        view: View<'_>,
+        mut signal_editor: impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
     ) -> Vec<Action> {
-        ui.push_id(widget_key, |ui| {
-            self.render(ui, rows, channels, groups, dbc, &mut signal_editor)
-        })
-        .inner
+        ui.push_id(view.widget_key, |ui| self.render(ui, &view, &mut signal_editor))
+            .inner
     }
 
     fn render(
         &mut self,
         ui: &mut egui::Ui,
-        rows: &[Message],
-        channels: &[Channel],
-        groups: &[Group],
-        dbc: &[DbcChoice],
-        signal_editor: &mut impl FnMut(&mut egui::Ui, &Signal) -> Option<f64>,
+        view: &View<'_>,
+        signal_editor: &mut impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
-        let ids: BTreeSet<_> = rows.iter().map(|row| row.id.clone()).collect();
+        let ids: BTreeSet<_> = view.rows.iter().map(|row| row.id.clone()).collect();
         self.selected.retain(|id| ids.contains(id));
         self.expanded.retain(|id| ids.contains(id));
-        let selected: Vec<_> = rows.iter().filter(|r| self.selected.contains(&r.id)).collect();
-        let keys: Vec<_> = selected.iter().map(|r| r.id.clone()).collect();
-        let capacity = MAX_ROWS.saturating_sub(rows.len());
-        let start_keys: Vec<_> = selected.iter().filter(|r| r.draft.enabled).map(|r| r.id.clone()).collect();
-        let can_start = !start_keys.is_empty() && selected.iter().filter(|r| r.draft.enabled).all(|r| startable(r, channels));
-        let can_delete = !selected.is_empty() && selected.iter().all(|r| removable(r));
+        #[cfg(test)]
+        self.test_controls.clear();
+        let focus = self.toolbar(ui, view, &ids, &mut actions);
+        let order = ordered(view.rows, self.sort, self.descending);
+        let row_focus = self.table(ui, view, &order, signal_editor, &mut actions);
+        if focus || row_focus.is_some() {
+            self.keyboard(ui, view, &order, row_focus.as_ref(), &mut actions);
+        }
+        // Never start from a stale pre-edit snapshot, including group starts.
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::Edit(..) | Action::SignalValue(..) | Action::SetGroup(..)))
+        {
+            actions.retain(|a| !matches!(a, Action::Start(_)));
+        }
+        actions
+    }
+
+    fn selected_rows<'a>(&self, rows: &'a [Message]) -> Vec<&'a Message> {
+        rows.iter()
+            .filter(|row| self.selected.contains(&row.id))
+            .collect()
+    }
+
+    fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        ids: &BTreeSet<MessageId>,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        let selected = self.selected_rows(view.rows);
+        let keys: Vec<_> = selected.iter().map(|row| row.id.clone()).collect();
+        let enabled: Vec<_> = selected.iter().filter(|row| row.draft.enabled).collect();
+        let capacity = MAX_ROWS.saturating_sub(view.rows.len());
+        let can_start = !enabled.is_empty()
+            && enabled.iter().all(|row| startable(row, view.channels));
+        let can_delete = !selected.is_empty() && selected.iter().all(|row| removable(row));
         let can_duplicate = !selected.is_empty() && selected.len() <= capacity;
-        let mut keyboard_focus = false;
+        let mut focus_id = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(capacity > 0, egui::Button::new("+ Frame")).clicked() {
+            if ui
+                .add_enabled(capacity > 0, egui::Button::new("+ Frame"))
+                .clicked()
+            {
                 actions.push(Action::AddManual);
             }
             ui.add_enabled_ui(capacity > 0, |ui| {
                 egui::ComboBox::from_id_salt("dbc-picker")
                     .selected_text("+ DBC message")
                     .show_ui(ui, |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.dbc_filter).hint_text("Find message").char_limit(128));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dbc_filter)
+                                .hint_text("Find message")
+                                .char_limit(128),
+                        );
                         let filter = self.dbc_filter.to_lowercase();
-                        for choice in dbc.iter().filter(|c| c.label.to_lowercase().contains(&filter)).take(100) {
+                        for choice in view
+                            .dbc
+                            .iter()
+                            .filter(|c| c.label.to_lowercase().contains(&filter))
+                            .take(100)
+                        {
                             if ui.selectable_label(false, &choice.label).clicked() {
                                 actions.push(Action::AddDbc(choice.key.clone()));
                             }
                         }
                     });
             });
-            if ui.add_enabled(can_start, egui::Button::new("Start selected")).clicked() {
-                actions.push(Action::Start(start_keys.clone()));
+            if ui
+                .add_enabled(can_start, egui::Button::new("Start selected"))
+                .clicked()
+            {
+                actions.push(Action::Start(
+                    enabled.iter().map(|row| row.id.clone()).collect(),
+                ));
             }
-            if ui.add_enabled(!keys.is_empty(), egui::Button::new("Stop selected")).clicked() {
+            if ui
+                .add_enabled(!keys.is_empty(), egui::Button::new("Stop selected"))
+                .clicked()
+            {
                 actions.push(Action::Stop(keys.clone()));
             }
-            if ui.add_enabled(can_duplicate, egui::Button::new("Duplicate")).clicked() {
+            if ui
+                .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
+                .clicked()
+            {
                 actions.push(Action::Duplicate(keys.clone()));
             }
-            if ui.add_enabled(can_delete, egui::Button::new("Delete")).clicked() {
+            if ui
+                .add_enabled(can_delete, egui::Button::new("Delete"))
+                .clicked()
+            {
                 actions.push(Action::Delete(keys.clone()));
             }
-            let focus = ui.button("Select all / paste").on_hover_text("Select all rows; focus here to paste copied message definitions");
+            if ui
+                .add_enabled(!keys.is_empty(), egui::Button::new("Copy"))
+                .clicked()
+            {
+                actions.push(Action::Copy(keys.clone()));
+            }
+            let focus = ui
+                .button("Select all / paste")
+                .on_hover_text("Select all; focus here to paste portable message definitions");
             if focus.clicked() {
-                self.selected = ids.clone();
+                self.selected.clone_from(ids);
             }
-            keyboard_focus |= focus.has_focus();
-            if ui.add_enabled(!keys.is_empty(), egui::Button::new("Copy")).clicked() {
-                self.copy(ui, &selected);
-            }
-            ui.label(format!("{} / {} selected", keys.len(), rows.len()));
+            focus_id = Some(focus.id);
+            ui.label(format!("{} / {} selected", self.selected.len(), view.rows.len()));
         });
         ui.horizontal_wrapped(|ui| {
-            group_picker(ui, "group-operation", &mut self.group, groups, 120.0);
-            ui.add(egui::TextEdit::singleline(&mut self.new_group).hint_text("New group").desired_width(120.0).char_limit(128));
-            if ui.add_enabled(!self.new_group.trim().is_empty() && groups.len() < MAX_ROWS, egui::Button::new("+ Group")).clicked() {
+            ui.allocate_ui_with_layout(
+                egui::vec2(125.0, HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(125.0);
+                    group_picker(ui, &mut self.group, view.groups);
+                },
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_group)
+                    .hint_text("New group")
+                    .desired_width(120.0)
+                    .char_limit(128),
+            );
+            if ui
+                .add_enabled(
+                    !self.new_group.trim().is_empty() && view.groups.len() < MAX_ROWS,
+                    egui::Button::new("+ Group"),
+                )
+                .clicked()
+            {
                 actions.push(Action::CreateGroup(std::mem::take(&mut self.new_group)));
             }
-            if ui.add_enabled(!keys.is_empty(), egui::Button::new("Assign group")).clicked() {
-                actions.push(Action::SetGroup(keys.clone(), self.group.clone()));
+            if ui
+                .add_enabled(!keys.is_empty(), egui::Button::new("Assign group"))
+                .clicked()
+            {
+                actions.push(Action::SetGroup(keys, self.group.clone()));
             }
             if ui.button("Select group").clicked() {
-                self.selected = rows.iter().filter(|r| r.draft.group == self.group).map(|r| r.id.clone()).collect();
+                self.selected = view
+                    .rows
+                    .iter()
+                    .filter(|row| row.draft.group == self.group)
+                    .map(|row| row.id.clone())
+                    .collect();
             }
             if ui.button("Clear selection").clicked() {
                 self.selected.clear();
@@ -439,215 +658,345 @@ impl GeneratorUi {
         if let Some(notice) = &self.notice {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
         }
-        egui::ScrollArea::horizontal().id_salt("columns").show(ui, |ui| {
-            ui.set_min_width(WIDTH);
-            ui.horizontal(|ui| {
-                ui.add_sized([52.0, 22.0], egui::Label::new("Select"));
-                self.header(ui, Sort::Name, "Name", 120.0);
-                self.header(ui, Sort::Group, "Group", 80.0);
-                ui.label("Use");
-                self.header(ui, Sort::Channel, "Channel", 100.0);
-                self.header(ui, Sort::Id, "CAN ID", 75.0);
-                ui.add_sized([150.0, 22.0], egui::Label::new("Frame / flags"));
-                ui.add_sized([42.0, 22.0], egui::Label::new("DLC"));
-                ui.add_sized([190.0, 22.0], egui::Label::new("Payload (hex)"));
-                self.header(ui, Sort::Cycle, "Cycle ms", 70.0);
-                ui.add_sized([120.0, 22.0], egui::Label::new("Mode"));
-                ui.label("TX status / actions");
-            });
-            let order = ordered(rows, self.sort, self.descending);
-            // A prefix index costs one entry per message, even when a large
-            // DBC message is expanded. Only visible signal rows are visited.
-            let mut ends = Vec::with_capacity(order.len());
-            let mut total = 0usize;
-            for &index in &order {
-                total = total.saturating_add(1);
-                if self.expanded.contains(&rows[index].id) {
-                    total = total.saturating_add(rows[index].signals.len());
+        focus_id.is_some_and(|id| ui.memory(|m| m.has_focus(id)))
+    }
+
+    fn table(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        order: &[usize],
+        signal_editor: &mut impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
+        actions: &mut Vec<Action>,
+    ) -> Option<MessageId> {
+        let mut focus_ids = Vec::new();
+        egui::ScrollArea::horizontal()
+            .id_salt("columns")
+            .show(ui, |ui| {
+                ui.set_min_width(WIDTH);
+                ui.spacing_mut().item_spacing.x = CELL_GAP;
+                ui.horizontal(|ui| {
+                    cell(ui, "select", SELECT, |ui| ui.label("Sel"));
+                    cell(ui, "expand", EXPAND, |ui| ui.label("+"));
+                    self.header(ui, Sort::Name, "Name", NAME);
+                    cell(ui, "actions", COMMAND, |ui| ui.label("TX actions"));
+                    cell(ui, "status", STATUS, |ui| ui.label("Status / TX"));
+                    self.header(ui, Sort::Group, "Group", GROUP);
+                    cell(ui, "use", USE, |ui| ui.label("Use"));
+                    self.header(ui, Sort::Channel, "Channel", CHANNEL);
+                    self.header(ui, Sort::Id, "CAN ID", CAN_ID);
+                    cell(ui, "flags", FLAGS, |ui| ui.label("Frame / flags"));
+                    cell(ui, "dlc", DLC, |ui| ui.label("DLC"));
+                    cell(ui, "payload", PAYLOAD, |ui| ui.label("Payload (hex)"));
+                    self.header(ui, Sort::Cycle, "Cycle ms", CYCLE);
+                    cell(ui, "mode", MODE, |ui| ui.label("Mode"));
+                });
+                // Prefix index: one entry per message, not one per signal.
+                let mut ends = Vec::with_capacity(order.len());
+                let mut total = 0usize;
+                for &index in order {
+                    total = total.saturating_add(1);
+                    if self.expanded.contains(&view.rows[index].id) {
+                        total = total.saturating_add(view.rows[index].signals.len());
+                    }
+                    ends.push(total);
                 }
-                ends.push(total);
-            }
-            let height = ui.spacing().interact_size.y.max(24.0);
-            egui::ScrollArea::vertical().id_salt("messages").show_rows(ui, height, total, |ui, visible| {
-                for line in visible {
-                    let position = ends.partition_point(|&end| end <= line);
-                    let start = if position == 0 { 0 } else { ends[position - 1] };
-                    let signal = (line - start).checked_sub(1);
-                    let row = &rows[order[position]];
-                    ui.push_id(&row.id, |ui| {
-                        if let Some(signal_index) = signal {
-                            let signal = &row.signals[signal_index];
-                            ui.push_id(signal_index, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(60.0);
-                                    ui.label(&signal.name);
-                                    let value = ui.add_enabled_ui(signal.editable, |ui| signal_editor(ui, signal)).inner;
-                                    if let Some(value) = value.filter(|v| v.is_finite() && *v != signal.value && signal.editable) {
-                                        actions.push(Action::SignalValue(row.id.clone(), signal.name.clone(), value));
-                                    }
-                                    ui.label(&signal.unit);
+                let height = ui.spacing().interact_size.y.max(HEIGHT);
+                let mut scroll = egui::ScrollArea::vertical().id_salt("messages");
+                if let Some(target) = &self.focus_next {
+                    if let Some(position) = order.iter().position(|&i| &view.rows[i].id == target) {
+                        let line = if position == 0 { 0 } else { ends[position - 1] };
+                        scroll = scroll.vertical_scroll_offset(
+                            line as f32 * (height + ui.spacing().item_spacing.y),
+                        );
+                    }
+                }
+                scroll.show_rows(ui, height, total, |ui, visible| {
+                    for line in visible {
+                        let position = ends.partition_point(|&end| end <= line);
+                        let start = if position == 0 { 0 } else { ends[position - 1] };
+                        let signal = (line - start).checked_sub(1);
+                        let row = &view.rows[order[position]];
+                        ui.push_id(&row.id, |ui| {
+                            if let Some(index) = signal {
+                                let signal = &row.signals[index];
+                                ui.push_id(&signal.name, |ui| {
+                                    self.signal_row(ui, row, signal, signal_editor, actions);
                                 });
-                            });
-                        } else {
-                            let mut draft = row.draft.clone();
-                            ui.horizontal(|ui| {
-                                let response = ui.selectable_label(self.selected.contains(&row.id), "✓");
-                                keyboard_focus |= response.has_focus();
-                                if response.clicked() {
-                                    self.select(row.id.clone(), &order, rows, ui.input(|i| i.modifiers));
-                                }
-                                response.context_menu(|ui| {
-                                    if ui.button("Select message group").clicked() {
-                                        self.selected = rows.iter().filter(|r| r.draft.group == row.draft.group).map(|r| r.id.clone()).collect();
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(capacity > 0, egui::Button::new("Duplicate message")).clicked() {
-                                        actions.push(Action::Duplicate(vec![row.id.clone()]));
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(removable(row), egui::Button::new("Delete message")).clicked() {
-                                        actions.push(Action::Delete(vec![row.id.clone()]));
-                                        ui.close();
-                                    }
-                                });
-                                if ui.add_enabled(!row.signals.is_empty(), egui::Button::new(if self.expanded.contains(&row.id) { "−" } else { "+" })).clicked() && !self.expanded.insert(row.id.clone()) {
-                                    self.expanded.remove(&row.id);
-                                }
-                                text(ui, &mut draft.name, 120.0, 128);
-                                group_picker(ui, "group", &mut draft.group, groups, 80.0);
-                                ui.checkbox(&mut draft.enabled, "").on_hover_text("Include in selected/group starts");
-                                egui::ComboBox::from_id_salt("channel").width(100.0)
-                                    .selected_text(channels.iter().find(|c| c.key == draft.channel).map_or(draft.channel.as_str(), |c| c.label.as_str()))
-                                    .show_ui(ui, |ui| {
-                                        for channel in channels {
-                                            ui.selectable_value(&mut draft.channel, channel.key.clone(), &channel.label);
-                                        }
-                                    });
-                                ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
-                                    text(ui, &mut draft.can_id, 75.0, 10);
-                                });
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(150.0, height),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add_enabled(draft.dbc.is_none(), egui::Checkbox::new(&mut draft.extended, "Ext"));
-                                        ui.checkbox(&mut draft.fd, "FD");
-                                        if !draft.fd {
-                                            draft.brs = false;
-                                        }
-                                        ui.add_enabled(draft.fd, egui::Checkbox::new(&mut draft.brs, "BRS"));
-                                    },
-                                );
-                                ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
-                                    ui.add_sized([42.0, height], egui::DragValue::new(&mut draft.dlc).range(0..=15));
-                                });
-                                text(ui, &mut draft.payload, 190.0, 256);
-                                ui.add_sized([70.0, height], egui::DragValue::new(&mut draft.cycle_ms).range(1..=3_600_000));
-                                egui::ComboBox::from_id_salt("mode").width(120.0).selected_text(draft.mode.label()).show_ui(ui, |ui| {
-                                    for mode in [Mode::OneShot, Mode::Cyclic, Mode::OnChange] {
-                                        ui.selectable_value(&mut draft.mode, mode, mode.label());
-                                    }
-                                });
-                                let edited = draft != row.draft;
-                                let error = draft.validate().err().or(row.problem.as_deref()).or(row.status.error.as_deref());
-                                if let Some(error) = error {
-                                    ui.colored_label(ui.visuals().error_fg_color, "Error").on_hover_text(error);
-                                } else {
-                                    ui.label(if row.status.label.is_empty() { "Idle" } else { &row.status.label });
-                                }
-                                ui.label(format!("TX {}/{}", row.status.confirmed, row.status.requested))
-                                    .on_hover_text(format!("Confirmed / requested; timestamp: {}",
-                                        row.status.timestamp_quality.as_deref().unwrap_or("unknown")));
-                                if let Some(payload) = &row.status.effective_payload {
-                                    ui.label("Effective").on_hover_text(format!(
-                                        "Effective payload: {payload}\\nRequested revision: {:?}\\nEffective revision: {:?}",
-                                        row.status.requested_revision, row.status.effective_revision
-                                    ));
-                                }
-                                if let Some(delta) = row.status.timing_deviation_us {
-                                    ui.label(format!("{delta:+} µs"));
-                                }
-                                // Never start from a stale pre-edit snapshot.
-                                if ui.add_enabled(!edited && startable(row, channels), egui::Button::new("Start")).clicked() {
-                                    actions.push(Action::Start(vec![row.id.clone()]));
-                                }
-                                if ui.add_enabled(row.status.active || row.status.pending, egui::Button::new("Stop")).clicked() {
-                                    actions.push(Action::Stop(vec![row.id.clone()]));
-                                }
-                            });
-                            if draft != row.draft {
-                                actions.push(Action::Edit(row.id.clone(), draft));
+                            } else {
+                                let response = self.message_row(ui, view, row, order, actions);
+                                focus_ids.push((row.id.clone(), response.id));
                             }
-                        }
-                    });
+                        });
+                    }
+                });
+            });
+        let focused = ui.memory(|m| m.focused());
+        focus_ids
+            .into_iter()
+            .find_map(|(id, focus)| (Some(focus) == focused).then_some(id))
+    }
+
+    fn signal_row(
+        &self,
+        ui: &mut egui::Ui,
+        row: &Message,
+        signal: &Signal,
+        editor: &mut impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
+        actions: &mut Vec<Action>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.add_space(SELECT + EXPAND + 2.0 * CELL_GAP);
+            cell(ui, "signal-name", 210.0, |ui| ui.label(&signal.name));
+            cell(ui, "signal-editor", 550.0, |ui| {
+                let value = ui
+                    .add_enabled_ui(signal.editable, |ui| editor(ui, row, signal))
+                    .inner;
+                if let Some(value) =
+                    value.filter(|v| v.is_finite() && *v != signal.value && signal.editable)
+                {
+                    actions.push(Action::SignalValue(
+                        row.id.clone(),
+                        signal.name.clone(),
+                        value,
+                    ));
                 }
+                ui.label(&signal.unit);
             });
         });
-        if keyboard_focus {
-            let events = ui.input(|i| i.events.clone());
-            for event in events {
-                match event {
-                    egui::Event::Copy => self.copy(ui, &selected),
-                    egui::Event::Paste(text) => match decode_clipboard(&text, capacity) {
-                        Ok(rows) => actions.push(Action::Paste(rows)),
-                        Err(error) => self.notice = Some(error),
-                    },
-                    egui::Event::Key { key: egui::Key::Delete, pressed: true, repeat: false, .. } if can_delete => actions.push(Action::Delete(keys.clone())),
-                    egui::Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if modifiers.command => self.selected = ids.clone(),
-                    _ => {}
+    }
+
+    fn message_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        row: &Message,
+        order: &[usize],
+        actions: &mut Vec<Action>,
+    ) -> egui::Response {
+        let mut draft = row.draft.clone();
+        let idle = removable(row);
+        let response = ui
+            .horizontal(|ui| {
+                let response = cell(ui, "select", SELECT, |ui| {
+                    ui.selectable_label(self.selected.contains(&row.id), "✓")
+                        .on_hover_text("Select message (Ctrl/Shift for multi-selection)")
+                });
+                if self.focus_next.as_ref() == Some(&row.id) {
+                    response.request_focus();
+                    self.focus_next = None;
                 }
-            }
+                if response.clicked() {
+                    self.select(row.id.clone(), order, view.rows, ui.input(|i| i.modifiers));
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Select message group").clicked() {
+                        self.selected = view
+                            .rows
+                            .iter()
+                            .filter(|r| r.draft.group == row.draft.group)
+                            .map(|r| r.id.clone())
+                            .collect();
+                        ui.close();
+                    }
+                    if ui.button("Copy message").clicked() {
+                        actions.push(Action::Copy(vec![row.id.clone()]));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(view.rows.len() < MAX_ROWS, egui::Button::new("Duplicate"))
+                        .clicked()
+                    {
+                        actions.push(Action::Duplicate(vec![row.id.clone()]));
+                        ui.close();
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("Delete")).clicked() {
+                        actions.push(Action::Delete(vec![row.id.clone()]));
+                        ui.close();
+                    }
+                });
+                cell(ui, "expand", EXPAND, |ui| {
+                    let expanded = self.expanded.contains(&row.id);
+                    let symbol = if expanded { "−" } else { "+" };
+                    let toggle = ui
+                        .add_enabled(!row.signals.is_empty(), egui::Button::new(symbol))
+                        .on_hover_text("Expand or collapse DBC signals");
+                    if toggle.clicked() && !self.expanded.insert(row.id.clone()) {
+                        self.expanded.remove(&row.id);
+                    }
+                });
+                cell(ui, "name", NAME, |ui| edit_text(ui, &mut draft.name, 128, false));
+                cell(ui, "actions", COMMAND, |ui| {
+                    let start = ui.add_enabled(startable(row, view.channels), egui::Button::new("Start"));
+                    if start.clicked() {
+                        actions.push(Action::Start(vec![row.id.clone()]));
+                    }
+                    let stop = ui.add_enabled(!idle, egui::Button::new("Stop"));
+                    if stop.clicked() {
+                        actions.push(Action::Stop(vec![row.id.clone()]));
+                    }
+                    #[cfg(test)]
+                    {
+                        self.test_controls.insert((row.id.clone(), "start"), start.rect);
+                        self.test_controls.insert((row.id.clone(), "stop"), stop.rect);
+                    }
+                });
+                cell(ui, "status", STATUS, |ui| {
+                    let mut label = status_text(row);
+                    if row.status.requested_revision != row.status.effective_revision {
+                        label.push_str(" · draft");
+                    }
+                    label.push_str(&format!(" · {}/{}", row.status.confirmed, row.status.requested));
+                    if let Some(delta) = row.status.timing_deviation_us {
+                        label.push_str(&format!(" · {delta:+} µs"));
+                    }
+                    let detail = status_detail(row, view.channels);
+                    let color = if row.problem.is_some() || row.status.error.is_some() || draft.validate().is_err() {
+                        ui.visuals().error_fg_color
+                    } else if row.status.pending {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.colored_label(color, label).on_hover_text(detail);
+                });
+                cell(ui, "group", GROUP, |ui| group_picker(ui, &mut draft.group, view.groups));
+                cell(ui, "use", USE, |ui| {
+                    ui.checkbox(&mut draft.enabled, "Use")
+                        .on_hover_text("Include in selected/group starts");
+                });
+                cell(ui, "channel", CHANNEL, |ui| {
+                    ui.add_enabled_ui(idle, |ui| {
+                        let label = view
+                            .channels
+                            .iter()
+                            .find(|c| c.key == draft.channel)
+                            .map_or(draft.channel.as_str(), |c| c.label.as_str());
+                        egui::ComboBox::from_id_salt("channel")
+                            .width(ui.available_width())
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for channel in view.channels {
+                                    ui.selectable_value(&mut draft.channel, channel.key.clone(), &channel.label);
+                                }
+                            });
+                    });
+                });
+                cell(ui, "can-id", CAN_ID, |ui| {
+                    ui.add_enabled_ui(idle && draft.dbc.is_none(), |ui| {
+                        edit_text(ui, &mut draft.can_id, 10, true);
+                    });
+                });
+                cell(ui, "flags", FLAGS, |ui| {
+                    ui.add_enabled_ui(idle, |ui| {
+                        ui.add_enabled(draft.dbc.is_none(), egui::Checkbox::new(&mut draft.extended, "Ext"));
+                        ui.checkbox(&mut draft.fd, "FD");
+                        if !draft.fd {
+                            draft.brs = false;
+                        }
+                        ui.add_enabled(draft.fd, egui::Checkbox::new(&mut draft.brs, "BRS"));
+                    });
+                });
+                cell(ui, "dlc", DLC, |ui| {
+                    ui.add_enabled(idle && draft.dbc.is_none(), egui::DragValue::new(&mut draft.dlc).range(0..=15));
+                });
+                cell(ui, "payload", PAYLOAD, |ui| {
+                    edit_text(ui, &mut draft.payload, 256, true);
+                });
+                cell(ui, "cycle", CYCLE, |ui| {
+                    ui.add_enabled(idle, egui::DragValue::new(&mut draft.cycle_ms).range(1..=3_600_000));
+                });
+                cell(ui, "mode", MODE, |ui| {
+                    ui.add_enabled_ui(idle && draft.mode != Mode::Waveform, |ui| {
+                        egui::ComboBox::from_id_salt("mode")
+                            .width(ui.available_width())
+                            .selected_text(draft.mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [Mode::OneShot, Mode::Cyclic, Mode::OnChange] {
+                                    ui.selectable_value(&mut draft.mode, mode, mode.label());
+                                }
+                            });
+                    });
+                });
+                response
+            })
+            .inner;
+        if draft != row.draft {
+            actions.push(Action::Edit(row.id.clone(), draft));
         }
-        // Group starts must not race an edit made in the same GUI pass.
-        if actions.iter().any(|a| matches!(a, Action::Edit(..) | Action::SignalValue(..))) {
-            actions.retain(|a| !matches!(a, Action::Start(_)));
-        }
-        actions
+        response
     }
 
-    fn copy(&mut self, ui: &egui::Ui, selected: &[&Message]) {
-        if selected.iter().any(|row| row.draft.dbc.is_some() || row.draft.mode == Mode::Waveform) {
-            self.notice = Some("DBC rows require the host's resource-aware copy operation".into());
-            return;
-        }
-        let drafts: Vec<_> = selected.iter().map(|row| {
-            let mut draft = row.draft.clone();
-            draft.group = None;
-            draft
-        }).collect();
-        match serde_json::to_string(&drafts) {
-            Ok(text) if text.len() <= MAX_CLIPBOARD_BYTES => {
-                ui.ctx().copy_text(text);
-                self.notice = None;
+    fn keyboard(
+        &mut self,
+        ui: &egui::Ui,
+        view: &View<'_>,
+        order: &[usize],
+        row_focus: Option<&MessageId>,
+        actions: &mut Vec<Action>,
+    ) {
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::Copy => {
+                    let keys: Vec<_> = self.selected.iter().cloned().collect();
+                    if !keys.is_empty() {
+                        actions.push(Action::Copy(keys));
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    match paste_intent(text, MAX_ROWS.saturating_sub(view.rows.len())) {
+                        Ok(action) => {
+                            self.notice = None;
+                            actions.push(action);
+                        }
+                        Err(error) => self.notice = Some(error.into()),
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => {
+                    let rows = self.selected_rows(view.rows);
+                    if !rows.is_empty() && rows.iter().all(|row| removable(row)) {
+                        actions.push(Action::Delete(rows.iter().map(|row| row.id.clone()).collect()));
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.command => {
+                    self.selected = view.rows.iter().map(|row| row.id.clone()).collect();
+                }
+                egui::Event::Key {
+                    key: key @ (egui::Key::ArrowUp | egui::Key::ArrowDown),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if let Some(position) = row_focus.and_then(|id| {
+                        order.iter().position(|&i| &view.rows[i].id == id)
+                    }) {
+                        let next = if key == egui::Key::ArrowUp {
+                            position.checked_sub(1)
+                        } else {
+                            position.checked_add(1).filter(|&p| p < order.len())
+                        };
+                        if let Some(next) = next {
+                            let id = view.rows[order[next]].id.clone();
+                            self.select(id.clone(), order, view.rows, modifiers);
+                            self.focus_next = Some(id);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => self.notice = Some("Selection exceeds clipboard capacity".into()),
         }
     }
-}
-
-fn group_picker(
-    ui: &mut egui::Ui,
-    id: &str,
-    group: &mut Option<String>,
-    groups: &[Group],
-    width: f32,
-) {
-    let label = group.as_ref().map_or("None", |id| {
-        groups.iter().find(|group| &group.id == id).map_or("Missing group", |g| g.name.as_str())
-    });
-    egui::ComboBox::from_id_salt(id)
-        .width(width)
-        .selected_text(label)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(group, None, "None");
-            for entry in groups {
-                ui.selectable_value(group, Some(entry.id.clone()), &entry.name);
-            }
-        });
-}
-
-fn text(ui: &mut egui::Ui, value: &mut String, width: f32, limit: usize) {
-    ui.add(egui::TextEdit::singleline(value).desired_width(width).char_limit(limit));
 }
 
 #[cfg(test)]
@@ -667,20 +1016,17 @@ mod tests {
         row.fd = true;
         row.dlc = 9;
         assert!(row.validate().is_err());
-        row.payload = vec!["FF"; 12].join(" ");
+        row.payload = ["FF"; 12].join(" ");
         assert!(row.validate().is_ok());
     }
 
     #[test]
-    fn clipboard_is_bounded_and_contains_no_identity_or_runtime() {
-        let text = serde_json::to_string(&vec![Draft::default()]).unwrap();
-        assert_eq!(decode_clipboard(&text, 1).unwrap(), vec![Draft::default()]);
-        assert!(decode_clipboard(&text, 0).is_err());
-        assert!(decode_clipboard(&"x".repeat(MAX_CLIPBOARD_BYTES + 1), 1).is_err());
-        assert!(decode_clipboard("[{\"active\":true}]", 1).is_err());
-        let bound = Draft { dbc: Some(DbcKey { path: "network.dbc".into(), message: "Message".into(), can_id: 0x123, extended: false }), ..Draft::default() };
-        let bound = serde_json::to_string(&vec![bound]).unwrap();
-        assert!(decode_clipboard(&bound, 1).is_err());
+    fn clipboard_is_bounded_and_delegates_to_portable_codec() {
+        let text = "portable configuration".to_owned();
+        assert_eq!(paste_intent(text.clone(), 1), Ok(Action::Paste(text)));
+        assert!(paste_intent("definition".into(), 0).is_err());
+        assert!(paste_intent("x".repeat(MAX_CLIPBOARD_BYTES + 1), 1).is_err());
+        assert!(paste_intent(String::new(), 1).is_err());
     }
 
     #[test]
