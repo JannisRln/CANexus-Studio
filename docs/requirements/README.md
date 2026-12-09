@@ -62,7 +62,7 @@
 - Select verified interoperable direct-recording standard format (MDF4 candidate).
 - Exact CANopen, UDS and XCP profiles and delivery milestones. CAN Signal Generator and XCP-driven generation are scheduled after v1.
 - Security model for plugins, scripts and transmit permissions.
-- Python runtime distribution, worker process lifecycle, dependency management, permission isolation.
+- CPython runtime distribution/version, dependency management, detailed preparation/cache/IPC implementation and permission isolation (runtime and native execution direction decided; see REQ-SCR-027–034).
 - Generic event representation, timestamp correlation and Ethernet integration milestones.
 - AI/MCP authorization and human approval model, protocol/version selection, project/dashboard authoring schema and model-provider privacy boundary.
 
@@ -90,7 +90,7 @@ See [v0.6 decisions and conflict register](11-decisions-v0.6.md).
 - Prefer hardware timestamps, with explicit clock quality and cross-channel synchronization limits.
 - UDS service browser with form and raw mode; long-term ODX/PDX/CDD/vendor import, universal extensible flashing and stateful virtual UDS ECUs.
 - Automated XCP calibration with ELF-build/ECU compatibility checks (ELF-first, optional A2L owner clarification, 2026-12-05; see ADR-007); graphical CANopen network management.
-- Isolated Python process per script session; Python files with test functions; external script editor instead of built-in editor.
+- Isolated CPython process per script session; precompiled scripts and authorized preparation before measurement start; native Rust execution of typed engineering jobs (owner direction 2026-12-09, [REQ-SCR-027–034](08-scripting-automation.md#owner-decision-2026-12-09--cpython-preparation-and-native-execution)). Python test files and external script editor instead of built-in editor.
 - Fully customizable command system and macros shared across modules.
 
 See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted product direction does not imply MVP delivery or completed technical validation.

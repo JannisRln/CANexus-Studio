@@ -8,7 +8,7 @@ A scripting system complements the native **plugin system**. Native plugins prov
 
 **Confirmed:** CANexus-Studio needs scripting and plugins; module-specific APIs must be possible.
 
-**Accepted:** Python is the primary scripting language. **Accepted execution model:** isolated Python worker process per script session, with startup, IPC and packaging choices still open. A lighter embedded DSL may be added for deterministic filtering/expressions.
+**Accepted:** Python is the primary scripting language. **Accepted execution model:** CPython in an isolated worker process per script session, with precompiled bytecode, authorized pre-initialization and native Rust execution of typed engineering jobs (owner direction 2026-12-09; REQ-SCR-027–030). No alternative Python interpreter is in scope. Runtime distribution, dependency resolution, transport details and the exact native plan interface remain open. A bounded declarative expression/plan representation may be added for deterministic filtering and automation; it is not a second general-purpose scripting language.
 
 ## Requirements
 
@@ -39,7 +39,7 @@ A scripting system complements the native **plugin system**. Native plugins prov
 |---|---|---|
 | Primary intent | Hardware, protocols, codecs, extensible panels | Automation, tests, event handling, quick transformations |
 | Packaging | Versioned plugin manifest/library or isolated service | Referenced script/source and runtime environment |
-| Execution | Native in-process for trusted performance-critical modules, optional isolated process | Initially favor isolated worker for Python |
+| Execution | Native in-process for trusted performance-critical modules, optional isolated process | CPython in an isolated worker per script session |
 | Realtime RX | Core-defined bounded subscription / ABI | Event queue / async callback, **never** direct receive hot-path execution |
 | Module API | Defines capabilities and services | Consumes advertised services and module namespaces |
 | Safety | Declared capabilities/permissions; in-process crash isolation not guaranteed | Untrusted Python requires process/OS isolation; ordinary Python embedding is **not** a secure sandbox |
@@ -67,7 +67,7 @@ await canexus.uds.read_did("ecu_1", 0xF190)  # namespace and syntax TBD
 
 ## Open decisions
 
-Python version/runtime packaging, worker startup cost, IPC contracts, host API versioning, tracing/debugger integration with external editors, scheduling determinism, permission persistence and OS-level isolation.
+Supported CPython version/build and runtime packaging, exact cache representation, worker startup budgets, optimized IPC contracts, host API versioning, tracing/debugger integration with external editors, scheduling determinism, permission persistence and OS-level isolation. The interpreter choice and preparation/native-execution direction are decided; see below.
 
 ## v0.6 accepted scripting decisions
 
@@ -77,10 +77,69 @@ Python version/runtime packaging, worker startup cost, IPC contracts, host API v
 | REQ-SCR-020 | Accepted | Test automation supports both GUI execution and a headless CLI using the same core capabilities. |
 | REQ-SCR-021 | Proposed | CLI returns deterministic exit codes, machine-readable results and uses virtual hardware without opening Slint. |
 
-Acceptance: equivalent virtual-CAN script tests run in GUI and CLI with comparable outputs and matching pass/fail; slow Python callbacks cannot delay recording; opening an ECU project never executes untrusted scripts automatically. Python runtime version, dependencies, subprocess isolation and distribution remain design decisions.
+Acceptance: equivalent virtual-CAN script tests run in GUI and CLI with comparable outputs and matching pass/fail; slow Python callbacks cannot delay recording; opening an ECU project never executes untrusted scripts automatically. CPython version, dependencies and distribution remain design decisions; per-session process isolation and CPython are accepted.
 
 ## v0.7 implementation links
 
 - [Python workers, external editor and function-based tests](15-python-tests-editor.md) are the canonical v0.7 requirements. REQ-SCR-022/023 and REQ-TEST-001 are Accepted.
 - No full integrated Python editing environment is required; opening scripts in VS Code or another external editor is sufficient.
 - No graphical test-case editor is required. GUI and CLI run test functions from Python files using the same execution service.
+
+
+## Owner decision 2026-12-09 — CPython preparation and native execution
+
+**Status:** Accepted direction; proposed implementation details are marked separately. Applies to DEV-042, coordinated with DEV-012 (scheduler), DEV-017 (service permissions), DEV-029 (project wiring), DEV-041 (triggers) and the central measurement engine (ADR-008). No implementation or verification status is implied.
+
+### Requirements
+
+| ID | Priority | Status | Requirement |
+|---|---|---|---|
+| REQ-SCR-027 | P1 | Accepted | CPython is the sole supported Python runtime. Preserve process-per-session isolation (REQ-SCR-022), Windows/Linux portability and GUI/CLI parity. Do not introduce RustPython, another Python interpreter, or a parallel general-purpose scripting runtime. |
+| REQ-SCR-028 | P1 | Accepted | Validate and compile script sources to reusable CPython bytecode before measurement start; prepare authorized workers, imports, callbacks, dependencies, bounded buffers and logical bindings before activation. Measurement-bound code must not require source compilation or interpreter startup on the measurement hot path. |
+| REQ-SCR-029 | P1 | Accepted | Python submits typed engineering jobs to existing Rust services; native Rust owns cyclic transmission, sequences, timers, filters, triggers, protocol timing and acquisition/recording operations. A submitted native job must not require a Python callback for each step or period. Use hardware scheduling when supported and qualified. |
+| REQ-SCR-030 | P1 | Accepted | Support CAPL-like typed event registration, with core-side subscription/filter preparation, batching, bounded delivery and explicit loss accounting. Script processing must not block acquisition or recording, and active jobs remain session-, client- and endpoint-authorized. |
+| REQ-SCR-031 | P1 | Proposed | A versioned, bounded native execution plan can express send, wait/deadline, typed event/signal conditions, bounded loops, branches, assertions, permitted protocol operations, logging and result reporting; validate and bind it before activation, without executing arbitrary Python in Rust. |
+| REQ-SCR-032 | P1 | Proposed | Separate command/control transport from a batched typed data transport behind stable service contracts; retain bounded JSON control initially and qualify binary IPC or shared memory only if benchmarks justify the complexity. |
+| REQ-SCR-033 | P1 | Proposed | Optimize supported numeric expressions, reductions and derived signals using native Rust kernels over typed batches; offer optional native Python extensions for isolated compute-only functions where profiling justifies them. |
+| REQ-SCR-034 | P1 | Proposed | Qualify preparation, native job scheduling, IPC and callback throughput/latency, cancellation and memory/CPU isolation with reproducible Windows/Linux measurements; publish reference workloads, configurations and results. |
+
+### Execution boundary
+
+Python is the orchestration and user-extension language. Rust is the execution owner for typed engineering operations, not a transpiler for unrestricted Python. A direct API call can submit a one-shot command, register a persistent cyclic job or submit a complete plan. Core-native timers and condition evaluation do not poll Python. A Python callback remains suitable for arbitrary user logic, test control flow or external libraries; code that depends on a Python result still incurs interpreter/IPC latency. Do not silently change its semantics or execute it on the capture thread.
+
+Reuse the existing central scheduler, trigger engine, measurement subscription planner and versioned application-service/plugin capability registry. Do not introduce a second TX scheduler, protocol state machine, unbounded event queue or direct hardware access path. A plan stores typed operations, validated parameters, logical channels, capability requirements and explicit dependencies, rather than Python closures or raw pointers. At activation the host resolves exact runtime identities and generation, authorizes each operation and assigns an owned job handle. Pre-resolve immutable signal identifiers and reusable conditions; share compatible acquisition subscriptions rather than multiply physical sampling.
+
+For proposed REQ-SCR-031, construct the plan through an explicit Python builder, validate operation types and units, bounded counts/loops, timeouts, branches and resource costs, then run the validated representation on the existing Rust services. All actions must retain their individual service checks; validation is not authorization. Reject unsupported operations and wait-free unbounded cycles before activation. Expose status, source location/step, timestamped results, error/timeout/cancellation and completion; never report success solely because a job was queued. Plans may be built in Prepare or submitted at runtime without interpreting source in the native execution path. No custom JIT is needed for this design.
+
+Illustrative future API (not implemented or frozen):
+
+```python
+from canexus import can, measurement, plan, signals
+
+@measurement.on_prepare
+def prepare():
+    # Declare a job; the Rust scheduler runs it only after authorized activation.
+    can.register_cyclic(channel="powertrain", can_id=0x123,
+                        data=b"\x01\x02", period_ms=10,
+                        start="measurement_start")
+
+    # Native conditions and operations, not Python callbacks for each frame.
+    sequence = plan.create("wait_for_speed")
+    sequence.wait_until(signals.ref("VehicleSpeed") > 30, timeout_ms=1000)
+    sequence.send(channel="powertrain", can_id=0x124, data=b"\x01")
+    sequence.submit(start="measurement_start")
+```
+
+Arbitrary Python callbacks remain in isolated workers. A callback can create or cancel jobs via the same API. Measurement-time and replay-time operations use the engine's declared clock and time domain; replay pause/seek invalidates or resets affected plans under the documented policy. No real-time guarantee beyond host OS, driver and adapter capability (DEV-DEC-018).
+
+### Performance strategy and acceptance
+
+- Separate preparation latency from activation latency, callback latency from native deadline jitter, and capture/recorder loss from script-specific loss. Bytecode caching removes compilation work, not the execution cost of Python instructions; do not assume faster steady-state execution.
+- Reuse typed batches, prefilter before IPC, minimize object creation, avoid per-signal round trips and permit latest-value or lossless-within-budget subscriptions with explicit semantics. Keep control messages versioned and bounded. A binary/shared-memory data path must preserve versioning, bounded ownership, lifetime fences, loss accounting and permission isolation; no raw writable core pointers. Benchmark before selecting a transport.
+- Native numeric kernels or optional PyO3 worker-local extensions may accelerate compute; detach from the GIL only while operating on owned native data. Native extensions do not bypass the service for hardware/active operations. Free-threaded CPython, JIT, Numba/Cython and native modules are optional optimizations, not baseline dependencies. Qualify runtime/package compatibility, performance and failure isolation before adopting any.
+- Proposed initial budgets (REQ-SCR-034): zero additional capture/recorder loss attributable to scripts under the defined sustainable reference load; prepared-worker activation overhead below 10 ms and callback delivery P99 below 1 ms under a specified normal-load profile. These are engineering targets, not hard realtime or validated results. Report cold/warm startup separately, event enqueue-to-handler-entry, native scheduling lateness/skips, throughput, queue depth, CPU, RSS and loss by consumer. Fix reference CPU/OS/adapter, batch sizes, event rates, script count and measurement duration before accepting numerical targets; report overload behavior independently and do not conceal missed deadlines.
+- Compare Python-per-period/per-event control with native cyclic/condition/sequence execution under identical virtual CAN/CAN FD workloads and concurrent recording. Suspend or overload the worker and verify an already authorized native job needs no interpreter wakeup while the worker is healthy and its ownership lease is valid; on worker death, cancellation, expiry or revocation cancel all its remaining jobs rather than orphaning them. Include signal-derived and plugin-backed operation fixtures, stale generation and fault injections, stop-all, slow callbacks, resource saturation and Windows/Linux GUI/CLI parity.
+
+### Lifecycle and safety
+
+See [Python workers](15-python-tests-editor.md) for preparation, caching and activation gates. Preparation may declare jobs but never transmit, write calibration, flash, or perform active diagnostics on behalf of the application. Runtime permissions follow DEV-DEC-021 as amended by DEV-DEC-027 and REQ-TX-020: measurement start establishes ordinary channel readiness, not a grant to scripts or permission for protected operations. Active job intent and scoped script approval remain mandatory. No job survives measurement stop, project close, worker cancellation/crash/disconnect, lease expiry, owner revocation or invalid session generation; affected operations stop on endpoint faults. The scheduler/adapter rechecks authority and withdraws pending work where possible. Already accepted driver frames may not be recallable; report this explicitly. Stop all must remain available outside the Python event queue. Native jobs must have bounded resources, deadlines and observable ownership; a stalled worker cannot indefinitely retain permission. Worker-local computation, script loss and failure are visible without compromising the recorder.
