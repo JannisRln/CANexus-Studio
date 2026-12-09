@@ -84,6 +84,15 @@ and crash containment require a separately designed isolated process.
 REQ-PLG-010/012 remain Accepted, not Verified. DEV-017/026/033 remain open.
 Do not freeze the public ABI until the host's cross-transport, authorization,
 lifecycle and native Windows/Linux docking evidence is complete. This preview
-does not add new host symbols, GUI types or dependencies. Rust SDK wrappers,
-native format/transport integration, explicit version negotiation, resource and
+does not add new host symbols, GUI types or dependencies. Safe Rust FFI exports, native format/transport integration, explicit version negotiation, resource and
 diagnostic services and full manager acceptance remain follow-up contracts.
+
+### Standalone Rust helpers
+The dependency-free `rust/` crate is deliberately outside the main workspace.
+It provides safe borrowed CXB2 parsing, typed CAN/Ethernet event access,
+bounded response copies and monotonic instance handles. It does not expose
+foreign entry points or a host service table. Consumers must implement and
+audit the unsafe C entry points separately (including panic containment).
+
+    cargo test --manifest-path rust/Cargo.toml --locked
+    cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings

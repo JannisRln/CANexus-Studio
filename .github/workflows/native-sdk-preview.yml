@@ -23,3 +23,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest discover -s sdk/native/tests -v
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --manifest-path sdk/native/rust/Cargo.toml -- --check
+      - run: cargo +stable clippy --manifest-path sdk/native/rust/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo +stable test --manifest-path sdk/native/rust/Cargo.toml --locked
