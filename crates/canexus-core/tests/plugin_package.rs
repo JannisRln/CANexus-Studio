@@ -798,3 +798,137 @@ fn linked_ancestors_are_rejected_for_package_and_trust_operations() {
     assert!(!real.join("trust.json").exists());
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
+
+fn dependency_package(root: &Path, id: &str, dependencies: Value) {
+    let path = root.join(id);
+    write_package(&path, id);
+    let mut value = manifest(id);
+    value["dependencies"] = dependencies;
+    write_manifest(&path, &value);
+}
+
+#[test]
+fn dependency_plan_is_deterministic_and_checks_every_version_range() {
+    use plugin_package::dependencies::PlanError;
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    dependency_package(
+        &root,
+        "example.a",
+        json!([
+            {"id": "example.c", "minimum": [1, 0, 0]},
+            {"id": "example.b", "minimum": [1, 0, 0]}
+        ]),
+    );
+    dependency_package(
+        &root,
+        "example.b",
+        json!([{"id": "example.d", "minimum": [1, 0, 0]}]),
+    );
+    dependency_package(
+        &root,
+        "example.c",
+        json!([{"id": "example.d", "minimum": [1, 0, 0]}]),
+    );
+    write_package(&root.join("example.d"), "example.d");
+    let requirement = |id| Requirement {
+        id,
+        minimum: [1, 0, 0],
+        maximum_exclusive: None,
+    };
+    let roots = [requirement("example.c"), requirement("example.a")];
+    let catalog = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    let order = |roots: &[Requirement<'_>]| {
+        catalog
+            .plan(roots, Target::LinuxX86_64)
+            .unwrap()
+            .iter()
+            .map(|package| package.manifest().id())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order(&roots),
+        vec!["example.d", "example.b", "example.c", "example.a"]
+    );
+    assert_eq!(order(&[roots[1], roots[0]]), order(&roots));
+
+    // The dependency already visited through B must still satisfy C.
+    let mut changed = manifest("example.c");
+    changed["dependencies"] = json!([{"id": "example.d", "minimum": [2, 0, 0]}]);
+    write_manifest(&root.join("example.c"), &changed);
+    let catalog = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    assert_eq!(
+        catalog.plan(&roots, Target::LinuxX86_64),
+        Err(PlanError::Resolution {
+            id: "example.d".into(),
+            required_by: Some("example.c".into()),
+            error: ResolveError::VersionMismatch { installed: VERSION },
+        })
+    );
+
+    // A real cycle is diagnosed instead of a partial activation order.
+    changed["dependencies"] = json!([{"id": "example.a", "minimum": [1, 0, 0]}]);
+    write_manifest(&root.join("example.c"), &changed);
+    let catalog = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    assert_eq!(
+        catalog.plan(&roots, Target::LinuxX86_64),
+        Err(PlanError::Cycle(vec![
+            "example.a".into(),
+            "example.c".into(),
+            "example.a".into(),
+        ]))
+    );
+
+    fs::remove_dir_all(root.join("example.b")).unwrap();
+    let catalog = plugin_package::discover(&[root]).unwrap();
+    assert_eq!(
+        catalog.plan(&roots, Target::LinuxX86_64),
+        Err(PlanError::Resolution {
+            id: "example.b".into(),
+            required_by: Some("example.a".into()),
+            error: ResolveError::Missing,
+        })
+    );
+}
+
+#[test]
+fn dependency_metadata_rejects_bad_ranges_and_legacy_preparation_cannot_skip_edges() {
+    use plugin_package::trust::{Pin, Store, TrustError};
+
+    let mut invalid = manifest(ID);
+    invalid["dependencies"] = json!([{"id": "../escape", "minimum": [1, 0, 0]}]);
+    assert_eq!(parse(&invalid), Err(Problem::InvalidDependency));
+    invalid["dependencies"] = json!([{
+        "id": "example.other",
+        "minimum": [2, 0, 0],
+        "maximum_exclusive": [1, 0, 0]
+    }]);
+    assert_eq!(parse(&invalid), Err(Problem::InvalidDependency));
+    invalid["dependencies"] = json!([
+        {"id": "example.other", "minimum": [1, 0, 0]},
+        {"id": "example.other", "minimum": [2, 0, 0]}
+    ]);
+    assert_eq!(parse(&invalid), Err(Problem::InvalidDependency));
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    dependency_package(
+        &root,
+        ID,
+        json!([{"id": "example.other", "minimum": [1, 0, 0]}]),
+    );
+    write_package(&root.join("example.other"), "example.other");
+    let catalog = plugin_package::discover(&[root]).unwrap();
+    let plan = catalog.plan(&[requirement()], Target::LinuxX86_64).unwrap();
+    assert_eq!(plan.len(), 2);
+    let package = plan[1];
+    let mut store = Store::default();
+    store
+        .approve(Pin::candidate(package, Target::LinuxX86_64).unwrap())
+        .unwrap();
+    assert!(matches!(
+        store.prepare(package, requirement(), Target::LinuxX86_64),
+        Err(TrustError::UnresolvedDependencies)
+    ));
+}
