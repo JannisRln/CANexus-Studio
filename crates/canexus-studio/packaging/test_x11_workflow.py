@@ -1819,6 +1819,26 @@ def verify_canopen_descriptions():
     find("Passive monitoring — no automatic CANopen transmission.", "label")
     find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
     print("Passed CANopen live view does not expose virtual fixture nodes as hardware", flush=True)
+    click("EMCY history", "toggle button")
+    find("No capture history available.", "label")
+    click("Errors / aborts only", "check box")
+    poll(lambda nodes: True if any(
+        name == "Errors / aborts only" and node.get_state_set().contains(Atspi.StateType.CHECKED)
+        for role, name, node in nodes if role == "check box"
+    ) else None, "EMCY history error filter did not activate")
+    click("SDO history", "toggle button")
+    find("No capture history available.", "label")
+    assert not find("Errors / aborts only", "check box").get_state_set().contains(Atspi.StateType.CHECKED), "EMCY filter leaked into SDO history"
+    click("EMCY history", "toggle button")
+    assert find("Errors / aborts only", "check box").get_state_set().contains(Atspi.StateType.CHECKED), "EMCY history lost filter"
+    click("Reset history filters")
+    poll(lambda nodes: True if any(
+        name == "Errors / aborts only" and not node.get_state_set().contains(Atspi.StateType.CHECKED)
+        for role, name, node in nodes if role == "check box"
+    ) else None, "history filter reset failed")
+    click("Nodes", "toggle button")
+    find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
+    print("Passed CANopen native diagnostic tabs, independent filters and empty-capture state", flush=True)
 
 
 def run_on_display(binary, phase):
