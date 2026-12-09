@@ -171,7 +171,12 @@ function Wait-ForApplicationElement {
     while ([DateTime]::UtcNow -lt $deadline) {
         $window = Get-ApplicationWindow -Process $Process
         if ($null -ne $window) {
-            $element = Find-WindowElement -Window $window -Name $Name -ControlType $ControlType
+            if ($PSBoundParameters.ContainsKey('ControlType')) {
+                $element = Find-WindowElement -Window $window -Name $Name -ControlType $ControlType
+            }
+            else {
+                $element = Find-WindowElement -Window $window -Name $Name
+            }
             if ($null -ne $element) {
                 return $element
             }
