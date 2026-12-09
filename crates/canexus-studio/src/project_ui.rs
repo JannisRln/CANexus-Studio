@@ -229,7 +229,9 @@ impl ProjectUi {
             ),
             job: None,
             open: None,
-            scripts: RefCell::default(),
+            scripts: RefCell::new(crate::script_ui::ScriptUi::with_store(
+                store_path.as_deref().and_then(Path::parent).map(|dir| dir.join("script-preferences")),
+            )),
             script_save: None,
             workspace_edit: None,
             workspace_save: None,

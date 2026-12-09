@@ -29,6 +29,9 @@ use std::{
 
 use crate::service_link::LiveService;
 
+mod preferences;
+use preferences::Preferences;
+
 const QUEUE: usize = 16;
 const LOG_BYTES: usize = 32 * 1024;
 const TICK: Duration = Duration::from_millis(50);
@@ -117,9 +120,25 @@ struct Edit {
     ticket: Arc<Mutex<String>>,
 }
 
+enum PreferenceAction {
+    Load,
+    Save(Preferences),
+}
+
+type PreferenceResult = Result<Option<Preferences>, String>;
+
+struct PreferenceRequest {
+    directory: PathBuf,
+    project: PathBuf,
+    project_open: Arc<AtomicBool>,
+    action: PreferenceAction,
+    reply: mpsc::SyncSender<PreferenceResult>,
+}
+
 enum Request {
     Start(Box<Start>),
     Edit(Edit),
+    Preferences(PreferenceRequest),
 }
 
 struct Running {
@@ -348,6 +367,20 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool) {
                 };
                 *edit.ticket.lock().unwrap_or_else(PoisonError::into_inner) = notice;
             }
+            Ok(Request::Preferences(request)) => {
+                let result = if !request.project_open.load(Ordering::Acquire) {
+                    Err("Project changed before preference operation".into())
+                } else {
+                    match request.action {
+                        PreferenceAction::Load => preferences::load(&request.directory, &request.project)
+                            .map_err(|error| error.to_string()),
+                        PreferenceAction::Save(value) => preferences::save(&request.directory, &request.project, &value)
+                            .map(|()| Some(value))
+                            .map_err(|error| error.to_string()),
+                    }
+                };
+                let _ = request.reply.send(result);
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -441,6 +474,10 @@ impl Row {
 #[derive(Default)]
 pub(crate) struct ScriptUi {
     context: Option<ProjectPathContext>,
+    project_file: Option<PathBuf>,
+    preferences_dir: Option<PathBuf>,
+    preference_job: Option<(bool, mpsc::Receiver<PreferenceResult>)>,
+    saved_preferences: Option<Preferences>,
     rows: Vec<Row>,
     selected: Option<usize>,
     filter: String,
@@ -462,6 +499,13 @@ pub(crate) struct ScriptUi {
 }
 
 impl ScriptUi {
+    pub(crate) fn with_store(directory: Option<PathBuf>) -> Self {
+        Self {
+            preferences_dir: directory,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
         self.stop_all();
         self.project_open.store(false, Ordering::Release);
@@ -476,10 +520,20 @@ impl ScriptUi {
         self.selected = None;
         self.notice.clear();
         self.editor_notice = None;
+        self.preference_job = None;
+        self.saved_preferences = None;
+        self.interpreter.clear();
+        self.editor.clear();
+        self.project_file = project.map(|project| project.instance.project_file().to_path_buf());
         self.context = project.map(|project| project.instance.context().clone());
         self.rows = Self::project_rows(project);
         if !self.rows.is_empty() {
             self.selected = Some(0);
+        }
+        if project.is_some() && self.preferences_dir.is_some() {
+            if let Err(error) = self.request_preferences(PreferenceAction::Load) {
+                self.notice = error;
+            }
         }
     }
 
@@ -593,7 +647,70 @@ impl ScriptUi {
         }
     }
 
+    fn current_preferences(&self) -> Preferences {
+        Preferences {
+            enabled: self.rows.iter().filter(|row| row.enabled).map(|row| row.expression.clone()).collect(),
+            interpreter: self.interpreter.trim().into(),
+            editor: self.editor.trim().into(),
+        }
+    }
+
+    fn request_preferences(&mut self, action: PreferenceAction) -> Result<(), String> {
+        if self.preference_job.is_some() {
+            return Err("A local preference operation is already in progress".into());
+        }
+        let directory = self.preferences_dir.clone().ok_or("No local state directory")?;
+        let project = self.project_file.clone().ok_or("Open a project first")?;
+        let loading = matches!(&action, PreferenceAction::Load);
+        let (reply, receiver) = mpsc::sync_channel(1);
+        let request = Request::Preferences(PreferenceRequest {
+            directory,
+            project,
+            project_open: Arc::clone(&self.project_open),
+            action,
+            reply,
+        });
+        self.worker()?.send(request)?;
+        self.preference_job = Some((loading, receiver));
+        Ok(())
+    }
+
+    fn poll_preferences(&mut self, ctx: &egui::Context) {
+        let Some((loading, receiver)) = &self.preference_job else {
+            return;
+        };
+        let loading = *loading;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(TICK);
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("Preference worker stopped".into()),
+        };
+        self.preference_job = None;
+        match result {
+            Ok(value) if loading => {
+                if let Some(value) = &value {
+                    self.interpreter.clone_from(&value.interpreter);
+                    self.editor.clone_from(&value.editor);
+                    for row in &mut self.rows {
+                        row.enable(value.enabled.contains(&row.expression));
+                    }
+                }
+                self.saved_preferences = value;
+                self.approved = false;
+            }
+            Ok(value) => {
+                self.saved_preferences = value;
+                self.notice = "Local script preferences saved (no trust or auto-run)".into();
+            }
+            Err(error) => self.notice = format!("Script preferences: {error}"),
+        }
+    }
+
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_preferences(ctx);
         if self.worker.as_ref().is_some_and(|worker| worker.thread.as_ref().is_some_and(JoinHandle::is_finished)) {
             self.worker = None;
             self.approved = false;
@@ -634,7 +751,8 @@ impl ScriptUi {
 
     fn start(&mut self, index: usize, tests: Option<TestSelection>) -> Result<(), String> {
         let row = self.rows.get(index).ok_or("Select a script")?;
-        if self.saving_references || !self.approved || !row.enabled || row.busy() {
+        if self.saving_references || self.preference_job.as_ref().is_some_and(|(loading, _)| *loading)
+            || !self.approved || !row.enabled || row.busy() {
             return Err("Enable the script and explicitly approve this launch".into());
         }
         let interpreter = PathBuf::from(self.interpreter.trim());
@@ -690,6 +808,10 @@ impl ScriptUi {
         ui.small("Trusted CPython processes are not an OS sandbox. No application TX, calibration or diagnostic write grants are issued.");
         if self.context.is_none() {
             ui.label("Open a project to manage its scripts.");
+            return;
+        }
+        if self.preference_job.as_ref().is_some_and(|(loading, _)| *loading) {
+            ui.label("Loading local script preferences…");
             return;
         }
         let can_edit = project_edit_allowed
@@ -783,6 +905,23 @@ impl ScriptUi {
                 self.stop_all();
             }
         });
+        let current = self.current_preferences();
+        let prefs_dirty = self.saved_preferences.as_ref() != Some(&current);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(self.preferences_dir.is_some() && self.preference_job.is_none() && prefs_dirty,
+                egui::Button::new("Save local script preferences")).clicked() {
+                if let Err(error) = self.request_preferences(PreferenceAction::Save(current)) {
+                    self.notice = error;
+                }
+            }
+            ui.small(if self.preferences_dir.is_none() {
+                "Session-only selection; no local state directory"
+            } else if prefs_dirty {
+                "Local selection changed"
+            } else {
+                "Local selection saved"
+            });
+        });
         ui.checkbox(&mut self.approved, "I trust the Python code launched by the next action");
         let can_launch = self.approved
             && !self.saving_references
@@ -864,7 +1003,7 @@ impl ScriptUi {
                 if ui.add_enabled(busy, egui::Button::new("Stop script")).clicked() {
                     row.stop();
                 }
-                if ui.add_enabled(row.runnable() && !busy, egui::Button::new("Open in editor")).clicked() {
+                if ui.add_enabled(row.runnable() && !busy && self.editor_notice.is_none(), egui::Button::new("Open in editor")).clicked() {
                     edit = true;
                 }
             });
@@ -929,10 +1068,10 @@ impl ScriptUi {
                 });
                 egui::ScrollArea::vertical().id_salt("script-output").max_height(240.0).stick_to_bottom(true).show(ui, |ui| {
                     if !view.stdout.is_empty() {
-                        ui.monospace(String::from_utf8_lossy(&view.stdout));
+                        ui.monospace(String::from_utf8_lossy(&view.stdout).as_ref());
                     }
                     if !view.stderr.is_empty() {
-                        ui.monospace(String::from_utf8_lossy(&view.stderr));
+                        ui.monospace(String::from_utf8_lossy(&view.stderr).as_ref());
                     }
                 });
             }
