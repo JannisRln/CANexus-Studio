@@ -870,6 +870,52 @@ fn move_widget_on_tab(
     })
 }
 
+/// Presentation-only requests emitted by widget chrome.
+pub(crate) enum WidgetChromeAction {
+    ToggleMaximize(Panel),
+    Close(String),
+}
+
+pub(crate) fn widget_chrome(
+    ui: &mut egui::Ui,
+    binding: &Binding,
+    page: &str,
+    maximized: bool,
+) -> Option<WidgetChromeAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        let handle = ui
+            .add(
+                egui::Button::new(binding.title())
+                    .truncate()
+                    .frame(false)
+                    .sense(egui::Sense::drag()),
+            )
+            .on_hover_text("Drag to another page tab to move this widget");
+        handle.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
+            source: page.to_owned(),
+            widget: binding.instance.id.clone(),
+        }));
+        let label = if maximized { "Restore" } else { "Maximize" };
+        if ui
+            .small_button(label)
+            .accessible_name(format!("{label} {}", binding.title()))
+            .clicked()
+        {
+            action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
+        }
+        if ui
+            .small_button("Close")
+            .accessible_name(format!("Close widget {}", binding.title()))
+            .on_hover_text("Close this widget; measurement continues")
+            .clicked()
+        {
+            action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
+        }
+    });
+    action
+}
+
 pub(crate) struct ProjectPages {
     model: WorkspaceDefinition,
     unconfigured: bool,
@@ -887,6 +933,7 @@ pub(crate) struct ProjectPages {
     target_page: String,
     remove_confirmed: bool,
     widget_transfer_open: bool,
+    maximized: Option<Panel>,
 }
 
 impl ProjectPages {
@@ -921,6 +968,7 @@ impl ProjectPages {
                 target_page: String::new(),
                 remove_confirmed: false,
                 widget_transfer_open: false,
+                maximized: None,
             },
             projection.layout,
             projection.views,
@@ -936,6 +984,21 @@ impl ProjectPages {
     }
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
         &self.model
+    }
+
+    /// Maximization never changes the portable docking graph.
+    pub(crate) fn maximized_panel(&self, layout: &Layout<Panel>) -> Option<Panel> {
+        self.maximized.filter(|panel| layout.contains(panel))
+    }
+
+    pub(crate) fn toggle_maximized(&mut self, panel: Panel, layout: &Layout<Panel>) {
+        if self.maximized == Some(panel) {
+            self.maximized = None;
+        } else if layout.contains(&panel)
+            && self.bindings.iter().any(|binding| binding.panel == panel)
+        {
+            self.maximized = Some(panel);
+        }
     }
 
     /// The page order, not HashMap iteration order, determines default Trace targets.
@@ -1069,6 +1132,7 @@ impl ProjectPages {
             .map_err(|e| e.to_string())?;
         self.slots.retain(&model);
         self.model = model;
+        self.maximized = self.maximized.filter(|panel| layout.contains(panel));
         self.bindings = bindings;
         self.graph = graph;
         Ok(())
@@ -1093,6 +1157,8 @@ impl ProjectPages {
         let projection = project(active_page(&model), &self.directory, &mut slots)?;
         slots.retain(&model);
         self.slots = slots;
+        // Switching or editing pages restores the normal dock presentation.
+        self.maximized = None;
         self.model = model;
         self.unconfigured = false;
         self.bindings = projection.bindings;
@@ -1118,6 +1184,7 @@ impl ProjectPages {
         let projection = project(active_page(&model), &self.directory, &mut slots)?;
         slots.retain(&model);
         self.slots = slots;
+        self.maximized = None;
         self.model = model;
         self.unconfigured = unconfigured;
         self.bindings = projection.bindings;
@@ -1652,6 +1719,33 @@ mod tests {
         assert!(widget_room(&inspector, &target));
         target.widgets.push(inspector.clone());
         assert!(!widget_room(&inspector, &target));
+    }
+
+    #[test]
+    fn maximizing_is_reversible_and_never_changes_the_saved_dock_graph() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, layout, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let model = pages.model().clone();
+        let panel = views.extras[0].0;
+        pages.toggle_maximized(panel, &layout);
+        assert_eq!(pages.maximized_panel(&layout), Some(panel));
+        pages.capture(&layout, &views).unwrap();
+        assert_eq!(pages.model(), &model);
+        assert!(!pages.dirty(Some(&model)));
+        pages.toggle_maximized(panel, &layout);
+        assert_eq!(pages.maximized_panel(&layout), None);
+        pages.toggle_maximized(panel, &layout);
+        let (other, _) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "measurement".into(),
+            })
+            .unwrap();
+        assert_eq!(pages.maximized_panel(&other), None);
+        assert_eq!(pages.model().pages(), model.pages());
     }
 
     #[test]
