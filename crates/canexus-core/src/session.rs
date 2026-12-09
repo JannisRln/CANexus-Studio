@@ -345,6 +345,29 @@ impl<T: Send + Sync + 'static> TypedCaptureSession<T> {
         source: SourceId,
         queue_batches: usize,
     ) -> Result<TypedSubscription<T>, SessionError> {
+        self.subscribe_inner(source, queue_batches, None)
+    }
+
+    /// Register a channel-filtered receiver without copying capture storage.
+    ///
+    /// Only batches containing matching observations occupy queue slots, and
+    /// counters count matching observations. Received shared batches may also
+    /// contain other channels; the internal caller must filter before export.
+    pub(crate) fn subscribe_channel(
+        &self,
+        source: SourceId,
+        channel: crate::event::ChannelId,
+        queue_batches: usize,
+    ) -> Result<TypedSubscription<T>, SessionError> {
+        self.subscribe_inner(source, queue_batches, Some(channel))
+    }
+
+    fn subscribe_inner(
+        &self,
+        source: SourceId,
+        queue_batches: usize,
+        channel: Option<crate::event::ChannelId>,
+    ) -> Result<TypedSubscription<T>, SessionError> {
         let mut state = self.shared.state.lock().expect("capture state");
         state.require_running()?;
         let limits = self.shared.config.ingest;
@@ -370,7 +393,7 @@ impl<T: Send + Sync + 'static> TypedCaptureSession<T> {
         state.flush(source);
         state
             .subscribers
-            .insert(id, Subscriber::new(id, source, queue_batches));
+            .insert(id, Subscriber::new(id, source, queue_batches, channel));
         self.shared.changed.notify_all();
         Ok(TypedSubscription {
             id,
@@ -725,7 +748,7 @@ impl<T> TypedSubscription<T> {
                 .get_mut(&self.id)
                 .ok_or(RecvTimeoutError::Disconnected)?;
             if let Some(batch) = sub.queue.pop_front() {
-                let count = batch.len() as u64;
+                let count = sub.matching_count(&batch) as u64;
                 sub.status.pending_events -= count;
                 sub.status.received_events = sub.status.received_events.saturating_add(count);
                 if !running {
@@ -1066,13 +1089,16 @@ impl<T> Producer<T> {
             .filter(|sub| sub.status.source == source)
         {
             routed = true;
+            let count = sub.matching_count(&batch) as u64;
+            if count == 0 {
+                continue;
+            }
             let queue_depth = sub.queue.len();
             if queue_depth == sub.capacity {
                 sub.record_loss(&batch, LossReason::QueueFull);
                 lost = true;
                 continue;
             }
-            let count = batch.len() as u64;
             sub.status.delivery.queued_batches =
                 sub.status.delivery.queued_batches.saturating_add(1);
             sub.status.delivery.queued_events =
@@ -1100,15 +1126,22 @@ impl<T> Producer<T> {
 struct Subscriber<T> {
     attached: bool,
     capacity: usize,
+    channel: Option<crate::event::ChannelId>,
     queue: VecDeque<SharedBatch<T>>,
     status: SubscriptionStatus,
 }
 
 impl<T> Subscriber<T> {
-    fn new(id: SubscriptionId, source: SourceId, capacity: usize) -> Self {
+    fn new(
+        id: SubscriptionId,
+        source: SourceId,
+        capacity: usize,
+        channel: Option<crate::event::ChannelId>,
+    ) -> Self {
         Self {
             attached: true,
             capacity,
+            channel,
             queue: VecDeque::new(),
             status: SubscriptionStatus {
                 id,
@@ -1123,6 +1156,17 @@ impl<T> Subscriber<T> {
         }
     }
 
+    fn matching_count(&self, batch: &SharedBatch<T>) -> usize {
+        match self.channel {
+            Some(channel) => batch
+                .events()
+                .iter()
+                .filter(|event| event.channel == channel)
+                .count(),
+            None => batch.len(),
+        }
+    }
+
     fn discard(&mut self, reason: LossReason) -> bool {
         let discarded = !self.queue.is_empty();
         while let Some(batch) = self.queue.pop_front() {
@@ -1134,22 +1178,37 @@ impl<T> Subscriber<T> {
 
     fn record_loss(&mut self, batch: &SharedBatch<T>, reason: LossReason) {
         let events = batch.events();
-        let first = events.first().expect("published batch is nonempty").id;
-        let last = events.last().expect("published batch is nonempty").id;
+        let (first, last, count) = if let Some(channel) = self.channel {
+            let mut matching = events.iter().filter(|event| event.channel == channel);
+            let first = matching.next().expect("queued batch has a match").id;
+            let mut last = first;
+            let mut count = 1;
+            for event in matching {
+                last = event.id;
+                count += 1;
+            }
+            (first, last, count)
+        } else {
+            (
+                events.first().expect("published batch is nonempty").id,
+                events.last().expect("published batch is nonempty").id,
+                batch.len(),
+            )
+        };
         let reason_total = if reason == LossReason::QueueFull {
             &mut self.status.overflow_events
         } else {
             &mut self.status.discarded_events
         };
-        *reason_total = reason_total.saturating_add(batch.len() as u64);
+        *reason_total = reason_total.saturating_add(count as u64);
         let stats = &mut self.status.delivery;
         stats.dropped_batches = stats.dropped_batches.saturating_add(1);
-        stats.dropped_events = stats.dropped_events.saturating_add(batch.len() as u64);
+        stats.dropped_events = stats.dropped_events.saturating_add(count as u64);
         stats.last_loss = Some(BatchLoss {
             source: first.source,
             first_sequence: first.sequence,
             last_sequence: last.sequence,
-            event_count: batch.len(),
+            event_count: count,
             reason,
         });
     }
@@ -1280,6 +1339,94 @@ mod tests {
         let still_due = adapter.poll(5).unwrap().unwrap();
         assert_eq!(still_due.id.sequence, 0);
         assert_eq!(still_due.value, &bytes);
+    }
+
+    #[test]
+    fn channel_filter_skips_unrelated_batches_and_counts_only_matches() {
+        use crate::event::{ChannelId, EventDirection};
+        use crate::time::{EventTimestamp, TimestampOrigin, TimestampQuality};
+        use crate::can::{CanFrameFlags, CanId};
+
+        let source = SourceId::new(1);
+        let selected = ChannelId::new(1);
+        let other = ChannelId::new(2);
+        let config = SessionConfig {
+            ingest: IngestConfig::new(2, 2, 2).unwrap(),
+            flush_after: Duration::from_secs(1),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        };
+        let batch_bytes = BoundedIngest::<CanFrame>::batch_bytes(config.ingest).unwrap();
+        let session = CaptureSession::start(config, BatchBudget::new(batch_bytes * 4), &[source])
+            .unwrap();
+        let filtered = session.subscribe_channel(source, selected, 1).unwrap();
+        let recorder = session.subscribe(source, 2).unwrap();
+        let input = session.input();
+        let generation = input.generation();
+
+        for (sequence, channel) in [other, other, selected, other, other, selected]
+            .into_iter()
+            .enumerate()
+        {
+            input
+                .submit(
+                    generation,
+                    Observed {
+                        id: RawEventId {
+                            source,
+                            sequence: sequence as u64,
+                        },
+                        channel,
+                        timestamp: EventTimestamp::new(
+                            sequence as u64,
+                            ClockDomainId::new(1),
+                            TimestampResolution::new(1, 1).unwrap(),
+                            TimestampOrigin::Synthetic,
+                            TimestampQuality::Uncorrelated,
+                        ),
+                        direction: EventDirection::Rx,
+                        value: CanFrame::new(
+                            CanId::standard(0x123).unwrap(),
+                            CanFrameFlags::FD,
+                            15,
+                            &[0x42; 64],
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+            if sequence % 2 == 1 {
+                let batch = recorder.recv_timeout(Duration::ZERO).unwrap();
+                assert_eq!(batch.batch.len(), 2);
+                if sequence == 1 {
+                    assert!(matches!(
+                        filtered.recv_timeout(Duration::ZERO),
+                        Err(RecvTimeoutError::Timeout)
+                    ));
+                    assert_eq!(filtered.status().unwrap().peak_pending_batches, 0);
+                }
+            }
+        }
+
+        let status = filtered.status().unwrap();
+        assert_eq!(status.pending_events, 1);
+        assert_eq!(status.overflow_events, 1);
+        assert_eq!(status.delivery.queued_events, 1);
+        let loss = status.delivery.last_loss.unwrap();
+        assert_eq!(loss.first_sequence, 5);
+        assert_eq!(loss.last_sequence, 5);
+        assert_eq!(loss.event_count, 1);
+        let batch = filtered.recv_timeout(Duration::ZERO).unwrap();
+        assert_eq!(batch.batch.len(), 2);
+        assert_eq!(batch.batch.events()[0].id.sequence, 2);
+        let status = filtered.status().unwrap();
+        assert_eq!(status.pending_events, 0);
+        assert_eq!(status.received_events, 1);
+        let status = recorder.status().unwrap();
+        assert_eq!(status.received_events, 6);
+        assert_eq!(status.overflow_events, 0);
+        assert_eq!(filtered.unsubscribe().unwrap().discarded_events, 0);
+        session.stop();
     }
 
     #[test]
