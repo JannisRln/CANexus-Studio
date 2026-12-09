@@ -2,19 +2,19 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        sdo::{
-            client::{self, Authorization, Config, Endpoint, Permission, Request},
-            scheduler::{Dispatch, Drive, Error, Live, Owner, Receive, Report, Status},
-            virtual_node::{self, Access, Fixture, Length, Node},
-            Object,
-        },
-        Heartbeat, NodeId,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     transmit::{TargetKind, TxAuthorization, TxConfig, TxFailure, TxJobSpec, TxScheduler},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    sdo::{
+        client::{self, Authorization, Config, Endpoint, Permission, Request},
+        scheduler::{Dispatch, Drive, Error, Live, Owner, Receive, Report, Status},
+        virtual_node::{self, Access, Fixture, Length, Node},
+        Object,
+    },
+    Heartbeat, NodeId,
 };
 use std::time::Duration;
 

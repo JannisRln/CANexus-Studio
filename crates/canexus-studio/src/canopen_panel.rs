@@ -1,18 +1,28 @@
 //! Dockable CANopen network explorer using a separate virtual controller.
 
-use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
+use canexus_plugin_canopen::canopen::{
+    dictionary::Address, Heartbeat, NmtTarget, NodeId, Presence,
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 mod live_read;
+pub(crate) mod nmt_toolbar;
+
+use canexus_core::event::ChannelId;
+use nmt_toolbar::{Selection, Toolbar};
 
 use crate::capture::TxLink;
 use crate::send_engine::canopen::SdoStatus;
 
-use crate::canopen_description::DescriptionWorkbench;
+use crate::canopen_description::{
+    binding::{valid_bindings, DeviceBinding},
+    DescriptionWorkbench,
+};
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -24,34 +34,41 @@ pub(crate) struct ViewPreferences {
     pub(crate) descriptions: bool,
     pub(crate) live: bool,
     pub(crate) timeout_ms: u32,
+    pub(crate) bindings: Vec<DeviceBinding>,
+    #[serde(skip)]
+    pub(crate) project_dir: Option<PathBuf>,
 }
 
 impl Default for ViewPreferences {
     fn default() -> Self {
         Self {
-            node: 1,
+            node: 0,
             index: POSITION.index,
             subindex: POSITION.subindex,
             filter: String::new(),
             descriptions: false,
             live: false,
             timeout_ms: 1000,
+            bindings: Vec::new(),
+            project_dir: None,
         }
     }
 }
 
 impl ViewPreferences {
     pub(crate) fn valid(&self) -> bool {
-        (1..=127).contains(&self.node)
+        self.node <= 127
             && self.filter.chars().count() <= 128
             && !(self.descriptions && self.live)
             && (100..=10_000).contains(&self.timeout_ms)
+            && valid_bindings(&self.bindings)
     }
 }
 
 pub(crate) struct CanopenPanel {
     network: Result<Network, OperationError>,
-    selected: u8,
+    virtual_selection: Selection,
+    live_selection: Selection,
     address: Address,
     write: String,
     fault: Fault,
@@ -62,13 +79,16 @@ pub(crate) struct CanopenPanel {
     show_live: bool,
     live_timeout_ms: u32,
     live_read: live_read::Form,
+    virtual_nmt: Toolbar,
+    live_nmt: Toolbar,
 }
 
 impl Default for CanopenPanel {
     fn default() -> Self {
         Self {
             network: Network::new(),
-            selected: 1,
+            virtual_selection: Selection::default(),
+            live_selection: Selection::default(),
             address: POSITION,
             write: String::new(),
             fault: Fault::None,
@@ -79,6 +99,8 @@ impl Default for CanopenPanel {
             show_live: false,
             live_timeout_ms: 1000,
             live_read: live_read::Form::default(),
+            virtual_nmt: Toolbar::default(),
+            live_nmt: Toolbar::default(),
         }
     }
 }
@@ -115,30 +137,41 @@ fn outcome<T>(
 impl CanopenPanel {
     pub(crate) fn view_preferences(&self) -> ViewPreferences {
         ViewPreferences {
-            node: self.selected,
+            node: self.virtual_selection.node.map_or(0, NodeId::get),
             index: self.address.index,
             subindex: self.address.subindex,
             filter: self.filter.clone(),
             descriptions: self.show_descriptions,
             live: self.show_live,
             timeout_ms: self.live_timeout_ms,
+            bindings: self.descriptions.bindings().to_vec(),
+            project_dir: self.descriptions.project_dir(),
         }
     }
 
     /// Only view settings are restored; the shared network and live session stay intact.
     pub(crate) fn restore_view_preferences(&mut self, preferences: ViewPreferences) {
-        self.selected = preferences.node;
         self.address = Address::new(preferences.index, preferences.subindex);
         self.filter = preferences.filter;
         self.show_descriptions = preferences.descriptions;
         self.show_live = preferences.live;
         self.live_timeout_ms = preferences.timeout_ms;
+        self.descriptions
+            .restore_bindings(preferences.project_dir, preferences.bindings);
         self.reset_live_session();
+        if let Some(node) = NodeId::new(preferences.node) {
+            self.virtual_selection.toggle_node(ChannelId::new(0), node);
+        }
     }
 
     /// Clear ephemeral physical TX consent on a new capture.
     pub(crate) fn reset_live_session(&mut self) {
         self.live_read.reset_session();
+        self.virtual_selection = Selection::default();
+        self.live_selection = Selection::default();
+        self.virtual_nmt = Toolbar::default();
+        self.live_nmt = Toolbar::default();
+        self.descriptions.reset_live_pdo();
     }
 
     pub(crate) fn show(
@@ -150,82 +183,162 @@ impl CanopenPanel {
         tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
+        // Stopping a measurement invalidates pending NMT actions even while
+        // another explorer tab is visible.
+        if !active {
+            self.virtual_nmt.cancel();
+            self.live_nmt.cancel();
+        }
+        let previous_tab = (self.show_descriptions, self.show_live);
+        ui.heading("CANopen");
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(
-                    !self.show_descriptions && !self.show_live,
-                    "Virtual network",
-                )
+                .selectable_label(!self.show_descriptions && !self.show_live, "Simulation")
                 .clicked()
             {
                 self.show_live = false;
                 self.show_descriptions = false;
             }
             if ui
-                .selectable_label(self.show_descriptions, "Device descriptions")
+                .selectable_label(self.show_descriptions, "Device setup")
                 .clicked()
             {
                 self.show_live = false;
                 self.show_descriptions = true;
             }
             if ui
-                .selectable_label(self.show_live, "Live CANopen")
+                .selectable_label(self.show_live, "Live network")
                 .clicked()
             {
                 self.show_descriptions = false;
                 self.show_live = true;
             }
         });
+        if previous_tab != (self.show_descriptions, self.show_live) {
+            self.virtual_nmt.cancel();
+            self.live_nmt.cancel();
+        }
         if self.show_live {
+            if self.live_selection.channel.is_some_and(|selected| {
+                !live.pdo_channels().any(|(channel, _)| channel == selected)
+            }) {
+                self.live_selection = Selection::default();
+            }
+            let _ = self.live_nmt.show(
+                ui,
+                self.live_selection,
+                active,
+                false,
+                "Physical NMT dispatch not yet available",
+            );
+            ui.separator();
             self.descriptions.poll();
-            ui.collapsing("Active SDO read / write (bench)", |ui| {
+            ui.collapsing("Assigned devices", |ui| {
+                self.descriptions.show_bindings(ui);
+                if ui.button("Manage EDS/DCF assignments").clicked() {
+                    self.show_live = false;
+                    self.show_descriptions = true;
+                }
+            });
+            ui.collapsing("Object Dictionary · SDO read / write", |ui| {
                 self.live_read.show(
                     ui,
                     tx,
                     read_status,
-                    &self.descriptions,
+                    &mut self.descriptions,
                     self.live_timeout_ms,
                 );
             });
-            crate::canopen_live::show(ui, live, active, &mut self.live_timeout_ms);
+            ui.collapsing("Process data · PDO inspector", |ui| {
+                self.descriptions.show_live_pdo(ui, live, active);
+            });
+            crate::canopen_live::show_selectable(
+                ui,
+                live,
+                active,
+                &mut self.live_timeout_ms,
+                Some(&mut self.live_selection),
+            );
             return;
         }
         if self.show_descriptions {
             self.descriptions.show(ui);
             return;
         }
+        ui.label("Virtual network only — no hardware transmission.");
+        if ui.button("Reset virtual network").clicked() {
+            let descriptions = std::mem::take(&mut self.descriptions);
+            *self = Self::default();
+            self.descriptions = descriptions;
+        }
+        let Ok(network) = &mut self.network else {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Unable to initialize the virtual CANopen fixture.",
+            );
+            return;
+        };
+        let service = service.filter(|_| active);
+        network.retain_service(service);
+        let available =
+            service.is_some_and(|live| live.is_alive() && live.virtual_endpoint.is_some());
+        let mut authorized = available && network.authorized();
+        if ui
+            .add_enabled(
+                available,
+                egui::Checkbox::new(&mut authorized, "Authorize virtual NMT and SDO"),
+            )
+            .changed()
+        {
+            self.message = network
+                .authorize(authorized, service)
+                .err()
+                .map(|reason| (false, format!("Not authorized: {reason}")));
+        }
+        let reachable = match self.virtual_selection.target() {
+            Some((_, NmtTarget::Node(node))) => {
+                network.rows().any(|row| row.id == node && row.connected)
+            }
+            Some((_, NmtTarget::All)) => network.rows().any(|row| row.connected),
+            None => false,
+        };
+        if let Some((target, command)) = self.virtual_nmt.show(
+            ui,
+            self.virtual_selection,
+            active,
+            available && network.authorized() && reachable,
+            if !available {
+                "Start a virtual capture"
+            } else if !network.authorized() {
+                "Authorize virtual NMT and SDO"
+            } else if self.virtual_selection.channel.is_none() {
+                "Select a channel or node below"
+            } else {
+                "No selected destination is connected"
+            },
+        ) {
+            self.message = Some(outcome(network.nmt(target, command), |()| {
+                "NMT delivered to virtual network. Check reported heartbeats.".into()
+            }));
+        }
+        ui.separator();
         egui::ScrollArea::both()
             .id_salt("canopen-network-explorer")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("CANopen Network Explorer");
-                ui.label("Virtual network only — no hardware transmission or project file changes.");
-                if ui.button("Reset virtual network").clicked() {
-                    let descriptions = std::mem::take(&mut self.descriptions);
-                    *self = Self::default();
-                    self.descriptions = descriptions;
-                }
-                let Ok(network) = &mut self.network else {
-                    ui.colored_label(ui.visuals().error_fg_color, "Unable to initialize the virtual CANopen fixture.");
-                    return;
-                };
                 ui.horizontal(|ui| {
                     ui.label(format!("Virtual time: {} ms", network.now().as_millis()));
                     if ui.button("Advance 100 ms").clicked() {
                         self.message = Some(outcome(network.advance(), |()| "Virtual time advanced.".into()));
                     }
                 });
-                network.retain_service(service);
-                let available = service.is_some_and(|live| live.is_alive() && live.virtual_endpoint.is_some());
-                if !available {
-                    ui.label("Start a virtual capture to authorize virtual NMT and SDO.");
+                if ui.selectable_label(
+                    self.virtual_selection.channel.is_some() && self.virtual_selection.node.is_none(),
+                    "CAN 1 — all virtual nodes",
+                ).clicked() {
+                    self.virtual_selection.select_channel(ChannelId::new(0));
+                    self.message = None;
                 }
-                let mut authorized = available && network.authorized();
-                if ui.add_enabled(available, egui::Checkbox::new(&mut authorized, "Authorize virtual NMT and SDO")).changed() {
-                    self.message = network.authorize(authorized, service).err()
-                        .map(|reason| (false, format!("Not authorized: {reason}")));
-                }
-                ui.separator();
                 ui.strong("Network nodes");
                 egui::Grid::new("canopen-nodes")
                     .striped(true)
@@ -235,8 +348,8 @@ impl CanopenPanel {
                         }
                         ui.end_row();
                         for row in network.rows() {
-                            if ui.selectable_label(self.selected == row.id.get(), format!("Node {}", row.id.get())).clicked() {
-                                self.selected = row.id.get();
+                            if ui.selectable_label(self.virtual_selection.node == Some(row.id), format!("Node {}", row.id.get())).clicked() {
+                                self.virtual_selection.toggle_node(ChannelId::new(0), row.id);
                                 self.message = None;
                                 self.write.clear();
                                 self.fault = Fault::None;
@@ -251,7 +364,14 @@ impl CanopenPanel {
                             ui.end_row();
                         }
                     });
-                let Some(node) = NodeId::new(self.selected) else { return; };
+                if let Some((success, message)) = &self.message {
+                    if *success { ui.label(message); }
+                    else { ui.colored_label(ui.visuals().error_fg_color, message); }
+                }
+                let Some(node) = self.virtual_selection.node else {
+                    ui.label("Select a node for Object Dictionary, SDO and device details.");
+                    return;
+                };
                 let Some(row) = network.rows().find(|row| row.id == node) else { return; };
                 ui.separator();
                 ui.strong(format!("Selected node {}", node.get()));
@@ -274,19 +394,6 @@ impl CanopenPanel {
                         }
                     } else if ui.button("Reconnect virtual node").clicked() {
                         self.message = Some(outcome(network.reconnect(node), |()| "Reconnected; authorize again.".into()));
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    for (command, label) in [
-                        (NmtCommand::Start, "NMT Start"),
-                        (NmtCommand::Stop, "NMT Stop"),
-                        (NmtCommand::EnterPreOperational, "NMT Pre-operational"),
-                        (NmtCommand::ResetNode, "NMT Reset node"),
-                        (NmtCommand::ResetCommunication, "NMT Reset communication"),
-                    ] {
-                        if ui.add_enabled(available && network.authorized() && row.connected, egui::Button::new(label)).clicked() {
-                            self.message = Some(outcome(network.nmt(node, command), |()| "NMT request delivered to virtual node; see reported heartbeat.".into()));
-                        }
                     }
                 });
                 ui.separator();
@@ -384,5 +491,31 @@ impl CanopenPanel {
                     }
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn device_bindings_round_trip_without_absolute_paths_or_permissions() {
+        let preferences = ViewPreferences {
+            project_dir: Some(PathBuf::from("machine-specific")),
+            bindings: vec![DeviceBinding {
+                channel: 0,
+                node: 5,
+                path: "devices/drive.eds".into(),
+            }],
+            ..ViewPreferences::default()
+        };
+        assert!(preferences.valid());
+        let serialized = serde_json::to_string(&preferences).unwrap();
+        assert!(!serialized.contains("machine-specific"));
+        assert!(!serialized.contains("consent"));
+        let restored: ViewPreferences = serde_json::from_str(&serialized).unwrap();
+        assert!(restored.valid());
+        assert_eq!(restored.bindings, preferences.bindings);
+        assert!(restored.project_dir.is_none());
     }
 }

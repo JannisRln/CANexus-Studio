@@ -3,71 +3,26 @@
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    canopen::{sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
     event::{ChannelId, EventDirection, Observed},
     time::TimestampQuality,
     SourceId,
 };
 use canexus_hardware::{worker::Health, BusState};
+use canexus_plugin_canopen::{
+    canopen::{
+        pdo::{Decoded, Mapping},
+        sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence,
+    },
+    monitor::{default_pdo, transfer, LatestError, PdoActivity},
+};
 use eframe::egui;
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-mod transfer;
-
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CHANNELS: usize = canexus_core::app_service::MAX_PHYSICAL_ENDPOINTS;
-
-/// Activity on the predefined PDO connection set, not a decoded mapping.
-#[derive(Clone, Copy, Debug, Default)]
-struct PdoActivity {
-    rx: [u64; 8],
-    tx: [u64; 8],
-    last: Option<PdoObservation>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PdoObservation {
-    sequence: u64,
-    cob_id: u32,
-    direction: EventDirection,
-    bytes: [u8; 8],
-    len: usize,
-}
-
-impl PdoActivity {
-    fn observe(&mut self, slot: usize, event: &Observed<CanFrame>) {
-        let counts = match event.direction {
-            EventDirection::Rx => &mut self.rx,
-            EventDirection::Tx => &mut self.tx,
-        };
-        counts[slot] = counts[slot].saturating_add(1);
-        let data = event.value.data();
-        let mut bytes = [0; 8];
-        bytes[..data.len()].copy_from_slice(data);
-        self.last = Some(PdoObservation {
-            sequence: event.id.sequence,
-            cob_id: event.value.id().raw(),
-            direction: event.direction,
-            bytes,
-            len: data.len(),
-        });
-    }
-
-    fn observed(&self) -> bool {
-        self.last.is_some()
-    }
-}
-
-/// Return the node and alternating TPDO/RPDO slots for default PDO1–4.
-fn default_pdo(raw: u32) -> Option<(usize, usize)> {
-    if !(0x181..=0x57f).contains(&raw) || raw & 0x7f == 0 {
-        return None;
-    }
-    Some(((raw & 0x7f) as usize - 1, (raw as usize >> 7) - 3))
-}
 
 fn pdo_counts(counts: &[u64; 8]) -> String {
     format!(
@@ -128,10 +83,64 @@ struct ChannelSnapshot {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Snapshot {
+    source: Option<SourceId>,
     channels: Arc<[ChannelSnapshot]>,
     elapsed: Duration,
     capture_loss: u64,
     finished: bool,
+}
+
+impl Snapshot {
+    pub(crate) fn source(&self) -> Option<SourceId> {
+        self.source
+    }
+
+    pub(crate) fn pdo_channels(&self) -> impl Iterator<Item = (ChannelId, &str)> {
+        self.channels
+            .iter()
+            .map(|entry| (entry.channel, entry.label.as_str()))
+    }
+
+    /// The interpretation retains original capture provenance and never
+    /// establishes a live device's actual mapping or applied value.
+    pub(crate) fn latest_pdo<'a>(
+        &self,
+        mapping: &'a Mapping,
+    ) -> Result<Option<Decoded<'a>>, LatestError> {
+        let route = mapping.route();
+        if self.source != Some(route.source) {
+            return Ok(None);
+        }
+        let Some(row) = self
+            .channels
+            .iter()
+            .find(|entry| entry.channel == route.channel)
+            .and_then(|entry| entry.rows.iter().find(|row| row.node == route.node))
+        else {
+            return Ok(None);
+        };
+        row.pdo.decode_latest(mapping)
+    }
+
+    pub(crate) fn pdo_uncertain(&self, channel: ChannelId) -> bool {
+        self.capture_loss > 0
+            || self
+                .channels
+                .iter()
+                .find(|entry| entry.channel == channel)
+                .is_none_or(ChannelSnapshot::uncertain)
+    }
+}
+
+impl ChannelSnapshot {
+    fn uncertain(&self) -> bool {
+        self.overflow_reports > 0
+            || self.rejected_frames > 0
+            || self.malformed > 0
+            || self.faulted
+            || self.bus_error_frames > 0
+            || self.bus_state == BusState::BusOff
+    }
 }
 
 #[cfg(test)]
@@ -155,7 +164,7 @@ struct ChannelState {
     sdo: [[u64; 2]; 127],
     sdo_last: [Option<SdoObservation>; 127],
     transfers: Vec<transfer::Tracker>,
-    pdo: [PdoActivity; 127],
+    pdo: Box<[PdoActivity]>,
     overflow_reports: u64,
     rejected_frames: u64,
     malformed: u64,
@@ -208,7 +217,7 @@ impl<'a> Collector<'a> {
                         )
                     })
                     .collect(),
-                pdo: [PdoActivity::default(); 127],
+                pdo: vec![PdoActivity::default(); 127].into_boxed_slice(),
                 overflow_reports: 0,
                 rejected_frames: 0,
                 malformed: 0,
@@ -268,8 +277,8 @@ impl<'a> Collector<'a> {
             {
                 channel.transfers[(raw - 0x701) as usize].observe(event, now);
             }
-            if let Some((node, slot)) = default_pdo(raw) {
-                channel.pdo[node].observe(slot, event);
+            if let Some((node, _)) = default_pdo(raw) {
+                channel.pdo[node].observe(event, now);
                 continue;
             }
             let (node, side) = match raw {
@@ -395,6 +404,7 @@ impl<'a> Collector<'a> {
             })
             .collect();
         *self.output.lock().unwrap_or_else(PoisonError::into_inner) = Snapshot {
+            source: Some(self.source),
             channels: channels.into(),
             elapsed: self.elapsed,
             capture_loss: self.capture_loss,
@@ -415,14 +425,7 @@ fn presence(
     row: &Row,
     timeout: Duration,
 ) -> Presence {
-    if snapshot.capture_loss > 0
-        || channel.overflow_reports > 0
-        || channel.rejected_frames > 0
-        || channel.malformed > 0
-        || channel.faulted
-        || channel.bus_error_frames > 0
-        || channel.bus_state == BusState::BusOff
-    {
+    if snapshot.capture_loss > 0 || channel.uncertain() {
         return Presence::Uncertain;
     }
     let Some(report) = row.report.and_then(|report| report.heartbeat) else {
@@ -436,7 +439,74 @@ fn presence(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PresenceFilter {
+    #[default]
+    All,
+    Fresh,
+    Timeout,
+    Uncertain,
+    Unknown,
+}
+
+impl PresenceFilter {
+    fn matches(self, presence: Presence) -> bool {
+        match self {
+            Self::All => true,
+            Self::Fresh => matches!(presence, Presence::Fresh { .. }),
+            Self::Timeout => matches!(presence, Presence::TimedOut { .. }),
+            Self::Uncertain => presence == Presence::Uncertain,
+            Self::Unknown => presence == Presence::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MonitorFilter {
+    node: u8,
+    presence: PresenceFilter,
+    descending: bool,
+}
+
+impl MonitorFilter {
+    fn matches(self, node: NodeId, presence: Presence) -> bool {
+        (self.node == 0 || self.node == node.get()) && self.presence.matches(presence)
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Node filter (0 = all)");
+            ui.add(egui::DragValue::new(&mut self.node).range(0..=127))
+                .labelled_by(label.id);
+            ui.label("Presence:");
+            for (value, label) in [
+                (PresenceFilter::All, "All"),
+                (PresenceFilter::Fresh, "Fresh"),
+                (PresenceFilter::Timeout, "Timeout"),
+                (PresenceFilter::Uncertain, "Uncertain"),
+                (PresenceFilter::Unknown, "Unknown"),
+            ] {
+                ui.selectable_value(&mut self.presence, value, label);
+            }
+            ui.checkbox(&mut self.descending, "Descending node ID");
+            if ui.button("Reset monitor filters").clicked() {
+                *self = Self::default();
+            }
+        });
+    }
+}
+
 pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout_ms: &mut u32) {
+    show_selectable(ui, snapshot, active, timeout_ms, None);
+}
+
+pub(crate) fn show_selectable(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    active: bool,
+    timeout_ms: &mut u32,
+    mut selection: Option<&mut crate::canopen_panel::nmt_toolbar::Selection>,
+) {
     ui.heading("Live CANopen");
     ui.label("Passive monitoring — no automatic CANopen transmission.");
     ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity or PDO mapping.");
@@ -454,6 +524,15 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
             .labelled_by(label.id);
     });
     let timeout = Duration::from_millis(u64::from(*timeout_ms));
+    // Scope transient filter state to the actual widget's UI identity.
+    let filter_id = ui.make_persistent_id("canopen-monitor-filters");
+    let mut filter = ui.ctx().data_mut(|data| {
+        data.get_temp::<MonitorFilter>(filter_id)
+            .unwrap_or_default()
+    });
+    filter.show(ui);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(filter_id, filter));
     if snapshot.channels.is_empty() {
         ui.label("Start a Vector hardware capture to monitor its selected logical channels.");
         return;
@@ -470,7 +549,14 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
     egui::ScrollArea::both().id_salt("canopen-live-channels").auto_shrink([false, false]).show(ui, |ui| {
         for channel in snapshot.channels.iter() {
             ui.push_id(channel.channel.get(), |ui| {
-                ui.heading(format!("CAN {} — {}", channel.channel.get() + 1, channel.label));
+                let label = format!("CAN {} — {}", channel.channel.get() + 1, channel.label);
+                if let Some(selection) = selection.as_deref_mut() {
+                    if ui.selectable_label(selection.channel == Some(channel.channel) && selection.node.is_none(), label).clicked() {
+                        selection.select_channel(channel.channel);
+                    }
+                } else {
+                    ui.heading(label);
+                }
                 ui.label(format!("Controller {:?}; bus error frames {}; overflow reports {}; rejected frames {}; malformed/discontinuous {}",
                     channel.bus_state, channel.bus_error_frames, channel.overflow_reports, channel.rejected_frames, channel.malformed));
                 if channel.faulted { ui.colored_label(ui.visuals().error_fg_color, "Bus-off or capture fault observed; node presence is uncertain."); }
@@ -478,13 +564,27 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                     ui.label("No CANopen heartbeat, EMCY, default SDO or PDO activity observed.");
                     return;
                 }
+                let matching = channel.rows.iter().filter(|row| filter.matches(row.node, presence(snapshot, channel, row, timeout))).count();
+                ui.label(format!("{matching} / {} nodes", channel.rows.len()));
                 egui::Grid::new("live-node-rows").striped(true).show(ui, |ui| {
                     for label in ["Node candidate", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "Latest SDO frame", "SDO transfer", "PDO RX", "PDO TX", "Last PDO", "Last EMCY"] {
                         ui.strong(label);
                     }
                     ui.end_row();
-                    for row in &channel.rows {
-                        ui.label(format!("Node {}", row.node.get()));
+                    for index in 0..channel.rows.len() {
+                        let index = if filter.descending { channel.rows.len() - 1 - index } else { index };
+                        let row = &channel.rows[index];
+                        if !filter.matches(row.node, presence(snapshot, channel, row, timeout)) {
+                            continue;
+                        }
+                        let label = format!("Node {}", row.node.get());
+                        if let Some(selection) = selection.as_deref_mut() {
+                            if ui.selectable_label(selection.channel == Some(channel.channel) && selection.node == Some(row.node), label).clicked() {
+                                selection.toggle_node(channel.channel, row.node);
+                            }
+                        } else {
+                            ui.label(label);
+                        }
                         let heartbeat = row.report.and_then(|report| report.heartbeat);
                         ui.label(heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{:?}", report.value)));
                         let presence = presence(snapshot, channel, row, timeout);
@@ -503,10 +603,10 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
                         ui.label(format!("{} / {}", row.sdo_requests, row.sdo_responses));
                         ui.label(row.sdo_last.map_or_else(|| "None observed".into(), sdo_text));
                         ui.label(row.transfer.text());
-                        ui.label(pdo_counts(&row.pdo.rx));
-                        ui.label(pdo_counts(&row.pdo.tx));
-                        if let Some(last) = row.pdo.last {
-                            ui.label(format!("0x{:03X} {:?} · seq {} · {:02X?}", last.cob_id, last.direction, last.sequence, &last.bytes[..last.len]));
+                        ui.label(pdo_counts(row.pdo.rx()));
+                        ui.label(pdo_counts(row.pdo.tx()));
+                        if let Some(last) = row.pdo.last() {
+                            ui.label(format!("0x{:03X} {:?} · seq {} · {:02X?}", last.event.value.id().raw(), last.event.direction, last.event.id.sequence, last.event.value.data()));
                         } else {
                             ui.label("None observed");
                         }
@@ -564,6 +664,21 @@ mod tests {
     }
 
     #[test]
+    fn monitor_filters_are_independent_and_distinguish_unknown_from_uncertain() {
+        let node = NodeId::new(3).unwrap();
+        let other = NodeId::new(4).unwrap();
+        let filter = MonitorFilter {
+            node: 3,
+            presence: PresenceFilter::Uncertain,
+            descending: true,
+        };
+        assert!(filter.matches(node, Presence::Uncertain));
+        assert!(!filter.matches(other, Presence::Uncertain));
+        assert!(!filter.matches(node, Presence::Unknown));
+        assert!(MonitorFilter::default().matches(other, Presence::Unknown));
+    }
+
+    #[test]
     fn default_pdo_slots_cover_only_nodes_one_to_127() {
         for slot in 0..8 {
             let base = 0x180 + 0x80 * slot;
@@ -606,15 +721,15 @@ mod tests {
         assert_eq!(b.rows.len(), 1);
         let row = &a.rows[0];
         assert_eq!(row.node.get(), 3);
-        assert_eq!(row.pdo.rx, [1, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(row.pdo.tx, [0, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(b.rows[0].pdo.rx, [0, 0, 0, 0, 0, 0, 1, 0]);
-        assert_eq!(b.rows[0].pdo.tx, [0; 8]);
-        let last = row.pdo.last.unwrap();
-        assert_eq!(last.sequence, 1);
-        assert_eq!(last.cob_id, 0x203);
-        assert_eq!(last.direction, EventDirection::Tx);
-        assert_eq!(&last.bytes[..last.len], &[0x12, 0x34]);
+        assert_eq!(*row.pdo.rx(), [1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(*row.pdo.tx(), [0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(*b.rows[0].pdo.rx(), [0, 0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(*b.rows[0].pdo.tx(), [0; 8]);
+        let last = row.pdo.last().unwrap();
+        assert_eq!(last.event.id.sequence, 1);
+        assert_eq!(last.event.value.id().raw(), 0x203);
+        assert_eq!(last.event.direction, EventDirection::Tx);
+        assert_eq!(last.event.value.data(), &[0x12, 0x34]);
         assert_eq!(presence(&snapshot, a, row, ms(100)), Presence::Unknown);
     }
 
@@ -823,7 +938,7 @@ mod tests {
         assert_eq!(row.command, Some(NmtCommand::Start));
         assert_eq!(
             row.report.unwrap().heartbeat.unwrap().value,
-            canexus_core::canopen::Heartbeat::PreOperational
+            canexus_plugin_canopen::canopen::Heartbeat::PreOperational
         );
         assert!(row.report.unwrap().emergency.is_none());
     }

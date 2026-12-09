@@ -543,6 +543,7 @@ name = "canexus-cli"
 version = "0.1.0"
 dependencies = [
  "canexus-core",
+ "canexus-plugin-canopen",
  "canexus-project",
 ]
 
@@ -562,7 +563,15 @@ name = "canexus-hardware"
 version = "0.1.0"
 dependencies = [
  "canexus-core",
+ "canexus-plugin-canopen",
  "libloading",
+]
+
+[[package]]
+name = "canexus-plugin-canopen"
+version = "0.1.0"
+dependencies = [
+ "canexus-core",
 ]
 
 [[package]]
@@ -598,6 +607,7 @@ version = "0.1.0"
 dependencies = [
  "canexus-core",
  "canexus-hardware",
+ "canexus-plugin-canopen",
  "canexus-plugin-isotp",
  "canexus-plugin-native",
  "canexus-project",

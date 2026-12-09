@@ -79,6 +79,35 @@ class WorkspaceGuiTests(unittest.TestCase):
                          "tests/virtual_link.rs"):
             self.assertTrue((plugin / relative).is_file(), relative)
 
+    def test_canopen_plugin_dependency_direction(self):
+        manifest = read_toml(ROOT / "Cargo.toml")
+        core = ROOT / "crates/canexus-core"
+        plugin = ROOT / "crates/canexus-plugin-canopen"
+        self.assertIn("crates/canexus-plugin-canopen", manifest["workspace"]["members"])
+        self.assertNotIn("canexus-plugin-canopen", read_toml(core / "Cargo.toml")["dependencies"])
+        self.assertEqual(read_toml(plugin / "Cargo.toml")["dependencies"],
+                         {"canexus-core": {"path": "../canexus-core"}})
+        packages = {p["name"]: p for p in read_toml(ROOT / "Cargo.lock")["package"]
+                    if p["name"].startswith("canexus-")}
+        self.assertNotIn("canexus-plugin-canopen", packages["canexus-core"]["dependencies"])
+        self.assertEqual(packages["canexus-plugin-canopen"]["dependencies"], ["canexus-core"])
+        for name in ("canexus-studio", "canexus-cli", "canexus-hardware"):
+            self.assertIn("canexus-plugin-canopen", packages[name]["dependencies"])
+        for relative in ("src/canopen.rs", "src/canopen"):
+            self.assertFalse((core / relative).exists(), relative)
+        for path in (core / "src").rglob("*.rs"):
+            content = path.read_text(encoding="utf-8-sig")
+            self.assertNotIn("canexus_plugin_canopen", content, str(path.relative_to(ROOT)))
+            self.assertNotIn("pub mod canopen;", content, str(path.relative_to(ROOT)))
+        for relative in ("src/canopen.rs", "src/canopen/dictionary.rs", "src/canopen/eds.rs",
+                         "src/canopen/pdo.rs", "src/canopen/sdo.rs",
+                         "src/canopen/sdo/scheduler.rs", "src/canopen/sdo/block.rs",
+                         "src/canopen/tools/live_read/physical.rs", "src/plugin.rs",
+                         "src/monitor.rs", "src/monitor/transfer.rs",
+                         "tests/protocol_plugin.rs", "tests/canopen_monitor.rs",
+                         "tests/fixtures/virtual_canopen.eds"):
+            self.assertTrue((plugin / relative).is_file(), relative)
+
     def test_locked_graph_excludes_retired_toolkit(self):
         lock = read_toml(ROOT / "Cargo.lock")
         names = {package["name"] for package in lock["package"]}

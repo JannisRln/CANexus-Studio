@@ -1,6 +1,6 @@
 //! EDS-backed SDO workflow tests use the same public API as the CLI.
 
-use canexus_core::canopen::{
+use canexus_plugin_canopen::canopen::{
     dictionary::{Address, Value},
     eds::{Description, Format, Limits, Problem},
     sdo::client,
