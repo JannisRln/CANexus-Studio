@@ -106,61 +106,76 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
         ui.label("No capture history available.");
         return;
     }
+    let mut matching = Vec::new();
+    for channel in &*snapshot.channels {
+        if filter.channel.is_some_and(|id| id != channel.channel) {
+            continue;
+        }
+        let (entries, evicted, capacity) = if tab == Tab::Emergency {
+            (
+                &channel.history.emergency,
+                channel.history.emergency_evicted,
+                EMCY_CAPACITY,
+            )
+        } else {
+            (
+                &channel.history.sdo,
+                channel.history.sdo_evicted,
+                SDO_CAPACITY,
+            )
+        };
+        let start = matching.len();
+        if filter.oldest_first {
+            matching.extend(entries.iter().filter(|entry| filter.matches(entry)));
+        } else {
+            matching.extend(entries.iter().rev().filter(|entry| filter.matches(entry)));
+        }
+        ui.label(format!(
+            "CAN {} — {}: {} matching / {} retained (limit {capacity}); {evicted} evicted",
+            channel.channel.get() + 1,
+            channel.label,
+            matching.len() - start,
+            entries.len()
+        ));
+        if channel.uncertain() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Channel uncertain — observations may be incomplete.",
+            );
+        }
+    }
+    ui.label("Grouped by channel; ordering within each channel is delivery order.");
+    ui.label("CAN | Delivery ms | Sequence | Node | RX/TX | COB-ID | Raw bytes | Interpretation");
+    if matching.is_empty() {
+        ui.label("No matching observations.");
+        return;
+    }
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
     egui::ScrollArea::both()
         .id_salt(("canopen-history", tab as u8))
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for channel in &*snapshot.channels {
-                if filter.channel.is_some_and(|id| id != channel.channel) {
-                    continue;
-                }
-                let (entries, evicted, capacity) = if tab == Tab::Emergency {
-                    (
-                        &channel.history.emergency,
-                        channel.history.emergency_evicted,
-                        EMCY_CAPACITY,
-                    )
-                } else {
-                    (
-                        &channel.history.sdo,
-                        channel.history.sdo_evicted,
-                        SDO_CAPACITY,
-                    )
-                };
-                ui.heading(format!("CAN {} — {}", channel.channel.get() + 1, channel.label));
-                if channel.uncertain() {
-                    ui.colored_label(ui.visuals().warn_fg_color, "Channel uncertain — observations may be incomplete.");
-                }
-                let matching: Vec<_> = entries.iter().filter(|entry| filter.matches(entry)).collect();
-                ui.label(format!(
-                    "{} matching / {} retained (limit {capacity}); {evicted} evicted by history retention",
-                    matching.len(),
-                    entries.len()
+        .show_rows(ui, row_height, matching.len(), |ui, rows| {
+            for entry in &matching[rows] {
+                let event = entry.event;
+                let label = format!(
+                    "{} | {:>10.3} | {:>8} | {:>3} | {:?} | 0x{:03X} | {:02X?} | {}",
+                    event.channel.get() + 1,
+                    entry.observed_at.as_secs_f64() * 1000.0,
+                    event.id.sequence,
+                    entry.node.get(),
+                    event.direction,
+                    event.value.id().raw(),
+                    event.value.data(),
+                    entry.detail()
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).monospace())
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .on_hover_text(format!(
+                    "Original timestamp: {:?}\\nSource: {:?}",
+                    event.timestamp, event.id.source
                 ));
-                ui.label("Delivery ms | Sequence | Node | RX/TX | COB-ID | Raw bytes | Interpretation");
-                if matching.is_empty() {
-                    ui.label("No matching observations.");
-                }
-                for index in 0..matching.len() {
-                    let index = if filter.oldest_first { index } else { matching.len() - 1 - index };
-                    let entry = matching[index];
-                    let event = entry.event;
-                    let response = ui.add(egui::Label::new(egui::RichText::new(format!(
-                        "{:>10.3} | {:>8} | {:>3} | {:?} | 0x{:03X} | {:02X?} | {}",
-                        entry.observed_at.as_secs_f64() * 1000.0,
-                        event.id.sequence,
-                        entry.node.get(),
-                        event.direction,
-                        event.value.id().raw(),
-                        event.value.data(),
-                        entry.detail()
-                    )).monospace()).wrap_mode(egui::TextWrapMode::Extend));
-                    response.on_hover_text(format!(
-                        "Original timestamp: {:?}\nSource: {:?}",
-                        event.timestamp, event.id.source
-                    ));
-                }
-                ui.separator();
             }
         });
 }
