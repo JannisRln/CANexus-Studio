@@ -88,8 +88,9 @@ impl ProjectJob {
                 };
                 let result = candidate
                     .and_then(|path| {
-                        absolute_argument(&path)
-                            .map_err(|error| format!("Cannot resolve `{}`: {error}", path.display()))
+                        absolute_argument(&path).map_err(|error| {
+                            format!("Cannot resolve `{}`: {error}", path.display())
+                        })
                     })
                     .and_then(|file| {
                         let (project, editor) = WorkspaceEdit::open_project(&file)
@@ -533,11 +534,7 @@ impl ProjectUi {
         if self.navigation_busy() {
             return;
         }
-        match ProjectJob::start(
-            path,
-            self.navigation_dir.clone(),
-            self.recent.store.clone(),
-        ) {
+        match ProjectJob::start(path, self.navigation_dir.clone(), self.recent.store.clone()) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.error = Some(error),
         }
@@ -738,7 +735,10 @@ impl ProjectUi {
         let mut recent = None;
         ui.add_enabled_ui(can_change_project, |ui| {
             ui.horizontal(|ui| {
-                if ui.selectable_label(!self.creating, "Open existing project").clicked() {
+                if ui
+                    .selectable_label(!self.creating, "Open existing project")
+                    .clicked()
+                {
                     self.show_new_project(false);
                 }
                 if ui.selectable_label(self.creating, "New project").clicked() {
@@ -770,21 +770,21 @@ impl ProjectUi {
                 });
                 create = ui
                     .add_enabled(
-                        !self.new_name.trim().is_empty()
-                            && !self.new_directory.trim().is_empty(),
+                        !self.new_name.trim().is_empty() && !self.new_directory.trim().is_empty(),
                         egui::Button::new("Create project"),
                     )
                     .clicked();
             } else {
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label("Project file");
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.path_text)
-                            .char_limit(MAX_PATH_BYTES)
-                            .desired_width(300.0)
-                            .hint_text("path/to/canexus.toml or project folder"),
-                    )
-                    .labelled_by(label.id);
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.path_text)
+                                .char_limit(MAX_PATH_BYTES)
+                                .desired_width(300.0)
+                                .hint_text("path/to/canexus.toml or project folder"),
+                        )
+                        .labelled_by(label.id);
                     let can_open = !self.path_text.trim().is_empty();
                     if can_open
                         && edit.lost_focus()

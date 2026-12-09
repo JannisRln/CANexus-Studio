@@ -1472,10 +1472,10 @@ mod tests {
     fn rendering_page_controls_at_different_widths_preserves_the_workspace() {
         let directory = tempfile::tempdir().unwrap();
         let (mut pages, _, _) = ProjectPages::open(
-                Some(sample_project_workspace().unwrap()),
-                directory.path().to_path_buf(),
-            )
-            .unwrap();
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let original = pages.model().clone();
         let context = egui::Context::default();
         for width in [320.0, 740.0, 1280.0] {
@@ -1497,12 +1497,11 @@ mod tests {
     #[test]
     fn sample_workspace_has_editable_pages_and_round_trips_without_changes() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, layout, views) =
-            ProjectPages::open(
-                Some(sample_project_workspace().unwrap()),
-                directory.path().to_path_buf(),
-            )
-            .unwrap();
+        let (mut pages, layout, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         assert_eq!(pages.model().pages().len(), 5);
         assert_eq!(views.extras.len(), 2);
         assert!(views.extras.iter().all(|(panel, _)| layout.contains(panel)));
@@ -1554,12 +1553,11 @@ mod tests {
     #[test]
     fn switching_pages_preserves_independent_trace_preferences_and_titles() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, layout, mut views) =
-            ProjectPages::open(
-                Some(sample_project_workspace().unwrap()),
-                directory.path().to_path_buf(),
-            )
-            .unwrap();
+        let (mut pages, layout, mut views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let first = views.extras[0].0;
         let second = views.extras[1].0;
         views.extras[0].1.fixed = true;
@@ -1611,12 +1609,11 @@ mod tests {
     #[test]
     fn moving_and_duplicating_trace_uses_distinct_stable_keys() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, _, views) =
-            ProjectPages::open(
-                Some(sample_project_workspace().unwrap()),
-                directory.path().to_path_buf(),
-            )
-            .unwrap();
+        let (mut pages, _, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let original = views.extras[0].0;
         pages
             .apply(WorkspaceCommand::AddPage {
@@ -1795,12 +1792,11 @@ mod tests {
     #[test]
     fn layout_change_preserves_widget_identity_and_persists_split_and_floating_intent() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, mut layout, views) =
-            ProjectPages::open(
-                Some(sample_project_workspace().unwrap()),
-                directory.path().to_path_buf(),
-            )
-            .unwrap();
+        let (mut pages, mut layout, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let before = pages.model().pages()[0].widgets.clone();
         let Node::Split { size, .. } = layout.root.as_mut().unwrap() else {
             panic!("split expected")

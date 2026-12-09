@@ -66,8 +66,11 @@ pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, S
         let pages = directory.join("canexus").join("pages");
         match fs::symlink_metadata(&pages) {
             Ok(metadata) => {
-                if linked(&metadata) || !metadata.is_dir() || fs::read_dir(&pages)?.next().is_some() {
-                    return Err(invalid("Existing page data found; choose a different folder"));
+                if linked(&metadata) || !metadata.is_dir() || fs::read_dir(&pages)?.next().is_some()
+                {
+                    return Err(invalid(
+                        "Existing page data found; choose a different folder",
+                    ));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -76,7 +79,8 @@ pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, S
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         temp.write_all(bytes.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist_noclobber(&manifest).map_err(|error| error.error)?;
+        temp.persist_noclobber(&manifest)
+            .map_err(|error| error.error)?;
         Ok(manifest)
     };
     create().map_err(|error| {
@@ -159,13 +163,18 @@ pub(crate) fn remember(
         return Ok(vec![entry]);
     };
     let save = || -> io::Result<Vec<RecentProject>> {
-        let dir = store.parent().ok_or_else(|| invalid("Missing recent store directory"))?;
+        let dir = store
+            .parent()
+            .ok_or_else(|| invalid("Missing recent store directory"))?;
         let project_root = fs::canonicalize(
-            file.parent().ok_or_else(|| invalid("Missing project directory"))?,
+            file.parent()
+                .ok_or_else(|| invalid("Missing project directory"))?,
         )?;
         let mut existing = dir;
         while !existing.exists() {
-            existing = existing.parent().ok_or_else(|| invalid("Invalid local state path"))?;
+            existing = existing
+                .parent()
+                .ok_or_else(|| invalid("Invalid local state path"))?;
         }
         let metadata = fs::symlink_metadata(existing)?;
         if linked(&metadata)
@@ -218,8 +227,7 @@ impl RecentProjects {
                 .name("recent-projects-load".into())
                 .spawn(move || {
                     let _ = sender.send(read_recent(&path));
-                })
-            {
+                }) {
                 Ok(_) => recent.job = Some(receiver),
                 Err(error) => recent.warning = Some(error.to_string()),
             }
@@ -280,7 +288,10 @@ struct FolderListing {
 fn scan_folder(path: &Path) -> io::Result<FolderListing> {
     let directory = fs::canonicalize(path)?;
     let directory = if directory.is_file() {
-        directory.parent().ok_or_else(|| invalid("Missing folder"))?.to_path_buf()
+        directory
+            .parent()
+            .ok_or_else(|| invalid("Missing folder"))?
+            .to_path_buf()
     } else {
         directory
     };
@@ -344,8 +355,7 @@ impl FolderPicker {
             .name("project-folder-picker".into())
             .spawn(move || {
                 let _ = sender.send(scan_folder(&path));
-            })
-        {
+            }) {
             Ok(_) => self.job = Some(receiver),
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -386,7 +396,10 @@ impl FolderPicker {
                     egui::TextEdit::singleline(&mut self.path).char_limit(MAX_PATH_BYTES),
                 )
                 .labelled_by(label.id);
-                if ui.add_enabled(self.job.is_none(), egui::Button::new("Go")).clicked() {
+                if ui
+                    .add_enabled(self.job.is_none(), egui::Button::new("Go"))
+                    .clicked()
+                {
                     navigate = Some(PathBuf::from(self.path.trim()));
                 }
                 if ui.button("Cancel browse").clicked() {
@@ -414,14 +427,16 @@ impl FolderPicker {
                 if listing.truncated {
                     ui.label("Folder listing limited. Enter a folder path to navigate directly.");
                 }
-                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                    for child in &listing.children {
-                        let label = child.file_name().unwrap_or_default().to_string_lossy();
-                        if ui.button(label.as_ref()).clicked() {
-                            navigate = Some(child.clone());
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for child in &listing.children {
+                            let label = child.file_name().unwrap_or_default().to_string_lossy();
+                            if ui.button(label.as_ref()).clicked() {
+                                navigate = Some(child.clone());
+                            }
                         }
-                    }
-                });
+                    });
             }
         });
         if let Some(path) = navigate {
@@ -453,7 +468,10 @@ mod tests {
         let before = fs::read(&manifest).unwrap();
         assert!(create_manifest(&directory, "Replacement").is_err());
         assert_eq!(fs::read(&manifest).unwrap(), before);
-        assert_eq!(fs::read_to_string(directory.join("firmware.c")).unwrap(), "existing");
+        assert_eq!(
+            fs::read_to_string(directory.join("firmware.c")).unwrap(),
+            "existing"
+        );
         assert!(create_manifest(&root.path().join("invalid"), " ").is_err());
         assert!(!root.path().join("invalid").exists());
         let orphan = root.path().join("orphan");
@@ -471,7 +489,10 @@ mod tests {
         let manifest = create_manifest(&directory, "ECU").unwrap();
         let store = root.path().join("state").join("recent.json");
         for index in 0..15 {
-            let file = root.path().join(format!("ecu-{index}")).join("canexus.toml");
+            let file = root
+                .path()
+                .join(format!("ecu-{index}"))
+                .join("canexus.toml");
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             remember(Some(&store), &file, "Other").unwrap();
         }

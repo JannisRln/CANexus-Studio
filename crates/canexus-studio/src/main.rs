@@ -3612,7 +3612,10 @@ impl App {
     fn command_availability(&self, id: CommandId) -> Option<&'static str> {
         if self.project_first
             && self.project.open_project().is_none()
-            && !matches!(id, CommandId::About | CommandId::OpenSetup(SetupSection::Project))
+            && !matches!(
+                id,
+                CommandId::About | CommandId::OpenSetup(SetupSection::Project)
+            )
         {
             return Some("Create or open a project first.");
         }
@@ -3624,7 +3627,10 @@ impl App {
                 id,
                 CommandId::SaveLayout | CommandId::ShowBusStatistics | CommandId::ShowAccessAudit
             )
-            && self.project_pages.as_ref().is_none_or(|pages| !pages.has_pages())
+            && self
+                .project_pages
+                .as_ref()
+                .is_none_or(|pages| !pages.has_pages())
         {
             return Some("Create a project page first.");
         }
@@ -5966,12 +5972,11 @@ mod tests {
         use canexus_project::WorkspaceCommand;
 
         let directory = tempfile::tempdir().unwrap();
-        let (pages, layout, views) =
-            project_pages::ProjectPages::open(
-                Some(project_pages::sample_project_workspace().unwrap()),
-                directory.path().to_path_buf(),
-            )
-            .unwrap();
+        let (pages, layout, views) = project_pages::ProjectPages::open(
+            Some(project_pages::sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let first = views.extras[0].0;
         let second = views.extras[1].0;
         let mut app = App::new(false, None);
