@@ -1094,7 +1094,9 @@ impl AppService {
         if client.origin == Origin::Plugin
             && matches!(
                 permission,
-                Permission::StartCapture(_) | Permission::StartPhysical(_) | Permission::StopCapture
+                Permission::StartCapture(_)
+                    | Permission::StartPhysical(_)
+                    | Permission::StopCapture
             )
         {
             return Err(ErrorKind::PermissionDenied.into());
