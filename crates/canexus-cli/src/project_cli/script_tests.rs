@@ -18,8 +18,8 @@ use canexus_core::{
     ingest::{BatchBudget, IngestConfig},
     project_path::ProjectPathContext,
     script_engine::{
-        test_runner::{TestLimits, TestSelection}, LaunchApproval, OutputStream, ScriptEngine, ScriptState,
-        TestLaunch,
+        test_runner::{TestLimits, TestSelection},
+        LaunchApproval, OutputStream, ScriptEngine, ScriptState, TestLaunch,
     },
     script_ipc::{ScriptAccess, ScriptCanChannel},
     session::{
@@ -92,7 +92,9 @@ impl Options {
                 "--virtual-can" => virtual_can = true,
                 "--discover" => discover = true,
                 "--case" => {
-                    let name = flags.next().and_then(|value| value.to_str())
+                    let name = flags
+                        .next()
+                        .and_then(|value| value.to_str())
                         .ok_or("--case requires a test name")?;
                     cases.push(name.to_owned());
                     if cases.len() > 128 {
@@ -129,7 +131,9 @@ impl Options {
         }
         let selection = if discover {
             if !cases.is_empty() || virtual_can || !matches!(format, Format::Json) {
-                return Err("--discover is JSON-only and cannot select cases or virtual hardware".into());
+                return Err(
+                    "--discover is JSON-only and cannot select cases or virtual hardware".into(),
+                );
             }
             TestSelection::Discover
         } else {

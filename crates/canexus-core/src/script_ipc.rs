@@ -83,7 +83,10 @@ impl Binding {
         }
         validate_channels(&access.can_channels)?;
         let mut service = access.service.lock().map_err(|_| ErrorKind::Unavailable)?;
-        if access.session.is_some_and(|session| service.capture(session).is_none()) {
+        if access
+            .session
+            .is_some_and(|session| service.capture(session).is_none())
+        {
             return Err(ErrorKind::StaleHandle);
         }
         let client = service
@@ -205,7 +208,10 @@ impl Binding {
         {
             return Some(ScriptStopReason::ProjectOrClientEnded);
         }
-        if self.session.is_some_and(|session| service.capture(session).is_none()) {
+        if self
+            .session
+            .is_some_and(|session| service.capture(session).is_none())
+        {
             return Some(ScriptStopReason::SessionEnded);
         }
         None

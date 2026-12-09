@@ -52,9 +52,10 @@ impl TestSelection {
             Self::Only(names) => {
                 !names.is_empty()
                     && names.len() <= MAX_TEST_CASES
-                    && names.iter().enumerate().all(|(index, name)| {
-                        valid_name(name) && !names[..index].contains(name)
-                    })
+                    && names
+                        .iter()
+                        .enumerate()
+                        .all(|(index, name)| valid_name(name) && !names[..index].contains(name))
             }
             _ => true,
         }
@@ -490,7 +491,11 @@ mod tests {
 
     #[test]
     fn report_state_machine_and_junit() {
-        let mut run = TestRun::new("tests/a&b.py".into(), TestLimits::default(), TestSelection::All);
+        let mut run = TestRun::new(
+            "tests/a&b.py".into(),
+            TestLimits::default(),
+            TestSelection::All,
+        );
         assert_eq!(
             run.request("test_finish", json!({})),
             Err("invalid_test_state")
@@ -546,8 +551,12 @@ mod tests {
             TestLimits::default(),
             TestSelection::Discover,
         );
-        run.request("test_register", json!({"name":"test_a","line":1})).unwrap();
-        assert_eq!(run.request("test_ready", json!({})), Err("invalid_test_state"));
+        run.request("test_register", json!({"name":"test_a","line":1}))
+            .unwrap();
+        assert_eq!(
+            run.request("test_ready", json!({})),
+            Err("invalid_test_state")
+        );
         run.request("test_discovered", json!({})).unwrap();
         assert_eq!(run.snapshot().exit_code(), None);
         run.process_exit(true);

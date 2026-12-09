@@ -153,18 +153,31 @@ def test_two(): Path("two").touch()
     )
     .unwrap();
     let output = fixture.run("selection.py", &["--discover"]);
-    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let json = String::from_utf8(output.stdout).unwrap();
     assert!(json.contains("\"phase\":\"discovered\""), "{json}");
     assert!(json.contains("\"name\":\"test_one\""), "{json}");
     assert!(json.contains("\"name\":\"test_two\""), "{json}");
     assert!(!fixture.0.join("imported").exists());
 
-    let output = fixture.run("selection.py", &["--trust-script", "--case", "test_missing"]);
+    let output = fixture.run(
+        "selection.py",
+        &["--trust-script", "--case", "test_missing"],
+    );
     assert_eq!(output.status.code(), Some(2));
     assert!(!fixture.0.join("imported").exists());
     let output = fixture.run("selection.py", &["--trust-script", "--case", "test_two"]);
-    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let json = String::from_utf8(output.stdout).unwrap();
     assert!(json.contains("\"name\":\"test_two\""), "{json}");
     assert!(!json.contains("\"name\":\"test_one\""), "{json}");

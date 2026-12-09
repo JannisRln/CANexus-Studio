@@ -231,7 +231,10 @@ impl ScriptWorker {
                     let (phase, detail) = if state == ScriptState::TimedOut {
                         (TestPhase::TimedOut, "test deadline exceeded")
                     } else {
-                        (TestPhase::Cancelled, reason.unwrap_or(ScriptStopReason::Owner).detail())
+                        (
+                            TestPhase::Cancelled,
+                            reason.unwrap_or(ScriptStopReason::Owner).detail(),
+                        )
                     };
                     tests.interrupt(phase, detail);
                 }
@@ -391,7 +394,11 @@ impl ScriptEngine {
             LaunchMode::Plain => (None, None),
             LaunchMode::Managed(access) => (Some(access), None),
             LaunchMode::Tests(launch) => {
-                let TestLaunch { access, limits, selection } = launch;
+                let TestLaunch {
+                    access,
+                    limits,
+                    selection,
+                } = launch;
                 if !selection.valid() {
                     return Err(ScriptError::InvalidTestSelection);
                 }
@@ -1578,7 +1585,10 @@ def test_unselected():
                     assert!(report.discovery_only);
                     assert_eq!(report.exit_code(), Some(0));
                     assert_eq!(report.cases.len(), 3);
-                    assert!(report.cases.iter().all(|case| case.outcome == TestOutcome::Pending));
+                    assert!(report
+                        .cases
+                        .iter()
+                        .all(|case| case.outcome == TestOutcome::Pending));
                     assert!(report.junit_xml().is_none());
                     assert!(!fixture.0.join("imported").exists());
                 }
@@ -1615,7 +1625,11 @@ def test_unselected():
             let project = host.open_project(&[SourceId::new(1)]).unwrap();
             let other = host.open_project(&[SourceId::new(2)]).unwrap();
             let owner = host
-                .connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60))
+                .connect(
+                    project,
+                    Origin::Gui,
+                    Instant::now() + Duration::from_secs(60),
+                )
                 .unwrap();
             host.grant(
                 owner,
@@ -1658,7 +1672,10 @@ def test_unselected():
         let states = engine.poll_all();
         assert_eq!(states[0].1.as_ref().unwrap(), &ScriptState::Cancelled);
         assert_eq!(states[1].1.as_ref().unwrap(), &ScriptState::Running);
-        assert_eq!(engine.stop_reason(1).unwrap(), Some(ScriptStopReason::SessionEnded));
+        assert_eq!(
+            engine.stop_reason(1).unwrap(),
+            Some(ScriptStopReason::SessionEnded)
+        );
         let mut stale = test_access(&service, project);
         stale.session = Some(session);
         assert!(matches!(
@@ -1692,6 +1709,9 @@ def test_unselected():
             )
             .unwrap();
         wait_until(|| engine.poll(3).unwrap() == ScriptState::Cancelled);
-        assert_eq!(engine.stop_reason(3).unwrap(), Some(ScriptStopReason::LeaseExpired));
+        assert_eq!(
+            engine.stop_reason(3).unwrap(),
+            Some(ScriptStopReason::LeaseExpired)
+        );
     }
 }
