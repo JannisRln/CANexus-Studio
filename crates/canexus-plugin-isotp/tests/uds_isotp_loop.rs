@@ -1,14 +1,17 @@
-//! Client <-> virtual server over the active ISO-TP state machines.
+//! Client <-> virtual server through the registered ISO-TP transport.
 
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 
-use canexus_core::can::isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
-use canexus_core::can::isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
-use canexus_core::can::isotp::{decode, Addressing, Pci, SeparationTime};
 use canexus_core::can::{CanFrameFlags, CanId};
 use canexus_core::uds::{
     Authorization, Client, ClientConfig, DidAccess, DidEntry, DtcRecord, Nrc, ReadDtc, Request,
     Response, ServerConfig, SessionType, UdsError, VirtualServer,
+};
+use canexus_plugin_isotp::{
+    receive::RxConfig,
+    transmit::{Padding, TxConfig, TxLink},
+    virtual_link::{Event, Link},
+    Addressing, SeparationTime,
 };
 
 const TESTER: u16 = 0x7e0;
@@ -33,11 +36,9 @@ fn link(value: u16) -> TxLink {
     .unwrap()
 }
 
-/// Moves one message through a virtual bus between ISO-TP sender and receiver.
-/// Every frame costs 1 ms. Returns the received bytes and the end time.
-fn transfer(from: u16, to: u16, message: &[u8], mut now: Duration) -> (Vec<u8>, Duration) {
-    let mut sender = Sender::new(
-        TxConfig {
+fn transport(from: u16, to: u16) -> Link {
+    Link {
+        tx: TxConfig {
             link: link(from),
             flow_id: id(to),
             flow_addressing: Addressing::Normal,
@@ -46,13 +47,7 @@ fn transfer(from: u16, to: u16, message: &[u8], mut now: Duration) -> (Vec<u8>, 
             confirmation_timeout: ms(50),
             max_wait_frames: 2,
         },
-        message,
-        now,
-    )
-    .unwrap();
-    let mut buffer = vec![0u8; 4095];
-    let mut receiver = ActiveReceiver::new(
-        RxConfig {
+        rx: RxConfig {
             data_id: id(from),
             data_addressing: Addressing::Normal,
             flow_link: link(to),
@@ -61,25 +56,17 @@ fn transfer(from: u16, to: u16, message: &[u8], mut now: Duration) -> (Vec<u8>, 
             flow_timeout: ms(100),
             consecutive_timeout: ms(100),
         },
-        &mut buffer,
-        now,
-    )
-    .unwrap();
-    for _ in 0..10_000 {
-        now += ms(1);
-        if let Poll::Frame { index, frame } = sender.poll(now).unwrap() {
-            let event = receiver.on_frame(&frame, now).unwrap();
-            sender.confirm_sent(index, now).unwrap();
-            if let RxEvent::Complete(data) = event {
-                return (data.to_vec(), now);
-            }
-        }
-        if let FlowPoll::Frame { index, frame } = receiver.poll_flow(now).unwrap() {
-            receiver.confirm_flow(index, now).unwrap();
-            assert!(sender.on_flow_control(&frame, now).unwrap());
-        }
+        receive_capacity: 4095,
+        step: ms(1),
+        max_steps: 10_000,
     }
-    panic!("transfer did not finish");
+}
+
+/// Moves one message through the registered virtual ISO-TP transport.
+fn transfer(from: u16, to: u16, message: &[u8], now: Duration) -> (Vec<u8>, Duration) {
+    transport(from, to)
+        .transfer(message, now, |_| Ok::<_, Infallible>(()))
+        .unwrap()
 }
 
 struct Bench {
@@ -198,65 +185,21 @@ fn segmented_response_start_allows_completion_after_p2() {
     let response = bench.server.handle(&request).remove(0);
     assert!(response.len() > 7);
 
-    let mut sender = Sender::new(
-        TxConfig {
-            link: link(ECU),
-            flow_id: id(TESTER),
-            flow_addressing: Addressing::Normal,
-            max_payload: 4095,
-            flow_timeout: ms(100),
-            confirmation_timeout: ms(50),
-            max_wait_frames: 2,
-        },
-        &response,
-        bench.now,
-    )
-    .unwrap();
-    let mut buffer = vec![0u8; 4095];
-    let mut receiver = ActiveReceiver::new(
-        RxConfig {
-            data_id: id(ECU),
-            data_addressing: Addressing::Normal,
-            flow_link: link(TESTER),
-            block_size: 4,
-            separation_time: SeparationTime::Milliseconds(0),
-            flow_timeout: ms(100),
-            consecutive_timeout: ms(100),
-        },
-        &mut buffer,
-        bench.now,
-    )
-    .unwrap();
     let mut saw_first = false;
-    let mut completed = None;
-    for _ in 0..10_000 {
-        bench.now += ms(1);
-        if let Poll::Frame { index, frame } = sender.poll(bench.now).unwrap() {
-            let event = receiver.on_frame(&frame, bench.now).unwrap();
-            sender.confirm_sent(index, bench.now).unwrap();
-            if matches!(event, RxEvent::InProgress(_)) && !saw_first {
-                if let Pci::First { data, .. } = decode(&frame, Addressing::Normal).unwrap() {
-                    assert!(bench.now < request_end + ms(5));
-                    assert!(bench
-                        .client
-                        .on_response_start(data, bench.now, ms(100))
-                        .unwrap());
-                    saw_first = true;
-                }
+    let (complete, end) = transport(ECU, TESTER)
+        .transfer(&response, bench.now, |event| {
+            if let Event::FirstFrame { data, at } = event {
+                assert!(!saw_first, "duplicate first-frame notification");
+                assert!(at < request_end + ms(5));
+                assert!(bench.client.on_response_start(data, at, ms(100))?);
+                saw_first = true;
             }
-            if let RxEvent::Complete(data) = event {
-                completed = Some(data.to_vec());
-                break;
-            }
-        }
-        if let FlowPoll::Frame { index, frame } = receiver.poll_flow(bench.now).unwrap() {
-            receiver.confirm_flow(index, bench.now).unwrap();
-            assert!(sender.on_flow_control(&frame, bench.now).unwrap());
-        }
-    }
+            Ok::<_, UdsError>(())
+        })
+        .unwrap();
+    bench.now = end;
     assert!(saw_first, "ISO-TP First Frame was not observed");
     assert!(bench.now > request_end + ms(5), "response did not cross P2");
-    let complete = completed.expect("segmented response completes");
     let done = bench
         .client
         .on_message(&complete, bench.now)

@@ -1,15 +1,15 @@
 use std::time::Duration;
 
-use canexus_core::can::isotp::receive::{
+use canexus_core::can::{CanFrame, CanFrameFlags, CanId};
+use canexus_plugin_isotp::receive::{
     ActiveReceiver, FlowPoll, RxConfig, RxError, RxEvent, RxStatus,
 };
-use canexus_core::can::isotp::transmit::{
+use canexus_plugin_isotp::transmit::{
     EncodeError, Padding, Poll, Sender, Status, TxConfig, TxLink,
 };
-use canexus_core::can::isotp::{
+use canexus_plugin_isotp::{
     decode, Addressing, FlowControl, FlowStatus, Pci, Progress, ReceiveError, SeparationTime,
 };
-use canexus_core::can::{CanFrame, CanFrameFlags, CanId};
 
 fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
@@ -236,7 +236,7 @@ fn sequence_restart_format_and_malformed_input_fail_closed() {
         (
             frame(&[0x21]),
             RxError::Receive(ReceiveError::Frame(
-                canexus_core::can::isotp::ParseError::Truncated,
+                canexus_plugin_isotp::ParseError::Truncated,
             )),
         ),
     ] {
