@@ -512,6 +512,7 @@ struct Panels<'a> {
     snapshot: &'a Snapshot,
     raw_snapshot: &'a Snapshot,
     project_bindings: Option<&'a mut [project_pages::Binding]>,
+    plugins: &'a mut plugin_ui::PluginUi,
     project_page: Option<&'a str>,
     maximized_panel: Option<Panel>,
     widget_chrome_action: &'a mut Option<project_pages::WidgetChromeAction>,
@@ -708,6 +709,7 @@ impl DockContent<Panel> for Panels<'_> {
                             self.canopen_live,
                             self.canopen_capture_active,
                             self.project,
+                            self.plugins,
                         )
                     });
                 } else {
@@ -4906,9 +4908,17 @@ impl eframe::App for App {
                 }
             }
         });
+        if let Some(pages) = &self.project_pages {
+            if pages.has_pages() && !self.project.workspace_busy() {
+                self.plugins.prune_docked(pages.model());
+            }
+        }
+        let native_widgets = self.plugins.widget_types();
         let page_command = self.project_pages.as_mut().and_then(|pages| {
-            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| pages.controls(ui))
-                .inner
+            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| {
+                pages.controls(ui, &native_widgets)
+            })
+            .inner
         });
         if self.workspace_panels_open && self.project.open_project().is_none() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -5137,6 +5147,7 @@ impl eframe::App for App {
             snapshot: shown,
             extra_traces: &mut self.extra_traces,
             raw_snapshot: &raw_snapshot,
+            plugins: &mut self.plugins,
             project: &self.project,
             project_bindings: self
                 .project_pages

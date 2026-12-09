@@ -22,6 +22,7 @@ use crate::{
     capture::Snapshot,
     panel_label,
     plot::PlotPreferences,
+    plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
     trace_controls::TracePreferences,
     trace_projection::TraceMode,
     workspace_layout::{self, TraceColumns},
@@ -144,6 +145,7 @@ enum View {
     Stateless,
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
+    Native(NativeWidget),
     Unavailable(String),
 }
 
@@ -171,12 +173,14 @@ impl Binding {
         canopen: &crate::canopen_live::Snapshot,
         active: bool,
         project: &crate::project_ui::ProjectUi,
+        plugins: &mut PluginUi,
     ) {
         match &mut self.view {
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
             }
             View::Xcp(view) => view.show(ui, snapshot, project),
+            View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {
                 ui.heading(&self.instance.title);
                 ui.label(reason.as_str());
@@ -289,6 +293,14 @@ fn read_view(
     }
     let config = &instance.configuration;
     match instance.kind.as_str() {
+        NATIVE_WIDGET_KIND => {
+            let binding: NativeWidget =
+                serde_json::from_str(config).map_err(|error| error.to_string())?;
+            if !binding.valid() {
+                return Err("Invalid native plugin widget reference".into());
+            }
+            Ok(View::Native(binding))
+        }
         "builtin.trace" => {
             let mut value: TraceView = decode(config)?;
             for group in &mut value.preferences.groups.groups {
@@ -360,6 +372,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
+        View::Native(value) => encode(value),
         View::Stateless | View::Unavailable(_) => Ok(String::new()),
     }
 }
@@ -415,6 +428,7 @@ fn projected_binding(
         View::Unavailable(_)
         | View::Monitor(_)
         | View::Xcp(_)
+        | View::Native(_)
         | View::Trace(_)
         | View::Plot(_)
         | View::Numeric(_) => slots.panel(&instance.id)?,
@@ -1198,7 +1212,11 @@ impl ProjectPages {
     }
 
     /// The caller commits the live dock arrangement before applying a command.
-    pub(crate) fn controls(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
+    pub(crate) fn controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        native: &[NativeWidgetType],
+    ) -> Option<WorkspaceCommand> {
         let mut command = None;
         // Page tabs use a single scrolling row so many pages do not consume
         // the engineering work area. Management remains outside the scroll.
@@ -1394,6 +1412,50 @@ impl ProjectPages {
                                 title: label.into(),
                                 configuration_version: 1,
                                 configuration: String::new(),
+                            },
+                        });
+                        self.catalog_query.clear();
+                        ui.close();
+                    }
+                }
+                for widget in native {
+                    if !catalog_matches(&widget.binding.plugin, &widget.title, &self.catalog_query)
+                    {
+                        continue;
+                    }
+                    matches += 1;
+                    if ui
+                        .add_enabled(
+                            total < MAX_WORKSPACE_WIDGETS,
+                            egui::Button::new(&widget.title),
+                        )
+                        .on_hover_text(&widget.binding.plugin)
+                        .clicked()
+                    {
+                        let id = match fresh_id() {
+                            Ok(id) => id,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
+                        let configuration = match encode(&widget.binding) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                ui.label(error);
+                                return;
+                            }
+                        };
+                        let page = active_page(&self.model);
+                        command = Some(WorkspaceCommand::AddWidget {
+                            page: page.id.clone(),
+                            tabs: target_tabs(page),
+                            widget: WidgetInstance {
+                                id,
+                                kind: NATIVE_WIDGET_KIND.into(),
+                                title: widget.title.clone(),
+                                configuration_version: 1,
+                                configuration,
                             },
                         });
                         self.catalog_query.clear();
@@ -1789,7 +1851,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = context.run_ui(input, |ui| {
-                assert!(pages.controls(ui).is_none());
+                assert!(pages.controls(ui, &[]).is_none());
             });
             output.textures_delta.clear();
             assert_eq!(pages.model(), &original);
@@ -2089,6 +2151,68 @@ mod tests {
         assert!(widgets[0].configuration.contains("2500"));
         assert!(widgets[1].configuration.is_empty());
         assert_eq!(widgets[2], unknown);
+    }
+
+    #[test]
+    fn native_widget_keeps_provider_and_identity_across_float_and_page_move() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = NativeWidget {
+            plugin: "example.echo".into(),
+            panel: "counter".into(),
+            state_version: 1,
+        };
+        let mut instance = widget("native-widget", NATIVE_WIDGET_KIND, "Native counter");
+        instance.configuration = encode(&provider).unwrap();
+        let trace = widget("trace-widget", "builtin.trace", "Trace");
+        let model = WorkspaceDefinition::new(
+            "first".into(),
+            vec![
+                tab_page("first", "First", vec![instance.clone(), trace.clone()]),
+                empty_page("second", "Second"),
+            ],
+        )
+        .unwrap();
+        let (mut pages, mut layout, views) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        let key = pages.bindings[0].panel;
+        assert!(matches!(&pages.bindings[0].view, View::Native(value) if value == &provider));
+        layout
+            .apply_with_permissions(
+                craft_ui::docking::Action::Float {
+                    panel: key,
+                    rect: [48.0, 64.0, 640.0, 420.0],
+                },
+                crate::panel_permissions,
+            )
+            .unwrap();
+        pages.capture(&layout, &views).unwrap();
+        assert_eq!(
+            pages.model().pages()[0].widgets,
+            vec![instance.clone(), trace]
+        );
+        assert_eq!(pages.model().pages()[0].floating_groups.len(), 1);
+        pages
+            .apply(WorkspaceCommand::MoveWidget {
+                widget: instance.id.clone(),
+                page: "second".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        let (layout, views) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "second".into(),
+            })
+            .unwrap();
+        assert_eq!(pages.bindings[0].panel, key);
+        pages.capture(&layout, &views).unwrap();
+        assert_eq!(pages.model().pages()[1].widgets, vec![instance.clone()]);
+
+        // No plugin is activated by opening/restoring a portable page.
+        let (restored, _, _) =
+            ProjectPages::open(Some(pages.model().clone()), directory.path().to_path_buf())
+                .unwrap();
+        assert!(matches!(&restored.bindings[0].view, View::Native(value) if value == &provider));
+        assert_eq!(restored.model().pages()[1].widgets, vec![instance]);
     }
 
     #[test]
