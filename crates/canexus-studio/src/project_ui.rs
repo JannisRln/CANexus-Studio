@@ -1402,6 +1402,49 @@ mod tests {
     }
 
     #[test]
+    fn measurement_configuration_views_share_the_draft_without_implicit_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let mut project = ProjectUi::with_store_path(Some(local.path().join("map.toml")));
+        let mut signals = SignalWorkspace::new();
+        open(&mut project, &mut signals, &file);
+        let before = fs::read_to_string(&file).unwrap();
+        project.channel_draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        let draft = project.channel_draft.clone();
+        let context = egui::Context::default();
+        for locked in [false, true, false] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let _output = context.run_ui(input, |ui| {
+                ui.push_id("first-view", |ui| {
+                    project.measurement_configuration(ui, &[], locked);
+                });
+                ui.push_id("second-view", |ui| {
+                    project.measurement_configuration(ui, &[], locked);
+                });
+            });
+            assert_eq!(project.channel_draft, draft);
+            assert!(project.channel_draft_dirty());
+            assert!(project.channel_save.is_none());
+            assert!(project.hardware_setup().is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn invalid_channel_draft_is_rejected_before_starting_save_worker() {
         let dir = tempfile::tempdir().unwrap();
         let local = tempfile::tempdir().unwrap();

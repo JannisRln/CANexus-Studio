@@ -372,7 +372,9 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         }
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
-        View::Stateless | View::MeasurementConfiguration | View::Unavailable(_) => Ok(String::new()),
+        View::Stateless | View::MeasurementConfiguration | View::Unavailable(_) => {
+            Ok(String::new())
+        }
     }
 }
 
@@ -1793,6 +1795,77 @@ mod tests {
         let mut unsupported = second;
         unsupported.configuration = "{}".into();
         assert!(read_view(&unsupported, directory.path(), None).is_err());
+    }
+
+    #[test]
+    fn measurement_configuration_moves_duplicates_closes_and_restores() {
+        let directory = tempfile::tempdir().unwrap();
+        let kind = "builtin.measurement_configuration";
+        let (mut pages, _, _) =
+            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "setup".into(),
+                name: "Setup".into(),
+            })
+            .unwrap();
+        pages
+            .apply(WorkspaceCommand::AddWidget {
+                page: "setup".into(),
+                tabs: "root".into(),
+                widget: widget("config", kind, "Measurement Configuration"),
+            })
+            .unwrap();
+        let panel = pages.bindings[0].panel();
+        pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "analysis".into(),
+                name: "Analysis".into(),
+            })
+            .unwrap();
+        let (layout, _) = pages
+            .apply(WorkspaceCommand::MoveWidget {
+                widget: "config".into(),
+                page: "analysis".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        assert!(layout.contains(&panel));
+        let (layout, views) = pages
+            .apply(WorkspaceCommand::DuplicateWidget {
+                widget: "config".into(),
+                new_id: "config-copy".into(),
+                title: "Configuration copy".into(),
+                page: "analysis".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        assert_eq!(pages.bindings.len(), 2);
+        let copy = pages.bindings[1].panel();
+        assert_ne!(panel, copy);
+        assert!(layout.contains(&copy));
+        pages.capture(&layout, &views).unwrap();
+        let saved = pages.model().clone();
+        assert!(saved
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .all(|widget| widget.configuration.is_empty()));
+        pages
+            .apply(WorkspaceCommand::RemoveWidget {
+                widget: "config".into(),
+            })
+            .unwrap();
+        assert!(!pages.contains_dynamic_panel(panel));
+        assert!(pages.contains_dynamic_panel(copy));
+
+        let (restored, layout, _) =
+            ProjectPages::open(Some(saved.clone()), directory.path().to_path_buf()).unwrap();
+        assert_eq!(restored.model(), &saved);
+        assert_eq!(restored.bindings.len(), 2);
+        assert!(restored.bindings.iter().all(|binding| {
+            binding.is_measurement_configuration() && layout.contains(&binding.panel())
+        }));
     }
 
     #[test]

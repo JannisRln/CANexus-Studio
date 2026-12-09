@@ -10,7 +10,7 @@ Owner clarification 2026-12-09; [ADR-013](../requirements/28-adr-013-project-pag
 
 ## Evidence and remaining gates
 
-- Projection regression tests cover distinct slots, stable keys, duplicate capacity and rejecting unsupported per-instance configuration.
+- Regression tests cover distinct slots, stable keys, duplicate capacity, move/duplicate/close/restore and rejecting unsupported per-instance configuration. Two headless egui views render the same dirty draft with and without the measurement lock, asserting no implicit project writes or save worker.
 - Existing ProjectUi tests cover draft validation and explicit saves. Native interaction for two visible instances, dirty-draft retention across move/close, live lockout, layout reopen and Windows/Linux acceptance remains required.
 - Local checkout and Rust tooling unavailable; exact-head CI and native validation required before integration. No requirement or task status promoted.
 - Coordinate shared main.rs/project_pages.rs/project_ui.rs changes with integration PR #344 and retest the combined code before merging.
