@@ -776,10 +776,7 @@ fn latest_pdo_rejects_custom_routes_and_malformed_payload() {
     let mapping = Mapping::compile(route, 1, &dictionary(), &[word(COUNTER, 32)]).unwrap();
     let mut activity = PdoActivity::default();
     assert!(activity.decode_latest(&mapping).unwrap().is_none());
-    activity.observe(
-        &observed(route, frame(route.id, &[1])),
-        Duration::ZERO,
-    );
+    activity.observe(&observed(route, frame(route.id, &[1])), Duration::ZERO);
     assert!(matches!(
         activity.decode_latest(&mapping),
         Err(LatestError::Decode(DecodeError::Length { .. }))

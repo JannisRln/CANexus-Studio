@@ -72,7 +72,11 @@ impl View {
             ui.label("Import a description bound to an explicit Node ID.");
             return;
         };
-        ui.label(format!("Description: {} · node {}", loaded.path.display(), node.get()));
+        ui.label(format!(
+            "Description: {} · node {}",
+            loaded.path.display(),
+            node.get()
+        ));
         if snapshot.source().is_none() {
             self.invalidate();
             ui.label("No capture available.");
@@ -139,31 +143,39 @@ impl View {
                     decoded.evidence.direction,
                     decoded.revision
                 ));
-                ui.label(format!("Original timestamp: {:?}", decoded.evidence.timestamp));
-                egui::Grid::new("live-pdo-values").striped(true).show(ui, |ui| {
-                    for heading in ["Slot", "Object", "Name", "Value"] {
-                        ui.strong(heading);
-                    }
-                    ui.end_row();
-                    for sample in decoded.samples() {
-                        ui.label(sample.slot.to_string());
-                        ui.monospace(address_text(sample.entry.address));
-                        ui.label(
-                            loaded
-                                .description
-                                .object(sample.entry.address)
-                                .map_or("", |object| object.name.as_str()),
-                        );
-                        ui.monospace(value_text(sample.value));
+                ui.label(format!(
+                    "Original timestamp: {:?}",
+                    decoded.evidence.timestamp
+                ));
+                egui::Grid::new("live-pdo-values")
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for heading in ["Slot", "Object", "Name", "Value"] {
+                            ui.strong(heading);
+                        }
                         ui.end_row();
-                    }
-                });
+                        for sample in decoded.samples() {
+                            ui.label(sample.slot.to_string());
+                            ui.monospace(address_text(sample.entry.address));
+                            ui.label(
+                                loaded
+                                    .description
+                                    .object(sample.entry.address)
+                                    .map_or("", |object| object.name.as_str()),
+                            );
+                            ui.monospace(value_text(sample.value));
+                            ui.end_row();
+                        }
+                    });
             }
             Ok(None) => {
                 ui.label("No matching PDO frame retained for this route.");
             }
             Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("PDO decode: {error:?}"));
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("PDO decode: {error:?}"),
+                );
             }
         }
     }

@@ -516,11 +516,13 @@ pub(crate) fn show(ui: &mut egui::Ui, snapshot: &Snapshot, active: bool, timeout
     let timeout = Duration::from_millis(u64::from(*timeout_ms));
     // Scope transient filter state to the actual widget's UI identity.
     let filter_id = ui.make_persistent_id("canopen-monitor-filters");
-    let mut filter = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<MonitorFilter>(filter_id).unwrap_or_default());
+    let mut filter = ui.ctx().data_mut(|data| {
+        data.get_temp::<MonitorFilter>(filter_id)
+            .unwrap_or_default()
+    });
     filter.show(ui);
-    ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter));
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(filter_id, filter));
     if snapshot.channels.is_empty() {
         ui.label("Start a Vector hardware capture to monitor its selected logical channels.");
         return;
