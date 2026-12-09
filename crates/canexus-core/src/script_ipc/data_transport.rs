@@ -84,6 +84,10 @@ impl DataTransport {
                     if !peer.ip().is_loopback() {
                         continue;
                     }
+                    // Windows accepted sockets inherit the listener's
+                    // nonblocking mode; Unix does not promise that behavior.
+                    // Normalize before the deadline-bounded handshake.
+                    socket.set_nonblocking(false)?;
                     let mut received = [0; TOKEN_BYTES + 1];
                     // Even a peer sending one byte at a time cannot extend
                     // the total handshake deadline.
