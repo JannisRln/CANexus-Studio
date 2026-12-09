@@ -41,6 +41,7 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
+mod toolbar_icons;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_controls;
@@ -76,7 +77,7 @@ use craft_ui::{
     },
     layout::{SplitAxis, SplitSize},
 };
-use design_system::{configure_theme, toolbar_icon, ToolbarIcon};
+use design_system::configure_theme;
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
@@ -86,6 +87,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use toolbar_icons::{toolbar_icon, ToolbarIcon};
 use trace_controls::{Column, ModeControls, TraceControls};
 use trace_format::{NumberBase, TimeMode, ViewContext};
 use trace_projection::{project_rows, same_identity, TraceMode, TraceRow};
@@ -837,14 +839,14 @@ impl Panels<'_> {
         let last = snapshot.rows.last().map(|event| event.id.sequence);
         let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
         if toolbar_icon(
-                ui,
-                ToolbarIcon::Older,
-                "Older page",
-                "Older page — show the preceding retained events.",
-                None,
-                !frozen && !pending && older.is_some(),
-            )
-            .clicked()
+            ui,
+            ToolbarIcon::Older,
+            "Older page",
+            "Older page — show the preceding retained events.",
+            None,
+            !frozen && !pending && older.is_some(),
+        )
+        .clicked()
         {
             trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
             trace.controls.get_mut(trace.mode).follow = false;
@@ -853,14 +855,14 @@ impl Panels<'_> {
             .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
             .and_then(|last| last.checked_add(1));
         if toolbar_icon(
-                ui,
-                ToolbarIcon::Newer,
-                "Newer page",
-                "Newer page — show the next retained events.",
-                None,
-                !frozen && !pending && newer.is_some(),
-            )
-            .clicked()
+            ui,
+            ToolbarIcon::Newer,
+            "Newer page",
+            "Newer page — show the next retained events.",
+            None,
+            !frozen && !pending && newer.is_some(),
+        )
+        .clicked()
         {
             trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
             trace.controls.get_mut(trace.mode).follow = false;
@@ -934,41 +936,41 @@ impl Panels<'_> {
     ) {
         let ready = state.searching.is_none() && !state.loading_page;
         if toolbar_icon(
-                ui,
-                ToolbarIcon::Older,
-                "Older page",
-                "Older page — preceding page of query results.",
-                None,
-                !frozen && ready && state.page > 0,
-            )
-            .clicked()
+            ui,
+            ToolbarIcon::Older,
+            "Older page",
+            "Older page — preceding page of query results.",
+            None,
+            !frozen && ready && state.page > 0,
+        )
+        .clicked()
         {
             trace.query.go_page(-1);
             trace.controls.get_mut(trace.mode).follow = false;
         }
         if toolbar_icon(
-                ui,
-                ToolbarIcon::Newer,
-                "Newer page",
-                "Newer page — next page of query results.",
-                None,
-                !frozen && ready && state.page + 1 < state.pages,
-            )
-            .clicked()
+            ui,
+            ToolbarIcon::Newer,
+            "Newer page",
+            "Newer page — next page of query results.",
+            None,
+            !frozen && ready && state.page + 1 < state.pages,
+        )
+        .clicked()
         {
             trace.query.go_page(1);
             trace.controls.get_mut(trace.mode).follow = false;
         }
         let stale = state.newer_events > 0 || state.released > 0;
         if toolbar_icon(
-                ui,
-                ToolbarIcon::Refresh,
-                "Refresh search",
-                "Refresh search — update the whole-history query.",
-                None,
-                !frozen && ready && !state.auto_refresh && stale,
-            )
-            .clicked()
+            ui,
+            ToolbarIcon::Refresh,
+            "Refresh search",
+            "Refresh search — update the whole-history query.",
+            None,
+            !frozen && ready && !state.auto_refresh && stale,
+        )
+        .clicked()
         {
             trace.query.request_refresh();
         }
@@ -1065,8 +1067,7 @@ impl Panels<'_> {
             } else {
                 "Freeze view — capture and recording continue."
             };
-            if toolbar_icon(ui, icon, label, tooltip, Some(frozen), true).clicked()
-            {
+            if toolbar_icon(ui, icon, label, tooltip, Some(frozen), true).clicked() {
                 *freeze_toggle = Some(*panel);
             }
             let mode = trace.mode;
