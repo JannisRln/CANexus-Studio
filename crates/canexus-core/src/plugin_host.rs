@@ -366,6 +366,14 @@ pub struct ShutdownReport {
     pub failed: usize,
 }
 
+/// Failure to activate an ordered group. Rollback failures are retained
+/// separately from the original error; all newly opened handles are retired.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActivationError {
+    pub error: Error,
+    pub rollback: ShutdownReport,
+}
+
 type Factory<'project> = dyn Fn() -> Result<Box<dyn Runtime + 'project>, Fault> + Send + 'project;
 
 struct Registration<'project> {
@@ -698,6 +706,73 @@ impl<'project> Host<'project> {
         )
     }
 
+    /// Open an ordered group for one live measurement as a single transaction.
+    ///
+    /// The owner provides dependency order. Repeated requirements create
+    /// independent instances. No grants are issued and no handles are returned
+    /// until all factories and final generation checks succeed. On failure,
+    /// retire only this transaction's instances, in reverse creation order.
+    /// Must run on the owner worker, not a capture producer or GUI thread.
+    pub fn open_measurement_group(
+        &mut self,
+        service: &mut dyn ServiceAccess,
+        session: SessionHandle,
+        requirements: &[Requirement<'_>],
+        contract_version: u16,
+        lifetime: Duration,
+    ) -> Result<Vec<Handle>, ActivationError> {
+        let preflight = || -> Result<(), Error> {
+            check_contract(contract_version)?;
+            if session.project() != self.project {
+                return Err(Error::Service(ErrorKind::PermissionDenied));
+            }
+            if requirements.len() > self.limits.instances - self.instances.len() {
+                return Err(Error::InstanceLimit);
+            }
+            if lifetime.is_zero() || lifetime > MAX_CLIENT_LIFETIME {
+                return Err(Error::InvalidLifetime);
+            }
+            service
+                .validate_plugin_measurement(self.project, session)
+                .map_err(Error::Service)?;
+            for requirement in requirements {
+                self.resolve(*requirement)?;
+            }
+            Ok(())
+        };
+        preflight().map_err(|error| ActivationError {
+            error,
+            rollback: ShutdownReport::default(),
+        })?;
+
+        let mut handles = Vec::with_capacity(requirements.len());
+        let activation = (|| {
+            for requirement in requirements {
+                handles.push(self.open_measurement(
+                    service,
+                    session,
+                    *requirement,
+                    contract_version,
+                    lifetime,
+                )?);
+            }
+            // A later factory may have outlasted an earlier client's lease,
+            // or the owner may have retired the measurement during startup.
+            for handle in &handles {
+                let instance = self.instances.get(handle).ok_or(Error::StaleHandle)?;
+                validate_instance(service, self.project, instance).map_err(Error::Service)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = activation {
+            return Err(ActivationError {
+                error,
+                rollback: self.close_handles(service, handles),
+            });
+        }
+        Ok(handles)
+    }
+
     /// Retire exactly the stopped measurement, not offline instances or
     /// other concurrent sessions. Disconnect before invoking shutdown.
     pub fn retire_measurement(
@@ -736,9 +811,20 @@ impl<'project> Host<'project> {
         handles: Vec<Handle>,
     ) -> ShutdownReport {
         let mut report = ShutdownReport::default();
-        for handle in handles {
+        let mut retiring = Vec::with_capacity(handles.len());
+        // Remove every target and release its access and feeds before the
+        // first plugin callback. A slow shutdown cannot leave siblings live.
+        for handle in handles.into_iter().rev() {
+            if let Some(mut instance) = self.instances.remove(&handle) {
+                service.disconnect_plugin(instance.client);
+                drop(instance.lease);
+                instance.feeds.clear();
+                retiring.push((handle, instance.plugin_id, instance.runtime));
+            }
+        }
+        for (handle, plugin_id, runtime) in retiring {
             report.closed += 1;
-            if self.close(service, handle).is_err() {
+            if self.finish_close(handle, plugin_id, runtime).is_err() {
                 report.failed += 1;
             }
         }
@@ -901,10 +987,19 @@ impl<'project> Host<'project> {
         service.disconnect_plugin(instance.client);
         drop(instance.lease);
         instance.feeds.clear();
-        let result = instance.runtime.shutdown();
+        self.finish_close(handle, instance.plugin_id, instance.runtime)
+    }
+
+    fn finish_close(
+        &mut self,
+        handle: Handle,
+        plugin_id: &'project str,
+        mut runtime: Box<dyn Runtime + 'project>,
+    ) -> Result<(), Error> {
+        let result = runtime.shutdown();
         let entry = self
             .plugins
-            .get_mut(instance.plugin_id)
+            .get_mut(plugin_id)
             .ok_or(Error::MissingPlugin)?;
         entry.record(
             self.limits.diagnostics_per_plugin,
@@ -922,14 +1017,8 @@ impl<'project> Host<'project> {
     /// Closes all instances even if individual shutdown callbacks fail.
     /// Invoke before closing the project and disposing its borrowed resources.
     pub fn close_all(&mut self, service: &mut dyn ServiceAccess) -> ShutdownReport {
-        let mut report = ShutdownReport::default();
-        while let Some(&handle) = self.instances.keys().next() {
-            report.closed += 1;
-            if self.close(service, handle).is_err() {
-                report.failed += 1;
-            }
-        }
-        report
+        let handles = self.instances.keys().copied().collect();
+        self.close_handles(service, handles)
     }
 }
 
