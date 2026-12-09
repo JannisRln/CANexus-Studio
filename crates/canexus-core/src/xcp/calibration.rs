@@ -116,6 +116,7 @@ pub enum Event<'a> {
     Read(Observation),
     WritePrepared,
     Written,
+    Daq(super::daq::Reply),
     Rejected {
         command: CommandKind,
         code: u8,
@@ -343,6 +344,18 @@ impl<'a> CalibrationSession<'a> {
         self.authorize(context)?;
         self.ensure_no_identity()?;
         Ok(self.session.get_status()?)
+    }
+
+    /// DAQ uses the same exclusive endpoint, arm context and single CTO slot
+    /// as calibration. The host must authorize the actual dispatch as well.
+    pub fn daq_control(
+        &mut self,
+        control: super::daq::Control,
+        context: TxContext,
+    ) -> Result<Command, Error> {
+        self.authorize(context)?;
+        self.ensure_no_identity()?;
+        Ok(self.session.daq_control(control)?)
     }
 
     fn target(&self, symbol: &SymbolRef, write: bool) -> Result<Target, Error> {
@@ -582,6 +595,7 @@ impl<'a> CalibrationSession<'a> {
             }
             Response::WritePrepared => Event::WritePrepared,
             Response::Written => Event::Written,
+            Response::Daq(reply) => Event::Daq(reply),
             Response::Rejected { command, code } => {
                 self.read_plan = None;
                 if matches!(command, CommandKind::GetId | CommandKind::IdentityUpload) {
