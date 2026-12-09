@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use canexus_core::can::isotp::transmit::{
+use canexus_core::can::{CanFrame, CanFrameFlags, CanId};
+use canexus_plugin_isotp::transmit::{
     EncodeError, Padding, Poll, Sender, Status, TxConfig, TxError, TxLink,
 };
-use canexus_core::can::isotp::{
+use canexus_plugin_isotp::{
     decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Receiver, SeparationTime,
 };
-use canexus_core::can::{CanFrame, CanFrameFlags, CanId};
 
 fn tx_id() -> CanId {
     CanId::standard(0x700).unwrap()

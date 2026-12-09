@@ -1,8 +1,8 @@
-use canexus_core::can::isotp::{
+use canexus_core::can::{payload_len_from_dlc, CanFrame, CanFrameFlags, CanId};
+use canexus_plugin_isotp::{
     decode, Addressing, FlowControl, FlowStatus, Outcome, ParseError, Pci, Progress, ReceiveError,
     Receiver, SeparationTime,
 };
-use canexus_core::can::{payload_len_from_dlc, CanFrame, CanFrameFlags, CanId};
 
 fn id() -> CanId {
     CanId::standard(0x700).unwrap()

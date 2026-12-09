@@ -19,6 +19,9 @@ pub mod can_host;
 /// Predefined DAQ control and typed CAN DTO measurement decoding.
 pub mod daq;
 
+/// Bounded XCP-on-Ethernet transport framing for TCP and UDP.
+pub mod ethernet_transport;
+
 /// DWARF type and location catalog.
 pub mod dwarf;
 

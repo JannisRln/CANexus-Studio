@@ -1,0 +1,1455 @@
+//! Headless, explicitly started Python worker sessions.
+//!
+//! Call this supervisor only from a control worker, never from capture or GUI
+//! threads. Process isolation is not a security sandbox: only trusted scripts
+//! and locally selected interpreters may be launched. No device API is exposed.
+
+pub mod test_runner;
+
+use crate::app_service::ErrorKind;
+use crate::project_path::{ProjectPathContext, ProjectPathError};
+use crate::script_ipc::{Binding, Bridge, ScriptAccess};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{self, Receiver, TrySendError},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use test_runner::{TestLimits, TestPhase, TestReport, TestRun};
+
+/// Maximum number of retained sessions, including finished sessions.
+pub const MAX_SCRIPT_SESSIONS: usize = 16;
+/// Maximum number of queued chunks per output stream.
+pub const OUTPUT_CHUNKS: usize = 64;
+/// Maximum bytes in an output chunk.
+pub const OUTPUT_CHUNK_BYTES: usize = 1024;
+
+/// Explicit approval from the trusted entry point, never from project data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchApproval {
+    Denied,
+    TrustedScript,
+}
+
+/// Process state observed by the supervisor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScriptState {
+    Running,
+    Exited { success: bool, code: Option<i32> },
+    Cancelled,
+    TimedOut,
+}
+
+/// Independent, bounded output streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Stream counters; bytes dropped on queue saturation are never hidden.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutputStatus {
+    pub dropped_bytes: u64,
+    pub read_failed: bool,
+    pub finished: bool,
+}
+
+/// Errors returned by the worker supervisor.
+#[derive(Debug)]
+pub enum ScriptError {
+    NotApproved,
+    Capacity,
+    DuplicateSession,
+    UnknownSession,
+    StillActive,
+    InvalidInterpreter,
+    InvalidScript,
+    InvalidTestLimits,
+    ProjectPath(ProjectPathError),
+    Service(ErrorKind),
+    Io(io::Error),
+}
+
+impl From<io::Error> for ScriptError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Default)]
+struct StreamCounters {
+    dropped: AtomicU64,
+    failed: AtomicBool,
+}
+
+struct OutputReader {
+    receiver: Receiver<Vec<u8>>,
+    counters: Arc<StreamCounters>,
+    thread: JoinHandle<()>,
+}
+
+impl OutputReader {
+    fn spawn(mut pipe: impl Read + Send + 'static) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(OUTPUT_CHUNKS);
+        let counters = Arc::new(StreamCounters::default());
+        let writer_counters = Arc::clone(&counters);
+        let thread = thread::Builder::new()
+            .name("canexus-script-output".into())
+            .spawn(move || {
+                let mut buffer = [0; OUTPUT_CHUNK_BYTES];
+                loop {
+                    match pipe.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(count) => match sender.try_send(buffer[..count].to_vec()) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(bytes)) => {
+                                writer_counters
+                                    .dropped
+                                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                            }
+                            Err(TrySendError::Disconnected(_)) => break,
+                        },
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            writer_counters.failed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            receiver,
+            counters,
+            thread,
+        })
+    }
+
+    fn status(&self) -> OutputStatus {
+        OutputStatus {
+            dropped_bytes: self.counters.dropped.load(Ordering::Relaxed),
+            read_failed: self.counters.failed.load(Ordering::Relaxed),
+            finished: self.thread.is_finished(),
+        }
+    }
+}
+
+struct ScriptWorker {
+    child: Child,
+    state: ScriptState,
+    stdout: OutputReader,
+    stderr: OutputReader,
+    bridge: Option<Bridge>,
+    tests: Option<Arc<Mutex<TestRun>>>,
+}
+
+fn exited(status: ExitStatus) -> ScriptState {
+    ScriptState::Exited {
+        success: status.success(),
+        code: status.code(),
+    }
+}
+
+impl ScriptWorker {
+    fn poll(&mut self) -> io::Result<ScriptState> {
+        if self.state == ScriptState::Running {
+            if let Some(status) = self.child.try_wait()? {
+                self.state = exited(status);
+                self.test_exit(status.success());
+            } else if self
+                .tests
+                .as_ref()
+                .is_some_and(|tests| tests.lock().is_ok_and(|tests| tests.expired()))
+            {
+                return self.terminate(ScriptState::TimedOut);
+            }
+        }
+        if self.state != ScriptState::Running {
+            if let Some(bridge) = &self.bridge {
+                bridge.close();
+            }
+        }
+        Ok(self.state)
+    }
+
+    fn test_exit(&self, success: bool) {
+        if let Some(tests) = &self.tests {
+            if let Ok(mut tests) = tests.lock() {
+                tests.process_exit(success);
+            }
+        }
+    }
+
+    fn terminate(&mut self, state: ScriptState) -> io::Result<ScriptState> {
+        if let Err(error) = self.child.kill() {
+            if let Some(status) = self.child.try_wait()? {
+                self.state = exited(status);
+                self.test_exit(status.success());
+            } else {
+                return Err(error);
+            }
+        } else {
+            self.child.wait()?;
+            self.state = state;
+            if let Some(tests) = &self.tests {
+                if let Ok(mut tests) = tests.lock() {
+                    let (phase, detail) = if state == ScriptState::TimedOut {
+                        (TestPhase::TimedOut, "test deadline exceeded")
+                    } else {
+                        (TestPhase::Cancelled, "cancelled by owner")
+                    };
+                    tests.interrupt(phase, detail);
+                }
+            }
+        }
+        if let Some(bridge) = &self.bridge {
+            bridge.close();
+        }
+        Ok(self.state)
+    }
+
+    fn stop(&mut self) -> io::Result<ScriptState> {
+        if self.poll()? == ScriptState::Running {
+            return self.terminate(ScriptState::Cancelled);
+        }
+        Ok(self.state)
+    }
+
+    fn output(&self, stream: OutputStream) -> &OutputReader {
+        match stream {
+            OutputStream::Stdout => &self.stdout,
+            OutputStream::Stderr => &self.stderr,
+        }
+    }
+}
+
+impl Drop for ScriptWorker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        // Do not join a pipe reader here: a descendant may still hold the pipe.
+        // Dropping its receiver makes the reader exit on its next successful read.
+    }
+}
+
+enum LaunchMode {
+    Plain,
+    Managed(ScriptAccess),
+    Tests(ScriptAccess, TestLimits),
+}
+
+/// Owner-selected permissions and deadlines for a function-test worker.
+pub struct TestLaunch {
+    pub access: ScriptAccess,
+    pub limits: TestLimits,
+}
+
+/// Bounded collection of independently owned Python processes.
+///
+/// Construction is inert. Start requires explicit trusted-owner approval for
+/// every session. Dropping the supervisor terminates its direct children.
+/// This is an internal API, not a public plugin ABI.
+#[derive(Default)]
+pub struct ScriptEngine {
+    sessions: BTreeMap<u64, ScriptWorker>,
+}
+
+impl ScriptEngine {
+    /// Launches a project-relative script using an absolute local interpreter.
+    ///
+    /// The caller must select the interpreter independently of project data.
+    /// No shell, package installation, implicit auto-run or device access is
+    /// provided. A symlinked script outside the project root is rejected.
+    pub fn start(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+    ) -> Result<u32, ScriptError> {
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            approval,
+            LaunchMode::Plain,
+        )
+    }
+
+    /// Starts a trusted script with a host-owned, read-only Python API.
+    /// The caller must not hold the application service mutex. All user
+    /// output is redirected to stderr; stdout is reserved for IPC.
+    pub fn start_sdk(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        access: ScriptAccess,
+    ) -> Result<u32, ScriptError> {
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            approval,
+            LaunchMode::Managed(access),
+        )
+    }
+
+    /// Starts an explicitly approved file of Python test functions with the
+    /// same scoped SDK as ordinary scripts. Poll regularly on a control worker
+    /// to enforce the host-selected deadlines and reap the process.
+    pub fn start_tests(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        launch: TestLaunch,
+    ) -> Result<u32, ScriptError> {
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            approval,
+            LaunchMode::Tests(launch.access, launch.limits),
+        )
+    }
+
+    fn start_inner(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        mode: LaunchMode,
+    ) -> Result<u32, ScriptError> {
+        if approval != LaunchApproval::TrustedScript {
+            return Err(ScriptError::NotApproved);
+        }
+        if self.sessions.contains_key(&id) {
+            return Err(ScriptError::DuplicateSession);
+        }
+        if self.sessions.len() >= MAX_SCRIPT_SESSIONS {
+            return Err(ScriptError::Capacity);
+        }
+        if !interpreter.is_absolute() || !interpreter.is_file() {
+            return Err(ScriptError::InvalidInterpreter);
+        }
+        let root = project.project_dir().canonicalize()?;
+        let path = project
+            .resolve_literal(script)
+            .map_err(ScriptError::ProjectPath)?
+            .canonicalize()?;
+        if !path.starts_with(&root) || !path.is_file() {
+            return Err(ScriptError::InvalidScript);
+        }
+
+        let (access, tests) = match mode {
+            LaunchMode::Plain => (None, None),
+            LaunchMode::Managed(access) => (Some(access), None),
+            LaunchMode::Tests(access, limits) => {
+                if !limits.valid() {
+                    return Err(ScriptError::InvalidTestLimits);
+                }
+                let relative = path
+                    .strip_prefix(&root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or(ScriptError::InvalidScript)?
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                let tests = Arc::new(Mutex::new(TestRun::new(relative, limits)));
+                (Some(access), Some(tests))
+            }
+        };
+
+        // Preserve the supplied interpreter path, including venv symlinks.
+        let binding = access
+            .map(|access| Binding::connect(access, tests.clone()))
+            .transpose()
+            .map_err(ScriptError::Service)?;
+        let mut command = Command::new(interpreter);
+        command.args(["-E", "-B", "-u"]);
+        if binding.is_some() {
+            let bootstrap = if tests.is_some() {
+                concat!(
+                    include_str!("script_engine/worker.py"),
+                    "\n",
+                    include_str!("script_engine/test_worker.py")
+                )
+            } else {
+                include_str!("script_engine/worker.py")
+            };
+            command.args(["-I", "-c", bootstrap]);
+            command.stdin(Stdio::piped());
+        } else {
+            command.stdin(Stdio::null());
+        }
+        command.arg(path);
+        if tests.is_some() {
+            command.arg("--canexus-tests");
+        }
+        let mut child = command
+            .current_dir(root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let readers = (|| {
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("missing script stdout pipe"))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| io::Error::other("missing script stderr pipe"))?;
+            let stderr = OutputReader::spawn(stderr)?;
+            let (stdout, bridge) = if let Some(binding) = binding {
+                let input = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing script stdin pipe"))?;
+                let bridge = Bridge::spawn(stdout, input, binding)?;
+                (OutputReader::spawn(io::empty())?, Some(bridge))
+            } else {
+                (OutputReader::spawn(stdout)?, None)
+            };
+            Ok::<_, io::Error>((stdout, stderr, bridge))
+        })();
+        let (stdout, stderr, bridge) = match readers {
+            Ok(readers) => readers,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
+        let pid = child.id();
+        let _ = self.sessions.insert(
+            id,
+            ScriptWorker {
+                child,
+                state: ScriptState::Running,
+                stdout,
+                stderr,
+                bridge,
+                tests,
+            },
+        );
+        Ok(pid)
+    }
+
+    /// Polls completion; an expired test deadline kills and reaps its child.
+    /// Call on the control worker, never on a GUI or capture thread.
+    pub fn poll(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
+        Ok(self
+            .sessions
+            .get_mut(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .poll()?)
+    }
+
+    /// Cancels and reaps a direct child; safe to repeat on a finished session.
+    ///
+    /// This operation may wait for the OS and belongs on a control worker.
+    pub fn stop(&mut self, id: u64) -> Result<ScriptState, ScriptError> {
+        Ok(self
+            .sessions
+            .get_mut(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .stop()?)
+    }
+
+    /// Takes one bounded chunk without waiting. Output is raw bytes because
+    /// UTF-8 code points and lines may cross chunk boundaries.
+    pub fn read_output(
+        &self,
+        id: u64,
+        stream: OutputStream,
+    ) -> Result<Option<Vec<u8>>, ScriptError> {
+        let reader = self
+            .sessions
+            .get(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .output(stream);
+        Ok(reader.receiver.try_recv().ok())
+    }
+
+    /// Returns the current stream loss, read failure and completion state.
+    pub fn output_status(
+        &self,
+        id: u64,
+        stream: OutputStream,
+    ) -> Result<OutputStatus, ScriptError> {
+        Ok(self
+            .sessions
+            .get(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .output(stream)
+            .status())
+    }
+
+    /// Returns a structured test snapshot, or None for an ordinary script.
+    pub fn test_report(&self, id: u64) -> Result<Option<TestReport>, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        worker
+            .tests
+            .as_ref()
+            .map(|tests| {
+                tests
+                    .lock()
+                    .map(|tests| tests.snapshot())
+                    .map_err(|_| ScriptError::Io(io::Error::other("test report poisoned")))
+            })
+            .transpose()
+    }
+
+    /// Returns whether IPC failed, or None for a plain worker.
+    pub fn ipc_failed(&self, id: u64) -> Result<Option<bool>, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        Ok(worker.bridge.as_ref().map(Bridge::failed))
+    }
+
+    /// Releases a finished session, discarding any unread output.
+    ///
+    /// A slot cannot be reused until both readers have finished, bounding
+    /// the number of readers even if a script's descendants keep pipes open.
+    pub fn remove(&mut self, id: u64) -> Result<(), ScriptError> {
+        let worker = self
+            .sessions
+            .get_mut(&id)
+            .ok_or(ScriptError::UnknownSession)?;
+        if worker.poll()? == ScriptState::Running
+            || !worker.stdout.thread.is_finished()
+            || !worker.stderr.thread.is_finished()
+            || worker
+                .bridge
+                .as_ref()
+                .is_some_and(|bridge| !bridge.finished())
+        {
+            return Err(ScriptError::StillActive);
+        }
+        let _ = self.sessions.remove(&id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "canexus-script-test-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn project(&self) -> ProjectPathContext {
+            ProjectPathContext::new(&self.0.join("canexus.toml")).unwrap()
+        }
+
+        fn write(&self, name: &str, content: &str) {
+            fs::write(self.0.join(name), content).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn python() -> PathBuf {
+        let result = Command::new("python")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("script-engine integration tests require Python on PATH");
+        assert!(result.status.success());
+        PathBuf::from(String::from_utf8(result.stdout).unwrap().trim())
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready() {
+            assert!(Instant::now() < deadline, "script fixture timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn finished(engine: &mut ScriptEngine, id: u64) {
+        wait_until(|| {
+            engine.poll(id).unwrap() != ScriptState::Running
+                && engine
+                    .output_status(id, OutputStream::Stdout)
+                    .unwrap()
+                    .finished
+                && engine
+                    .output_status(id, OutputStream::Stderr)
+                    .unwrap()
+                    .finished
+        });
+    }
+
+    #[test]
+    fn denied_start_is_inert() {
+        let fixture = Fixture::new();
+        let mut engine = ScriptEngine::default();
+        assert!(matches!(
+            engine.start(
+                1,
+                &fixture.project(),
+                "missing.py",
+                Path::new("missing"),
+                LaunchApproval::Denied,
+            ),
+            Err(ScriptError::NotApproved)
+        ));
+        assert!(matches!(engine.poll(1), Err(ScriptError::UnknownSession)));
+    }
+
+    #[test]
+    fn bounded_reader_reports_every_discarded_byte() {
+        let bytes = OUTPUT_CHUNK_BYTES * (OUTPUT_CHUNKS + 5);
+        let reader = OutputReader::spawn(io::Cursor::new(vec![b'x'; bytes])).unwrap();
+        wait_until(|| reader.thread.is_finished());
+        let retained: usize = reader.receiver.try_iter().map(|chunk| chunk.len()).sum();
+        assert_eq!(retained, OUTPUT_CHUNK_BYTES * OUTPUT_CHUNKS);
+        assert_eq!(reader.status().dropped_bytes as usize + retained, bytes);
+        assert!(!reader.status().read_failed);
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn independent_sessions_survive_failure_and_cancel() {
+        let fixture = Fixture::new();
+        fixture.write("fail.py", "raise RuntimeError('fixture failure')\n");
+        fixture.write("wait.py", "import time\nwhile True: time.sleep(1)\n");
+        let python = python();
+        let mut engine = ScriptEngine::default();
+        let project = fixture.project();
+        let first = engine
+            .start(
+                1,
+                &project,
+                "fail.py",
+                &python,
+                LaunchApproval::TrustedScript,
+            )
+            .unwrap();
+        let second = engine
+            .start(
+                2,
+                &project,
+                "wait.py",
+                &python,
+                LaunchApproval::TrustedScript,
+            )
+            .unwrap();
+        assert_ne!(first, second);
+        finished(&mut engine, 1);
+        assert_eq!(
+            engine.poll(1).unwrap(),
+            ScriptState::Exited {
+                success: false,
+                code: Some(1),
+            }
+        );
+        let mut stderr = Vec::new();
+        while let Some(chunk) = engine.read_output(1, OutputStream::Stderr).unwrap() {
+            stderr.extend(chunk);
+        }
+        assert!(String::from_utf8_lossy(&stderr).contains("fixture failure"));
+        assert_eq!(engine.poll(2).unwrap(), ScriptState::Running);
+        assert!(matches!(engine.remove(2), Err(ScriptError::StillActive)));
+        assert_eq!(engine.stop(2).unwrap(), ScriptState::Cancelled);
+        assert_eq!(engine.stop(2).unwrap(), ScriptState::Cancelled);
+        finished(&mut engine, 2);
+        engine.remove(1).unwrap();
+        engine.remove(2).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn script_output_is_bounded_and_project_relative() {
+        let fixture = Fixture::new();
+        fixture.write("local.txt", "local");
+        fixture.write(
+            "run.py",
+            "assert open('local.txt').read() == 'local'\nimport sys\nsys.stdout.write('x' * 262144)\n",
+        );
+        let mut engine = ScriptEngine::default();
+        engine
+            .start(
+                3,
+                &fixture.project(),
+                "run.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+            )
+            .unwrap();
+        finished(&mut engine, 3);
+        assert_eq!(
+            engine.poll(3).unwrap(),
+            ScriptState::Exited {
+                success: true,
+                code: Some(0),
+            }
+        );
+        let mut retained = 0;
+        while let Some(chunk) = engine.read_output(3, OutputStream::Stdout).unwrap() {
+            retained += chunk.len() as u64;
+        }
+        let status = engine.output_status(3, OutputStream::Stdout).unwrap();
+        assert!(status.dropped_bytes > 0);
+        assert_eq!(retained + status.dropped_bytes, 262144);
+        assert!(!status.read_failed);
+    }
+
+    fn service() -> Arc<std::sync::Mutex<crate::app_service::AppService>> {
+        use crate::app_service::AppService;
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::session::{provider::CaptureProviders, FlushClock, SessionConfig};
+
+        Arc::new(std::sync::Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )))
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn sdk_round_trip_uses_exact_read_grants_and_disconnects() {
+        use crate::app_service::{
+            AuditAction, Command, HostError, Origin, Permission, ProjectDetails, ProjectHandle,
+            ProjectInfoProvider, Reply, Scope, SessionHandle, TraceProvider, TraceQuery, TraceRow,
+            SERVICE_VERSION,
+        };
+        use crate::session::provider::ProviderId;
+        use crate::SourceId;
+
+        struct Project;
+        impl ProjectInfoProvider for Project {
+            fn project_info(&self, _: ProjectHandle) -> Result<ProjectDetails, HostError> {
+                Ok(ProjectDetails {
+                    name: "fixture".into(),
+                    resources: Vec::new(),
+                })
+            }
+        }
+
+        struct Trace;
+        impl TraceProvider for Trace {
+            fn query(
+                &self,
+                _: SessionHandle,
+                _: TraceQuery,
+                _: usize,
+            ) -> Result<Vec<TraceRow>, HostError> {
+                Ok(vec![TraceRow {
+                    sequence: 12,
+                    source: SourceId::new(1),
+                    timestamp_ns: 1234,
+                    kind: 1,
+                    data: vec![0, 255],
+                    truncated: false,
+                }])
+            }
+        }
+
+        let service = service();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, owner) = {
+            let mut host = service.lock().unwrap();
+            host.set_project_info_provider(Box::new(Project));
+            host.set_trace_provider(Box::new(Trace));
+            let project = host.open_project(&[SourceId::new(1)]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            (project, session, owner)
+        };
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "sdk.py",
+            r#"import canexus
+assert canexus.ping() == {"ipc_version": 1}
+try:
+    canexus.poll_signals()
+except canexus.ScriptApiError as error:
+    assert error.code == "permission_denied"
+else:
+    raise AssertionError("unexpected DBC catalog")
+assert canexus.project_info()["name"] == "fixture"
+page = canexus.trace(1)
+assert page["rows"][0]["data"] == [0, 255]
+assert page["rows"][0]["sequence"] == 12
+print("sdk success")
+"#,
+        );
+        fixture.write(
+            "denied.py",
+            r#"import canexus
+for call in (canexus.project_info, canexus.trace, canexus.poll_can):
+    try:
+        call()
+    except canexus.ScriptApiError as error:
+        assert error.code == "permission_denied"
+    else:
+        raise AssertionError("unexpected permission")
+print("denial success")
+"#,
+        );
+        let mut engine = ScriptEngine::default();
+        for (id, name, approved) in [(1, "sdk.py", true), (2, "denied.py", false)] {
+            engine
+                .start_sdk(
+                    id,
+                    &fixture.project(),
+                    name,
+                    &python(),
+                    LaunchApproval::TrustedScript,
+                    ScriptAccess {
+                        service: Arc::clone(&service),
+                        project,
+                        session: Some(session),
+                        expires_at: expiry,
+                        project_info: approved,
+                        trace: approved,
+                        can_channels: Vec::new(),
+                    },
+                )
+                .unwrap();
+            finished(&mut engine, id);
+            assert_eq!(
+                engine.poll(id).unwrap(),
+                ScriptState::Exited {
+                    success: true,
+                    code: Some(0),
+                }
+            );
+            let mut output = Vec::new();
+            while let Some(chunk) = engine.read_output(id, OutputStream::Stderr).unwrap() {
+                output.extend(chunk);
+            }
+            assert!(String::from_utf8_lossy(&output).contains("success"));
+            assert!(engine
+                .read_output(id, OutputStream::Stdout)
+                .unwrap()
+                .is_none());
+            assert_eq!(engine.ipc_failed(id).unwrap(), Some(false));
+            wait_until(|| match engine.remove(id) {
+                Ok(()) => true,
+                Err(ScriptError::StillActive) => false,
+                Err(error) => panic!("unexpected removal error: {error:?}"),
+            });
+        }
+        let mut host = service.lock().unwrap();
+        assert_eq!(host.client_summaries().len(), 1);
+        assert!(host.audit().any(|entry| {
+            entry.origin == Some(Origin::Script) && entry.action == AuditAction::Disconnect
+        }));
+        host.stop_capture(session).unwrap();
+        host.disconnect(owner);
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn sdk_can_callbacks_report_overflow_and_revoke() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::can::{CanFrame, CanFrameFlags, CanId};
+        use crate::dbc::{import::parse_dbc_source, DbcCatalog, DbcChannel, DbcSourceId};
+        use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
+        use crate::script_ipc::ScriptCanChannel;
+        use crate::session::provider::{ProviderId, StartedProvider};
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+        use crate::SourceId;
+
+        let service = service();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let source = SourceId::new(1);
+        let secondary = SourceId::new(2);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source, secondary]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(source, 1).unwrap(),
+            )
+        };
+
+        let definition = r#"BO_ 291 Engine: 1 ECU
+ SG_ Speed : 0|8@1+ (0.5,1) [0|128.5] "km/h" ECU
+VAL_ 291 Speed 42 "Running" ;
+"#;
+        let dbc = Arc::new(
+            DbcCatalog::new(
+                DbcChannel {
+                    source,
+                    channel: ChannelId::new(1),
+                },
+                vec![parse_dbc_source(DbcSourceId::new(7), true, definition).unwrap()],
+            )
+            .unwrap(),
+        );
+        let fixture = Fixture::new();
+        fixture.write(
+            "events.py",
+            r#"import canexus
+import pathlib
+import time
+while not pathlib.Path("published").exists():
+    time.sleep(0.01)
+assert [c["name"] for c in canexus.channels()] == ["powertrain", "body"]
+for call, code in (
+    (canexus.poll_can, "channel_required"),
+    (lambda: canexus.poll_can(channel="missing"), "unknown_channel"),
+    (lambda: canexus.poll_signals(channel="body"), "missing_dbc"),
+):
+    try:
+        call()
+    except canexus.ScriptApiError as error:
+        assert error.code == code, error.code
+    else:
+        raise AssertionError(code)
+body = canexus.poll_can(channel="body")
+assert body["logical_channel"] == "body"
+assert body["frames"][0]["source"] == 2
+assert body["frames"][0]["logical_channel"] == "body"
+assert body["frames"][0]["data"] == [99]
+speed = canexus.signal_key(0x123, "Speed")
+cache = canexus.SignalCache([speed], channel="powertrain")
+assert cache.get(speed) is None
+try:
+    canexus.poll_signals(channel="powertrain",
+                         signals=[canexus.signal_key(0x123, "Unknown")])
+except canexus.ScriptApiError as error:
+    assert error.code == "unknown_signal", error.code
+else:
+    raise AssertionError("unknown signal was accepted")
+frames, losses, timers, signals = [], [], [], []
+canexus.run(on_frame=frames.append, on_loss=losses.append, cache=cache,
+            on_signal=lambda signal, frame: signals.append((signal, frame)),
+            on_timer=lambda: timers.append(1), interval_ms=10,
+            stop=lambda: bool(frames and timers and signals))
+assert frames[0]["can_id"] == 0x123
+assert frames[0]["data"] == [42]
+assert frames[0]["source"] == 1
+assert frames[0]["direction"] == "rx"
+assert frames[0]["logical_channel"] == "powertrain"
+assert frames[0]["timestamp_origin"] == "Synthetic"
+assert losses == [2], losses
+signal, frame = signals[0]
+assert signal["name"] == "Speed"
+assert signal["message"] == "Engine"
+assert signal["raw"] == 42
+assert signal["raw_kind"] == "unsigned"
+assert signal["physical"] == 22
+assert signal["unit"] == "km/h"
+assert signal["label"] == "Running"
+assert signal["dbc_source"] == 7
+assert frame["signals_omitted"] == 0
+sample = cache.get(speed)
+assert sample["signal"]["physical"] == 22
+assert sample["frame"]["sequence"] == frames[0]["sequence"]
+assert sample["incomplete"] is True
+assert sample["overflow_events"] == 2
+assert sample["age_ms"] >= 0
+sample["signal"]["physical"] = -1
+assert cache.get(speed)["signal"]["physical"] == 22
+pathlib.Path("received").touch()
+while not pathlib.Path("updated").exists():
+    time.sleep(0.01)
+while True:
+    try:
+        body = canexus.poll_can(channel="body")
+    except canexus.ScriptApiError as error:
+        if error.code not in ("unavailable", "rate_limited"):
+            raise
+        time.sleep(0.02)
+    else:
+        break
+assert body["frames"] == [] and body["pending_events"] == 0
+while True:
+    try:
+        page = cache.refresh()
+    except canexus.ScriptApiError as error:
+        if error.code not in ("unavailable", "rate_limited"):
+            raise
+    else:
+        if page["frames"]:
+            break
+    time.sleep(0.02)
+sample = cache.get(speed)
+assert sample["frame"]["sequence"] == 3
+assert "error" in sample["signal"] and "physical" not in sample["signal"]
+assert sample["incomplete"] is True
+pathlib.Path("checked").touch()
+while not pathlib.Path("revoked").exists():
+    time.sleep(0.01)
+while True:
+    try:
+        cache.refresh()
+    except canexus.ScriptApiError as error:
+        if error.code == "unavailable":
+            time.sleep(0.02)
+            continue
+        assert error.code == "permission_denied", error.code
+        assert cache.get(speed) is None
+        assert [c["name"] for c in canexus.channels()] == ["body"]
+        try:
+            canexus.poll_can()
+        except canexus.ScriptApiError as missing_channel:
+            assert missing_channel.code == "channel_required"
+        else:
+            raise AssertionError("implicit channel switched after revocation")
+        break
+    else:
+        raise AssertionError("subscription still authorized")
+print("event success")
+"#,
+        );
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_sdk(
+                1,
+                &fixture.project(),
+                "events.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: Some(session),
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_channels: vec![
+                        ScriptCanChannel {
+                            name: "powertrain".into(),
+                            source,
+                            channel: ChannelId::new(1),
+                            dbc: Some(dbc),
+                        },
+                        ScriptCanChannel {
+                            name: "body".into(),
+                            source: secondary,
+                            channel: ChannelId::new(2),
+                            dbc: None,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        for sequence in 0..3 {
+            input
+                .submit(
+                    session.generation(),
+                    Observed {
+                        id: RawEventId { source, sequence },
+                        channel: ChannelId::new(1),
+                        timestamp: EventTimestamp::new(
+                            sequence,
+                            ClockDomainId::new(1),
+                            TimestampResolution::new(1, 1).unwrap(),
+                            TimestampOrigin::Synthetic,
+                            TimestampQuality::Uncorrelated,
+                        ),
+                        direction: EventDirection::Rx,
+                        value: CanFrame::new(
+                            CanId::standard(0x123).unwrap(),
+                            CanFrameFlags::CLASSIC,
+                            1,
+                            &[42],
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+            let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(received.batch.events()[0].id.sequence, sequence);
+        }
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source: secondary,
+                        sequence: 0,
+                    },
+                    channel: ChannelId::new(2),
+                    timestamp: EventTimestamp::new(
+                        0,
+                        ClockDomainId::new(2),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        1,
+                        &[99],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+        fixture.write("published", "");
+        wait_until(|| fixture.0.join("received").exists());
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source,
+                        sequence: 3,
+                    },
+                    channel: ChannelId::new(1),
+                    timestamp: EventTimestamp::new(
+                        3,
+                        ClockDomainId::new(1),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        0,
+                        &[],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+        let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(received.batch.events()[0].id.sequence, 3);
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source: secondary,
+                        sequence: 1,
+                    },
+                    channel: ChannelId::new(1),
+                    timestamp: EventTimestamp::new(
+                        1,
+                        ClockDomainId::new(2),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        1,
+                        &[77],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+        fixture.write("updated", "");
+        wait_until(|| fixture.0.join("checked").exists());
+        {
+            let mut host = service.lock().unwrap();
+            let client = host
+                .client_summaries()
+                .into_iter()
+                .find(|client| client.origin == Origin::Script)
+                .unwrap()
+                .client;
+            host.revoke(
+                client,
+                Scope::Session(session),
+                Permission::ReceiveCapture(source),
+            );
+        }
+        fixture.write("revoked", "");
+        finished(&mut engine, 1);
+        let mut output = Vec::new();
+        while let Some(chunk) = engine.read_output(1, OutputStream::Stderr).unwrap() {
+            output.extend(chunk);
+        }
+        assert_eq!(
+            engine.poll(1).unwrap(),
+            ScriptState::Exited {
+                success: true,
+                code: Some(0),
+            },
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(String::from_utf8_lossy(&output).contains("event success"));
+        assert_eq!(independent.status().unwrap().overflow_events, 0);
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    fn test_access(
+        service: &Arc<Mutex<crate::app_service::AppService>>,
+        project: crate::app_service::ProjectHandle,
+    ) -> ScriptAccess {
+        ScriptAccess {
+            service: Arc::clone(service),
+            project,
+            session: None,
+            expires_at: Instant::now() + Duration::from_secs(60),
+            project_info: false,
+            trace: false,
+            can_channels: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn function_tests_discover_and_report_all_outcomes() {
+        use crate::SourceId;
+        use test_runner::TestOutcome;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "tests.py",
+            r#"import canexus
+from unittest import skip as imported_helper
+
+def helper():
+    raise RuntimeError("not a test")
+
+def test_pass(canexus):
+    assert canexus.ping() == {"ipc_version": 1}
+
+def test_assertion():
+    assert False, "<expected>&"
+
+def test_skip():
+    canexus.skip("not available")
+
+def test_error():
+    raise RuntimeError("test error")
+
+def test_bad_fixture(other):
+    pass
+
+async def test_async():
+    pass
+
+if __name__ == "__main__":
+    raise RuntimeError("main guard must not run")
+"#,
+        );
+        let service = service();
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_tests(
+                1,
+                &fixture.project(),
+                "tests.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                TestLaunch {
+                    access: test_access(&service, project),
+                    limits: TestLimits::default(),
+                },
+            )
+            .unwrap();
+        finished(&mut engine, 1);
+        let report = engine.test_report(1).unwrap().unwrap();
+        assert_eq!(report.phase, TestPhase::Finished);
+        assert_eq!(report.file, "tests.py");
+        assert_eq!(report.exit_code(), Some(2));
+        assert_eq!(
+            report
+                .cases
+                .iter()
+                .map(|case| case.outcome)
+                .collect::<Vec<_>>(),
+            [
+                TestOutcome::Passed,
+                TestOutcome::Failed,
+                TestOutcome::Skipped,
+                TestOutcome::Error,
+                TestOutcome::Error,
+                TestOutcome::Error,
+            ]
+        );
+        assert_eq!(report.cases[0].name, "test_pass");
+        assert_eq!(report.cases[0].line, 7);
+        let xml = report.junit_xml().unwrap();
+        assert!(xml.contains("failures=\"1\""));
+        assert!(xml.contains("errors=\"3\""));
+        assert!(xml.contains("skipped=\"1\""));
+        assert!(xml.contains("&lt;expected&gt;&amp;"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["cases"][1]["outcome"], "failed");
+        wait_until(|| match engine.remove(1) {
+            Ok(()) => true,
+            Err(ScriptError::StillActive) => false,
+            Err(error) => panic!("unexpected removal error: {error:?}"),
+        });
+        assert!(service.lock().unwrap().client_summaries().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn function_tests_timeout_cancel_and_worker_crash_are_not_passes() {
+        use crate::SourceId;
+        use test_runner::TestOutcome;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "wait.py",
+            "import time\ndef test_wait():\n    while True: time.sleep(0.1)\ndef test_later(): pass\n",
+        );
+        fixture.write("crash.py", "import os\ndef test_crash(): os._exit(0)\n");
+        fixture.write(
+            "import_error.py",
+            "raise RuntimeError('import failed')\ndef test_later(): pass\n",
+        );
+        let service = service();
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
+        let mut engine = ScriptEngine::default();
+        let interpreter = python();
+        for (id, name, limits) in [
+            (
+                1,
+                "wait.py",
+                TestLimits {
+                    suite_timeout: Duration::from_secs(12),
+                    case_timeout: Duration::from_millis(300),
+                },
+            ),
+            (2, "wait.py", TestLimits::default()),
+            (3, "crash.py", TestLimits::default()),
+            (4, "import_error.py", TestLimits::default()),
+        ] {
+            engine
+                .start_tests(
+                    id,
+                    &fixture.project(),
+                    name,
+                    &interpreter,
+                    LaunchApproval::TrustedScript,
+                    TestLaunch {
+                        access: test_access(&service, project),
+                        limits,
+                    },
+                )
+                .unwrap();
+        }
+        wait_until(|| {
+            engine
+                .test_report(2)
+                .unwrap()
+                .unwrap()
+                .cases
+                .first()
+                .is_some_and(|case| case.outcome == TestOutcome::Running)
+        });
+        assert_eq!(engine.stop(2).unwrap(), ScriptState::Cancelled);
+        for id in 1..=4 {
+            finished(&mut engine, id);
+        }
+        assert_eq!(engine.poll(1).unwrap(), ScriptState::TimedOut);
+        let timed = engine.test_report(1).unwrap().unwrap();
+        assert_eq!(timed.exit_code(), Some(3));
+        assert_eq!(timed.cases[0].outcome, TestOutcome::TimedOut);
+        assert_eq!(timed.cases[1].outcome, TestOutcome::NotRun);
+        let cancelled = engine.test_report(2).unwrap().unwrap();
+        assert_eq!(cancelled.exit_code(), Some(4));
+        assert_eq!(cancelled.cases[0].outcome, TestOutcome::Cancelled);
+        assert_eq!(cancelled.cases[1].outcome, TestOutcome::NotRun);
+        let crash = engine.test_report(3).unwrap().unwrap();
+        assert_eq!(crash.exit_code(), Some(2));
+        assert_eq!(crash.cases[0].outcome, TestOutcome::Error);
+        let import = engine.test_report(4).unwrap().unwrap();
+        assert_eq!(import.exit_code(), Some(2));
+        assert_eq!(import.cases[0].outcome, TestOutcome::NotRun);
+        assert!(import.diagnostic.contains("import failed"));
+    }
+}

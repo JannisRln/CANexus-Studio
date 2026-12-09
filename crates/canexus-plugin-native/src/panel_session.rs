@@ -3,15 +3,15 @@
 
 use crate::runtime::{Definition, SharedTrust};
 use canexus_core::{
-    app_service::AppService,
+    app_service::{AppService, ProjectHandle},
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
         panel::{
             self, Catalog, Panel, Placement, Reply, SavedPanel, Status, ViewToken, Workspace,
             MAX_STATE_BYTES, MAX_WORKSPACE_BYTES,
         },
-        Capabilities, Error as HostError, Host, Kind, Limits, Requirement, CONTRACT_VERSION,
-        MAX_CLIENT_LIFETIME,
+        Capabilities, Error as HostError, Host, Kind, Limits, Requirement, ServiceAccess,
+        CONTRACT_VERSION, MAX_CLIENT_LIFETIME,
     },
     plugin_package::{
         self,
@@ -160,6 +160,13 @@ pub struct Update {
     pub closed: bool,
 }
 
+/// Owner-supplied access to an existing project service. The access object
+/// must not hold its service lock across native callbacks.
+pub struct ServiceBinding {
+    pub project: ProjectHandle,
+    pub access: Box<dyn ServiceAccess + Send>,
+}
+
 /// A GUI or automation owner may submit at most one operation at a time.
 /// Dropping the controller disconnects it immediately, without joining a
 /// possibly hung native callback on the GUI thread. The worker slot is not
@@ -183,6 +190,23 @@ impl Session {
     where
         F: FnOnce() -> Result<Prepared, Error> + Send + 'static,
     {
+        // SAFETY: the same trust contract is forwarded unchanged.
+        unsafe { Self::start_bound(prepare, saved, None) }
+    }
+
+    /// Start a command-only panel on an existing owner service, or use an
+    /// isolated no-grant service when there is no live capture.
+    ///
+    /// # Safety
+    /// Same independent native trust and protected staging contract as start.
+    pub unsafe fn start_bound<F>(
+        prepare: F,
+        saved: Option<Vec<u8>>,
+        binding: Option<ServiceBinding>,
+    ) -> Result<Self, Error>
+    where
+        F: FnOnce() -> Result<Prepared, Error> + Send + 'static,
+    {
         if saved
             .as_ref()
             .is_some_and(|bytes| bytes.len() > MAX_WORKSPACE_BYTES)
@@ -199,7 +223,16 @@ impl Session {
             .spawn(move || {
                 let _slot = slot;
                 // SAFETY: caller provides the independent native trust contract.
-                let result = unsafe { run(prepare, saved, requests, &updates, &worker_cancelled) };
+                let result = unsafe {
+                    run(
+                        prepare,
+                        saved,
+                        binding,
+                        requests,
+                        &updates,
+                        &worker_cancelled,
+                    )
+                };
                 if let Err(error) = result {
                     let _ = updates.send(Update {
                         result: Err(error),
@@ -292,7 +325,7 @@ fn snapshot(catalog: &Catalog, workspace: &Workspace) -> Result<Snapshot, Error>
 
 fn bind_visible(
     host: &Host<'_>,
-    service: &AppService,
+    service: &dyn ServiceAccess,
     catalog: &Catalog,
     workspace: &mut Workspace,
 ) {
@@ -310,7 +343,7 @@ fn bind_visible(
 fn apply(
     operation: Operation,
     host: &mut Host<'_>,
-    service: &mut AppService,
+    service: &mut dyn ServiceAccess,
     catalog: &Catalog,
     workspace: &mut Workspace,
 ) -> Result<Option<Reply>, Error> {
@@ -366,6 +399,7 @@ fn apply(
 unsafe fn run<F>(
     prepare: F,
     saved: Option<Vec<u8>>,
+    binding: Option<ServiceBinding>,
     requests: Receiver<Operation>,
     updates: &SyncSender<Update>,
     cancelled: &AtomicBool,
@@ -390,21 +424,32 @@ where
     }
     refresh_trust(&trust, trust_path.as_deref())?;
     let definition = Definition::new(&image);
-    // This deliberately separate service grants no capture or hardware
-    // permission. The production capture owner has not yet been integrated.
-    let mut service = AppService::new(
-        CaptureProviders::new(false),
-        SessionConfig {
-            ingest: IngestConfig::new(1, 4, 4).map_err(|_| Error::Worker)?,
-            flush_after: Duration::from_millis(10),
-            stop_grace: Duration::ZERO,
-            clock: FlushClock::Manual,
-        },
-        BatchBudget::new(128 * 1024),
-    );
-    let project = service
-        .open_project(&[SourceId::new(1)])
-        .map_err(|_| Error::Worker)?;
+    let ServiceBinding {
+        project,
+        access: mut service,
+    } = match binding {
+        Some(binding) => binding,
+        None => {
+            // Offline command-only panels still work without a capture.
+            let mut service = AppService::new(
+                CaptureProviders::new(false),
+                SessionConfig {
+                    ingest: IngestConfig::new(1, 4, 4).map_err(|_| Error::Worker)?,
+                    flush_after: Duration::from_millis(10),
+                    stop_grace: Duration::ZERO,
+                    clock: FlushClock::Manual,
+                },
+                BatchBudget::new(128 * 1024),
+            );
+            let project = service
+                .open_project(&[SourceId::new(1)])
+                .map_err(|_| Error::Worker)?;
+            ServiceBinding {
+                project,
+                access: Box::new(service),
+            }
+        }
+    };
     let mut host = Host::new(project, Limits::default())?;
     // SAFETY: independently trusted image, dependency and private-root contract.
     unsafe { definition.register(&mut host, Arc::clone(&trust), stage_root) }?;
@@ -428,7 +473,7 @@ where
     }
     host.set_enabled(id, true)?;
     let instance = host.open(
-        &mut service,
+        service.as_mut(),
         Requirement {
             id,
             minimum: version,
@@ -442,8 +487,8 @@ where
         if cancelled.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let catalog = Catalog::query(&mut host, &mut service, instance)?;
-        bind_visible(&host, &service, &catalog, &mut workspace);
+        let catalog = Catalog::query(&mut host, service.as_mut(), instance)?;
+        bind_visible(&host, service.as_ref(), &catalog, &mut workspace);
         if updates
             .send(Update {
                 result: Ok(None),
@@ -465,7 +510,7 @@ where
             if cancelled.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            workspace.prune(&host, &service);
+            workspace.prune(&host, service.as_ref());
             let result = if matches!(operation, Operation::Save) {
                 workspace_file
                     .as_deref()
@@ -475,7 +520,13 @@ where
                         Ok(None)
                     })
             } else {
-                apply(operation, &mut host, &mut service, &catalog, &mut workspace)
+                apply(
+                    operation,
+                    &mut host,
+                    service.as_mut(),
+                    &catalog,
+                    &mut workspace,
+                )
             };
             if updates
                 .send(Update {
@@ -490,8 +541,9 @@ where
         }
         Ok(false)
     })();
-    let report = host.close_all(&mut service);
-    service.close_project(project);
+    // Disconnect only the panel's own client. Never close a borrowed project
+    // or stop its capture as part of panel teardown.
+    let report = host.close_all(service.as_mut());
     if report.failed != 0 {
         return Err(Error::ShutdownFailed);
     }
