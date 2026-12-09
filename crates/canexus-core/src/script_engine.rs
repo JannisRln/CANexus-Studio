@@ -514,18 +514,26 @@ impl ScriptEngine {
         if binding.is_some() {
             let bootstrap = if tests.is_some() {
                 concat!(
+                    include_str!("script_engine/runtime_worker.py"),
+                    "\n",
                     include_str!("script_engine/worker.py"),
                     "\n",
                     include_str!("script_engine/test_worker.py")
                 )
             } else if is_prepared {
                 concat!(
+                    include_str!("script_engine/runtime_worker.py"),
+                    "\n",
                     include_str!("script_engine/worker.py"),
                     "\n",
                     include_str!("script_engine/prepare_worker.py")
                 )
             } else {
-                include_str!("script_engine/worker.py")
+                concat!(
+                    include_str!("script_engine/runtime_worker.py"),
+                    "\n",
+                    include_str!("script_engine/worker.py")
+                )
             };
             command.args(["-I", "-c", bootstrap]);
             command.stdin(Stdio::piped());
