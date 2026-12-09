@@ -6,11 +6,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use toml_edit::DocumentMut;
+use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 use crate::{
-    load_str, parse_definition, read_project_text, ChannelDefinition, LoadError, LoadedProject,
-    ProjectDefinition, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
+    load_str, parse_definition, read_project_text, validate_channel_definitions, ChannelDefinition,
+    LoadError, LoadedProject, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
 };
 
 /// Whether the save changed the file.
@@ -163,9 +163,8 @@ impl WorkspaceEdit {
             return Ok(WorkspaceSaveOutcome::Unchanged);
         }
 
-        let replacement = ProjectDefinition::new(current.name, BTreeMap::new(), channels.clone())
-            .to_toml_string();
-        let edited = replace_section(&self.original, &replacement, "channels")?;
+        validate_channel_definitions(channels).map_err(WorkspaceSaveError::Edit)?;
+        let edited = edit_channels(&self.original, &current.channels, channels)?;
         if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
             return Err(LoadError::TooLarge {
                 limit: MAX_PROJECT_FILE_BYTES,
@@ -265,11 +264,13 @@ fn edit_document(
     })
 }
 
-/// Replace only a named TOML section, preserving unrelated syntax and the BOM.
-fn replace_section(
+/// Update individual fields instead of regenerating the entire channel section.
+/// Retained tables, keys, comments and unchanged numeric/string spelling keep
+/// their original decoration. New channel names are appended in sorted order.
+fn edit_channels(
     original: &str,
-    replacement: &str,
-    section: &str,
+    current: &BTreeMap<String, ChannelDefinition>,
+    desired: &BTreeMap<String, ChannelDefinition>,
 ) -> Result<String, WorkspaceSaveError> {
     let bom = original.starts_with('\u{feff}');
     let mut document: DocumentMut = original
@@ -277,12 +278,52 @@ fn replace_section(
         .unwrap_or(original)
         .parse()
         .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-    let mut replacement: DocumentMut = replacement
-        .parse()
-        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-    document.as_table_mut().remove(section);
-    if let Some(item) = replacement.as_table_mut().remove(section) {
-        document.as_table_mut().insert(section, item);
+    if desired.is_empty() {
+        document.as_table_mut().remove("channels");
+    } else {
+        if !document.as_table().contains_key("channels") {
+            let mut table = Table::new();
+            table.set_implicit(true);
+            document.as_table_mut().insert("channels", Item::Table(table));
+        }
+        let section = document["channels"]
+            .as_table_like_mut()
+            .ok_or_else(|| WorkspaceSaveError::Edit("channels must be a table".into()))?;
+        for name in current.keys().filter(|name| !desired.contains_key(*name)) {
+            section.remove(name);
+        }
+        for (name, channel) in desired {
+            if let Some(previous) = current.get(name) {
+                if previous == channel {
+                    continue;
+                }
+                let fields = section
+                    .get_mut(name)
+                    .and_then(Item::as_table_like_mut)
+                    .ok_or_else(|| WorkspaceSaveError::Edit(format!("missing channel {name}")))?;
+                if previous.kind != channel.kind {
+                    set_channel_field(fields, "type", value(channel.kind.key()));
+                }
+                if previous.bitrate != channel.bitrate {
+                    set_channel_field(fields, "bitrate", value(i64::from(channel.bitrate)));
+                }
+                if previous.data_bitrate != channel.data_bitrate {
+                    if let Some(rate) = channel.data_bitrate {
+                        set_channel_field(fields, "data_bitrate", value(i64::from(rate)));
+                    } else {
+                        fields.remove("data_bitrate");
+                    }
+                }
+            } else {
+                let mut fields = Table::new();
+                fields.insert("type", value(channel.kind.key()));
+                fields.insert("bitrate", value(i64::from(channel.bitrate)));
+                if let Some(rate) = channel.data_bitrate {
+                    fields.insert("data_bitrate", value(i64::from(rate)));
+                }
+                section.insert(name, Item::Table(fields));
+            }
+        }
     }
     let edited = document.to_string();
     Ok(if bom {
@@ -290,6 +331,17 @@ fn replace_section(
     } else {
         edited
     })
+}
+
+fn set_channel_field(fields: &mut dyn TableLike, key: &str, mut replacement: Item) {
+    if let Some(existing) = fields.get_mut(key) {
+        if let (Some(old), Some(new)) = (existing.as_value(), replacement.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
+        }
+        *existing = replacement;
+    } else {
+        fields.insert(key, replacement);
+    }
 }
 
 #[cfg(test)]

@@ -17,10 +17,10 @@ use std::{
 };
 
 use canexus_project::{
-    ChannelDefinition, ChannelKind, Diagnostic, LoadedProject, ResolvedResource, ResourceChange,
-    ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition,
-    WorkspaceEdit, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN,
-    NOMINAL_BITRATE_RANGE,
+    valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
+    LoadedProject, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch,
+    RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveOutcome,
+    DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use eframe::egui;
 
@@ -246,6 +246,7 @@ impl ProjectUi {
         if self.workspace_busy() || self.channels.is_busy() {
             return Err("A project or mapping operation is already in progress".into());
         }
+        validate_channel_definitions(&self.channel_draft)?;
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
         let channels = self.channel_draft.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -670,10 +671,7 @@ impl ProjectUi {
                 )
                 .labelled_by(label.id);
                 let name = self.new_channel_name.trim();
-                let valid = !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                let valid = valid_channel_name(name)
                     && !self.channel_draft.contains_key(name)
                     && self.channel_draft.len() < MAX_CHANNELS;
                 if ui
@@ -695,12 +693,19 @@ impl ProjectUi {
                 }
             });
             let dirty = self.channel_draft != saved;
+            let validation = validate_channel_definitions(&self.channel_draft);
             if dirty {
-                ui.label("Unsaved measurement channels; capture uses only saved settings.");
+                ui.label("Unsaved measurement channels; save or discard before physical capture.");
+            }
+            if let Err(error) = &validation {
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(dirty, egui::Button::new("Save measurement channels"))
+                    .add_enabled(
+                        dirty && validation.is_ok(),
+                        egui::Button::new("Save measurement channels"),
+                    )
                     .clicked()
                 {
                     if let Err(error) = self.request_channel_save() {

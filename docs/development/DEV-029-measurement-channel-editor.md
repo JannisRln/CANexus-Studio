@@ -15,9 +15,11 @@ automatically opened adapter. CAN FD defaults to 2 Mbit/s data rate when selecte
 The existing project manifest edit session serializes workspace and channel
 writes on one worker at a time, verifies the original bytes, validates the
 result with the existing schema, preserves unrelated TOML sections, and
-atomically replaces the same `canexus.toml`. A changed channel section is
-regenerated in deterministic name order; comments within that section can be
-lost on an explicit edit. Unknown or invalid existing channel fields block
+atomically replaces the same `canexus.toml`. The follow-up editor patches individual changed fields instead of regenerating
+the channel section. Unchanged channel values, retained field comments and
+table order are preserved; deleted fields or channels lose their own comments.
+New channel names are appended in deterministic name order. Typed validation
+runs before dispatching a save worker and again at the headless save boundary. Unknown or invalid existing channel fields block
 editing until repaired manually. External edits cause a conflict rather than
 silent overwrite. No extra ECU runtime files are introduced.
 
@@ -41,3 +43,12 @@ available; rustfmt, Clippy, build and test execution are not claimed.
 Exact-head CI and native GUI/bench acceptance remain required. Protocol-specific
 measurement objects, XCP DAQ/polling, recording settings and generalized
 measurement pipelines are outside this increment.
+
+## Follow-up validation and Git-friendly edits
+
+The shared typed validator enforces the existing schema limits before building
+TOML; the edited manifest is still parsed independently and unrelated semantic
+data compared before persistence. The desktop disables Save on an invalid
+draft and identifies the failing field. Missing CAN FD data bitrate remains
+valid portable configuration; backend-specific readiness is separate. This
+increment does not change hardware mapping, TX policy, or the project schema.
