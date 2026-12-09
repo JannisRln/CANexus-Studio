@@ -25,7 +25,7 @@ const PERIOD: usize = 512;
 const SEEK_SEED: u64 = 0x0043_414e_4558_5553;
 
 fn fixture_event(sequence: usize) -> Observed<CanFrame> {
-    let fd = sequence / 4 % 2 != 0;
+    let fd = !(sequence / 4).is_multiple_of(2);
     let (flags, dlc, len) = if fd {
         (CanFrameFlags::FD, 15, 64)
     } else {
@@ -45,7 +45,7 @@ fn fixture_event(sequence: usize) -> Observed<CanFrame> {
             TimestampOrigin::Synthetic,
             TimestampQuality::Uncorrelated,
         ),
-        direction: if sequence / PERIOD % 2 == 0 {
+        direction: if (sequence / PERIOD).is_multiple_of(2) {
             EventDirection::Rx
         } else {
             EventDirection::Tx
