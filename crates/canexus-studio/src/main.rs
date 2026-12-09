@@ -3281,6 +3281,8 @@ impl App {
                 {
                     self.layout_message = Some(format!("Unable to change panels: {error:?}"));
                 }
+            }
+        }
         // Hidden by default and absent from the toolbar until opened (from
         // the palette); only then does it offer a way to hide it again.
         if self.layout.contains(&Panel::AccessAudit) && ui.button("Hide Access & Audit").clicked() {
@@ -3653,8 +3655,6 @@ impl App {
                     .filter(|capture| !capture.is_stopping())
                     .map(Capture::tx);
                 self.send.stop_all(link.as_ref());
-            }
-        }
             }
             CommandId::FloatPanel(panel) => {
                 let panel = self.resolve_command_panel(panel);
