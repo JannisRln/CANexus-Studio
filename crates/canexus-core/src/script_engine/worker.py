@@ -328,6 +328,15 @@ def _channel_params(channel):
     return {"channel": channel}
 
 
+def subscription_stats(*, channel=None):
+    """Read cumulative channel consumer counters without consuming events.
+
+    Counters describe the host queue, not successful Python callback delivery.
+    This uses the independent control stream and does not wait for live data.
+    """
+    return _call("subscription_stats", _channel_params(channel))
+
+
 def poll_can(limit=32, *, channel=None):
     """Read live CAN observations and cumulative subscription overflow."""
     if type(limit) is not int or not 1 <= limit <= 32:
@@ -597,6 +606,7 @@ sdk.ping = ping
 sdk.project_info = project_info
 sdk.trace = trace
 sdk.channels = channels
+sdk.subscription_stats = subscription_stats
 sdk.transport_info = transport_info
 sdk.buffer_capabilities = buffer_capabilities
 sdk.CanBatch = CanBatch
