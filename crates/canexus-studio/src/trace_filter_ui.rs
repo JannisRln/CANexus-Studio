@@ -63,7 +63,7 @@ enum Action {
 }
 
 fn stage_id() -> egui::Id {
-    egui::Id::new("trace-filter-staged-targets")
+    egui::Id::unique("trace-filter-staged-targets")
 }
 
 /// The last explicitly selected compatible source objects can also be added
@@ -185,7 +185,7 @@ pub(crate) fn show(
     groups: &mut FilterGroups,
     dbc: &[DbcSlot],
 ) {
-    let owner = egui::Id::new(("trace-filter-groups", state.instance));
+    let owner = egui::Id::unique(("trace-filter-groups", state.instance));
     let selection = &mut state.selection;
     let group_list = &groups.groups;
     let ordered: Vec<_> = [FilterKind::Pass, FilterKind::Stop]
