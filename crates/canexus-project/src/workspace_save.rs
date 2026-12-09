@@ -202,6 +202,85 @@ impl WorkspaceEdit {
         Ok(WorkspaceSaveOutcome::Updated)
     }
 
+    /// Replaces only the portable Python source reference list. Retained
+    /// array entries keep their TOML decoration; no source files are created,
+    /// executed or deleted. The loaded resource metadata is refreshed on
+    /// this worker before publication to the caller.
+    pub fn save_scripts(
+        &mut self,
+        scripts: &[String],
+    ) -> Result<(WorkspaceSaveOutcome, LoadedProject), WorkspaceSaveError> {
+        use crate::{ProjectInstance, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
+
+        if read_project_text(&self.path)? != self.original {
+            return Err(WorkspaceSaveError::Conflict);
+        }
+        let (current, diagnostics) = parse_definition(&self.original)?;
+        let is_script = |diagnostic: &crate::Diagnostic| {
+            diagnostic.key_path == "resources"
+                || diagnostic.key_path == "resources.scripts"
+                || diagnostic.key_path.starts_with("resources.scripts[")
+                || diagnostic.key_path.starts_with("resources.scripts.")
+        };
+        if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| is_script(diagnostic)) {
+            return Err(WorkspaceSaveError::Edit(format!(
+                "repair the existing script reference list first: {diagnostic}"
+            )));
+        }
+        let previous = current
+            .resources
+            .get(&ResourceKind::Scripts)
+            .map_or(&[][..], Vec::as_slice);
+        if previous == scripts {
+            let loaded = load_str_with_pages(&self.path, &self.original, self.workspace.clone())?;
+            return Ok((WorkspaceSaveOutcome::Unchanged, loaded));
+        }
+        if scripts.len() > MAX_RESOURCES_PER_KIND {
+            return Err(WorkspaceSaveError::Edit("too many script references".into()));
+        }
+        let instance = ProjectInstance::new(&self.path)?;
+        for (index, script) in scripts.iter().enumerate() {
+            if previous.contains(script) {
+                continue;
+            }
+            if script.is_empty()
+                || script.len() > MAX_RESOURCE_LEN
+                || scripts[..index].contains(script)
+            {
+                return Err(WorkspaceSaveError::Edit("invalid or duplicate script reference".into()));
+            }
+            let input = instance
+                .input(script)
+                .map_err(|error| WorkspaceSaveError::Edit(format!("script path: {error:?}")))?;
+            if input.path().extension().and_then(|value| value.to_str()) != Some("py") {
+                return Err(WorkspaceSaveError::Edit("expected a project-local .py file".into()));
+            }
+            input.open()?;
+        }
+        let edited = edit_scripts(&self.original, scripts)?;
+        if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
+            return Err(LoadError::TooLarge {
+                limit: MAX_PROJECT_FILE_BYTES,
+            }
+            .into());
+        }
+        let loaded = load_str_with_pages(&self.path, &edited, self.workspace.clone())?;
+        if loaded
+            .definition
+            .resources
+            .get(&ResourceKind::Scripts)
+            .map_or(&[][..], Vec::as_slice)
+            != scripts
+            || without_scripts(&self.original)? != without_scripts(&edited)?
+        {
+            return Err(WorkspaceSaveError::Edit(
+                "script round-trip failed or unrelated project data would change".into(),
+            ));
+        }
+        self.persist_edit(edited)?;
+        Ok((WorkspaceSaveOutcome::Updated, loaded))
+    }
+
     fn persist_edit(&mut self, edited: String) -> Result<(), WorkspaceSaveError> {
         let parent = self
             .path
@@ -231,6 +310,72 @@ impl WorkspaceEdit {
         self.original = edited;
         Ok(())
     }
+}
+
+fn without_scripts(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
+    let mut table: toml::Table = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .parse()
+        .map_err(|error: toml::de::Error| WorkspaceSaveError::Edit(error.to_string()))?;
+    if let Some(resources) = table.get_mut("resources").and_then(toml::Value::as_table_mut) {
+        resources.remove("scripts");
+        if resources.is_empty() {
+            table.remove("resources");
+        }
+    }
+    Ok(table)
+}
+
+fn edit_scripts(original: &str, scripts: &[String]) -> Result<String, WorkspaceSaveError> {
+    let bom = original.starts_with('\u{feff}');
+    let mut document: DocumentMut = original
+        .strip_prefix('\u{feff}')
+        .unwrap_or(original)
+        .parse()
+        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
+    if !document.as_table().contains_key("resources") {
+        document
+            .as_table_mut()
+            .insert("resources", Item::Table(Table::new()));
+    }
+    let section = document["resources"]
+        .as_table_like_mut()
+        .ok_or_else(|| WorkspaceSaveError::Edit("resources must be a table".into()))?;
+    if scripts.is_empty() {
+        section.remove("scripts");
+    } else {
+        if section.get("scripts").is_none() {
+            section.insert("scripts", value(toml_edit::Array::new()));
+        }
+        let array = section
+            .get_mut("scripts")
+            .and_then(Item::as_array_mut)
+            .ok_or_else(|| WorkspaceSaveError::Edit("scripts must be an array".into()))?;
+        for (index, script) in scripts.iter().enumerate() {
+            if array.get(index).and_then(toml_edit::Value::as_str) == Some(script.as_str()) {
+                continue;
+            }
+            if let Some(position) = ((index + 1)..array.len()).find(|position| {
+                array.get(*position).and_then(toml_edit::Value::as_str) == Some(script.as_str())
+            }) {
+                for _ in index..position {
+                    array.remove(index);
+                }
+            } else {
+                array.insert(index, script.as_str());
+            }
+        }
+        while array.len() > scripts.len() {
+            array.remove(scripts.len());
+        }
+    }
+    let edited = document.to_string();
+    Ok(if bom {
+        format!("\u{feff}{edited}")
+    } else {
+        edited
+    })
 }
 
 fn without_section(text: &str, section: &str) -> Result<toml::Table, WorkspaceSaveError> {
@@ -505,5 +650,41 @@ mod channel_tests {
         let mut edit = WorkspaceEdit::open(&path).unwrap();
         assert!(edit.save_channels(&BTreeMap::new()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), unknown);
+    }
+}
+
+
+#[cfg(test)]
+mod script_reference_tests {
+    use super::*;
+
+    #[test]
+    fn script_reference_edits_preserve_unrelated_project_data_and_never_execute_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        let text = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\ndbc = ['bus.dbc'] # keep this\nscripts = ['a.py'] # keep comment\n[channels.powertrain]\ntype = 'can'\nbitrate = 500000\n";
+        fs::write(&path, text).unwrap();
+        for script in ["a.py", "b.py"] {
+            fs::write(dir.path().join(script), "raise RuntimeError('must never execute')").unwrap();
+        }
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let (outcome, loaded) = editor.save_scripts(&["a.py".into(), "b.py".into()]).unwrap();
+        assert_eq!(outcome, WorkspaceSaveOutcome::Updated);
+        assert_eq!(loaded.definition.resources[&crate::ResourceKind::Scripts], ["a.py", "b.py"]);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("dbc = ['bus.dbc'] # keep this"));
+        assert!(edited.contains("name = 'ECU'"));
+        assert!(edited.contains("bitrate = 500000"));
+        assert_eq!(without_scripts(text).unwrap(), without_scripts(&edited).unwrap());
+        assert_eq!(editor.save_scripts(&["a.py".into(), "b.py".into()]).unwrap().0, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(editor.save_scripts(&["../escape.py".into()]).is_err());
+        assert!(editor.save_scripts(&["missing.py".into()]).is_err());
+        editor.save_scripts(&["b.py".into()]).unwrap();
+        assert!(dir.path().join("a.py").is_file());
+        let externally_edited = fs::read_to_string(&path).unwrap() + "\n# external edit\n";
+        fs::write(&path, &externally_edited).unwrap();
+        assert!(matches!(editor.save_scripts(&[]), Err(WorkspaceSaveError::Conflict)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), externally_edited);
     }
 }
