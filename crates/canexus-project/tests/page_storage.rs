@@ -3,8 +3,8 @@ use std::path::Path;
 use std::process::Command;
 
 use canexus_project::{
-    load, new_workspace_id, WorkspaceCommand, WorkspaceDefinition, WorkspaceEdit, WorkspacePage,
-    WorkspaceSaveError, WorkspaceSaveOutcome,
+    load, new_workspace_id, DockNode, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
+    WorkspaceEdit, WorkspacePage, WorkspaceSaveError, WorkspaceSaveOutcome,
 };
 
 const ROOT: &str = "schema_version = 1\n[project]\nname = 'ECU' # keep\n";
@@ -329,7 +329,22 @@ fn explicit_page_names_are_portable_and_collision_safe() {
 fn explicit_file_rename_preserves_comments_order_and_widget_identity() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = init(dir.path());
-    let mut draft = model(vec![page(A, A), page(B, "Diagnostics")]);
+    let mut source = page(A, A);
+    source.root = Some("root".into());
+    let widget_id = new_workspace_id().unwrap();
+    source.widgets.push(WidgetInstance {
+        id: widget_id.clone(),
+        kind: "builtin.trace".into(),
+        title: "Trace".into(),
+        configuration_version: 1,
+        configuration: String::new(),
+    });
+    source.nodes.push(DockNode::Tabs {
+        id: "root".into(),
+        widgets: vec![widget_id.clone()],
+        active: 0,
+    });
+    let mut draft = model(vec![source, page(B, "Diagnostics")]);
     let mut edit = WorkspaceEdit::open(&manifest).unwrap();
     edit.save(Some(&draft)).unwrap();
     let original = page_path(dir.path(), A);
@@ -354,10 +369,17 @@ fn explicit_file_rename_preserves_comments_order_and_widget_identity() {
     edit.save(Some(&draft)).unwrap();
     assert!(!original.exists());
     let renamed = page_path(dir.path(), "engine-control");
-    assert!(fs::read_to_string(&renamed).unwrap().starts_with("# retain this comment\n"));
+    assert!(fs::read_to_string(&renamed)
+        .unwrap()
+        .starts_with("# retain this comment\n"));
     assert_eq!(fs::read_to_string(sibling).unwrap(), sibling_text);
     let restored = load(&manifest).unwrap().definition.workspace.unwrap();
     assert!(restored.same_portable_layout(&draft));
     assert_eq!(restored.pages()[0].id, "engine-control");
+    assert_eq!(restored.pages()[0].widgets[0].id, widget_id);
     assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
+    assert_eq!(
+        edit.save(Some(&draft)).unwrap(),
+        WorkspaceSaveOutcome::Unchanged
+    );
 }

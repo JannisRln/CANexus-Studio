@@ -324,6 +324,11 @@ impl PageStore {
         let mut order_files = self.files.clone();
         if let Some(model) = desired {
             for page in pages {
+                // The destination may already have been saved by an earlier
+                // edit; in that case its current bytes are authoritative.
+                if self.files.contains_key(&page.id) {
+                    continue;
+                }
                 let Some(history) = model.page_renames.get(&page.id) else {
                     continue;
                 };
@@ -333,7 +338,7 @@ impl PageStore {
                 let Some(source) = source else {
                     continue;
                 };
-                if self.files.contains_key(&page.id) || sources.values().any(|old| old == source) {
+                if sources.values().any(|old| old == source) {
                     return Err(WorkspaceSaveError::Edit(
                         "page rename would reuse an existing file; save separately".into(),
                     ));

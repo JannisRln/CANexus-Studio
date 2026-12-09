@@ -111,7 +111,9 @@ impl WorkspaceDefinition {
                 let mut sources = renames.remove(&page).unwrap_or_default();
                 sources.retain(|source| source != &page && source != &new_id);
                 if sources.len() >= 64 {
-                    return Err(invalid("too many pending page renames; save and reopen first"));
+                    return Err(invalid(
+                        "too many pending page renames; save and reopen first",
+                    ));
                 }
                 sources.insert(0, page);
                 renames.insert(new_id, sources);
