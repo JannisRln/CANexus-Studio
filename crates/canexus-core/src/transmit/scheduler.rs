@@ -494,7 +494,11 @@ impl TxScheduler {
     /// Atomically replaces the active signal set of a DBC cyclic job.
     /// The next slot uses the new encoding; failure preserves all old values.
     /// Does not restart the job, reset its slot counter or rewrite issued requests.
-    pub fn replace_signals(&mut self, job: JobId, values: Vec<(String, f64)>) -> Result<(), TxError> {
+    pub fn replace_signals(
+        &mut self,
+        job: JobId,
+        values: Vec<(String, f64)>,
+    ) -> Result<(), TxError> {
         let result = match self.jobs.get_mut(&job) {
             None => Err(TxError::UnknownJob(job)),
             Some(entry) => entry
