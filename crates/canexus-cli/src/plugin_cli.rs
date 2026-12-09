@@ -152,7 +152,9 @@ fn management(arguments: &[OsString]) -> Option<ExitCode> {
     let result = match command {
         "list" => list(arguments),
         "install" => match arguments {
-            [_, root, source] if Path::new(root).is_absolute() && Path::new(source).is_absolute() => {
+            [_, root, source]
+                if Path::new(root).is_absolute() && Path::new(source).is_absolute() =>
+            {
                 operation(
                     plugin_package::install(Path::new(root), Path::new(source))
                         .map(|package| {
@@ -359,11 +361,15 @@ fn list_packages(root: PathBuf, trust: Option<&Path>, verify: bool) -> Result<()
                         clean = false;
                     }
                 }
-                let approved = Pin::candidate(package, target)
-                    .is_ok_and(|pin| trust.is_approved(&pin));
+                let approved =
+                    Pin::candidate(package, target).is_ok_and(|pin| trust.is_approved(&pin));
                 println!(
                     "  {}",
-                    if approved { "approved-metadata" } else { "unapproved" }
+                    if approved {
+                        "approved-metadata"
+                    } else {
+                        "unapproved"
+                    }
                 );
                 if verify {
                     match plugin_package::verify_integrity(package) {
@@ -463,11 +469,14 @@ fn check_plan(
             // The project check below already reports each declared root.
             continue;
         }
-        let approved = Pin::candidate(package, target)
-            .is_ok_and(|pin| trust.is_approved(&pin));
+        let approved = Pin::candidate(package, target).is_ok_and(|pin| trust.is_approved(&pin));
         println!(
             "  {id} transitive {}",
-            if approved { "approved-metadata" } else { "unapproved" }
+            if approved {
+                "approved-metadata"
+            } else {
+                "unapproved"
+            }
         );
         clean &= approved;
         if verify_integrity {
