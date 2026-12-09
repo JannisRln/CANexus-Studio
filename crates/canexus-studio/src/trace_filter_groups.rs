@@ -188,8 +188,23 @@ pub(crate) struct FilterGroups {
 }
 
 impl FilterGroups {
-    pub(crate) fn is_default(&self) -> bool {
-        self == &Self::default()
+    /// New Trace views start with one editable, disabled Pass group.
+    pub(crate) fn starter() -> Self {
+        Self {
+            bypass: false,
+            groups: vec![Group {
+                key: 1,
+                name: "Pass filter 1".into(),
+                kind: FilterKind::Pass,
+                enabled: false,
+                rules: Vec::new(),
+            }],
+            next_key: 1,
+        }
+    }
+
+    pub(crate) fn is_starter(&self) -> bool {
+        self == &Self::starter()
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -541,6 +556,24 @@ mod tests {
     use super::*;
     use crate::trace_projection::test_event;
     use canexus_core::event::ChannelId;
+
+    #[test]
+    fn starter_pass_filter_does_not_filter_until_enabled() {
+        let mut groups = FilterGroups::starter();
+        let first = test_event(1);
+        let mut second = first;
+        second.channel = ChannelId::new(1);
+        assert!(groups.validate().is_ok());
+        assert_eq!(groups.active_count(), 0);
+        groups.add_targets(1, &[Target::frame(&first)]).unwrap();
+        assert!(!groups.active());
+        assert!(groups.compile(&[]).unwrap().matches(&[], &second));
+        groups.groups[0].enabled = true;
+        assert!(groups.active());
+        let compiled = groups.compile(&[]).unwrap();
+        assert!(compiled.matches(&[], &first));
+        assert!(!compiled.matches(&[], &second));
+    }
 
     #[test]
     fn enabled_groups_union_and_stop_precedence() {
