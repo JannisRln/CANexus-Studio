@@ -200,9 +200,15 @@ pub(crate) fn show(
         .data(|data| data.get_temp::<Vec<Target>>(stage_id()))
         .unwrap_or_default();
     let mut actions = Vec::new();
-    egui::CollapsingHeader::new(format!("Pass / Stop filters ({})", groups.active_count()))
+    let starter = groups.is_starter();
+    let title = if starter {
+        "Pass / Stop filters (0) · Pass filter disabled".to_owned()
+    } else {
+        format!("Pass / Stop filters ({})", groups.active_count())
+    };
+    egui::CollapsingHeader::new(title)
         .id_salt(owner)
-        .default_open(!groups.groups.is_empty())
+        .default_open(!groups.groups.is_empty() && !starter)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("+ Pass filter").clicked() {

@@ -1742,7 +1742,8 @@ mod tests {
         let base = archive_snapshot(count);
         let dbc = byte0_dbc(true);
         let mut pass = ModeControls::default();
-        let key = pass.groups.add_group(FilterKind::Pass).unwrap();
+        let key = pass.groups.groups[0].key;
+        pass.groups.groups[0].enabled = true;
         let target = Target::from_dbc(
             &dbc[0],
             canexus_core::can::CanId::standard(0x100).unwrap(),

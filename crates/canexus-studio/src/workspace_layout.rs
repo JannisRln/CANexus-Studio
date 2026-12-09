@@ -102,6 +102,7 @@ where
     }
     Ok(order)
 }
+pub(crate) const DEFAULT_DATA_WIDTH: f32 = 240.0;
 const MIN_COLUMN_WIDTH: f32 = 40.0;
 const MAX_COLUMN_WIDTH: f32 = 500.0;
 // Keep the dropdown bounded; the entire workspace file is capped at 16 KiB.
@@ -168,7 +169,7 @@ impl Default for TraceColumns {
             width_channel: 72.0,
             width_id: 100.0,
             width_format: 85.0,
-            width_data: 82.0,
+            width_data: DEFAULT_DATA_WIDTH,
             width_count: 72.0,
             width_cycle: 90.0,
             width_delta: 100.0,
@@ -182,6 +183,17 @@ impl Default for TraceColumns {
 }
 
 impl TraceColumns {
+    /// An engineering-oriented layout with decoded names, direction and DLC.
+    /// The existing column preset and persistence contracts remain unchanged.
+    pub(crate) fn analysis() -> Self {
+        Self {
+            dir: true,
+            name: true,
+            dlc: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn visible(&self, column: crate::trace_controls::Column) -> bool {
         use crate::trace_controls::Column;
         match column {
