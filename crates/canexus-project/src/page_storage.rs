@@ -410,10 +410,22 @@ impl PageStore {
     }
 }
 
+/// Releases the OS lock explicitly before closing its handle. On Unix, a
+/// concurrent fork can temporarily retain the open file description even
+/// when the original descriptor is closed (including with close-on-exec).
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // Closing the handle is still the fallback if unlocking fails.
+        let _ = self.0.unlock();
+    }
+}
+
 /// A cooperating writer lock is outside the checkout. Canonicalizing the
 /// project parent gives independent worktrees independent locks. The file is
 /// intentionally retained: deleting a locked inode would break exclusion.
-fn writer_lock(project: &Path) -> Result<File, WorkspaceSaveError> {
+fn writer_lock(project: &Path) -> Result<WriterLock, WorkspaceSaveError> {
     let root = fs::canonicalize(
         project
             .parent()
@@ -468,7 +480,7 @@ fn writer_lock(project: &Path) -> Result<File, WorkspaceSaveError> {
     file.try_lock().map_err(|error| {
         WorkspaceSaveError::Edit(format!("another page writer is active: {error:?}"))
     })?;
-    Ok(file)
+    Ok(WriterLock(file))
 }
 
 fn merge_stores(
@@ -933,6 +945,24 @@ mod tests {
         assert_eq!(reopened.files[d].page.name, "D");
         assert_eq!(reopened.files[a].page.name, "Renamed");
         assert!(store.pending.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_lock_releases_with_an_inherited_descriptor_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("canexus.toml");
+        let first = writer_lock(&project).unwrap();
+        // A cloned descriptor shares the open file description, just like
+        // a descriptor inherited by a child between fork and exec.
+        let inherited = first.0.try_clone().unwrap();
+        assert!(writer_lock(&project).is_err());
+        drop(first);
+        let second = writer_lock(&project).unwrap();
+        drop(inherited);
+        assert!(writer_lock(&project).is_err());
+        drop(second);
+        assert!(writer_lock(&project).is_ok());
     }
 
     #[test]
