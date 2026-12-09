@@ -3144,6 +3144,7 @@ impl App {
         self.layout_message = Some(match pages.restore_saved(saved) {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views, false);
+                self.project.acknowledge_workspace_merge();
                 "Saved project layout restored; unsaved layout changes discarded".into()
             }
             Err(error) => format!("Unable to restore project layout: {error}"),
@@ -4288,6 +4289,28 @@ impl eframe::App for App {
             self.signals.apply_project_dbcs(dbcs);
             self.plugins.set_project(self.project.open_project());
             self.install_open_project_workspace();
+        }
+        if let Some((submitted, saved)) = self.project.take_workspace_merge() {
+            if self.sync_project_page().is_ok()
+                && self.project_pages.as_ref().is_some_and(|pages| {
+                    pages.model().same_portable_layout(&submitted)
+                })
+            {
+                if let Some(pages) = &mut self.project_pages {
+                    match pages.restore_saved(Some(saved)) {
+                        Ok((layout, views)) => {
+                            self.install_workspace_page(layout, views, true);
+                            self.project.acknowledge_workspace_merge();
+                            self.layout_message = Some("Independent external page edits merged".into());
+                        }
+                        Err(error) => self.layout_message = Some(format!("Merged layout saved but cannot be displayed: {error}")),
+                    }
+                }
+            } else {
+                self.layout_message = Some(
+                    "Merged layout saved; newer local edits retained. Restore saved layout to resolve before saving again.".into(),
+                );
+            }
         }
         // Invalidate ephemeral project modes even when Device setup is hidden.
         if self.source_choice == SourceChoice::Vector && self.project.hardware_setup().is_err() {

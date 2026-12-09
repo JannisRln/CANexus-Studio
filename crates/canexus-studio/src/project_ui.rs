@@ -2,7 +2,7 @@
 //!
 //! The project file is parsed by `canexus-project` on a background thread;
 //! the UI thread only polls the result. Loading is read-only; explicit workspace
-//! saves update only the project manifest on a worker (REQ-PROJ-011).
+//! saves update only affected project page files on a worker (REQ-PROJ-011).
 //! The project path is not persisted (REQ-PATH-001/003). Only `dbc` resources are applied in this increment,
 //! through [`crate::signals::SignalWorkspace::apply_project_dbcs`]; the other
 //! kinds are listed with their status.
@@ -104,7 +104,7 @@ impl ResourceScanJob {
     }
 }
 
-type WorkspaceSaveResult = (WorkspaceEdit, Result<WorkspaceSaveOutcome, String>);
+type WorkspaceSaveResult = (WorkspaceEdit, WorkspaceDefinition, Result<WorkspaceSaveOutcome, String>);
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type ChannelSaveResult = (
     WorkspaceEdit,
@@ -120,6 +120,8 @@ pub struct ProjectUi {
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
+    workspace_merge: Option<(WorkspaceDefinition, WorkspaceDefinition)>,
+    workspace_merge_pending: bool,
     channel_draft: ChannelDefinitions,
     new_channel_name: String,
     channel_save: Option<mpsc::Receiver<ChannelSaveResult>>,
@@ -152,6 +154,8 @@ impl ProjectUi {
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
+            workspace_merge: None,
+            workspace_merge_pending: false,
             channel_draft: BTreeMap::new(),
             new_channel_name: String::new(),
             channel_save: None,
@@ -302,13 +306,16 @@ impl ProjectUi {
         if self.workspace_busy() {
             return Err("A project operation is already in progress".into());
         }
+        if self.workspace_merge_pending {
+            return Err("Restore the saved merged layout before saving another draft".into());
+        }
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("project-workspace-save".into())
             .spawn(move || {
                 let result = editor.save(Some(&model)).map_err(|error| error.to_string());
-                let _ = sender.send((editor, result));
+                let _ = sender.send((editor, model, result));
             })
             .map_err(|error| error.to_string())?;
         self.workspace_save = Some(receiver);
@@ -318,6 +325,14 @@ impl ProjectUi {
 
     pub(crate) fn workspace_message(&self) -> Option<&str> {
         self.workspace_message.as_deref()
+    }
+
+    pub(crate) fn take_workspace_merge(&mut self) -> Option<(WorkspaceDefinition, WorkspaceDefinition)> {
+        self.workspace_merge.take()
+    }
+
+    pub(crate) fn acknowledge_workspace_merge(&mut self) {
+        self.workspace_merge_pending = false;
     }
 
     fn poll_workspace_save(&mut self) {
@@ -331,9 +346,15 @@ impl ProjectUi {
         };
         self.workspace_save = None;
         self.workspace_message = Some(match result {
-            Some((editor, Ok(outcome))) => {
+            Some((editor, submitted, Ok(outcome))) => {
                 if let Some(project) = &mut self.open {
                     project.definition.workspace = editor.workspace().cloned();
+                }
+                if let Some(saved) = editor.workspace() {
+                    if !saved.same_portable_layout(&submitted) {
+                        self.workspace_merge = Some((submitted, saved.clone()));
+                        self.workspace_merge_pending = true;
+                    }
                 }
                 self.workspace_edit = Some(editor);
                 match outcome {
@@ -341,7 +362,12 @@ impl ProjectUi {
                     WorkspaceSaveOutcome::Updated => "Project layout saved in canexus/pages".into(),
                 }
             }
-            Some((_, Err(error))) => format!("Unable to save project layout: {error}"),
+            Some((editor, _, Err(error))) => {
+                // A failed multi-file save may have published a prefix.
+                // Keep its exact baseline and the user's current GUI draft.
+                self.workspace_edit = Some(editor);
+                format!("Unable to save project layout: {error}")
+            }
             None => "Project layout save worker stopped unexpectedly".into(),
         });
     }
@@ -397,6 +423,8 @@ impl ProjectUi {
             self.open = None;
             self.workspace_edit = None;
             self.workspace_message = None;
+            self.workspace_merge = None;
+            self.workspace_merge_pending = false;
             self.channel_draft.clear();
             self.new_channel_name.clear();
             self.channel_message = None;
@@ -418,6 +446,8 @@ impl ProjectUi {
                 Ok((project, editor)) => {
                     self.workspace_edit = Some(editor);
                     self.workspace_message = None;
+            self.workspace_merge = None;
+            self.workspace_merge_pending = false;
                     self.channel_draft = project.definition.channels.clone();
                     self.new_channel_name.clear();
                     self.channel_message = None;

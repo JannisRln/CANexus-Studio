@@ -116,10 +116,10 @@ fn comments_and_external_edits_are_preserved() {
     assert!(changed.contains("# inline comment"));
     let external = format!("{changed}# external edit\n");
     fs::write(&path, &external).unwrap();
-    assert!(matches!(
-        edit.save(Some(&draft)),
-        Err(WorkspaceSaveError::Conflict)
-    ));
+    assert_eq!(
+        edit.save(Some(&draft)).unwrap(),
+        WorkspaceSaveOutcome::Unchanged
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), external);
 }
 
@@ -206,4 +206,42 @@ fn independent_git_additions_merge_without_a_manifest_inventory() {
     edit.save(Some(&draft)).unwrap();
     git(dir.path(), &["diff", "--exit-code"]);
     assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
+}
+
+#[test]
+fn three_way_merge_combines_independent_fields_and_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let original = model(vec![page(A, "A")]);
+    WorkspaceEdit::open(&manifest).unwrap().save(Some(&original)).unwrap();
+    let mut left = WorkspaceEdit::open(&manifest).unwrap();
+    let mut right = WorkspaceEdit::open(&manifest).unwrap();
+    let left_draft = model(vec![page(A, "Left"), page(B, "B")]);
+    let mut changed = page(A, "A");
+    changed.floating = true;
+    let right_draft = model(vec![changed, page(C, "C")]);
+    left.save(Some(&left_draft)).unwrap();
+    right.save(Some(&right_draft)).unwrap();
+    let saved = right.workspace().unwrap();
+    assert_eq!(saved.pages().len(), 3);
+    assert_eq!(saved.pages()[0].name, "Left");
+    assert!(saved.pages()[0].floating);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
+}
+
+#[test]
+fn overlapping_field_and_delete_edit_conflicts_leave_files_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let original = model(vec![page(A, "A"), page(B, "B")]);
+    WorkspaceEdit::open(&manifest).unwrap().save(Some(&original)).unwrap();
+    let mut left = WorkspaceEdit::open(&manifest).unwrap();
+    let mut right = WorkspaceEdit::open(&manifest).unwrap();
+    let mut deleting = WorkspaceEdit::open(&manifest).unwrap();
+    left.save(Some(&model(vec![page(A, "Left"), page(B, "B")]))).unwrap();
+    let before = fs::read_to_string(page_path(dir.path(), A)).unwrap();
+    let error = right.save(Some(&model(vec![page(A, "Right"), page(B, "B")]))).unwrap_err();
+    assert!(matches!(error, WorkspaceSaveError::Edit(_)));
+    assert!(deleting.save(Some(&model(vec![page(B, "B")]))).is_err());
+    assert_eq!(fs::read_to_string(page_path(dir.path(), A)).unwrap(), before);
 }

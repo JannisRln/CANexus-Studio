@@ -1,7 +1,7 @@
 //! Independently discovered project page files (ADR-014).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -104,7 +104,11 @@ fn table(path: &Path, text: &str) -> Result<Table, LoadError> {
 }
 
 fn decode(path: &Path, text: String) -> Result<PageFile, LoadError> {
-    let mut root = table(path, &text)?;
+    let (page, order) = decode_table(path, table(path, &text)?)?;
+    Ok(PageFile { page, order, text })
+}
+
+fn decode_table(path: &Path, mut root: Table) -> Result<(WorkspacePage, Option<i64>), LoadError> {
     if root.remove("schema_version").and_then(|v| v.as_integer())
         != Some(i64::from(WORKSPACE_SCHEMA_VERSION))
     {
@@ -133,7 +137,7 @@ fn decode(path: &Path, text: String) -> Result<PageFile, LoadError> {
     WorkspaceDefinition::new(page.id.clone(), vec![page.clone()])
         .map_err(|error| invalid(path, error))?;
     clear_tab_selection(&mut page);
-    Ok(PageFile { page, order, text })
+    Ok((page, order))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -151,6 +155,12 @@ fn ordered(files: &BTreeMap<String, PageFile>) -> Vec<&PageFile> {
 
 impl PageStore {
     pub(crate) fn read(project: &Path) -> Result<Self, LoadError> {
+        let store = Self::read_files(project)?;
+        store.model()?;
+        Ok(store)
+    }
+
+    fn read_files(project: &Path) -> Result<Self, LoadError> {
         let Some(dir) = directory(project, false)? else {
             return Ok(Self::default());
         };
@@ -180,9 +190,7 @@ impl PageStore {
                 return Err(invalid(&path, "duplicate page identity"));
             }
         }
-        let store = Self { files };
-        store.model()?;
-        Ok(store)
+        Ok(Self { files })
     }
 
     pub(crate) fn model(&self) -> Result<Option<WorkspaceDefinition>, LoadError> {
@@ -197,17 +205,16 @@ impl PageStore {
         .map(Some)
     }
 
-    /// Optimistic, scoped save. Any external page change is a conflict rather
-    /// than silently deleting or applying a colleague's changes to a stale UI.
-    /// The caller retains the draft and can reload the project before retrying.
+    /// Scoped save with a three-way comparison against the opened file bytes.
+    /// A partial publication advances only the successfully written baseline
+    /// entries, so the caller can keep its draft and retry without rollback.
     pub(crate) fn save(
         &mut self,
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
-        if Self::read(project)? != *self {
-            return Err(WorkspaceSaveError::Conflict);
-        }
+        let _lock = writer_lock(project)?;
+        let current = Self::read_files(project)?;
         let pages = desired.map_or(&[][..], WorkspaceDefinition::pages);
         let orders = order_keys(&self.files, pages)?;
         let mut candidate = Self::default();
@@ -235,18 +242,7 @@ impl PageStore {
             }
             candidate.files.insert(page.id.clone(), file);
         }
-        if candidate
-            .files
-            .values()
-            .map(|file| file.text.len())
-            .sum::<usize>()
-            > MAX_AGGREGATE_BYTES
-        {
-            return Err(WorkspaceSaveError::Edit(
-                "aggregate page byte limit exceeded".into(),
-            ));
-        }
-        candidate.model()?;
+        candidate.validate()?;
         if ordered(&candidate.files)
             .iter()
             .map(|file| file.page.id.as_str())
@@ -256,11 +252,19 @@ impl PageStore {
                 "page order cannot be represented".into(),
             ));
         }
-        if candidate == *self {
+        if current != *self {
+            current.validate()?;
+            candidate = merge_stores(self, &candidate, &current)?;
+            candidate.validate()?;
+        }
+        // Do not advance the baseline on conflict; the caller retains its draft.
+        if candidate == current {
+            *self = current;
             return Ok(WorkspaceSaveOutcome::Unchanged);
         }
 
         // All parsing, graph checks and serialization complete before any write.
+        *self = current;
         let dir = directory(project, true)?
             .ok_or_else(|| WorkspaceSaveError::Edit("missing page directory".into()))?;
         let ids: BTreeSet<_> = self
@@ -272,26 +276,220 @@ impl PageStore {
         let mut published = Vec::new();
         for id in ids {
             let previous = self.files.get(&id);
-            let next = candidate.files.get(&id);
-            if previous == next {
+            let next = candidate.files.get(&id).cloned();
+            if previous == next.as_ref() {
                 continue;
             }
             let path = dir.join(format!("{id}.toml"));
-            let result = publish(project, &path, previous, next);
+            let result = publish(project, &path, previous, next.as_ref());
             if let Err(error) = result {
                 if published.is_empty() {
                     return Err(error);
                 }
                 return Err(WorkspaceSaveError::Edit(format!(
-                    "partial page save; published: {}; failed {id}: {error}; reload before retrying",
+                    "partial page save; published: {}; failed {id}: {error}; draft can be retried",
                     published.join(", ")
                 )));
             }
+            if let Some(file) = next {
+                self.files.insert(id.clone(), file);
+            } else {
+                self.files.remove(&id);
+            }
             published.push(id);
         }
-        *self = candidate;
+        if Self::read_files(project)? != *self {
+            return Err(WorkspaceSaveError::Edit(
+                "pages changed during publication; saved entries retained, retry the draft".into(),
+            ));
+        }
         Ok(WorkspaceSaveOutcome::Updated)
     }
+
+    fn validate(&self) -> Result<(), WorkspaceSaveError> {
+        if self.files.values().map(|file| file.text.len()).sum::<usize>() > MAX_AGGREGATE_BYTES
+            || self.files.values().any(|file| file.text.len() as u64 > MAX_PROJECT_FILE_BYTES)
+        {
+            return Err(WorkspaceSaveError::Edit("page byte budget exceeded".into()));
+        }
+        self.model()?;
+        Ok(())
+    }
+}
+
+
+/// A cooperating writer lock is outside the checkout. Canonicalizing the
+/// project parent gives independent worktrees independent locks. The file is
+/// intentionally retained: deleting a locked inode would break exclusion.
+fn writer_lock(project: &Path) -> Result<File, WorkspaceSaveError> {
+    let root = fs::canonicalize(
+        project
+            .parent()
+            .ok_or_else(|| WorkspaceSaveError::Edit("missing project parent".into()))?,
+    )?;
+    let temporary = fs::canonicalize(std::env::temp_dir())?;
+    if temporary.starts_with(&root) {
+        return Err(WorkspaceSaveError::Edit(
+            "temporary lock directory must be outside the project".into(),
+        ));
+    }
+    let dir = temporary.join("canexus-project-page-locks");
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::symlink_metadata(&dir)?;
+    if input::is_link(&metadata) || !metadata.is_dir() {
+        return Err(WorkspaceSaveError::Edit("unsafe page lock directory".into()));
+    }
+    // Stable FNV-1a key, not used as a security identifier. A hash collision
+    // can only serialize unrelated projects; it cannot redirect page writes.
+    let mut hash = 0xcbf29ce484222325u64;
+    let key = root.to_string_lossy();
+    let key = if cfg!(windows) { key.to_lowercase() } else { key.into_owned() };
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let path = dir.join(format!("{hash:016x}.lock"));
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if input::is_link(&metadata) || !metadata.is_file() => {
+            return Err(WorkspaceSaveError::Edit("unsafe page lock file".into()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    file.try_lock().map_err(|error| {
+        WorkspaceSaveError::Edit(format!("another page writer is active: {error:?}"))
+    })?;
+    Ok(file)
+}
+
+fn merge_stores(
+    baseline: &PageStore,
+    draft: &PageStore,
+    disk: &PageStore,
+) -> Result<PageStore, WorkspaceSaveError> {
+    let order_changed = |store: &PageStore| {
+        baseline.files.iter().any(|(id, original)| {
+            store.files.get(id).is_some_and(|file| file.order != original.order)
+        })
+    };
+    if order_changed(draft) && order_changed(disk) {
+        return Err(WorkspaceSaveError::Edit(
+            "conflicting page reorder; resolve the order explicitly".into(),
+        ));
+    }
+    let ids: BTreeSet<_> = baseline.files.keys()
+        .chain(draft.files.keys())
+        .chain(disk.files.keys())
+        .cloned()
+        .collect();
+    let mut merged = PageStore::default();
+    for id in ids {
+        let path = PathBuf::from(format!("{id}.toml"));
+        let original = baseline.files.get(&id);
+        let desired = draft.files.get(&id);
+        let external = disk.files.get(&id);
+        let file = if desired == original {
+            external.cloned()
+        } else if external == original {
+            desired.cloned()
+        } else if desired == external {
+            external.cloned()
+        } else if let (Some(original), Some(desired), Some(external)) =
+            (original, desired, external)
+        {
+            Some(merge_page(&path, original, desired, external)?)
+        } else {
+            return Err(WorkspaceSaveError::Edit(format!(
+                "page {id}: conflicting addition, deletion or edit"
+            )));
+        };
+        if let Some(file) = file {
+            merged.files.insert(id, file);
+        }
+    }
+    Ok(merged)
+}
+
+fn merge_page(
+    path: &Path,
+    original: &PageFile,
+    desired: &PageFile,
+    external: &PageFile,
+) -> Result<PageFile, WorkspaceSaveError> {
+    let value = |file: &PageFile| {
+        table(path, &write_page_toml(&file.page, file.order)).map(Value::Table)
+    };
+    let original = value(original)?;
+    let desired = value(desired)?;
+    let current = value(external)?;
+    let merged = merge_value(Some(&original), Some(&desired), Some(&current), "page")
+        .map_err(|field| WorkspaceSaveError::Edit(format!("{}: conflicting field {field}", path.display())))?;
+    let Some(Value::Table(merged)) = merged else {
+        return Err(invalid(path, "invalid merged page").into());
+    };
+    let (page, order) = decode_table(path, merged)?;
+    if page == external.page && order == external.order {
+        return Ok(external.clone());
+    }
+    let text = edit_page(path, external, &page, order)?;
+    decode(path, text).map_err(Into::into)
+}
+
+/// Merge only proven independent keys. Array entries are matched by stable
+/// identity and unchanged ordering; arbitrary concurrent sequence edits
+/// are deliberately refused rather than guessed.
+fn merge_value(
+    original: Option<&Value>,
+    desired: Option<&Value>,
+    external: Option<&Value>,
+    field: &str,
+) -> Result<Option<Value>, String> {
+    if desired == original || desired == external {
+        return Ok(external.cloned());
+    }
+    if external == original {
+        return Ok(desired.cloned());
+    }
+    if let (Some(Value::Table(a)), Some(Value::Table(b)), Some(Value::Table(c))) =
+        (original, desired, external)
+    {
+        let keys: BTreeSet<_> = a.keys().chain(b.keys()).chain(c.keys()).collect();
+        let mut table = Table::new();
+        for key in keys {
+            let path = format!("{field}.{key}");
+            if let Some(value) = merge_value(a.get(key), b.get(key), c.get(key), &path)? {
+                table.insert(key.clone(), value);
+            }
+        }
+        return Ok(Some(Value::Table(table)));
+    }
+    if let (Some(Value::Array(a)), Some(Value::Array(b)), Some(Value::Array(c))) =
+        (original, desired, external)
+    {
+        if a.len() == b.len()
+            && a.len() == c.len()
+            && a.iter().zip(b).zip(c).all(|((a, b), c)| {
+                let id = identity(a);
+                id.is_some() && id == identity(b) && id == identity(c)
+            })
+        {
+            let mut array = Vec::with_capacity(a.len());
+            for ((a, b), c) in a.iter().zip(b).zip(c) {
+                let path = format!("{field}.{}", identity(a).unwrap_or("?"));
+                let value = merge_value(Some(a), Some(b), Some(c), &path)?
+                    .ok_or_else(|| path.clone())?;
+                array.push(value);
+            }
+            return Ok(Some(Value::Array(array)));
+        }
+    }
+    Err(field.to_owned())
 }
 
 /// Retain a longest in-order subsequence of existing pages. Only newly
@@ -304,6 +502,14 @@ fn order_keys(
     let indices: Vec<_> = pages
         .iter()
         .map(|page| old.iter().position(|file| file.page.id == page.id))
+        .collect();
+    // Unordered external pages are valid. When inserting or reordering
+    // across them, give only those previously unordered pages explicit keys.
+    let stable = indices.iter().all(Option::is_some)
+        && indices.windows(2).all(|pair| pair[0] < pair[1]);
+    let indices: Vec<_> = indices
+        .into_iter()
+        .map(|index| index.filter(|&index| stable || old[index].order.is_some()))
         .collect();
     let mut lengths = vec![0usize; pages.len()];
     let mut parent = vec![None; pages.len()];

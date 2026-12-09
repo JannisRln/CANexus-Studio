@@ -117,7 +117,33 @@ impl WorkspaceEdit {
             return Err(WorkspaceSaveError::Conflict);
         }
         let outcome = self.pages.save(&self.path, workspace)?;
-        self.workspace = workspace.cloned();
+        self.workspace = self.pages.model()?;
+        if let (Some(saved), Some(draft)) = (&mut self.workspace, workspace) {
+            let (mut active, mut pages) = saved.clone().into_parts();
+            if pages.iter().any(|page| page.id == draft.active_page()) {
+                active = draft.active_page().to_owned();
+            }
+            // Current tab selection is local to this edit session.
+            for page in &mut pages {
+                let Some(previous) = draft.pages().iter().find(|old| old.id == page.id) else {
+                    continue;
+                };
+                for node in &mut page.nodes {
+                    if let crate::DockNode::Tabs { id, widgets, active } = node {
+                        if let Some(crate::DockNode::Tabs {
+                            widgets: old_widgets,
+                            active: old_active,
+                            ..
+                        }) = previous.nodes.iter().find(|node| node.id() == id) {
+                            if widgets == old_widgets {
+                                *active = *old_active;
+                            }
+                        }
+                    }
+                }
+            }
+            *saved = WorkspaceDefinition::new(active, pages)?;
+        }
         Ok(outcome)
     }
 
