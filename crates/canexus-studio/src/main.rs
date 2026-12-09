@@ -505,6 +505,7 @@ struct Panels<'a> {
     snapshot: &'a Snapshot,
     raw_snapshot: &'a Snapshot,
     project_bindings: Option<&'a mut [project_pages::Binding]>,
+    project: &'a project_ui::ProjectUi,
     extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
     /// Per-view freeze flags: `[primary, comparison]` (REQ-TRACE-023/054).
@@ -682,6 +683,7 @@ impl DockContent<Panel> for Panels<'_> {
                             self.raw_snapshot,
                             self.canopen_live,
                             self.canopen_capture_active,
+                            self.project,
                         )
                     });
                 } else {
@@ -4784,6 +4786,7 @@ impl eframe::App for App {
                     snapshot: shown,
                     extra_traces: &mut self.extra_traces,
                     raw_snapshot: &raw_snapshot,
+                    project: &self.project,
                     project_bindings: self
                         .project_pages
                         .as_mut()
