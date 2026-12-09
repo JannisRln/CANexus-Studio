@@ -45,7 +45,7 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
                         )),
                         ..Default::default()
                     };
-                    let _ = context.run_ui(input, |ui| {
+                    let mut output = context.run_ui(input, |ui| {
                         ui.columns(2, |columns| {
                             for (column, (key, state)) in columns
                                 .iter_mut()
@@ -67,6 +67,7 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
                             }
                         });
                     });
+                    output.textures_delta.clear();
                 }
             }
         }
