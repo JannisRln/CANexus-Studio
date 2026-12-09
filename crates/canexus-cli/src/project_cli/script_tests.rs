@@ -18,8 +18,8 @@ use canexus_core::{
     ingest::{BatchBudget, IngestConfig},
     project_path::ProjectPathContext,
     script_engine::{
-        test_runner::TestLimits, LaunchApproval, OutputStream, ScriptEngine, ScriptState,
-        TestLaunch,
+        test_runner::{TestLimits, TestSelection},
+        LaunchApproval, OutputStream, ScriptEngine, ScriptState, TestLaunch,
     },
     script_ipc::{ScriptAccess, ScriptCanChannel},
     session::{
@@ -32,11 +32,14 @@ use canexus_core::{
 };
 
 pub(super) const HELP: &str = "\
-  canexus-cli project test <PROJECT_FILE> <RELATIVE_SCRIPT> --python <ABSOLUTE_PYTHON> --trust-script
-    [--virtual-can] [--format json|junit] [--suite-timeout-ms N] [--case-timeout-ms N]
+  canexus-cli project test <PROJECT_FILE> <RELATIVE_SCRIPT> --python <ABSOLUTE_PYTHON> [--trust-script]
+    [--discover | --case NAME ...] [--virtual-can] [--format json|junit] [--suite-timeout-ms N] [--case-timeout-ms N]
     Explicitly execute trusted Python test_ functions; no implicit package install.
     CANexus opens only virtual fixtures. Python retains OS user privileges.
     --virtual-can supplies the fixed mixed Classic/FD fixture on virtual0 and virtual1.
+    --trust-script is mandatory for execution; discovery still needs a trusted local interpreter.
+    --discover lists test functions without importing or executing the source (JSON only).
+    --case selects exact names, repeatable; execution follows file order.
     Default deadlines: 300000 ms suite, 30000 ms case (case <= suite).
     Reports go to stdout; bounded worker logs go to stderr.
     Exit 0: pass/skip; 1: assertion failure; 2: error/usage; 3: timeout; 4: cancellation.";
@@ -58,6 +61,7 @@ struct Options {
     limits: TestLimits,
     format: Format,
     virtual_can: bool,
+    selection: TestSelection,
 }
 
 impl Options {
@@ -74,16 +78,29 @@ impl Options {
         let mut format = Format::Json;
         let mut trusted = false;
         let mut virtual_can = false;
+        let mut discover = false;
+        let mut cases = Vec::new();
         let mut seen = BTreeSet::new();
         let mut flags = flags.iter();
         while let Some(flag) = flags.next() {
             let flag = flag.to_str().ok_or("flag must be Unicode")?;
-            if !seen.insert(flag) {
+            if flag != "--case" && !seen.insert(flag) {
                 return Err(format!("duplicate flag {flag}"));
             }
             match flag {
                 "--trust-script" => trusted = true,
                 "--virtual-can" => virtual_can = true,
+                "--discover" => discover = true,
+                "--case" => {
+                    let name = flags
+                        .next()
+                        .and_then(|value| value.to_str())
+                        .ok_or("--case requires a test name")?;
+                    cases.push(name.to_owned());
+                    if cases.len() > 128 {
+                        return Err("too many selected tests".into());
+                    }
+                }
                 "--python" => {
                     let path = flags.next().ok_or("--python requires a path")?;
                     interpreter = Some(PathBuf::from(path));
@@ -112,8 +129,25 @@ impl Options {
                 _ => return Err(format!("unknown flag {flag}")),
             }
         }
-        if !trusted {
-            return Err("explicit --trust-script is required; Python is not sandboxed".into());
+        let selection = if discover {
+            if !cases.is_empty() || virtual_can || !matches!(format, Format::Json) {
+                return Err(
+                    "--discover is JSON-only and cannot select cases or virtual hardware".into(),
+                );
+            }
+            TestSelection::Discover
+        } else {
+            if !trusted {
+                return Err("explicit --trust-script is required; Python is not sandboxed".into());
+            }
+            if cases.is_empty() {
+                TestSelection::All
+            } else {
+                TestSelection::Only(cases)
+            }
+        };
+        if !selection.valid() {
+            return Err("invalid or duplicate test selection".into());
         }
         if limits.case_timeout > limits.suite_timeout {
             return Err("case timeout must not exceed suite timeout".into());
@@ -129,6 +163,7 @@ impl Options {
             limits,
             format,
             virtual_can,
+            selection,
         })
     }
 }
@@ -228,6 +263,7 @@ fn execute(options: Options) -> Result<u8, String> {
                     can_channels: channels,
                 },
                 limits: options.limits,
+                selection: options.selection,
             },
         )
         .map_err(debug)?;
