@@ -19,7 +19,7 @@ pub(crate) struct DeviceBinding {
 impl DeviceBinding {
     pub(crate) fn valid(&self) -> bool {
         (1..=127).contains(&self.node)
-            && self.channel < u32::MAX
+            && self.channel <= 255
             && self.path.len() <= MAX_PATH_BYTES
             && !self.path.contains(['\\', ':', '$'])
             && !self.path.chars().any(char::is_control)

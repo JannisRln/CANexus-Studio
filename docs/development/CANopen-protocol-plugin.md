@@ -54,3 +54,36 @@ public SDK/dynamic loading and plugin-owned native widget lifecycle are not
 complete. Active repeated/multi-channel SDO, commissioning, physical ECU
 validation and performance qualification remain separate gates. No full
 requirement status promoted.
+
+## Network Explorer UX and device assignment (owner request)
+
+- Simulation NMT has explicit single-node or broadcast selection, command
+  dropdown and separate broadcast confirmation. One COB-ID 0 frame is routed
+  to virtual devices. The service transmit grant is checked on dispatch;
+  heartbeat evidence remains independent from the requested state.
+- Device setup stores up to 16 unique (zero-based logical channel, Node-ID)
+  EDS/DCF bindings per Network Explorer widget in the existing project
+  workspace configuration. Portable paths only, resolved and opened via
+  the project containment API on a background import worker. Saving is the
+  existing explicit workspace save; device file contents and TX permissions
+  are not serialized. Selecting a saved binding loads one description on
+  demand; there is no automatic active command on project open.
+- In the live view, load an assigned device, choose an OD object by name or
+  address, and use the exact assigned node for an SDO read or typed write.
+  Project mode rejects a route mismatch and invalid/missing descriptions.
+  The PDO inspector locks to the loaded assignment's logical channel.
+  The existing physical SDO admission, scalar bounds, explicit write consent,
+  fresh heartbeat and final hardware/subscriber evidence remain unchanged.
+- Tests: unauthorized broadcast, single-node independence, portable path
+  validation and unique routes, async project-bound description load, mismatch
+  and failed load fencing, serialization without local paths or grants.
+
+Scope limits: physical NMT still needs an authorized capture-worker command
+and confirmed dispatch evidence; do not route it through a generic raw send
+as a shortcut. Physical SDO remains one operation per single-channel capture;
+write acknowledgement is not readback or persistence. Project device
+assignments are currently per Network Explorer widget, not a global network
+inventory. One imported description is active at a time; missing bindings
+are retained for repair. No full requirement status promoted. Shared
+project_pages.rs has a narrow configuration change; #317/#318 also modify
+that file, so integrate with explicit review and without replacing their work.

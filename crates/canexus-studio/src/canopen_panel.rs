@@ -11,11 +11,14 @@ mod live_read;
 use crate::capture::TxLink;
 use crate::send_engine::canopen::SdoStatus;
 
-use crate::canopen_description::{binding::{valid_bindings, DeviceBinding}, DescriptionWorkbench};
-use std::path::PathBuf;
+use crate::canopen_description::{
+    binding::{valid_bindings, DeviceBinding},
+    DescriptionWorkbench,
+};
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -438,5 +441,32 @@ impl CanopenPanel {
                     }
                 });
             });
+    }
+}
+
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn device_bindings_round_trip_without_absolute_paths_or_permissions() {
+        let preferences = ViewPreferences {
+            project_dir: Some(PathBuf::from("machine-specific")),
+            bindings: vec![DeviceBinding {
+                channel: 0,
+                node: 5,
+                path: "devices/drive.eds".into(),
+            }],
+            ..ViewPreferences::default()
+        };
+        assert!(preferences.valid());
+        let serialized = serde_json::to_string(&preferences).unwrap();
+        assert!(!serialized.contains("machine-specific"));
+        assert!(!serialized.contains("consent"));
+        let restored: ViewPreferences = serde_json::from_str(&serialized).unwrap();
+        assert!(restored.valid());
+        assert_eq!(restored.bindings, preferences.bindings);
+        assert!(restored.project_dir.is_none());
     }
 }

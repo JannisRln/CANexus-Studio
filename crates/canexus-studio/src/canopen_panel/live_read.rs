@@ -111,9 +111,9 @@ impl Form {
                 {
                     self.consent = false;
                 }
-                if ui.selectable_value(&mut self.described, false, "Raw read").changed()
-                    || ui.selectable_value(&mut self.described, true, "EDS/DCF object").changed()
-                {
+                let raw = ui.selectable_value(&mut self.described, false, "Raw read").changed();
+                let typed = ui.selectable_value(&mut self.described, true, "EDS/DCF object").changed();
+                if raw || typed {
                     self.consent = false;
                     self.write_consent = false;
                     self.confirmed_plan = None;

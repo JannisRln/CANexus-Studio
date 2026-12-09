@@ -600,7 +600,7 @@ impl DescriptionWorkbench {
         self.live_pdo.invalidate();
         self.error = None;
         self.loaded_binding = None;
-        let result = (|| {
+        let result: Result<LoadJob, String> = (|| {
             if !binding.valid() {
                 return Err("Enter a portable EDS/DCF path and explicit Node ID.".into());
             }
@@ -809,6 +809,14 @@ impl DescriptionWorkbench {
             return;
         }
         ui.strong("Project device assignments");
+        if self.job.is_some() {
+            ui.spinner();
+            ui.label("Loading description…");
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         let mut load = None;
         let mut remove = None;
         egui::Grid::new("canopen-device-bindings").striped(true).show(ui, |ui| {
@@ -821,6 +829,9 @@ impl DescriptionWorkbench {
                 ui.label(binding.node.to_string());
                 ui.label(&binding.path);
                 ui.horizontal(|ui| {
+                    if self.loaded_binding.as_ref() == Some(binding) {
+                        ui.strong("Active");
+                    }
                     if ui.add_enabled(self.job.is_none(), egui::Button::new("Load")).clicked() {
                         load = Some(binding.clone());
                     }
@@ -1034,6 +1045,48 @@ mod tests {
             assert!(Instant::now() < deadline, "description load timed out");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn project_assignments_load_by_route_and_fail_closed_on_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("drive.eds"), EDS).unwrap();
+        let mut workbench = DescriptionWorkbench {
+            project_dir: Some(dir.path().to_path_buf()),
+            path: "drive.eds".into(),
+            node: "3".into(),
+            ..Default::default()
+        };
+        workbench.start();
+        await_load(&mut workbench);
+        assert!(workbench.error.is_none());
+        assert_eq!(workbench.selected_route(), Some((0, 3)));
+        assert_eq!(workbench.bindings().len(), 1);
+        assert!(workbench.check_endpoint(ChannelId::new(0), NodeId::new(3).unwrap()).is_ok());
+        assert!(workbench.check_endpoint(ChannelId::new(1), NodeId::new(3).unwrap()).is_err());
+        assert!(workbench.check_endpoint(ChannelId::new(0), NodeId::new(4).unwrap()).is_err());
+
+        workbench.binding_channel = 1;
+        workbench.start();
+        await_load(&mut workbench);
+        assert_eq!(workbench.bindings().len(), 2);
+        assert_eq!(workbench.selected_route(), Some((1, 3)));
+
+        let bindings = workbench.bindings().to_vec();
+        workbench.restore_bindings(None, Vec::new());
+        assert!(workbench.loaded.is_none());
+        workbench.restore_bindings(Some(dir.path().to_path_buf()), bindings);
+        assert!(workbench.selected_route().is_none());
+        workbench.start_binding(workbench.bindings()[0].clone());
+        await_load(&mut workbench);
+        assert_eq!(workbench.selected_route(), Some((0, 3)));
+        workbench.path = "missing.eds".into();
+        workbench.node = "3".into();
+        workbench.start();
+        await_load(&mut workbench);
+        assert!(workbench.error.is_some());
+        assert!(workbench.selected_route().is_none());
+        assert_eq!(workbench.bindings().len(), 2);
     }
 
     #[test]

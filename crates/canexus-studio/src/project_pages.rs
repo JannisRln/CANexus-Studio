@@ -399,7 +399,12 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Plot(value) | View::Numeric(value) => {
             encode(&portable_plot(value.clone(), directory)?)
         }
-        View::Canopen(value) => encode(value),
+        View::Canopen(value) => {
+            if !value.valid() {
+                return Err("Invalid CANopen configuration".into());
+            }
+            encode(value)
+        }
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
         View::Stateless | View::Unavailable(_) => Ok(String::new()),
