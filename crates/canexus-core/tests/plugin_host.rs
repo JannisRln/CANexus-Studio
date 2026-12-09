@@ -914,10 +914,8 @@ fn generic_open_inherits_the_service_measurement_and_retires_on_stop() {
         bound: Some(session),
     };
     let mut host = Host::new(project, Limits::default()).unwrap();
-    host.register(MANIFEST, || {
-        Ok(LateReply(Arc::new(AtomicBool::new(true))))
-    })
-    .unwrap();
+    host.register(MANIFEST, || Ok(LateReply(Arc::new(AtomicBool::new(true)))))
+        .unwrap();
     host.set_enabled(MANIFEST.id, true).unwrap();
     let handle = host
         .open(&mut access, requirement(), CONTRACT_VERSION, LIFETIME)
