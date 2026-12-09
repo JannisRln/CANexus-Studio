@@ -604,9 +604,25 @@ impl TraceTools {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::mem::discriminant(&input.view.time_mode).hash(&mut hasher);
             std::mem::discriminant(&input.view.base).hash(&mut hasher);
-            input.view.dbc.len().hash(&mut hasher);
+            std::mem::discriminant(&input.view.zone).hash(&mut hasher);
+            if let crate::trace_format::Zone::Fixed(seconds) = input.view.zone {
+                seconds.hash(&mut hasher);
+            }
+            for slot in input.view.dbc {
+                slot.entry.generation.hash(&mut hasher);
+                slot.enabled.hash(&mut hasher);
+                match slot.scope {
+                    crate::dbc_library::ChannelScope::All => None::<u32>.hash(&mut hasher),
+                    crate::dbc_library::ChannelScope::Channel(channel) => {
+                        Some(channel).hash(&mut hasher);
+                    }
+                }
+            }
             hasher.finish()
         };
+        if first_match || previous || next {
+            self.search.prioritize_navigation();
+        }
         if self
             .search
             .refresh(input.rows, input.columns, input.view, format_key)
