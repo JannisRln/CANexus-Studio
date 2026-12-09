@@ -11,7 +11,12 @@ pub(super) const MAX_ITEMS: u32 = 128;
 
 pub(super) fn encode(frames: &[Observed<CanFrame>]) -> Vec<u8> {
     let mut bytes = vec![0; frames.len() * RECORD_BYTES];
-    for (record, frame) in bytes.as_chunks_mut::<RECORD_BYTES>().0.iter_mut().zip(frames) {
+    for (record, frame) in bytes
+        .as_chunks_mut::<RECORD_BYTES>()
+        .0
+        .iter_mut()
+        .zip(frames)
+    {
         let time = frame.timestamp;
         let flags = frame.value.flags();
         let elapsed = time.elapsed_ns();
