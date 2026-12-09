@@ -2015,7 +2015,9 @@ impl CaptureRuntime {
                     } else {
                         self.gate
                             .check_start(&self.service.lock(), &channels)
-                            .map_err(canexus_core::transmit::interactive::InteractiveError::HostDenied)
+                            .map_err(
+                                canexus_core::transmit::interactive::InteractiveError::HostDenied,
+                            )
                     }
                 });
                 match allowed {
@@ -2300,7 +2302,9 @@ fn run(
     // probe; answering is a batch-handle clone, never a wait for the reader.
     let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
     let _probe_guard = CloseProbeOnDrop(probe.clone());
-    runtime.engine.bind_interactive(capture_runtime.handle.generation());
+    runtime
+        .engine
+        .bind_interactive(capture_runtime.handle.generation());
     // All channels have opened, the scheduler is empty and the capture
     // resources are ready. Never enable TX on a stopped or faulted startup.
     if target.can_arm() && !stop_flag.load(Ordering::Acquire) {
