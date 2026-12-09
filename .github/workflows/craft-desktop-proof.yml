@@ -119,6 +119,12 @@ jobs:
           PATH="/usr/bin:$PATH" python3 -m unittest discover -s packaging -p 'test_atspi_retry.py' -v
           PATH="/usr/bin:$PATH" xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 \
             timeout 60 bash packaging/run_atspi_x11.sh installed/usr/bin/canexus-studio
+      - name: Exercise production project startup and recent projects on X11
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          PATH="/usr/bin:$PATH" /usr/bin/python3 packaging/test_x11_workflow.py \
+            installed/usr/bin/canexus-studio --project-start
       - name: Exercise compact measurement setup and recording continuity on X11
         if: runner.os == 'Linux'
         timeout-minutes: 2

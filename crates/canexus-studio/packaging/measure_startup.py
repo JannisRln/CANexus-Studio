@@ -96,7 +96,7 @@ def visible_window(pid, timeout):
 
 def run_sample(binary, index, timeout, capture_seconds):
     start_ns = time.monotonic_ns()
-    app = subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    app = subprocess.Popen([str(binary), "--demo-workspace"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         window = visible_window(app.pid, timeout)
         visible_ns = time.monotonic_ns()

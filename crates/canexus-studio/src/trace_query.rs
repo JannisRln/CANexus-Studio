@@ -74,6 +74,9 @@ const MAX_TAIL_ROUNDS: u32 = 2;
 /// Unscanned sequences below which the RAM view is taken without a tail scan.
 const SMALL_TAIL: u64 = 8192;
 
+mod live;
+pub(crate) use live::{run_append, AppendInput};
+
 const IN_RAM: u32 = u32::MAX;
 /// Marks an absent optional number inside an [`Entry`].
 const NONE: u64 = u64::MAX;
@@ -202,6 +205,12 @@ pub(crate) struct QueryResult {
     /// Estimated worst case of the scan's working set (candidates, copied
     /// disk rows, Fixed aggregates, delta map), sampled at its peaks.
     pub(crate) peak_bytes: usize,
+    /// Bounded continuation state for an append-only live RAM query.
+    live: Option<live::LiveState>,
+    /// Number of new frames examined in an incremental update, if any.
+    pub(crate) incremental_events: Option<usize>,
+    /// An already materialised page belonging to this exact result.
+    pub(crate) ready_page: Option<(usize, PageRows)>,
 }
 
 impl QueryResult {
@@ -289,6 +298,7 @@ struct Cand<K> {
     entry: Entry,
 }
 
+#[derive(Clone)]
 struct Agg {
     latest: Observed<CanFrame>,
     first_sequence: u64,
@@ -458,7 +468,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
     }
 
     /// Fixed rows exist only after every event was aggregated.
-    fn offer_aggregates(&mut self) -> Result<(), QueryError> {
+    fn offer_aggregates(&mut self) -> Result<HashMap<MessageIdentity, Agg>, QueryError> {
         self.note_peak();
         let aggregates = std::mem::take(&mut self.aggregates);
         for (index, agg) in aggregates.values().enumerate() {
@@ -475,8 +485,8 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
             let spilled = agg.latest.id.sequence < self.ram_oldest;
             self.offer(&row, agg.cycle_ticks.unwrap_or(NONE), spilled);
         }
-        // The aggregate map is gone, but its peak was already noted.
-        Ok(())
+        // The caller either drops the map or keeps it as bounded live state.
+        Ok(aggregates)
     }
 
     /// Streams `first..=last` of the disk history through the scanner.
@@ -621,7 +631,8 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         round += 1;
         spill_ok = scanner.scan_spill(spill, from, oldest - 1, &mut gaps, &mut notes)?;
     };
-    scanner.ram_oldest = view.oldest_sequence().unwrap_or(u64::MAX);
+    let oldest_sequence = view.oldest_sequence();
+    scanner.ram_oldest = oldest_sequence.unwrap_or(u64::MAX);
     let newest_sequence = view.newest_sequence();
     progress
         .total
@@ -649,9 +660,28 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
             scanner.event(event)?;
         }
     }
-    if spec.mode == TraceMode::Fixed {
-        scanner.offer_aggregates()?;
-    }
+    finish_scan(
+        scanner,
+        (oldest_sequence, newest_sequence),
+        gaps,
+        notes,
+        source.spill.is_none() && matches!(source.ram, RamSource::Live(_)),
+    )
+}
+
+fn finish_scan<'a, K: SortKey<'a>>(
+    mut scanner: Scanner<'a, K>,
+    (oldest_sequence, newest_sequence): (Option<u64>, Option<u64>),
+    gaps: Vec<SpillGap>,
+    mut notes: Vec<String>,
+    allow_live: bool,
+) -> Result<QueryResult, QueryError> {
+    let spec = scanner.spec;
+    let aggregates = if spec.mode == TraceMode::Fixed {
+        Some(scanner.offer_aggregates()?)
+    } else {
+        None
+    };
     scanner.shrink();
     scanner
         .cands
@@ -673,10 +703,26 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
     if let Some(error) = spec.filters.group_error() {
         notes.push(format!("Pass/Stop filter unresolved: {error}"));
     }
-    progress.done.store(scanner.scanned, Ordering::Relaxed);
+    scanner
+        .progress
+        .done
+        .store(scanner.scanned, Ordering::Relaxed);
     let entries: Vec<Entry> = scanner.cands.iter().map(|cand| cand.entry).collect();
+    let live = if allow_live {
+        live::LiveState::from_scan(
+            spec,
+            oldest_sequence,
+            aggregates,
+            scanner.identities_dropped,
+            entries.len(),
+        )
+    } else {
+        None
+    };
+    let live_bytes = live.as_ref().map_or(0, live::LiveState::bytes);
     let memory_bytes = entries.capacity() * size_of::<Entry>()
-        + scanner.spilled.capacity() * size_of::<Observed<CanFrame>>();
+        + scanner.spilled.capacity() * size_of::<Observed<CanFrame>>()
+        + live_bytes;
     Ok(QueryResult {
         mode: spec.mode,
         entries,
@@ -689,7 +735,13 @@ fn scan<'a, K: SortKey<'a>>(request: &'a QueryRequest) -> Result<QueryResult, Qu
         max_results: spec.max_results,
         kept_last: spec.keep_last,
         memory_bytes,
-        peak_bytes: scanner.peak_bytes.max(memory_bytes),
+        peak_bytes: scanner
+            .peak_bytes
+            .saturating_add(live_bytes)
+            .max(memory_bytes),
+        live,
+        incremental_events: None,
+        ready_page: None,
     })
 }
 
@@ -730,22 +782,8 @@ pub(crate) fn fetch_page(
             }));
             continue;
         };
-        let aux = (entry.aux != NONE).then_some(entry.aux);
         events.push(*event);
-        stats.push(match result.mode {
-            TraceMode::Chronological => RowStat {
-                first_sequence: entry.first,
-                count: 1,
-                cycle_ticks: None,
-                delta_ns: aux,
-            },
-            TraceMode::Fixed => RowStat {
-                first_sequence: entry.first,
-                count: entry.count,
-                cycle_ticks: aux,
-                delta_ns: None,
-            },
-        });
+        stats.push(row_stat(result.mode, entry));
     }
     Ok(PageRows {
         events: events.into(),
@@ -753,6 +791,24 @@ pub(crate) fn fetch_page(
         released,
         released_range: range,
     })
+}
+
+fn row_stat(mode: TraceMode, entry: &Entry) -> RowStat {
+    let aux = (entry.aux != NONE).then_some(entry.aux);
+    match mode {
+        TraceMode::Chronological => RowStat {
+            first_sequence: entry.first,
+            count: 1,
+            cycle_ticks: None,
+            delta_ns: aux,
+        },
+        TraceMode::Fixed => RowStat {
+            first_sequence: entry.first,
+            count: entry.count,
+            cycle_ticks: aux,
+            delta_ns: None,
+        },
+    }
 }
 
 #[cfg(test)]

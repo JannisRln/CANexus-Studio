@@ -7,7 +7,7 @@ Owner direction: reduce crowded Trace controls using meaningful icons and hover 
 ## Scope
 
 - Reusable font-independent vector icons with at least 24 logical-pixel button size, standard egui button/toggle states, and hover/disabled tooltips.
-- Trace paging, refresh, jump to live, freeze/resume, filter and column editors, side tools, export, clear filters and preset apply/save use the shared component.
+- Trace paging, refresh, jump to live, freeze/resume, filter and column editors, export, clear filters and preset apply/save use the shared component.
 - Keep Chronological/Fixed, Follow, bus events, deletion/reset and status text explicit. Active filters retain a visible marker and count in the status strip; no capture/recording behavior changes.
 - Filters and Columns are closed by default and open on demand from their respective toolbar icons in the side pane at widths of at least 740 logical pixels. Closing an editor retains all active filters and per-mode settings. The separate Side tools toggle is removed to reduce toolbar clutter; narrow Trace panels retain the existing inline fallback.
 - Exact column widths are disclosed on demand, independently per Trace UI and mode. No persisted configuration schema change; existing widths remain in the view model.
@@ -29,4 +29,4 @@ No requirement status promoted. No local Rust toolchain or graphical session ava
 
 ## Integration
 
-This branch is based on the stability changes in #336, including the exact follow-up to trace_query_view.rs at b15ede58. Integrate #336 first and reconcile #334/#335 before merging the compact UI. Do not merge this PR while prerequisite or required CI checks remain incomplete. Shared BACKLOG/STATUS changes deferred to integration to avoid conflicts with parallel agents.
+Reconciled against main 9fe48fc6 (includes merged #335/#336); retain the stable status strip, incremental query refresh, startup and all other main changes. The native fixtures explicitly open the closed-by-default editors using the toolbar, including keyboard-only scenarios. Removed unused SidePane variant. Re-run exact-head CI and reconcile #334 before merging. Shared BACKLOG/STATUS changes deferred to integration.

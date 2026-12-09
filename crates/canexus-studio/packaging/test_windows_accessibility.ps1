@@ -1633,6 +1633,9 @@ function Invoke-TraceClipboardOnlyAcceptance {
 
     Initialize-ClipboardNativeInput
     Bring-ClipboardWindowToForeground -Process $Process
+    $filterButton = Wait-ForApplicationElement -Process $Process -Name 'Filters' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $filterButton -Name 'Filters'
     [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForFocusedElement -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
@@ -1717,7 +1720,7 @@ try {
         $originalLocalAppData = $env:LOCALAPPDATA
         try {
             $env:LOCALAPPDATA = $clipboardStateDirectory
-            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+            $application = Start-Process -FilePath $fullExecutablePath -ArgumentList "--demo-workspace" -PassThru
         }
         finally {
             $env:LOCALAPPDATA = $originalLocalAppData
@@ -1731,14 +1734,14 @@ try {
         $originalLocalAppData = $env:LOCALAPPDATA
         try {
             $env:LOCALAPPDATA = $floatingStateDirectory
-            $application = Start-Process -FilePath $fullExecutablePath -PassThru
+            $application = Start-Process -FilePath $fullExecutablePath -ArgumentList "--demo-workspace" -PassThru
         }
         finally {
             $env:LOCALAPPDATA = $originalLocalAppData
         }
     }
     else {
-        $application = Start-Process -FilePath $fullExecutablePath -PassThru
+        $application = Start-Process -FilePath $fullExecutablePath -ArgumentList "--demo-workspace" -PassThru
     }
     $window = Wait-ForApplicationWindow -Process $application -TimeoutSeconds $TimeoutSeconds
 
@@ -1785,9 +1788,12 @@ public static class CanexusKeyboardNative {
         if ([CanexusKeyboardNative]::GetForegroundWindow() -ne $application.MainWindowHandle) {
             throw 'CANexus Studio did not become the foreground window; no keyboard input was sent.'
         }
-        $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
-        $window = $canIdResult.Window
+        $window = Get-ApplicationWindow -Process $application
         [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
+        [void] (Focus-TargetByTab -Process $application -Name 'Filters' `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds ([Math]::Max($TimeoutSeconds, 90)))
+        Send-TargetKey -Process $application -Keys ' '
+        [void] (Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds)
         if ($KeyboardOnly) {
             $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
             Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
@@ -1805,6 +1811,9 @@ public static class CanexusKeyboardNative {
         return
     }
 
+    $filterButton = Wait-ForApplicationElement -Process $application -Name 'Filters' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElement -Element $filterButton -Name 'Filters'
     $canIdResult = Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds
     $window = $canIdResult.Window
     $canId = $canIdResult.Element

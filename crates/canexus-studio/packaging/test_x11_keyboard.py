@@ -131,7 +131,7 @@ def verify_keyboard_workflow(binary):
     Atspi.init()
 
     with TemporaryFile(mode="w+b") as output:
-        app = subprocess.Popen([str(binary)], stdout=output, stderr=subprocess.STDOUT)
+        app = subprocess.Popen([str(binary), "--demo-workspace"], stdout=output, stderr=subprocess.STDOUT)
         try:
             windows = subprocess.check_output(
                 [
@@ -175,6 +175,11 @@ def verify_keyboard_workflow(binary):
             )
             print("Space froze the view")
 
+            focus_by_tab(
+                lambda role, name: (role, name) == ("toggle button", "Filters"),
+                "Filters toolbar action",
+            )
+            key("space")
             focus_by_tab(
                 lambda role, name: (role, name) == ("entry", "CAN ID"),
                 "CAN ID filter",

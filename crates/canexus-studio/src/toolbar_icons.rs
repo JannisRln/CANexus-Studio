@@ -14,7 +14,6 @@ pub(crate) enum ToolbarIcon {
     Filter,
     ActiveFilter,
     Columns,
-    SidePane,
     Export,
     Apply,
     Save,
@@ -89,7 +88,7 @@ pub(crate) fn toolbar_icon(
                 painter.circle_filled(point((7.0, 6.0)), 2.0, stroke.color);
             }
         }
-        ToolbarIcon::Columns | ToolbarIcon::SidePane => {
+        ToolbarIcon::Columns => {
             line(&[
                 (-7.0, -6.0),
                 (7.0, -6.0),
@@ -97,15 +96,8 @@ pub(crate) fn toolbar_icon(
                 (-7.0, 6.0),
                 (-7.0, -6.0),
             ]);
-            if matches!(icon, ToolbarIcon::Columns) {
-                line(&[(-2.0, -6.0), (-2.0, 6.0)]);
-                line(&[(2.0, -6.0), (2.0, 6.0)]);
-            } else {
-                line(&[(-2.0, -6.0), (-2.0, 6.0)]);
-                line(&[(-6.0, -3.0), (-4.0, -3.0)]);
-                line(&[(-6.0, 0.0), (-4.0, 0.0)]);
-                line(&[(-6.0, 3.0), (-4.0, 3.0)]);
-            }
+            line(&[(-2.0, -6.0), (-2.0, 6.0)]);
+            line(&[(2.0, -6.0), (2.0, 6.0)]);
         }
         ToolbarIcon::Export => {
             line(&[(0.0, -7.0), (0.0, 2.0)]);

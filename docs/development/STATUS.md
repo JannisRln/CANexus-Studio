@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-008/009/025 stable live Trace — integrated correction
+
+- [#336](https://github.com/JannisRln/CANexus-Studio/pull/336) merged as `18bbe2c73e4a7e3507b200f95b57eadba5e0860c`: stable Trace toolbar and measurement status geometry, atomic live query page publication, bounded append-only Fixed/filtered Chronological updates with 33 ms target and exact fallback. All seven exact-head `1f76f57` checks passed ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48344705771), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48344705883), [Windows recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/48344705905)); synthetic merge `36efc85` tested against `aa29c5c`. Post-merge checks initiated; see [traceability and limitations](DEV-008-stable-live-trace.md). Reference-hardware latency/FPS and visual flicker acceptance remain open, as do incremental eviction/spill and unsupported query modes. No requirement or task status promoted. Stacked #337 must reconcile with integrated main; #334 remains separate.
+
 ## DEV-029/025 modular named page files — implementation branch
 
 - [#331](https://github.com/JannisRln/CANexus-Studio/pull/331) includes the ADR-014 documentation from #327, corrected per the owner: required user-defined unique page file names instead of generated UUIDs, without prototype migration. Code implements discovered page files, sparse order keys, field-level edits, three-way merge, cooperating writer lock, scoped publication and in-session retry, local navigation and Git fixtures. The earlier exact-head `ce13b950` Linux Rust CI passed, but predates the merge/recovery/navigation and name changes. Current-head CI is not yet verified; DEV-025/029 remain In Progress. See [traceability](DEV-029-modular-page-storage.md).

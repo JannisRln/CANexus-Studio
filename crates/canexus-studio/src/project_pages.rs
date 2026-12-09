@@ -659,6 +659,7 @@ fn empty_page(id: &str, name: &str) -> WorkspacePage {
     }
 }
 
+#[cfg(test)]
 fn widget(id: &str, kind: &str, title: &str) -> WidgetInstance {
     WidgetInstance {
         id: id.into(),
@@ -669,6 +670,7 @@ fn widget(id: &str, kind: &str, title: &str) -> WidgetInstance {
     }
 }
 
+#[cfg(test)]
 fn tabs(id: &str, widgets: &[&str]) -> DockNode {
     DockNode::Tabs {
         id: id.into(),
@@ -677,6 +679,7 @@ fn tabs(id: &str, widgets: &[&str]) -> DockNode {
     }
 }
 
+#[cfg(test)]
 fn tab_page(id: &str, name: &str, widgets: Vec<WidgetInstance>) -> WorkspacePage {
     let ids = widgets
         .iter()
@@ -691,8 +694,9 @@ fn tab_page(id: &str, name: &str, widgets: Vec<WidgetInstance>) -> WorkspacePage
     }
 }
 
-/// Initial pages are editable instances, not dedicated views in the shell.
-fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
+/// Representative multi-page fixture for renderer and lifecycle regressions.
+#[cfg(test)]
+pub(crate) fn sample_project_workspace() -> Result<WorkspaceDefinition, String> {
     let analysis = WorkspacePage {
         root: Some("root".into()),
         widgets: vec![
@@ -768,6 +772,17 @@ fn default_project_workspace() -> Result<WorkspaceDefinition, String> {
     .map_err(|error| error.to_string())
 }
 
+// The portable model requires an active page. This private, empty sentinel is
+// never shown, persisted or used for navigation; the first user-named page
+// replaces it. Existing saved pages are projected unchanged.
+fn unconfigured_workspace() -> Result<WorkspaceDefinition, String> {
+    WorkspaceDefinition::new(
+        "workspace".into(),
+        vec![empty_page("workspace", "Workspace")],
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn active_page(model: &WorkspaceDefinition) -> &WorkspacePage {
     model
         .pages()
@@ -792,7 +807,7 @@ fn target_tabs(page: &WorkspacePage) -> String {
 
 pub(crate) struct ProjectPages {
     model: WorkspaceDefinition,
-    initial: WorkspaceDefinition,
+    unconfigured: bool,
     directory: PathBuf,
     pub(crate) bindings: Vec<Binding>,
     slots: WidgetSlots,
@@ -813,19 +828,19 @@ impl ProjectPages {
         model: Option<WorkspaceDefinition>,
         directory: PathBuf,
     ) -> Result<(Self, Layout<Panel>, Views), String> {
+        let unconfigured = model.is_none();
         let model = match model {
             Some(model) => model,
-            None => default_project_workspace()?,
+            None => unconfigured_workspace()?,
         };
         let mut slots = WidgetSlots::default();
         let projection = project(active_page(&model), &directory, &mut slots)?;
         let name_input = active_page(&model).name.clone();
         let file_name_input = active_page(&model).id.clone();
-        let initial = model.clone();
         Ok((
             Self {
                 model,
-                initial,
+                unconfigured,
                 directory,
                 bindings: projection.bindings,
                 slots,
@@ -879,13 +894,25 @@ impl ProjectPages {
     pub(crate) fn contains_dynamic_panel(&self, panel: Panel) -> bool {
         self.slots.contains(panel)
     }
+    pub(crate) fn has_pages(&self) -> bool {
+        !self.unconfigured
+    }
+
     pub(crate) fn dirty(&self, saved: Option<&WorkspaceDefinition>) -> bool {
-        !self
-            .model
-            .same_portable_layout(saved.unwrap_or(&self.initial))
+        match saved {
+            Some(saved) => self.unconfigured || !self.model.same_portable_layout(saved),
+            None => !self.unconfigured,
+        }
     }
 
     pub(crate) fn capture(&mut self, layout: &Layout<Panel>, views: &Views) -> Result<(), String> {
+        if self.unconfigured {
+            return if layout.root.is_none() && layout.floating.is_empty() {
+                Ok(())
+            } else {
+                Err("Create a project page before adding widgets".into())
+            };
+        }
         let old_page = active_page(&self.model);
         let mut bindings = self.bindings.clone();
         bindings.retain(|binding| layout.contains(&binding.panel));
@@ -984,13 +1011,23 @@ impl ProjectPages {
         &mut self,
         command: WorkspaceCommand,
     ) -> Result<(Layout<Panel>, Views), String> {
-        let mut model = self.model.clone();
-        model.apply(command).map_err(|error| error.to_string())?;
+        let model = if self.unconfigured {
+            let WorkspaceCommand::AddPage { id, name } = command else {
+                return Err("Create a project page first".into());
+            };
+            WorkspaceDefinition::new(id.clone(), vec![empty_page(&id, &name)])
+                .map_err(|error| error.to_string())?
+        } else {
+            let mut model = self.model.clone();
+            model.apply(command).map_err(|error| error.to_string())?;
+            model
+        };
         let mut slots = self.slots.clone();
         let projection = project(active_page(&model), &self.directory, &mut slots)?;
         slots.retain(&model);
         self.slots = slots;
         self.model = model;
+        self.unconfigured = false;
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
@@ -1005,12 +1042,17 @@ impl ProjectPages {
         &mut self,
         saved: Option<WorkspaceDefinition>,
     ) -> Result<(Layout<Panel>, Views), String> {
-        let model = saved.unwrap_or_else(|| self.initial.clone());
+        let unconfigured = saved.is_none();
+        let model = match saved {
+            Some(model) => model,
+            None => unconfigured_workspace()?,
+        };
         let mut slots = self.slots.clone();
         let projection = project(active_page(&model), &self.directory, &mut slots)?;
         slots.retain(&model);
         self.slots = slots;
         self.model = model;
+        self.unconfigured = unconfigured;
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
@@ -1026,30 +1068,36 @@ impl ProjectPages {
         let mut command = None;
         // Page tabs use a single scrolling row so many pages do not consume
         // the engineering work area. Management remains outside the scroll.
-        egui::ScrollArea::horizontal()
-            .id_salt("workspace-page-tabs")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for page in self.model.pages() {
-                        ui.push_id(&page.id, |ui| {
-                            let active = page.id == self.model.active_page();
-                            if ui.selectable_label(active, &page.name).clicked() && !active {
-                                command = Some(WorkspaceCommand::SelectPage {
-                                    page: page.id.clone(),
-                                });
-                            }
-                        });
-                    }
+        if self.has_pages() {
+            egui::ScrollArea::horizontal()
+                .id_salt("workspace-page-tabs")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for page in self.model.pages() {
+                            ui.push_id(&page.id, |ui| {
+                                let active = page.id == self.model.active_page();
+                                if ui.selectable_label(active, &page.name).clicked() && !active {
+                                    command = Some(WorkspaceCommand::SelectPage {
+                                        page: page.id.clone(),
+                                    });
+                                }
+                            });
+                        }
+                    });
                 });
-            });
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!(
-                "{} | {} widgets",
-                active_page(&self.model).name,
-                active_page(&self.model).widgets.len()
-            ));
-            ui.separator();
+            if self.has_pages() {
+                ui.strong(format!(
+                    "{} | {} widgets",
+                    active_page(&self.model).name,
+                    active_page(&self.model).widgets.len()
+                ));
+                ui.separator();
+            } else {
+                ui.strong("No project pages yet");
+            }
             ui.menu_button("+ Page", |ui| {
                 let name = ui.label("Page file name (required)");
                 ui.add(
@@ -1067,11 +1115,12 @@ impl ProjectPages {
                 )
                 .labelled_by(title.id);
                 let valid = canexus_project::valid_page_name(&self.new_page_name);
-                let duplicate = self
-                    .model
-                    .pages()
-                    .iter()
-                    .any(|page| page.id == self.new_page_name);
+                let duplicate = self.has_pages()
+                    && self
+                        .model
+                        .pages()
+                        .iter()
+                        .any(|page| page.id == self.new_page_name);
                 if duplicate {
                     ui.label("This page file name already exists.");
                 }
@@ -1097,6 +1146,10 @@ impl ProjectPages {
                     ui.close();
                 }
             });
+            if !self.has_pages() {
+                ui.label("Create your first page to add Trace, Graphics or other widgets.");
+                return;
+            }
             ui.menu_button("Add widget", |ui| {
                 let search_label = ui.label("Search widgets");
                 ui.horizontal(|ui| {
@@ -1418,7 +1471,11 @@ mod tests {
     #[test]
     fn rendering_page_controls_at_different_widths_preserves_the_workspace() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, _, _) = ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let (mut pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let original = pages.model().clone();
         let context = egui::Context::default();
         for width in [320.0, 740.0, 1280.0] {
@@ -1438,10 +1495,13 @@ mod tests {
     }
 
     #[test]
-    fn default_workspace_has_editable_pages_and_round_trips_without_changes() {
+    fn sample_workspace_has_editable_pages_and_round_trips_without_changes() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, layout, views) =
-            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let (mut pages, layout, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         assert_eq!(pages.model().pages().len(), 5);
         assert_eq!(views.extras.len(), 2);
         assert!(views.extras.iter().all(|(panel, _)| layout.contains(panel)));
@@ -1450,14 +1510,54 @@ mod tests {
         let original = pages.model().clone();
         pages.capture(&layout, &views).unwrap();
         assert_eq!(pages.model(), &original);
+        assert!(!pages.dirty(Some(&original)));
+    }
+
+    #[test]
+    fn new_project_has_no_pages_or_widgets_until_explicit_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, layout, views) =
+            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        assert!(!pages.has_pages());
         assert!(!pages.dirty(None));
+        assert!(layout.root.is_none());
+        assert!(layout.floating.is_empty());
+        assert!(views.extras.is_empty());
+        assert!(pages.bindings.is_empty());
+        pages.capture(&layout, &views).unwrap();
+        let (layout, _) = pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "workspace".into(),
+                name: "Workspace".into(),
+            })
+            .unwrap();
+        assert!(pages.has_pages());
+        assert!(pages.dirty(None));
+        assert_eq!(pages.model().pages().len(), 1);
+        assert!(layout.root.is_none());
+        let (layout, views) = pages
+            .apply(WorkspaceCommand::AddWidget {
+                page: "workspace".into(),
+                tabs: "root".into(),
+                widget: widget("first-trace", "builtin.trace", "Trace"),
+            })
+            .unwrap();
+        assert_eq!(views.extras.len(), 1);
+        assert!(layout.root.is_some());
+        let (layout, _) = pages.restore_saved(None).unwrap();
+        assert!(!pages.has_pages());
+        assert!(!pages.dirty(None));
+        assert!(layout.root.is_none());
     }
 
     #[test]
     fn switching_pages_preserves_independent_trace_preferences_and_titles() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, layout, mut views) =
-            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let (mut pages, layout, mut views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let first = views.extras[0].0;
         let second = views.extras[1].0;
         views.extras[0].1.fixed = true;
@@ -1509,8 +1609,11 @@ mod tests {
     #[test]
     fn moving_and_duplicating_trace_uses_distinct_stable_keys() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, _, views) =
-            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let (mut pages, _, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let original = views.extras[0].0;
         pages
             .apply(WorkspaceCommand::AddPage {
@@ -1689,8 +1792,11 @@ mod tests {
     #[test]
     fn layout_change_preserves_widget_identity_and_persists_split_and_floating_intent() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, mut layout, views) =
-            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let (mut pages, mut layout, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
         let before = pages.model().pages()[0].widgets.clone();
         let Node::Split { size, .. } = layout.root.as_mut().unwrap() else {
             panic!("split expected")
