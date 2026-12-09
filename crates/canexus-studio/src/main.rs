@@ -5242,7 +5242,7 @@ impl eframe::App for App {
                 let page = window.window.active.clone();
                 let window_id = window.window.id;
                 let viewport = egui::ViewportId::from_hash_of((namespace, window_id));
-                let area = egui::Id::new((namespace, window_id, &page));
+                let area = egui::Id::unique((namespace, window_id, &page));
                 let size = window.initial_size.unwrap_or([900, 600]);
                 let title = format!("CANexus Studio | Window {window_id}");
                 let mut builder = egui::ViewportBuilder::default()

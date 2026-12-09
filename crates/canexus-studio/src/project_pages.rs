@@ -1304,7 +1304,7 @@ impl ProjectPages {
 
     /// The OS window identity must not depend on the selected Page.
     pub(crate) fn window_namespace(&self) -> egui::Id {
-        egui::Id::new(("project-page-windows", &self.directory))
+        egui::Id::unique(("project-page-windows", &self.directory))
     }
 
     pub(crate) fn observe_window(&mut self, id: u64, size: [u32; 2], position: Option<[i32; 2]>) {
@@ -2146,7 +2146,7 @@ impl DetachedPage {
                     action = Some(PageAction::Window(command));
                 }
                 ui.separator();
-                let title_id = egui::Id::new(("detached-page-title", &page.id));
+                let title_id = egui::Id::unique(("detached-page-title", &page.id));
                 let mut title = ui
                     .ctx()
                     .data_mut(|data| data.get_temp::<String>(title_id))
@@ -2163,7 +2163,7 @@ impl DetachedPage {
                     ui.ctx().data_mut(|data| data.remove::<String>(title_id));
                     ui.close();
                 }
-                let confirm_id = egui::Id::new(("detached-page-delete", &page.id));
+                let confirm_id = egui::Id::unique(("detached-page-delete", &page.id));
                 let mut confirmed = ui
                     .ctx()
                     .data_mut(|data| data.get_temp::<bool>(confirm_id))
