@@ -3,7 +3,7 @@
 //! The project file is parsed by `canexus-project` on a background thread;
 //! the UI thread only polls the result. Loading is read-only; explicit workspace
 //! saves update only affected project page files on a worker (REQ-PROJ-011).
-//! The project path is not persisted (REQ-PATH-001/003). Only `dbc` resources are applied in this increment,
+//! Recent project paths are user-local (REQ-PATH-001/003). Only `dbc` resources are applied in this increment,
 //! through [`crate::signals::SignalWorkspace::apply_project_dbcs`]; the other
 //! kinds are listed with their status.
 
@@ -29,6 +29,7 @@ use canexus_project::load;
 
 use crate::channel_map_ui::ChannelMapUi;
 use crate::project_navigation::{self, Navigation};
+use crate::project_start::{self, FolderPicker, RecentProject, RecentProjects};
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
@@ -41,6 +42,7 @@ type OpenedProject = (
     WorkspaceEdit,
     Option<Navigation>,
     Option<String>,
+    Result<Vec<RecentProject>, String>,
 );
 
 struct ProjectJob {
@@ -51,22 +53,44 @@ struct ProjectJob {
 impl ProjectJob {
     /// Starts loading `path`. The path is made absolute on the worker thread
     /// (see [`absolute_argument`]) because that touches the filesystem.
-    fn start(path: &str, navigation_dir: Option<PathBuf>) -> Result<Self, String> {
+    fn start(
+        path: &str,
+        navigation_dir: Option<PathBuf>,
+        recent_store: Option<PathBuf>,
+    ) -> Result<Self, String> {
         if path.len() > MAX_PATH_BYTES {
             return Err("Project path is too long".to_owned());
         }
-        Ok(Self::start_path(PathBuf::from(path), navigation_dir))
+        Ok(Self::start_path(
+            PathBuf::from(path),
+            navigation_dir,
+            recent_store,
+            None,
+        ))
     }
 
-    fn start_path(typed: PathBuf, navigation_dir: Option<PathBuf>) -> Self {
+    fn start_path(
+        typed: PathBuf,
+        navigation_dir: Option<PathBuf>,
+        recent_store: Option<PathBuf>,
+        create_name: Option<String>,
+    ) -> Self {
         let label = typed.display().to_string();
         let (sender, receiver) = mpsc::sync_channel(1);
         let failed = sender.clone();
         let spawned = thread::Builder::new()
             .name("project-load".into())
             .spawn(move || {
-                let result = absolute_argument(&typed)
-                    .map_err(|error| format!("Cannot resolve `{}`: {error}", typed.display()))
+                let candidate = match create_name {
+                    Some(name) => project_start::create_manifest(&typed, &name),
+                    None if typed.is_dir() => Ok(typed.join("canexus.toml")),
+                    None => Ok(typed),
+                };
+                let result = candidate
+                    .and_then(|path| {
+                        absolute_argument(&path)
+                            .map_err(|error| format!("Cannot resolve `{}`: {error}", path.display()))
+                    })
                     .and_then(|file| {
                         let (project, editor) = WorkspaceEdit::open_project(&file)
                             .map_err(|error| error.to_string())?;
@@ -79,7 +103,12 @@ impl ProjectJob {
                             },
                             None => (None, None),
                         };
-                        Ok((project, editor, navigation, warning))
+                        let recent = project_start::remember(
+                            recent_store.as_deref(),
+                            &file,
+                            &project.definition.name,
+                        );
+                        Ok((project, editor, navigation, warning, recent))
                     });
                 let _ = sender.send(result);
             });
@@ -136,6 +165,11 @@ type ChannelSaveResult = (
 /// State of the project control.
 pub struct ProjectUi {
     path_text: String,
+    creating: bool,
+    new_name: String,
+    new_directory: String,
+    folder_picker: FolderPicker,
+    recent: RecentProjects,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
     workspace_edit: Option<WorkspaceEdit>,
@@ -174,6 +208,16 @@ impl ProjectUi {
     pub fn with_store_path(store_path: Option<PathBuf>) -> Self {
         Self {
             path_text: String::new(),
+            creating: false,
+            new_name: String::new(),
+            new_directory: String::new(),
+            folder_picker: FolderPicker::default(),
+            recent: RecentProjects::new(
+                store_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|dir| dir.join("recent-projects.json")),
+            ),
             job: None,
             open: None,
             workspace_edit: None,
@@ -215,6 +259,8 @@ impl ProjectUi {
             || self.channel_save.is_some()
             || self.channels.is_busy()
             || self.scan_job.is_some()
+            || self.recent.is_loading()
+            || self.folder_picker.is_loading()
     }
 
     /// Returns only resolved, saved mappings of the current open project.
@@ -487,10 +533,43 @@ impl ProjectUi {
         if self.navigation_busy() {
             return;
         }
-        match ProjectJob::start(path, self.navigation_dir.clone()) {
+        match ProjectJob::start(
+            path,
+            self.navigation_dir.clone(),
+            self.recent.store.clone(),
+        ) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.error = Some(error),
         }
+    }
+
+    /// Starts creating a root-only project in the selected folder on a worker.
+    pub(crate) fn request_create(&mut self, directory: &str, name: &str) {
+        let directory = directory.trim();
+        if self.workspace_busy()
+            || self.channel_draft_dirty()
+            || self.navigation_busy()
+            || directory.is_empty()
+        {
+            return;
+        }
+        if directory.len() > MAX_PATH_BYTES {
+            self.error = Some("Project folder path is too long".into());
+            return;
+        }
+        self.error = None;
+        self.job = Some(ProjectJob::start_path(
+            PathBuf::from(directory),
+            self.navigation_dir.clone(),
+            self.recent.store.clone(),
+            Some(name.to_owned()),
+        ));
+    }
+
+    /// Switches the visible selection form without touching the current project.
+    pub(crate) fn show_new_project(&mut self, creating: bool) {
+        self.creating = creating;
+        self.folder_picker.visible = false;
     }
 
     /// Explicitly reloads the currently opened project, not the text field.
@@ -504,6 +583,8 @@ impl ProjectUi {
             self.job = Some(ProjectJob::start_path(
                 project.instance.project_file().to_path_buf(),
                 self.navigation_dir.clone(),
+                self.recent.store.clone(),
+                None,
             ));
         }
     }
@@ -522,6 +603,7 @@ impl ProjectUi {
     /// Polls project loading and metadata scans. Only an explicit open,
     /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
+        self.recent.poll();
         self.poll_workspace_save();
         self.poll_channel_save();
         self.poll_navigation_save();
@@ -538,6 +620,7 @@ impl ProjectUi {
             self.channel_message = None;
             self.error = None;
             self.path_text.clear();
+            self.show_new_project(false);
             self.channels.close_project();
             self.watch_generation += 1;
             self.watch = None;
@@ -551,7 +634,16 @@ impl ProjectUi {
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
             self.job = None;
             match result {
-                Ok((project, editor, navigation, warning)) => {
+                Ok((project, editor, navigation, warning, recent)) => {
+                    self.recent.opened(
+                        recent,
+                        project.instance.project_file(),
+                        &project.definition.name,
+                    );
+                    self.path_text = project.instance.project_file().display().to_string();
+                    self.new_name.clear();
+                    self.new_directory.clear();
+                    self.show_new_project(false);
                     self.workspace_edit = Some(editor);
                     self.workspace_message = warning;
                     self.navigation = navigation;
@@ -626,6 +718,143 @@ impl ProjectUi {
         }
     }
 
+    /// Project-first start screen. Opening a project never starts measurement.
+    pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(28.0);
+        ui.heading("Welcome to CANexus Studio");
+        ui.label("Create a project or open an existing project to begin.");
+        ui.add_space(12.0);
+        self.selection_controls(ui, !self.workspace_busy() && !self.navigation_busy());
+        ui.add_space(8.0);
+        self.status(ui, 0);
+    }
+
+    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
+        let mut open = false;
+        let mut create = false;
+        let mut reload = false;
+        let mut close = false;
+        let mut recent = None;
+        ui.add_enabled_ui(can_change_project, |ui| {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(!self.creating, "Open existing project").clicked() {
+                    self.show_new_project(false);
+                }
+                if ui.selectable_label(self.creating, "New project").clicked() {
+                    self.show_new_project(true);
+                }
+            });
+            if self.creating {
+                ui.label("Choose a new or existing folder. Only canexus.toml will be created.");
+                let name = ui.label("Project name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_name)
+                        .char_limit(canexus_project::MAX_NAME_LEN)
+                        .desired_width(300.0)
+                        .hint_text("My ECU"),
+                )
+                .labelled_by(name.id);
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Project folder");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_directory)
+                            .char_limit(MAX_PATH_BYTES)
+                            .desired_width(300.0)
+                            .hint_text("path/to/project"),
+                    )
+                    .labelled_by(label.id);
+                    if ui.button("Browse folders…").clicked() {
+                        self.folder_picker.open(&self.new_directory);
+                    }
+                });
+                create = ui
+                    .add_enabled(
+                        !self.new_name.trim().is_empty()
+                            && !self.new_directory.trim().is_empty(),
+                        egui::Button::new("Create project"),
+                    )
+                    .clicked();
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Project file");
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.path_text)
+                            .char_limit(MAX_PATH_BYTES)
+                            .desired_width(300.0)
+                            .hint_text("path/to/canexus.toml or project folder"),
+                    )
+                    .labelled_by(label.id);
+                    let can_open = !self.path_text.trim().is_empty();
+                    if can_open
+                        && edit.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        open = true;
+                    }
+                    if ui.button("Browse folders…").clicked() {
+                        self.folder_picker.open("");
+                    }
+                    if ui
+                        .add_enabled(can_open, egui::Button::new("Open project"))
+                        .clicked()
+                    {
+                        open = true;
+                    }
+                });
+            }
+            if let Some(folder) = self.folder_picker.ui(ui) {
+                if self.creating {
+                    self.new_directory = folder.display().to_string();
+                } else {
+                    self.path_text = folder.join("canexus.toml").display().to_string();
+                }
+            }
+            if !self.creating {
+                ui.add_space(8.0);
+                ui.strong("Recent projects");
+                if self.recent.is_loading() {
+                    ui.spinner();
+                } else if self.recent.entries.is_empty() {
+                    ui.label("No recent projects yet.");
+                }
+                egui::ScrollArea::vertical().id_salt("recent-projects").max_height(240.0).show(ui, |ui| {
+                    for entry in &self.recent.entries {
+                        if ui.button(&entry.name).on_hover_text(&entry.path).clicked() {
+                            recent = Some(entry.path.clone());
+                        }
+                        ui.small(&entry.path);
+                    }
+                });
+            }
+            if self.open.is_some() {
+                ui.horizontal(|ui| {
+                    reload = ui.button("Reload project").clicked();
+                    close = ui.button("Close project").clicked();
+                });
+            }
+        });
+        if let Some(warning) = &self.recent.warning {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
+        if !can_change_project || !ui.is_enabled() {
+            return;
+        }
+        if close {
+            self.request_close();
+        } else if reload {
+            self.request_reload();
+        } else if create {
+            let directory = self.new_directory.clone();
+            let name = self.new_name.clone();
+            self.request_create(&directory, &name);
+        } else if let Some(path) = recent {
+            self.request_open(&path);
+        } else if open {
+            let path = self.path_text.clone();
+            self.request_open(&path);
+        }
+    }
+
     /// Draws project configuration and mapping editors.
     pub fn setup(
         &mut self,
@@ -634,72 +863,18 @@ impl ProjectUi {
         devices: &[crate::hardware_source::ChannelRow],
         workspace_dirty: bool,
     ) {
-        let can_change_project =
-            !workspace_dirty && !self.workspace_busy() && !self.channel_draft_dirty();
+        let can_change_project = !workspace_dirty
+            && !self.workspace_busy()
+            && !self.channel_draft_dirty()
+            && !self.navigation_busy()
+            && !self.channels.is_busy();
         if self.channel_draft_dirty() {
             ui.label("Save or discard the measurement channel changes before switching projects.");
         }
         if workspace_dirty {
             ui.label("Save or discard the project layout before opening, reloading or closing a project.");
         }
-        let mut open = false;
-        let mut reload = false;
-        let mut close = false;
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Project file");
-            let edit = ui.add_enabled(
-                can_change_project,
-                egui::TextEdit::singleline(&mut self.path_text)
-                    .desired_width(300.0)
-                    .hint_text("path/to/canexus.toml"),
-            );
-            let edit = edit.labelled_by(label.id).on_hover_text(
-                "Project configuration file. Workspace changes are written only by an explicit Save layout.",
-            );
-            if can_change_project && edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                open = true;
-            }
-            let can_open = can_change_project && !self.path_text.trim().is_empty();
-            if ui
-                .add_enabled(can_open, egui::Button::new("Open project"))
-                .on_disabled_hover_text("Enter the path of a canexus.toml first")
-                .clicked()
-            {
-                open = true;
-            }
-            if ui
-                .add_enabled(
-                    can_change_project && self.open.is_some(),
-                    egui::Button::new("Reload project"),
-                )
-                .on_hover_text("Reload project resources; replaces the project DBC imports")
-                .clicked()
-            {
-                reload = true;
-            }
-            if ui
-                .add_enabled(
-                    can_change_project
-                        && !self.channels.is_busy()
-                        && (self.open.is_some() || self.error.is_some()),
-                    egui::Button::new("Close project"),
-                )
-                .on_hover_text(
-                    "Clear project resources and local mapping view; keep saved mappings",
-                )
-                .clicked()
-            {
-                close = true;
-            }
-        });
-        if close && can_change_project && ui.is_enabled() {
-            self.request_close();
-        } else if open && can_change_project && ui.is_enabled() {
-            let path = self.path_text.clone();
-            self.request_open(&path);
-        } else if reload && can_change_project && ui.is_enabled() {
-            self.request_reload();
-        }
+        self.selection_controls(ui, can_change_project);
         if self.close_pending {
             return;
         }
@@ -1563,6 +1738,25 @@ mod tests {
         assert_eq!(signals.dbc_library().slots()[0].entry.label, "ok.dbc");
         assert_eq!(signals.project_notes().len(), 1);
         assert!(signals.project_notes()[0].contains("changed since opening"));
+    }
+
+    #[test]
+    fn create_and_open_project_worker_creates_only_root_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("fresh");
+        let store = root.path().join("local").join("channel-map.toml");
+        let mut ui = ProjectUi::with_store_path(Some(store));
+        ui.request_create(directory.to_str().unwrap(), "Fresh ECU");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.poll().is_none() {
+            assert!(Instant::now() < deadline, "project creation timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let project = ui.open_project().unwrap();
+        assert_eq!(project.definition.name, "Fresh ECU");
+        assert!(project.definition.workspace.is_none());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(ui.recent.entries[0].name, "Fresh ECU");
     }
 
     #[test]
