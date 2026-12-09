@@ -328,7 +328,9 @@ def verify_floating_docking_fallback(app_process, restart=False):
 
 def verify_trace_control_names(find_app, click_app):
     """Keep primary and comparison Trace controls distinct in the accessible tree."""
-    # The Comparison Trace starts with its filter row collapsed; open it first.
+    # Both Trace editors start closed; exercise the new toolbar before checking fields.
+    find_app("CAN ID", pyatspi.ROLE_ENTRY, absent=True)
+    click_app("Filters", pyatspi.ROLE_TOGGLE_BUTTON)
     click_app(
         re.compile(r"^Comparison Filters( \(\d+ active\))?$"), pyatspi.ROLE_TOGGLE_BUTTON
     )

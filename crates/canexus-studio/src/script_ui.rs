@@ -34,7 +34,7 @@ const LOG_BYTES: usize = 32 * 1024;
 const TICK: Duration = Duration::from_millis(50);
 const LEASE: Duration = Duration::from_secs(3600);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RunView {
     busy: bool,
     state: String,
@@ -42,6 +42,7 @@ struct RunView {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     dropped: [u64; 2],
+    read_failed: [bool; 2],
     evicted: [u64; 2],
     report: Option<TestReport>,
 }
@@ -83,7 +84,10 @@ impl Ticket {
     }
 
     fn publish(&self, view: &RunView) {
-        *self.view.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(view.clone());
+        let mut current = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_ref() != view {
+            *current = Arc::new(view.clone());
+        }
     }
 
     fn fail(&self, message: impl Into<String>) {
@@ -190,7 +194,7 @@ fn launch(engine: &mut ScriptEngine, start: Start) -> Result<Running, String> {
             access,
         ),
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| format!("{error:?}"))?;
     let view = RunView {
         busy: true,
         state: "Running".into(),
@@ -239,6 +243,7 @@ fn drain(engine: &ScriptEngine, id: u64, view: &mut RunView) {
         }
         if let Ok(status) = engine.output_status(id, stream) {
             view.dropped[index] = status.dropped_bytes;
+            view.read_failed[index] = status.read_failed;
         }
     }
 }
@@ -270,14 +275,20 @@ fn update_run(engine: &mut ScriptEngine, id: u64, run: &mut Running) -> bool {
             };
             // Do not recycle an engine slot until its readers/IPC are done.
             // Retain a visible busy state if a descendant holds a pipe open.
-            if engine.remove(id).is_ok() {
+            let streams_finished = [OutputStream::Stdout, OutputStream::Stderr]
+                .into_iter()
+                .all(|stream| engine.output_status(id, stream).is_ok_and(|status| status.finished));
+            if streams_finished {
+                drain(engine, id, &mut run.view);
+            }
+            if streams_finished && engine.remove(id).is_ok() {
                 run.view.busy = false;
             } else {
                 run.view.state.push_str(" · cleaning up");
             }
         }
         Err(error) => {
-            run.view.state = format!("Worker error: {error}");
+            run.view.state = format!("Worker error: {error:?}");
             run.ticket.stop();
         }
     }
@@ -347,7 +358,7 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool) {
 struct Worker {
     sender: mpsc::SyncSender<Request>,
     shutdown: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -361,7 +372,7 @@ impl Worker {
         Ok(Self {
             sender,
             shutdown,
-            thread,
+            thread: Some(thread),
         })
     }
 
@@ -378,7 +389,12 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        // Joining a Python worker may wait for the OS. Never do so in render.
+        // This controller lives for the application lifetime; only app
+        // shutdown (or an already finished thread) drops it. Join to ensure
+        // the direct Python children are stopped before process exit.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -503,7 +519,7 @@ impl ScriptUi {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
-        if self.worker.as_ref().is_some_and(|worker| worker.thread.is_finished()) {
+        if self.worker.as_ref().is_some_and(|worker| worker.thread.as_ref().is_some_and(JoinHandle::is_finished)) {
             self.worker = None;
             self.approved = false;
             for row in &self.rows {
@@ -770,6 +786,9 @@ impl ScriptUi {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.strong("Output (bounded tail)");
+                    if view.read_failed.iter().any(|failed| *failed) {
+                        ui.label("Output reader failed; output may be incomplete");
+                    }
                     ui.small(format!("{} bytes dropped · {} bytes trimmed",
                         view.dropped.iter().fold(0u64, |sum, value| sum.saturating_add(*value)),
                         view.evicted.iter().fold(0u64, |sum, value| sum.saturating_add(*value))));
