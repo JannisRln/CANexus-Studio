@@ -826,17 +826,7 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
     let stage = unused_stage(&root)?;
     fs::create_dir(&stage).map_err(Problem::from)?;
     let result = (|| {
-        let bytes = read_manifest(&source.directory.join(MANIFEST_FILE))?;
-        if Sha256Digest::of(&bytes) != source.manifest_digest {
-            return Err(Problem::ManifestChanged);
-        }
-        write_new(&stage.join(MANIFEST_FILE), &bytes)?;
-        for artifact in source.manifest.artifacts() {
-            let name = artifact.target.filename();
-            copy_artifact(&source.directory.join(name), &stage.join(name), *artifact)?;
-        }
-        let mut package = inspect(stage.clone(), Some(source.manifest.id()))?;
-        verify_integrity(&package)?;
+        let mut package = populate_stage(&source, &stage)?;
         ensure_absent(&destination)?;
         fs::rename(&stage, &destination)?;
         package.directory = destination;
@@ -846,6 +836,146 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
         problem,
         retained_stage: if cleanup(&stage) { None } else { Some(stage) },
     })
+}
+
+/// Populate an empty private stage and verify every declared artifact using
+/// the same bounded integrity verifier as package inspection.
+fn populate_stage(source: &Package, stage: &Path) -> Result<Package, Problem> {
+    let bytes = read_manifest(&source.directory.join(MANIFEST_FILE))?;
+    if Sha256Digest::of(&bytes) != source.manifest_digest {
+        return Err(Problem::ManifestChanged);
+    }
+    write_new(&stage.join(MANIFEST_FILE), &bytes)?;
+    for artifact in source.manifest.artifacts() {
+        let name = artifact.target.filename();
+        copy_artifact(&source.directory.join(name), &stage.join(name), *artifact)?;
+    }
+    let package = inspect(stage.to_path_buf(), Some(source.manifest.id()))?;
+    verify_integrity(&package)?;
+    Ok(package)
+}
+
+/// A published replacement. A retained previous directory requires owner
+/// inspection; it is not discovered as an installed plugin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Update {
+    pub package: Package,
+    pub retained_previous: Option<PathBuf>,
+}
+
+/// Failed update. If rollback itself failed, the old package is preserved
+/// at `retained_previous`; never discard that directory automatically.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateError {
+    pub problem: Problem,
+    pub retained_stage: Option<PathBuf>,
+    pub retained_previous: Option<PathBuf>,
+    pub rollback_problem: Option<Problem>,
+}
+
+impl From<Problem> for UpdateError {
+    fn from(problem: Problem) -> Self {
+        Self {
+            problem,
+            retained_stage: None,
+            retained_previous: None,
+            rollback_problem: None,
+        }
+    }
+}
+
+/// Update a local package to a strictly newer numeric version, requiring
+/// the exact previously observed manifest digest. Verify both releases
+/// before retiring the old directory. Trust pins are never changed.
+///
+/// The owner must stop affected runtimes and exclude non-cooperating writers.
+/// The cooperative root lock prevents concurrent package operations; a
+/// process crash can leave a stale lock and private stages for owner recovery.
+/// This is not a crash-durable filesystem transaction or an ABI check.
+pub fn update(
+    root: &Path,
+    source: &Path,
+    expected_manifest: Sha256Digest,
+) -> Result<Update, UpdateError> {
+    let root = directory(root)?;
+    let source = inspect_package(source)?;
+    let _lock = RootLock::acquire(&root)?;
+    let destination = root.join(source.manifest.id());
+    let previous = installed_package(&destination, source.manifest.id())?;
+    if previous.manifest_digest != expected_manifest {
+        return Err(Problem::ManifestChanged.into());
+    }
+    if source.manifest.version <= previous.manifest.version {
+        return Err(Problem::VersionChanged.into());
+    }
+    verify_integrity(&previous)?;
+    let stage = unused_stage(&root)?;
+    let backup = unused_stage(&root)?;
+    fs::create_dir(&stage).map_err(Problem::from)?;
+
+    let prepared = (|| {
+        let package = populate_stage(&source, &stage)?;
+        verify_integrity(&previous)?;
+        Ok(package)
+    })();
+    let mut package = prepared.map_err(|problem| UpdateError {
+        retained_stage: retain_if_cleanup_fails(&stage),
+        ..UpdateError::from(problem)
+    })?;
+    if let Err(problem) = fs::rename(&destination, &backup) {
+        return Err(UpdateError {
+            retained_stage: retain_if_cleanup_fails(&stage),
+            ..UpdateError::from(problem.into())
+        });
+    }
+
+    publish_replacement(&stage, &destination, &backup, |from, to| {
+        fs::rename(from, to)
+    })?;
+    package.directory = destination;
+    Ok(Update {
+        package,
+        retained_previous: retain_if_cleanup_fails(&backup),
+    })
+}
+
+fn retain_if_cleanup_fails(path: &Path) -> Option<PathBuf> {
+    if cleanup(path) {
+        None
+    } else {
+        Some(path.to_path_buf())
+    }
+}
+
+/// Publish the already verified stage, or restore the old directory on failure.
+/// The rename adapter permits deterministic failure-injection tests.
+fn publish_replacement(
+    stage: &Path,
+    destination: &Path,
+    backup: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), UpdateError> {
+    let publish = ensure_absent(destination)
+        .and_then(|()| rename(stage, destination).map_err(Problem::from));
+    if let Err(problem) = publish {
+        let rollback = ensure_absent(destination)
+            .and_then(|()| rename(backup, destination).map_err(Problem::from));
+        return Err(UpdateError {
+            problem,
+            retained_stage: retain_if_cleanup_fails(stage),
+            retained_previous: rollback.as_ref().err().map(|_| backup.to_path_buf()),
+            rollback_problem: rollback.err(),
+        });
+    }
+    Ok(())
+}
+
+fn installed_package(path: &Path, id: &str) -> Result<Package, Problem> {
+    let path = match directory(path) {
+        Err(Problem::Io(io::ErrorKind::NotFound)) => return Err(Problem::NotInstalled),
+        result => result?,
+    };
+    inspect(path, Some(id))
 }
 
 /// Removal first retires a validated package from discovery by rename.
@@ -858,23 +988,42 @@ pub struct Removal {
 /// Remove exactly the expected version, never an arbitrary path. Does not
 /// stop any live runtime: package execution is not implemented here.
 pub fn uninstall(root: &Path, id: &str, expected: Version) -> Result<Removal, Problem> {
+    uninstall_checked(root, id, expected, None)
+}
+
+/// Remove only the exact version and manifest identity reviewed by the owner.
+/// No native runtime is stopped and no trust pin is revoked by this operation.
+pub fn uninstall_exact(
+    root: &Path,
+    id: &str,
+    expected: Version,
+    expected_manifest: Sha256Digest,
+) -> Result<Removal, Problem> {
+    uninstall_checked(root, id, expected, Some(expected_manifest))
+}
+
+fn uninstall_checked(
+    root: &Path,
+    id: &str,
+    expected: Version,
+    expected_manifest: Option<Sha256Digest>,
+) -> Result<Removal, Problem> {
     if !valid_id(id) {
         return Err(Problem::InvalidId);
     }
     let root = directory(root)?;
     let _lock = RootLock::acquire(&root)?;
     let path = root.join(id);
-    let path = match directory(&path) {
-        Err(Problem::Io(io::ErrorKind::NotFound)) => return Err(Problem::NotInstalled),
-        result => result?,
-    };
-    let package = inspect(path.clone(), Some(id))?;
+    let package = installed_package(&path, id)?;
     if package.manifest.version != expected {
         return Err(Problem::VersionChanged);
+    }
+    if expected_manifest.is_some_and(|digest| digest != package.manifest_digest) {
+        return Err(Problem::ManifestChanged);
     }
     let stage = unused_stage(&root)?;
     fs::rename(path, &stage)?;
     Ok(Removal {
-        retained_stage: if cleanup(&stage) { None } else { Some(stage) },
+        retained_stage: retain_if_cleanup_fails(&stage),
     })
 }
