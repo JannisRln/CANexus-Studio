@@ -172,6 +172,12 @@ pub enum Error {
 /// returning. The host never holds a service lock across plugin callbacks.
 /// This is an internal Rust interface, not a native plugin ABI.
 pub trait ServiceAccess {
+    /// An owner adapter dedicated to a single live measurement advertises
+    /// that identity, so native and built-in callers can use the same fence.
+    fn bound_measurement(&self) -> Option<SessionHandle> {
+        None
+    }
+
     fn connect_plugin(
         &mut self,
         project: ProjectHandle,

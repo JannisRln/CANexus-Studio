@@ -1030,6 +1030,89 @@ mod tests {
         );
         wait(&mut manager, &ctx);
         assert_eq!(manager.last_reply.as_ref().unwrap().2, "[03]");
+
+        // Independently built native schema contributes an actual Craft
+        // widget type; the worker state is shared, view identities are not.
+        let types = manager.widget_types();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].title, "Native counter");
+        let binding = types[0].binding.clone();
+        let first = dock_view_id("widget-a");
+        let second = dock_view_id("widget-b");
+        for id in [&first, &second] {
+            manager.submit(
+                Operation::Create {
+                    view: id.clone(),
+                    panel: binding.panel.clone(),
+                },
+                None,
+            );
+            wait(&mut manager, &ctx);
+        }
+        let token_for = |manager: &PluginUi, id: &str| {
+            let view = manager
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .views
+                .iter()
+                .find(|view| view.saved.id() == id)
+                .unwrap();
+            let Status::Bound(token) = view.status else {
+                panic!("dock widget was not bound");
+            };
+            token
+        };
+        let first_token = token_for(&manager, &first);
+        let second_token = token_for(&manager, &second);
+        assert_ne!(first_token, second_token);
+        manager.submit(
+            Operation::Invoke {
+                token: first_token,
+                control: "value".into(),
+            },
+            Some((first.clone(), "value".into())),
+        );
+        wait(&mut manager, &ctx);
+        assert_eq!(manager.dock_replies[&first].1, "3");
+        assert!(!manager.dock_replies.contains_key(&second));
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            manager.render_docked(ui, "widget-a", &binding);
+            manager.render_docked(ui, "widget-b", &binding);
+        });
+        assert_eq!(token_for(&manager, &first), first_token);
+        assert_eq!(token_for(&manager, &second), second_token);
+
+        // A widget removal only releases that view; the other view and
+        // shared plugin command runtime remain usable.
+        let model = WorkspaceDefinition::new(
+            "page".into(),
+            vec![canexus_project::WorkspacePage {
+                id: "page".into(),
+                name: "Page".into(),
+                floating: false,
+                root: Some("root".into()),
+                widgets: vec![canexus_project::WidgetInstance {
+                    id: "widget-b".into(),
+                    kind: NATIVE_WIDGET_KIND.into(),
+                    title: "Native counter".into(),
+                    configuration_version: 1,
+                    configuration: serde_json::to_string(&binding).unwrap(),
+                }],
+                nodes: vec![canexus_project::DockNode::Tabs {
+                    id: "root".into(),
+                    widgets: vec!["widget-b".into()],
+                    active: 0,
+                }],
+                floating_groups: Vec::new(),
+            }],
+        )
+        .unwrap();
+        manager.prune_docked(&model);
+        wait(&mut manager, &ctx);
+        assert!(!manager.dock_replies.contains_key(&first));
+        assert_eq!(manager.snapshot.as_ref().unwrap().views.len(), 2);
+        assert_eq!(token_for(&manager, &second), second_token);
         manager.submit(Operation::Save, None);
         wait(&mut manager, &ctx);
         let path = workspace_file(
@@ -1047,6 +1130,8 @@ mod tests {
         manager.set_project(None);
         wait(&mut manager, &ctx);
         assert!(manager.rows.is_empty() && manager.snapshot.is_none());
+        assert!(manager.widget_types().is_empty());
+        assert!(manager.dock_replies.is_empty());
         assert!(!manager.scanned);
         assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
     }

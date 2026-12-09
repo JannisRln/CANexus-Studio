@@ -1848,6 +1848,64 @@ mod tests {
     }
 
     #[test]
+    fn native_widget_keeps_provider_and_identity_across_float_and_page_move() {
+        let directory = tempfile::tempdir().unwrap();
+        let provider = NativeWidget {
+            plugin: "example.echo".into(),
+            panel: "counter".into(),
+            state_version: 1,
+        };
+        let mut instance = widget("native-widget", NATIVE_WIDGET_KIND, "Native counter");
+        instance.configuration = encode(&provider).unwrap();
+        let model = WorkspaceDefinition::new(
+            "first".into(),
+            vec![
+                tab_page("first", "First", vec![instance.clone()]),
+                empty_page("second", "Second"),
+            ],
+        )
+        .unwrap();
+        let (mut pages, mut layout, views) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+        let key = pages.bindings[0].panel;
+        assert!(matches!(&pages.bindings[0].view, View::Native(value) if value == &provider));
+        layout
+            .apply_with_permissions(
+                craft_ui::docking::Action::Float {
+                    panel: key,
+                    rect: [48.0, 64.0, 640.0, 420.0],
+                },
+                crate::panel_permissions,
+            )
+            .unwrap();
+        pages.capture(&layout, &views).unwrap();
+        assert_eq!(pages.model().pages()[0].widgets, vec![instance.clone()]);
+        assert_eq!(pages.model().pages()[0].floating_groups.len(), 1);
+        pages
+            .apply(WorkspaceCommand::MoveWidget {
+                widget: instance.id.clone(),
+                page: "second".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        let (layout, views) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "second".into(),
+            })
+            .unwrap();
+        assert_eq!(pages.bindings[0].panel, key);
+        pages.capture(&layout, &views).unwrap();
+        assert_eq!(pages.model().pages()[1].widgets, vec![instance.clone()]);
+
+        // No plugin is activated by opening/restoring a portable page.
+        let (restored, _, _) =
+            ProjectPages::open(Some(pages.model().clone()), directory.path().to_path_buf())
+                .unwrap();
+        assert!(matches!(&restored.bindings[0].view, View::Native(value) if value == &provider));
+        assert_eq!(restored.model().pages()[1].widgets, vec![instance]);
+    }
+
+    #[test]
     fn layout_change_preserves_widget_identity_and_persists_split_and_floating_intent() {
         let directory = tempfile::tempdir().unwrap();
         let (mut pages, mut layout, views) = ProjectPages::open(

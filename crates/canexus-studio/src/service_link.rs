@@ -213,6 +213,10 @@ impl LiveService {
 }
 
 impl ServiceAccess for LiveService {
+    fn bound_measurement(&self) -> Option<SessionHandle> {
+        Some(self.session)
+    }
+
     fn connect_plugin(
         &mut self,
         project: ProjectHandle,
