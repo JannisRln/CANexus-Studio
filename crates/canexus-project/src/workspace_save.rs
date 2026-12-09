@@ -284,7 +284,9 @@ fn edit_channels(
         if !document.as_table().contains_key("channels") {
             let mut table = Table::new();
             table.set_implicit(true);
-            document.as_table_mut().insert("channels", Item::Table(table));
+            document
+                .as_table_mut()
+                .insert("channels", Item::Table(table));
         }
         let section = document["channels"]
             .as_table_like_mut()

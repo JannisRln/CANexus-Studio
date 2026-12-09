@@ -35,7 +35,9 @@ pub fn validate_channel_definitions(
     channels: &BTreeMap<String, ChannelDefinition>,
 ) -> Result<(), String> {
     if channels.len() > MAX_CHANNELS {
-        return Err(format!("channels: too many channels (maximum {MAX_CHANNELS})"));
+        return Err(format!(
+            "channels: too many channels (maximum {MAX_CHANNELS})"
+        ));
     }
     for (name, channel) in channels {
         if !valid_channel_name(name) {
@@ -46,18 +48,20 @@ pub fn validate_channel_definitions(
                 "channels.{name}.bitrate: bitrate must be within 10000..=1000000 bit/s"
             ));
         }
-        if let Some(message) = data_bitrate_problem(
-            channel.kind,
-            channel.bitrate,
-            channel.data_bitrate,
-        ) {
+        if let Some(message) =
+            data_bitrate_problem(channel.kind, channel.bitrate, channel.data_bitrate)
+        {
             return Err(format!("channels.{name}.data_bitrate: {message}"));
         }
     }
     Ok(())
 }
 
-fn data_bitrate_problem(kind: ChannelKind, bitrate: u32, data: Option<u32>) -> Option<&'static str> {
+fn data_bitrate_problem(
+    kind: ChannelKind,
+    bitrate: u32,
+    data: Option<u32>,
+) -> Option<&'static str> {
     let data = data?;
     if kind == ChannelKind::Can {
         Some("data_bitrate is only valid for type `canfd`")
@@ -384,7 +388,13 @@ mod channel_validation_tests {
     fn typed_validation_matches_portable_parser() {
         for kind in [ChannelKind::Can, ChannelKind::CanFd] {
             for bitrate in [0, 10_000, 500_000, 1_000_000, 1_000_001] {
-                for data_bitrate in [None, Some(0), Some(10_000), Some(2_000_000), Some(12_000_001)] {
+                for data_bitrate in [
+                    None,
+                    Some(0),
+                    Some(10_000),
+                    Some(2_000_000),
+                    Some(12_000_001),
+                ] {
                     let channels = BTreeMap::from([(
                         "Bus".into(),
                         ChannelDefinition {
@@ -393,12 +403,9 @@ mod channel_validation_tests {
                             data_bitrate,
                         },
                     )]);
-                    let text = ProjectDefinition::new(
-                        "ecu".into(),
-                        BTreeMap::new(),
-                        channels.clone(),
-                    )
-                    .to_toml_string();
+                    let text =
+                        ProjectDefinition::new("ecu".into(), BTreeMap::new(), channels.clone())
+                            .to_toml_string();
                     let (parsed, diagnostics) = parse_definition(&text).unwrap();
                     assert_eq!(
                         validate_channel_definitions(&channels).is_ok(),
