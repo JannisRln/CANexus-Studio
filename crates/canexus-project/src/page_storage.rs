@@ -272,12 +272,17 @@ impl PageStore {
         });
         let dir = directory(project, true)?
             .ok_or_else(|| WorkspaceSaveError::Edit("missing page directory".into()))?;
-        let ids: BTreeSet<_> = self
+        let mut ids: Vec<_> = self
             .files
             .keys()
             .chain(candidate.files.keys())
             .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
+        // Publish new names before deleting old files. On interruption the
+        // old page remains recoverable rather than being lost.
+        ids.sort_by_key(|id| !candidate.files.contains_key(id));
         let mut published = Vec::new();
         for id in ids {
             let previous = self.files.get(&id);
@@ -314,7 +319,34 @@ impl PageStore {
 
     fn prepare(&self, desired: Option<&WorkspaceDefinition>) -> Result<Self, WorkspaceSaveError> {
         let pages = desired.map_or(&[][..], WorkspaceDefinition::pages);
-        let orders = order_keys(&self.files, pages)?;
+        let desired_ids: BTreeSet<_> = pages.iter().map(|page| page.id.as_str()).collect();
+        let mut sources = BTreeMap::new();
+        let mut order_files = self.files.clone();
+        if let Some(model) = desired {
+            for page in pages {
+                let Some(history) = model.page_renames.get(&page.id) else {
+                    continue;
+                };
+                let source = history.iter().find(|source| {
+                    self.files.contains_key(*source) && !desired_ids.contains(source.as_str())
+                });
+                let Some(source) = source else {
+                    continue;
+                };
+                if self.files.contains_key(&page.id) || sources.values().any(|old| old == source) {
+                    return Err(WorkspaceSaveError::Edit(
+                        "page rename would reuse an existing file; save separately".into(),
+                    ));
+                }
+                let mut file = order_files.remove(source).ok_or_else(|| {
+                    WorkspaceSaveError::Edit("page rename source unavailable".into())
+                })?;
+                file.page.id.clone_from(&page.id);
+                order_files.insert(page.id.clone(), file);
+                sources.insert(page.id.clone(), source.clone());
+            }
+        }
+        let orders = order_keys(&order_files, pages)?;
         let mut candidate = Self::default();
         for (page, order) in pages.iter().zip(orders) {
             if !valid_page_name(&page.id) {
@@ -326,7 +358,8 @@ impl PageStore {
             let mut page = page.clone();
             clear_tab_selection(&mut page);
             let name = PathBuf::from(format!("{}.toml", page.id));
-            let text = match self.files.get(&page.id) {
+            let source = sources.get(&page.id).unwrap_or(&page.id);
+            let text = match self.files.get(source) {
                 Some(old) if old.page == page && old.order == order => old.text.clone(),
                 Some(old) => edit_page(&name, old, &page, order)?,
                 None => write_page_toml(&page, order),
@@ -464,7 +497,11 @@ fn merge_stores(
         let original = baseline.files.get(&id);
         let desired = draft.files.get(&id);
         let external = disk.files.get(&id);
-        let file = if desired == original {
+        let file = if original.is_none() && desired.is_some() && external.is_some() {
+            return Err(WorkspaceSaveError::Edit(format!(
+                "page {id}: file name was independently created"
+            )));
+        } else if desired == original {
             external.cloned()
         } else if external == original {
             desired.cloned()
@@ -760,7 +797,7 @@ fn patch_table(
                                     patch_table(&mut entry, new_table, a, b);
                                 }
                                 if let Some(position) = new_table.position() {
-                                    entry.set_position(position);
+                                    entry.set_position(Some(position));
                                 }
                             }
                         }

@@ -323,3 +323,41 @@ fn explicit_page_names_are_portable_and_collision_safe() {
         1
     );
 }
+
+
+#[test]
+fn explicit_file_rename_preserves_comments_order_and_widget_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = init(dir.path());
+    let mut draft = model(vec![page(A, A), page(B, "Diagnostics")]);
+    let mut edit = WorkspaceEdit::open(&manifest).unwrap();
+    edit.save(Some(&draft)).unwrap();
+    let original = page_path(dir.path(), A);
+    let sibling = page_path(dir.path(), B);
+    let original_text = fs::read_to_string(&original).unwrap();
+    let sibling_text = fs::read_to_string(&sibling).unwrap();
+    fs::write(&original, format!("# retain this comment\n{original_text}")).unwrap();
+    let mut edit = WorkspaceEdit::open(&manifest).unwrap();
+    assert!(draft
+        .apply(WorkspaceCommand::RenamePageFile {
+            page: A.into(),
+            new_id: B.into(),
+        })
+        .is_err());
+    draft
+        .apply(WorkspaceCommand::RenamePageFile {
+            page: A.into(),
+            new_id: "engine-control".into(),
+        })
+        .unwrap();
+    assert_eq!(draft.active_page(), "engine-control");
+    edit.save(Some(&draft)).unwrap();
+    assert!(!original.exists());
+    let renamed = page_path(dir.path(), "engine-control");
+    assert!(fs::read_to_string(&renamed).unwrap().starts_with("# retain this comment\n"));
+    assert_eq!(fs::read_to_string(sibling).unwrap(), sibling_text);
+    let restored = load(&manifest).unwrap().definition.workspace.unwrap();
+    assert!(restored.same_portable_layout(&draft));
+    assert_eq!(restored.pages()[0].id, "engine-control");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), ROOT);
+}

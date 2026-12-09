@@ -88,6 +88,8 @@ pub struct WorkspacePage {
 pub struct WorkspaceDefinition {
     pub(super) active_page: String,
     pub(super) pages: Vec<WorkspacePage>,
+    // Draft-only rename provenance, newest source first; never serialized.
+    pub(crate) page_renames: BTreeMap<String, Vec<String>>,
 }
 
 fn invalid(message: impl Into<String>) -> LoadError {
@@ -181,7 +183,11 @@ impl WorkspaceDefinition {
         if !page_ids.contains(active_page.as_str()) {
             return Err(invalid("active_page does not refer to an existing page"));
         }
-        Ok(Self { active_page, pages })
+        Ok(Self {
+            active_page,
+            pages,
+            page_renames: BTreeMap::new(),
+        })
     }
 
     #[must_use]
@@ -198,6 +204,20 @@ impl WorkspaceDefinition {
     #[must_use]
     pub fn into_parts(self) -> (String, Vec<WorkspacePage>) {
         (self.active_page, self.pages)
+    }
+
+    /// Replaces the validated layout while retaining pending file renames.
+    pub fn replace_layout(
+        &self,
+        active_page: String,
+        pages: Vec<WorkspacePage>,
+    ) -> Result<Self, LoadError> {
+        let mut updated = Self::new(active_page, pages)?;
+        updated.page_renames = self.page_renames.clone();
+        updated
+            .page_renames
+            .retain(|id, _| updated.pages.iter().any(|page| &page.id == id));
+        Ok(updated)
     }
 
     /// Compares the portable layout without current page or tab selection.

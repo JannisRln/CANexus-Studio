@@ -16,6 +16,11 @@ pub enum WorkspaceCommand {
         page: String,
         name: String,
     },
+    /// Explicitly changes the portable file name, not just the display title.
+    RenamePageFile {
+        page: String,
+        new_id: String,
+    },
     ReorderPage {
         page: String,
         index: usize,
@@ -67,10 +72,12 @@ impl WorkspaceDefinition {
     pub fn apply(&mut self, command: WorkspaceCommand) -> Result<(), LoadError> {
         let mut pages = self.pages.clone();
         let mut active = self.active_page.clone();
+        let mut renames = self.page_renames.clone();
         match command {
             WorkspaceCommand::SelectPage { page } => active = page,
             WorkspaceCommand::AddPage { id, name } => {
                 active.clone_from(&id);
+                renames.remove(&id);
                 pages.push(WorkspacePage {
                     id,
                     name,
@@ -83,6 +90,31 @@ impl WorkspaceDefinition {
             }
             WorkspaceCommand::RenamePage { page, name } => {
                 find_page(&mut pages, &page)?.name = name;
+            }
+            WorkspaceCommand::RenamePageFile { page, new_id } => {
+                if page == new_id {
+                    return Ok(());
+                }
+                if !crate::valid_page_name(&new_id)
+                    || pages.iter().any(|existing| existing.id == new_id)
+                {
+                    return Err(invalid("invalid or duplicate page file name"));
+                }
+                let renamed = find_page(&mut pages, &page)?;
+                if renamed.name == page {
+                    renamed.name.clone_from(&new_id);
+                }
+                renamed.id.clone_from(&new_id);
+                if active == page {
+                    active.clone_from(&new_id);
+                }
+                let mut sources = renames.remove(&page).unwrap_or_default();
+                sources.retain(|source| source != &page && source != &new_id);
+                if sources.len() >= 64 {
+                    return Err(invalid("too many pending page renames; save and reopen first"));
+                }
+                sources.insert(0, page);
+                renames.insert(new_id, sources);
             }
             WorkspaceCommand::ReorderPage { page, index } => {
                 if index >= pages.len() {
@@ -106,6 +138,7 @@ impl WorkspaceDefinition {
                     ));
                 }
                 pages.remove(index);
+                renames.remove(&page);
                 if active == page {
                     active.clone_from(&pages[index.min(pages.len() - 1)].id);
                 }
@@ -149,7 +182,9 @@ impl WorkspaceDefinition {
                 detach_widget(&mut pages[page], index)?;
             }
         }
-        *self = Self::new(active, pages)?;
+        let mut updated = Self::new(active, pages)?;
+        updated.page_renames = renames;
+        *self = updated;
         Ok(())
     }
 }

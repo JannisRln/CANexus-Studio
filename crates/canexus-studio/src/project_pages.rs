@@ -798,6 +798,7 @@ pub(crate) struct ProjectPages {
     slots: WidgetSlots,
     graph: Graph,
     name_input: String,
+    file_name_input: String,
     new_page_name: String,
     new_page_title: String,
     catalog_query: String,
@@ -819,6 +820,7 @@ impl ProjectPages {
         let mut slots = WidgetSlots::default();
         let projection = project(active_page(&model), &directory, &mut slots)?;
         let name_input = active_page(&model).name.clone();
+        let file_name_input = active_page(&model).id.clone();
         let initial = model.clone();
         Ok((
             Self {
@@ -829,6 +831,7 @@ impl ProjectPages {
                 slots,
                 graph: projection.graph,
                 name_input,
+                file_name_input,
                 new_page_name: String::new(),
                 new_page_title: String::new(),
                 catalog_query: String::new(),
@@ -966,7 +969,10 @@ impl ProjectPages {
             .position(|page| page.id == active)
             .expect("validated active page");
         pages[index] = page;
-        let model = WorkspaceDefinition::new(active, pages).map_err(|e| e.to_string())?;
+        let model = self
+            .model
+            .replace_layout(active, pages)
+            .map_err(|e| e.to_string())?;
         self.slots.retain(&model);
         self.model = model;
         self.bindings = bindings;
@@ -988,6 +994,7 @@ impl ProjectPages {
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
+        self.file_name_input.clone_from(&active_page(&self.model).id);
         self.remove_confirmed = false;
         self.widget_title.clear();
         Ok((projection.layout, projection.views))
@@ -1006,6 +1013,7 @@ impl ProjectPages {
         self.bindings = projection.bindings;
         self.graph = projection.graph;
         self.name_input.clone_from(&active_page(&self.model).name);
+        self.file_name_input.clone_from(&active_page(&self.model).id);
         self.remove_confirmed = false;
         self.widget_title.clear();
         Ok((projection.layout, projection.views))
@@ -1164,6 +1172,30 @@ impl ProjectPages {
             ui.menu_button("Manage page", |ui| {
                 let page = active_page(&self.model);
                 ui.label(format!("File: canexus/pages/{}.toml", page.id));
+                let file_label = ui.label("Page file name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.file_name_input)
+                        .char_limit(64)
+                        .hint_text("engine-analysis"),
+                )
+                .labelled_by(file_label.id);
+                let valid = canexus_project::valid_page_name(&self.file_name_input);
+                let duplicate = self.model.pages().iter().any(|other| {
+                    other.id != page.id && other.id == self.file_name_input
+                });
+                if ui
+                    .add_enabled(
+                        valid && !duplicate && self.file_name_input != page.id,
+                        egui::Button::new("Rename page file"),
+                    )
+                    .clicked()
+                {
+                    command = Some(WorkspaceCommand::RenamePageFile {
+                        page: page.id.clone(),
+                        new_id: self.file_name_input.clone(),
+                    });
+                    ui.close();
+                }
                 let name_label = ui.label("Display title");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name_input)
