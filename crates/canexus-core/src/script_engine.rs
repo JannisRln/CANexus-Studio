@@ -2156,6 +2156,8 @@ import time
 
 assert canexus.transport_info() == {
     "control": "inherited_pipe_json_v1", "data": "loopback_json_v1"}
+assert canexus.transport_capabilities() == {
+    "can_buffer": "can_le_v1", "event_wait": "lease_v1"}
 # A control request must complete while a separate live-data wait is pending.
 started = threading.Event()
 results = []
@@ -2234,21 +2236,35 @@ else:
         raise AssertionError("writable NumPy view")
 del first
 Path("binary_first").touch()
-second = canexus.wait_can_buffer(timeout_ms=1000)
+second = canexus.wait_can_buffer(timeout_ms=None)
 assert len(second) == 1 and second.frame(0)["sequence"] == 2
 assert bytes(second.frame(0)["data"]) == b"\x99"
 assert held[80:144].tobytes() == bytes(range(64))
 assert not canexus.wait_can(timeout_ms=20)["frames"]
 Path("received").touch()
-# The owner can stop capture while the worker is in a live wait.
+# The lease-bounded wait must remain pending beyond the legacy 1 s
+# deadline while control diagnostics stay available. Stop fences the wait.
+started.clear()
+def wait_until_stopped():
+    started.set()
+    while True:
+        try:
+            canexus.wait_can_buffer(timeout_ms=None)
+        except canexus.ScriptApiError as error:
+            if error.code == "unavailable":
+                continue
+            return
+        else:
+            raise AssertionError("event-only wait returned an empty page")
+worker = threading.Thread(target=wait_until_stopped)
+worker.start()
+assert started.wait(1)
+time.sleep(1.1)
+assert worker.is_alive()
+assert canexus.subscription_stats()["pending_events"] == 0
 Path("stopping").touch()
-while True:
-    try:
-        canexus.wait_can_buffer(timeout_ms=1000)
-    except canexus.ScriptApiError as error:
-        if error.code == "unavailable":
-            continue
-        raise
+worker.join(5)
+assert not worker.is_alive()
 "#,
         );
         let service = Arc::new(Mutex::new(AppService::new(
