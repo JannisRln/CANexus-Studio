@@ -239,10 +239,7 @@ fn retained_requests_bound_pending_and_unread_replies() {
 
 #[test]
 fn abandoned_requests_do_not_exhaust_slots_or_trigger_page_work() {
-    use canexus_core::{
-        trace_history::SequenceAnchor,
-        trace_query::MAX_PENDING_SEQUENCE_PAGES,
-    };
+    use canexus_core::{trace_history::SequenceAnchor, trace_query::MAX_PENDING_SEQUENCE_PAGES};
 
     let history = history(1);
     let probe = HistoryProbe::new();
