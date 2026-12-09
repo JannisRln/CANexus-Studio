@@ -31,9 +31,11 @@ use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, Observed},
+    session::Generation,
     time::TimestampOrigin,
     transmit::{
         generator::{CompiledGenerator, GeneratorRun},
+        interactive::{InteractiveError, InteractiveRequest, InteractiveRuntime, InteractiveSnapshot},
         sequence::{SequenceDefinition, SequenceStep},
         DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
         TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
@@ -334,9 +336,7 @@ pub enum TxCommand {
     Stop(RowId),
     /// Central stop (REQ-TX-007).
     StopAll,
-    /// Replaces the active signal values of a running DBC row. Same signal
-    /// set: in-place re-encode. Different set (multiplexor change): the job is
-    /// restarted, because the core cannot remove a signal from a job.
+    /// Atomically replaces the active signal set of a running DBC row.
     SetSignals {
         /// Row.
         row: RowId,
@@ -357,6 +357,9 @@ pub enum TxCommand {
     CanopenSdo(canopen::SdoRequest),
     /// Explicit physical CANopen NMT command; worker admission required.
     CanopenNmt(nmt::Request),
+    /// Measurement-scoped Interactive Generator command, supplied by its widget.
+    #[cfg_attr(not(test), allow(dead_code))] // Public integration surface for the renderer PR.
+    Interactive(Box<InteractiveRequest>),
 }
 
 /// A frame the virtual adapter must emit as a Tx observation.
@@ -488,6 +491,8 @@ pub struct TxStatus {
     /// Physical CANopen operation owned by this transmit session.
     pub(crate) canopen: canopen::SdoStatus,
     pub(crate) nmt: nmt::Status,
+    /// Independent Interactive Generator message state in this measurement.
+    pub interactive: Option<InteractiveSnapshot>,
 }
 
 /// Immutable DBC job routing needed by the service's update authorization.
@@ -506,6 +511,8 @@ pub struct TxEngine {
     armed: bool,
     disposed: bool,
     outbox: VecDeque<TxRequest>,
+    poll_batch: Vec<TxRequest>,
+    interactive: Option<InteractiveRuntime>,
     running: HashMap<RowId, Running>,
     job_rows: BTreeMap<JobId, RowId>,
     rows: BTreeMap<RowId, RowStatus>,
@@ -580,7 +587,9 @@ impl TxEngine {
             scheduler,
             armed: false,
             disposed: false,
-            outbox: VecDeque::new(),
+            outbox: VecDeque::with_capacity(config.max_pending),
+            poll_batch: Vec::with_capacity(config.max_batch),
+            interactive: None,
             running: HashMap::new(),
             job_rows: BTreeMap::new(),
             rows: BTreeMap::new(),
@@ -596,6 +605,66 @@ impl TxEngine {
             forced_disarms: 0,
             refused_arms: 0,
         }
+    }
+
+    /// Binds the generator registry once to the capture worker's generation.
+    pub fn bind_interactive(&mut self, generation: Generation) {
+        if self.interactive.is_none() && !self.disposed {
+            self.interactive = Some(InteractiveRuntime::new(generation));
+            self.dirty = true;
+        }
+    }
+
+    /// The service checks exactly these channels before any active operation.
+    pub fn interactive_channels(
+        &self,
+        request: &InteractiveRequest,
+    ) -> Result<Vec<u32>, InteractiveError> {
+        self.interactive
+            .as_ref()
+            .ok_or(InteractiveError::Closed)?
+            .channels(request)
+            .map(|channels| channels.into_iter().map(ChannelId::get).collect())
+    }
+
+    /// Exposes a gate refusal in the command result without admitting work.
+    pub fn refuse_interactive(&mut self, serial: u64, error: InteractiveError) {
+        self.dirty = true;
+        if let Some(runtime) = &mut self.interactive {
+            runtime.refuse(serial, error);
+        } else {
+            self.notice = Some(format!("Interactive Generator: {error:?}"));
+        }
+    }
+
+    fn apply_interactive(&mut self, request: InteractiveRequest, now: Duration) {
+        let serial = request.serial;
+        let channels = match self.interactive_channels(&request) {
+            Ok(channels) => channels,
+            Err(error) => {
+                self.refuse_interactive(serial, error);
+                return;
+            }
+        };
+        let refusal = if !channels.is_empty() && !self.is_armed() {
+            Some("Measurement TX is not ready")
+        } else if !channels.is_empty() && (self.canopen.busy() || self.nmt.status().busy()) {
+            Some("A protected CANopen operation owns TX")
+        } else if self.physical && request.action.contains_waveform() {
+            Some("Waveforms require Virtual CAN until physical qualification")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.refuse_interactive(serial, InteractiveError::HostDenied(reason.into()));
+            return;
+        }
+        let auth = TxAuthorization::new(channels.into_iter().map(ChannelId::new))
+            .with_allow_physical(self.physical);
+        if let Some(runtime) = &mut self.interactive {
+            let _ = runtime.apply(&mut self.scheduler, request, &auth, now);
+        }
+        self.purge_cancelled();
     }
 
     /// Refuses an arm request that the adapter denied (for example a
@@ -786,6 +855,7 @@ impl TxEngine {
             TxCommand::Stop(row) => self.stop_row(row),
             TxCommand::Start { row, job } => self.start(row, job, now),
             TxCommand::SetSignals { row, values } => self.set_signals(row, values),
+            TxCommand::Interactive(request) => self.apply_interactive(*request, self.now),
             TxCommand::SeqStart { id, def } => {
                 if self.canopen.busy() {
                     self.sequences
@@ -848,10 +918,10 @@ impl TxEngine {
         self.sequences.on_time(self.now, &mut self.scheduler);
         let armed = self.is_armed();
         self.canopen.tick(&mut self.scheduler, armed, self.now);
-        match self.scheduler.poll(now) {
-            Ok(requests) => self.outbox.extend(requests),
-            Err(error) => self.notice = Some(format!("Scheduler: {error:?}")),
+        if let Err(error) = self.scheduler.poll_into(now, &mut self.poll_batch) {
+            self.notice = Some(format!("Scheduler: {error:?}"));
         }
+        self.outbox.extend(self.poll_batch.drain(..));
         if let Err(error) = self.scheduler.expire_pending(now) {
             self.notice = Some(format!("Scheduler: {error:?}"));
         }
@@ -946,6 +1016,9 @@ impl TxEngine {
         );
         self.canopen.cancel(&mut self.scheduler);
         self.sequences.stop_all(self.now, &mut self.scheduler);
+        if let Some(runtime) = &mut self.interactive {
+            runtime.close(&self.scheduler);
+        }
         self.scheduler.dispose(reason);
         self.armed = false;
         self.disposed = true;
@@ -1002,6 +1075,10 @@ impl TxEngine {
             sequence_log: self.sequences.log(),
             canopen: self.canopen.snapshot(),
             nmt: self.nmt.status().clone(),
+            interactive: self
+                .interactive
+                .as_ref()
+                .map(|runtime| runtime.snapshot(&self.scheduler)),
         }
     }
 
@@ -1121,6 +1198,9 @@ impl TxEngine {
             .filter(|(job, _)| self.scheduler.has_job_work(**job))
             .map(|(_, row)| *row)
             .collect();
+        if let Some(runtime) = &mut self.interactive {
+            runtime.mark_central_stop(&self.scheduler);
+        }
         self.scheduler.stop_all();
         for row in affected {
             self.status_mut(row).state = RowState::Stopped;
@@ -1210,10 +1290,16 @@ impl TxEngine {
             }
             for event in events {
                 self.nmt.event(&event);
+                if let Some(runtime) = &mut self.interactive {
+                    runtime.observe(&event, LATE_TOLERANCE);
+                }
                 self.handle_event(&event);
             }
         }
         self.nmt.reconcile(&self.scheduler);
+        if let Some(runtime) = &mut self.interactive {
+            runtime.reconcile(&self.scheduler);
+        }
     }
 
     fn handle_event(&mut self, event: &TxEvent) {
