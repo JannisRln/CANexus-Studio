@@ -508,7 +508,23 @@ pub(crate) fn draw_children(
     if visible.is_empty() {
         return false;
     }
-    let text = child_lines(&decode_frame(slots, event, MAX_CHILD_LINES + 1));
+    let decoded = decode_frame(slots, event, MAX_CHILD_LINES + 1);
+    let text = child_lines(&decoded);
+    let entries = match &decoded {
+        FrameSignals::Matched {
+            entries,
+            frame_error: None,
+            ..
+        } => entries.as_slice(),
+        _ => &[],
+    };
+    let selection_id = ui.make_persistent_id("trace-child-filter-source");
+    let mut selection = ui
+        .ctx()
+        .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
+        .unwrap_or_default();
+    let revision = source_revision(event, slots);
+    let target = |index: usize| signal_target(event, slots, entries.get(index)?.name.as_str());
     let changed = expansion.record_count(&key, text.len());
     for index in visible {
         let id = ui.make_persistent_id(("signal-child", key, index));
@@ -519,13 +535,61 @@ pub(crate) fn draw_children(
             ui.add_space(DISCLOSURE_WIDTH * 2.0);
             let line = text.get(index).map_or("", String::as_str);
             let width = ui.available_width().max(120.0);
-            ui.add_sized(
-                [width, LINE_HEIGHT],
-                egui::Label::new(egui::RichText::new(line).monospace()).truncate(),
-            );
+            if index < entries.len().min(MAX_CHILD_LINES) {
+                let response = ui
+                    .add_sized(
+                        [width, LINE_HEIGHT],
+                        egui::Button::selectable(
+                            selection.revision == revision && selection.contains(index),
+                            egui::RichText::new(line).monospace(),
+                        )
+                        .truncate()
+                        .frame_when_inactive(false)
+                        .sense(egui::Sense::click_and_drag()),
+                    )
+                    .on_hover_text("Ctrl/Shift to select signals; drag to a Trace filter");
+                if response.clicked() || response.drag_started() {
+                    selection.reset_if_changed(revision);
+                    selection.respond(ui, &response, index, target);
+                }
+            } else {
+                ui.add_sized(
+                    [width, LINE_HEIGHT],
+                    egui::Label::new(egui::RichText::new(line).monospace()).truncate(),
+                );
+            }
         });
     }
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(selection_id, selection));
     changed
+}
+
+fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    event.id.source.get().hash(&mut hasher);
+    event.id.sequence.hash(&mut hasher);
+    event.channel.get().hash(&mut hasher);
+    if let Some((slot, _)) = find_message(slots, event.channel, event.value.id()) {
+        slot.entry.generation.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn signal_target(
+    event: &Observed<CanFrame>,
+    slots: &[DbcSlot],
+    name: &str,
+) -> Option<crate::trace_filter_groups::Target> {
+    let (slot, _) = find_message(slots, event.channel, event.value.id())?;
+    crate::trace_filter_groups::Target::from_dbc(
+        slot,
+        event.value.id(),
+        Some(name),
+        Some(event.channel.get()),
+    )
+    .ok()
 }
 
 /// Inspector section for a selected frame (REQ-TRACE-014).
@@ -552,8 +616,14 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
             } else if entries.is_empty() {
                 ui.label("No active signals");
             }
-            for entry in &entries {
-                match &entry.outcome {
+            let selection_id = ui.make_persistent_id("inspector-filter-source");
+            let mut selection = ui
+                .ctx()
+                .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
+                .unwrap_or_default();
+            selection.reset_if_changed(source_revision(event, slots));
+            for (index, entry) in entries.iter().enumerate() {
+                let text = match &entry.outcome {
                     Ok(value) => {
                         let unit = if entry.unit.is_empty() {
                             String::new()
@@ -564,16 +634,27 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                             .label
                             .as_ref()
                             .map_or(String::new(), |label| format!(" · {label}"));
-                        ui.label(format!(
+                        format!(
                             "{} = {}{unit} · raw {}{label}",
                             entry.name, value.physical, value.raw
-                        ));
+                        )
                     }
                     Err(error) => {
-                        ui.label(format!("{} = unavailable: {error}", entry.name));
+                        format!("{} = unavailable: {error}", entry.name)
                     }
-                }
+                };
+                let response = ui
+                    .add(
+                        egui::Button::selectable(selection.contains(index), text)
+                            .sense(egui::Sense::click_and_drag()),
+                    )
+                    .on_hover_text("Ctrl/Shift to select signals; drag to a Trace filter");
+                selection.respond(ui, &response, index, |index| {
+                    signal_target(event, slots, entries.get(index)?.name.as_str())
+                });
             }
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(selection_id, selection));
             if truncated > 0 {
                 ui.label(format!("+{truncated} more signals not shown"));
             }

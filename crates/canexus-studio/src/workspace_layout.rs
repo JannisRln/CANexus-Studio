@@ -829,7 +829,8 @@ pub(crate) fn save_with_preferences(
 
 pub(crate) fn validate_preferences(preferences: &TracePreferences) -> io::Result<()> {
     preferences.chronological.validate().map_err(invalid)?;
-    preferences.fixed.validate().map_err(invalid)
+    preferences.fixed.validate().map_err(invalid)?;
+    preferences.groups.validate().map_err(invalid)
 }
 
 fn validate_presets(presets: &[ColumnPreset]) -> io::Result<()> {
