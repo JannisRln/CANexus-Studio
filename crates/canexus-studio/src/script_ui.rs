@@ -1,0 +1,856 @@
+//! Project-wide script manager. Widgets are views, never worker owners.
+//! Only the control thread launches, polls, cancels and reaps Python workers.
+
+use canexus_core::{
+    app_service::AppService,
+    ingest::{BatchBudget, IngestConfig},
+    project_path::ProjectPathContext,
+    script_engine::{
+        test_runner::{TestLimits, TestReport, TestSelection},
+        LaunchApproval, OutputStream, ScriptEngine, ScriptState, TestLaunch, MAX_SCRIPT_SESSIONS,
+    },
+    script_ipc::ScriptAccess,
+    session::{provider::CaptureProviders, FlushClock, SessionConfig},
+    SourceId,
+};
+use canexus_project::{LoadedProject, ProjectInput, ResourceKind};
+use eframe::egui;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    process::{Child, Command},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, PoisonError,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crate::service_link::LiveService;
+
+const QUEUE: usize = 16;
+const LOG_BYTES: usize = 32 * 1024;
+const TICK: Duration = Duration::from_millis(50);
+const LEASE: Duration = Duration::from_secs(3600);
+
+#[derive(Clone, Debug, Default)]
+struct RunView {
+    busy: bool,
+    state: String,
+    pid: Option<u32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    dropped: [u64; 2],
+    evicted: [u64; 2],
+    report: Option<TestReport>,
+}
+
+#[derive(Clone)]
+struct Ticket {
+    cancel: Arc<AtomicBool>,
+    view: Arc<Mutex<Arc<RunView>>>,
+    live: bool,
+}
+
+impl Ticket {
+    fn new(live: bool) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            view: Arc::new(Mutex::new(Arc::new(RunView {
+                busy: true,
+                state: "Queued".into(),
+                ..RunView::default()
+            }))),
+            live,
+        }
+    }
+
+    fn stop(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn snapshot(&self) -> Option<Arc<RunView>> {
+        self.view.try_lock().ok().map(|view| Arc::clone(&view))
+    }
+
+    fn busy(&self) -> bool {
+        self.snapshot().is_none_or(|view| view.busy)
+    }
+
+    fn publish(&self, view: &RunView) {
+        *self.view.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(view.clone());
+    }
+
+    fn fail(&self, message: impl Into<String>) {
+        self.publish(&RunView {
+            state: message.into(),
+            ..RunView::default()
+        });
+    }
+}
+
+struct Start {
+    id: u64,
+    context: ProjectPathContext,
+    input: ProjectInput,
+    relative: String,
+    interpreter: PathBuf,
+    live: Option<LiveService>,
+    tests: Option<TestSelection>,
+    limits: TestLimits,
+    ticket: Ticket,
+}
+
+struct Edit {
+    input: ProjectInput,
+    editor: PathBuf,
+    ticket: Arc<Mutex<String>>,
+}
+
+enum Request {
+    Start(Box<Start>),
+    Edit(Edit),
+}
+
+struct Running {
+    ticket: Ticket,
+    view: RunView,
+    // Offline tests and SDK scripts have no capture access. Keep their
+    // service alive only for this process; the core binding holds Weak.
+    _offline: Option<Arc<Mutex<AppService>>>,
+}
+
+fn offline_access() -> Result<ScriptAccess, String> {
+    let source = SourceId::new(1);
+    let mut service = AppService::new(
+        CaptureProviders::new(false),
+        SessionConfig {
+            ingest: IngestConfig::new(4, 1, 2).map_err(|error| format!("{error:?}"))?,
+            flush_after: Duration::from_millis(10),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        },
+        BatchBudget::new(64 * 1024),
+    );
+    let project = service
+        .open_project(&[source])
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(ScriptAccess {
+        service: Arc::new(Mutex::new(service)),
+        project,
+        session: None,
+        expires_at: Instant::now() + LEASE,
+        project_info: false,
+        trace: false,
+        can_channels: Vec::new(),
+    })
+}
+
+fn launch(engine: &mut ScriptEngine, start: Start) -> Result<Running, String> {
+    if start.ticket.stopped() {
+        return Err("Cancelled before launch".into());
+    }
+    // Revalidate the actual project input on the control worker, including
+    // symlinks/reparse points, immediately before core path validation.
+    start.input.open().map_err(|error| error.to_string())?;
+    let access = match &start.live {
+        Some(live) => live
+            .script_access(Instant::now() + LEASE)
+            .map_err(|error| format!("Live measurement: {error:?}"))?,
+        None => offline_access()?,
+    };
+    let offline = start.live.is_none().then(|| Arc::clone(&access.service));
+    if start.ticket.stopped() {
+        return Err("Cancelled before launch".into());
+    }
+    let pid = match start.tests {
+        Some(selection) => engine.start_tests(
+            start.id,
+            &start.context,
+            &start.relative,
+            &start.interpreter,
+            LaunchApproval::TrustedScript,
+            TestLaunch {
+                access,
+                limits: start.limits,
+                selection,
+            },
+        ),
+        None => engine.start_sdk(
+            start.id,
+            &start.context,
+            &start.relative,
+            &start.interpreter,
+            LaunchApproval::TrustedScript,
+            access,
+        ),
+    }
+    .map_err(|error| error.to_string())?;
+    let view = RunView {
+        busy: true,
+        state: "Running".into(),
+        pid: Some(pid),
+        ..RunView::default()
+    };
+    start.ticket.publish(&view);
+    Ok(Running {
+        ticket: start.ticket,
+        view,
+        _offline: offline,
+    })
+}
+
+fn append_tail(buffer: &mut Vec<u8>, chunk: &[u8], evicted: &mut u64) {
+    if chunk.len() >= LOG_BYTES {
+        *evicted = evicted.saturating_add((buffer.len() + chunk.len() - LOG_BYTES) as u64);
+        buffer.clear();
+        buffer.extend_from_slice(&chunk[chunk.len() - LOG_BYTES..]);
+        return;
+    }
+    let excess = (buffer.len() + chunk.len()).saturating_sub(LOG_BYTES);
+    if excess != 0 {
+        buffer.drain(..excess);
+        *evicted = evicted.saturating_add(excess as u64);
+    }
+    buffer.extend_from_slice(chunk);
+}
+
+fn drain(engine: &ScriptEngine, id: u64, view: &mut RunView) {
+    for (index, stream) in [OutputStream::Stdout, OutputStream::Stderr]
+        .into_iter()
+        .enumerate()
+    {
+        let buffer = if index == 0 {
+            &mut view.stdout
+        } else {
+            &mut view.stderr
+        };
+        // Bounded work per pass, even if a script floods output.
+        for _ in 0..64 {
+            let Ok(Some(chunk)) = engine.read_output(id, stream) else {
+                break;
+            };
+            append_tail(buffer, &chunk, &mut view.evicted[index]);
+        }
+        if let Ok(status) = engine.output_status(id, stream) {
+            view.dropped[index] = status.dropped_bytes;
+        }
+    }
+}
+
+fn update_run(engine: &mut ScriptEngine, id: u64, run: &mut Running) -> bool {
+    let state = if run.ticket.stopped() {
+        engine.stop(id)
+    } else {
+        engine.poll(id)
+    };
+    drain(engine, id, &mut run.view);
+    if let Ok(report) = engine.test_report(id) {
+        run.view.report = report;
+    }
+    match state {
+        Ok(ScriptState::Running) => {
+            run.view.state = "Running".into();
+        }
+        Ok(state) => {
+            run.view.state = match state {
+                ScriptState::Exited { success: true, .. } => "Finished".into(),
+                ScriptState::Exited { code, .. } => format!("Failed (exit {code:?})"),
+                ScriptState::Cancelled => format!(
+                    "Stopped ({:?})",
+                    engine.stop_reason(id).ok().flatten()
+                ),
+                ScriptState::TimedOut => "Timed out".into(),
+                ScriptState::Running => unreachable!(),
+            };
+            // Do not recycle an engine slot until its readers/IPC are done.
+            // Retain a visible busy state if a descendant holds a pipe open.
+            if engine.remove(id).is_ok() {
+                run.view.busy = false;
+            } else {
+                run.view.state.push_str(" · cleaning up");
+            }
+        }
+        Err(error) => {
+            run.view.state = format!("Worker error: {error}");
+            run.ticket.stop();
+        }
+    }
+    run.ticket.publish(&run.view);
+    !run.view.busy
+}
+
+fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool) {
+    let mut engine = ScriptEngine::default();
+    let mut runs = BTreeMap::<u64, Running>::new();
+    let mut editors: Vec<Child> = Vec::new();
+    while !shutdown.load(Ordering::Acquire) {
+        match receiver.recv_timeout(TICK) {
+            Ok(Request::Start(start)) => {
+                let ticket = start.ticket.clone();
+                let id = start.id;
+                if runs.len() >= MAX_SCRIPT_SESSIONS {
+                    ticket.fail("Worker limit reached (16); stop another script");
+                } else {
+                    match launch(&mut engine, *start) {
+                        Ok(run) => {
+                            runs.insert(id, run);
+                        }
+                        Err(error) => ticket.fail(error),
+                    }
+                }
+            }
+            Ok(Request::Edit(edit)) => {
+                let result = if editors.len() >= 8 {
+                    Err("External editor launch limit reached".into())
+                } else {
+                    edit.input
+                        .open()
+                        .map_err(|error| error.to_string())
+                        .and_then(|_| {
+                            if !edit.editor.is_absolute() || !edit.editor.is_file() {
+                                return Err("Choose an absolute editor executable".into());
+                            }
+                            Command::new(&edit.editor)
+                                .arg(edit.input.path())
+                                .spawn()
+                                .map_err(|error| error.to_string())
+                        })
+                };
+                let notice = match result {
+                    Ok(child) => {
+                        editors.push(child);
+                        "Opened external editor".into()
+                    }
+                    Err(error) => format!("Editor: {error}"),
+                };
+                *edit.ticket.lock().unwrap_or_else(PoisonError::into_inner) = notice;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        runs.retain(|id, run| !update_run(&mut engine, *id, run));
+        editors.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+    // A project/widget change cannot create another engine or orphan its jobs.
+    for (id, run) in &runs {
+        run.ticket.stop();
+        let _ = engine.stop(*id);
+    }
+}
+
+struct Worker {
+    sender: mpsc::SyncSender<Request>,
+    shutdown: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Worker {
+    fn new() -> std::io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&shutdown);
+        let thread = thread::Builder::new()
+            .name("desktop-script-control".into())
+            .spawn(move || control_loop(&receiver, &stopping))?;
+        Ok(Self {
+            sender,
+            shutdown,
+            thread,
+        })
+    }
+
+    fn send(&self, request: Request) -> Result<(), String> {
+        self.sender
+            .try_send(request)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => "Script command queue is full".into(),
+                mpsc::TrySendError::Disconnected(_) => "Script control worker stopped".into(),
+            })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Joining a Python worker may wait for the OS. Never do so in render.
+    }
+}
+
+struct Row {
+    expression: String,
+    input: Option<ProjectInput>,
+    relative: Option<String>,
+    enabled: bool,
+    run: Option<Ticket>,
+    cases: BTreeSet<String>,
+}
+
+impl Row {
+    fn runnable(&self) -> bool {
+        self.input.is_some() && self.relative.is_some()
+    }
+
+    fn busy(&self) -> bool {
+        self.run.as_ref().is_some_and(Ticket::busy)
+    }
+
+    fn stop(&self) {
+        if let Some(run) = &self.run {
+            run.stop();
+        }
+    }
+
+    fn enable(&mut self, enabled: bool) {
+        self.enabled = enabled && self.runnable();
+        if !self.enabled {
+            self.stop();
+        }
+    }
+}
+
+/// One controller per opened project, shared by every Script Manager widget.
+/// The worker survives widget closure and is polled independently of rendering.
+#[derive(Default)]
+pub(crate) struct ScriptUi {
+    context: Option<ProjectPathContext>,
+    rows: Vec<Row>,
+    selected: Option<usize>,
+    interpreter: String,
+    editor: String,
+    approved: bool,
+    use_live: bool,
+    live: Option<LiveService>,
+    blocked_live: Option<LiveService>,
+    worker: Option<Worker>,
+    next_id: u64,
+    notice: String,
+    editor_notice: Option<Arc<Mutex<String>>>,
+}
+
+impl ScriptUi {
+    pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
+        self.stop_all();
+        self.blocked_live = self.live.take().or_else(|| self.blocked_live.take());
+        self.approved = false;
+        self.use_live = false;
+        self.selected = None;
+        self.notice.clear();
+        self.editor_notice = None;
+        self.context = project.map(|project| project.instance.context().clone());
+        self.rows.clear();
+        if let Some(project) = project {
+            if let Some(scripts) = project.definition.resources.get(&ResourceKind::Scripts) {
+                for expression in scripts {
+                    let input = project.instance.input(expression).ok();
+                    let relative = input.as_ref().and_then(|input| {
+                        let path = input
+                            .path()
+                            .strip_prefix(project.instance.context().project_dir())
+                            .ok()?;
+                        if path.extension()?.to_str()? != "py" {
+                            return None;
+                        }
+                        let parts: Option<Vec<_>> =
+                            path.components().map(|part| part.as_os_str().to_str()).collect();
+                        Some(parts?.join("/"))
+                    });
+                    self.rows.push(Row {
+                        expression: expression.clone(),
+                        input,
+                        relative,
+                        enabled: false,
+                        run: None,
+                        cases: BTreeSet::new(),
+                    });
+                }
+            }
+        }
+        if !self.rows.is_empty() {
+            self.selected = Some(0);
+        }
+    }
+
+    pub(crate) fn set_live(&mut self, live: Option<LiveService>) {
+        let live = live.filter(|live| live.virtual_endpoint.is_some() && live.is_alive());
+        if self.blocked_live.as_ref().is_some_and(|blocked| {
+            live.as_ref().is_some_and(|live| blocked.same_session(live))
+        }) {
+            return;
+        }
+        self.blocked_live = None;
+        let same = match (&self.live, &live) {
+            (Some(old), Some(new)) => old.same_session(new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            for row in &self.rows {
+                if let Some(ticket) = &row.run {
+                    if ticket.live {
+                        ticket.stop();
+                    }
+                }
+            }
+            self.approved = false;
+            self.live = live;
+        }
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if self.worker.as_ref().is_some_and(|worker| worker.thread.is_finished()) {
+            self.worker = None;
+            self.approved = false;
+            for row in &self.rows {
+                if let Some(ticket) = &row.run {
+                    if ticket.busy() {
+                        ticket.fail("Script control worker stopped");
+                    }
+                }
+            }
+        }
+        if self.rows.iter().any(Row::busy) {
+            ctx.request_repaint_after(TICK);
+        }
+        if let Some(notice) = &self.editor_notice {
+            let ready = notice.try_lock().ok().filter(|value| !value.is_empty()).map(|value| value.clone());
+            if let Some(ready) = ready {
+                self.notice = ready;
+                self.editor_notice = None;
+            } else {
+                ctx.request_repaint_after(TICK);
+            }
+        }
+    }
+
+    fn stop_all(&self) {
+        for row in &self.rows {
+            row.stop();
+        }
+    }
+
+    fn worker(&mut self) -> Result<&Worker, String> {
+        if self.worker.is_none() {
+            self.worker = Some(Worker::new().map_err(|error| error.to_string())?);
+        }
+        Ok(self.worker.as_ref().expect("initialized worker"))
+    }
+
+    fn start(&mut self, index: usize, tests: Option<TestSelection>) -> Result<(), String> {
+        let row = self.rows.get(index).ok_or("Select a script")?;
+        if !self.approved || !row.enabled || row.busy() {
+            return Err("Enable the script and explicitly approve this launch".into());
+        }
+        let interpreter = PathBuf::from(self.interpreter.trim());
+        if !interpreter.is_absolute() {
+            return Err("Choose an absolute CPython executable path".into());
+        }
+        let discovery = matches!(&tests, Some(TestSelection::Discover));
+        let live = if self.use_live && !discovery {
+            Some(self.live.clone().ok_or("Start a virtual measurement first")?)
+        } else {
+            None
+        };
+        let ticket = Ticket::new(live.is_some());
+        let id = self.next_id.checked_add(1).ok_or("Script ID exhausted")?;
+        let request = Request::Start(Box::new(Start {
+            id,
+            context: self.context.clone().ok_or("Open a project first")?,
+            input: row.input.clone().ok_or("Invalid project script path")?,
+            relative: row.relative.clone().ok_or("Expected a project-local .py file")?,
+            interpreter,
+            live,
+            tests,
+            limits: TestLimits::default(),
+            ticket: ticket.clone(),
+        }));
+        self.worker()?.send(request)?;
+        self.next_id = id;
+        self.rows[index].run = Some(ticket);
+        Ok(())
+    }
+
+    fn open_editor(&mut self, index: usize) -> Result<(), String> {
+        let row = self.rows.get(index).ok_or("Select a script")?;
+        let editor = PathBuf::from(self.editor.trim());
+        if !editor.is_absolute() {
+            return Err("Choose an absolute external editor executable".into());
+        }
+        let notice = Arc::new(Mutex::new(String::new()));
+        let request = Request::Edit(Edit {
+            input: row.input.clone().filter(|_| row.runnable()).ok_or("Invalid script")?,
+            editor,
+            ticket: Arc::clone(&notice),
+        });
+        self.worker()?.send(request)?;
+        self.editor_notice = Some(notice);
+        Ok(())
+    }
+
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Script Manager");
+        ui.label("Enable selects scripts for explicit execution. Opening a project never runs code.");
+        ui.small("Trusted CPython processes are not an OS sandbox. No application TX, calibration or diagnostic write grants are issued.");
+        if self.context.is_none() {
+            ui.label("Open a project to manage its scripts.");
+            return;
+        }
+        if self.rows.is_empty() {
+            ui.label("No scripts configured. Reference Python files in [resources].scripts in canexus.toml, then reload the project.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("CPython executable");
+            ui.add(egui::TextEdit::singleline(&mut self.interpreter)
+                .char_limit(4096)
+                .hint_text("Absolute path to python / python.exe"))
+                .labelled_by(label.id);
+        });
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("External editor executable");
+            ui.add(egui::TextEdit::singleline(&mut self.editor)
+                .char_limit(4096)
+                .hint_text("Absolute path to Code / VS Code"))
+                .labelled_by(label.id);
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut self.use_live, false, "Offline SDK / tests");
+            ui.add_enabled_ui(self.live.is_some(), |ui| {
+                ui.radio_value(&mut self.use_live, true, "Live virtual CAN (read-only)");
+            });
+        });
+        if self.live.is_none() {
+            ui.small("Live mode requires a running virtual measurement. Hardware channel mapping is not available in this increment.");
+        } else if self.use_live {
+            ui.small("Read-only SDK channels: virtual0, virtual1. Stops with this measurement. No auto-start.");
+        }
+        let enabled = self.rows.iter().filter(|row| row.enabled).count();
+        let busy = self.rows.iter().filter(|row| row.busy()).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("{enabled} enabled · {busy} active"));
+            if ui.button("Enable all").clicked() {
+                for row in &mut self.rows {
+                    row.enable(true);
+                }
+            }
+            if ui.button("Disable all").clicked() {
+                for row in &mut self.rows {
+                    row.enable(false);
+                }
+            }
+            if ui.add_enabled(busy != 0, egui::Button::new("Stop all scripts")).clicked() {
+                self.stop_all();
+            }
+        });
+        ui.checkbox(&mut self.approved, "I trust the selected Python code and approve the next launch");
+        let can_launch = self.approved
+            && PathBuf::from(self.interpreter.trim()).is_absolute()
+            && (!self.use_live || self.live.is_some());
+        if ui.add_enabled(can_launch && enabled > 0, egui::Button::new("Run enabled scripts")).clicked() {
+            let indices: Vec<_> = self.rows.iter().enumerate()
+                .filter_map(|(index, row)| (row.enabled && !row.busy()).then_some(index)).collect();
+            let mut started = 0;
+            let mut errors = Vec::new();
+            for index in indices {
+                match self.start(index, None) {
+                    Ok(()) => started += 1,
+                    Err(error) => errors.push(error),
+                }
+            }
+            self.approved = false;
+            self.notice = format!("{started} queued; {} refused{}", errors.len(),
+                errors.first().map_or_else(String::new, |error| format!(": {error}")));
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("scripts-list").max_height(240.0).show(ui, |ui| {
+            for (index, row) in self.rows.iter_mut().enumerate() {
+                ui.push_id(index, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut enabled = row.enabled;
+                        if ui.add_enabled(row.runnable(), egui::Checkbox::new(&mut enabled, "Enabled")).changed() {
+                            row.enable(enabled);
+                        }
+                        if ui.selectable_label(self.selected == Some(index), &row.expression).clicked() {
+                            self.selected = Some(index);
+                        }
+                        let status = row.run.as_ref().and_then(Ticket::snapshot);
+                        if !row.runnable() {
+                            ui.label("Invalid path");
+                        } else if let Some(status) = status {
+                            ui.label(&status.state);
+                        } else {
+                            ui.label(if row.enabled { "Ready" } else { "Disabled" });
+                        }
+                    });
+                });
+            }
+        });
+        ui.separator();
+        let Some(index) = self.selected.filter(|index| *index < self.rows.len()) else {
+            return;
+        };
+        let mut launch = None;
+        let mut edit = false;
+        {
+            let row = &mut self.rows[index];
+            let busy = row.busy();
+            let view = row.run.as_ref().and_then(Ticket::snapshot);
+            ui.strong(&row.expression);
+            if let Some(input) = &row.input {
+                ui.small(input.path().display().to_string());
+            }
+            ui.horizontal_wrapped(|ui| {
+                let ready = can_launch && row.enabled && !busy;
+                if ui.add_enabled(ready, egui::Button::new("Run script")).clicked() {
+                    launch = Some(None);
+                }
+                if ui.add_enabled(ready, egui::Button::new("Discover tests")).clicked() {
+                    launch = Some(Some(TestSelection::Discover));
+                }
+                if ui.add_enabled(ready, egui::Button::new("Run all tests")).clicked() {
+                    launch = Some(Some(TestSelection::All));
+                }
+                if ui.add_enabled(busy, egui::Button::new("Stop script")).clicked() {
+                    row.stop();
+                }
+                if ui.add_enabled(row.runnable() && !busy, egui::Button::new("Open in editor")).clicked() {
+                    edit = true;
+                }
+            });
+            if let Some(view) = view {
+                ui.label(format!("{}{}", view.state, view.pid.map_or_else(String::new, |pid| format!(" · PID {pid}"))));
+                if let Some(report) = &view.report {
+                    ui.separator();
+                    ui.strong(format!("Test results · {:?}", report.phase));
+                    if !report.diagnostic.is_empty() {
+                        ui.label(&report.diagnostic);
+                    }
+                    egui::ScrollArea::vertical().id_salt("script-test-cases").max_height(220.0).show(ui, |ui| {
+                        for case in &report.cases {
+                            ui.push_id(&case.name, |ui| {
+                                let mut selected = row.cases.contains(&case.name);
+                                if ui.checkbox(&mut selected, format!("{} · line {} · {:?} · {} ms",
+                                    case.name, case.line, case.outcome, case.duration_ms)).changed() {
+                                    if selected {
+                                        row.cases.insert(case.name.clone());
+                                    } else {
+                                        row.cases.remove(&case.name);
+                                    }
+                                }
+                                if !case.detail.is_empty() {
+                                    ui.small(&case.detail);
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let names: Vec<_> = report.cases.iter()
+                            .filter(|case| row.cases.contains(&case.name)).map(|case| case.name.clone()).collect();
+                        if ui.add_enabled(can_launch && row.enabled && !busy && !names.is_empty(),
+                            egui::Button::new("Run selected tests")).clicked() {
+                            launch = Some(Some(TestSelection::Only(names)));
+                        }
+                        if ui.button("Copy JSON report").clicked() {
+                            if let Ok(json) = report.json() {
+                                ui.ctx().copy_text(json);
+                            }
+                        }
+                        if let Some(xml) = report.junit_xml() {
+                            if ui.button("Copy JUnit XML").clicked() {
+                                ui.ctx().copy_text(xml);
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Output (bounded tail)");
+                    ui.small(format!("{} bytes dropped · {} bytes trimmed",
+                        view.dropped.iter().fold(0u64, |sum, value| sum.saturating_add(*value)),
+                        view.evicted.iter().fold(0u64, |sum, value| sum.saturating_add(*value))));
+                    if ui.button("Copy output").clicked() {
+                        ui.ctx().copy_text(format!("{}\n{}", String::from_utf8_lossy(&view.stdout),
+                            String::from_utf8_lossy(&view.stderr)));
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt("script-output").max_height(240.0).stick_to_bottom(true).show(ui, |ui| {
+                    if !view.stdout.is_empty() {
+                        ui.monospace(String::from_utf8_lossy(&view.stdout));
+                    }
+                    if !view.stderr.is_empty() {
+                        ui.monospace(String::from_utf8_lossy(&view.stderr));
+                    }
+                });
+            }
+        }
+        if let Some(tests) = launch {
+            self.notice = match self.start(index, tests) {
+                Ok(()) => "Script queued".into(),
+                Err(error) => error,
+            };
+            self.approved = false;
+        }
+        if edit {
+            self.notice = match self.open_editor(index) {
+                Ok(()) => "Opening external editor…".into(),
+                Err(error) => error,
+            };
+        }
+        if !self.notice.is_empty() {
+            ui.label(&self.notice);
+        }
+    }
+}
+
+impl Drop for ScriptUi {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_output_keeps_only_tail_and_counts_evictions() {
+        let mut buffer = vec![1; LOG_BYTES - 1];
+        let mut evicted = 0;
+        append_tail(&mut buffer, &[2, 3, 4], &mut evicted);
+        assert_eq!(buffer.len(), LOG_BYTES);
+        assert_eq!(&buffer[LOG_BYTES - 3..], &[2, 3, 4]);
+        assert_eq!(evicted, 2);
+        append_tail(&mut buffer, &vec![5; LOG_BYTES + 2], &mut evicted);
+        assert_eq!(buffer, vec![5; LOG_BYTES]);
+        assert_eq!(evicted, LOG_BYTES as u64 + 4);
+    }
+
+    #[test]
+    fn project_open_is_inert_and_disable_fences_queued_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"test.py\"]\n").unwrap();
+        std::fs::write(dir.path().join("test.py"), "raise RuntimeError('must not run')").unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        assert_eq!(ui.rows.len(), 1);
+        assert!(!ui.rows[0].enabled);
+        assert!(ui.worker.is_none());
+        ui.rows[0].enable(true);
+        assert!(ui.start(0, None).is_err());
+        let ticket = Ticket::new(false);
+        ui.rows[0].run = Some(ticket.clone());
+        ui.rows[0].enable(false);
+        assert!(ticket.stopped());
+        ui.set_project(None);
+        assert!(ui.rows.is_empty());
+        assert!(!ui.approved);
+        assert!(ui.worker.is_none());
+    }
+}
