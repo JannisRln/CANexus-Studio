@@ -1,0 +1,29 @@
+# DEV-025 — Compact Trace controls
+
+Status: implementation on feature branch; not accepted or integrated.
+
+Owner direction: reduce crowded Trace controls using meaningful icons and hover tooltips. Preserve visible status, existing actions, native accessibility names, and per-instance settings.
+
+## Scope
+
+- Reusable font-independent vector icons with at least 24 logical-pixel button size, standard egui button/toggle states, and hover/disabled tooltips.
+- Trace paging, refresh, jump to live, freeze/resume, filter and column editors, side tools, export, clear filters and preset apply/save use the shared component.
+- Keep Chronological/Fixed, Follow, bus events, deletion/reset and status text explicit. Active filters retain a visible marker and count in the status strip; no capture/recording behavior changes.
+- Exact column widths are disclosed on demand, independently per Trace UI and mode. No persisted configuration schema change; existing widths remain in the view model.
+- Native X11 column-width acceptance now opens both independent width editors. Existing accessibility labels and freeze button role retained.
+
+## Traceability and evidence
+
+| Requirement | Implementation | Verification |
+|---|---|---|
+| REQ-UX-007 | toolbar_icons.rs and main.rs | Icon geometry regression; native keyboard/focus tests required |
+| REQ-TRACE-004/005/027 | main.rs | Existing width/preset model retained; adapted X11 column-width/restart scenario |
+| REQ-TRACE-011 | main.rs | Filter marker, count, accessible name and clear action; native filter checks required |
+| REQ-TRACE-018/023 | main.rs | Existing per-view freeze and settings; native independence tests required |
+| REQ-UX-003/012 | main.rs, trace_tools.rs | Stable control geometry; existing live status layout regression from #336 |
+
+No requirement status promoted. No local Rust toolchain or graphical session available. Rustfmt, Clippy, workspace build/test, Windows/Linux native CI and visual acceptance remain required before integration. No physical hardware test claimed.
+
+## Integration
+
+This branch is based on the stability changes in #336, including the exact follow-up to trace_query_view.rs at b15ede58. Integrate #336 first and reconcile #334/#335 before merging the compact UI. Do not merge this PR while prerequisite or required CI checks remain incomplete. Shared BACKLOG/STATUS changes deferred to integration to avoid conflicts with parallel agents.
