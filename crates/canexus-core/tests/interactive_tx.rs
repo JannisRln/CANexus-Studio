@@ -1,13 +1,18 @@
 //! Deterministic interactive transmission regression fixtures.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use canexus_core::{
+    app_service::{AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION},
     can::{CanFrame, CanFrameFlags, CanId},
     dbc::{import::parse_dbc_source, DbcSourceId},
     event::ChannelId,
+    ingest::{BatchBudget, IngestConfig},
+    session::{provider::{CaptureProviders, ProviderId}, FlushClock, Generation, SessionConfig},
     time::TimestampOrigin,
+    SourceId,
     transmit::{
+        interactive::{GeneratorId, GroupId, InteractiveAction, InteractiveError, InteractiveOutcome, InteractiveRequest, InteractiveRuntime, MessageId, MessageKey, MessagePlan, MessageState, StartMessage},
         scheduler::FrameUpdateError, DisposeReason, TargetKind, TxAuthorization, TxConfig,
         TxError, TxJobSpec, TxScheduler,
     },
@@ -216,4 +221,113 @@ fn on_change_admission_does_not_inherit_physical_authority() {
         .start_on_change(CHANNEL, frame(0), &TxAuthorization::new([]), at(0))
         .is_err());
     assert!(scheduler.poll(at(10)).unwrap().is_empty());
+}
+
+fn generation() -> Generation {
+    let mut host = AppService::new(
+        CaptureProviders::new(false),
+        SessionConfig {
+            ingest: IngestConfig::new(1, 4, 2).unwrap(),
+            flush_after: at(10),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        },
+        BatchBudget::new(64 * 1024),
+    );
+    let project = host.open_project(&[SourceId::new(1)]).unwrap();
+    let client = host.connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60)).unwrap();
+    host.grant(client, Scope::Project(project), Permission::StartCapture(ProviderId::VirtualCan)).unwrap();
+    let Reply::Started(session) = host.dispatch(client, SERVICE_VERSION, Command::StartCapture { project, provider: ProviderId::VirtualCan }).unwrap() else {
+        panic!("expected virtual measurement");
+    };
+    session.generation()
+}
+
+fn key(generator: u64) -> MessageKey {
+    MessageKey { generator: GeneratorId(generator), message: MessageId(1) }
+}
+
+fn start(generator: u64) -> StartMessage {
+    StartMessage {
+        key: key(generator),
+        group: Some(GroupId(1)),
+        enabled: true,
+        plan: MessagePlan::Scheduled(cyclic(frame(generator as u8), None)),
+    }
+}
+
+fn request(generation: Generation, action: InteractiveAction) -> InteractiveRequest {
+    InteractiveRequest { generation, serial: 1, action }
+}
+
+fn observe(runtime: &mut InteractiveRuntime, scheduler: &mut TxScheduler) {
+    for event in scheduler.drain_events(1024) {
+        runtime.observe(&event, Duration::ZERO);
+    }
+    runtime.reconcile(scheduler);
+}
+
+#[test]
+fn independent_generators_and_group_stop_preserve_other_work() {
+    let generation = generation();
+    let (mut scheduler, auth) = setup(TxConfig::default());
+    let mut runtime = InteractiveRuntime::new(generation);
+    let InteractiveOutcome::Started(runs) = runtime.apply(
+        &mut scheduler, request(generation, InteractiveAction::StartGroup(vec![start(1), start(2)])), &auth, at(0),
+    ).unwrap() else { panic!("expected two runs"); };
+    let batch = scheduler.poll(at(5)).unwrap();
+    assert_eq!(batch.iter().map(|r| r.job).collect::<Vec<_>>(), vec![runs[0].job, runs[1].job]);
+    assert_eq!(runtime.apply(
+        &mut scheduler, request(generation, InteractiveAction::StopGroup { generator: GeneratorId(1), group: GroupId(1) }), &auth, at(5),
+    ).unwrap(), InteractiveOutcome::Stopped(1));
+    assert!(!scheduler.is_request_pending(batch[0].request));
+    assert!(scheduler.is_request_pending(batch[1].request));
+    scheduler.confirm(batch[1].request, at(5), TimestampOrigin::Host).unwrap();
+    observe(&mut runtime, &mut scheduler);
+    let snapshot = runtime.snapshot(&scheduler);
+    assert_eq!(snapshot.messages[&key(1)].state, MessageState::Stopped);
+    assert_eq!(snapshot.messages[&key(2)].counters.host_accepted, 1);
+    assert_eq!(snapshot.messages[&key(2)].counters.hardware_confirmed, 0);
+    let next = scheduler.poll(at(18)).unwrap();
+    assert_eq!(next.len(), 1);
+    scheduler.confirm(next[0].request, at(18), TimestampOrigin::Hardware).unwrap();
+    observe(&mut runtime, &mut scheduler);
+    let counters = runtime.snapshot(&scheduler).messages[&key(2)].counters;
+    assert_eq!(counters.hardware_confirmed, 1);
+    assert_eq!(counters.deadline_misses, 1);
+    assert_eq!(counters.max_request_jitter, at(3));
+    runtime.close(&mut scheduler);
+    assert!(scheduler.poll(at(100)).unwrap().is_empty());
+    assert!(runtime.snapshot(&scheduler).closed);
+}
+
+#[test]
+fn group_admission_rolls_back_and_rejects_stale_measurement() {
+    let current = generation();
+    let stale = generation();
+    let (mut scheduler, auth) = setup(TxConfig { max_jobs: 1, ..TxConfig::default() });
+    let mut runtime = InteractiveRuntime::new(current);
+    assert_eq!(runtime.apply(&mut scheduler, request(stale, InteractiveAction::Start(start(1))), &auth, at(0)), Err(InteractiveError::StaleGeneration));
+    assert!(runtime.apply(&mut scheduler, request(current, InteractiveAction::Start(start(1))), &TxAuthorization::new([]), at(0)).is_err());
+    assert!(runtime.apply(&mut scheduler, request(current, InteractiveAction::StartGroup(vec![start(1), start(2)])), &auth, at(0)).is_err());
+    assert!(scheduler.poll(at(5)).unwrap().is_empty());
+    assert!(runtime.snapshot(&scheduler).messages.is_empty());
+    assert!(runtime.apply(&mut scheduler, request(current, InteractiveAction::Start(start(1))), &auth, at(5)).is_ok());
+}
+
+#[test]
+fn disabled_message_cannot_restart_and_old_run_cannot_edit_new_run() {
+    let generation = generation();
+    let (mut scheduler, auth) = setup(TxConfig::default());
+    let mut runtime = InteractiveRuntime::new(generation);
+    let InteractiveOutcome::Started(old) = runtime.apply(&mut scheduler, request(generation, InteractiveAction::Start(start(1))), &auth, at(0)).unwrap() else { panic!("expected run"); };
+    let pending = scheduler.poll(at(5)).unwrap()[0];
+    runtime.apply(&mut scheduler, request(generation, InteractiveAction::SetEnabled { key: key(1), enabled: false }), &auth, at(5)).unwrap();
+    assert!(!scheduler.is_request_pending(pending.request));
+    assert_eq!(runtime.apply(&mut scheduler, request(generation, InteractiveAction::Start(start(1))), &auth, at(5)), Err(InteractiveError::Disabled(key(1))));
+    runtime.apply(&mut scheduler, request(generation, InteractiveAction::SetEnabled { key: key(1), enabled: true }), &auth, at(5)).unwrap();
+    assert!(scheduler.poll(at(20)).unwrap().is_empty());
+    runtime.apply(&mut scheduler, request(generation, InteractiveAction::Start(start(1))), &auth, at(20)).unwrap();
+    assert_eq!(runtime.apply(&mut scheduler, request(generation, InteractiveAction::UpdateFrame { run: old[0], frame: frame(9) }), &auth, at(20)), Err(InteractiveError::StaleRun(old[0])));
+    assert_eq!(scheduler.poll(at(25)).unwrap()[0].frame, frame(1));
 }
