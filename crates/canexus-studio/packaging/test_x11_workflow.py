@@ -539,6 +539,15 @@ def verify_trace_filters():
         h = header.get_extents(Atspi.CoordType.SCREEN)
         return True if e.width > 0 and h.width > 0 and e.x + e.width <= h.x else None
     poll(side_geometry, "side filter editor is not beside the trace table")
+    # Closing is presentation-only: the active query and marker must survive.
+    click("Filters", "toggle button")
+    poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
+         else None, "closing Filters did not hide the editor")
+    find("Filters (1 active)", "toggle button")
+    assert_ids({"123"})
+    click("Filters (1 active)", "toggle button")
+    poll(lambda nodes: True if trace_entry_value(nodes, "CAN ID") == "123" else None,
+         "reopening the filter editor lost its expression")
     click("Columns", "toggle button")
     find("Reset columns", "button")
     assert_ids({"123"})
