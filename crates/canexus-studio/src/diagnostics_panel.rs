@@ -47,6 +47,7 @@ impl DiagnosticsPanel {
     }
 
     fn target(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Virtual ECU");
         let addressing = self.controller.addressing();
         ui.label(format!(
             "Virtual ECU over virtual ISO-TP: request 0x{:03X}, response 0x{:03X}, session {:?}",
@@ -96,7 +97,8 @@ impl DiagnosticsPanel {
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.heading("Request");
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.mode, Mode::Form, "Service form");
             ui.selectable_value(&mut self.mode, Mode::Raw, "Raw hex");
         });
@@ -107,11 +109,13 @@ impl DiagnosticsPanel {
                 self.form.build()
             }
             Mode::Raw => {
+                let label = ui.label("Request bytes (hex)");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.raw)
                         .hint_text("e.g. 22 F1 90")
                         .desired_width(f32::INFINITY),
-                );
+                )
+                .labelled_by(label.id);
                 parse_hex_bytes(&self.raw).and_then(|b| request_from_bytes(&b))
             }
         };
@@ -157,16 +161,19 @@ impl DiagnosticsPanel {
     }
 
     fn form_fields(&mut self, ui: &mut egui::Ui) {
-        egui::ComboBox::from_label("Service")
+        let service_label = ui.label("Service");
+        egui::ComboBox::from_id_salt("diagnostics-service")
             .selected_text(self.form.service.label())
             .show_ui(ui, |ui| {
                 for service in Service::ALL {
                     ui.selectable_value(&mut self.form.service, service, service.label());
                 }
-            });
+            })
+            .response
+            .labelled_by(service_label.id);
         match self.form.service {
             Service::SessionControl => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (session, label) in [
                         (SessionType::Default, "Default"),
                         (SessionType::Programming, "Programming"),
@@ -177,7 +184,7 @@ impl DiagnosticsPanel {
                 });
             }
             Service::EcuReset => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (reset, label) in [
                         (ResetType::Hard, "Hard"),
                         (ResetType::KeyOffOn, "Key off/on"),
@@ -189,25 +196,14 @@ impl DiagnosticsPanel {
             }
             Service::TesterPresent => {}
             Service::ReadDid => {
-                ui.horizontal(|ui| {
-                    ui.label("DID (hex)");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.did).char_limit(DID_TEXT_LIMIT),
-                    );
-                });
+                hex_field(ui, "DID (hex)", &mut self.form.did, Some(DID_TEXT_LIMIT));
             }
             Service::WriteDid => {
-                ui.horizontal(|ui| {
-                    ui.label("DID (hex)");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.did).char_limit(DID_TEXT_LIMIT),
-                    );
-                    ui.label("Data (hex)");
-                    ui.text_edit_singleline(&mut self.form.data);
-                });
+                hex_field(ui, "DID (hex)", &mut self.form.did, Some(DID_TEXT_LIMIT));
+                hex_field(ui, "Data (hex)", &mut self.form.data, None);
             }
             Service::ReadDtc => {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (sub, label) in [
                         (DtcSub::Count, "0x01 count"),
                         (DtcSub::ByMask, "0x02 by mask"),
@@ -215,17 +211,13 @@ impl DiagnosticsPanel {
                     ] {
                         ui.selectable_value(&mut self.form.dtc_sub, sub, label);
                     }
-                    if self.form.dtc_sub != DtcSub::Supported {
-                        ui.label("Mask (hex)");
-                        ui.text_edit_singleline(&mut self.form.mask);
-                    }
                 });
+                if self.form.dtc_sub != DtcSub::Supported {
+                    hex_field(ui, "Mask (hex)", &mut self.form.mask, None);
+                }
             }
             Service::ClearDtc => {
-                ui.horizontal(|ui| {
-                    ui.label("Group (hex, FFFFFF = all)");
-                    ui.text_edit_singleline(&mut self.form.group);
-                });
+                hex_field(ui, "Group (hex, FFFFFF = all)", &mut self.form.group, None);
             }
         }
         if matches!(
@@ -237,35 +229,43 @@ impl DiagnosticsPanel {
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.strong(format!("History ({})", self.controller.history().len()));
             if ui.button("Clear").clicked() {
                 self.controller.clear_history();
                 self.selected = None;
             }
         });
-        egui::Grid::new("diag-history")
-            .striped(true)
-            .num_columns(6)
+        if self.controller.history().is_empty() {
+            ui.label("No requests yet. Select a service and send a virtual request.");
+            return;
+        }
+        // Keep the selected response reachable even with a full history.
+        egui::ScrollArea::vertical()
+            .id_salt("diagnostics-history-scroll")
+            .max_height(240.0)
             .show(ui, |ui| {
-                for head in ["#", "Service", "Request", "Result", "ms", "0x78"] {
-                    ui.strong(head);
-                }
-                ui.end_row();
                 for entry in self.controller.history().iter().rev() {
-                    let selected = self.selected == Some(entry.number);
-                    if ui
-                        .selectable_label(selected, entry.number.to_string())
-                        .clicked()
-                    {
-                        self.selected = Some(entry.number);
-                    }
-                    ui.label(entry.service);
-                    ui.monospace(hex(&entry.request_bytes));
-                    ui.label(outcome_text(&entry.outcome));
-                    ui.label(entry.elapsed.as_millis().to_string());
-                    ui.label(entry.pending_count.to_string());
-                    ui.end_row();
+                    ui.push_id(entry.number, |ui| {
+                        let selected = self.selected == Some(entry.number);
+                        if ui
+                            .selectable_label(
+                                selected,
+                                format!("#{} {}", entry.number, entry.service),
+                            )
+                            .clicked()
+                        {
+                            self.selected = Some(entry.number);
+                        }
+                        show_outcome(ui, &entry.outcome);
+                        ui.monospace(hex(&entry.request_bytes));
+                        ui.label(format!(
+                            "{} ms | {} pending responses",
+                            entry.elapsed.as_millis(),
+                            entry.pending_count
+                        ));
+                        ui.separator();
+                    });
                 }
             });
     }
@@ -278,6 +278,8 @@ impl DiagnosticsPanel {
             if self.selected.is_some() {
                 ui.separator();
                 ui.label("The selected entry is no longer in the history.");
+            } else if !self.controller.history().is_empty() {
+                ui.label("Select a history entry to inspect its response.");
             }
             return;
         };
@@ -286,13 +288,34 @@ impl DiagnosticsPanel {
     }
 }
 
+fn hex_field(ui: &mut egui::Ui, name: &str, value: &mut String, limit: Option<usize>) {
+    let label = ui.label(name);
+    let mut edit = egui::TextEdit::singleline(value).desired_width(f32::INFINITY);
+    if let Some(limit) = limit {
+        edit = edit.char_limit(limit);
+    }
+    ui.add(edit).labelled_by(label.id);
+}
+
 fn outcome_text(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Positive(text) => format!("OK: {text}"),
         Outcome::Suppressed => "OK (positive response suppressed)".into(),
         Outcome::Negative { code, name } => format!("NRC 0x{code:02X} {name}"),
-        Outcome::Blocked(text) | Outcome::Failed(text) => text.clone(),
+        Outcome::Blocked(text) => format!("Blocked: {text}"),
+        Outcome::Failed(text) => format!("Failed: {text}"),
     }
+}
+
+fn show_outcome(ui: &mut egui::Ui, outcome: &Outcome) {
+    let color = match outcome {
+        Outcome::Positive(_) | Outcome::Suppressed => {
+            crate::design_system::success_color(ui.visuals())
+        }
+        Outcome::Blocked(_) => ui.visuals().warn_fg_color,
+        Outcome::Negative { .. } | Outcome::Failed(_) => ui.visuals().error_fg_color,
+    };
+    ui.colored_label(color, outcome_text(outcome));
 }
 
 fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry) {
@@ -302,7 +325,7 @@ fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry) {
     ));
     ui.monospace(format!("Request:  {}", hex(&entry.request_bytes)));
     ui.monospace(format!("Response: {}", hex(&entry.response_bytes)));
-    ui.label(outcome_text(&entry.outcome));
+    show_outcome(ui, &entry.outcome);
     ui.label(format!(
         "Elapsed {} ms, P2 limit used {} ms (P2 {} ms, P2* {} ms), {} x NRC 0x78",
         entry.elapsed.as_millis(),
@@ -333,4 +356,26 @@ fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry) {
                 ));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcome_labels_explain_state_without_relying_on_color() {
+        assert_eq!(outcome_text(&Outcome::Positive("done".into())), "OK: done");
+        assert_eq!(
+            outcome_text(&Outcome::Blocked("not authorized".into())),
+            "Blocked: not authorized"
+        );
+        assert_eq!(
+            outcome_text(&Outcome::Failed("timeout".into())),
+            "Failed: timeout"
+        );
+        assert_eq!(
+            outcome_text(&Outcome::Suppressed),
+            "OK (positive response suppressed)"
+        );
+    }
 }
