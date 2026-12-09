@@ -442,6 +442,7 @@ impl ViewQuery {
             && !input.frozen
             && (input.mode == TraceMode::Fixed || input.follow_tail)
             && newer > 0
+            && self.page_job.is_none()
             && self.shown.as_ref().is_some_and(|shown| {
                 shown.finished.elapsed() >= AUTO_REFRESH.max(shown.scan_time * 2)
             });
@@ -724,8 +725,7 @@ impl ViewQuery {
             });
             if let Some(cached) = cached {
                 state = cached.summary.clone();
-                state.newer_events =
-                    newer_events_since(snapshot.newest, cached.newest_sequence);
+                state.newer_events = newer_events_since(snapshot.newest, cached.newest_sequence);
                 events = Arc::clone(&cached.rows.events);
                 stats = Arc::clone(&cached.rows.stats);
                 gaps = Arc::clone(&cached.gaps);
@@ -1259,7 +1259,10 @@ mod tests {
         let state = &loading.query[0].as_ref().unwrap().state;
         assert!(state.loading_page);
         assert!(Arc::ptr_eq(&loading.rows, &initial.rows));
-        assert_eq!((state.page, state.total_matches, state.newer_events), (0, count, 1));
+        assert_eq!(
+            (state.page, state.total_matches, state.newer_events),
+            (0, count, 1)
+        );
 
         let mut cached = replacement.cached.take().unwrap();
         cached.generation = view.generation + 1;
@@ -1267,7 +1270,10 @@ mod tests {
         view.place(&key, &mut loading, 0, &input, true);
         let state = &loading.query[0].as_ref().unwrap().state;
         assert!(!state.loading_page);
-        assert_eq!((state.page, state.total_matches, state.newer_events), (1, count + 1, 0));
+        assert_eq!(
+            (state.page, state.total_matches, state.newer_events),
+            (1, count + 1, 0)
+        );
         assert!(Arc::ptr_eq(&loading.rows, &finished.rows));
     }
 
