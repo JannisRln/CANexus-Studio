@@ -509,7 +509,7 @@ impl GeneratorUi {
         let focus = self.toolbar(ui, view, &ids, &mut actions);
         let order = ordered(view.rows, self.sort, self.descending);
         let row_focus = self.table(ui, view, &order, signal_editor, &mut actions);
-        if focus.is_some_and(|id| ui.memory(|m| m.has_focus(id))) || row_focus.is_some() {
+        if focus.iter().any(|id| ui.memory(|m| m.has_focus(*id))) || row_focus.is_some() {
             self.keyboard(ui, view, &order, row_focus.as_ref(), &mut actions);
         }
         // Never start from a stale pre-edit snapshot, including group starts.
@@ -534,7 +534,7 @@ impl GeneratorUi {
         view: &View<'_>,
         ids: &BTreeSet<MessageId>,
         actions: &mut Vec<Action>,
-    ) -> Option<egui::Id> {
+    ) -> Vec<egui::Id> {
         let selected = self.selected_rows(view.rows);
         let keys: Vec<_> = selected.iter().map(|row| row.id.clone()).collect();
         let enabled: Vec<_> = selected.iter().filter(|row| row.draft.enabled).collect();
@@ -543,7 +543,7 @@ impl GeneratorUi {
             && enabled.iter().all(|row| startable(row, view.channels));
         let can_delete = !selected.is_empty() && selected.iter().all(|row| removable(row));
         let can_duplicate = !selected.is_empty() && selected.len() <= capacity;
-        let mut focus_id = None;
+        let mut focus_ids = Vec::new();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(capacity > 0, egui::Button::new("+ Frame"))
@@ -605,13 +605,19 @@ impl GeneratorUi {
             {
                 actions.push(Action::Copy(keys.clone()));
             }
-            let focus = ui
-                .button("Select all / paste")
-                .on_hover_text("Select all; focus here to paste portable message definitions");
-            if focus.clicked() {
+            let paste = ui
+                .add_enabled(capacity > 0, egui::Button::new("Paste"))
+                .on_hover_text("Paste portable message definitions");
+            if paste.clicked() {
+                paste.request_focus();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            focus_ids.push(paste.id);
+            let select_all = ui.button("Select all");
+            if select_all.clicked() {
                 self.selected.clone_from(ids);
             }
-            focus_id = Some(focus.id);
+            focus_ids.push(select_all.id);
             ui.label(format!("{} / {} selected", self.selected.len(), view.rows.len()));
         });
         ui.horizontal_wrapped(|ui| {
@@ -663,7 +669,7 @@ impl GeneratorUi {
         if let Some(notice) = &self.notice {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
         }
-        focus_id
+        focus_ids
     }
 
     fn table(
@@ -1136,6 +1142,42 @@ mod tests {
             assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
             assert_eq!(state.test_controls, controls);
         }
+    }
+
+    #[test]
+    fn clicking_start_and_stop_emits_only_the_scoped_row_intent() {
+        let context = egui::Context::default();
+        let mut state = GeneratorUi::default();
+        let (mut rows, channels) = fixture();
+        let width = 1440.0;
+        for _ in 0..2 {
+            assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
+        }
+        let click = |position: egui::Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let start = state.test_controls[&("frame".into(), "start")].center();
+        assert!(frame(&context, &mut state, &rows, &channels, width, click(start, true)).is_empty());
+        assert_eq!(
+            frame(&context, &mut state, &rows, &channels, width, click(start, false)),
+            vec![Action::Start(vec!["frame".into()])]
+        );
+        rows[0].status.active = true;
+        assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
+        let stop = state.test_controls[&("frame".into(), "stop")].center();
+        assert!(frame(&context, &mut state, &rows, &channels, width, click(stop, true)).is_empty());
+        assert_eq!(
+            frame(&context, &mut state, &rows, &channels, width, click(stop, false)),
+            vec![Action::Stop(vec!["frame".into()])]
+        );
     }
 
     #[test]
