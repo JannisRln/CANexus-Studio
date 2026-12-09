@@ -8,9 +8,8 @@ use canexus_core::{
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
         Action, Capabilities, Context, Error, Event, Fault, Host, Kind, LifecycleState, Limits,
-        Manifest,
-        Requirement, Runtime, ServiceAccess, ShutdownReport, CONTRACT_VERSION, MAX_PAYLOAD_BYTES,
-        MAX_SERVICE_CALLS_PER_ACTION,
+        Manifest, Requirement, Runtime, ServiceAccess, ShutdownReport, CONTRACT_VERSION,
+        MAX_PAYLOAD_BYTES, MAX_SERVICE_CALLS_PER_ACTION,
     },
     session::{
         provider::{CaptureProviders, ProviderId},
@@ -21,7 +20,7 @@ use canexus_core::{
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Barrier, Mutex,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -1082,16 +1081,21 @@ fn concurrent_owner_retirement_during_group_activation_rolls_back() {
         service,
         live: Arc::clone(&live),
     };
-    let ready = Barrier::new(2);
-    let revoked = Barrier::new(2);
+    let (ready, await_ready) = mpsc::sync_channel(1);
+    let (revoked, await_revoked) = mpsc::sync_channel(1);
+    let await_revoked = Mutex::new(await_revoked);
     let attempts = AtomicUsize::new(0);
     let shutdowns = Arc::new(Mutex::new(Vec::new()));
     let mut host = Host::new(project, Limits::default()).unwrap();
     host.register(MANIFEST, || {
         let index = attempts.fetch_add(1, Ordering::Relaxed);
         if index == 1 {
-            ready.wait();
-            revoked.wait();
+            ready.send(()).map_err(|_| Fault(84))?;
+            await_revoked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Fault(84))?;
         }
         Ok(OrderedRuntime {
             index,
@@ -1103,10 +1107,10 @@ fn concurrent_owner_retirement_during_group_activation_rolls_back() {
     host.set_enabled(MANIFEST.id, true).unwrap();
     let before = access.service.client_summaries().len();
     let failure = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            ready.wait();
+        scope.spawn(move || {
+            await_ready.recv_timeout(Duration::from_secs(5)).unwrap();
             live.store(false, Ordering::Release);
-            revoked.wait();
+            revoked.send(()).unwrap();
         });
         host.open_measurement_group(
             &mut access,
