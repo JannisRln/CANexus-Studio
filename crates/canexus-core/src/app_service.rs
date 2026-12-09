@@ -137,6 +137,13 @@ pub struct PhysicalEndpoint {
     pub transmit_capable: bool,
 }
 
+impl PhysicalEndpoint {
+    // Opening mode is authorization metadata, not a separate hardware resource.
+    fn resource_key(&self) -> (&'static str, u32, u32, u32) {
+        (self.backend, self.device, self.channel, self.controller)
+    }
+}
+
 /// A bounded, validated, non-empty set of endpoints of one backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PhysicalSelection {
@@ -146,7 +153,8 @@ pub struct PhysicalSelection {
 
 impl PhysicalSelection {
     /// Validates one to [`MAX_PHYSICAL_ENDPOINTS`] unique endpoints of one
-    /// backend and transport.
+    /// backend and transport. Different opening modes of the same physical
+    /// resource are not distinct endpoints.
     pub fn new(endpoints: &[PhysicalEndpoint]) -> Result<Self, ServiceError> {
         let Some(first) = endpoints.first().copied() else {
             return Err(ErrorKind::InvalidSources.into());
@@ -155,7 +163,12 @@ impl PhysicalSelection {
             || endpoints
                 .iter()
                 .any(|e| e.backend != first.backend || e.transport != first.transport)
-            || endpoints.iter().copied().collect::<HashSet<_>>().len() != endpoints.len()
+            || endpoints
+                .iter()
+                .map(PhysicalEndpoint::resource_key)
+                .collect::<HashSet<_>>()
+                .len()
+                != endpoints.len()
         {
             return Err(ErrorKind::InvalidSources.into());
         }
@@ -499,6 +512,8 @@ pub enum ErrorKind {
     InvalidSources,
     LimitReached,
     Unavailable,
+    /// A physical endpoint is already reserved by a live service session.
+    ResourceBusy,
     ProviderFailure,
     /// The client exceeded its command rate window.
     RateLimited,
@@ -1531,6 +1546,16 @@ impl AppService {
             Command::StartPhysical { project, selection } => {
                 if self.sessions.len() == MAX_SESSIONS {
                     return Err(ErrorKind::LimitReached.into());
+                }
+                // The exclusive service call serializes admission and registration.
+                // Check the whole selection before invoking any backend hook.
+                if self.session_endpoints.values().flatten().any(|active| {
+                    selection
+                        .endpoints()
+                        .iter()
+                        .any(|requested| requested.resource_key() == active.resource_key())
+                }) {
+                    return Err(ErrorKind::ResourceBusy.into());
                 }
                 let first = selection.first();
                 let starter = self
