@@ -780,7 +780,9 @@ impl PluginUi {
                 self.provider_messages.remove(&id);
                 self.message = None;
             }
-            Err(error) => self.message = Some(format!("{error:?}")),
+            Err(error) => {
+                self.provider_messages.insert(id, format!("{error:?}"));
+            }
         }
         self.consent = false;
     }
@@ -929,22 +931,11 @@ impl PluginUi {
         if let Some(message) = &self.message {
             ui.label(message);
         }
-        let mut detach = None;
         for (id, panel) in &mut self.active {
             ui.push_id(id, |ui| {
                 ui.heading(id);
                 panel.render_manager(ui);
-                if panel.busy() && ui.button("Disconnect busy plugin").clicked() {
-                    detach = Some(id.clone());
-                }
             });
-        }
-        if let Some(id) = detach {
-            // Dropping the controller invalidates all its view tokens without
-            // joining native code. The worker retains its bounded slot until exit.
-            self.active.remove(&id);
-            self.provider_messages
-                .insert(id, "Disconnected; native worker may still be running".into());
         }
     }
 }
@@ -1048,7 +1039,7 @@ mod tests {
             .join("../../crates/canexus-plugin-native/tests/fixtures/panel.rs");
         let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
             .args(["--crate-type=cdylib", "--edition=2021", "-C", "panic=abort"])
-            .arg(source)
+            .arg(&source)
             .arg("-o")
             .arg(&library)
             .output()
@@ -1099,7 +1090,9 @@ mod tests {
                 .replace("example.echo", "example.other"),
         )
         .unwrap();
-        let other_library = other_package.join(target.filename());
+        let other_build = build.join("other");
+        fs::create_dir(&other_build).unwrap();
+        let other_library = other_build.join(target.filename());
         let output = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
             .args(["--crate-type=cdylib", "--edition=2021", "-C", "panic=abort"])
             .arg(&other_source)
@@ -1112,6 +1105,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        fs::copy(&other_library, other_package.join(target.filename())).unwrap();
         let other_bytes = fs::read(&other_library).unwrap();
         let mut other_manifest = manifest.clone();
         other_manifest["id"] = serde_json::json!("example.other");
@@ -1141,7 +1135,8 @@ mod tests {
         };
         manager.start_scan();
         wait(&mut manager, &ctx);
-        assert!(manager.rows[0].activatable);
+        assert_eq!(manager.rows.len(), 2);
+        assert!(manager.rows.iter().all(|row| row.activatable));
         manager.activate(pin.clone());
         assert!(
             manager.active.is_empty(),
@@ -1150,7 +1145,11 @@ mod tests {
         manager.consent = true;
         manager.activate(pin);
         wait(&mut manager, &ctx);
-        assert!(manager.active.contains_key("example.echo"), "{:?}", manager.message);
+        assert!(
+            manager.active.contains_key("example.echo"),
+            "{:?}",
+            manager.message
+        );
         manager.active.get_mut("example.echo").unwrap().submit(
             Operation::Create {
                 view: "view-1".into(),
@@ -1159,7 +1158,9 @@ mod tests {
             None,
         );
         wait(&mut manager, &ctx);
-        let Status::Bound(token) = manager.active["example.echo"].snapshot.as_ref().unwrap().views[0].status else {
+        let Status::Bound(token) =
+            manager.active["example.echo"].snapshot.as_ref().unwrap().views[0].status
+        else {
             panic!("panel was not bound");
         };
         manager.active.get_mut("example.echo").unwrap().submit(
@@ -1170,7 +1171,10 @@ mod tests {
             Some(("view-1".into(), "increment".into())),
         );
         wait(&mut manager, &ctx);
-        assert_eq!(manager.active["example.echo"].last_reply.as_ref().unwrap().2, "[03]");
+        assert_eq!(
+            manager.active["example.echo"].last_reply.as_ref().unwrap().2,
+            "[03]"
+        );
 
         // Independently built native schema contributes an actual Craft
         // widget type; the worker state is shared, view identities are not.
@@ -1195,6 +1199,46 @@ mod tests {
         }
         assert!(manager.active.values().all(ActivePanel::busy));
         wait(&mut manager, &ctx);
+        let token_for_parallel = |manager: &PluginUi, provider: &str| {
+            let view = manager.active[provider]
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .views
+                .iter()
+                .find(|view| view.saved.id() == "parallel")
+                .unwrap();
+            let Status::Bound(token) = view.status else {
+                panic!("parallel view was not bound");
+            };
+            token
+        };
+        let echo_token = token_for_parallel(&manager, "example.echo");
+        let other_token = token_for_parallel(&manager, "example.other");
+        assert_ne!(echo_token, other_token);
+        // A token from another provider must never execute a command.
+        manager.active.get_mut("example.other").unwrap().submit(
+            Operation::Invoke {
+                token: echo_token,
+                control: "increment".into(),
+            },
+            Some(("parallel".into(), "increment".into())),
+        );
+        wait(&mut manager, &ctx);
+        assert!(manager.active["example.other"].message.is_some());
+        manager.active.get_mut("example.other").unwrap().submit(
+            Operation::Invoke {
+                token: other_token,
+                control: "value".into(),
+            },
+            Some(("parallel".into(), "value".into())),
+        );
+        wait(&mut manager, &ctx);
+        assert_eq!(
+            manager.active["example.other"].last_reply.as_ref().unwrap().2,
+            "0"
+        );
+        assert!(manager.active["example.echo"].last_reply.is_none());
         for provider in ["example.echo", "example.other"] {
             manager.active.get_mut(provider).unwrap().submit(
                 Operation::Remove {
@@ -1280,22 +1324,37 @@ mod tests {
         manager.prune_docked(&model);
         wait(&mut manager, &ctx);
         assert!(!manager.active["example.echo"].dock_replies.contains_key(&first));
-        assert_eq!(manager.active["example.echo"].snapshot.as_ref().unwrap().views.len(), 2);
+        assert_eq!(
+            manager.active["example.echo"].snapshot.as_ref().unwrap().views.len(),
+            2
+        );
         assert_eq!(token_for(&manager, &second), second_token);
-        manager.active.get_mut("example.echo").unwrap().submit(Operation::Save, None);
+        manager
+            .active
+            .get_mut("example.echo")
+            .unwrap()
+            .submit(Operation::Save, None);
         wait(&mut manager, &ctx);
         let path = workspace_file(
             &paths(&Project::from(&loaded), &manager.config).unwrap(),
             "example.echo",
         );
         assert!(path.is_file());
-        manager.active.get_mut("example.echo").unwrap().submit(Operation::Shutdown, None);
+        manager
+            .active
+            .get_mut("example.echo")
+            .unwrap()
+            .submit(Operation::Shutdown, None);
         wait(&mut manager, &ctx);
         assert!(!manager.active.contains_key("example.echo"));
         assert!(manager.active.contains_key("example.other"));
         assert_eq!(manager.widget_types().len(), 1);
         assert!(manager.message.is_none());
-        manager.active.get_mut("example.other").unwrap().submit(Operation::Shutdown, None);
+        manager
+            .active
+            .get_mut("example.other")
+            .unwrap()
+            .submit(Operation::Shutdown, None);
         wait(&mut manager, &ctx);
         assert!(manager.active.is_empty());
         manager.start_scan();
@@ -1305,7 +1364,6 @@ mod tests {
         wait(&mut manager, &ctx);
         assert!(manager.rows.is_empty() && manager.active.is_empty());
         assert!(manager.widget_types().is_empty());
-        assert!(manager.active.is_empty());
         assert!(!manager.scanned);
         assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
     }
