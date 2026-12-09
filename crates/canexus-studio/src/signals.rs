@@ -976,7 +976,7 @@ impl SignalWorkspace {
             );
             self.rows = rows;
             self.rows_truncated = truncated;
-            self.rows_key = Some(key);
+            self.rows_key = Some(key.clone());
         }
         if self.library.slots().is_empty() {
             ui.label("No DBC loaded. Enter a path and press Load DBC, or load the demo DBC.");
@@ -988,15 +988,38 @@ impl SignalWorkspace {
         let mut actions = Vec::new();
         let slots = self.library.slots();
         let rows = &self.rows;
+        let selection_id = ui.make_persistent_id("trace-filter-source-selection");
+        let revision = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut selection = ui
+            .ctx()
+            .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
+            .unwrap_or_default();
+        selection.reset_if_changed(revision);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                for row in &rows[range] {
+                for index in range {
                     ui.horizontal(|ui| {
-                        row_ui(ui, *row, slots, &latest, &mut actions);
+                        row_ui(
+                            ui,
+                            rows[index],
+                            slots,
+                            &latest,
+                            &mut actions,
+                            &mut selection,
+                            index,
+                            rows,
+                        );
                     });
                 }
             });
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(selection_id, selection));
         if self.rows_truncated {
             ui.weak(format!(
                 "Showing the first {MAX_ROWS} rows; refine the search."
@@ -1440,12 +1463,35 @@ fn scope_combo(
     *scope != before
 }
 
+fn filter_target(
+    rows: &[Row],
+    index: usize,
+    slots: &[DbcSlot],
+) -> Option<crate::trace_filter_groups::Target> {
+    let (slot, message, signal) = match *rows.get(index)? {
+        Row::Message(slot, message) => (slot, message, None),
+        Row::Signal(slot, message, signal) => (slot, message, Some(signal)),
+        _ => return None,
+    };
+    let slot = slots.get(slot)?;
+    let message = slot.entry.messages.get(message)?;
+    let signal = match signal {
+        Some(index) => Some(message.message.signals.get(index)?.name.as_str()),
+        None => None,
+    };
+    crate::trace_filter_groups::Target::from_dbc(slot, message.can_id, signal, None).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row_ui(
     ui: &mut egui::Ui,
     row: Row,
     slots: &[DbcSlot],
     latest: &Live,
     actions: &mut Vec<Action>,
+    selection: &mut crate::trace_filter_ui::SourceSelection,
+    index: usize,
+    rows: &[Row],
 ) {
     match row {
         Row::Dbc(slot_index) => {
@@ -1490,7 +1536,15 @@ fn row_ui(
                 ""
             };
             ui.strong(format!("0x{:X}{ext}", message_ref.can_id.raw()));
-            ui.label(&message_ref.message.name);
+            let response = ui
+                .add(
+                    egui::Button::selectable(selection.contains(index), &message_ref.message.name)
+                        .sense(egui::Sense::click_and_drag()),
+                )
+                .on_hover_text("Ctrl/Shift to select messages and signals; drag to a Trace filter");
+            selection.respond(ui, &response, index, |index| {
+                filter_target(rows, index, slots)
+            });
             ui.weak(format!(
                 "{} signals, {} bytes, {}",
                 message_ref.message.signals.len(),
@@ -1537,8 +1591,17 @@ fn row_ui(
                 || slot.entry.label.clone(),
                 |path| path.display().to_string(),
             );
-            ui.label(&signal.name)
-                .on_hover_text(format!("Defined in {source}"));
+            let response = ui
+                .add(
+                    egui::Button::selectable(selection.contains(index), &signal.name)
+                        .sense(egui::Sense::click_and_drag()),
+                )
+                .on_hover_text(format!(
+                    "Defined in {source}; Ctrl/Shift to select, drag to a Trace filter"
+                ));
+            selection.respond(ui, &response, index, |index| {
+                filter_target(rows, index, slots)
+            });
             ui.weak(type_label(signal));
             if !signal.unit.is_empty() {
                 ui.weak(format!("[{}]", signal.unit));

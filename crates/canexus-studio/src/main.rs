@@ -44,6 +44,8 @@ mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_controls;
 mod trace_export;
+mod trace_filter_groups;
+mod trace_filter_ui;
 mod trace_format;
 mod trace_projection;
 mod trace_query;
@@ -197,6 +199,7 @@ struct Trace {
     delta_scratch: std::cell::RefCell<trace_projection::DeltaScratch>,
     /// Selection, search and export of this view (REQ-TRACE-012/013/017).
     tools: trace_tools::TraceTools,
+    filter_ui: trace_filter_ui::FilterUiState,
     /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
     expansion: trace_signals::Expansion,
     /// Whole-history query of this view (REQ-TRACE-048/051).
@@ -227,6 +230,7 @@ impl Default for Trace {
             unseen_label: None,
             delta_scratch: Default::default(),
             tools: Default::default(),
+            filter_ui: Default::default(),
             expansion: Default::default(),
             query: Default::default(),
             query_active: false,
@@ -450,6 +454,7 @@ fn has_active_filters(trace: &Trace) -> bool {
         .any(|mode| {
             !active_filter_columns(trace.controls.get(mode), mode).is_empty()
                 || trace.controls.get(mode).signal_filter_active()
+                || !trace.controls.get(mode).groups.groups.is_empty()
         })
 }
 
@@ -1000,7 +1005,8 @@ impl Panels<'_> {
             }
             let controls = trace.controls.get_mut(mode);
             let active = active_filter_columns(controls, mode).len()
-                + usize::from(controls.signal_filter_active());
+                + usize::from(controls.signal_filter_active())
+                + controls.groups.active_count();
             let toggle = ui.selectable_label(
                 trace.filters_open,
                 filters_toggle_label(trace.filters_open, active),
@@ -1057,6 +1063,12 @@ impl Panels<'_> {
             }
         });
         let mode = trace.mode;
+        let groups = &trace.controls.get(mode).groups;
+        if groups.active() {
+            if let Err(error) = groups.compile(preset_ui.dbc) {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
+            }
+        }
         ui.push_id(mode == TraceMode::Fixed, |ui| {
             Self::trace_view(
                 ui,
@@ -1207,7 +1219,7 @@ impl Panels<'_> {
                         controls.descending,
                     );
                 }
-                if ui.button("Clear filters").clicked() {
+                if ui.button("Clear filters").on_hover_text("Clear column and text signal filters; named Pass/Stop groups are retained.").clicked() {
                     controls.clear_filters();
                 }
                 active_filter_menu(ui, controls, mode);
@@ -1241,6 +1253,12 @@ impl Panels<'_> {
                     }
                 });
             });
+            let mut groups = trace.controls.get(mode).groups.clone();
+            trace_filter_ui::show(ui, &mut trace.filter_ui, &mut groups, dbc);
+            if groups != trace.controls.get(mode).groups {
+                trace.controls.set_groups(groups);
+                ui.ctx().request_repaint();
+            }
         }
         let columns_open = trace.columns_open;
         let mut columns_body = |ui: &mut egui::Ui| {
@@ -1747,8 +1765,21 @@ impl Panels<'_> {
                                     egui::Button::selectable(selected, text)
                                         .truncate()
                                         .corner_radius(0)
-                                        .frame_when_inactive(false),
+                                        .frame_when_inactive(false)
+                                        .sense(egui::Sense::click_and_drag()),
                                 );
+                                if response.drag_started() {
+                                    let targets = if trace.tools.selection.contains(row.first_sequence) {
+                                        rows.iter()
+                                            .filter(|candidate| trace.tools.selection.contains(candidate.first_sequence))
+                                            .take(trace_filter_groups::MAX_RULES + 1)
+                                            .map(|candidate| trace_filter_groups::Target::frame(candidate.event))
+                                            .collect()
+                                    } else {
+                                        vec![trace_filter_groups::Target::frame(event)]
+                                    };
+                                    trace_filter_ui::source_payload(ui, &response, targets);
+                                }
                                 if response.clicked() {
                                     trace.selected = Some(*event);
                                     trace.bus_events.selected = None;
@@ -1791,6 +1822,12 @@ impl Panels<'_> {
                                     .tools
                                     .selection
                                     .click(row.first_sequence, kind, &rows);
+                                let targets = rows.iter()
+                                    .filter(|candidate| trace.tools.selection.contains(candidate.first_sequence))
+                                    .take(trace_filter_groups::MAX_RULES + 1)
+                                    .map(|candidate| trace_filter_groups::Target::frame(candidate.event))
+                                    .collect();
+                                trace_filter_ui::stage(ui, targets);
                             }
                             paint_trace_cell_divider(ui, response.rect);
                             response.context_menu(|ui| {
