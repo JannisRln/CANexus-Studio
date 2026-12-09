@@ -563,9 +563,8 @@ impl Binding {
         }
         let params: WaitParams =
             serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-        if !(1..=can_buffer::MAX_ITEMS).contains(&params.limit)
-            || params.signals.is_some()
-        {
+        let invalid_limit = !(1..=can_buffer::MAX_ITEMS).contains(&params.limit);
+        if invalid_limit || params.signals.is_some() {
             return Err("invalid_params");
         }
         let budget = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
@@ -726,6 +725,7 @@ impl Binding {
             "dropped_batches": status.delivery.dropped_batches,
             "pending_events": status.pending_events.saturating_add(retained),
             "capture_pending_events": status.pending_events,
+            "capture_queue_occupied": status.pending_events != 0,
             "retained_events": retained,
             "peak_pending_batches": status.peak_pending_batches,
             "queue_capacity_batches": 1,
@@ -889,9 +889,8 @@ impl Binding {
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 let decode = request.method == "wait_signals";
                 let maximum = if decode { 4 } else { 32 };
-                if !(1..=maximum).contains(&params.limit)
-                    || (!decode && params.signals.is_some())
-                {
+                let invalid_limit = !(1..=maximum).contains(&params.limit);
+                if invalid_limit || (!decode && params.signals.is_some()) {
                     return Err("invalid_params");
                 }
                 let max_bytes = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
