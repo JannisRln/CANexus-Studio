@@ -1,6 +1,7 @@
 //! Internal, versioned JSON-line IPC for trusted Python workers.
 //! Stdout is protocol-only; stderr carries user output.
 
+mod can_buffer;
 mod data_transport;
 
 use crate::app_service::{
@@ -515,6 +516,72 @@ impl Binding {
     }
 
     fn receive_can(&self, query: CanQuery<'_>) -> Result<Value, &'static str> {
+        let page = self.receive_page(query)?;
+        Ok(json!({
+            "generation": page.generation,
+            "logical_channel": page.logical_channel,
+            "frames": page.frames.iter().map(|frame| {
+                let mut value = can_json(frame);
+                value["logical_channel"] = json!(page.logical_channel);
+                if let Some(dbc) = &page.dbc {
+                    let (signals, omitted) = decode_signals(dbc, frame, query.selected);
+                    value["signals"] = json!(signals);
+                    value["signals_omitted"] = json!(omitted);
+                }
+                value
+            }).collect::<Vec<_>>(),
+            "overflow_events": page.overflow,
+            "pending_events": page.pending,
+        }))
+    }
+
+    fn receive_buffer(&self, request: &Request) -> Result<WireReply, &'static str> {
+        if request.version != IPC_VERSION {
+            return Err("incompatible_version");
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err("unknown_client");
+        }
+        if let Some(prepared) = &self.prepared {
+            return prepared
+                .active()
+                .ok_or("not_activated")?
+                .receive_buffer(request);
+        }
+        let params: WaitParams =
+            serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+        if !(1..=can_buffer::MAX_ITEMS).contains(&params.limit)
+            || !(1..=1000).contains(&params.timeout_ms)
+            || params.signals.is_some()
+        {
+            return Err("invalid_params");
+        }
+        let budget = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
+        let limit = binary_wait_limit(params.limit, budget)?;
+        let page = self.receive_page(CanQuery {
+            limit,
+            decode: false,
+            selected: None,
+            channel: params.channel.as_deref(),
+            wait: Some(Duration::from_millis(params.timeout_ms)),
+        })?;
+        let bytes = can_buffer::encode(&page.frames);
+        Ok(WireReply::Binary {
+            metadata: json!({
+                "format": can_buffer::FORMAT,
+                "count": page.frames.len(),
+                "record_bytes": can_buffer::RECORD_BYTES,
+                "binary_bytes": bytes.len(),
+                "generation": page.generation,
+                "logical_channel": page.logical_channel,
+                "overflow_events": page.overflow,
+                "pending_events": page.pending,
+            }),
+            bytes,
+        })
+    }
+
+    fn receive_page(&self, query: CanQuery<'_>) -> Result<ReceivedCanPage, &'static str> {
         let session = self.session.ok_or("invalid_scope")?;
         let shared_service = self.service.upgrade().ok_or("unavailable")?;
         let began = Instant::now();
@@ -566,22 +633,14 @@ impl Binding {
                 let logical_channel = state.channel.name.clone();
                 drop(events);
                 drop(service);
-                return Ok(json!({
-                    "generation": session.generation().get(),
-                    "logical_channel": logical_channel,
-                    "frames": frames.iter().map(|frame| {
-                        let mut value = can_json(frame);
-                        value["logical_channel"] = json!(logical_channel);
-                        if let Some(dbc) = &dbc {
-                            let (signals, omitted) = decode_signals(dbc, frame, query.selected);
-                            value["signals"] = json!(signals);
-                            value["signals_omitted"] = json!(omitted);
-                        }
-                        value
-                    }).collect::<Vec<_>>(),
-                    "overflow_events": overflow,
-                    "pending_events": pending,
-                }));
+                return Ok(ReceivedCanPage {
+                    generation: session.generation().get(),
+                    logical_channel,
+                    frames,
+                    dbc,
+                    overflow,
+                    pending,
+                });
             }
             let subscription = Arc::clone(&state.subscription);
             drop(events);
@@ -854,12 +913,22 @@ impl Drop for CanEvents {
     }
 }
 
+#[derive(Clone, Copy)]
 struct CanQuery<'a> {
     limit: u32,
     decode: bool,
     selected: Option<&'a [SignalSelector]>,
     channel: Option<&'a str>,
     wait: Option<Duration>,
+}
+
+struct ReceivedCanPage {
+    generation: u64,
+    logical_channel: String,
+    frames: Vec<Observed<CanFrame>>,
+    dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
+    overflow: u64,
+    pending: u64,
 }
 
 type CanPage = (Vec<Observed<CanFrame>>, u64, u64);
@@ -1100,6 +1169,13 @@ struct WaitParams {
     signals: Option<Vec<SignalSelector>>,
 }
 
+fn binary_wait_limit(limit: u32, max_bytes: usize) -> Result<u32, &'static str> {
+    if !(PAGE_ENVELOPE_BYTES + can_buffer::RECORD_BYTES..=MAX_RESPONSE_BYTES).contains(&max_bytes) {
+        return Err("invalid_byte_budget");
+    }
+    Ok(limit.min(((max_bytes - PAGE_ENVELOPE_BYTES) / can_buffer::RECORD_BYTES) as u32))
+}
+
 fn bounded_wait_limit(limit: u32, decode: bool, max_bytes: usize) -> Result<u32, &'static str> {
     let frame_bound = if decode {
         DECODED_FRAME_JSON_BYTES
@@ -1164,7 +1240,7 @@ fn error_reply(id: u64, code: &str) -> Value {
 fn is_data_method(method: &str) -> bool {
     matches!(
         method,
-        "poll_can" | "poll_signals" | "wait_can" | "wait_signals"
+        "poll_can" | "poll_signals" | "wait_can" | "wait_signals" | "wait_can_buffer"
     )
 }
 
@@ -1174,11 +1250,16 @@ struct OpenDataParams {
     token: String,
 }
 
+enum WireReply {
+    Json(Value),
+    Binary { metadata: Value, bytes: Vec<u8> },
+}
+
 fn serve(
     mut reader: impl BufRead,
     mut writer: impl Write,
     binding: &Binding,
-    mut execute: impl FnMut(&Request) -> Result<Value, &'static str>,
+    mut execute: impl FnMut(&Request) -> Result<WireReply, &'static str>,
 ) -> io::Result<()> {
     let mut previous = 0;
     while !binding.closed.load(Ordering::Acquire) {
@@ -1192,12 +1273,22 @@ fn serve(
             ));
         }
         previous = request.id;
-        let reply = match execute(&request) {
-            Ok(result) => json!({"version": IPC_VERSION, "id": request.id, "result": result}),
-            Err(code) => error_reply(request.id, code),
+        let (reply, mut binary) = match execute(&request) {
+            Ok(WireReply::Json(result)) => (
+                json!({"version": IPC_VERSION, "id": request.id, "result": result}),
+                Vec::new(),
+            ),
+            Ok(WireReply::Binary { metadata, bytes }) => (
+                json!({"version": IPC_VERSION, "id": request.id, "result": metadata}),
+                bytes,
+            ),
+            Err(code) => (error_reply(request.id, code), Vec::new()),
         };
         let mut encoded = serde_json::to_vec(&reply)?;
-        let response_limit = if matches!(request.method.as_str(), "wait_can" | "wait_signals") {
+        let response_limit = if matches!(
+            request.method.as_str(),
+            "wait_can" | "wait_signals" | "wait_can_buffer"
+        ) {
             request
                 .params
                 .get("max_bytes")
@@ -1208,11 +1299,13 @@ fn serve(
         } else {
             MAX_RESPONSE_BYTES
         };
-        if encoded.len() >= response_limit {
+        if encoded.len() + binary.len() >= response_limit {
             encoded = serde_json::to_vec(&error_reply(request.id, "response_too_large"))?;
+            binary.clear();
         }
         encoded.push(b'\n');
         writer.write_all(&encoded)?;
+        writer.write_all(&binary)?;
         writer.flush()?;
     }
     Ok(())
@@ -1254,9 +1347,9 @@ impl Bridge {
                         let params: OpenDataParams = serde_json::from_value(request.params.clone())
                             .map_err(|_| "invalid_params")?;
                         let port = thread_data.open(&thread_binding, &params.token)?;
-                        return Ok(json!({"port": port, "transport": "loopback_json_v1"}));
+                        return Ok(WireReply::Json(json!({"port": port, "transport": "loopback_json_v1", "can_buffer": can_buffer::FORMAT})));
                     }
-                    thread_binding.execute(request)
+                    thread_binding.execute(request).map(WireReply::Json)
                 });
                 if result.is_err() {
                     thread_failed.store(true, Ordering::Release);
@@ -1417,6 +1510,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decode_signals(&catalog, &event, None), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn typed_buffer_budget_is_validated_before_consuming() {
+        assert_eq!(binary_wait_limit(128, 1167), Err("invalid_byte_budget"));
+        assert_eq!(binary_wait_limit(128, 1168), Ok(1));
+        assert_eq!(binary_wait_limit(128, 1312), Ok(2));
+        assert_eq!(binary_wait_limit(128, MAX_RESPONSE_BYTES), Ok(128));
+        assert_eq!(
+            binary_wait_limit(128, MAX_RESPONSE_BYTES + 1),
+            Err("invalid_byte_budget")
+        );
     }
 
     #[test]

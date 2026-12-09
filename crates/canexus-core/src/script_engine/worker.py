@@ -5,6 +5,7 @@ import os
 import runpy
 import secrets
 import socket
+import struct
 import sys
 import threading
 import time
@@ -16,6 +17,9 @@ if sys.implementation.name != "cpython":
 _VERSION = 1
 _MAX_REQUEST = 4096
 _MAX_RESPONSE = 65536
+_CAN_RECORD_BYTES = 144
+_CAN_MAX_ITEMS = 128
+_CAN_FORMAT = "can_le_v1"
 
 # Preserve the protocol pipe, redirect ordinary output (including native writes)
 # to stderr, and keep stdin reserved for replies. This is not a sandbox.
@@ -88,7 +92,31 @@ class _Wire:
                     self._broken = True
                     raise ScriptApiError("invalid_response")
                 raise ScriptApiError(error["code"])
-            return reply["result"]
+            result = reply["result"]
+            if method == "wait_can_buffer":
+                try:
+                    count = result["count"]
+                    size = result["binary_bytes"]
+                    if (
+                        result["format"] != _CAN_FORMAT
+                        or result["record_bytes"] != _CAN_RECORD_BYTES
+                        or type(count) is not int
+                        or not 0 <= count <= params["limit"]
+                        or type(size) is not int
+                        or size != count * _CAN_RECORD_BYTES
+                        or len(line) + size > params["max_bytes"]
+                    ):
+                        raise ValueError("invalid batch bounds")
+                    # BufferedReader.read returns immutable bytes. Never reuse
+                    # backing storage while Python retains a memoryview.
+                    payload = self._reader.read(size)
+                    if len(payload) != size:
+                        raise ValueError("truncated binary batch")
+                    return CanBatch(result, payload)
+                except (OSError, ValueError, TypeError, KeyError) as error:
+                    self._broken = True
+                    raise ScriptApiError("invalid_binary_response") from error
+            return result
 
 
 _control = _Wire(_wire_in, _wire_out)
@@ -113,19 +141,159 @@ def _open_data():
         if reader.readline(4) != b"OK\n":
             raise ScriptApiError("data_authentication_failed")
         connection.settimeout(None)
-        return connection, _Wire(reader, connection.makefile("wb"))
+        return connection, _Wire(reader, connection.makefile("wb")), info.get("can_buffer")
     except OSError as error:
         raise ScriptApiError("data_unavailable") from error
 
 
 # Establish the independent stream before loading any project code, including
 # authorized Prepare. A live binding is still mandatory for actual delivery.
-_data_socket, _data = _open_data()
+_data_socket, _data, _can_buffer_format = _open_data()
 
 
 def transport_info():
     """Report the negotiated transport; no implicit downgrade is performed."""
     return {"control": "inherited_pipe_json_v1", "data": "loopback_json_v1"}
+
+
+def buffer_capabilities():
+    """Report the actual negotiated typed-buffer capability."""
+    return {"can": _can_buffer_format, "read_only": _can_buffer_format == _CAN_FORMAT}
+
+
+class CanBatch:
+    """Immutable worker-owned CAN batch, layout can_le_v1.
+
+    A read-only memoryview may outlive this batch and later receives. Retained
+    buffers consume worker memory, never shared capture storage. No NumPy
+    dependency is required. Wire fields are explicitly little endian.
+    """
+
+    __slots__ = ("_metadata", "_payload")
+
+    def __init__(self, metadata, payload):
+        if type(payload) is not bytes:
+            raise TypeError("expected immutable bytes")
+        self._metadata = types.MappingProxyType(dict(metadata))
+        self._payload = payload
+
+    @property
+    def metadata(self):
+        return self._metadata
+
+    @property
+    def buffer(self):
+        return memoryview(self._payload)
+
+    @property
+    def generation(self):
+        return self._metadata["generation"]
+
+    @property
+    def logical_channel(self):
+        return self._metadata["logical_channel"]
+
+    @property
+    def overflow_events(self):
+        return self._metadata["overflow_events"]
+
+    @property
+    def pending_events(self):
+        return self._metadata["pending_events"]
+
+    def __len__(self):
+        return self._metadata["count"]
+
+    def frame(self, index):
+        """Decode one record on demand; payload remains a read-only view."""
+        if type(index) is not int or not 0 <= index < len(self):
+            raise IndexError(index)
+        offset = index * _CAN_RECORD_BYTES
+        (source, sequence, ticks, clock, numerator, denominator, elapsed,
+         channel, can_id, flags, dlc, length, origin, quality) = struct.unpack_from(
+            "<7Q2IH4B", self._payload, offset
+        )
+        return {
+            "source": source, "sequence": sequence, "ticks": ticks,
+            "clock_domain": clock, "resolution_numerator_ns": numerator,
+            "resolution_denominator": denominator,
+            "timestamp_ns": elapsed if flags & 64 else None,
+            "channel": channel, "can_id": can_id, "dlc": dlc,
+            "extended": bool(flags & 1), "fd": bool(flags & 2),
+            "brs": bool(flags & 4), "esi": bool(flags & 8),
+            "remote": bool(flags & 16), "direction": "tx" if flags & 32 else "rx",
+            "timestamp_origin": ("Hardware", "Host", "Synthetic", "Imported")[origin],
+            "timestamp_quality": (
+                "Uncorrelated", "Estimated", "Synchronized", "Discontinuous"
+            )[quality],
+            "logical_channel": self.logical_channel,
+            "data": self.buffer[offset + 80:offset + 80 + length],
+        }
+
+    def as_numpy(self):
+        """Optional structured read-only view; import NumPy only on request."""
+        import numpy as np
+        names = (
+            "source", "sequence", "ticks", "clock_domain",
+            "resolution_numerator_ns", "resolution_denominator",
+            "timestamp_ns", "channel", "can_id", "flags", "dlc",
+            "data_len", "timestamp_origin", "timestamp_quality", "data",
+        )
+        dtype = np.dtype({
+            "names": names,
+            "formats": ["<u8"] * 7 + ["<u4", "<u4", "<u2"] + ["u1"] * 4
+                       + [("u1", (64,))],
+            "offsets": [0, 8, 16, 24, 32, 40, 48, 56, 60, 64, 66, 67, 68, 69, 80],
+            "itemsize": _CAN_RECORD_BYTES,
+        })
+        return np.frombuffer(self._payload, dtype=dtype, count=len(self))
+
+
+def wait_can_buffer(limit=128, *, channel=None, timeout_ms=1000,
+                    max_bytes=_MAX_RESPONSE):
+    """Wait for a typed CAN batch, explicitly requiring can_le_v1."""
+    if _can_buffer_format != _CAN_FORMAT:
+        raise ScriptApiError("unsupported_can_buffer")
+    if type(limit) is not int or not 1 <= limit <= _CAN_MAX_ITEMS:
+        raise ValueError("limit must be 1..128")
+    if type(max_bytes) is not int or not 1168 <= max_bytes <= _MAX_RESPONSE:
+        raise ValueError("max_bytes must be 1168..65536")
+    return _data.call("wait_can_buffer", {
+        "limit": limit, "timeout_ms": _wait_timeout(timeout_ms),
+        "max_bytes": max_bytes, **_channel_params(channel),
+    })
+
+
+def run_can_batches(on_batch, *, channel=None, batch_size=128,
+                    max_bytes=_MAX_RESPONSE, stop=None, on_loss=None,
+                    stop_check_ms=100):
+    """Dispatch typed batches without constructing a Python dict per frame."""
+    if not callable(on_batch) or any(
+        fn is not None and not callable(fn) for fn in (stop, on_loss)
+    ):
+        raise TypeError("callbacks must be callable")
+    _wait_timeout(stop_check_ms)
+    overflow = 0
+    while stop is None or not stop():
+        try:
+            batch = wait_can_buffer(
+                batch_size, channel=channel, max_bytes=max_bytes,
+                timeout_ms=stop_check_ms if stop is not None else 1000,
+            )
+        except ScriptApiError as error:
+            if error.code not in ("unavailable", "rate_limited"):
+                raise
+            time.sleep(0.01)
+            continue
+        lost = batch.overflow_events != overflow
+        if lost:
+            overflow = batch.overflow_events
+            if on_loss is not None:
+                on_loss(overflow)
+        if stop is not None and stop():
+            return
+        if len(batch) or lost:
+            on_batch(batch)
 
 
 def ping():
@@ -430,6 +598,10 @@ sdk.project_info = project_info
 sdk.trace = trace
 sdk.channels = channels
 sdk.transport_info = transport_info
+sdk.buffer_capabilities = buffer_capabilities
+sdk.CanBatch = CanBatch
+sdk.wait_can_buffer = wait_can_buffer
+sdk.run_can_batches = run_can_batches
 sdk.poll_can = poll_can
 sdk.wait_can = wait_can
 sdk.poll_signals = poll_signals

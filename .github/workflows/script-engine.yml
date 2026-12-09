@@ -35,3 +35,10 @@ jobs:
         run: cargo test --locked -p canexus-core --lib script_ -- --include-ignored
       - name: Headless CLI function tests
         run: cargo test --locked -p canexus-cli --test script_tests -- --include-ignored
+      # Optional worker-local acceleration; never install into an ECU project.
+      - name: Install pinned NumPy qualification wheel
+        run: python -m pip install --only-binary=:all: numpy==2.2.6
+      - name: Qualify typed CAN NumPy buffer views
+        env:
+          CANEXUS_REQUIRE_NUMPY: '1'
+        run: cargo test --locked -p canexus-core --lib event_wait_batches_sparse_delivery_and_stop_do_not_block_capture -- --include-ignored

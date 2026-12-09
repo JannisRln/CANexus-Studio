@@ -4,7 +4,7 @@
 //! CPython's OS-backed secrets module. Only IPv4 loopback is bound. This is
 //! not an OS sandbox, and does not defend against privileged local inspection.
 
-use super::{serve, Binding};
+use super::{serve, Binding, WireReply};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::{
@@ -124,7 +124,11 @@ impl DataTransport {
                         if !super::is_data_method(&request.method) {
                             return Err("wrong_transport");
                         }
-                        binding.execute(request)
+                        if request.method == "wait_can_buffer" {
+                            binding.receive_buffer(request)
+                        } else {
+                            binding.execute(request).map(WireReply::Json)
+                        }
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
