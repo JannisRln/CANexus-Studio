@@ -500,10 +500,9 @@ pub(crate) struct ScriptUi {
 
 impl ScriptUi {
     pub(crate) fn with_store(directory: Option<PathBuf>) -> Self {
-        Self {
-            preferences_dir: directory,
-            ..Self::default()
-        }
+        let mut controller = Self::default();
+        controller.preferences_dir = directory;
+        controller
     }
 
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
@@ -514,7 +513,7 @@ impl ScriptUi {
         self.saving_references = false;
         self.filter.clear();
         self.new_reference.clear();
-        self.blocked_live = self.live.take().or_else(|| self.blocked_live.take());
+        self.blocked_live = self.live.take().or(self.blocked_live.take());
         self.approved = false;
         self.use_live = false;
         self.selected = None;
@@ -834,7 +833,7 @@ impl ScriptUi {
                 references.push(expression.into());
                 self.queue_references(references);
             }
-            if ui.add_enabled(can_edit && self.selected.is_some(),
+            if ui.add_enabled(can_edit && !self.saving_references && self.selected.is_some(),
                 egui::Button::new("Remove selected reference"))
                 .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
                 .clicked() {
@@ -1142,4 +1141,66 @@ mod tests {
         assert!(!ui.approved);
         assert!(ui.worker.is_none());
     }
+
+    fn wait_for(ticket: &Ticket, predicate: impl Fn(&RunView) -> bool) -> Arc<RunView> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(view) = ticket.snapshot() {
+                if predicate(&view) {
+                    return view;
+                }
+                assert!(Instant::now() < deadline, "worker did not complete: {view:?}");
+            }
+            assert!(Instant::now() < deadline, "worker snapshot unavailable");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CPython on PATH; exercised by the desktop workflow"]
+    fn real_python_discovery_selection_and_disable_lifecycle() {
+        use canexus_core::script_engine::test_runner::{TestOutcome, TestPhase};
+        let python = Command::new("python")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("CPython is installed in desktop CI");
+        assert!(python.status.success());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"tests.py\", \"loop.py\"]\n").unwrap();
+        std::fs::write(dir.path().join("tests.py"), "from pathlib import Path\nPath('imported').touch()\ndef test_pass(canexus):\n    print('selected test passed')\ndef test_fail(canexus):\n    raise AssertionError('not selected')\n").unwrap();
+        std::fs::write(dir.path().join("loop.py"), "import time\nfrom pathlib import Path\nPath('running').touch()\nwhile True:\n    time.sleep(0.01)\n").unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
+        ui.rows[0].enable(true);
+        assert!(ui.start(0, None).is_err());
+        ui.approved = true;
+        ui.start(0, Some(TestSelection::Discover)).unwrap();
+        let ticket = ui.rows[0].run.as_ref().unwrap().clone();
+        let view = wait_for(&ticket, |view| !view.busy);
+        let report = view.report.as_ref().expect("discovery report");
+        assert_eq!(report.phase, TestPhase::Discovered);
+        assert_eq!(report.cases.len(), 2);
+        assert!(!dir.path().join("imported").exists());
+        ui.start(0, Some(TestSelection::Only(vec!["test_pass".into()]))).unwrap();
+        let view = wait_for(ui.rows[0].run.as_ref().unwrap(), |view| !view.busy);
+        let report = view.report.as_ref().expect("test report");
+        assert_eq!(report.phase, TestPhase::Finished);
+        assert_eq!(report.exit_code(), Some(0));
+        assert!(report.cases.iter().any(|case| case.name == "test_pass" && case.outcome == TestOutcome::Passed));
+        assert!(dir.path().join("imported").exists());
+        ui.rows[1].enable(true);
+        ui.start(1, None).unwrap();
+        let ticket = ui.rows[1].run.as_ref().unwrap().clone();
+        wait_for(&ticket, |view| view.pid.is_some() && dir.path().join("running").exists());
+        ui.rows[1].enable(false);
+        let view = wait_for(&ticket, |view| !view.busy);
+        assert!(view.state.starts_with("Stopped"), "{view:?}");
+        ui.set_project(None);
+        assert!(ui.rows.is_empty());
+        assert!(!ui.approved);
+    }
+
 }
