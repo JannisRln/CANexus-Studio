@@ -913,7 +913,7 @@ pub fn update(
     let backup = unused_stage(&root)?;
     fs::create_dir(&stage).map_err(Problem::from)?;
 
-    let prepared = (|| {
+    let prepared: Result<Package, Problem> = (|| {
         let package = populate_stage(&source, &stage)?;
         verify_integrity(&previous)?;
         Ok(package)
@@ -925,13 +925,11 @@ pub fn update(
     if let Err(problem) = fs::rename(&destination, &backup) {
         return Err(UpdateError {
             retained_stage: retain_if_cleanup_fails(&stage),
-            ..UpdateError::from(problem.into())
+            ..UpdateError::from(Problem::from(problem))
         });
     }
 
-    publish_replacement(&stage, &destination, &backup, |from, to| {
-        fs::rename(from, to)
-    })?;
+    publish_replacement(&stage, &destination, &backup, |from, to| fs::rename(from, to))?;
     package.directory = destination;
     Ok(Update {
         package,
@@ -1026,4 +1024,57 @@ fn uninstall_checked(
     Ok(Removal {
         retained_stage: retain_if_cleanup_fails(&stage),
     })
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn failed_publication_restores_previous_or_retains_it_on_rollback_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "canexus-update-rollback-{}-{}",
+            std::process::id(),
+            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let stage = root.join("stage");
+        let backup = root.join("backup");
+        let destination = root.join("installed");
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join(MANIFEST_FILE), b"previous").unwrap();
+
+        let error = publish_replacement(&stage, &destination, &backup, |from, to| {
+            if from == stage {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.problem, Problem::Io(io::ErrorKind::PermissionDenied));
+        assert_eq!(error.rollback_problem, None);
+        assert_eq!(error.retained_stage, None);
+        assert_eq!(error.retained_previous, None);
+        assert_eq!(
+            fs::read(destination.join(MANIFEST_FILE)).unwrap(),
+            b"previous"
+        );
+
+        fs::rename(&destination, &backup).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let error = publish_replacement(&stage, &destination, &backup, |_, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.rollback_problem,
+            Some(Problem::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(error.retained_previous.as_ref(), Some(&backup));
+        assert_eq!(fs::read(backup.join(MANIFEST_FILE)).unwrap(), b"previous");
+        assert!(!destination.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
