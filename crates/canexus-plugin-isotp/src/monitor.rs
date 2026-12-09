@@ -10,7 +10,8 @@ use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     protocol_plugin::{Error as HostError, Handle, OpenError, Registry, CONTRACT_VERSION},
-    session::{CaptureBatch, Generation},
+    plugin_host::capture::{Batch, Delivery},
+    session::{CaptureBatch, Generation, SubscriptionId},
     time::EventTimestamp,
     SourceId,
 };
@@ -97,6 +98,9 @@ pub enum Error {
     Open(OpenError<PluginError>),
     WrongGeneration,
     WrongSource,
+    WrongTransport,
+    WrongSubscription,
+    LossCounterRegressed,
     NonMonotonicTime,
     StaleObservation,
     UnexpectedPluginOutcome,
@@ -134,6 +138,7 @@ pub struct Monitor {
     index: HashMap<Key, usize>,
     last_sequence: Option<u64>,
     last_time: Option<Duration>,
+    subscription: Option<(SubscriptionId, u64)>,
     closed: bool,
 }
 
@@ -212,6 +217,7 @@ impl Monitor {
             index,
             last_sequence: None,
             last_time: None,
+            subscription: None,
             closed: false,
         })
     }
@@ -329,8 +335,60 @@ impl Monitor {
         now: Duration,
         mut emit: impl FnMut(Notice<'_>),
     ) -> Result<(), Error> {
-        self.check(batch.generation, now)?;
         let events = batch.batch.events();
+        self.validate_events(batch.generation, events, now)?;
+        self.process_events(batch.generation, events, now, &mut emit)
+    }
+
+    /// Consumes the application's authorized typed plugin capture callback.
+    /// The first delivery binds this instance to one subscription. Replacing
+    /// that feed requires closing and opening a fresh monitor. Increased
+    /// consumer loss counters conservatively invalidate pending messages;
+    /// source sequences independently fence the precise gap in queued data.
+    ///
+    /// The host must additionally report upstream producer rejections and
+    /// close the runtime when the feed is revoked, detached or stopped.
+    pub fn consume_delivery(
+        &mut self,
+        delivery: Delivery<'_>,
+        now: Duration,
+        mut emit: impl FnMut(Notice<'_>),
+    ) -> Result<(), Error> {
+        let generation = delivery.session.generation();
+        self.check(generation, now)?;
+        if delivery.source != self.source || delivery.status.source != self.source {
+            return Err(Error::WrongSource);
+        }
+        let Batch::Can(events) = delivery.batch else {
+            return Err(Error::WrongTransport);
+        };
+        self.validate_events(generation, events, now)?;
+        let id = delivery.status.id;
+        let lost = delivery.status.delivery.dropped_events;
+        if let Some((bound, previous)) = self.subscription {
+            if bound != id {
+                return Err(Error::WrongSubscription);
+            }
+            if lost < previous {
+                return Err(Error::LossCounterRegressed);
+            }
+            if lost > previous {
+                self.notify_loss(generation, &mut emit)?;
+            }
+        } else if lost != 0 {
+            self.notify_loss(generation, &mut emit)?;
+        }
+        self.subscription = Some((id, lost));
+        self.process_events(generation, events, now, &mut emit)
+    }
+
+    fn validate_events(
+        &self,
+        generation: Generation,
+        events: &[Observed<CanFrame>],
+        now: Duration,
+    ) -> Result<(), Error> {
+        self.check(generation, now)?;
         let mut previous = self.last_sequence;
         for event in events {
             if event.id.source != self.source {
@@ -341,9 +399,19 @@ impl Monitor {
             }
             previous = Some(event.id.sequence);
         }
-        self.expire(batch.generation, now, &mut emit)?;
+        Ok(())
+    }
+
+    fn process_events(
+        &mut self,
+        generation: Generation,
+        events: &[Observed<CanFrame>],
+        now: Duration,
+        emit: &mut impl FnMut(Notice<'_>),
+    ) -> Result<(), Error> {
+        self.expire(generation, now, &mut *emit)?;
         for event in events {
-            self.observe(batch.generation, event, now, &mut emit)?;
+            self.observe(generation, event, now, &mut *emit)?;
         }
         Ok(())
     }

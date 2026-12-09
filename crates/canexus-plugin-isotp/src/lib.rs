@@ -9,6 +9,7 @@ pub mod codec;
 pub mod monitor;
 pub mod plugin;
 pub mod reassembly;
+pub mod runtime;
 pub mod receive;
 pub mod transmit;
 pub mod virtual_link;

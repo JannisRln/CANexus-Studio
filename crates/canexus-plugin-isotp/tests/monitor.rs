@@ -78,6 +78,7 @@ fn actual_session_batches_preserve_first_and_last_raw_identity() {
     let sub = capture.subscribe(SOURCE, 4).unwrap();
     let cfg = config();
     let mut monitor = Monitor::new(generation, SOURCE, &[cfg], 64).unwrap();
+    let mut completed = 0;
     let unrelated = StreamConfig {
         id: CanId::standard(0x123).unwrap(),
         ..cfg
@@ -108,6 +109,7 @@ fn actual_session_batches_preserve_first_and_last_raw_identity() {
                     assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
                     assert!(!interrupted);
                     assert_eq!(seq, 2);
+                    completed += 1;
                 }
                 Notice::Frame {
                     result: Ok(Outcome::InProgress { .. }),
@@ -117,6 +119,7 @@ fn actual_session_batches_preserve_first_and_last_raw_identity() {
             })
             .unwrap();
     }
+    assert_eq!(completed, 1);
 }
 
 #[test]
@@ -298,4 +301,106 @@ fn foreign_generation_source_and_stale_observation_do_not_mutate_state() {
         })
         .unwrap();
     assert!(completed);
+}
+
+#[test]
+fn authorized_host_delivery_resets_on_queue_loss_and_revokes_feed() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use canexus_core::{
+        app_service::{AppService, Command, ErrorKind, Origin, Permission, Reply, Scope, SERVICE_VERSION},
+        plugin_host::{capture::Poll, Error as HostError, Fault, Host, Limits, Requirement, CONTRACT_VERSION},
+        session::provider::{CaptureProviders, ProviderId, StartedProvider},
+    };
+    use canexus_plugin_isotp::runtime::{MonitorRuntime, MANIFEST};
+
+    let mut service = AppService::new(
+        CaptureProviders::new(false),
+        SessionConfig {
+            ingest: IngestConfig::new(1, 4, 4).unwrap(),
+            flush_after: ms(10),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        },
+        BatchBudget::new(128 * 1024),
+    );
+    let project = service.open_project(&[SOURCE]).unwrap();
+    let owner = service
+        .connect(project, Origin::Cli, Instant::now() + Duration::from_secs(60))
+        .unwrap();
+    service
+        .grant(owner, Scope::Project(project), Permission::StartCapture(ProviderId::VirtualCan))
+        .unwrap();
+    let Reply::Started(session) = service
+        .dispatch(owner, SERVICE_VERSION, Command::StartCapture { project, provider: ProviderId::VirtualCan })
+        .unwrap()
+    else {
+        panic!("expected virtual CAN session");
+    };
+    service.disconnect(owner);
+    let generation = session.generation();
+    let cfg = config();
+    // Only the test sink retains results; production sinks choose their bounds.
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&results);
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, move || {
+        let monitor = Monitor::new(generation, SOURCE, &[cfg], 64).map_err(|_| Fault(4))?;
+        let output = Arc::clone(&output);
+        let mut tick = 0;
+        Ok(MonitorRuntime::new(
+            monitor,
+            move || {
+                tick += 1;
+                ms(tick)
+            },
+            move |notice: Notice<'_>| {
+                let mut results = output.lock().unwrap();
+                match notice {
+                    Notice::Reset { reason: ResetReason::CaptureLoss, .. } => results.push(1),
+                    Notice::Frame { result: Err(ReceiveError::UnexpectedConsecutive), .. } => results.push(2),
+                    Notice::Frame { result: Ok(Outcome::Complete { data, .. }), .. } => {
+                        assert_eq!(data, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+                        results.push(3);
+                    }
+                    Notice::Reset { reason: ResetReason::Stopped, .. } => results.push(4),
+                    _ => {}
+                }
+            },
+        ))
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let instance = host
+        .open(&mut service, Requirement { id: MANIFEST.id, minimum: MANIFEST.version, maximum_exclusive: None }, CONTRACT_VERSION, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(
+        host.subscribe_capture(&service, instance, session, SOURCE, 1),
+        Err(HostError::Service(ErrorKind::PermissionDenied))
+    );
+    host.grant(&mut service, instance, Scope::Session(session), Permission::ReceiveCapture(SOURCE)).unwrap();
+    let feed = host.subscribe_capture(&service, instance, session, SOURCE, 1).unwrap();
+    let StartedProvider::Can(capture) = service.capture(session).unwrap() else {
+        panic!("CAN");
+    };
+    let input = capture.input();
+    let submit = |seq, cfg, bytes| input.submit(generation, event(cfg, seq, bytes)).unwrap();
+    submit(0, cfg, FF);
+    assert_eq!(host.poll_capture(&service, instance, feed), Ok(Poll::Delivered { events: 1 }));
+    let unrelated = StreamConfig { id: CanId::standard(0x123).unwrap(), ..cfg };
+    submit(1, unrelated, &[0]);
+    submit(2, unrelated, &[0]); // bounded queue deliberately overflows
+    assert_eq!(host.capture_status(instance, feed).unwrap().overflow_events, 1);
+    assert_eq!(host.poll_capture(&service, instance, feed), Ok(Poll::Delivered { events: 1 }));
+    for (seq, data) in [(3, CF), (4, FF), (5, CF), (6, FF)] {
+        submit(seq, cfg, data);
+        assert_eq!(host.poll_capture(&service, instance, feed), Ok(Poll::Delivered { events: 1 }));
+    }
+    host.revoke(&mut service, instance, Scope::Session(session), Permission::ReceiveCapture(SOURCE)).unwrap();
+    assert_eq!(host.poll_capture(&service, instance, feed), Err(HostError::UnknownSubscription));
+    host.close(&mut service, instance).unwrap();
+    assert_eq!(*results.lock().unwrap(), [1, 2, 3, 4]);
+    assert!(service.capture(session).is_some());
+    service.stop_capture(session).unwrap();
 }

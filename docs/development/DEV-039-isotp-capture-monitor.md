@@ -10,7 +10,11 @@ No requirement status promotion.
   channel/direction/full CAN ID/addressing tuple. Up to 128 streams per source;
   an explicit aggregate payload byte budget prevents unbounded allocation.
   Reject normal/prefixed overlap and duplicate routes before opening instances.
-- Consume immutable `CaptureBatch` observations or individual raw observations.
+- Consume immutable `CaptureBatch` observations, individual raw observations,
+  or the application's existing permission-gated `plugin_host::capture::Delivery`.
+  The `runtime::MonitorRuntime` adapter declares read-only capture capability,
+  binds the first subscription identity and rejects replacement/counter rollback.
+  A changed cumulative consumer loss counter invalidates pending transfers.
   No copying of frame batches, no per-frame heap allocation, no TX actions,
   no hardware access, no GUI or global registry modification.
 - Retain first/current raw frame identities, generation and original timestamp.
@@ -27,6 +31,10 @@ No requirement status promotion.
   time, not hardware timestamp precision. For accurate replay/deadlines use
   individual observations with a correlated capture-relative monotonic clock.
   The owner must fence feed replacement, clock reset and generation changes.
+  The existing host checks ReceiveCapture before every callback; its owner must
+  close the runtime on revocation/stop, report upstream producer loss and drive
+  idle timeout on its worker. The callback runtime itself only receives time
+  when a batch arrives; the direct monitor API also supports explicit idle ticks.
 
 ## Traceability
 
@@ -35,10 +43,11 @@ No requirement status promotion.
 | REQ-DIAG-001 | Concurrent configured passive streams, aggregate buffer bound, actual capture batch fixture | Active live transport and conformance |
 | REQ-DIAG-004 | Original first/current provenance and typed outcomes | Desktop Trace/Inspector and bounded history binding |
 | REQ-CORE-002/003/004 | Borrowed typed capture batches, bounded allocations, explicit loss/epoch fences | Production worker integration and throughput measurement |
-| REQ-PLG-001/004 | Existing private registry; read-only monitor, no transmit capability | Live application-service subscription/permission integration and external SDK |
+| REQ-PLG-001/004 | Existing private registry and application host adapter; deny-before-grant, queue loss, revoke/close test | Production desktop/CLI host registration and external SDK |
 
 Tests: actual session batch delivery; channel/direction/ID isolation; prefixed
 streams and limits; gap, timeout, loss and close; foreign generation/source
-and stale observation/time. Existing ISO-TP tests remain intact.
+and stale observation/time; actual permission-gated host delivery with
+queue overflow, recovery, revoke and shutdown. Existing ISO-TP tests remain intact.
 No local Rust toolchain or clone access; exact-head CI is required.
 Shared STATUS/BACKLOG reconciliation follows integration.
