@@ -458,7 +458,10 @@ fn has_active_filters(trace: &Trace) -> bool {
         .any(|mode| {
             !active_filter_columns(trace.controls.get(mode), mode).is_empty()
                 || trace.controls.get(mode).signal_filter_active()
-                || !trace.controls.get(mode).groups.groups.is_empty()
+                || {
+                    let groups = &trace.controls.get(mode).groups;
+                    !groups.groups.is_empty() && !groups.is_starter()
+                }
         })
 }
 
@@ -1501,6 +1504,14 @@ impl Panels<'_> {
                 ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
                 ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
             });
+            if ui
+                .button("Analysis columns")
+                .on_hover_text("Show message name, direction and DLC with a wide data column.")
+                .clicked()
+            {
+                trace.columns = workspace_layout::TraceColumns::analysis();
+                trace.selected_preset.clear();
+            }
             if ui.button("Reset columns").clicked() {
                 trace.reset_columns();
             } else {
@@ -1577,7 +1588,7 @@ impl Panels<'_> {
         egui::ScrollArea::horizontal().show(ui, |ui| {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
             ui.horizontal(|ui| {
                 if trace.expansion.enabled {
                     // Aligns the headers with the disclosure cell of each row.
@@ -1607,7 +1618,7 @@ impl Panels<'_> {
                     let header = ui
                         .add_sized(
                             [width, 24.0],
-                            egui::Button::new(label.clone())
+                            egui::Button::new(egui::RichText::new(label.clone()).strong())
                                 .truncate()
                                 .corner_radius(0)
                                 .frame_when_inactive(false)
@@ -1802,20 +1813,21 @@ impl Panels<'_> {
             let expandable = trace.expansion.enabled;
             let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
             let total_lines = layout.total(merged.len());
+            let line_height = trace_signals::LINE_HEIGHT;
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(trace_scroll_id_salt(mode))
                 .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
-                let height = 25.0 + ui.spacing().item_spacing.y;
+                let height = line_height + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(trace_signals::live_end_offset(total_lines, height));
             }
             if let Some(frame_index) = search_scroll {
                 // Map row -> merged position -> line (child lines shift rows).
-                let height = 25.0 + ui.spacing().item_spacing.y;
+                let height = line_height + ui.spacing().item_spacing.y;
                 let line = layout.line_of(merged.position_of_frame(frame_index));
                 scroll = scroll.vertical_scroll_offset(line.saturating_sub(2) as f32 * height);
             }
-            let scroll_output = scroll.show_rows(ui, 25.0, total_lines, |ui, visible| {
+            let scroll_output = scroll.show_rows(ui, line_height, total_lines, |ui, visible| {
                 let lines = layout.visible_lines(merged.len(), visible);
                 let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
                     return;
@@ -1852,9 +1864,7 @@ impl Panels<'_> {
                                 bus.channel,
                                 bus.id.sequence,
                             ));
-                            let builder = egui::UiBuilder::new()
-                                .scope_id(row_id)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center));
+                            let builder = trace_signals::row_builder(ui, row_id);
                             ui.scope_builder(builder, |ui| {
                                 if expandable {
                                     ui.allocate_space(egui::vec2(
@@ -1880,9 +1890,7 @@ impl Panels<'_> {
                         ..view
                     };
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
-                    let builder = egui::UiBuilder::new()
-                        .scope_id(row_id)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center));
+                    let builder = trace_signals::row_builder(ui, row_id);
                     let background = ui.painter().add(egui::Shape::Noop);
                     let scope = ui.scope_builder(builder, |ui| {
                         let selected = trace.selected.as_ref().is_some_and(|row| {
@@ -1920,7 +1928,7 @@ impl Panels<'_> {
                             };
                             let response = if column == Column::Sequence {
                                 let response = ui.add_sized(
-                                    [width, 25.0],
+                                    [width, line_height],
                                     egui::Button::selectable(selected, text)
                                         .truncate()
                                         .corner_radius(0)
@@ -1954,7 +1962,7 @@ impl Panels<'_> {
                                 response
                             } else {
                                 ui.add_sized(
-                                    [width, 25.0],
+                                    [width, line_height],
                                     egui::Label::new(text)
                                         .truncate()
                                         .sense(egui::Sense::CLICK),

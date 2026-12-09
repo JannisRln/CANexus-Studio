@@ -29,4 +29,4 @@ No requirement status promoted. No local Rust toolchain or graphical session ava
 
 ## Integration
 
-Reconciled against main 9fe48fc6 (includes merged #335/#336); retain the stable status strip, incremental query refresh, startup and all other main changes. The native fixtures explicitly open the closed-by-default editors using the toolbar, including keyboard-only scenarios. Removed unused SidePane variant. Re-run exact-head CI and reconcile #334 before merging. Shared BACKLOG/STATUS changes deferred to integration.
+Reconciled against main 270b23ed (includes merged #334/#335/#336); retain the stable status strip, incremental query refresh, startup and all other main changes. The native fixtures explicitly open the closed-by-default editors using the toolbar, including keyboard-only scenarios. Removed unused SidePane variant. Retain #334's row geometry, disabled starter filter and Analysis columns action. Re-run exact-head CI before merging. Shared BACKLOG/STATUS changes deferred to integration.

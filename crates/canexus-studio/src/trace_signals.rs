@@ -35,7 +35,19 @@ pub(crate) const MAX_CHILD_LINES: usize = 64;
 /// Most signals listed by the Inspector for one frame.
 pub(crate) const MAX_INSPECTOR_SIGNALS: usize = 512;
 /// Height in points of a frame row and of a child line.
-pub(crate) const LINE_HEIGHT: f32 = 25.0;
+pub(crate) const LINE_HEIGHT: f32 = 22.0;
+
+/// Give every virtual line its own height budget. A centered horizontal
+/// scope otherwise inherits the entire remaining viewport and stretches
+/// the row, violating ScrollArea::show_rows' fixed-height contract.
+pub(crate) fn row_builder(ui: &egui::Ui, id: egui::Id) -> egui::UiBuilder {
+    let mut rect = ui.available_rect_before_wrap();
+    rect.max.y = rect.min.y + LINE_HEIGHT;
+    egui::UiBuilder::new()
+        .scope_id(id)
+        .max_rect(rect)
+        .layout(egui::Layout::left_to_right(egui::Align::Center))
+}
 /// Width in points of the disclosure cell.
 pub(crate) const DISCLOSURE_WIDTH: f32 = 22.0;
 
@@ -528,9 +540,7 @@ pub(crate) fn draw_children(
     let changed = expansion.record_count(&key, text.len());
     for index in visible {
         let id = ui.make_persistent_id(("signal-child", key, index));
-        let builder = egui::UiBuilder::new()
-            .scope_id(id)
-            .layout(egui::Layout::left_to_right(egui::Align::Center));
+        let builder = row_builder(ui, id);
         ui.scope_builder(builder, |ui| {
             ui.add_space(DISCLOSURE_WIDTH * 2.0);
             let line = text.get(index).map_or("", String::as_str);

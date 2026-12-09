@@ -353,14 +353,14 @@ pub(crate) fn draw_row(
     for &(column, _, width) in columns {
         let response = match column {
             Column::Sequence => ui.add_sized(
-                [width, 25.0],
+                [width, crate::trace_signals::LINE_HEIGHT],
                 egui::Button::selectable(selected, text("Bus".into()))
                     .truncate()
                     .corner_radius(0)
                     .frame_when_inactive(false),
             ),
             Column::Time => ui.add_sized(
-                [width, 25.0],
+                [width, crate::trace_signals::LINE_HEIGHT],
                 egui::Label::new(
                     text(match view.time_mode {
                         // Delta is defined between frame rows only.
@@ -373,13 +373,13 @@ pub(crate) fn draw_row(
                 .sense(egui::Sense::CLICK),
             ),
             Column::Channel => ui.add_sized(
-                [width, 25.0],
+                [width, crate::trace_signals::LINE_HEIGHT],
                 egui::Label::new(text(channel_text(event)))
                     .truncate()
                     .sense(egui::Sense::CLICK),
             ),
             Column::Dir => ui.add_sized(
-                [width, 25.0],
+                [width, crate::trace_signals::LINE_HEIGHT],
                 egui::Label::new(text(direction_name(event.direction).to_owned()))
                     .truncate()
                     .sense(egui::Sense::CLICK),
@@ -387,14 +387,14 @@ pub(crate) fn draw_row(
             Column::Data => {
                 described = true;
                 ui.add_sized(
-                    [width, 25.0],
+                    [width, crate::trace_signals::LINE_HEIGHT],
                     egui::Label::new(text(description.clone()))
                         .truncate()
                         .sense(egui::Sense::CLICK),
                 )
             }
             _ => ui.add_sized(
-                [width, 25.0],
+                [width, crate::trace_signals::LINE_HEIGHT],
                 egui::Label::new(text("—".into()))
                     .truncate()
                     .sense(egui::Sense::CLICK),
@@ -406,7 +406,11 @@ pub(crate) fn draw_row(
     if !described {
         // The Data column is hidden: keep the description visible.
         clicked |= ui
-            .add(egui::Label::new(text(description)).sense(egui::Sense::CLICK))
+            .add(
+                egui::Label::new(text(description))
+                    .extend()
+                    .sense(egui::Sense::CLICK),
+            )
             .clicked();
     }
     clicked
