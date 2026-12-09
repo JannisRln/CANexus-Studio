@@ -516,7 +516,9 @@ struct Panels<'a> {
     project_page: Option<&'a str>,
     maximized_panel: Option<Panel>,
     widget_chrome_action: &'a mut Option<project_pages::WidgetChromeAction>,
-    project: &'a project_ui::ProjectUi,
+    project: &'a mut project_ui::ProjectUi,
+    measurement_configuration_locked: bool,
+    measurement_devices: &'a [hardware_source::ChannelRow],
     extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
     /// Per-view freeze flags: `[primary, comparison]` (REQ-TRACE-023/054).
@@ -703,14 +705,24 @@ impl DockContent<Panel> for Panels<'_> {
                     })
                 {
                     ui.push_id(*panel, |ui| {
-                        binding.render_extra(
-                            ui,
-                            self.raw_snapshot,
-                            self.canopen_live,
-                            self.canopen_capture_active,
-                            self.project,
-                            self.plugins,
-                        )
+                        if binding.is_measurement_configuration() {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                self.project.measurement_configuration(
+                                    ui,
+                                    self.measurement_devices,
+                                    self.measurement_configuration_locked,
+                                );
+                            });
+                        } else {
+                            binding.render_extra(
+                                ui,
+                                self.raw_snapshot,
+                                self.canopen_live,
+                                self.canopen_capture_active,
+                                self.project,
+                                self.plugins,
+                            );
+                        }
                     });
                 } else {
                     ui.label("Widget instance unavailable");
@@ -3649,6 +3661,7 @@ impl App {
                                 self.signals.project_notes(),
                                 self.hardware.discovered_channels(),
                                 dirty,
+                                !self.project_first,
                             );
                         });
                         if locked {
@@ -5132,7 +5145,11 @@ impl eframe::App for App {
             extra_traces: &mut self.extra_traces,
             raw_snapshot: &raw_snapshot,
             plugins: &mut self.plugins,
-            project: &self.project,
+            project: &mut self.project,
+            measurement_configuration_locked: self.capture.is_some()
+                || self.recording.is_active()
+                || self.recording.is_offline_open(),
+            measurement_devices: self.hardware.discovered_channels(),
             project_bindings: self
                 .project_pages
                 .as_mut()
