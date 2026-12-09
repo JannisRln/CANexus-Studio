@@ -266,6 +266,8 @@ pub(crate) struct Periodic {
     slots: Option<u64>,
     signal: Option<SignalState>,
     pattern: Option<Arc<[CanFrame]>>,
+    // None for periodic jobs; Some(true) for a pending change notification.
+    change_pending: Option<bool>,
 }
 
 pub(crate) struct Sequence {
@@ -295,6 +297,7 @@ impl Runtime {
                     slots: Some(1),
                     signal: None,
                     pattern: None,
+                    change_pending: None,
                 }),
                 TxJobKind::OneShot,
             ),
@@ -314,6 +317,7 @@ impl Runtime {
                     slots: repetitions.map(u64::from),
                     signal: None,
                     pattern: None,
+                    change_pending: None,
                 }),
                 TxJobKind::Cyclic,
             ),
@@ -344,6 +348,7 @@ impl Runtime {
                         slots: repetitions.map(u64::from),
                         signal: Some(signal),
                         pattern: None,
+                        change_pending: None,
                     }),
                     TxJobKind::SignalDriven,
                 )
@@ -370,6 +375,22 @@ impl Runtime {
 
     pub(crate) fn is_generator(&self) -> bool {
         matches!(self, Self::Periodic(p) if p.pattern.is_some())
+    }
+
+    /// Converts a newly admitted literal cyclic job into an idle change job.
+    pub(crate) fn set_on_change(&mut self) {
+        if let Self::Periodic(p) = self {
+            p.change_pending = Some(false);
+            p.next_due = u64::MAX;
+        }
+    }
+
+    pub(crate) fn is_on_change(&self) -> bool {
+        matches!(self, Self::Periodic(p) if p.change_pending.is_some())
+    }
+
+    pub(crate) fn is_waiting_for_change(&self) -> bool {
+        matches!(self, Self::Periodic(p) if p.change_pending == Some(false))
     }
 
     /// Next time this job needs attention, in ns.
@@ -418,12 +439,38 @@ impl Runtime {
     pub(crate) fn update_signal(&mut self, name: &str, value: f64) -> Option<Result<(), TxError>> {
         let Self::Periodic(p) = self else { return None };
         let signal = p.signal.as_mut()?;
-        let previous = signal.values.clone();
-        if let Some(entry) = signal.values.iter_mut().find(|(n, _)| n == name) {
-            entry.1 = value;
+        let previous = if let Some(entry) = signal.values.iter_mut().find(|(n, _)| n == name) {
+            Some(std::mem::replace(&mut entry.1, value))
         } else {
             signal.values.push((name.to_owned(), value));
-        }
+            None
+        };
+        Some(match signal.encode() {
+            Ok(frame) => {
+                p.frame = frame;
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(previous) = previous {
+                    if let Some(entry) = signal.values.iter_mut().find(|(n, _)| n == name) {
+                        entry.1 = previous;
+                    }
+                } else {
+                    signal.values.pop();
+                }
+                Err(error)
+            }
+        })
+    }
+
+    /// Atomically changes the active signal set, including multiplexor changes.
+    pub(crate) fn replace_signals(
+        &mut self,
+        values: Vec<(String, f64)>,
+    ) -> Option<Result<(), TxError>> {
+        let Self::Periodic(p) = self else { return None };
+        let signal = p.signal.as_mut()?;
+        let previous = std::mem::replace(&mut signal.values, values);
         Some(match signal.encode() {
             Ok(frame) => {
                 p.frame = frame;
@@ -434,6 +481,37 @@ impl Runtime {
                 Err(error)
             }
         })
+    }
+
+    /// Changes a literal periodic or event-driven payload without changing routing.
+    pub(crate) fn update_frame(
+        &mut self,
+        frame: CanFrame,
+        now: u64,
+    ) -> Result<bool, super::scheduler::FrameUpdateError> {
+        use super::scheduler::FrameUpdateError;
+
+        let Self::Periodic(p) = self else {
+            return Err(FrameUpdateError::NotEditable);
+        };
+        if p.period == 0 || p.signal.is_some() || p.pattern.is_some() {
+            return Err(FrameUpdateError::NotEditable);
+        }
+        if p.frame.id() != frame.id()
+            || p.frame.flags() != frame.flags()
+            || p.frame.dlc() != frame.dlc()
+        {
+            return Err(FrameUpdateError::IncompatibleFrame);
+        }
+        if p.frame == frame {
+            return Ok(false);
+        }
+        p.frame = frame;
+        if p.change_pending == Some(false) {
+            p.change_pending = Some(true);
+            p.next_due = now;
+        }
+        Ok(true)
     }
 
     pub(crate) fn channels(&self) -> Vec<ChannelId> {
@@ -461,6 +539,12 @@ impl Runtime {
 impl Periodic {
     fn step(&mut self, now: u64, max_catch_up: u64) -> StepOutcome {
         let mut out = StepOutcome::default();
+        if self.change_pending == Some(true) {
+            out.frame = Some((self.channel, self.frame, self.next_due));
+            self.change_pending = Some(false);
+            self.next_due = u64::MAX;
+            return out;
+        }
         if let Some(behind) = (now - self.next_due).checked_div(self.period) {
             if behind > max_catch_up {
                 let mut skip = behind - max_catch_up;
