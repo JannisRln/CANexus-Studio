@@ -289,9 +289,10 @@ fn virtual_trace_rows_keep_constant_pitch_at_different_scroll_positions() {
             };
             let _ = context.run_ui(input, |ui| {
                 egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
                     let pitch = LINE_HEIGHT + ui.spacing().item_spacing.y;
                     let output = egui::ScrollArea::vertical()
+                        .content_margin(egui::Margin::ZERO)
                         .vertical_scroll_offset(offset_row as f32 * pitch)
                         .show_rows(ui, LINE_HEIGHT, TOTAL, |ui, visible| {
                             assert!(visible.len() > 3 && visible.len() < 100);
