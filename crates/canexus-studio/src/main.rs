@@ -1646,20 +1646,21 @@ impl Panels<'_> {
             let expandable = trace.expansion.enabled;
             let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
             let total_lines = layout.total(merged.len());
+            let line_height = trace_signals::LINE_HEIGHT;
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(trace_scroll_id_salt(mode))
                 .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
-                let height = trace_signals::LINE_HEIGHT + ui.spacing().item_spacing.y;
+                let height = line_height + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(trace_signals::live_end_offset(total_lines, height));
             }
             if let Some(frame_index) = search_scroll {
                 // Map row -> merged position -> line (child lines shift rows).
-                let height = trace_signals::LINE_HEIGHT + ui.spacing().item_spacing.y;
+                let height = line_height + ui.spacing().item_spacing.y;
                 let line = layout.line_of(merged.position_of_frame(frame_index));
                 scroll = scroll.vertical_scroll_offset(line.saturating_sub(2) as f32 * height);
             }
-            let scroll_output = scroll.show_rows(ui, trace_signals::LINE_HEIGHT, total_lines, |ui, visible| {
+            let scroll_output = scroll.show_rows(ui, line_height, total_lines, |ui, visible| {
                 let lines = layout.visible_lines(merged.len(), visible);
                 let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
                     return;
@@ -1760,7 +1761,7 @@ impl Panels<'_> {
                             };
                             let response = if column == Column::Sequence {
                                 let response = ui.add_sized(
-                                    [width, trace_signals::LINE_HEIGHT],
+                                    [width, line_height],
                                     egui::Button::selectable(selected, text)
                                         .truncate()
                                         .corner_radius(0)
@@ -1794,7 +1795,7 @@ impl Panels<'_> {
                                 response
                             } else {
                                 ui.add_sized(
-                                    [width, trace_signals::LINE_HEIGHT],
+                                    [width, line_height],
                                     egui::Label::new(text)
                                         .truncate()
                                         .sense(egui::Sense::CLICK),
