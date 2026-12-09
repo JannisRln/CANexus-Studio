@@ -116,8 +116,8 @@ pub(crate) struct SearchState {
     overflow: usize,
     current: Option<usize>,
     error: Option<&'static str>,
-    /// Frame index (in display order) to scroll into view.
-    scroll_to: Option<usize>,
+    /// Stable row key to scroll into view, never an index into mutable matches.
+    scroll_to: Option<u64>,
     signature: Option<u64>,
     /// Hash of query, mode, columns and formatting only (no rows).
     config_signature: Option<u64>,
@@ -230,14 +230,16 @@ impl SearchState {
             (Some(index), false) => (index + count - 1) % count,
         };
         self.current = Some(next);
-        self.scroll_to = Some(next);
+        self.scroll_to = self.matches.get(next).copied();
         true
     }
 
     /// Takes the pending scroll request as the frame's display index.
     pub(crate) fn take_scroll(&mut self, rows: &[TraceRow<'_>]) -> Option<usize> {
-        let index = self.scroll_to.take()?;
-        let key = *self.matches.get(index)?;
+        let key = self.scroll_to.take()?;
+        if !self.is_match(key) {
+            return None;
+        }
         rows.iter().position(|row| row.first_sequence == key)
     }
 
@@ -270,6 +272,9 @@ impl SearchState {
                     return true;
                 }
             }
+        }
+        if self.config_signature != Some(config) {
+            self.reset_position();
         }
         self.config_signature = Some(config);
         self.refreshed = Some(std::time::Instant::now());
@@ -351,6 +356,13 @@ impl SearchState {
     /// Forgets the position so the next [`Self::step`] starts at an end.
     pub(crate) fn reset_position(&mut self) {
         self.current = None;
+        self.scroll_to = None;
+    }
+
+    /// Bypasses the row-only throttle for explicit next/previous navigation.
+    /// Idle live search remains rate-limited.
+    pub(crate) fn prioritize_navigation(&mut self) {
+        self.refreshed = None;
     }
 
     fn signature_of(
@@ -369,6 +381,7 @@ impl SearchState {
         rows.len().hash(&mut hasher);
         for row in rows {
             row.first_sequence.hash(&mut hasher);
+            row.event.id.source.get().hash(&mut hasher);
             row.event.id.sequence.hash(&mut hasher);
             row.count.hash(&mut hasher);
         }
@@ -528,6 +541,59 @@ mod tests {
         state.step(true);
         assert_eq!(state.take_scroll(&rows), Some(2), "row 7 of 0..10 reversed");
         assert_eq!(state.take_scroll(&rows), None, "request is consumed");
+    }
+
+    #[test]
+    fn pending_scroll_tracks_identity_across_reordering_and_eviction() {
+        let events: Vec<_> = (0..10).map(frame).collect();
+        let mut state = open_state("02 03", SearchMode::Hex);
+        let mut rows = rows_of(&events);
+        refresh(&mut state, &rows);
+        assert!(state.step(true));
+        assert!(state.step(true));
+        rows.reverse();
+        refresh(&mut state, &rows);
+        assert!(state.is_current(1));
+        assert_eq!(state.take_scroll(&rows), Some(8));
+
+        assert!(state.step(false));
+        assert!(state.is_current(2));
+        let retained = rows_of(&events[3..]);
+        refresh(&mut state, &retained);
+        assert_eq!(state.take_scroll(&retained), None);
+    }
+
+    #[test]
+    fn changing_query_cancels_pending_navigation() {
+        let events: Vec<_> = (0..10).map(frame).collect();
+        let rows = rows_of(&events);
+        let mut state = open_state("02 03", SearchMode::Hex);
+        refresh(&mut state, &rows);
+        assert!(state.step(true));
+        state.query = "05 02".into();
+        refresh(&mut state, &rows);
+        assert_eq!(state.take_scroll(&rows), None);
+        assert!(state.step(true));
+        assert_eq!(state.take_scroll(&rows), Some(5));
+    }
+
+    #[test]
+    fn explicit_navigation_refreshes_live_rows_without_waiting_for_throttle() {
+        let events: Vec<_> = (0..10).map(frame).collect();
+        let mut state = open_state("02 03", SearchMode::Hex);
+        state.min_interval = std::time::Duration::from_secs(3600);
+        refresh(&mut state, &rows_of(&events[..5]));
+        assert!(state.step(true));
+        let rows = rows_of(&events[5..]);
+        refresh(&mut state, &rows);
+        assert!(state.is_match(0));
+
+        state.prioritize_navigation();
+        refresh(&mut state, &rows);
+        assert!(!state.is_match(0));
+        assert!(state.step(true));
+        assert!(state.is_current(5));
+        assert_eq!(state.take_scroll(&rows), Some(0));
     }
 
     #[test]
