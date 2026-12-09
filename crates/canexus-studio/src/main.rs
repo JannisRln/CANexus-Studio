@@ -225,10 +225,10 @@ impl Default for Trace {
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
-            filters_open: true,
+            filters_open: false,
             matching_rows: 0,
             columns_open: false,
-            side_tools: false,
+            side_tools: true,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
             delta_scratch: Default::default(),
@@ -1145,28 +1145,6 @@ impl Panels<'_> {
             // Last toolbar item: existing Tab paths only gain one stop here.
             trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
-            let side = toolbar_icon(
-                ui,
-                ToolbarIcon::SidePane,
-                "Side tools",
-                "Side tools — move Filters and Columns to a side pane when space permits.",
-                Some(trace.side_tools),
-                true,
-            );
-            if *panel == Panel::ComparisonTrace {
-                side.clone().accessible_name("Comparison Side tools");
-            }
-            if side.clicked() {
-                trace.side_tools = !trace.side_tools;
-                if trace.side_tools {
-                    if !trace.filters_open && !trace.columns_open {
-                        trace.filters_open = true;
-                    }
-                    if trace.filters_open {
-                        trace.columns_open = false;
-                    }
-                }
-            }
         });
     }
 
@@ -6646,7 +6624,9 @@ mod tests {
         assert_eq!(trace_side_width(primary.side_tools, 1000.0), Some(260.0));
         assert_eq!(trace_side_width(primary.side_tools, 740.0), Some(210.0));
         assert_eq!(trace_side_width(primary.side_tools, 739.0), None);
-        assert_eq!(trace_side_width(comparison.side_tools, 1000.0), None);
+        assert_eq!(trace_side_width(comparison.side_tools, 1000.0), Some(260.0));
+        assert!(!comparison.filters_open);
+        assert!(!comparison.columns_open);
         assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");
     }
 
