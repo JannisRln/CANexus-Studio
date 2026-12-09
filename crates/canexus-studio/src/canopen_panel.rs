@@ -11,7 +11,8 @@ mod live_read;
 use crate::capture::TxLink;
 use crate::send_engine::canopen::SdoStatus;
 
-use crate::canopen_description::DescriptionWorkbench;
+use crate::canopen_description::{binding::{valid_bindings, DeviceBinding}, DescriptionWorkbench};
+use std::path::PathBuf;
 use crate::canopen_network::{
     emergency_text, AuditResult, Fault, Network, OperationError, IDENTITY, POSITION,
 };
@@ -26,6 +27,9 @@ pub(crate) struct ViewPreferences {
     pub(crate) descriptions: bool,
     pub(crate) live: bool,
     pub(crate) timeout_ms: u32,
+    pub(crate) bindings: Vec<DeviceBinding>,
+    #[serde(skip)]
+    pub(crate) project_dir: Option<PathBuf>,
 }
 
 impl Default for ViewPreferences {
@@ -38,6 +42,8 @@ impl Default for ViewPreferences {
             descriptions: false,
             live: false,
             timeout_ms: 1000,
+            bindings: Vec::new(),
+            project_dir: None,
         }
     }
 }
@@ -48,6 +54,7 @@ impl ViewPreferences {
             && self.filter.chars().count() <= 128
             && !(self.descriptions && self.live)
             && (100..=10_000).contains(&self.timeout_ms)
+            && valid_bindings(&self.bindings)
     }
 }
 
@@ -130,6 +137,8 @@ impl CanopenPanel {
             descriptions: self.show_descriptions,
             live: self.show_live,
             timeout_ms: self.live_timeout_ms,
+            bindings: self.descriptions.bindings().to_vec(),
+            project_dir: self.descriptions.project_dir(),
         }
     }
 
@@ -141,6 +150,7 @@ impl CanopenPanel {
         self.show_descriptions = preferences.descriptions;
         self.show_live = preferences.live;
         self.live_timeout_ms = preferences.timeout_ms;
+        self.descriptions.restore_bindings(preferences.project_dir, preferences.bindings);
         self.reset_live_session();
     }
 
@@ -189,12 +199,19 @@ impl CanopenPanel {
         });
         if self.show_live {
             self.descriptions.poll();
+            ui.collapsing("Assigned devices", |ui| {
+                self.descriptions.show_bindings(ui);
+                if ui.button("Manage EDS/DCF assignments").clicked() {
+                    self.show_live = false;
+                    self.show_descriptions = true;
+                }
+            });
             ui.collapsing("Active SDO read / write (bench)", |ui| {
                 self.live_read.show(
                     ui,
                     tx,
                     read_status,
-                    &self.descriptions,
+                    &mut self.descriptions,
                     self.live_timeout_ms,
                 );
             });

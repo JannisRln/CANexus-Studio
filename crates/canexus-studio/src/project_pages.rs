@@ -369,7 +369,8 @@ fn read_view(
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
-            let value: CanopenPreferences = decode(config)?;
+            let mut value: CanopenPreferences = decode(config)?;
+            value.project_dir = Some(directory.to_path_buf());
             if !value.valid() { return Err("Invalid CANopen configuration".into()); }
             Ok(View::Canopen(value))
         }

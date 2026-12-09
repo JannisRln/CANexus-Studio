@@ -22,7 +22,10 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod binding;
 mod live_pdo;
+
+use binding::{DeviceBinding, MAX_BINDINGS};
 
 const SOURCE: SourceId = SourceId::new(0);
 const CHANNEL: ChannelId = ChannelId::new(0);
@@ -92,6 +95,25 @@ impl Loaded {
         {
             return Err("Opened description is not a regular file.".into());
         }
+        Self::parse_file(path, file, format, node, limits)
+    }
+
+    fn read_project(input: canexus_project::ProjectInput, node: Option<NodeId>) -> Result<Self, String> {
+        let path = input.path().to_path_buf();
+        let format = match path.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("eds") => Format::Eds,
+            Some(ext) if ext.eq_ignore_ascii_case("dcf") => Format::Dcf,
+            _ => return Err("Expected an .eds or .dcf file.".into()),
+        };
+        let limits = Limits::default();
+        let file = input.open().map_err(|error| error.to_string())?;
+        if file.metadata().map_err(|error| error.to_string())?.len() > limits.bytes as u64 {
+            return Err("Description exceeds the input byte limit.".into());
+        }
+        Self::parse_file(path, file, format, node, limits)
+    }
+
+    fn parse_file(path: PathBuf, file: File, format: Format, node: Option<NodeId>, limits: Limits) -> Result<Self, String> {
         let description = Description::read(file, format, node, limits)
             .map_err(|error| format!("Description import: {error:?}"))?;
         let diagnostics = description.validate();
@@ -138,6 +160,17 @@ impl LoadJob {
             .name("canopen-description-load".into())
             .spawn(move || {
                 let _ = sender.send(Loaded::read(path, node));
+            })
+            .map_err(|error| format!("Cannot start description worker: {error}"))?;
+        Ok(Self { receiver })
+    }
+
+    fn start_project(input: canexus_project::ProjectInput, node: Option<NodeId>) -> Result<Self, String> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("canopen-project-description-load".into())
+            .spawn(move || {
+                let _ = sender.send(Loaded::read_project(input, node));
             })
             .map_err(|error| format!("Cannot start description worker: {error}"))?;
         Ok(Self { receiver })
@@ -533,15 +566,83 @@ pub(crate) struct DescriptionWorkbench {
     pdo: PdoEditor,
     show_pdo: bool,
     live_pdo: live_pdo::View,
+    bindings: Vec<DeviceBinding>,
+    project_dir: Option<PathBuf>,
+    binding_channel: u32,
+    pending_binding: Option<DeviceBinding>,
+    loaded_binding: Option<DeviceBinding>,
 }
 
 impl DescriptionWorkbench {
+    pub(crate) fn bindings(&self) -> &[DeviceBinding] {
+        &self.bindings
+    }
+
+    pub(crate) fn project_dir(&self) -> Option<PathBuf> {
+        self.project_dir.clone()
+    }
+
+    pub(crate) fn restore_bindings(&mut self, project_dir: Option<PathBuf>, bindings: Vec<DeviceBinding>) {
+        if self.project_dir == project_dir && self.bindings == bindings {
+            return;
+        }
+        *self = Self {
+            project_dir,
+            bindings,
+            ..Self::default()
+        };
+    }
+
+    fn start_binding(&mut self, binding: DeviceBinding) {
+        if self.job.is_some() {
+            return;
+        }
+        self.live_pdo.invalidate();
+        self.error = None;
+        self.loaded_binding = None;
+        let result = (|| {
+            if !binding.valid() {
+                return Err("Enter a portable EDS/DCF path and explicit Node ID.".into());
+            }
+            if self.bindings.len() >= MAX_BINDINGS
+                && !self.bindings.iter().any(|entry| (entry.channel, entry.node) == (binding.channel, binding.node))
+            {
+                return Err("At most 16 device bindings per Network Explorer.".into());
+            }
+            let root = self.project_dir.as_ref().ok_or("Open a project first")?;
+            let instance = canexus_project::ProjectInstance::new(&root.join("canexus.toml"))
+                .map_err(|error| error.to_string())?;
+            let input = instance.input(&binding.path).map_err(|error| format!("{error:?}"))?;
+            LoadJob::start_project(input, NodeId::new(binding.node))
+        })();
+        match result {
+            Ok(job) => {
+                self.job = Some(job);
+                self.pending_binding = Some(binding);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     fn start(&mut self) {
         if self.job.is_some() {
             return;
         }
         self.error = None;
+        self.loaded_binding = None;
         self.live_pdo.invalidate();
+        if self.project_dir.is_some() {
+            let Some(node) = selected_node(&self.node).ok().flatten() else {
+                self.error = Some("Project bindings require an explicit Node ID.".into());
+                return;
+            };
+            self.start_binding(DeviceBinding {
+                channel: self.binding_channel,
+                node: node.get(),
+                path: self.path.trim().to_owned(),
+            });
+            return;
+        }
         let result = if self.path.len() > MAX_PATH || self.path.trim().is_empty() {
             Err("Enter a description path (maximum 4096 bytes).".into())
         } else {
@@ -559,8 +660,15 @@ impl DescriptionWorkbench {
             return;
         };
         self.job = None;
+        let binding = self.pending_binding.take();
         match result {
             Ok(loaded) => {
+                if let Some(binding) = binding.filter(|_| loaded.errors == 0) {
+                    self.bindings.retain(|entry| (entry.channel, entry.node) != (binding.channel, binding.node));
+                    self.bindings.push(binding.clone());
+                    self.bindings.sort_by_key(|entry| (entry.channel, entry.node));
+                    self.loaded_binding = Some(binding);
+                }
                 self.matching = loaded.filter(&self.filter);
                 self.loaded = Some(loaded);
                 self.selected = None;
@@ -597,6 +705,44 @@ impl DescriptionWorkbench {
         self.live_pdo.show(ui, loaded, snapshot, active);
     }
 
+    pub(crate) fn selected_route(&self) -> Option<(u32, u8)> {
+        self.loaded_binding.as_ref().map(|binding| (binding.channel, binding.node))
+    }
+
+    fn check_endpoint(&self, channel: ChannelId, node: NodeId) -> Result<(), String> {
+        if self.project_dir.is_some() && self.selected_route() != Some((channel.get(), node.get())) {
+            return Err("Load the EDS/DCF assigned to this exact logical channel and Node ID.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn object_summary(&self) -> Option<String> {
+        let loaded = self.loaded.as_ref()?;
+        let object = loaded.description.object(self.selected?)?;
+        Some(format!("{} · {} · {:?} · type 0x{:04X}", address_text(object.address), object.name, object.access, object.type_code))
+    }
+
+    pub(crate) fn show_object_picker(&mut self, ui: &mut egui::Ui) {
+        let Some(loaded) = &self.loaded else {
+            ui.label("Import or load an assigned device description first.");
+            return;
+        };
+        let label = ui.label("Find object");
+        if ui.add(egui::TextEdit::singleline(&mut self.filter).char_limit(MAX_FILTER)).labelled_by(label.id).changed() {
+            self.matching = loaded.filter(&self.filter);
+        }
+        egui::ScrollArea::vertical().id_salt("live-sdo-object-picker").max_height(150.0).show_rows(ui, 22.0, self.matching.len(), |ui, rows| {
+            for &address in &self.matching[rows] {
+                if let Some(object) = loaded.description.object(address) {
+                    let name: String = object.name.chars().take(100).collect();
+                    if ui.selectable_label(self.selected == Some(address), format!("{} · {name} · {:?}", address_text(address), object.access)).clicked() {
+                        self.selected = Some(address);
+                    }
+                }
+            }
+        });
+    }
+
     /// Snapshot a readable selected object; metadata is not TX permission.
     pub(crate) fn selected_read_plan(
         &self,
@@ -612,6 +758,7 @@ impl DescriptionWorkbench {
         if loaded.errors != 0 {
             return Err("Resolve description validation errors before a typed read".into());
         }
+        self.check_endpoint(endpoint.channel, endpoint.node)?;
         let address = self
             .selected
             .ok_or("Select an Object Dictionary entry first")?;
@@ -639,6 +786,7 @@ impl DescriptionWorkbench {
         if loaded.errors != 0 {
             return Err("Resolve description validation errors before a typed write".into());
         }
+        self.check_endpoint(endpoint.channel, endpoint.node)?;
         let address = self
             .selected
             .ok_or("Select an Object Dictionary entry first")?;
@@ -651,12 +799,58 @@ impl DescriptionWorkbench {
         .map_err(|error| format!("Selected object: {error:?}"))
     }
 
+    pub(crate) fn show_bindings(&mut self, ui: &mut egui::Ui) {
+        if self.project_dir.is_none() {
+            return;
+        }
+        ui.strong("Project device assignments");
+        let mut load = None;
+        let mut remove = None;
+        egui::Grid::new("canopen-device-bindings").striped(true).show(ui, |ui| {
+            for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
+                ui.strong(heading);
+            }
+            ui.end_row();
+            for binding in &self.bindings {
+                ui.label(format!("CAN {}", binding.channel + 1));
+                ui.label(binding.node.to_string());
+                ui.label(&binding.path);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.job.is_none(), egui::Button::new("Load")).clicked() {
+                        load = Some(binding.clone());
+                    }
+                    if ui.add_enabled(self.job.is_none(), egui::Button::new("Remove")).clicked() {
+                        remove = Some(binding.clone());
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if let Some(binding) = remove {
+            self.bindings.retain(|entry| entry != &binding);
+            if self.loaded_binding.as_ref() == Some(&binding) {
+                self.loaded_binding = None;
+                self.loaded = None;
+                self.selected = None;
+                self.live_pdo.invalidate();
+            }
+        }
+        if let Some(binding) = load {
+            self.path.clone_from(&binding.path);
+            self.node = binding.node.to_string();
+            self.binding_channel = binding.channel;
+            self.start_binding(binding);
+        }
+        ui.label("Assignments are stored in the project's Network Explorer widget when you save the workspace.");
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
         ui.heading("CANopen device descriptions");
+        self.show_bindings(ui);
         ui.label("Read-only manual import. A description is not evidence of a connected device.");
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label("EDS/DCF file");
+            let label = ui.label(if self.project_dir.is_some() { "Project-relative EDS/DCF" } else { "Absolute EDS/DCF file" });
             ui.add_enabled(
                 self.job.is_none(),
                 egui::TextEdit::singleline(&mut self.path)
@@ -664,7 +858,11 @@ impl DescriptionWorkbench {
                     .char_limit(MAX_PATH),
             )
             .labelled_by(label.id);
-            let label = ui.label("Node ID (optional for DCF)");
+            if self.project_dir.is_some() {
+                let label = ui.label("Logical channel (zero-based)");
+                ui.add_enabled(self.job.is_none(), egui::DragValue::new(&mut self.binding_channel).range(0..=255)).labelled_by(label.id);
+            }
+            let label = ui.label(if self.project_dir.is_some() { "Node ID" } else { "Node ID (optional for DCF)" });
             ui.add_enabled(
                 self.job.is_none(),
                 egui::TextEdit::singleline(&mut self.node)
@@ -673,7 +871,7 @@ impl DescriptionWorkbench {
             )
             .labelled_by(label.id);
             if ui
-                .add_enabled(self.job.is_none(), egui::Button::new("Import description"))
+                .add_enabled(self.job.is_none(), egui::Button::new(if self.project_dir.is_some() { "Assign and load" } else { "Import description" }))
                 .clicked()
             {
                 self.start();
