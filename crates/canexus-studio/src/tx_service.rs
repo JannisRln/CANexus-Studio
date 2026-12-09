@@ -1046,7 +1046,9 @@ pub(crate) mod tests {
     use std::{path::PathBuf, sync::atomic::AtomicUsize};
 
     use canexus_core::{
-        app_service::{ApprovalInfo, PhysicalStartError, PhysicalStartRequest, PhysicalStarter, Reply},
+        app_service::{
+            ApprovalInfo, PhysicalStartError, PhysicalStartRequest, PhysicalStarter, Reply,
+        },
         can::{CanFrameFlags, CanId},
         event::ChannelId,
         ingest::{BatchBudget, IngestConfig},
