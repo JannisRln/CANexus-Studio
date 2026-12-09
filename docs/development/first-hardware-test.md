@@ -258,14 +258,17 @@ decide the match, exactly as for the Trace Name column).
   value-table text. Multiplexed messages show only the active signals. A
   payload shorter than a signal needs marks that signal "unavailable"; a frame
   without a DBC match says so.
-- Columns > "Expandable signal rows" (per view, off by default) adds a
-  disclosure triangle to frames that have a DBC message. Expanding inserts
-  fixed-height child lines; only visible expanded frames are decoded. At most
+- A new Trace shows a disclosure triangle directly on every frame that has a
+  matching DBC message, without opening Columns or changing a setting. Rows
+  start collapsed. Expanding inserts fixed-height child lines; only visible
+  expanded frames are decoded. At most
   64 frames stay expanded per view (the oldest collapses) and a new capture or
   source switch collapses all of them. Frames with more than 64 active signals
   show "+N more signals" (the Inspector lists up to 512).
-- With the option off the Trace rows, Tab order and accessibility tree are
-  unchanged.
+- Verify a frame without a DBC match has no interactive disclosure, and that
+  bus-event cells and headers align. Expand and collapse by pointer and
+  keyboard in both Trace modes; two Trace instances must retain independent
+  expansion. Check Jump to Live, live updates and replay without the Inspector.
 
 ## 3. What to record when something fails
 
