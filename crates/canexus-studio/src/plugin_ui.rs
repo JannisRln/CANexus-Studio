@@ -340,9 +340,9 @@ impl ActivePanel {
                 let previous = self.snapshot.as_ref();
                 self.dock_replies.retain(|id, _| {
                     let before = previous.and_then(|old| {
-                        old.views.iter().find(|view| view.saved.id() == id)
+                        old.views.iter().find(|view| view.saved.id() == id.as_str())
                     });
-                    let after = snapshot.views.iter().find(|view| view.saved.id() == id);
+                    let after = snapshot.views.iter().find(|view| view.saved.id() == id.as_str());
                     matches!(
                         (before.map(|view| view.status), after.map(|view| view.status)),
                         (Some(Status::Bound(a)), Some(Status::Bound(b))) if a == b
@@ -449,10 +449,11 @@ impl ActivePanel {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        if !snapshot
-            .views
-            .iter()
-            .any(|view| view.saved.id().starts_with("dock-"))
+        if self.dock_errors.is_empty()
+            && !snapshot
+                .views
+                .iter()
+                .any(|view| view.saved.id().starts_with("dock-"))
         {
             return;
         }
@@ -1437,6 +1438,7 @@ mod tests {
         wait(&mut manager, &ctx);
         assert!(manager.active["example.echo"].message.is_none());
         assert!(manager.active["example.echo"].dock_errors.contains_key(&second));
+        assert!(manager.active["example.other"].dock_errors.is_empty());
         manager.active.get_mut("example.echo").unwrap().submit(
             Operation::Invoke {
                 token: restored,
