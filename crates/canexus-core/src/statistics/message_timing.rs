@@ -182,10 +182,7 @@ fn delta_ns(now: EventTimestamp, earlier: EventTimestamp) -> Option<f64> {
     if ticks < 0 {
         return None;
     }
-    Some(
-        ticks as f64 * now.resolution.numerator_ns() as f64
-            / now.resolution.denominator() as f64,
-    )
+    Some(ticks as f64 * now.resolution.numerator_ns() as f64 / now.resolution.denominator() as f64)
 }
 
 /// Fixed-size message monitor for one analysis consumer.
@@ -389,13 +386,8 @@ mod tests {
         )
         .unwrap();
         assert!(!monitor.observe(&other));
-        other.value = CanFrame::new(
-            CanId::standard(0x123).unwrap(),
-            CanFrameFlags::FD,
-            0,
-            &[],
-        )
-        .unwrap();
+        other.value =
+            CanFrame::new(CanId::standard(0x123).unwrap(), CanFrameFlags::FD, 0, &[]).unwrap();
         assert!(!monitor.observe(&other));
         assert_eq!(monitor.rows()[0].observations, 0);
     }
