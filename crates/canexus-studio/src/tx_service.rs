@@ -2283,11 +2283,17 @@ pub(crate) mod tests {
         let mut unconfirmed = request;
         unconfirmed.broadcast_confirmed = false;
         assert!(rig.gate.begin_nmt(&mut rig.service, unconfirmed).is_err());
-        assert!(rig.service.verify_approval(client, rig.session, permission).is_err());
+        assert!(rig
+            .service
+            .verify_approval(client, rig.session, permission)
+            .is_err());
         rig.gate.begin_nmt(&mut rig.service, request).unwrap();
         rig.engine.begin_nmt(request, SOURCE, Duration::ZERO);
         assert!(rig.engine.nmt_status().busy());
-        assert!(rig.gate.begin_canopen(&mut rig.service, physical_sdo_request(false)).is_err());
+        assert!(rig
+            .gate
+            .begin_canopen(&mut rig.service, physical_sdo_request(false))
+            .is_err());
         let frames = rig.engine.step(Duration::ZERO, 1);
         assert_eq!(frames.len(), 1);
         rig.service.revoke(client, scope, permission);
@@ -2295,18 +2301,26 @@ pub(crate) mod tests {
         assert!(!rig.engine.may_dispatch(frames[0].request));
         assert!(matches!(rig.engine.nmt_status().phase, Phase::Failed(_)));
         assert!(rig.gate.nmt.is_none());
-        assert!(rig.service.verify_approval(client, rig.session, permission).is_err());
+        assert!(rig
+            .service
+            .verify_approval(client, rig.session, permission)
+            .is_err());
 
         // A new explicit action may proceed only with a fresh grant.
         rig.gate.begin_nmt(&mut rig.service, request).unwrap();
-        rig.engine.begin_nmt(request, SOURCE, Duration::from_millis(1));
+        rig.engine
+            .begin_nmt(request, SOURCE, Duration::from_millis(1));
         let frames = rig.engine.step(Duration::from_millis(1), 1);
         assert_eq!(frames.len(), 1);
-        rig.engine.confirm_host(frames[0].request, Duration::from_millis(2));
+        rig.engine
+            .confirm_host(frames[0].request, Duration::from_millis(2));
         rig.gate.finish_nmt(&mut rig.service, &mut rig.engine);
         assert_eq!(rig.engine.nmt_status().phase, Phase::DriverAccepted);
         assert!(rig.gate.nmt.is_none());
-        assert!(rig.service.verify_approval(client, rig.session, permission).is_err());
+        assert!(rig
+            .service
+            .verify_approval(client, rig.session, permission)
+            .is_err());
     }
 
     #[test]

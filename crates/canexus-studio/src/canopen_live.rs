@@ -148,7 +148,10 @@ impl Snapshot {
                 .iter()
                 .find(|row| row.node == node)
                 .is_some_and(|row| {
-                    matches!(presence(self, channel, row, timeout), Presence::Fresh { .. })
+                    matches!(
+                        presence(self, channel, row, timeout),
+                        Presence::Fresh { .. }
+                    )
                 }),
         }
     }

@@ -202,9 +202,8 @@ impl CanopenPanel {
                 })
         });
         let timeout = Duration::from_millis(u64::from(self.live_timeout_ms));
-        let destination_ready = selection.is_some_and(|(channel, target)| {
-            live.nmt_destination_ready(channel, target, timeout)
-        });
+        let destination_ready = selection
+            .is_some_and(|(channel, target)| live.nmt_destination_ready(channel, target, timeout));
         let busy = self.pending_nmt.is_some() || self.nmt_status.busy() || read_status.busy();
         let permitted = physical_ready && destination_ready && !busy;
         let reason = if busy {
@@ -217,7 +216,8 @@ impl CanopenPanel {
             "Require a healthy channel and fresh selected-node heartbeat"
         };
         if let Some((target, command)) =
-            self.live_nmt.show(ui, self.live_selection, active, permitted, reason)
+            self.live_nmt
+                .show(ui, self.live_selection, active, permitted, reason)
         {
             if let (Some(link), Some((channel, _))) = (tx, selection) {
                 self.nmt_serial = self.nmt_serial.wrapping_add(1);

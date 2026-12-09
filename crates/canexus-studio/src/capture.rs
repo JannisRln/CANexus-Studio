@@ -2400,7 +2400,9 @@ fn run(
                 }) && hw.relay_loss() == 0
             });
             if !healthy || capture_runtime.upstream_loss(&receiver) != 0 {
-                runtime.engine.cancel_nmt("NMT channel health or capture evidence lost");
+                runtime
+                    .engine
+                    .cancel_nmt("NMT channel health or capture evidence lost");
             }
         }
         // Execute due transmit requests on the virtual adapter and loop them
@@ -2574,7 +2576,9 @@ fn run(
                                 hw.relay_loss() == 0
                                     && hw.channels.iter().any(|channel| {
                                         channel.request.desktop_channel == nmt.channel.get()
-                                            && crate::send_engine::nmt::healthy(&channel.worker.health())
+                                            && crate::send_engine::nmt::healthy(
+                                                &channel.worker.health(),
+                                            )
                                     })
                             })
                             && canopen.nmt_ready(*nmt, clock.elapsed())
@@ -2615,7 +2619,9 @@ fn run(
     capture_runtime
         .gate
         .finish_canopen(&mut capture_runtime.service.lock(), &mut runtime.engine);
-    runtime.engine.cancel_nmt("Capture stopped before NMT confirmation");
+    runtime
+        .engine
+        .cancel_nmt("Capture stopped before NMT confirmation");
     capture_runtime
         .gate
         .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);

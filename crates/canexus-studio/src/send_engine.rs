@@ -705,7 +705,10 @@ impl TxEngine {
             self.refuse_nmt(request, &reason);
             return;
         }
-        if let Err(reason) = self.nmt.begin(request, source, &mut self.scheduler, self.now) {
+        if let Err(reason) = self
+            .nmt
+            .begin(request, source, &mut self.scheduler, self.now)
+        {
             self.refuse_nmt(request, &reason);
         }
         self.collect_events();
