@@ -248,9 +248,10 @@ impl NativeTxDefinition {
                 return Err(NativeTxError::UnsupportedCondition);
             }
         }
-        if self.deadline.is_some_and(|deadline| {
-            deadline <= now || deadline.as_nanos() > u128::from(u64::MAX)
-        }) {
+        if self
+            .deadline
+            .is_some_and(|deadline| deadline <= now || deadline.as_nanos() > u128::from(u64::MAX))
+        {
             return Err(NativeTxError::InvalidDeadline);
         }
         Ok(())
