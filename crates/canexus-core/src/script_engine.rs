@@ -461,11 +461,7 @@ impl ScriptEngine {
                         .bridge
                         .as_ref()
                         .ok_or(ScriptError::InvalidPreparation)?
-                        .stage_prepared(
-                            request.revision,
-                            request.access,
-                            Arc::clone(&activation),
-                        )
+                        .stage_prepared(request.revision, request.access, Arc::clone(&activation))
                 })();
                 stage.map_err(|error| (id, error))?;
             }
@@ -495,7 +491,11 @@ impl ScriptEngine {
         // Every subscription exists before any worker can observe activation.
         activation.store(true, Ordering::Release);
         for id in ids {
-            if let Some(bridge) = self.sessions.get(&id).and_then(|worker| worker.bridge.as_ref()) {
+            if let Some(bridge) = self
+                .sessions
+                .get(&id)
+                .and_then(|worker| worker.bridge.as_ref())
+            {
                 bridge.wake_activation();
             }
         }
@@ -2163,7 +2163,10 @@ def start():
                     fixture.0.join("received1").exists() && fixture.0.join("received2").exists()
                 });
             }
-            assert!(scripts.stop_all().into_iter().all(|(_, result)| result.is_ok()));
+            assert!(scripts
+                .stop_all()
+                .into_iter()
+                .all(|(_, result)| result.is_ok()));
             // The project-wide script service must not stop acquisition.
             assert!(application.lock().unwrap().capture(session).is_some());
             application.lock().unwrap().stop_capture(session).unwrap();
