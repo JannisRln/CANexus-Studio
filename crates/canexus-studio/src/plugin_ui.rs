@@ -1087,10 +1087,12 @@ mod tests {
         wait(&mut manager, &ctx);
         assert_eq!(manager.dock_replies[&first].1, "3");
         assert!(!manager.dock_replies.contains_key(&second));
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             manager.render_docked(ui, "widget-a", &binding);
             manager.render_docked(ui, "widget-b", &binding);
         });
+        // Headless renderer test: no GPU consumes the font atlas upload.
+        output.textures_delta.clear();
         assert_eq!(token_for(&manager, &first), first_token);
         assert_eq!(token_for(&manager, &second), second_token);
 
