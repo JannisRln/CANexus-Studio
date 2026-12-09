@@ -89,8 +89,8 @@ impl DbcSignal {
     }
 }
 
-fn multiplexor_value(signal: &DbcSignal, frame: &CanFrame) -> Result<Option<u64>, DbcDecodeError> {
-    Ok(match signal.layout.decode(frame)? {
+fn multiplexor_value(signal: &DbcSignal, data: &[u8]) -> Result<Option<u64>, DbcDecodeError> {
+    Ok(match signal.layout.decode_payload(data)? {
         DbcRawValue::Unsigned(value) => Some(value),
         DbcRawValue::Signed(value) => u64::try_from(value).ok(),
     })
@@ -142,25 +142,31 @@ impl DbcMessage {
         if frame.flags().remote {
             return Err(DbcDecodeError::RemoteFrame);
         }
+        Ok(self.decode_payload_signals(frame.data()))
+    }
+
+    /// Decodes logical message bytes without inventing a CAN frame or DLC.
+    /// Existing DBC layout limits still apply (at most 64 addressable bytes).
+    pub fn decode_payload_signals(&self, data: &[u8]) -> Vec<DbcSignalOutcome<'_>> {
         let mut values: Vec<Option<Result<Option<u64>, DbcDecodeError>>> =
             vec![None; self.signals.len()];
         let mut outcomes = Vec::new();
         for (index, signal) in self.signals.iter().enumerate() {
-            let result = match self.is_active(index, frame, &mut values) {
+            let result = match self.is_active(index, data, &mut values) {
                 Ok(false) => continue,
-                Ok(true) => Self::decode_one(signal, frame),
+                Ok(true) => Self::decode_one(signal, data),
                 Err(error) => Err(error),
             };
             outcomes.push(DbcSignalOutcome { signal, result });
         }
-        Ok(outcomes)
+        outcomes
     }
 
     fn decode_one<'a>(
         signal: &'a DbcSignal,
-        frame: &CanFrame,
+        data: &[u8],
     ) -> Result<DbcDecodedValue<'a>, DbcDecodeError> {
-        let raw = signal.layout.decode_signal(frame)?;
+        let raw = signal.layout.decode_signal_payload(data)?;
         let physical = match raw {
             DbcSignalRaw::Integer(raw) => signal.conversion.convert(raw)?.physical,
             DbcSignalRaw::Float(value) => {
@@ -181,7 +187,7 @@ impl DbcMessage {
     fn is_active(
         &self,
         index: usize,
-        frame: &CanFrame,
+        data: &[u8],
         values: &mut [Option<Result<Option<u64>, DbcDecodeError>>],
     ) -> Result<bool, DbcDecodeError> {
         let mut current = index;
@@ -194,7 +200,7 @@ impl DbcMessage {
             let value = match values[parent] {
                 Some(value) => value,
                 None => {
-                    let value = multiplexor_value(&self.signals[parent], frame);
+                    let value = multiplexor_value(&self.signals[parent], data);
                     values[parent] = Some(value);
                     value
                 }

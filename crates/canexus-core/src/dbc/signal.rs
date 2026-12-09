@@ -283,7 +283,18 @@ impl DbcSignalLayout {
         if self.value_type != DbcValueType::Integer {
             return Err(DbcDecodeError::NotInteger);
         }
-        let raw = self.extract_bits(frame)?;
+        if frame.flags().remote {
+            return Err(DbcDecodeError::RemoteFrame);
+        }
+        self.decode_payload(frame.data())
+    }
+
+    /// Extracts an integer from a logical message payload, without a CAN frame.
+    pub fn decode_payload(self, data: &[u8]) -> Result<DbcRawValue, DbcDecodeError> {
+        if self.value_type != DbcValueType::Integer {
+            return Err(DbcDecodeError::NotInteger);
+        }
+        let raw = self.extract_bits(data)?;
         Ok(match self.signedness {
             DbcSignedness::Unsigned => DbcRawValue::Unsigned(raw),
             DbcSignedness::Signed => {
@@ -297,10 +308,18 @@ impl DbcSignalLayout {
     ///
     /// A NaN or infinite float is reported as [`DbcDecodeError::NonFiniteResult`].
     pub fn decode_signal(self, frame: &CanFrame) -> Result<DbcSignalRaw, DbcDecodeError> {
+        if frame.flags().remote {
+            return Err(DbcDecodeError::RemoteFrame);
+        }
+        self.decode_signal_payload(frame.data())
+    }
+
+    /// Extracts a typed signal from a logical message payload.
+    pub fn decode_signal_payload(self, data: &[u8]) -> Result<DbcSignalRaw, DbcDecodeError> {
         match self.value_type {
-            DbcValueType::Integer => self.decode(frame).map(DbcSignalRaw::Integer),
+            DbcValueType::Integer => self.decode_payload(data).map(DbcSignalRaw::Integer),
             DbcValueType::Float32 => {
-                let bits = self.extract_bits(frame)?;
+                let bits = self.extract_bits(data)?;
                 let value = f64::from(f32::from_bits(bits as u32));
                 if value.is_finite() {
                     Ok(DbcSignalRaw::Float(value))
@@ -309,7 +328,7 @@ impl DbcSignalLayout {
                 }
             }
             DbcValueType::Float64 => {
-                let value = f64::from_bits(self.extract_bits(frame)?);
+                let value = f64::from_bits(self.extract_bits(data)?);
                 if value.is_finite() {
                     Ok(DbcSignalRaw::Float(value))
                 } else {
@@ -319,18 +338,14 @@ impl DbcSignalLayout {
         }
     }
 
-    fn extract_bits(self, frame: &CanFrame) -> Result<u64, DbcDecodeError> {
-        if frame.flags().remote {
-            return Err(DbcDecodeError::RemoteFrame);
-        }
-        if frame.data_len() < self.required_bytes {
+    fn extract_bits(self, data: &[u8]) -> Result<u64, DbcDecodeError> {
+        if data.len() < usize::from(self.required_bytes) {
             return Err(DbcDecodeError::TruncatedPayload {
                 required: self.required_bytes,
-                actual: frame.data_len(),
+                actual: data.len() as u8,
             });
         }
 
-        let data = frame.data();
         let mut raw = 0u64;
         for offset in 0..u16::from(self.bit_length) {
             let position = self.first_bit + offset;
