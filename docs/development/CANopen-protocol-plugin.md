@@ -103,3 +103,10 @@ network selection and toolbar are visible but dispatch disabled pending a
 capture-owned physical NMT implementation; independent passive monitor widgets
 remain read-only. Add selection regression and repair malformed binding source
 reported by CI. Do not mark requirements complete before verification.
+
+NMT controls additionally require the host's running measurement flag. Stop or
+stopping state disables the complete command toolbar and cancels pending
+broadcast confirmation even with a valid selection and previously granted
+permission. The simulation also releases the stale service binding while
+stopped. Changing explorer tabs cancels pending NMT confirmation. A regression
+test covers stopped measurement, restart, permission loss and missing target.

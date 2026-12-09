@@ -183,6 +183,13 @@ impl CanopenPanel {
         tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
+        // Stopping a measurement invalidates pending NMT actions even while
+        // another explorer tab is visible.
+        if !active {
+            self.virtual_nmt.cancel();
+            self.live_nmt.cancel();
+        }
+        let previous_tab = (self.show_descriptions, self.show_live);
         ui.heading("CANopen");
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -207,6 +214,10 @@ impl CanopenPanel {
                 self.show_live = true;
             }
         });
+        if previous_tab != (self.show_descriptions, self.show_live) {
+            self.virtual_nmt.cancel();
+            self.live_nmt.cancel();
+        }
         if self.show_live {
             if self.live_selection.channel.is_some_and(|selected| {
                 !live.pdo_channels().any(|(channel, _)| channel == selected)
@@ -216,6 +227,7 @@ impl CanopenPanel {
             let _ = self.live_nmt.show(
                 ui,
                 self.live_selection,
+                active,
                 false,
                 "Physical NMT dispatch not yet available",
             );
@@ -266,6 +278,7 @@ impl CanopenPanel {
             );
             return;
         };
+        let service = service.filter(|_| active);
         network.retain_service(service);
         let available =
             service.is_some_and(|live| live.is_alive() && live.virtual_endpoint.is_some());
@@ -292,6 +305,7 @@ impl CanopenPanel {
         if let Some((target, command)) = self.virtual_nmt.show(
             ui,
             self.virtual_selection,
+            active,
             available && network.authorized() && reachable,
             if !available {
                 "Start a virtual capture"

@@ -67,18 +67,29 @@ const COMMANDS: [(NmtCommand, &str, &str); 5] = [
 ];
 
 impl Toolbar {
+    pub(super) fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    fn reconcile(&mut self, selection: Selection, measuring: bool, permitted: bool) -> bool {
+        let enabled = measuring && permitted && selection.target().is_some();
+        if !enabled || self.pending.is_some_and(|(target, _)| target != selection) {
+            self.cancel();
+        }
+        enabled
+    }
+
     /// Return a user-confirmed exact destination and command. Broadcast
     /// confirmation is tied to both selection and command, never persisted.
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
         selection: Selection,
-        enabled: bool,
+        measuring: bool,
+        permitted: bool,
         reason: &str,
     ) -> Option<(NmtTarget, NmtCommand)> {
-        if !enabled || self.pending.is_some_and(|(target, _)| target != selection) {
-            self.pending = None;
-        }
+        let enabled = self.reconcile(selection, measuring, permitted);
         let target = selection.target().map(|(_, target)| target);
         let mut requested = None;
         ui.horizontal_wrapped(|ui| {
@@ -104,7 +115,9 @@ impl Toolbar {
         ui.horizontal_wrapped(|ui| {
             ui.strong("Target:");
             ui.label(selection.label());
-            if !enabled {
+            if !measuring {
+                ui.label("Measurement stopped — start a measurement to send NMT");
+            } else if !enabled {
                 ui.label(reason);
             }
         });
@@ -190,6 +203,23 @@ fn paint_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_measurement_cancels_broadcast_even_with_a_valid_selection_and_grant() {
+        let mut selection = Selection::default();
+        selection.select_channel(ChannelId::new(0));
+        let mut toolbar = Toolbar {
+            pending: Some((selection, NmtCommand::Start)),
+        };
+        assert!(toolbar.reconcile(selection, true, true));
+        assert!(toolbar.pending.is_some());
+        assert!(!toolbar.reconcile(selection, false, true));
+        assert!(toolbar.pending.is_none());
+        assert!(toolbar.reconcile(selection, true, true));
+        assert!(toolbar.pending.is_none());
+        assert!(!toolbar.reconcile(selection, true, false));
+        assert!(!toolbar.reconcile(Selection::default(), true, true));
+    }
 
     #[test]
     fn exact_channel_and_node_selection_never_broadcasts_without_a_channel() {
