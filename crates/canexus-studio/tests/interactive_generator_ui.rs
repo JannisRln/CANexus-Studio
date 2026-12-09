@@ -6,7 +6,7 @@ mod design_system;
 pub mod interactive_generator_ui;
 
 use eframe::egui;
-use interactive_generator_ui::{Channel, Draft, GeneratorUi, Message, Status};
+use interactive_generator_ui::{Channel, Draft, GeneratorUi, Message, Status, View};
 
 #[test]
 fn narrow_and_wide_docks_render_without_implicit_transmission() {
@@ -45,12 +45,26 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
                         ..Default::default()
                     };
                     let _ = context.run_ui(input, |ui| {
-                        assert!(first
-                            .show(ui, "first", &rows, &channels, &[], &[], |_, _| None)
-                            .is_empty());
-                        assert!(second
-                            .show(ui, "second", &rows, &channels, &[], &[], |_, _| None)
-                            .is_empty());
+                        ui.columns(2, |columns| {
+                            for (column, (key, state)) in columns.iter_mut().zip([
+                                ("first", &mut first),
+                                ("second", &mut second),
+                            ]) {
+                                assert!(state
+                                    .show(
+                                        column,
+                                        View {
+                                            widget_key: key,
+                                            rows: &rows,
+                                            channels: &channels,
+                                            groups: &[],
+                                            dbc: &[],
+                                        },
+                                        |_, _, _| None,
+                                    )
+                                    .is_empty());
+                            }
+                        });
                     });
                 }
             }
