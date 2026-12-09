@@ -604,6 +604,7 @@ impl ProjectUi {
     /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
         self.recent.poll();
+        self.folder_picker.poll();
         self.poll_workspace_save();
         self.poll_channel_save();
         self.poll_navigation_save();
@@ -792,7 +793,7 @@ impl ProjectUi {
                         open = true;
                     }
                     if ui.button("Browse folders…").clicked() {
-                        self.folder_picker.open("");
+                        self.folder_picker.open(&self.path_text);
                     }
                     if ui
                         .add_enabled(can_open, egui::Button::new("Open project"))
@@ -817,14 +818,17 @@ impl ProjectUi {
                 } else if self.recent.entries.is_empty() {
                     ui.label("No recent projects yet.");
                 }
-                egui::ScrollArea::vertical().id_salt("recent-projects").max_height(240.0).show(ui, |ui| {
-                    for entry in &self.recent.entries {
-                        if ui.button(&entry.name).on_hover_text(&entry.path).clicked() {
-                            recent = Some(entry.path.clone());
+                egui::ScrollArea::vertical()
+                    .id_salt("recent-projects")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for entry in &self.recent.entries {
+                            if ui.button(&entry.name).on_hover_text(&entry.path).clicked() {
+                                recent = Some(entry.path.clone());
+                            }
+                            ui.small(&entry.path);
                         }
-                        ui.small(&entry.path);
-                    }
-                });
+                    });
             }
             if self.open.is_some() {
                 ui.horizontal(|ui| {

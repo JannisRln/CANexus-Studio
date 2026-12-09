@@ -131,7 +131,7 @@ def verify_keyboard_workflow(binary):
     Atspi.init()
 
     with TemporaryFile(mode="w+b") as output:
-        app = subprocess.Popen([str(binary)], stdout=output, stderr=subprocess.STDOUT)
+        app = subprocess.Popen([str(binary), "--demo-workspace"], stdout=output, stderr=subprocess.STDOUT)
         try:
             windows = subprocess.check_output(
                 [

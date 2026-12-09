@@ -3620,7 +3620,10 @@ impl App {
             return Some("Wait for the project operation to finish.");
         }
         if self.project_first
-            && matches!(id, CommandId::SaveLayout | CommandId::ShowBusStatistics | CommandId::ShowAccessAudit)
+            && matches!(
+                id,
+                CommandId::SaveLayout | CommandId::ShowBusStatistics | CommandId::ShowAccessAudit
+            )
             && self.project_pages.as_ref().is_none_or(|pages| !pages.has_pages())
         {
             return Some("Create a project page first.");
@@ -4432,7 +4435,12 @@ impl eframe::App for App {
             }
         }
         if self.project_first && self.project.open_project().is_none() {
+            if ui.button("About").clicked() {
+                self.about_open = true;
+                self.about_focus_pending = true;
+            }
             self.project.welcome(ui);
+            self.about_dialog(ui.ctx());
             if self.project.is_loading() {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }

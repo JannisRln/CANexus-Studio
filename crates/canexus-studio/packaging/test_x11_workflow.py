@@ -1427,6 +1427,61 @@ def verify_floating_panels(app):
     print("Passed Craft panel float/redock, keyboard commands, layout save/restore, and Inspector selection")
 
 
+def verify_project_start(restart=False):
+    """Normal desktop startup must require explicit project and page creation."""
+    state = Path(os.environ["XDG_STATE_HOME"])
+    directory = state / "new-ecu"
+    manifest = directory / "canexus.toml"
+    page = directory / "canexus" / "pages" / "engine.toml"
+
+    def absent(name):
+        poll(lambda nodes: True if not any(n == name for _, n, _ in nodes) else None,
+             f"{name!r} unexpectedly visible")
+
+    find("Open project", "button")
+    absent("Start")
+    absent("Trace")
+    if restart:
+        click("Startup fixture")
+        find("Engine | 1 widgets", "label")
+        find("Trace", "page tab")
+        assert page.is_file()
+        return
+
+    directory.mkdir()
+    (directory / "firmware.c").write_text("unchanged", encoding="utf-8")
+    click("New project", "toggle button")
+    enter("Project name", "Startup fixture")
+    click("Browse folders…")
+    enter("Browse folder", str(directory))
+    click("Go")
+    poll(lambda nodes: next((node for _, name, node in nodes
+                             if name == "Use this folder"), None),
+         "folder picker did not resolve the selected folder")
+    click("Use this folder")
+    click("Create project")
+    find("No project pages yet", "label")
+    absent("Add widget")
+    absent("Trace")
+    assert manifest.is_file()
+    assert sorted(p.name for p in directory.iterdir()) == ["canexus.toml", "firmware.c"]
+
+    click_at_screen_position("+ Page", "button")
+    enter("Page file name (required)", "engine")
+    enter("Display title (optional)", "Engine")
+    click("Create page")
+    find("Engine | 0 widgets", "label")
+    absent("Trace")
+    click_at_screen_position("Add widget", "button")
+    click("Trace")
+    find("Engine | 1 widgets", "label")
+    find("Trace", "page tab")
+    click("Save layout")
+    poll(lambda _: True if page.is_file() else None, "page file not saved")
+    assert (directory / "firmware.c").read_text(encoding="utf-8") == "unchanged"
+    print("Passed project-first startup, folder creation, blank workspace and explicit widget")
+
+
 def verify_setup_workflow(binary):
     """Configuration changes must not interrupt measurement or recording."""
     state = Path(os.environ["XDG_STATE_HOME"])
@@ -1874,7 +1929,8 @@ def run_on_display(binary, phase):
         )
     Atspi.init()
     with TemporaryFile(mode="w+b") as output:
-        app = subprocess.Popen([binary], stdout=output, stderr=subprocess.STDOUT)
+        command = [binary] if phase in ("project-start", "project-start-restart") else [binary, "--demo-workspace"]
+        app = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
         current_app = app
         try:
             windows = subprocess.check_output(
@@ -1885,7 +1941,9 @@ def run_on_display(binary, phase):
             if len(windows) != 1:
                 raise AssertionError(f"expected one application window, got {windows}")
             subprocess.run(["xdotool", "windowfocus", windows[0]], check=True, timeout=5)
-            if phase == "trace-columns":
+            if phase in ("project-start", "project-start-restart"):
+                verify_project_start(restart=phase == "project-start-restart")
+            elif phase == "trace-columns":
                 verify_trace_columns(app)
             elif phase == "trace-preferences":
                 verify_trace_preferences(app)
@@ -2014,7 +2072,8 @@ def main():
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
                                              "trace-preferences", "trace-preferences-restart",
-                                             "floating-panels", "monitor-recovery", "setup-workflow", "trace-live", "trace-loss", "canopen-descriptions"),
+                                             "floating-panels", "monitor-recovery", "setup-workflow", "trace-live", "trace-loss", "canopen-descriptions",
+                                             "project-start", "project-start-restart"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -2026,6 +2085,8 @@ def main():
                         help="run per-view freeze, scroll-away pause, unseen count and eviction acceptance")
     parser.add_argument("--floating-panels", action="store_true",
                         help="run Craft native X11 panel float/redock acceptance")
+    parser.add_argument("--project-start", action="store_true",
+                        help="exercise production startup, project creation, and recent reopening")
     parser.add_argument("--setup-workflow", action="store_true",
                         help="exercise compact shell setup during capture and recording")
     parser.add_argument("--monitor-recovery", action="store_true",
@@ -2074,6 +2135,13 @@ def main():
         with TemporaryDirectory(prefix="canexus-x11-trace-loss-") as directory:
             run_isolated(binary, "trace-loss", Path(directory),
                          {"CANEXUS_TEST_RETENTION_BATCHES": "4"})
+        return
+
+    if args.project_start:
+        with TemporaryDirectory(prefix="canexus-x11-project-start-") as directory:
+            state_path = Path(directory)
+            run_isolated(binary, "project-start", state_path)
+            run_isolated(binary, "project-start-restart", state_path)
         return
 
     if args.setup_workflow:

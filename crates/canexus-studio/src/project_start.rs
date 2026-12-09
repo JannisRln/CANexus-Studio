@@ -58,6 +58,21 @@ pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, S
         fs::create_dir_all(directory)?;
         let directory = fs::canonicalize(directory)?;
         let manifest = directory.join("canexus.toml");
+        match fs::symlink_metadata(&manifest) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let pages = directory.join("canexus").join("pages");
+        match fs::symlink_metadata(&pages) {
+            Ok(metadata) => {
+                if linked(&metadata) || !metadata.is_dir() || fs::read_dir(&pages)?.next().is_some() {
+                    return Err(invalid("Existing page data found; choose a different folder"));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         temp.write_all(bytes.as_bytes())?;
         temp.as_file().sync_all()?;
@@ -264,6 +279,11 @@ struct FolderListing {
 
 fn scan_folder(path: &Path) -> io::Result<FolderListing> {
     let directory = fs::canonicalize(path)?;
+    let directory = if directory.is_file() {
+        directory.parent().ok_or_else(|| invalid("Missing folder"))?.to_path_buf()
+    } else {
+        directory
+    };
     let mut children = Vec::new();
     let mut truncated = false;
     for (index, entry) in fs::read_dir(&directory)?.enumerate() {
@@ -331,7 +351,7 @@ impl FolderPicker {
         }
     }
 
-    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+    pub(crate) fn poll(&mut self) {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(Ok(listing)) => {
@@ -350,6 +370,9 @@ impl FolderPicker {
                 }
             }
         }
+    }
+
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
         if !self.visible {
             return None;
         }
@@ -433,6 +456,12 @@ mod tests {
         assert_eq!(fs::read_to_string(directory.join("firmware.c")).unwrap(), "existing");
         assert!(create_manifest(&root.path().join("invalid"), " ").is_err());
         assert!(!root.path().join("invalid").exists());
+        let orphan = root.path().join("orphan");
+        let pages = orphan.join("canexus/pages");
+        fs::create_dir_all(&pages).unwrap();
+        fs::write(pages.join("old.toml"), "existing").unwrap();
+        assert!(create_manifest(&orphan, "Orphan").is_err());
+        assert!(!orphan.join("canexus.toml").exists());
     }
 
     #[test]
