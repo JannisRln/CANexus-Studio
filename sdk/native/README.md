@@ -1,0 +1,89 @@
+# Experimental external native SDK (ABI 1 / 2)
+
+This is an independently buildable developer preview of the existing
+`canexus-plugin-native` contract, not a stable release. It does not depend on
+the CANexus Cargo workspace or GUI toolkit. Python 3, CMake 3.20+ and a native
+C11 compiler are required. On Windows use a native Visual Studio toolchain.
+Build on the target architecture (cross-compilation is not supported by this
+example packaging tool).
+
+    python build.py protocol out/org.canexus.sdk.protocol
+    python build.py panel out/org.canexus.sdk.panel
+    python build.py format out/org.canexus.sdk.format
+    python -m unittest discover -s tests -v
+
+Each directory contains schema-2 plugin.json plus one target-specific DLL/SO
+with exact byte length and lowercase SHA-256. Do not edit the manifest after
+building: the binary descriptor must match its metadata. Artifact hashes are
+not part of the descriptor. Use the main CLI's read-only preflight:
+
+    canexus-cli plugins inspect ABSOLUTE_PACKAGE_DIRECTORY
+
+This verifies integrity only; it neither grants trust nor validates executable
+ABI. Install and explicitly approve using the application's supported local
+workflow; a package is never an approval. No manager round-trip is claimed by
+these standalone tests.
+
+## Contract
+See include/canexus_plugin.h for the C calling convention and exported symbols.
+All integers in signatures are fixed-width. ABI 1 supports commands; ABI 2
+additionally supports a read-only capture callback. The loader accepts exact
+revisions 1/2, not arbitrary future revisions; a capture declaration requires 2.
+There is no range negotiation or host function table in the current ABI.
+
+Descriptor encoding: length-prefixed UTF-8 strings (u16 byte count), three u16
+version parts, u16 host contract, u8 kind (protocol 1, transport 2, format 3,
+panel 4, automation 5), u8 capability bits (discovery 1, health 2, receive 4),
+u16 action count, then each action ID and title as strings and two u32 limits
+(request and reply). All numbers are little endian and actions retain manifest
+order. Discovery and health are not supported by the native loader.
+
+Ownership: host inputs are borrowed only during the callback, and output
+storage belongs to the host. Return the actual written length; never retain
+pointers or return allocated memory. The plugin owns instance state and must
+release it on destroy. Handles must be nonzero and distinct among live
+instances; examples use monotonic IDs and reject stale handles. The host
+serializes native calls on its owner worker. No exceptions or panics may unwind
+across the boundary; no background execution may survive unload. Zero means
+success; nonzero codes are opaque plugin-local failures. SDK constants are
+example conventions, not a standardized host error namespace.
+
+### Capture wire layout (ABI 2)
+A CXB2 chunk has a 120-byte header: magic at 0, transport (1 CAN/CAN FD,
+2 Ethernet) at 4, reserved bytes 5–7, generation/subscription/source u64 at
+8/16/24, total/offset/count u32 at 32/36/40, reserved u32 at 44, nine u64
+counters at 48 (overflow, discarded, received, pending, queued batches,
+queued events, dropped batches, dropped events, peak pending batches).
+Each event has a 60-byte header followed by payload: sequence u64 at 0,
+channel u32 at 8, direction/origin/quality at 12/13/14, reserved at 15,
+ticks/domain/resolution numerator/denominator u64 at 16/24/32/40,
+payload length u32 at 48, CAN ID u32 at 52, CAN flags at 56 (extended,
+FD, BRS, ESI, remote), DLC at 57, reserved at 58–59. Ethernet CAN fields
+are zero. Direction 0 RX/1 TX; origin 0 hardware/1 host/2 synthetic/3 imported;
+quality 0 uncorrelated/1 estimated/2 synchronized/3 discontinuous.
+Chunks contain at most 256 records and 1 MiB. Never cast to packed structs.
+The helper checks framing before exposing records, not all CAN semantics.
+
+### Examples and limitations
+The passive protocol counts CAN ID 0x123 and reads its last first byte.
+The panel returns two toolkit-neutral schema-1 text widgets via panel.describe;
+native docking and saved state remain host acceptance gates. The format example
+demonstrates bounded reversible byte conversion through commands only; it is
+not an import/export registry integration. Fault variants return an unsupported
+ABI, omit invoke, or report a length beyond capacity without an invalid write.
+Do not approve fault fixtures outside a disposable test environment.
+
+No native transport-provider registration, signal/resource query, host logging,
+active TX or hardware access is exposed. Host grants must be applied through
+the application service; declarations never grant them. Trusted in-process code
+is not sandboxed and a malicious native binary can bypass process-local checks
+or hang/crash the application. Do not execute untrusted binaries. Strong timeout
+and crash containment require a separately designed isolated process.
+
+## Compatibility gates
+REQ-PLG-010/012 remain Accepted, not Verified. DEV-017/026/033 remain open.
+Do not freeze the public ABI until the host's cross-transport, authorization,
+lifecycle and native Windows/Linux docking evidence is complete. This preview
+does not add new host symbols, GUI types or dependencies. Rust SDK wrappers,
+native format/transport integration, explicit version negotiation, resource and
+diagnostic services and full manager acceptance remain follow-up contracts.
