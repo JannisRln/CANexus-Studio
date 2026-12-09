@@ -94,6 +94,7 @@ Exact default columns; row identity for protocol-level decoded events; whether r
 
 Acceptance: two Trace panels show distinct filters and sorts simultaneously; their project panel configurations round-trip in `canexus.toml` (REQ-PROJ-011); saved reusable presets survive restart; personal preset changes cause no ECU Git diff; unavailable plugin-contributed columns are explicitly reported.
 
+
 ## Drag-and-drop Pass and Stop filters (owner direction 2026-12-08)
 
 | ID | Priority | Status | Requirement |

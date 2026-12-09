@@ -39,6 +39,7 @@ pub enum Operation<'a> {
     Identify,
     ContinueIdentity,
     Status,
+    Daq(super::daq::Control),
     Read(&'a SymbolRef),
     PrepareRawWrite {
         symbol: &'a SymbolRef,
@@ -286,6 +287,7 @@ impl<'a> CanCalibration<'a> {
             Operation::Identify => self.calibration.identify(context),
             Operation::ContinueIdentity => self.calibration.continue_identity(context),
             Operation::Status => self.calibration.get_status(context),
+            Operation::Daq(control) => self.calibration.daq_control(control, context),
             Operation::Read(symbol) => self.calibration.read(symbol, context),
             Operation::PrepareRawWrite { symbol, value } => {
                 self.calibration.prepare_raw_write(symbol, value, context)
