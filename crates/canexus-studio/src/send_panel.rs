@@ -80,8 +80,6 @@ pub struct SendPanel {
     rows: Vec<SendRow>,
     next_id: RowId,
     armed: bool,
-    /// Forced disarms already applied (see `TxStatus::forced_disarms`).
-    seen_forced: u32,
     /// Refused arms already applied (see `TxStatus::refused_arms`).
     seen_refused: u32,
     message: Option<String>,
@@ -124,7 +122,6 @@ impl SendPanel {
             rows: Vec::new(),
             next_id: 1,
             armed: false,
-            seen_forced: 0,
             seen_refused: 0,
             message: None,
             picker_filter: String::new(),
@@ -149,7 +146,6 @@ impl SendPanel {
     /// Forgets the session: transmission is disarmed (REQ-TX-008).
     pub fn reset_session(&mut self) {
         self.armed = false;
-        self.seen_forced = 0;
         self.seen_refused = 0;
         self.status = TxStatus::default();
         self.sequences.reset_session();
@@ -373,26 +369,6 @@ impl SendPanel {
         }
     }
 
-    /// Arms or disarms transmission. Disarming also stops every job.
-    pub fn set_armed(&mut self, link: Option<&TxLink>, armed: bool) {
-        let Some(link) = link else {
-            self.armed = false;
-            return;
-        };
-        if armed {
-            if self.send(link, TxCommand::Arm(true)) {
-                self.armed = true;
-                self.message = None;
-            }
-        } else {
-            // Disarming is a flag the worker always sees, even if the
-            // command queue is full.
-            link.request_disarm();
-            self.armed = false;
-            self.message = None;
-        }
-    }
-
     /// Central stop (REQ-TX-007).
     pub fn stop_all(&mut self, link: Option<&TxLink>) {
         if let Some(link) = link {
@@ -407,13 +383,13 @@ impl SendPanel {
         if link.is_none() {
             return Some("Start the virtual capture first".into());
         }
-        if !self.armed {
-            return Some("Arm transmission first".into());
-        }
         if let Some(link) = link {
             if let Some(reason) = link.target().channel_problem(row.channel) {
                 return Some(reason);
             }
+        }
+        if !self.armed {
+            return Some("Transmission unavailable; check measurement status".into());
         }
         row.build_job().err()
     }
@@ -479,13 +455,9 @@ impl SendPanel {
 
     /// Adopts a status snapshot (normally fetched from the link each frame).
     pub fn set_status(&mut self, status: TxStatus) {
-        if status.disposed || status.forced_disarms != self.seen_forced {
-            self.armed = false;
-        }
-        self.seen_forced = status.forced_disarms;
+        self.armed = status.armed && !status.disposed;
         if status.refused_arms != self.seen_refused {
-            // The adapter refused the optimistic arm: reset the checkbox.
-            self.armed = false;
+            // Show a readiness refusal reported by the measurement worker.
             self.message = status.notice.clone();
         }
         self.seen_refused = status.refused_arms;
@@ -573,36 +545,11 @@ impl SendPanel {
 
     fn controls(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
         ui.horizontal_wrapped(|ui| {
-            let mut armed = self.armed;
             let target = link.map(|link| link.target().clone());
-            let physical = target.as_ref().is_some_and(TxTarget::is_physical);
             let can_arm = target.as_ref().is_some_and(TxTarget::can_arm);
-            let toggle = ui
-                .add_enabled(
-                    link.is_some() && can_arm,
-                    egui::Checkbox::new(
-                        &mut armed,
-                        if physical {
-                            "Arm TX (real bus)"
-                        } else {
-                            "Arm transmission"
-                        },
-                    ),
-                )
-                .on_hover_text(if physical {
-                    "Nothing is sent until you arm. Arming sends frames to the REAL bus, applies \
-                     to this capture session only, is never saved and is dropped on stop, \
-                     disconnect or fault."
-                } else {
-                    "Nothing is sent until you arm transmission. Arming applies to this \
-                     capture session only and is never saved. Virtual channels only."
-                });
-            if toggle.changed() {
-                self.set_armed(link, armed);
-            }
             let stop = ui
                 .add_enabled(link.is_some(), egui::Button::new("Stop all"))
-                .on_hover_text("Stops every transmit job at once and disarms transmission");
+                .on_hover_text("Stops every transmit job; healthy channels remain ready");
             if stop.clicked() {
                 self.stop_all(link);
             }
@@ -613,19 +560,17 @@ impl SendPanel {
             } else if self.armed && self.status.armed {
                 match &target {
                     Some(physical @ TxTarget::Physical { .. }) => format!(
-                        "ARMED: frames go to the REAL bus via {} · {} active job(s)",
+                        "TX ready: requested frames go to the REAL bus via {} · {} active job(s)",
                         physical.describe(),
                         self.status.active.len()
                     ),
                     _ => format!(
-                        "ARMED (virtual channels only) · {} active job(s)",
+                        "TX ready (virtual channels only) · {} active job(s)",
                         self.status.active.len()
                     ),
                 }
-            } else if self.armed {
-                "Arming...".to_owned()
             } else {
-                "Disarmed: nothing is sent".to_owned()
+                "TX unavailable: check measurement status".to_owned()
             };
             if self.armed {
                 ui.colored_label(ui.visuals().warn_fg_color, text);
@@ -1133,11 +1078,9 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_arm_resets_the_checkbox_and_shows_the_reason() {
-        let (link, _receiver) = TxLink::detached();
+    fn a_readiness_refusal_shows_the_reason() {
         let mut panel = SendPanel::new();
-        panel.set_armed(Some(&link), true);
-        assert!(panel.armed, "optimistic until the worker answers");
+        assert!(!panel.armed);
         panel.set_status(TxStatus {
             refused_arms: 1,
             notice: Some("listen-only".into()),
@@ -1148,23 +1091,29 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_queued_until_the_user_arms() {
+    fn only_a_ready_measurement_allows_explicit_send() {
         let (link, receiver) = TxLink::detached();
         let mut panel = SendPanel::new();
         assert!(!panel.armed);
         assert!(!panel.start_row(0, Some(&link)));
-        assert_eq!(panel.message.as_deref(), Some("Arm transmission first"));
+        assert_eq!(
+            panel.message.as_deref(),
+            Some("Transmission unavailable; check measurement status")
+        );
         assert!(queued(&receiver).is_empty());
-        // Without a running capture there is no link and arming is impossible.
-        panel.set_armed(None, true);
-        assert!(!panel.armed);
         assert!(!panel.start_row(0, None));
-        panel.set_armed(Some(&link), true);
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
         assert!(panel.armed);
+        assert!(
+            queued(&receiver).is_empty(),
+            "readiness itself queues nothing"
+        );
         assert!(panel.start_row(0, Some(&link)));
         let commands = queued(&receiver);
-        assert!(matches!(commands[0], TxCommand::Arm(true)));
-        let TxCommand::Start { row, job } = &commands[1] else {
+        let TxCommand::Start { row, job } = &commands[0] else {
             panic!("expected a start command");
         };
         assert_eq!(*row, panel.rows[0].id);
@@ -1183,12 +1132,15 @@ mod tests {
     fn a_new_session_or_ended_capture_disarms_without_persisting() {
         let (link, receiver) = TxLink::detached();
         let mut panel = SendPanel::new();
-        panel.set_armed(Some(&link), true);
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
         assert!(panel.armed);
         panel.reset_session();
         assert!(!panel.armed);
         assert!(!panel.start_row(0, Some(&link)));
-        assert_eq!(queued(&receiver).len(), 1);
+        assert!(queued(&receiver).is_empty());
         // Arming is not part of any saved state: the panel has no serializer
         // and a freshly created panel is disarmed.
         assert!(!SendPanel::new().armed);
@@ -1198,7 +1150,10 @@ mod tests {
     fn invalid_rows_cannot_start_and_report_why() {
         let (link, receiver) = TxLink::detached();
         let mut panel = SendPanel::new();
-        panel.set_armed(Some(&link), true);
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
         panel.rows[0].data_text = "12 zz".into();
         assert!(panel
             .start_blocker(0, Some(&link))
@@ -1208,7 +1163,7 @@ mod tests {
         panel.rows[0].data_text = "12 34".into();
         panel.rows[0].enabled = false;
         assert!(!panel.start_row(0, Some(&link)));
-        assert_eq!(queued(&receiver).len(), 1, "only the arm command");
+        assert!(queued(&receiver).is_empty());
     }
 
     #[test]
@@ -1249,15 +1204,16 @@ mod tests {
         let before = panel.rows.len();
         panel.delete(0, Some(&link));
         assert_eq!(panel.rows.len(), before);
-        // Disarm and Stop all still get through as flags.
-        panel.armed = true;
-        panel.set_armed(Some(&link), false);
+        // Stop all still gets through even with a full command queue.
         panel.stop_all(Some(&link));
-        assert!(!panel.armed);
-        assert_eq!(link.pending_safety(), 3);
+        assert_eq!(link.pending_safety(), 1);
         let (closed, receiver) = TxLink::detached();
         drop(receiver);
-        panel.set_armed(Some(&closed), true);
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
+        assert!(!panel.start_row(0, Some(&closed)));
         assert!(!panel.armed);
     }
 
@@ -1271,7 +1227,10 @@ mod tests {
         let index = panel.add_dbc(engine_binding).unwrap();
         panel.rows[index].mode = SendMode::Cyclic;
         panel.rows[index].period_ms = 20;
-        panel.set_armed(Some(&link), true);
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
         assert!(panel.start_row(index, Some(&link)));
         let id = panel.rows[index].id;
         let commands = queued(&receiver);
@@ -1280,7 +1239,7 @@ mod tests {
                 values, id: can_id, ..
             },
             ..
-        } = &commands[1]
+        } = &commands[0]
         else {
             panic!("expected a DBC job");
         };
@@ -1319,7 +1278,10 @@ mod tests {
         panel.add_dbc(fd).unwrap();
         panel.add_dbc(binding(&library, "BrakeStatus")).unwrap();
         panel.rows[0].data_text = "bad".into();
-        panel.set_armed(Some(&link), true);
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
         let context = egui::Context::default();
         for link in [None, Some(&link), None] {
             for _ in 0..2 {
@@ -1456,7 +1418,10 @@ mod tests {
             vec![crate::sequence_model::StepDraft::Send(
                 crate::sequence_model::FrameSource::Row(Some(panel.rows[1].id)),
             )];
-        panel.set_armed(Some(&link), true);
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
         assert!(panel.is_armed());
         panel.save_list(&path);
         assert!(panel.message.as_deref().unwrap().starts_with("Saved 2 row"));

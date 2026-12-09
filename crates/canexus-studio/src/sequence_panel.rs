@@ -154,7 +154,7 @@ impl SequencePanel {
             return Some("Start the virtual capture first".into());
         }
         if !armed {
-            return Some("Arm transmission first".into());
+            return Some("Transmission unavailable; check measurement status".into());
         }
         if self.is_active(sequence.id) {
             return Some("Already running; stop it first".into());
@@ -261,7 +261,7 @@ impl SequencePanel {
             .show(ui, |ui| {
                 ui.label(
                     "Ordered steps that send, wait and react to frames. Sequences use the \
-                     same arming as the Send rows; disarming or Stop all cancels them at \
+                     same measurement readiness as Send rows; Stop all or a fault cancels them at \
                      once. Sequences are saved with the Send list (Save list / Load list).",
                 );
                 if ui
@@ -716,7 +716,10 @@ mod tests {
         let (link, receiver) = TxLink::detached();
         let mut panel = valid_panel();
         assert!(!panel.start(0, &rows(), false, Some(&link)));
-        assert_eq!(panel.message.as_deref(), Some("Arm transmission first"));
+        assert_eq!(
+            panel.message.as_deref(),
+            Some("Transmission unavailable; check measurement status")
+        );
         assert!(!panel.start(0, &rows(), true, None));
         assert_eq!(
             panel.message.as_deref(),

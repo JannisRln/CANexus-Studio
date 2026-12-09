@@ -1,8 +1,9 @@
 # First hardware test: Vector VN16xx in CANexus Studio
 
 Owner checklist for the first real run (DEV-010 GUI integration). Use a bench
-bus with a second node (ACK, termination), never a vehicle. Transmission is
-disarmed at every session start and never persisted (DEV-DEC-016).
+bus with a second node (ACK, termination), never a vehicle. TX readiness is
+established only after a successful transmit-capable measurement start and
+never persisted (DEV-DEC-027). Readiness alone sends no frames.
 
 ## 1. Install and start (Windows x64, no SDK, MSVC or CMake)
 
@@ -69,12 +70,12 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
 4. Project DBC: open the project (`canexus.toml`) with its DBC; confirm
    decoded signals (Signals panel, Plot) match a reference tool (CANoe/CANalyzer
    on the same bus, or a known generator).
-5. Stop, switch to **Receive + Transmit**, Start. Health shows `TX disarmed`.
+5. Stop, switch to **Receive + Transmit**, Start. Health shows `TX ready`.
    If another application owns the channel the start fails with `No init
    access`; close it or use another channel.
-6. Send panel: the checkbox reads **Arm TX (real bus)**. Try Send while
-   disarmed: refused. Arm: the line turns to `ARMED: frames go to the REAL bus
-   via Vector SN ... ch ...`.
+6. Send panel: there is no separate Arm TX checkbox. With no configured
+   automatic start jobs or triggers, verify on the second node that starting
+   the measurement alone sends nothing. Send is available once TX is ready.
 7. Single raw frame (row on CAN 1; CAN 2 does not exist on hardware): Send.
    Then a cyclic raw row, Start/Stop; **Stop all**. (With several channels:
    section 2a.)
@@ -84,11 +85,11 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
 10. Echo check: each sent frame appears as a **Tx** row in Trace with a
     hardware timestamp (the bus echo; the app does not synthesize a second
     one). Confirm the second node saw the frames.
-11. **Disarm**: untick **Arm TX (real bus)** (the adapter is disarmed
-    immediately; queued frames are not sent) or use **Stop all** to stop jobs
-    while staying armed. Health shows `TX disarmed`. Re-arm, then Stop capture:
-    the adapter must be disarmed (health after stop) and the next session
-    starts disarmed. A bus-off report also disarms with a notice.
+11. **Stop all**: cancel running and queued transmit jobs. Verify traffic
+    stops and a new explicit Send works without restarting the healthy
+    measurement. Stop capture: TX readiness must end and no old jobs may
+    restart in the next session. A bus-off report also revokes readiness;
+    resolve the fault and start a new measurement before sending again.
 12. Optional: unplug the cable (bus status events grow), unplug the device
     (capture stops with a fault message; TX is disarmed).
 
@@ -110,9 +111,9 @@ Rust 1.100): `cargo run --locked -p canexus-hardware --example hardware_probe
    with the desktop channel of the receiving hardware channel (`CAN 1`,
    `CAN 2`, ...); DBC channel scoping, Plot, recording and the disk history use
    the same channel ids (the recording has one interface per channel).
-5. Arm: ONE **Arm TX (real bus)** checkbox arms every Receive + Transmit
-   channel; the line lists them. If one channel refuses, none is armed.
-   Listen-only channels are never armed.
+5. After successful measurement start, every Receive + Transmit channel is
+   ready; if one channel refuses readiness, none is ready. Listen-only
+   channels are never ready for transmission.
 6. Send rows, sequences (inline-frame channel combo lists only the assigned
    channels) and triggers go to the hardware channel of their CAN n. A row on
    a listen-only or unassigned channel fails with its own reason ("CAN 2 ... is

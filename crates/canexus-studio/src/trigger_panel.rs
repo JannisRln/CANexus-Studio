@@ -818,8 +818,8 @@ impl TriggerPanel {
 
     fn unavailable_ui(ui: &mut egui::Ui, status: &TriggerStatus) {
         ui.label(
-            "Not available: Invoke script. Start TX runs only while transmission is armed \
-             in the Send panel; a trigger never arms it. Stop TX is always allowed. Start \
+            "Not available: Invoke script. Start TX requires measurement TX readiness; \
+             a trigger never enables it. Stop TX is always allowed. Start \
              logging applies on the next UI frame and does not record earlier frames.",
         );
         let stats = &status.actions;
@@ -916,7 +916,7 @@ fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(R
                         }
                     });
                 if action.start {
-                    ui.weak("needs armed transmission");
+                    ui.weak("needs TX readiness");
                 }
                 if ui.button("Remove TX action").clicked() {
                     remove = Some(index);

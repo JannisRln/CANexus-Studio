@@ -1735,6 +1735,33 @@ impl AppService {
         count
     }
 
+    /// Owner-only: records a completed host-side measurement Stop all.
+    ///
+    /// The host must first cancel its scheduler jobs and withdraw unclaimed
+    /// adapter requests. Ordinary endpoint readiness is retained; protected
+    /// operation approvals and in-flight active operations are cancelled.
+    /// Unlike `stop_all_tx`, this does not restore or establish readiness.
+    pub fn stop_measurement_tx_jobs(&mut self, session: SessionHandle) {
+        let scope = Scope::Session(session);
+        self.revoke_active(RevokeReason::StopAll, |_, granted_scope, permission| {
+            granted_scope == scope
+                && permission.is_active()
+                && !matches!(
+                    permission,
+                    Permission::ArmTransmit(_) | Permission::Transmit(_)
+                )
+        });
+        self.operations
+            .cancel_matching(|op| op.scope == scope && op.permission.is_active());
+        self.audit_owner_entry(
+            None,
+            None,
+            AuditAction::OwnerStopAllTx(session.project),
+            Some(session),
+            Ok(()),
+        );
+    }
+
     /// Owner-only: revokes the approvals and armed state of expired or
     /// revoked clients. Dispatch and connect call this too; the host should
     /// also call it periodically so an idle expired client cannot stay armed.

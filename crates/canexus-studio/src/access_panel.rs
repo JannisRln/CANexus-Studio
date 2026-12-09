@@ -68,7 +68,7 @@ impl AccessPanel {
         }
         ui.scope(|ui| {
             if snapshot.approvals.is_empty() {
-                ui.label("None. Transmission is disarmed; nothing is approved.");
+                ui.label("None. No active-operation approvals.");
             }
             for (index, row) in snapshot.approvals.iter().enumerate() {
                 ui.push_id(("approval", index), |ui| {

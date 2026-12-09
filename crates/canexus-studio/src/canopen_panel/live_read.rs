@@ -97,7 +97,7 @@ impl Form {
         if channel.is_none() {
             ui.label("Start a single physical transmit-capable channel to enable active SDO.");
         } else if !armed {
-            ui.label("Arm the physical channel in the central Send panel first.");
+            ui.label("Start a transmit-capable measurement; check its TX readiness.");
         }
         if tx.is_none() || !armed || status.used || status.busy() {
             self.consent = false;
