@@ -378,6 +378,23 @@ fn measurement_instances_cannot_inherit_other_generations_or_survive_stop() {
             Duration::from_secs(60),
         )
         .unwrap();
+    let client = service
+        .client_summaries()
+        .into_iter()
+        .find(|row| row.plugin_measurement == Some(can))
+        .unwrap()
+        .client;
+    // The central service rejects scope widening even if the owner bypasses
+    // the Host convenience API. Capture control is not a plugin capability.
+    for (scope, permission) in [
+        (Scope::Session(ethernet), Permission::ReceiveCapture(SOURCE)),
+        (Scope::Session(can), Permission::StopCapture),
+    ] {
+        assert_eq!(
+            service.grant(client, scope, permission).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
     assert_eq!(
         host.grant(
             &mut service,
@@ -407,6 +424,10 @@ fn measurement_instances_cannot_inherit_other_generations_or_survive_stop() {
         .find(|binding| binding.instance == instance)
         .unwrap();
     service.stop_capture(can).unwrap();
+    assert!(!service
+        .client_summaries()
+        .iter()
+        .any(|row| row.client == client));
     assert_eq!(host.commands(&service).len(), 1);
     assert_eq!(
         host.invoke_command(&mut service, binding, &[], &mut [0; 24]),

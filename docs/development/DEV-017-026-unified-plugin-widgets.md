@@ -17,8 +17,10 @@ engine or dependency changes.
   re-resolves the same provider before preparing its approved artifact.
 - Bound functional host instances carry the exact AppService measurement
   session. The service validates generation before and after commands;
-  grants and subscriptions cannot target another measurement. Stop/expiry
-  fence commands immediately; owner-worker retire/reap releases only the
+  grants and subscriptions cannot target another measurement. The central
+  AppService also binds the plugin client itself, refuses capture-control
+  grants for it and disconnects it before stopping its measurement.
+  Stop/expiry fence commands immediately; owner-worker retire/reap releases only the
   affected instances and subscriptions. J1939 and the native panel controller
   use the measurement-bound path; offline native panels retain the separate
   no-grant offline service.

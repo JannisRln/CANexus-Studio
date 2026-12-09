@@ -190,6 +190,17 @@ pub trait ServiceAccess {
         client: ClientHandle,
     ) -> Result<(), ErrorKind>;
 
+    /// Open an exact measurement-scoped service client. Project-only
+    /// adapters must fail closed instead of silently widening this scope.
+    fn connect_measurement_plugin(
+        &mut self,
+        _project: ProjectHandle,
+        _session: SessionHandle,
+        _expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+        Err(ErrorKind::PermissionDenied)
+    }
+
     /// Validate the exact live measurement generation. Adapters without a
     /// measurement binding fail closed rather than treating a project as live.
     fn validate_plugin_measurement(
@@ -226,6 +237,17 @@ impl ServiceAccess for AppService {
         AppService::validate_plugin_client(self, project, client)
     }
 
+    fn connect_measurement_plugin(
+        &mut self,
+        project: ProjectHandle,
+        session: SessionHandle,
+        expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+        self.validate_plugin_measurement(project, session)?;
+        AppService::connect_measurement_plugin(self, session, expires_at)
+            .map_err(|error| error.kind())
+    }
+
     fn validate_plugin_measurement(
         &self,
         project: ProjectHandle,
@@ -234,7 +256,9 @@ impl ServiceAccess for AppService {
         if session.project() != project {
             return Err(ErrorKind::PermissionDenied);
         }
-        self.capture(session).map(|_| ()).ok_or(ErrorKind::StaleHandle)
+        self.capture(session)
+            .map(|_| ())
+            .ok_or(ErrorKind::StaleHandle)
     }
 
     fn dispatch_plugin(
@@ -247,7 +271,7 @@ impl ServiceAccess for AppService {
     }
 
     fn disconnect_plugin(&mut self, client: ClientHandle) {
-        self.disconnect(client);
+        AppService::disconnect_plugin(self, client);
     }
 }
 
@@ -397,11 +421,10 @@ fn validate_instance(
     project: ProjectHandle,
     instance: &Instance<'_>,
 ) -> Result<(), ErrorKind> {
-    service.validate_plugin_client(project, instance.client)?;
     if let Some(session) = instance.measurement {
         service.validate_plugin_measurement(project, session)?;
     }
-    Ok(())
+    service.validate_plugin_client(project, instance.client)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -546,6 +569,17 @@ impl<'project> Host<'project> {
         contract_version: u16,
         lifetime: Duration,
     ) -> Result<Handle, Error> {
+        self.open_inner(service, None, requirement, contract_version, lifetime)
+    }
+
+    fn open_inner(
+        &mut self,
+        service: &mut dyn ServiceAccess,
+        measurement: Option<SessionHandle>,
+        requirement: Requirement<'_>,
+        contract_version: u16,
+        lifetime: Duration,
+    ) -> Result<Handle, Error> {
         check_contract(contract_version)?;
         let manifest = self.resolve(requirement)?;
         if self.instances.len() == self.limits.instances {
@@ -565,7 +599,11 @@ impl<'project> Host<'project> {
             .plugins
             .get_mut(manifest.id)
             .ok_or(Error::MissingPlugin)?;
-        let (client, lease) = match service.connect_plugin(self.project, expires_at) {
+        let binding = match measurement {
+            Some(session) => service.connect_measurement_plugin(self.project, session, expires_at),
+            None => service.connect_plugin(self.project, expires_at),
+        };
+        let (client, lease) = match binding {
             Ok(binding) => binding,
             Err(error) => {
                 let error = Error::Service(error);
@@ -594,7 +632,12 @@ impl<'project> Host<'project> {
                 return Err(error);
             }
         };
-        if let Err(error) = service.validate_plugin_client(self.project, client) {
+        let validation = match measurement {
+            Some(session) => service.validate_plugin_measurement(self.project, session),
+            None => Ok(()),
+        }
+        .and_then(|()| service.validate_plugin_client(self.project, client));
+        if let Err(error) = validation {
             service.disconnect_plugin(client);
             drop(lease);
             let _ = runtime.shutdown();
@@ -613,7 +656,7 @@ impl<'project> Host<'project> {
             Instance {
                 plugin_id: manifest.id,
                 client,
-                measurement: None,
+                measurement,
                 lease,
                 feeds: BTreeMap::new(),
                 runtime,
@@ -646,16 +689,13 @@ impl<'project> Host<'project> {
         service
             .validate_plugin_measurement(self.project, session)
             .map_err(Error::Service)?;
-        let handle = self.open(service, requirement, contract_version, lifetime)?;
-        if let Err(error) = service.validate_plugin_measurement(self.project, session) {
-            let _ = self.close(service, handle);
-            return Err(Error::Service(error));
-        }
-        self.instances
-            .get_mut(&handle)
-            .ok_or(Error::StaleHandle)?
-            .measurement = Some(session);
-        Ok(handle)
+        self.open_inner(
+            service,
+            Some(session),
+            requirement,
+            contract_version,
+            lifetime,
+        )
     }
 
     /// Retire exactly the stopped measurement, not offline instances or
@@ -715,7 +755,8 @@ impl<'project> Host<'project> {
         permission: Permission,
     ) -> Result<(), Error> {
         let instance = self.instances.get(&handle).ok_or(Error::StaleHandle)?;
-        if matches!(scope, Scope::Session(session) if !matches_measurement(instance.measurement, session)) {
+        if matches!(scope, Scope::Session(session) if !matches_measurement(instance.measurement, session))
+        {
             return Err(Error::Service(ErrorKind::PermissionDenied));
         }
         validate_instance(service, self.project, instance).map_err(Error::Service)?;
@@ -740,7 +781,8 @@ impl<'project> Host<'project> {
         permission: Permission,
     ) -> Result<(), Error> {
         let instance = self.instances.get_mut(&handle).ok_or(Error::StaleHandle)?;
-        if matches!(scope, Scope::Session(session) if !matches_measurement(instance.measurement, session)) {
+        if matches!(scope, Scope::Session(session) if !matches_measurement(instance.measurement, session))
+        {
             return Err(Error::Service(ErrorKind::PermissionDenied));
         }
         service.revoke(instance.client, scope, permission);

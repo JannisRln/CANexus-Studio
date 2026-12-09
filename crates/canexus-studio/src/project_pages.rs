@@ -1239,12 +1239,16 @@ impl ProjectPages {
                     }
                 }
                 for widget in native {
-                    if !catalog_matches(&widget.binding.plugin, &widget.title, &self.catalog_query) {
+                    if !catalog_matches(&widget.binding.plugin, &widget.title, &self.catalog_query)
+                    {
                         continue;
                     }
                     matches += 1;
                     if ui
-                        .add_enabled(total < MAX_WORKSPACE_WIDGETS, egui::Button::new(&widget.title))
+                        .add_enabled(
+                            total < MAX_WORKSPACE_WIDGETS,
+                            egui::Button::new(&widget.title),
+                        )
                         .on_hover_text(&widget.binding.plugin)
                         .clicked()
                     {

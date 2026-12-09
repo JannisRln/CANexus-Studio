@@ -240,7 +240,9 @@ fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel
         Catalog::new(&BUILTINS, &catalog).resolve(requirement.requirement(), target),
         Ok(Provider::Native(_))
     ) {
-        return Err(fail("Plugin provider is ambiguous or unavailable; scan again".into()));
+        return Err(fail(
+            "Plugin provider is ambiguous or unavailable; scan again".into(),
+        ));
     }
     let image = project
         .requirements
@@ -426,8 +428,7 @@ impl PluginUi {
                     };
                     if let Some((view, control)) = self.pending_reply.take() {
                         if view.starts_with("dock-") {
-                            self.dock_replies
-                                .insert(view, (control, text));
+                            self.dock_replies.insert(view, (control, text));
                         } else {
                             self.last_reply = Some((view, control, text));
                         }
@@ -537,10 +538,14 @@ impl PluginUi {
         };
         let orphan = snapshot.views.iter().find(|view| {
             view.saved.id().starts_with("dock-")
-                && !model.pages().iter().flat_map(|page| &page.widgets).any(|widget| {
-                    widget.kind == NATIVE_WIDGET_KIND
-                        && dock_view_id(&widget.id) == view.saved.id()
-                })
+                && !model
+                    .pages()
+                    .iter()
+                    .flat_map(|page| &page.widgets)
+                    .any(|widget| {
+                        widget.kind == NATIVE_WIDGET_KIND
+                            && dock_view_id(&widget.id) == view.saved.id()
+                    })
         });
         if let Some(view) = orphan {
             let id = view.saved.id().to_owned();
@@ -569,9 +574,11 @@ impl PluginUi {
             }
             return;
         };
-        if !snapshot.panels.iter().any(|panel| {
-            panel.id == binding.panel && panel.state_version == binding.state_version
-        }) {
+        if !snapshot
+            .panels
+            .iter()
+            .any(|panel| panel.id == binding.panel && panel.state_version == binding.state_version)
+        {
             ui.label("The installed plugin does not provide this compatible widget schema.");
             return;
         }
@@ -619,23 +626,21 @@ impl PluginUi {
                 Status::Bound(token) => {
                     if let Some(panel) = &view.panel {
                         for control in &panel.controls {
-                            ui.push_id(control.id(), |ui| {
-                                match control {
-                                    Control::Text { text, .. } => {
-                                        ui.label(text);
+                            ui.push_id(control.id(), |ui| match control {
+                                Control::Text { text, .. } => {
+                                    ui.label(text);
+                                }
+                                Control::Button { label, .. } | Control::Readout { label, .. } => {
+                                    if ui.button(label).clicked() {
+                                        operation = Some(Operation::Invoke {
+                                            token,
+                                            control: control.id().to_owned(),
+                                        });
+                                        reply = Some((id.clone(), control.id().to_owned()));
                                     }
-                                    Control::Button { label, .. } | Control::Readout { label, .. } => {
-                                        if ui.button(label).clicked() {
-                                            operation = Some(Operation::Invoke {
-                                                token,
-                                                control: control.id().to_owned(),
-                                            });
-                                            reply = Some((id.clone(), control.id().to_owned()));
-                                        }
-                                        if let Some((control_id, value)) = self.dock_replies.get(&id) {
-                                            if control_id == control.id() {
-                                                ui.label(value);
-                                            }
+                                    if let Some((control_id, value)) = self.dock_replies.get(&id) {
+                                        if control_id == control.id() {
+                                            ui.label(value);
                                         }
                                     }
                                 }
