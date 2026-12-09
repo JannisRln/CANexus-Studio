@@ -510,6 +510,9 @@ struct Panels<'a> {
     snapshot: &'a Snapshot,
     raw_snapshot: &'a Snapshot,
     project_bindings: Option<&'a mut [project_pages::Binding]>,
+    project_page: Option<&'a str>,
+    maximized_panel: Option<Panel>,
+    widget_chrome_action: &'a mut Option<project_pages::WidgetChromeAction>,
     project: &'a project_ui::ProjectUi,
     extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
@@ -558,6 +561,20 @@ impl DockContent<Panel> for Panels<'_> {
     }
 
     fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
+        if let Some((page, binding)) = self.project_page.zip(
+            self.project_bindings
+                .as_deref()
+                .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel)),
+        ) {
+            if let Some(action) = project_pages::widget_chrome(
+                ui,
+                binding,
+                page,
+                self.maximized_panel == Some(*panel),
+            ) {
+                *self.widget_chrome_action = Some(action);
+            }
+        }
         match panel {
             Panel::Trace | Panel::ComparisonTrace => {
                 let inspector_source = &mut *self.inspector_source;
@@ -4628,13 +4645,19 @@ impl eframe::App for App {
             trace.query_active = active;
         }
         let pages = self.project_pages.as_ref();
+        let maximized_panel = pages.and_then(|pages| pages.maximized_panel(&self.layout));
+        let visible = |panel| {
+            maximized_panel.map_or_else(
+                || trace_panel_visible(&self.layout, panel),
+                |maximized| maximized == panel,
+            )
+        };
         self.extra_traces
             .retain(|panel, _| pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel)));
         for (panel, trace) in &mut self.extra_traces {
             if self.layout.contains(panel)
-                && (trace_panel_visible(&self.layout, *panel)
-                    || (*panel == self.inspector_source
-                        && trace_panel_visible(&self.layout, Panel::Inspector))
+                && (visible(*panel)
+                    || (*panel == self.inspector_source && visible(Panel::Inspector))
                     || self
                         .pending_plot_jump
                         .as_ref()
@@ -5011,51 +5034,66 @@ impl eframe::App for App {
             || egui::Id::unique("analysis-workspace"),
             project_pages::ProjectPages::dock_id,
         );
-        let actions = DockArea::new(dock_id)
-            .monitors(monitor_update.monitors)
-            .show_content(
-                ui,
-                rendered_layout,
-                &style,
-                &mut Panels {
-                    snapshot: shown,
-                    extra_traces: &mut self.extra_traces,
-                    raw_snapshot: &raw_snapshot,
-                    project: &self.project,
-                    project_bindings: self
-                        .project_pages
-                        .as_mut()
-                        .map(|pages| pages.bindings.as_mut_slice()),
-                    comparison_snapshot: &comparison_snapshot,
-                    frozen,
-                    primary: &mut self.trace,
-                    comparison: &mut self.comparison_trace,
-                    inspector_source: &mut self.inspector_source,
-                    column_presets: &mut self.column_presets,
-                    preset_name: &mut self.preset_name,
-                    preset_message: &mut self.preset_message,
-                    jump_to_live: &mut jump_to_live,
-                    freeze_toggle: &mut freeze_toggle,
-                    diagnostics: &mut self.diagnostics,
-                    canopen: &mut self.canopen,
-                    canopen_live: &self.canopen_live,
-                    canopen_capture_active: capture_running,
-                    canopen_read: &self.canopen_read,
-                    canopen_service: canopen_service.clone(),
-                    signals: &mut self.signals,
-                    send: &mut self.send,
-                    tx,
-                    trigger: &mut self.trigger,
-                    trigger_link,
-                    trigger_last: self.trigger_last.clone(),
-                    trigger_jump: &mut trigger_jump,
-                    plot_jump: &mut plot_jump,
-                    bus_stats: &self.bus_stats,
-                    bus_stats_capture_active: capture_running,
-                    service: service_link.clone(),
-                },
-            )
-            .actions;
+        let maximized_panel = self
+            .project_pages
+            .as_ref()
+            .and_then(|pages| pages.maximized_panel(&self.layout));
+        let project_page = self
+            .project_pages
+            .as_ref()
+            .map(|pages| pages.model().active_page().to_owned());
+        let mut widget_chrome_action = None;
+        let mut panels = Panels {
+            snapshot: shown,
+            extra_traces: &mut self.extra_traces,
+            raw_snapshot: &raw_snapshot,
+            project: &self.project,
+            project_bindings: self
+                .project_pages
+                .as_mut()
+                .map(|pages| pages.bindings.as_mut_slice()),
+            project_page: project_page.as_deref(),
+            maximized_panel,
+            widget_chrome_action: &mut widget_chrome_action,
+            comparison_snapshot: &comparison_snapshot,
+            frozen,
+            primary: &mut self.trace,
+            comparison: &mut self.comparison_trace,
+            inspector_source: &mut self.inspector_source,
+            column_presets: &mut self.column_presets,
+            preset_name: &mut self.preset_name,
+            preset_message: &mut self.preset_message,
+            jump_to_live: &mut jump_to_live,
+            freeze_toggle: &mut freeze_toggle,
+            diagnostics: &mut self.diagnostics,
+            canopen: &mut self.canopen,
+            canopen_live: &self.canopen_live,
+            canopen_capture_active: capture_running,
+            canopen_read: &self.canopen_read,
+            canopen_service: canopen_service.clone(),
+            signals: &mut self.signals,
+            send: &mut self.send,
+            tx,
+            trigger: &mut self.trigger,
+            trigger_link,
+            trigger_last: self.trigger_last.clone(),
+            trigger_jump: &mut trigger_jump,
+            plot_jump: &mut plot_jump,
+            bus_stats: &self.bus_stats,
+            bus_stats_capture_active: capture_running,
+            service: service_link.clone(),
+        };
+        let actions = if let Some(panel) = maximized_panel {
+            ui.push_id((dock_id, "maximized", panel), |ui| {
+                panels.body(ui, &panel);
+            });
+            Vec::new()
+        } else {
+            DockArea::new(dock_id)
+                .monitors(monitor_update.monitors)
+                .show_content(ui, rendered_layout, &style, &mut panels)
+                .actions
+        };
         // Register Send row edits made in this pass before the worker can
         // act on an old definition.
         self.send.publish_jobs(tx_after.as_ref());
@@ -5090,6 +5128,20 @@ impl eframe::App for App {
         }
         if let Some(command) = page_command {
             self.apply_page_command(command);
+            ui.ctx().request_repaint();
+        } else if let Some(action) = widget_chrome_action {
+            match action {
+                project_pages::WidgetChromeAction::ToggleMaximize(panel) => {
+                    if let Some(pages) = &mut self.project_pages {
+                        pages.toggle_maximized(panel, &self.layout);
+                    }
+                }
+                project_pages::WidgetChromeAction::Close(widget) => {
+                    self.apply_page_command(canexus_project::WorkspaceCommand::RemoveWidget {
+                        widget,
+                    });
+                }
+            }
             ui.ctx().request_repaint();
         }
         self.workspace_close_guard(ui.ctx());

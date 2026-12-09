@@ -805,6 +805,117 @@ fn target_tabs(page: &WorkspacePage) -> String {
         .unwrap_or_else(|| "root".into())
 }
 
+/// A drag carries the stable page identity, never an index into a mutable list.
+#[derive(Clone)]
+enum PageDrop {
+    Page(String),
+    Widget(WidgetTabDrag),
+}
+
+/// A transfer is scoped to the page from which the user initiated the drag.
+#[derive(Clone)]
+struct WidgetTabDrag {
+    source: String,
+    widget: String,
+}
+
+fn reorder_page_on_tab(
+    model: &WorkspaceDefinition,
+    source: &str,
+    target: &str,
+) -> Option<WorkspaceCommand> {
+    let source_index = model.pages().iter().position(|page| page.id == source)?;
+    let target_index = model.pages().iter().position(|page| page.id == target)?;
+    (source_index != target_index).then(|| WorkspaceCommand::ReorderPage {
+        page: source.to_owned(),
+        index: target_index,
+    })
+}
+
+fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
+    let count = target
+        .widgets
+        .iter()
+        .filter(|item| item.kind == widget.kind)
+        .count();
+    match widget.kind.as_str() {
+        "builtin.trace" => count < MAX_TRACES_PER_PAGE,
+        "builtin.graphics"
+        | "builtin.numeric"
+        | "builtin.canopen.monitor"
+        | "builtin.xcp.monitor" => true,
+        _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
+    }
+}
+
+/// Resolve against the current model, not the snapshot at drag start.
+fn move_widget_on_tab(
+    model: &WorkspaceDefinition,
+    drag: &WidgetTabDrag,
+    target: &str,
+) -> Option<WorkspaceCommand> {
+    if drag.source != model.active_page() || drag.source == target {
+        return None;
+    }
+    let source = model.pages().iter().find(|page| page.id == drag.source)?;
+    let target = model.pages().iter().find(|page| page.id == target)?;
+    let widget = source
+        .widgets
+        .iter()
+        .find(|widget| widget.id == drag.widget)?;
+    widget_room(widget, target).then(|| WorkspaceCommand::MoveWidget {
+        widget: widget.id.clone(),
+        page: target.id.clone(),
+        tabs: target_tabs(target),
+    })
+}
+
+/// Presentation-only requests emitted by widget chrome.
+pub(crate) enum WidgetChromeAction {
+    ToggleMaximize(Panel),
+    Close(String),
+}
+
+pub(crate) fn widget_chrome(
+    ui: &mut egui::Ui,
+    binding: &Binding,
+    page: &str,
+    maximized: bool,
+) -> Option<WidgetChromeAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        let handle = ui
+            .add(
+                egui::Button::new(binding.title())
+                    .truncate()
+                    .frame(false)
+                    .sense(egui::Sense::drag()),
+            )
+            .on_hover_text("Drag to another page tab to move this widget");
+        handle.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
+            source: page.to_owned(),
+            widget: binding.instance.id.clone(),
+        }));
+        let label = if maximized { "Restore" } else { "Maximize" };
+        if ui
+            .small_button(label)
+            .accessible_name(format!("{label} {}", binding.title()))
+            .clicked()
+        {
+            action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
+        }
+        if ui
+            .small_button("Close")
+            .accessible_name(format!("Close widget {}", binding.title()))
+            .on_hover_text("Close this widget; measurement continues")
+            .clicked()
+        {
+            action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
+        }
+    });
+    action
+}
+
 pub(crate) struct ProjectPages {
     model: WorkspaceDefinition,
     unconfigured: bool,
@@ -821,6 +932,8 @@ pub(crate) struct ProjectPages {
     widget_title: String,
     target_page: String,
     remove_confirmed: bool,
+    widget_transfer_open: bool,
+    maximized: Option<Panel>,
 }
 
 impl ProjectPages {
@@ -854,6 +967,8 @@ impl ProjectPages {
                 widget_title: String::new(),
                 target_page: String::new(),
                 remove_confirmed: false,
+                widget_transfer_open: false,
+                maximized: None,
             },
             projection.layout,
             projection.views,
@@ -869,6 +984,21 @@ impl ProjectPages {
     }
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
         &self.model
+    }
+
+    /// Maximization never changes the portable docking graph.
+    pub(crate) fn maximized_panel(&self, layout: &Layout<Panel>) -> Option<Panel> {
+        self.maximized.filter(|panel| layout.contains(panel))
+    }
+
+    pub(crate) fn toggle_maximized(&mut self, panel: Panel, layout: &Layout<Panel>) {
+        if self.maximized == Some(panel) {
+            self.maximized = None;
+        } else if layout.contains(&panel)
+            && self.bindings.iter().any(|binding| binding.panel == panel)
+        {
+            self.maximized = Some(panel);
+        }
     }
 
     /// The page order, not HashMap iteration order, determines default Trace targets.
@@ -1002,6 +1132,7 @@ impl ProjectPages {
             .map_err(|e| e.to_string())?;
         self.slots.retain(&model);
         self.model = model;
+        self.maximized = self.maximized.filter(|panel| layout.contains(panel));
         self.bindings = bindings;
         self.graph = graph;
         Ok(())
@@ -1026,6 +1157,8 @@ impl ProjectPages {
         let projection = project(active_page(&model), &self.directory, &mut slots)?;
         slots.retain(&model);
         self.slots = slots;
+        // Switching or editing pages restores the normal dock presentation.
+        self.maximized = None;
         self.model = model;
         self.unconfigured = false;
         self.bindings = projection.bindings;
@@ -1051,6 +1184,7 @@ impl ProjectPages {
         let projection = project(active_page(&model), &self.directory, &mut slots)?;
         slots.retain(&model);
         self.slots = slots;
+        self.maximized = None;
         self.model = model;
         self.unconfigured = unconfigured;
         self.bindings = projection.bindings;
@@ -1074,14 +1208,60 @@ impl ProjectPages {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for page in self.model.pages() {
+                        for (index, page) in self.model.pages().iter().enumerate() {
                             ui.push_id(&page.id, |ui| {
                                 let active = page.id == self.model.active_page();
-                                if ui.selectable_label(active, &page.name).clicked() && !active {
+                                let tab = ui.add(
+                                    egui::Button::selectable(active, &page.name)
+                                        .sense(egui::Sense::click_and_drag()),
+                                );
+                                tab.clone().on_hover_text(format!(
+                                    "Page: {}\nDrag to reorder; right-click for page actions",
+                                    page.id
+                                ));
+                                if tab.clicked() && !active {
                                     command = Some(WorkspaceCommand::SelectPage {
                                         page: page.id.clone(),
                                     });
                                 }
+                                if ui.is_enabled() {
+                                    tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
+                                    if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
+                                        command = match source.as_ref() {
+                                            PageDrop::Page(source) => {
+                                                reorder_page_on_tab(&self.model, source, &page.id)
+                                            }
+                                            PageDrop::Widget(source) => {
+                                                move_widget_on_tab(&self.model, source, &page.id)
+                                            }
+                                        };
+                                    }
+                                }
+                                tab.context_menu(|ui| {
+                                    if ui
+                                        .add_enabled(index > 0, egui::Button::new("Move page left"))
+                                        .clicked()
+                                    {
+                                        command = Some(WorkspaceCommand::ReorderPage {
+                                            page: page.id.clone(),
+                                            index: index - 1,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            index + 1 < self.model.pages().len(),
+                                            egui::Button::new("Move page right"),
+                                        )
+                                        .clicked()
+                                    {
+                                        command = Some(WorkspaceCommand::ReorderPage {
+                                            page: page.id.clone(),
+                                            index: index + 1,
+                                        });
+                                        ui.close();
+                                    }
+                                });
                             });
                         }
                     });
@@ -1312,6 +1492,10 @@ impl ProjectPages {
                     ui.close();
                 }
             });
+            ui.add_enabled_ui(self.model.pages().len() > 1, |ui| {
+                ui.toggle_value(&mut self.widget_transfer_open, "Move widgets")
+                    .on_hover_text("Show drag handles for moving widgets to another page");
+            });
             ui.menu_button("Manage widget", |ui| {
                 let page = active_page(&self.model);
                 if !page
@@ -1384,19 +1568,7 @@ impl ProjectPages {
                     .find(|widget| widget.id == self.selected_widget);
                 let target = self.model.pages().iter().find(|p| p.id == self.target_page);
                 if let (Some(widget), Some(target)) = (selected, target) {
-                    let count = target
-                        .widgets
-                        .iter()
-                        .filter(|item| item.kind == widget.kind)
-                        .count();
-                    let room = match widget.kind.as_str() {
-                        "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics"
-                        | "builtin.numeric"
-                        | "builtin.canopen.monitor"
-                        | "builtin.xcp.monitor" => true,
-                        _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
-                    };
+                    let room = widget_room(widget, target);
                     if ui
                         .add_enabled(
                             room && target.id != page.id,
@@ -1439,6 +1611,32 @@ impl ProjectPages {
                 );
             }
         });
+        if self.has_pages() && self.widget_transfer_open && self.model.pages().len() > 1 {
+            let page = active_page(&self.model);
+            ui.label("Drag a widget to another page tab, or use Manage widget with the keyboard.");
+            egui::ScrollArea::horizontal()
+                .id_salt("workspace-widget-transfer")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for widget in &page.widgets {
+                            ui.push_id(&widget.id, |ui| {
+                                let drag = ui.add(
+                                    egui::Button::new(&widget.title).sense(egui::Sense::drag()),
+                                );
+                                drag.clone()
+                                    .on_hover_text("Drag to another page tab to move this widget");
+                                if ui.is_enabled() {
+                                    drag.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
+                                        source: page.id.clone(),
+                                        widget: widget.id.clone(),
+                                    }));
+                                }
+                            });
+                        }
+                    });
+                });
+        }
         command
     }
 }
@@ -1446,6 +1644,109 @@ impl ProjectPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_tab_reorder_uses_stable_ids_and_preserves_selection() {
+        let mut model = sample_project_workspace().unwrap();
+        let original = model.clone();
+        let first = model.pages()[0].id.clone();
+        let last = model.pages().last().unwrap().id.clone();
+        assert!(reorder_page_on_tab(&model, &first, &first).is_none());
+        assert!(reorder_page_on_tab(&model, "missing", &last).is_none());
+        let command = reorder_page_on_tab(&model, &first, &last).unwrap();
+        model.apply(command).unwrap();
+        assert_eq!(model.pages().last().unwrap(), &original.pages()[0]);
+        assert_eq!(model.active_page(), original.active_page());
+        let command = reorder_page_on_tab(&model, &first, &original.pages()[1].id).unwrap();
+        model.apply(command).unwrap();
+        assert_eq!(model, original);
+    }
+
+    #[test]
+    fn widget_tab_move_preserves_identity_and_rejects_stale_or_invalid_drops() {
+        let mut model = sample_project_workspace().unwrap();
+        let drag = WidgetTabDrag {
+            source: "analysis".into(),
+            widget: "trace-1".into(),
+        };
+        let widget = model.pages()[0]
+            .widgets
+            .iter()
+            .find(|widget| widget.id == drag.widget)
+            .unwrap()
+            .clone();
+        model
+            .apply(WorkspaceCommand::AddPage {
+                id: "target".into(),
+                name: "Target".into(),
+            })
+            .unwrap();
+        assert!(move_widget_on_tab(&model, &drag, "target").is_none());
+        model
+            .apply(WorkspaceCommand::SelectPage {
+                page: drag.source.clone(),
+            })
+            .unwrap();
+        assert!(move_widget_on_tab(&model, &drag, &drag.source).is_none());
+        assert!(move_widget_on_tab(&model, &drag, "missing").is_none());
+        let command = move_widget_on_tab(&model, &drag, "target").unwrap();
+        model.apply(command).unwrap();
+        let instances: Vec<_> = model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .filter(|instance| instance.id == drag.widget)
+            .collect();
+        assert_eq!(instances, vec![&widget]);
+        assert_eq!(model.pages().last().unwrap().widgets, vec![widget]);
+        assert_eq!(model.active_page(), drag.source);
+        assert!(move_widget_on_tab(&model, &drag, "target").is_none());
+    }
+
+    #[test]
+    fn widget_transfer_respects_renderer_capacity() {
+        let trace = widget("source", "builtin.trace", "Trace");
+        let mut target = empty_page("target", "Target");
+        for index in 0..MAX_TRACES_PER_PAGE {
+            target
+                .widgets
+                .push(widget(&format!("trace-{index}"), "builtin.trace", "Trace"));
+        }
+        assert!(!widget_room(&trace, &target));
+        assert!(target.widgets.pop().is_some());
+        assert!(widget_room(&trace, &target));
+        let inspector = widget("inspector", "builtin.inspector", "Inspector");
+        assert!(widget_room(&inspector, &target));
+        target.widgets.push(inspector.clone());
+        assert!(!widget_room(&inspector, &target));
+    }
+
+    #[test]
+    fn maximizing_is_reversible_and_never_changes_the_saved_dock_graph() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, layout, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let model = pages.model().clone();
+        let panel = views.extras[0].0;
+        pages.toggle_maximized(panel, &layout);
+        assert_eq!(pages.maximized_panel(&layout), Some(panel));
+        pages.capture(&layout, &views).unwrap();
+        assert_eq!(pages.model(), &model);
+        assert!(!pages.dirty(Some(&model)));
+        pages.toggle_maximized(panel, &layout);
+        assert_eq!(pages.maximized_panel(&layout), None);
+        pages.toggle_maximized(panel, &layout);
+        let (other, _) = pages
+            .apply(WorkspaceCommand::SelectPage {
+                page: "measurement".into(),
+            })
+            .unwrap();
+        assert_eq!(pages.maximized_panel(&other), None);
+        assert_eq!(pages.model().pages(), model.pages());
+    }
 
     #[test]
     fn catalog_search_matches_names_and_protocols_without_changing_widget_kinds() {
@@ -1478,6 +1779,7 @@ mod tests {
         .unwrap();
         let original = pages.model().clone();
         let context = egui::Context::default();
+        pages.widget_transfer_open = true;
         for width in [320.0, 740.0, 1280.0] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
