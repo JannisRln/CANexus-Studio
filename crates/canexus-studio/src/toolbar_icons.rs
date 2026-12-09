@@ -16,6 +16,9 @@ pub(crate) enum ToolbarIcon {
     Columns,
     SidePane,
     Export,
+    Apply,
+    Save,
+    ClearFilter,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -108,6 +111,32 @@ pub(crate) fn toolbar_icon(
             line(&[(0.0, -7.0), (0.0, 2.0)]);
             line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]);
             line(&[(-7.0, 2.0), (-7.0, 7.0), (7.0, 7.0), (7.0, 2.0)]);
+        }
+        ToolbarIcon::Apply => line(&[(-6.0, 0.0), (-2.0, 4.0), (6.0, -5.0)]),
+        ToolbarIcon::Save => {
+            line(&[
+                (-7.0, -7.0),
+                (4.0, -7.0),
+                (7.0, -4.0),
+                (7.0, 7.0),
+                (-7.0, 7.0),
+                (-7.0, -7.0),
+            ]);
+            line(&[(-4.0, -7.0), (-4.0, -2.0), (3.0, -2.0), (3.0, -7.0)]);
+            line(&[(-4.0, 7.0), (-4.0, 2.0), (4.0, 2.0), (4.0, 7.0)]);
+        }
+        ToolbarIcon::ClearFilter => {
+            line(&[
+                (-7.0, -6.0),
+                (7.0, -6.0),
+                (1.0, 0.0),
+                (1.0, 5.0),
+                (-3.0, 7.0),
+                (-3.0, 0.0),
+                (-7.0, -6.0),
+            ]);
+            line(&[(4.0, 1.0), (8.0, 5.0)]);
+            line(&[(8.0, 1.0), (4.0, 5.0)]);
         }
     }
     response
