@@ -524,7 +524,7 @@ impl TraceTools {
         let mut close = false;
         let mut first_match = false;
         let search = &mut self.search;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Find");
             let hint = match search.mode {
                 SearchMode::Text => "Text in visible columns",
@@ -535,7 +535,7 @@ impl TraceTools {
                     egui::TextEdit::singleline(&mut search.query)
                         .char_limit(MAX_QUERY_CHARS)
                         .hint_text(hint)
-                        .desired_width(200.0),
+                        .desired_width(ui.available_width().clamp(0.0, 200.0)),
                 )
                 .accessible_name(if comparison {
                     "Comparison Find in loaded rows"
@@ -1125,6 +1125,50 @@ mod tests {
             vec![key(egui::Key::F3, egui::Modifiers::SHIFT)],
         );
         assert_eq!(back, Some(5), "Shift+F3 wraps to the last match");
+    }
+
+    #[test]
+    fn f3_navigates_retained_live_rows_without_affecting_another_view() {
+        let ctx = egui::Context::default();
+        let other_ctx = egui::Context::default();
+        let snapshot = Snapshot::default();
+        let events: Vec<_> = (0..10).map(frame).collect();
+        let initial = rows_of(&events[..5]);
+        let retained = rows_of(&events[5..]);
+        let mut tools = TraceTools::default();
+        let mut other = TraceTools::default();
+        for view in [&mut tools, &mut other] {
+            view.search.open();
+            view.search.mode = SearchMode::Hex;
+            view.search.query = "02 03".into();
+            view.search.min_interval = Duration::from_secs(3600);
+        }
+        run_frame(&ctx, &mut tools, &snapshot, &initial, vec![]);
+        run_frame(&other_ctx, &mut other, &snapshot, &initial, vec![]);
+        assert_eq!(
+            run_frame(
+                &ctx,
+                &mut tools,
+                &snapshot,
+                &initial,
+                vec![key(egui::Key::F3, egui::Modifiers::NONE)],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            run_frame(
+                &ctx,
+                &mut tools,
+                &snapshot,
+                &retained,
+                vec![key(egui::Key::F3, egui::Modifiers::NONE)],
+            ),
+            Some(0)
+        );
+        assert!(tools.search.is_current(5));
+        assert!(!tools.search.is_match(0));
+        assert!(other.search.is_match(0));
+        assert!(!other.search.is_current(5));
     }
 
     #[test]
