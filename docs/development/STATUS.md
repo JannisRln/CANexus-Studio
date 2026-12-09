@@ -550,3 +550,8 @@ DEV-025 remains Planned in `BACKLOG.md` at the production level; its open previe
 ## DEV-017 application service — 2026-12-07
 
 Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexus-Studio/pull/227) (exact-main workspace, desktop, format interop and project-state CI passed on Windows and Linux). See [contract and traceability](DEV-017-app-service-contract.md). Initial capture dispatcher, exact provider/project/session authorization, CLI discovery/fixture and desktop virtual capture adoption, virtual fixture and stale-handle tests are implemented on the branch. Broader command permission decision, other production entry points and acceptance remain open. Local Rust tooling unavailable; CI is the verification gate, not yet claimed successful.
+
+## DEV-042 — Python script engine and function-test runner
+
+- [#305](https://github.com/JannisRln/CANexus-Studio/pull/305): isolated trusted Python workers, bounded IPC and output, scoped CAN/DBC callbacks, named channels, signal cache, function-test execution, JSON/JUnit and headless CLI. Exact head `d688e71` passed workspace, script-engine and recording-format CI on Windows/Linux. Integrated with main `2a4a471`; fresh CI required. No local Rust toolchain.
+- Remaining: case selection/discovery, measurement lifecycle, active commands, plugin namespaces, desktop management and external editor. DEV-042 remains In Progress. [Scope and traceability](DEV-042-script-engine.md).
