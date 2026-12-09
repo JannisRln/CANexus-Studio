@@ -192,7 +192,9 @@ impl<'a> CanCalibration<'a> {
     }
 
     pub(super) fn dynamic_layout(&self) -> Option<super::dynamic_daq::Layout> {
-        if self.phase() != Phase::Idle { return None; }
+        if self.phase() != Phase::Idle {
+            return None;
+        }
         self.calibration.dynamic_layout(self.endpoint)
     }
 
@@ -299,7 +301,13 @@ impl<'a> CanCalibration<'a> {
             Operation::ContinueIdentity => self.calibration.continue_identity(context),
             Operation::Status => self.calibration.get_status(context),
             Operation::Daq(control) => self.calibration.daq_control(control, context),
-            Operation::BeginDynamicDaq { spec, signals, exclusive } => self.calibration.begin_dynamic_daq(spec, signals, exclusive, context),
+            Operation::BeginDynamicDaq {
+                spec,
+                signals,
+                exclusive,
+            } => self
+                .calibration
+                .begin_dynamic_daq(spec, signals, exclusive, context),
             Operation::ContinueDynamicDaq => self.calibration.continue_dynamic_daq(context),
             Operation::Read(symbol) => self.calibration.read(symbol, context),
             Operation::PrepareRawWrite { symbol, value } => {

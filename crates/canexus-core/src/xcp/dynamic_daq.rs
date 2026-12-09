@@ -50,9 +50,19 @@ pub enum Step {
     Free,
     AllocateList,
     AllocateOdts(u8),
-    AllocateEntries { odt: u8, count: u8 },
-    SetPointer { odt: u8, entry: u8 },
-    Write { size: u8, extension: u8, address: u32 },
+    AllocateEntries {
+        odt: u8,
+        count: u8,
+    },
+    SetPointer {
+        odt: u8,
+        entry: u8,
+    },
+    Write {
+        size: u8,
+        extension: u8,
+        address: u32,
+    },
     SetMode(ListSpec),
 }
 
@@ -71,16 +81,37 @@ impl Step {
             Self::AllocateOdts(count) => ([0xd4, 0, 0, 0, count, 0, 0, 0], 5),
             Self::AllocateEntries { odt, count } => ([0xd3, 0, 0, 0, odt, count, 0, 0], 6),
             Self::SetPointer { odt, entry } => ([0xe2, 0, 0, 0, odt, entry, 0, 0], 6),
-            Self::Write { size, extension, address } => {
+            Self::Write {
+                size,
+                extension,
+                address,
+            } => {
                 let address = match order {
                     ByteOrder::LittleEndian => address.to_le_bytes(),
                     ByteOrder::BigEndian => address.to_be_bytes(),
                 };
-                ([0xe1, 0xff, size, extension, address[0], address[1], address[2], address[3]], 8)
+                (
+                    [
+                        0xe1, 0xff, size, extension, address[0], address[1], address[2], address[3],
+                    ],
+                    8,
+                )
             }
             Self::SetMode(spec) => {
                 let event = word(spec.event);
-                ([0xe0, if spec.timestamp { 0x10 } else { 0 }, 0, 0, event[0], event[1], spec.prescaler, 0], 8)
+                (
+                    [
+                        0xe0,
+                        if spec.timestamp { 0x10 } else { 0 },
+                        0,
+                        0,
+                        event[0],
+                        event[1],
+                        spec.prescaler,
+                        0,
+                    ],
+                    8,
+                )
             }
         }
     }
@@ -140,11 +171,18 @@ impl Layout {
     /// Build a decoder for this exact acknowledged layout. The caller owns
     /// the short-lived ODT and list descriptors and must fence this snapshot
     /// on all host failures, stop, capture loss and artifact revocation.
-    pub fn decoder<'a>(&'a self, lists: &'a [daq::ListLayout<'a>]) -> Result<Decoder<'a>, daq::Error> {
+    pub fn decoder<'a>(
+        &'a self,
+        lists: &'a [daq::ListLayout<'a>],
+    ) -> Result<Decoder<'a>, daq::Error> {
         if lists.len() != 1
             || lists[0].spec != self.spec
             || lists[0].odts.len() != self.entries.len()
-            || !lists[0].odts.iter().zip(&self.entries).all(|(odt, expected)| odt.entries == expected.as_slice())
+            || !lists[0]
+                .odts
+                .iter()
+                .zip(&self.entries)
+                .all(|(odt, expected)| odt.entries == expected.as_slice())
         {
             return Err(daq::Error::InvalidLayout);
         }
@@ -207,7 +245,11 @@ impl Transaction {
             if targets[..i].iter().any(|other| other.id == target.id)
                 || bytes > usize::from(resolution.max_entry_size)
                 || !bytes.is_multiple_of(usize::from(resolution.daq_granularity))
-                || !(super::metadata::Metadata { conversion: target.conversion, ..Default::default() }).is_valid()
+                || !(super::metadata::Metadata {
+                    conversion: target.conversion,
+                    ..Default::default()
+                })
+                .is_valid()
             {
                 return Err(daq::Error::InvalidEntry);
             }
@@ -230,13 +272,23 @@ impl Transaction {
         if entries.len() > usize::from(processor.max_pid()) + 1 {
             return Err(daq::Error::InvalidLayout);
         }
-        let mut steps = vec![Step::Free, Step::AllocateList, Step::AllocateOdts(entries.len() as u8)];
+        let mut steps = vec![
+            Step::Free,
+            Step::AllocateList,
+            Step::AllocateOdts(entries.len() as u8),
+        ];
         for (odt, group) in mapped.iter().enumerate() {
-            steps.push(Step::AllocateEntries { odt: odt as u8, count: group.len() as u8 });
+            steps.push(Step::AllocateEntries {
+                odt: odt as u8,
+                count: group.len() as u8,
+            });
         }
         for (odt, group) in mapped.iter().enumerate() {
             for (entry, target) in group.iter().enumerate() {
-                steps.push(Step::SetPointer { odt: odt as u8, entry: entry as u8 });
+                steps.push(Step::SetPointer {
+                    odt: odt as u8,
+                    entry: entry as u8,
+                });
                 steps.push(Step::Write {
                     size: target.codec().kind().bytes() as u8,
                     extension: target.extension(),
@@ -246,8 +298,16 @@ impl Transaction {
         }
         steps.push(Step::SetMode(spec));
         Ok(Self {
-            connection, processor, resolution, event, spec, entries, steps,
-            next: 0, started: false, running: false,
+            connection,
+            processor,
+            resolution,
+            event,
+            spec,
+            entries,
+            steps,
+            next: 0,
+            started: false,
+            running: false,
         })
     }
 
@@ -268,8 +328,13 @@ impl Transaction {
             return None;
         }
         Some(Layout {
-            endpoint, route, connection: self.connection, processor: self.processor,
-            resolution: self.resolution, event: self.event, spec: self.spec,
+            endpoint,
+            route,
+            connection: self.connection,
+            processor: self.processor,
+            resolution: self.resolution,
+            event: self.event,
+            spec: self.spec,
             entries: self.entries.clone(),
         })
     }

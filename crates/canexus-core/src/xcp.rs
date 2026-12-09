@@ -418,10 +418,15 @@ impl Session {
         }
         if let daq::Control::StartList(spec) = control {
             let supported = if let Some(dynamic) = &self.dynamic_daq {
-                dynamic.pending_step().is_none() && !dynamic.started && dynamic.spec == spec
-                    && self.daq_mode.is_some_and(|mode| mode.flags == if spec.timestamp { 0x10 } else { 0 } && mode.priority == 0)
+                dynamic.pending_step().is_none()
+                    && !dynamic.started
+                    && dynamic.spec == spec
+                    && self.daq_mode.is_some_and(|mode| {
+                        mode.flags == if spec.timestamp { 0x10 } else { 0 } && mode.priority == 0
+                    })
             } else {
-                self.daq_processor.is_some_and(|processor| processor.supports(spec))
+                self.daq_processor
+                    .is_some_and(|processor| processor.supports(spec))
             };
             if !supported || !self.daq_mode.is_some_and(|mode| mode.matches(spec)) {
                 return Err(Error::DaqConfigurationUnverified);
@@ -429,7 +434,12 @@ impl Session {
         }
         if let Some(dynamic) = &self.dynamic_daq {
             if matches!(control, daq::Control::StopList(list) if list != dynamic.spec.list || !dynamic.running)
-                || matches!(control, daq::Control::ProcessorInfo | daq::Control::ResolutionInfo | daq::Control::EventInfo(_))
+                || matches!(
+                    control,
+                    daq::Control::ProcessorInfo
+                        | daq::Control::ResolutionInfo
+                        | daq::Control::EventInfo(_)
+                )
             {
                 return Err(Error::DaqConfigurationUnverified);
             }
@@ -450,28 +460,45 @@ impl Session {
 
     /// Start a complete, validated plan. GET_STATUS must be the immediately
     /// preceding response and show no running/resume DAQ or DAQ protection.
-    fn begin_dynamic_daq(&mut self, spec: daq::ListSpec, targets: &[dynamic_daq::Target]) -> Result<Command, Error> {
+    fn begin_dynamic_daq(
+        &mut self,
+        spec: daq::ListSpec,
+        targets: &[dynamic_daq::Target],
+    ) -> Result<Command, Error> {
         self.ensure_idle()?;
         let connection = self.connection()?;
-        if self.dynamic_daq.is_some() || !self.daq_status.is_some_and(|status| status.session_flags & 0xc0 == 0 && status.protection_flags & daq::RESOURCE == 0) {
+        if self.dynamic_daq.is_some()
+            || !self.daq_status.is_some_and(|status| {
+                status.session_flags & 0xc0 == 0 && status.protection_flags & daq::RESOURCE == 0
+            })
+        {
             return Err(Error::DaqConfigurationUnverified);
         }
         let plan = dynamic_daq::Transaction::new(
             connection,
-            self.daq_processor.ok_or(Error::DaqConfigurationUnverified)?,
-            self.daq_resolution.ok_or(Error::DaqConfigurationUnverified)?,
+            self.daq_processor
+                .ok_or(Error::DaqConfigurationUnverified)?,
+            self.daq_resolution
+                .ok_or(Error::DaqConfigurationUnverified)?,
             self.daq_event.ok_or(Error::DaqConfigurationUnverified)?,
             spec,
             targets,
-        ).map_err(Error::DynamicDaq)?;
+        )
+        .map_err(Error::DynamicDaq)?;
         self.dynamic_daq = Some(plan);
         self.continue_dynamic_daq()
     }
 
     fn continue_dynamic_daq(&mut self) -> Result<Command, Error> {
-        if self.pending.is_some() { return Err(Error::Busy); }
+        if self.pending.is_some() {
+            return Err(Error::Busy);
+        }
         let info = self.connection()?;
-        let step = self.dynamic_daq.as_ref().and_then(dynamic_daq::Transaction::pending_step).ok_or(Error::DaqConfigurationUnverified)?;
+        let step = self
+            .dynamic_daq
+            .as_ref()
+            .and_then(dynamic_daq::Transaction::pending_step)
+            .ok_or(Error::DaqConfigurationUnverified)?;
         let control = daq::Control::Configure(step);
         let (bytes, len) = control.request(info.byte_order);
         Ok(self.start(Pending::Daq(control), bytes, len))
@@ -662,7 +689,11 @@ impl Session {
             Ok(Response::Unsolicited {
                 kind: UnsolicitedKind::Event,
                 packet,
-            }) if packet[1] == 0x07 || (self.dynamic_daq.is_some() && matches!(packet[1], 0x01 | 0x06)) => self.invalidate(),
+            }) if packet[1] == 0x07
+                || (self.dynamic_daq.is_some() && matches!(packet[1], 0x01 | 0x06)) =>
+            {
+                self.invalidate()
+            }
             Ok(Response::Unsolicited { .. }) => {}
             Ok(response) => {
                 self.pending = None;
@@ -684,10 +715,16 @@ impl Session {
                         self.dynamic_daq = None;
                     }
                     Response::Status(status) => self.daq_status = Some(*status),
-                    Response::Daq(daq::Reply::Resolution(info)) => self.daq_resolution = Some(*info),
+                    Response::Daq(daq::Reply::Resolution(info)) => {
+                        self.daq_resolution = Some(*info)
+                    }
                     Response::Daq(daq::Reply::Event(info)) => self.daq_event = Some(*info),
                     Response::Daq(daq::Reply::Configured(step)) => {
-                        if !self.dynamic_daq.as_mut().is_some_and(|plan| plan.acknowledge(*step)) {
+                        if !self
+                            .dynamic_daq
+                            .as_mut()
+                            .is_some_and(|plan| plan.acknowledge(*step))
+                        {
                             self.invalidate();
                             return Err(Error::UnexpectedResponse);
                         }
@@ -699,9 +736,19 @@ impl Session {
                         }
                     }
                     Response::Daq(daq::Reply::Stopped { .. }) => {
-                        if let Some(plan) = &mut self.dynamic_daq { plan.running = false; }
+                        if let Some(plan) = &mut self.dynamic_daq {
+                            plan.running = false;
+                        }
                     }
-                    Response::Rejected { command: CommandKind::Daq(daq::Control::Configure(_) | daq::Control::StartList(_) | daq::Control::StopList(_)), .. } if self.dynamic_daq.is_some() => self.invalidate(),
+                    Response::Rejected {
+                        command:
+                            CommandKind::Daq(
+                                daq::Control::Configure(_)
+                                | daq::Control::StartList(_)
+                                | daq::Control::StopList(_),
+                            ),
+                        ..
+                    } if self.dynamic_daq.is_some() => self.invalidate(),
                     Response::Daq(daq::Reply::Processor(info)) => {
                         self.daq_processor = Some(*info);
                     }
@@ -731,7 +778,12 @@ impl Session {
         if self.state == State::RecoveryRequired {
             return Err(Error::RecoveryRequired);
         }
-        if self.pending.is_some() || self.dynamic_daq.as_ref().is_some_and(|plan| plan.pending_step().is_some()) {
+        if self.pending.is_some()
+            || self
+                .dynamic_daq
+                .as_ref()
+                .is_some_and(|plan| plan.pending_step().is_some())
+        {
             return Err(Error::Busy);
         }
         Ok(())
@@ -900,9 +952,13 @@ impl Session {
                 let reply = control.reply(packet, self.connection()?.byte_order);
                 if let daq::Reply::Started { first_pid, .. } = reply {
                     if !self.daq_processor.is_some_and(|processor| {
-                        usize::from(first_pid) + self.dynamic_daq.as_ref().map_or(1, |plan| plan.entries.len()) <= usize::from(processor.max_pid()) + 1
-                    })
-                    {
+                        usize::from(first_pid)
+                            + self
+                                .dynamic_daq
+                                .as_ref()
+                                .map_or(1, |plan| plan.entries.len())
+                            <= usize::from(processor.max_pid()) + 1
+                    }) {
                         return Err(Error::UnexpectedResponse);
                     }
                 }

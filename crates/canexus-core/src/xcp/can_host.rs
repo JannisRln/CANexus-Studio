@@ -397,7 +397,10 @@ impl<'a> CanHost<'a> {
     /// This is not a reusable permission or an ECU recovery guarantee.
     #[must_use]
     pub fn configured_dynamic_daq(&self, endpoint: u64) -> Option<super::dynamic_daq::Layout> {
-        let slot = self.slots.iter().find(|slot| slot.id == endpoint && slot.artifact_current())?;
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.id == endpoint && slot.artifact_current())?;
         slot.owner.dynamic_layout()
     }
 
