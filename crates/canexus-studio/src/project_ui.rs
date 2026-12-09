@@ -28,6 +28,7 @@ use eframe::egui;
 use canexus_project::load;
 
 use crate::channel_map_ui::ChannelMapUi;
+use crate::project_navigation::{self, Navigation};
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
@@ -35,7 +36,7 @@ const MAX_PATH_BYTES: usize = 4096;
 const RESOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// A project load running on its own thread.
-type OpenedProject = (LoadedProject, WorkspaceEdit);
+type OpenedProject = (LoadedProject, WorkspaceEdit, Option<Navigation>, Option<String>);
 
 struct ProjectJob {
     receiver: mpsc::Receiver<Result<OpenedProject, String>>,
@@ -45,14 +46,14 @@ struct ProjectJob {
 impl ProjectJob {
     /// Starts loading `path`. The path is made absolute on the worker thread
     /// (see [`absolute_argument`]) because that touches the filesystem.
-    fn start(path: &str) -> Result<Self, String> {
+    fn start(path: &str, navigation_dir: Option<PathBuf>) -> Result<Self, String> {
         if path.len() > MAX_PATH_BYTES {
             return Err("Project path is too long".to_owned());
         }
-        Ok(Self::start_path(PathBuf::from(path)))
+        Ok(Self::start_path(PathBuf::from(path), navigation_dir))
     }
 
-    fn start_path(typed: PathBuf) -> Self {
+    fn start_path(typed: PathBuf, navigation_dir: Option<PathBuf>) -> Self {
         let label = typed.display().to_string();
         let (sender, receiver) = mpsc::sync_channel(1);
         let failed = sender.clone();
@@ -62,7 +63,16 @@ impl ProjectJob {
                 let result = absolute_argument(&typed)
                     .map_err(|error| format!("Cannot resolve `{}`: {error}", typed.display()))
                     .and_then(|file| {
-                        WorkspaceEdit::open_project(&file).map_err(|error| error.to_string())
+                        let (project, editor) = WorkspaceEdit::open_project(&file)
+                            .map_err(|error| error.to_string())?;
+                        let (navigation, warning) = match navigation_dir.as_deref() {
+                            Some(dir) => match project_navigation::load(dir, &file) {
+                                Ok(navigation) => (navigation, None),
+                                Err(error) => (None, Some(format!("Local navigation unavailable: {error}"))),
+                            },
+                            None => (None, None),
+                        };
+                        Ok((project, editor, navigation, warning))
                     });
                 let _ = sender.send(result);
             });
@@ -122,6 +132,10 @@ pub struct ProjectUi {
     workspace_message: Option<String>,
     workspace_merge: Option<(WorkspaceDefinition, WorkspaceDefinition)>,
     workspace_merge_pending: bool,
+    navigation_dir: Option<PathBuf>,
+    navigation: Option<Navigation>,
+    navigation_save: Option<mpsc::Receiver<Result<(), String>>>,
+    navigation_pending: Option<(PathBuf, Navigation)>,
     channel_draft: ChannelDefinitions,
     new_channel_name: String,
     channel_save: Option<mpsc::Receiver<ChannelSaveResult>>,
@@ -156,6 +170,10 @@ impl ProjectUi {
             workspace_message: None,
             workspace_merge: None,
             workspace_merge_pending: false,
+            navigation_dir: store_path.as_deref().and_then(Path::parent).map(|dir| dir.join("project-navigation")),
+            navigation: None,
+            navigation_save: None,
+            navigation_pending: None,
             channel_draft: BTreeMap::new(),
             new_channel_name: String::new(),
             channel_save: None,
@@ -179,6 +197,7 @@ impl ProjectUi {
         self.close_pending
             || self.job.is_some()
             || self.workspace_save.is_some()
+            || self.navigation_busy()
             || self.channel_save.is_some()
             || self.channels.is_busy()
             || self.scan_job.is_some()
@@ -327,6 +346,60 @@ impl ProjectUi {
         self.workspace_message.as_deref()
     }
 
+    pub(crate) fn navigation(&self) -> Option<&Navigation> {
+        self.navigation.as_ref()
+    }
+
+    pub(crate) fn navigation_busy(&self) -> bool {
+        self.navigation_save.is_some() || self.navigation_pending.is_some()
+    }
+
+    pub(crate) fn queue_navigation(&mut self, model: &WorkspaceDefinition) {
+        let (Some(project), Some(_)) = (&self.open, &self.navigation_dir) else {
+            return;
+        };
+        let navigation = Navigation::from_workspace(model);
+        if self.navigation.as_ref() == Some(&navigation) {
+            return;
+        }
+        self.navigation = Some(navigation.clone());
+        self.navigation_pending = Some((project.instance.project_file().to_path_buf(), navigation));
+        self.start_navigation_save();
+    }
+
+    fn start_navigation_save(&mut self) {
+        if self.navigation_save.is_some() {
+            return;
+        }
+        let (Some(dir), Some((project, navigation))) =
+            (self.navigation_dir.clone(), self.navigation_pending.take())
+        else {
+            return;
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match thread::Builder::new().name("project-local-navigation".into()).spawn(move || {
+            let result = project_navigation::save(&dir, &project, &navigation)
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        }) {
+            Ok(_) => self.navigation_save = Some(receiver),
+            Err(error) => self.workspace_message = Some(format!("Unable to save local navigation: {error}")),
+        }
+    }
+
+    fn poll_navigation_save(&mut self) {
+        if let Some(receiver) = &self.navigation_save {
+            match receiver.try_recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.workspace_message = Some(format!("Unable to save local navigation: {error}")),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.workspace_message = Some("Local navigation worker stopped".into()),
+            }
+            self.navigation_save = None;
+        }
+        self.start_navigation_save();
+    }
+
     pub(crate) fn take_workspace_merge(&mut self) -> Option<(WorkspaceDefinition, WorkspaceDefinition)> {
         self.workspace_merge.take()
     }
@@ -386,7 +459,10 @@ impl ProjectUi {
             return;
         }
         self.error = None;
-        match ProjectJob::start(path) {
+        if self.navigation_busy() {
+            return;
+        }
+        match ProjectJob::start(path, self.navigation_dir.clone()) {
             Ok(job) => self.job = Some(job),
             Err(error) => self.error = Some(error),
         }
@@ -395,20 +471,21 @@ impl ProjectUi {
     /// Explicitly reloads the currently opened project, not the text field.
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
-        if self.workspace_busy() || self.channel_draft_dirty() {
+        if self.workspace_busy() || self.channel_draft_dirty() || self.navigation_busy() {
             return;
         }
         if let Some(project) = &self.open {
             self.error = None;
             self.job = Some(ProjectJob::start_path(
                 project.instance.project_file().to_path_buf(),
+                self.navigation_dir.clone(),
             ));
         }
     }
 
     /// Schedules an explicit close; submitted store edits are not discarded.
     fn request_close(&mut self) {
-        if !self.workspace_busy() && !self.channels.is_busy() && !self.channel_draft_dirty() {
+        if !self.workspace_busy() && !self.channels.is_busy() && !self.channel_draft_dirty() && !self.navigation_busy() {
             self.close_pending = true;
         }
     }
@@ -418,6 +495,7 @@ impl ProjectUi {
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
         self.poll_workspace_save();
         self.poll_channel_save();
+        self.poll_navigation_save();
         if self.close_pending {
             self.close_pending = false;
             self.open = None;
@@ -425,6 +503,7 @@ impl ProjectUi {
             self.workspace_message = None;
             self.workspace_merge = None;
             self.workspace_merge_pending = false;
+            self.navigation = None;
             self.channel_draft.clear();
             self.new_channel_name.clear();
             self.channel_message = None;
@@ -443,9 +522,10 @@ impl ProjectUi {
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
             self.job = None;
             match result {
-                Ok((project, editor)) => {
+                Ok((project, editor, navigation, warning)) => {
                     self.workspace_edit = Some(editor);
-                    self.workspace_message = None;
+                    self.workspace_message = warning;
+                    self.navigation = navigation;
                     self.workspace_merge = None;
                     self.workspace_merge_pending = false;
                     self.channel_draft = project.definition.channels.clone();
