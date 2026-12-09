@@ -125,6 +125,37 @@ impl Snapshot {
         row.pdo.decode_latest(mapping)
     }
 
+    /// UI readiness hint only. The worker independently checks live evidence.
+    pub(crate) fn nmt_destination_ready(
+        &self,
+        channel: ChannelId,
+        target: canexus_plugin_canopen::canopen::NmtTarget,
+        timeout: Duration,
+    ) -> bool {
+        if self.finished || self.pdo_uncertain(channel) {
+            return false;
+        }
+        let Some(channel) = self.channels.iter().find(|state| state.channel == channel) else {
+            return false;
+        };
+        if channel.bus_state != BusState::ErrorActive {
+            return false;
+        }
+        match target {
+            canexus_plugin_canopen::canopen::NmtTarget::All => true,
+            canexus_plugin_canopen::canopen::NmtTarget::Node(node) => channel
+                .rows
+                .iter()
+                .find(|row| row.node == node)
+                .is_some_and(|row| {
+                    matches!(
+                        presence(self, channel, row, timeout),
+                        Presence::Fresh { .. }
+                    )
+                }),
+        }
+    }
+
     pub(crate) fn pdo_uncertain(&self, channel: ChannelId) -> bool {
         self.capture_loss > 0
             || self
@@ -312,6 +343,38 @@ impl<'a> Collector<'a> {
                 direction: event.direction,
                 message,
             });
+        }
+    }
+
+    /// Worker-side device evidence for a manual NMT command. Broadcast is
+    /// explicitly confirmed and scoped to one configured healthy channel.
+    pub(crate) fn nmt_ready(
+        &self,
+        request: crate::send_engine::nmt::Request,
+        now: Duration,
+    ) -> bool {
+        if !request.valid() || self.capture_loss != 0 {
+            return false;
+        }
+        let Some(channel) = self
+            .channels
+            .iter()
+            .find(|state| state.channel == request.channel)
+        else {
+            return false;
+        };
+        if channel.uncertain() {
+            return false;
+        }
+        match request.target {
+            canexus_plugin_canopen::canopen::NmtTarget::All => true,
+            canexus_plugin_canopen::canopen::NmtTarget::Node(node) => channel
+                .monitor
+                .node(node)
+                .and_then(|report| report.heartbeat)
+                .is_some_and(|report| {
+                    now.saturating_sub(report.observed_at) < request.heartbeat_timeout
+                }),
         }
     }
 
@@ -671,6 +734,40 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    #[test]
+    fn nmt_worker_requires_fresh_selected_node_on_exact_channel() {
+        use canexus_plugin_canopen::canopen::NmtTarget;
+        let output = Mutex::new(Snapshot::default());
+        let mut collector = Collector::new(
+            SOURCE,
+            vec![
+                (ChannelId::new(0), "A".into()),
+                (ChannelId::new(1), "B".into()),
+            ],
+            &output,
+        );
+        let mut request = crate::send_engine::nmt::Request {
+            serial: 1,
+            channel: ChannelId::new(0),
+            target: NmtTarget::Node(NodeId::new(3).unwrap()),
+            command: NmtCommand::Start,
+            broadcast_confirmed: false,
+            heartbeat_timeout: ms(1000),
+        };
+        assert!(!collector.nmt_ready(request, ms(0)));
+        collector.observe(&[event(1, 0, 0x703, &[127])], ms(0));
+        assert!(!collector.nmt_ready(request, ms(1)));
+        collector.observe(&[event(0, 1, 0x703, &[127])], ms(10));
+        assert!(collector.nmt_ready(request, ms(11)));
+        assert!(!collector.nmt_ready(request, ms(1010)));
+        request.target = NmtTarget::All;
+        assert!(!collector.nmt_ready(request, ms(11)));
+        request.broadcast_confirmed = true;
+        assert!(collector.nmt_ready(request, ms(11)));
+        collector.note_loss(1);
+        assert!(!collector.nmt_ready(request, ms(11)));
     }
 
     #[test]
