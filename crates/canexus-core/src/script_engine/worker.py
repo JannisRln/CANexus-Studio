@@ -8,6 +8,9 @@ import threading
 import time
 import types
 
+if sys.implementation.name != "cpython":
+    raise RuntimeError("CANexus requires CPython")
+
 _VERSION = 1
 _MAX_REQUEST = 4096
 _MAX_RESPONSE = 65536
@@ -314,8 +317,10 @@ sdk.run = run
 sys.modules["canexus"] = sdk
 
 script = sys.argv[1]
-_test_mode = len(sys.argv) == 3 and sys.argv[2] == "--canexus-tests"
+_managed_mode = len(sys.argv) == 3 and sys.argv[2] in (
+    "--canexus-tests", "--canexus-prepare"
+)
 sys.argv = [script]
-if not _test_mode:
+if not _managed_mode:
     sys.path.insert(0, os.path.dirname(script))
     runpy.run_path(script, run_name="__main__")

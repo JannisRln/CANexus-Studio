@@ -4,6 +4,7 @@
 //! threads. Process isolation is not a security sandbox: only trusted scripts
 //! and locally selected interpreters may be launched. No device API is exposed.
 
+pub mod preparation;
 pub mod test_runner;
 
 use crate::app_service::ErrorKind;
@@ -12,6 +13,7 @@ use crate::script_ipc::{Binding, Bridge, ScriptAccess};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
+use std::time::Duration;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,6 +21,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
+use preparation::{PreparationRevision, PreparationStatus, PrepareLaunch};
 use test_runner::{TestLimits, TestPhase, TestReport, TestRun, TestSelection};
 
 /// Maximum number of retained sessions, including finished sessions.
@@ -52,6 +55,7 @@ pub enum ScriptStopReason {
     ProjectOrClientEnded,
     LeaseExpired,
     ServiceUnavailable,
+    PreparationTimeout,
 }
 
 impl ScriptStopReason {
@@ -62,6 +66,7 @@ impl ScriptStopReason {
             Self::ProjectOrClientEnded => "project closed or client disconnected",
             Self::LeaseExpired => "script permission lease expired",
             Self::ServiceUnavailable => "application service unavailable",
+            Self::PreparationTimeout => "script preparation deadline exceeded",
         }
     }
 }
@@ -93,6 +98,7 @@ pub enum ScriptError {
     InvalidScript,
     InvalidTestLimits,
     InvalidTestSelection,
+    InvalidPreparation,
     ProjectPath(ProjectPathError),
     Service(ErrorKind),
     Io(io::Error),
@@ -273,6 +279,7 @@ enum LaunchMode {
     Plain,
     Managed(ScriptAccess),
     Tests(TestLaunch),
+    Prepared(PrepareLaunch),
 }
 
 /// Owner-selected permissions and deadlines for a function-test worker.
@@ -360,6 +367,49 @@ impl ScriptEngine {
         )
     }
 
+    /// Starts authorized initialization before measurement activation.
+    /// No session or live grants are allowed in the preparation binding.
+    pub fn prepare(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        approval: LaunchApproval,
+        launch: PrepareLaunch,
+    ) -> Result<u32, ScriptError> {
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            approval,
+            LaunchMode::Prepared(launch),
+        )
+    }
+
+    /// Returns preparation state separately from process state.
+    pub fn preparation_status(&self, id: u64) -> Result<Option<PreparationStatus>, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        Ok(worker.bridge.as_ref().and_then(Bridge::preparation_status))
+    }
+
+    /// Bind an already prepared worker to an exact live session. Call on the
+    /// control worker, before releasing the measurement's first-event barrier.
+    pub fn activate_prepared(
+        &mut self,
+        id: u64,
+        revision: PreparationRevision,
+        access: ScriptAccess,
+    ) -> Result<(), ScriptError> {
+        let worker = self.sessions.get_mut(&id).ok_or(ScriptError::UnknownSession)?;
+        if worker.poll()? != ScriptState::Running {
+            return Err(ScriptError::InvalidPreparation);
+        }
+        worker.bridge.as_ref().ok_or(ScriptError::InvalidPreparation)?
+            .activate_prepared(revision, access)
+    }
+
     fn start_inner(
         &mut self,
         id: u64,
@@ -390,9 +440,26 @@ impl ScriptEngine {
             return Err(ScriptError::InvalidScript);
         }
 
+        let mut prepared = None;
         let (access, tests) = match mode {
             LaunchMode::Plain => (None, None),
             LaunchMode::Managed(access) => (Some(access), None),
+            LaunchMode::Prepared(launch) => {
+                if launch.access.session.is_some()
+                    || launch.access.project_info
+                    || launch.access.trace
+                    || !launch.access.can_channels.is_empty()
+                    || launch.timeout.is_zero()
+                    || launch.timeout > Duration::from_secs(300)
+                {
+                    return Err(ScriptError::InvalidPreparation);
+                }
+                let digest = preparation::source_digest(&path)?;
+                prepared = Some(crate::script_ipc::PreparedControl::new(
+                    path.clone(), digest, launch.revision, launch.timeout, launch.warmup,
+                ));
+                (Some(launch.access), None)
+            }
             LaunchMode::Tests(launch) => {
                 let TestLaunch {
                     access,
@@ -426,9 +493,10 @@ impl ScriptEngine {
 
         // Preserve the supplied interpreter path, including venv symlinks.
         let binding = access
-            .map(|access| Binding::connect(access, tests.clone()))
+            .map(|access| Binding::connect_prepared(access, tests.clone(), prepared))
             .transpose()
             .map_err(ScriptError::Service)?;
+        let is_prepared = binding.as_ref().is_some_and(Binding::is_prepared);
         let mut command = Command::new(interpreter);
         command.args(["-E", "-B", "-u"]);
         if binding.is_some() {
@@ -438,17 +506,26 @@ impl ScriptEngine {
                     "\n",
                     include_str!("script_engine/test_worker.py")
                 )
+            } else if is_prepared {
+                concat!(
+                    include_str!("script_engine/worker.py"),
+                    "\n",
+                    include_str!("script_engine/prepare_worker.py")
+                )
             } else {
                 include_str!("script_engine/worker.py")
             };
             command.args(["-I", "-c", bootstrap]);
             command.stdin(Stdio::piped());
         } else {
+            command.args(["-c", include_str!("script_engine/plain_worker.py")]);
             command.stdin(Stdio::null());
         }
         command.arg(path);
         if tests.is_some() {
             command.arg("--canexus-tests");
+        } else if is_prepared {
+            command.arg("--canexus-prepare");
         }
         let mut child = command
             .current_dir(root)
