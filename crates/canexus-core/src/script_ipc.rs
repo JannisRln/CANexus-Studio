@@ -326,7 +326,7 @@ impl Binding {
             match subscription {
                 Ok(subscription) => events.push(CanEvents {
                     channel,
-                    subscription,
+                    subscription: Arc::new(subscription),
                     batch: None,
                     offset: 0,
                     last_poll: None,
@@ -507,67 +507,109 @@ impl Binding {
             .map_err(|error| error.kind())
     }
 
-    fn poll_can(
-        &self,
-        limit: u32,
-        decode: bool,
-        selected: Option<&[SignalSelector]>,
-        channel: Option<&str>,
-    ) -> Result<Value, &'static str> {
+    fn receive_can(&self, query: CanQuery<'_>) -> Result<Value, &'static str> {
         let session = self.session.ok_or("invalid_scope")?;
-        let service = self.service.upgrade().ok_or("unavailable")?;
-        let service = service.try_lock().map_err(|_| "unavailable")?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err("unknown_client");
-        }
-        let mut events = self.events.lock().map_err(|_| "unavailable")?;
-        let index = channel_index(&events, channel, self.requires_channel)?;
-        let source = events[index].channel.source;
-        if let Err(error) =
-            service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
-        {
-            events.retain(|state| state.channel.source != source);
-            return Err(error_name(error.kind()));
-        }
-        let state = &mut events[index];
-        let dbc = if decode {
-            Some(Arc::clone(state.channel.dbc.as_ref().ok_or("missing_dbc")?))
-        } else {
-            None
-        };
-        let now = Instant::now();
-        if state
-            .last_poll
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(10))
-        {
-            return Err("rate_limited");
-        }
-        state.last_poll = Some(now);
-        if let (Some(dbc), Some(selected)) = (&dbc, selected) {
-            validate_signal_selection(dbc, selected)?;
-        }
-        // Keep authorization and dequeue under the same service guard.
-        // Copy at most one bounded page, then release the service before JSON.
-        let (frames, overflow, pending) = state.take(limit as usize)?;
-        let logical_channel = state.channel.name.clone();
-        drop(events);
-        drop(service);
-        Ok(json!({
-            "generation": session.generation().get(),
-            "logical_channel": logical_channel,
-            "frames": frames.iter().map(|frame| {
-                let mut value = can_json(frame);
-                value["logical_channel"] = json!(logical_channel);
-                if let Some(dbc) = &dbc {
-                    let (signals, omitted) = decode_signals(dbc, frame, selected);
-                    value["signals"] = json!(signals);
-                    value["signals_omitted"] = json!(omitted);
+        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let began = Instant::now();
+        let mut first = true;
+        loop {
+            let service = shared_service.try_lock().map_err(|_| "unavailable")?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("unknown_client");
+            }
+            let mut events = self.events.lock().map_err(|_| "unavailable")?;
+            let index = channel_index(&events, query.channel, self.requires_channel)?;
+            let source = events[index].channel.source;
+            if let Err(error) =
+                service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
+            {
+                events.retain(|state| state.channel.source != source);
+                return Err(error_name(error.kind()));
+            }
+            let state = &mut events[index];
+            let dbc = if query.decode {
+                Some(Arc::clone(state.channel.dbc.as_ref().ok_or("missing_dbc")?))
+            } else {
+                None
+            };
+            if first {
+                if query.wait.is_none() {
+                    let now = Instant::now();
+                    if state
+                        .last_poll
+                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(10))
+                    {
+                        return Err("rate_limited");
+                    }
+                    state.last_poll = Some(now);
                 }
-                value
-            }).collect::<Vec<_>>(),
-            "overflow_events": overflow,
-            "pending_events": pending,
-        }))
+                if let (Some(dbc), Some(selected)) = (&dbc, query.selected) {
+                    validate_signal_selection(dbc, selected)?;
+                }
+                first = false;
+            }
+            // Authorize each dequeue. The bounded scan may consume a page of
+            // unrelated observations sharing the same physical source.
+            let (frames, overflow, pending) = state.take(query.limit as usize)?;
+            let remaining = query.wait.unwrap_or_default().saturating_sub(began.elapsed());
+            if !frames.is_empty() || remaining.is_zero() {
+                let logical_channel = state.channel.name.clone();
+                drop(events);
+                drop(service);
+                return Ok(json!({
+                    "generation": session.generation().get(),
+                    "logical_channel": logical_channel,
+                    "frames": frames.iter().map(|frame| {
+                        let mut value = can_json(frame);
+                        value["logical_channel"] = json!(logical_channel);
+                        if let Some(dbc) = &dbc {
+                            let (signals, omitted) = decode_signals(dbc, frame, query.selected);
+                            value["signals"] = json!(signals);
+                            value["signals_omitted"] = json!(omitted);
+                        }
+                        value
+                    }).collect::<Vec<_>>(),
+                    "overflow_events": overflow,
+                    "pending_events": pending,
+                }));
+            }
+            let subscription = Arc::clone(&state.subscription);
+            drop(events);
+            drop(service);
+            if pending != 0 {
+                // Already queued/retained work: scan again within the same
+                // deadline rather than waiting for another publication.
+                continue;
+            }
+
+            // The existing capture condition variable wakes on publication or
+            // detach. No service or event mutex is held during the wait.
+            match subscription.recv_timeout(remaining) {
+                Ok(batch) => {
+                    let mut events = self.events.lock().map_err(|_| "unavailable")?;
+                    let state = events
+                        .iter_mut()
+                        .find(|state| Arc::ptr_eq(&state.subscription, &subscription))
+                        .ok_or("stale_handle")?;
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err("unknown_client");
+                    }
+                    // One serial IPC reader owns the cursor. Keep the newly
+                    // received batch even if the service is busy on recheck.
+                    if state.batch.is_some() {
+                        return Err("invalid_event_state");
+                    }
+                    state.batch = Some(batch);
+                    state.offset = 0;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("stale_handle");
+                }
+            }
+            // Recheck the live client, session and source grant before any
+            // delivery, including a timeout response. No stale batch escapes.
+        }
     }
 
     fn channels(&self) -> Result<Value, &'static str> {
@@ -695,7 +737,13 @@ impl Binding {
                 if !(1..=32).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(params.limit, false, None, params.channel.as_deref())
+                self.receive_can(CanQuery {
+                    limit: params.limit,
+                    decode: false,
+                    selected: None,
+                    channel: params.channel.as_deref(),
+                    wait: None,
+                })
             }
             "poll_signals" => {
                 let params: SignalPollParams =
@@ -703,12 +751,32 @@ impl Binding {
                 if !(1..=4).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(
-                    params.limit,
-                    true,
-                    params.signals.as_deref(),
-                    params.channel.as_deref(),
-                )
+                self.receive_can(CanQuery {
+                    limit: params.limit,
+                    decode: true,
+                    selected: params.signals.as_deref(),
+                    channel: params.channel.as_deref(),
+                    wait: None,
+                })
+            }
+            "wait_can" | "wait_signals" => {
+                let params: WaitParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                let decode = request.method == "wait_signals";
+                let maximum = if decode { 4 } else { 32 };
+                if !(1..=maximum).contains(&params.limit)
+                    || !(1..=1000).contains(&params.timeout_ms)
+                    || (!decode && params.signals.is_some())
+                {
+                    return Err("invalid_params");
+                }
+                self.receive_can(CanQuery {
+                    limit: params.limit,
+                    decode,
+                    selected: params.signals.as_deref(),
+                    channel: params.channel.as_deref(),
+                    wait: Some(Duration::from_millis(params.timeout_ms)),
+                })
             }
             _ => Err("unsupported_method"),
         }
@@ -760,10 +828,26 @@ fn channel_index(
 // allocations occur on the capture path and no extra publisher is installed.
 struct CanEvents {
     channel: ScriptCanChannel,
-    subscription: Subscription,
+    subscription: Arc<Subscription>,
     batch: Option<CaptureBatch>,
     offset: usize,
     last_poll: Option<Instant>,
+}
+
+// A waiting bridge may hold an Arc temporarily; detach explicitly so close
+// wakes that wait without waiting for the last Arc to be dropped.
+impl Drop for CanEvents {
+    fn drop(&mut self) {
+        self.subscription.unsubscribe();
+    }
+}
+
+struct CanQuery<'a> {
+    limit: u32,
+    decode: bool,
+    selected: Option<&'a [SignalSelector]>,
+    channel: Option<&'a str>,
+    wait: Option<Duration>,
 }
 
 type CanPage = (Vec<Observed<CanFrame>>, u64, u64);
@@ -990,6 +1074,15 @@ struct PollParams {
 #[serde(deny_unknown_fields)]
 struct SignalPollParams {
     limit: u32,
+    channel: Option<String>,
+    signals: Option<Vec<SignalSelector>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitParams {
+    limit: u32,
+    timeout_ms: u64,
     channel: Option<String>,
     signals: Option<Vec<SignalSelector>>,
 }
