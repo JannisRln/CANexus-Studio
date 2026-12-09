@@ -168,7 +168,7 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
     }
     let build_id = elf_build_id(artifact.bytes())
         .map_err(|error| format!("ELF build identity: {error:?}"))?
-        .map_or_else(|| "Unavailable".into(), |id| crate::diagnostics::hex(id));
+        .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex);
     let mut candidates = Vec::new();
     let mut total = 0usize;
     for node in catalog.nodes().iter().filter(|node| {
@@ -232,7 +232,7 @@ struct WorkerPermit;
 impl WorkerPermit {
     fn acquire() -> Result<Self, String> {
         WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < MAX_WORKERS).then_some(current + 1)
             })
             .map_err(|_| "ELF workers busy. Retry when an inspection finishes.".to_owned())?;
