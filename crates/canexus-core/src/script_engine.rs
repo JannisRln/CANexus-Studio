@@ -5,6 +5,7 @@
 //! and locally selected interpreters may be launched. No device API is exposed.
 
 pub mod preparation;
+pub mod service;
 pub mod test_runner;
 
 use crate::app_service::ErrorKind;
@@ -414,6 +415,97 @@ impl ScriptEngine {
             .as_ref()
             .ok_or(ScriptError::InvalidPreparation)?
             .activate_prepared(revision, access)
+    }
+
+    /// Stage all prepared bindings before releasing any worker. The caller
+    /// must keep the existing measurement ingress gate closed until success.
+    /// This does not open capture or grant active operation permissions.
+    pub fn activate_prepared_group(
+        &mut self,
+        requests: Vec<service::PreparedActivation>,
+    ) -> Result<(), service::GroupActivationError> {
+        use service::GroupActivationError;
+
+        let Some(first) = requests.first() else {
+            return Ok(());
+        };
+        let Some(session) = first.access.session else {
+            return Err(GroupActivationError::InvalidGroup);
+        };
+        if requests.len() > MAX_SCRIPT_SESSIONS
+            || requests.iter().enumerate().any(|(index, request)| {
+                request.access.session != Some(session)
+                    || request.access.project != session.project()
+                    || !Arc::ptr_eq(&first.access.service, &request.access.service)
+                    || requests[..index].iter().any(|prior| prior.id == request.id)
+            })
+        {
+            return Err(GroupActivationError::InvalidGroup);
+        }
+
+        let ids: Vec<_> = requests.iter().map(|request| request.id).collect();
+        let activation = Arc::new(AtomicBool::new(false));
+        let result = (|| {
+            for request in requests {
+                let stage = (|| {
+                    let worker = self
+                        .sessions
+                        .get_mut(&request.id)
+                        .ok_or(ScriptError::UnknownSession)?;
+                    if worker.poll()? != ScriptState::Running {
+                        return Err(ScriptError::InvalidPreparation);
+                    }
+                    worker
+                        .bridge
+                        .as_ref()
+                        .ok_or(ScriptError::InvalidPreparation)?
+                        .stage_prepared(
+                            request.revision,
+                            request.access,
+                            Arc::clone(&activation),
+                        )
+                })();
+                stage.map_err(|error| (request.id, error))?;
+            }
+            // Detect a worker that died or lost its lease during staging.
+            for &id in &ids {
+                let check = (|| {
+                    if self.poll(id)? != ScriptState::Running
+                        || self.preparation_status(id)?.is_none_or(|status| {
+                            status.phase != preparation::PreparationPhase::Ready
+                        })
+                    {
+                        return Err(ScriptError::InvalidPreparation);
+                    }
+                    Ok(())
+                })();
+                check.map_err(|error| (id, error))?;
+            }
+            Ok(())
+        })();
+        if let Err((id, error)) = result {
+            let cleanup = ids
+                .into_iter()
+                .filter_map(|id| self.stop(id).err().map(|error| (id, error)))
+                .collect();
+            return Err(GroupActivationError::Worker { id, error, cleanup });
+        }
+        // Every subscription exists before any worker can observe activation.
+        activation.store(true, Ordering::Release);
+        for id in ids {
+            if let Some(bridge) = self.sessions.get(&id).and_then(|worker| worker.bridge.as_ref()) {
+                bridge.wake_activation();
+            }
+        }
+        Ok(())
+    }
+
+    /// Stop every retained worker independently on the control worker.
+    pub fn stop_all(&mut self) -> Vec<(u64, Result<ScriptState, ScriptError>)> {
+        self.sessions
+            .iter_mut()
+            .map(|(&id, worker)| (id, worker.stop().map_err(ScriptError::from)))
+            .collect()
     }
 
     fn start_inner(
