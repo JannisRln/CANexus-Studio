@@ -366,20 +366,16 @@ impl InteractiveRuntime {
     ) -> Result<InteractiveOutcome, InteractiveError> {
         self.check_generation(request.generation)?;
         match request.action {
-            InteractiveAction::Start(start) => {
-                self.start_group(scheduler, vec![start], auth, now)
-            }
-            InteractiveAction::StartGroup(starts) => {
-                self.start_group(scheduler, starts, auth, now)
-            }
+            InteractiveAction::Start(start) => self.start_group(scheduler, vec![start], auth, now),
+            InteractiveAction::StartGroup(starts) => self.start_group(scheduler, starts, auth, now),
             InteractiveAction::Stop(key) => Ok(InteractiveOutcome::Stopped(
                 self.stop_matching(scheduler, |candidate, _| candidate == key),
             )),
-            InteractiveAction::StopGroup { generator, group } => Ok(
-                InteractiveOutcome::Stopped(self.stop_matching(scheduler, |key, status| {
+            InteractiveAction::StopGroup { generator, group } => Ok(InteractiveOutcome::Stopped(
+                self.stop_matching(scheduler, |key, status| {
                     key.generator == generator && status.group == Some(group)
-                })),
-            ),
+                }),
+            )),
             InteractiveAction::StopGenerator(generator) => Ok(InteractiveOutcome::Stopped(
                 self.stop_matching(scheduler, |key, _| key.generator == generator),
             )),
@@ -498,12 +494,14 @@ impl InteractiveRuntime {
         for start in starts {
             let channel = start.plan.channel()?;
             let result = match start.plan {
-                MessagePlan::Scheduled(spec) => scheduler.start(spec, auth, now).map_err(|error| {
-                    InteractiveError::Scheduler {
-                        key: start.key,
-                        error,
-                    }
-                }),
+                MessagePlan::Scheduled(spec) => {
+                    scheduler
+                        .start(spec, auth, now)
+                        .map_err(|error| InteractiveError::Scheduler {
+                            key: start.key,
+                            error,
+                        })
+                }
                 MessagePlan::OnChange { channel, baseline } => scheduler
                     .start_on_change(channel, baseline, auth, now)
                     .map_err(|error| InteractiveError::Scheduler {
@@ -567,7 +565,10 @@ impl InteractiveRuntime {
             if !matches(key, status) {
                 continue;
             }
-            if status.run.is_some_and(|run| scheduler.withdraw_job(run.job)) {
+            if status
+                .run
+                .is_some_and(|run| scheduler.withdraw_job(run.job))
+            {
                 status.state = MessageState::Stopped;
                 count += 1;
             }
@@ -579,7 +580,10 @@ impl InteractiveRuntime {
     /// Does not touch unrelated producers or revoke measurement readiness.
     pub fn mark_central_stop(&mut self, scheduler: &TxScheduler) {
         for status in self.messages.values_mut() {
-            if status.run.is_some_and(|run| scheduler.has_job_work(run.job)) {
+            if status
+                .run
+                .is_some_and(|run| scheduler.has_job_work(run.job))
+            {
                 status.state = MessageState::Stopped;
             }
         }
@@ -615,7 +619,8 @@ impl InteractiveRuntime {
             TxEventKind::Requested { late, .. } => {
                 counters.requested += 1;
                 if let Some(previous) = counters.last_lateness {
-                    counters.max_request_jitter = counters.max_request_jitter.max(previous.abs_diff(*late));
+                    counters.max_request_jitter =
+                        counters.max_request_jitter.max(previous.abs_diff(*late));
                 }
                 counters.last_lateness = Some(*late);
                 counters.max_lateness = counters.max_lateness.max(*late);
