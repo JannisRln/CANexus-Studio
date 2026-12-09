@@ -521,7 +521,7 @@ impl HardwareStatus {
         if self.mode == OpenMode::Transmit {
             text.push_str(&format!(
                 " | TX {} accepted {} failed {} queue-full {}",
-                if h.tx_armed { "ARMED" } else { "disarmed" },
+                if h.tx_armed { "ready" } else { "unavailable" },
                 h.tx_accepted,
                 h.tx_failed,
                 h.tx_queue_full
@@ -1458,7 +1458,7 @@ impl HardwareUi {
                 return;
             }
         };
-        ui.label("Receive + Transmit is a one-capture choice. TX stays disarmed until armed.");
+        ui.label("Receive + Transmit makes the channel ready when the measurement starts.");
         for (index, (name, channel)) in project
             .definition
             .channels
@@ -1666,8 +1666,8 @@ fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetu
             ui.radio_value(&mut setup.transmit, true, "Receive + Transmit")
                 .on_hover_text(
                     "Needs init access (no other application on the channel). \
-                     Transmission still starts disarmed; one arm in the Send panel \
-                     covers every Receive + Transmit channel.",
+                     Transmission is ready after successful measurement start. Only requested \
+                     jobs send frames.",
                 );
             if setup.transmit {
                 ui.colored_label(

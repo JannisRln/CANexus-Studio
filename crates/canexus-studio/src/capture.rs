@@ -1767,9 +1767,9 @@ impl PhysicalStarter for VectorStarter {
 
 /// Owns the capture session behind the application service. Both the virtual
 /// fixture and physical Vector capture start through an exact, audited GUI
-/// grant. Arming, disarming and Stop all go through the service as the GUI
-/// client ([`TxGate`]); the scheduler and the hardware bridge remain a second
-/// gate (DEV-DEC-016). A physical device is opened and closed under the
+/// grant. Measurement readiness is established through the trusted GUI
+/// client ([`TxGate`]); the scheduler and hardware bridge remain a second
+/// gate (DEV-DEC-027). A physical device is opened and closed under the
 /// service session (see [`DriverSession`]).
 struct CaptureRuntime {
     service: SharedService,
@@ -1823,7 +1823,7 @@ impl CaptureRuntime {
             .map_err(|error| format!("Cannot bind capture client: {error:?}"))?;
         // The local GUI explicitly requested this capture. A grant covers the
         // exact provider or each selected device channel and its open mode;
-        // no TX arming or other permission follows from it.
+        // TX readiness is established separately after successful setup.
         let command = match source {
             CaptureSource::Virtual => {
                 service
@@ -1922,8 +1922,16 @@ impl CaptureRuntime {
         self.with_session(|session| upstream_loss(session, receiver))
     }
 
-    /// Applies one command from the UI queue. Arming is the user's explicit
-    /// act and always goes through the service; starts are checked against
+    /// Establishes ordinary TX readiness once, after successful measurement
+    /// setup. This grants no protected operation and starts no scheduler job.
+    fn establish_tx_readiness(&mut self, engine: &mut TxEngine, now: Duration) {
+        match self.gate.arm(&mut self.service.lock()) {
+            Ok(()) => engine.apply(TxCommand::Arm(true), now),
+            Err(reason) => engine.refuse_arm(&reason),
+        }
+    }
+
+    /// Applies one command from the UI queue. Starts are checked against
     /// the service approval at dispatch.
     fn apply_tx(
         &mut self,
@@ -1944,14 +1952,12 @@ impl CaptureRuntime {
                 }
                 self.gate.finish_canopen(&mut self.service.lock(), engine);
             }
-            TxCommand::Arm(true) if engine.canopen_busy() => {
-                engine.note("CANopen operation active; cancel before re-arming");
-            }
             TxCommand::Arm(true) => {
-                match self.gate.arm_fresh(&mut self.service.lock(), engine, now) {
-                    Ok(()) => engine.apply(TxCommand::Arm(true), now),
-                    Err(reason) => engine.refuse_arm(&reason),
-                }
+                engine.note("TX readiness is established only at measurement start");
+            }
+            TxCommand::StopAll => {
+                apply_command(hw, engine, TxCommand::StopAll, now);
+                self.service.lock().stop_measurement_tx_jobs(self.handle);
             }
             TxCommand::Arm(false) => {
                 apply_command(hw, engine, TxCommand::Arm(false), now);
@@ -1986,28 +1992,14 @@ impl CaptureRuntime {
         }
     }
 
-    /// Mirrors a handled Disarm / Stop all request into the service. The
-    /// direct safety path already ran; the service call is the second,
-    /// audited one and never replaces it. Stop all through the service also
-    /// disarms, so the engine follows.
-    fn apply_safety(
-        &mut self,
-        flags: u8,
-        hw: Option<&HardwareRuntime>,
-        engine: &mut TxEngine,
-        now: Duration,
-    ) {
+    /// Mirrors safety requests after the scheduler and adapter queues have
+    /// been stopped. Ordinary Stop all does not revoke channel readiness.
+    fn apply_safety(&mut self, flags: u8) {
         if flags & SAFETY_DISARM != 0 {
             self.gate.disarm(&mut self.service.lock());
         }
         if flags & SAFETY_STOP_ALL != 0 {
-            self.gate.stop_all(&mut self.service.lock());
-            if engine.is_armed() {
-                if let Some(hw) = hw {
-                    hw.bridge.disarm();
-                }
-                engine.force_disarm("Stop all also disarmed transmission", now);
-            }
+            self.service.lock().stop_measurement_tx_jobs(self.handle);
         }
     }
 
@@ -2211,7 +2203,6 @@ fn run(
                 });
         }
     }
-    runtime.publish(Duration::ZERO, true);
     let mut trigger_runtime = TriggerRuntime {
         host: TriggerHost::new(),
         port: triggers,
@@ -2251,6 +2242,22 @@ fn run(
     // probe; answering is a batch-handle clone, never a wait for the reader.
     let probe = canexus_core::trace_query::HistoryProbe::<CanFrame>::new();
     let _probe_guard = CloseProbeOnDrop(probe.clone());
+    // All channels have opened, the scheduler is empty and the capture
+    // resources are ready. Never enable TX on a stopped or faulted startup.
+    if target.can_arm() && !stop_flag.load(Ordering::Acquire) {
+        let faulted = hw.as_deref().is_some_and(|hw| {
+            hw.channels.iter().any(|channel| {
+                let health = channel.worker.health();
+                fatal_text(&health).is_some() || bus_off_active(&health, 0)
+            })
+        });
+        if faulted {
+            runtime.engine.refuse_arm("Hardware fault at measurement start");
+        } else {
+            capture_runtime.establish_tx_readiness(&mut runtime.engine, clock.elapsed());
+        }
+    }
+    runtime.publish(clock.elapsed(), true);
     while let Err(mpsc::TryRecvError::Empty) = command.try_recv() {
         let now = clock.elapsed();
         if probe.has_request() {
@@ -2291,7 +2298,7 @@ fn run(
         );
         let stop_requested = safety_flags != 0;
         if stop_requested {
-            capture_runtime.apply_safety(safety_flags, hw.as_deref(), &mut runtime.engine, now);
+            capture_runtime.apply_safety(safety_flags);
         }
         // Apply queued revocations before checking either TX gate and emitting.
         service_worker.pump(&capture_runtime.service_target(&history), now);
@@ -3486,8 +3493,11 @@ mod tests {
     }
 
     #[test]
-    fn disarmed_capture_sends_nothing_even_when_a_start_is_queued() {
+    fn revoked_measurement_readiness_refuses_a_queued_start() {
         let mut harness = Harness::start();
+        harness.wait_for("ready", |h| h.tx.status().armed);
+        harness.tx.request_disarm();
+        harness.wait_for("revoked", |h| !h.tx.status().armed);
         harness
             .tx
             .send(TxCommand::Start {
@@ -3513,7 +3523,7 @@ mod tests {
     }
 
     #[test]
-    fn generator_produces_confirmed_virtual_tx_samples_only_when_armed() {
+    fn generator_produces_confirmed_virtual_tx_samples_after_start() {
         use canexus_core::{
             dbc::{import::parse_dbc_source, DbcSourceId},
             transmit::generator::{
@@ -3555,12 +3565,8 @@ mod tests {
             },
         };
         let mut harness = Harness::start();
-        harness.tx.send(start()).unwrap();
-        harness.wait_for("generator refusal", |h| {
-            h.tx.status().rows.get(&1).map(|r| r.state) == Some(RowState::Rejected)
-        });
+        harness.wait_for("ready", |h| h.tx.status().armed);
         assert!(harness.test_frames().is_empty());
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
         harness.tx.send(start()).unwrap();
         harness.wait_for("generated frames", |h| h.test_frames().len() >= 3);
         harness.wait_for("generator completion", |h| {
@@ -3580,9 +3586,9 @@ mod tests {
     }
 
     #[test]
-    fn armed_one_shot_appears_exactly_once_as_a_confirmed_tx_observation() {
+    fn measurement_start_enables_one_shot_without_arming() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness
             .tx
             .send(TxCommand::Start {
@@ -3613,7 +3619,7 @@ mod tests {
     #[test]
     fn tx_observations_interleave_in_order_with_consecutive_sequences() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness
             .tx
             .send(TxCommand::Start {
@@ -3639,7 +3645,7 @@ mod tests {
     #[test]
     fn capture_stop_disposes_running_jobs_and_closes_the_link() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness
             .tx
             .send(TxCommand::Start {
@@ -3668,9 +3674,9 @@ mod tests {
     }
 
     #[test]
-    fn stop_all_goes_through_the_service_and_leaves_transmission_disarmed() {
+    fn stop_all_cancels_jobs_but_preserves_measurement_readiness() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness.wait_for("armed", |h| h.tx.status().armed);
         harness
             .tx
@@ -3685,11 +3691,9 @@ mod tests {
             .unwrap();
         harness.wait_for("cyclic traffic", |h| h.test_frames().len() >= 2);
         harness.tx.request_stop_all();
-        // The service's stop-all disarms: the engine follows and the panel
-        // sees the forced disarm, so the next start needs a new arm.
-        harness.wait_for("disarmed", |h| {
+        harness.wait_for("stopped and ready", |h| {
             let status = h.tx.status();
-            !status.armed && status.active.is_empty() && status.forced_disarms >= 1
+            status.armed && status.active.is_empty()
         });
         // Frames already handed to the driver may still be relayed; wait
         // until the count is quiet, then require that it stays quiet.
@@ -3713,12 +3717,8 @@ mod tests {
                 job: test_job(Schedule::OneShot),
             })
             .unwrap();
-        harness.wait_for("refusal", |h| {
-            h.tx.status().rows.get(&2).map(|r| r.state) == Some(RowState::Rejected)
-        });
-        // Arming again is a new explicit act and works.
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
-        harness.wait_for("re-armed", |h| h.tx.status().armed);
+        harness.wait_for("new explicit send", |h| h.test_frames().len() > settled);
+        assert!(harness.tx.status().armed);
         harness.finish();
     }
 
@@ -3730,7 +3730,6 @@ mod tests {
             snapshot: _snapshot,
             tx,
         } = harness;
-        tx.send(TxCommand::Arm(true)).unwrap();
         tx.send(TxCommand::Start {
             row: 1,
             job: test_job(Schedule::Cyclic {
@@ -3756,7 +3755,7 @@ mod tests {
     #[test]
     fn stop_all_command_ends_cyclic_traffic() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness
             .tx
             .send(TxCommand::Start {
@@ -3824,7 +3823,7 @@ mod tests {
     #[test]
     fn sequence_request_response_over_the_virtual_channel() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         // Request, wait for the fixture's 0x123 reply, then send the follow-up.
         let reply = Condition::frame(
             FrameCondition::any().with_id(IdMatch::exact(CanId::standard(0x123).unwrap())),
@@ -3865,8 +3864,11 @@ mod tests {
     }
 
     #[test]
-    fn disarmed_sequence_start_is_refused_and_sends_nothing() {
+    fn revoked_readiness_refuses_sequence_start() {
         let mut harness = Harness::start();
+        harness.wait_for("ready", |h| h.tx.status().armed);
+        harness.tx.request_disarm();
+        harness.wait_for("revoked", |h| !h.tx.status().armed);
         harness.tx.send(seq_start(vec![seq_send(0x7a5)])).unwrap();
         harness.wait_for("refusal", |h| {
             seq_state(&h.tx.status()) == Some(SeqState::Refused)
@@ -3884,7 +3886,7 @@ mod tests {
     #[test]
     fn disarm_cancels_a_looping_sequence_without_the_command_queue() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness
             .tx
             .send(seq_start(vec![
@@ -3911,7 +3913,7 @@ mod tests {
     #[test]
     fn stop_all_cancels_a_waiting_sequence() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness
             .tx
             .send(seq_start(vec![
@@ -3933,7 +3935,7 @@ mod tests {
     #[test]
     fn safety_flags_stop_and_disarm_without_using_the_command_queue() {
         let mut harness = Harness::start();
-        harness.tx.send(TxCommand::Arm(true)).unwrap();
+        harness.wait_for("ready", |h| h.tx.status().armed);
         harness
             .tx
             .send(TxCommand::Start {
@@ -4248,6 +4250,9 @@ mod tests {
     fn start_tx_on_a_disarmed_session_sends_nothing_and_counts_a_refusal() {
         let (mut capture, snapshot) = start_capture();
         let (link, tx) = (capture.triggers(), capture.tx());
+        wait_until("ready", || tx.status().armed);
+        tx.request_disarm();
+        wait_until("revoked", || !tx.status().armed);
         publish_test_row(&tx, Schedule::OneShot);
         add_trigger(
             &link,
@@ -4276,7 +4281,7 @@ mod tests {
         let (mut capture, snapshot) = start_capture();
         let (link, tx) = (capture.triggers(), capture.tx());
         publish_test_row(&tx, Schedule::OneShot);
-        tx.send(TxCommand::Arm(true)).unwrap();
+        wait_until("ready", || tx.status().armed);
         add_trigger(
             &link,
             on_demo_id(1, RearmPolicy::Once)
@@ -4295,7 +4300,7 @@ mod tests {
     fn a_missing_row_is_refused_and_counted() {
         let (mut capture, snapshot) = start_capture();
         let (link, tx) = (capture.triggers(), capture.tx());
-        tx.send(TxCommand::Arm(true)).unwrap();
+        wait_until("ready", || tx.status().armed);
         add_trigger(
             &link,
             on_demo_id(1, RearmPolicy::Once)
@@ -4314,7 +4319,7 @@ mod tests {
         let (mut capture, snapshot) = start_capture();
         let (link, tx) = (capture.triggers(), capture.tx());
         publish_test_row(&tx, cyclic());
-        tx.send(TxCommand::Arm(true)).unwrap();
+        wait_until("ready", || tx.status().armed);
         // Starts on the demo frame; the second trigger stops the job as soon
         // as its own Tx frames are observed.
         add_trigger(
@@ -4348,7 +4353,7 @@ mod tests {
         let (mut capture, snapshot) = start_capture();
         let (link, tx) = (capture.triggers(), capture.tx());
         publish_test_row(&tx, cyclic());
-        tx.send(TxCommand::Arm(true)).unwrap();
+        wait_until("ready", || tx.status().armed);
         add_trigger(
             &link,
             on_demo_id(1, RearmPolicy::Once)
@@ -4982,7 +4987,7 @@ mod tests {
 
     #[test]
     #[ignore = "needs CANEXUS_TEST_SHIM"]
-    fn hardware_transmit_needs_the_arm_and_disarms_on_request_and_stop() {
+    fn hardware_transmit_is_ready_after_open_and_revoked_on_stop() {
         let (mut capture, snapshot) = start_hardware_capture(OpenMode::Transmit);
         let tx = capture.tx();
         assert!(tx.target().is_physical() && tx.target().can_arm());
@@ -5000,13 +5005,8 @@ mod tests {
                 schedule: Schedule::OneShot,
             },
         };
-        // Disarmed: refused, nothing reaches the adapter.
-        tx.send(start(1, HARDWARE_CHANNEL)).unwrap();
-        wait_until("the refusal", || tx.status().rows.contains_key(&1));
+        wait_until("ready after open", || tx.status().armed);
         assert_eq!(tx_frames(&snapshot), 0);
-        // Armed: the echo of the sent frame arrives as a Tx observation.
-        tx.send(TxCommand::Arm(true)).unwrap();
-        wait_until("armed", || tx.status().armed);
         wait_until("adapter armed", || {
             capture
                 .hardware_status()
@@ -5046,9 +5046,16 @@ mod tests {
                 .hardware_status()
                 .is_some_and(|status| !status.health.tx_armed)
         });
-        // Re-arm, then stop: the final health shows a disarmed adapter.
+        // A stale arm request cannot restore readiness after revocation.
         tx.send(TxCommand::Arm(true)).unwrap();
-        wait_until("re-armed", || tx.status().armed);
+        tx.send(start(4, HARDWARE_CHANNEL)).unwrap();
+        wait_until("new request refused", || {
+            tx.status()
+                .rows
+                .get(&4)
+                .is_some_and(|row| row.error.is_some())
+        });
+        assert!(!tx.status().armed);
         stop_and_wait(&mut capture);
         let status = capture.hardware_status().unwrap();
         assert!(!status.health.tx_armed);
@@ -5074,14 +5081,13 @@ mod tests {
 
     #[test]
     #[ignore = "needs CANEXUS_TEST_SHIM"]
-    fn two_channels_round_trip_with_one_arm_and_distinct_channels() {
+    fn two_channels_round_trip_with_measurement_readiness() {
         let (mut capture, snapshot) =
             start_multi_capture(&[OpenMode::Transmit, OpenMode::Transmit]);
         let tx = capture.tx();
         assert_eq!(tx.target().channels(), vec![0, 1]);
         assert_eq!(capture.hardware_statuses().len().max(2), 2);
-        // One arm covers both channels.
-        tx.send(TxCommand::Arm(true)).unwrap();
+        // Measurement start establishes readiness for both channels.
         wait_until("armed", || tx.status().armed);
         wait_until("both adapters armed", || {
             let statuses = capture.hardware_statuses();

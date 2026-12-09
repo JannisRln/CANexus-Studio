@@ -2389,8 +2389,6 @@ enum CommandId {
     About,
     ShowBusStatistics,
     ShowAccessAudit,
-    ArmTransmit,
-    DisarmTransmit,
     StopAllTransmit,
 }
 
@@ -2444,16 +2442,6 @@ const COMMANDS: &[Command] = &[
     },
     // The transmit commands reach the worker through the same Send panel
     // methods as the buttons, so the application service sees one path.
-    Command {
-        id: CommandId::ArmTransmit,
-        label: "Arm transmission",
-        keywords: "transmit tx arm send",
-    },
-    Command {
-        id: CommandId::DisarmTransmit,
-        label: "Disarm transmission",
-        keywords: "transmit tx disarm send safety",
-    },
     Command {
         id: CommandId::StopAllTransmit,
         label: "Stop all transmission",
@@ -3293,8 +3281,6 @@ impl App {
                 {
                     self.layout_message = Some(format!("Unable to change panels: {error:?}"));
                 }
-            }
-        }
         // Hidden by default and absent from the toolbar until opened (from
         // the palette); only then does it offer a way to hide it again.
         if self.layout.contains(&Panel::AccessAudit) && ui.button("Hide Access & Audit").clicked() {
@@ -3539,29 +3525,12 @@ impl App {
                 return Some(reason);
             }
         }
-        let tx_commands = [
-            CommandId::ArmTransmit,
-            CommandId::DisarmTransmit,
-            CommandId::StopAllTransmit,
-        ];
-        if tx_commands.contains(&id) {
-            let running = self.capture.as_ref().filter(|c| !c.is_stopping());
-            let Some(capture) = running else {
-                return Some("Start a capture to transmit.");
+        if id == CommandId::StopAllTransmit {
+            return if self.capture.as_ref().is_some_and(|c| !c.is_stopping()) {
+                None
+            } else {
+                Some("Start a capture to transmit.")
             };
-            if id == CommandId::ArmTransmit {
-                let target = capture.tx().target().clone();
-                if target.is_physical() {
-                    return Some(
-                        "Arming a real bus needs the explicit confirmation in the Send panel.",
-                    );
-                }
-                if !target.can_arm() {
-                    return Some("This capture cannot transmit.");
-                }
-            }
-            // Disarm and Stop all are always available while a capture runs.
-            return None;
         }
         if id == CommandId::ShowAccessAudit && self.layout.contains(&Panel::AccessAudit) {
             return Some("Access & Audit is already open.");
@@ -3677,19 +3646,15 @@ impl App {
                     },
                 );
             }
-            CommandId::ArmTransmit | CommandId::DisarmTransmit | CommandId::StopAllTransmit => {
-                // The same Send panel methods as its checkbox and Stop all
-                // button: one path to the worker and its application service.
+            CommandId::StopAllTransmit => {
                 let link = self
                     .capture
                     .as_ref()
                     .filter(|capture| !capture.is_stopping())
                     .map(Capture::tx);
-                match id {
-                    CommandId::ArmTransmit => self.send.set_armed(link.as_ref(), true),
-                    CommandId::DisarmTransmit => self.send.set_armed(link.as_ref(), false),
-                    _ => self.send.stop_all(link.as_ref()),
-                }
+                self.send.stop_all(link.as_ref());
+            }
+        }
             }
             CommandId::FloatPanel(panel) => {
                 let panel = self.resolve_command_panel(panel);
@@ -5640,48 +5605,32 @@ mod tests {
     }
 
     #[test]
-    fn palette_and_buttons_reach_the_same_service_with_the_same_audit() {
-        let armed = |s: &service_link::ServiceSnapshot| !s.approvals.is_empty();
-        let disarmed = |s: &service_link::ServiceSnapshot| s.approvals.is_empty();
+    fn palette_and_buttons_stop_jobs_without_revoking_measurement_readiness() {
         let stopped = |s: &service_link::ServiceSnapshot| {
-            s.routine
+            s.control
                 .iter()
-                .any(|line| line.text.contains("tx.stop_all"))
+                .any(|line| line.text.contains("OwnerStopAllTx"))
         };
-
-        // Buttons: the Send panel's checkbox and Stop all button call these.
         let mut buttons = App::new(false, None);
         buttons.start();
         let link = buttons.capture.as_ref().unwrap().tx();
-        buttons.send.set_armed(Some(&link), true);
-        wait_for_snapshot(&buttons, armed);
-        buttons.send.set_armed(Some(&link), false);
-        wait_for_snapshot(&buttons, disarmed);
+        wait_for_snapshot(&buttons, |s| !s.approvals.is_empty());
         buttons.send.stop_all(Some(&link));
         let by_buttons = wait_for_snapshot(&buttons, stopped);
 
-        // Palette: the same registered command ids through the dispatcher.
         let mut palette = App::new(false, None);
         palette.start();
+        wait_for_snapshot(&palette, |s| !s.approvals.is_empty());
         assert!(palette
-            .command_availability(CommandId::ArmTransmit)
+            .command_availability(CommandId::StopAllTransmit)
             .is_none());
-        palette.execute_command(CommandId::ArmTransmit);
-        wait_for_snapshot(&palette, armed);
-        palette.execute_command(CommandId::DisarmTransmit);
-        wait_for_snapshot(&palette, disarmed);
         palette.execute_command(CommandId::StopAllTransmit);
         let by_palette = wait_for_snapshot(&palette, stopped);
 
-        let (a, b) = (audit_shape(&by_buttons), audit_shape(&by_palette));
-        assert_eq!(a, b, "one boundary, one audit");
-        assert!(
-            a.iter().any(|line| line.contains("tx.arm"))
-                && a.iter().any(|line| line.contains("tx.disarm"))
-                && a.iter().any(|line| line.contains("tx.stop_all")),
-            "{a:?}"
-        );
-        // Start and Stop use the single execute_command for both entry points.
+        for snapshot in [&by_buttons, &by_palette] {
+            assert!(!snapshot.approvals.is_empty());
+            assert!(audit_shape(snapshot).iter().any(|line| line.contains("tx.arm")));
+        }
         buttons.execute_command(CommandId::StopCapture);
         palette.execute_command(CommandId::StopCapture);
         stop_and_join(&mut buttons);
@@ -5689,18 +5638,10 @@ mod tests {
     }
 
     #[test]
-    fn transmit_palette_commands_are_unavailable_without_a_capture_and_never_arm_a_real_bus() {
-        let app = App::new(false, None);
-        for id in [
-            CommandId::ArmTransmit,
-            CommandId::DisarmTransmit,
-            CommandId::StopAllTransmit,
-        ] {
-            assert!(app.command_availability(id).is_some(), "{id:?}");
-        }
-        // Executing while unavailable is a no-op, never a panic.
-        let mut app = app;
-        app.execute_command(CommandId::ArmTransmit);
+    fn stop_all_is_unavailable_without_a_capture() {
+        let mut app = App::new(false, None);
+        assert!(app.command_availability(CommandId::StopAllTransmit).is_some());
+        app.execute_command(CommandId::StopAllTransmit);
         assert!(app.capture.is_none());
     }
 
@@ -5730,7 +5671,6 @@ mod tests {
         app.start();
         let link = app.capture.as_ref().unwrap().service();
         let tx = app.capture.as_ref().unwrap().tx();
-        app.send.set_armed(Some(&tx), true);
         wait_for_snapshot(&app, |s| !s.approvals.is_empty());
         for _ in 0..3 {
             run_ui_frame(&context, egui::RawInput::default(), |ui| {
