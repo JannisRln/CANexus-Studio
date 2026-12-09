@@ -5124,14 +5124,15 @@ impl eframe::App for App {
         let mut geometries = Vec::new();
         if let Some(pages) = &mut self.project_pages {
             let model = pages.model().clone();
+            let namespace = pages.window_namespace();
             let placement = pages.windows().clone();
             let busy = self.project.workspace_busy();
             let context = ui.ctx().clone();
             for window in &mut pages.detached {
                 let page = window.window.active.clone();
                 let window_id = window.window.id;
-                let viewport = egui::ViewportId::from_hash_of((dock_id, "page-window", window_id));
-                let area = egui::Id::new(("detached-page", window_id, &page));
+                let viewport = egui::ViewportId::from_hash_of((namespace, window_id));
+                let area = egui::Id::new((namespace, window_id, &page));
                 let size = window.initial_size.unwrap_or([900, 600]);
                 let title = format!("CANexus Studio | Window {window_id}");
                 let mut builder = egui::ViewportBuilder::default()
