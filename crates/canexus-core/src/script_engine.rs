@@ -2203,12 +2203,12 @@ except TypeError:
     pass
 else:
     raise AssertionError("writable buffer")
+import os
 try:
-    first.as_numpy()
-except ImportError:
-    pass
-else:
     array = first.as_numpy()
+except ImportError:
+    assert not os.environ.get("CANEXUS_REQUIRE_NUMPY"), "required NumPy missing"
+else:
     assert not array.flags.writeable
     assert array.dtype.itemsize == 144 and array["sequence"][0] == 1
     assert array["data"][0, 63] == 63

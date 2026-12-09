@@ -543,7 +543,10 @@ impl Binding {
             return Err("unknown_client");
         }
         if let Some(prepared) = &self.prepared {
-            return prepared.active().ok_or("not_activated")?.receive_buffer(request);
+            return prepared
+                .active()
+                .ok_or("not_activated")?
+                .receive_buffer(request);
         }
         let params: WaitParams =
             serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
@@ -1282,7 +1285,10 @@ fn serve(
             Err(code) => (error_reply(request.id, code), Vec::new()),
         };
         let mut encoded = serde_json::to_vec(&reply)?;
-        let response_limit = if matches!(request.method.as_str(), "wait_can" | "wait_signals" | "wait_can_buffer") {
+        let response_limit = if matches!(
+            request.method.as_str(),
+            "wait_can" | "wait_signals" | "wait_can_buffer"
+        ) {
             request
                 .params
                 .get("max_bytes")
@@ -1512,7 +1518,10 @@ mod tests {
         assert_eq!(binary_wait_limit(128, 1168), Ok(1));
         assert_eq!(binary_wait_limit(128, 1312), Ok(2));
         assert_eq!(binary_wait_limit(128, MAX_RESPONSE_BYTES), Ok(128));
-        assert_eq!(binary_wait_limit(128, MAX_RESPONSE_BYTES + 1), Err("invalid_byte_budget"));
+        assert_eq!(
+            binary_wait_limit(128, MAX_RESPONSE_BYTES + 1),
+            Err("invalid_byte_budget")
+        );
     }
 
     #[test]

@@ -51,8 +51,7 @@ pub(super) fn encode(frames: &[Observed<CanFrame>]) -> Vec<u8> {
             TimestampQuality::Synchronized => 2,
             TimestampQuality::Discontinuous => 3,
         };
-        record[80..80 + usize::from(frame.value.data_len())]
-            .copy_from_slice(frame.value.data());
+        record[80..80 + usize::from(frame.value.data_len())].copy_from_slice(frame.value.data());
     }
     bytes
 }
