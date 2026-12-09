@@ -524,7 +524,8 @@ os._exit(7)
     let service = Arc::new(Mutex::new(AppService::new(
         CaptureProviders::new(false),
         SessionConfig {
-            ingest: IngestConfig::new(1, 4, 2).unwrap(),
+            // One recorder subscription and three independent script consumers.
+            ingest: IngestConfig::new(1, 4, 4).unwrap(),
             flush_after: Duration::from_millis(10),
             stop_grace: Duration::ZERO,
             clock: FlushClock::Manual,
