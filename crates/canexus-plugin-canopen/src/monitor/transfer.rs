@@ -1,9 +1,9 @@
 //! Reuse the headless SDO reconstruction engine without exposing TX or
 //! retaining an unbounded transaction history.
 
+use crate::canopen::{sdo, NodeId};
 use canexus_core::{
     can::CanFrame,
-    canopen::{sdo, NodeId},
     event::{ChannelId, Observed},
     SourceId,
 };
@@ -14,7 +14,8 @@ const PREVIEW: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) enum Status {
+/// Latest passive SDO transfer status, not proof of device configuration.
+pub enum Status {
     #[default]
     None,
     Pending,
@@ -34,7 +35,8 @@ pub(super) enum Status {
 }
 
 impl Status {
-    pub(super) fn text(self) -> String {
+    /// Human-readable status with retained evidence.
+    pub fn text(self) -> String {
         match self {
             Self::None => "None observed".into(),
             Self::Pending => "Awaiting matching frames (1 s inactivity timeout)".into(),
@@ -74,7 +76,8 @@ impl Status {
     }
 }
 
-pub(super) struct Tracker {
+/// Bounded passive SDO state for one configured server and capture epoch.
+pub struct Tracker {
     monitor: Result<sdo::Monitor, sdo::ConfigError>,
     status: Status,
 }
@@ -82,7 +85,7 @@ pub(super) struct Tracker {
 impl Tracker {
     /// Reserve all transfer storage during channel initialization, never
     /// on the frame delivery path.
-    pub(super) fn new(source: SourceId, channel: ChannelId, node: NodeId) -> Self {
+    pub fn new(source: SourceId, channel: ChannelId, node: NodeId) -> Self {
         let monitor = sdo::Monitor::new(source, channel, node, CAPACITY, TIMEOUT);
         let status = if monitor.is_ok() {
             Status::None
@@ -92,7 +95,8 @@ impl Tracker {
         Self { monitor, status }
     }
 
-    pub(super) fn observe(&mut self, event: &Observed<CanFrame>, now: Duration) {
+    /// Consume an observed frame on this configured connection.
+    pub fn observe(&mut self, event: &Observed<CanFrame>, now: Duration) {
         let Ok(monitor) = &mut self.monitor else {
             return;
         };
@@ -125,7 +129,8 @@ impl Tracker {
         };
     }
 
-    pub(super) fn expire(&mut self, now: Duration) {
+    /// Expire a pending operation on the monotonic capture timeline.
+    pub fn expire(&mut self, now: Duration) {
         let Ok(monitor) = &mut self.monitor else {
             return;
         };
@@ -142,7 +147,8 @@ impl Tracker {
         }
     }
 
-    pub(super) fn status(&self, uncertain: bool, finished: bool) -> Status {
+    /// Project status, suppressing correlation after capture uncertainty.
+    pub fn status(&self, uncertain: bool, finished: bool) -> Status {
         if uncertain {
             Status::Uncertain
         } else if finished && matches!(self.status, Status::Pending) {

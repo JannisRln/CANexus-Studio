@@ -2,28 +2,26 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        dictionary::{Address, DataType, Value, ValueError, Width},
-        eds::{Description, Format, Limits},
-        sdo::{
-            client::{self, Authorization, Config, Endpoint, Permission},
-            scheduler::{
-                host::{Failure, Host, Routed},
-                Dispatch, Drive, Error as OwnerError, Live, Receive, Report, Status,
-            },
-        },
-        tools::{
-            live_read::{
-                Interpretation, PlanError, ReadOperation, ReadPlan, ReadState, StartError,
-            },
-            observation,
-        },
-        Heartbeat, NodeId,
-    },
     event::ChannelId,
     time::TimestampOrigin,
     transmit::{TargetKind, TxAuthorization, TxConfig, TxRequest, TxScheduler},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    dictionary::{Address, DataType, Value, ValueError, Width},
+    eds::{Description, Format, Limits},
+    sdo::{
+        client::{self, Authorization, Config, Endpoint, Permission},
+        scheduler::{
+            host::{Failure, Host, Routed},
+            Dispatch, Drive, Error as OwnerError, Live, Receive, Report, Status,
+        },
+    },
+    tools::{
+        live_read::{Interpretation, PlanError, ReadOperation, ReadPlan, ReadState, StartError},
+        observation,
+    },
+    Heartbeat, NodeId,
 };
 use std::time::Duration;
 

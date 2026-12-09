@@ -2,15 +2,15 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags},
-    canopen::{
-        dictionary::{Address, Value},
-        eds::{Description, Format, Limits, Problem},
-        pdo::{Kind, Number},
-        tools::{self, Fault},
-        NodeId,
-    },
     event::ChannelId,
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    dictionary::{Address, Value},
+    eds::{Description, Format, Limits, Problem},
+    pdo::{Kind, Number},
+    tools::{self, Fault},
+    NodeId,
 };
 use std::{
     ffi::OsString,

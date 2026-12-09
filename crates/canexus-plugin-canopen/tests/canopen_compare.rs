@@ -1,6 +1,6 @@
 //! Configuration comparison distinguishes candidates from unresolved changes.
 
-use canexus_core::canopen::{
+use canexus_plugin_canopen::canopen::{
     dictionary::{Address, Value},
     eds::{Description, Format, Limits},
     tools::compare::{rows, Error, Kind, Selected},

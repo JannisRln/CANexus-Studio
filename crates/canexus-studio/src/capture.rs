@@ -527,9 +527,9 @@ impl TxLink {
     /// Unbound route selection. The capture worker assigns the generation.
     pub(crate) fn canopen_endpoint(
         channel: ChannelId,
-        node: canexus_core::canopen::NodeId,
-    ) -> canexus_core::canopen::sdo::client::Endpoint {
-        canexus_core::canopen::sdo::client::Endpoint {
+        node: canexus_plugin_canopen::canopen::NodeId,
+    ) -> canexus_plugin_canopen::canopen::sdo::client::Endpoint {
+        canexus_plugin_canopen::canopen::sdo::client::Endpoint {
             source: SOURCE,
             channel,
             node,
