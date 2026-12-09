@@ -29,7 +29,8 @@ The following order is mandatory for integration:
    scheduler and assign each worker a fresh service client. Do not copy
    approvals from a GUI client. Prepare definitions are inert.
 2. On the existing native worker call reconcile before polling the shared
-   scheduler and before handing requests to the adapter; include next_deadline
+   scheduler, processing pending confirmations and before handing requests to
+   the adapter; include next_deadline
    in its wake calculation. Validate each script-owned request again at
    the final dispatch fence under the established service/TX lock order.
    Existing scheduler and adapter checks still apply to all requests.
@@ -37,14 +38,15 @@ The following order is mandatory for integration:
    disconnect the client. A disconnected/expired/revoked operation is also
    detected by reconcile even with no Python traffic. Reconcile central
    Stop all and generation changes; withdraw unclaimed adapter requests
-   via the existing pending-set/adapter-queue fence. Driver-accepted frames
+   via the existing pending-set/adapter-queue fence. A withdrawn request must
+   never bypass dispatch checks merely because its registry entry no longer exists. Driver-accepted frames
    cannot be recalled. Do not restore jobs on reconnect.
 4. Fan out each drained scheduler event exactly once to the bridge in
    addition to existing consumers. After reconcile and complete event fanout,
    call finish. A completed schedule is not confirmation; wait for pending
    requests to settle. Results distinguish request lateness, hardware versus
    other confirmation provenance, failures, deadline, cancellation, skipped
-   slots and conservative global event loss. Service Done means result
+   slots and conservative global event loss and duplicate/out-of-order fanout. Service Done means result
    delivery, not successful transmission. Revoked clients cannot obtain results.
 
 The registry cannot enforce its contract if the host bypasses these hooks;

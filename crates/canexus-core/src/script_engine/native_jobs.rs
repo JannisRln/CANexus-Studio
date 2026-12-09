@@ -248,7 +248,9 @@ impl NativeTxDefinition {
                 return Err(NativeTxError::UnsupportedCondition);
             }
         }
-        if self.deadline.is_some_and(|deadline| deadline <= now) {
+        if self.deadline.is_some_and(|deadline| {
+            deadline <= now || deadline.as_nanos() > u128::from(u64::MAX)
+        }) {
             return Err(NativeTxError::InvalidDeadline);
         }
         Ok(())
@@ -291,6 +293,8 @@ struct Owned {
     deadline: Option<Duration>,
     stop_generation: u64,
     events_dropped_at_start: u64,
+    last_event_seq: Option<u64>,
+    invalid_event_order: bool,
     evidence: Evidence,
 }
 
@@ -403,6 +407,8 @@ impl NativeTxJobs {
             deadline: definition.deadline,
             stop_generation: scheduler.stop_generation(),
             events_dropped_at_start: scheduler.stats().events_dropped,
+            last_event_seq: None,
+            invalid_event_order: false,
             evidence: Evidence::default(),
         };
         let job = match scheduler.start(definition.spec, &owned.authorization, now) {
@@ -458,8 +464,10 @@ impl NativeTxJobs {
     }
 
     /// Fence revoked, disconnected, expired or centrally stopped jobs before
-    /// polling and before dispatch. No worker IPC is needed for cyclic jobs.
-    /// Deadline expiry also withdraws already-pending adapter requests.
+    /// polling, processing confirmations and dispatch. No worker IPC is needed
+    /// for cyclic jobs.
+    /// Deadline expiry also withdraws already-pending adapter requests; the
+    /// deadline is measured in host time, not an adapter timestamp domain.
     pub fn reconcile(
         &mut self,
         service: &mut AppService,
@@ -564,6 +572,11 @@ impl NativeTxJobs {
         let Some(owned) = self.jobs.get_mut(&job) else {
             return;
         };
+        if owned.last_event_seq.is_some_and(|seq| event.seq <= seq) {
+            owned.invalid_event_order = true;
+            return;
+        }
+        owned.last_event_seq = Some(event.seq);
         let evidence = &mut owned.evidence;
         match &event.kind {
             TxEventKind::Requested { late, .. } => {
@@ -606,11 +619,23 @@ impl NativeTxJobs {
     pub fn finish(&mut self, service: &mut AppService, scheduler: &TxScheduler) {
         let scope = Scope::Session(self.session);
         self.jobs.retain(|job, owned| {
+            if owned.stop_generation != scheduler.stop_generation()
+                || !owned.authorized(service, self.session)
+            {
+                // Reconcile must still run before polling or dispatch. If the
+                // job has work, keep its ownership record for withdrawal there.
+                if scheduler.has_job_work(*job) {
+                    return true;
+                }
+                let _ = service.cancel_operation(owned.client, owned.operation);
+                return false;
+            }
             if scheduler.has_job_work(*job) {
                 return true;
             }
             let evidence = &owned.evidence;
-            let event_loss = scheduler.stats().events_dropped != owned.events_dropped_at_start;
+            let event_loss = owned.invalid_event_order
+                || scheduler.stats().events_dropped != owned.events_dropped_at_start;
             let outcome = if evidence.deadline_expired {
                 "deadline_expired"
             } else if event_loss {

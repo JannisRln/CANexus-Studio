@@ -9,7 +9,11 @@ use canexus_core::{
         TxEndpoint, SERVICE_VERSION,
     },
     can::{CanFrame, CanFrameFlags, CanId},
-    event::ChannelId,
+    dbc::{
+        import::{import_dbc, DbcMessage},
+        DbcCatalog, DbcChannel, DbcSourceId,
+    },
+    event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{BatchBudget, IngestConfig},
     script_engine::native_jobs::{
         LogicalTxRoute, NativeTxBinding, NativeTxDefinition, NativeTxJobs, PreparedTxAction,
@@ -19,7 +23,7 @@ use canexus_core::{
         provider::{CaptureProviders, ProviderId},
         FlushClock, SessionConfig,
     },
-    time::TimestampOrigin,
+    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     transmit::{TargetKind, TxConfig, TxJobSpec, TxScheduler, TxStep},
     SourceId,
 };
@@ -485,6 +489,135 @@ fn event_loss_does_not_report_false_tx_success() {
     let worker = rig.worker(true);
     let id = rig.start(worker, cyclic(Some(1)), ms(0));
     assert_eq!(rig.tick(ms(10)), 1);
+    let result = rig.result(worker, id);
+    assert_eq!(result["outcome"], "indeterminate");
+    assert_eq!(result["event_loss"], true);
+}
+
+fn speed_message() -> DbcMessage {
+    let text = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\n\nBO_ 291 Engine: 8 ECU\n SG_ Speed : 0|16@1+ (0.1,-40) [0|1000] \"km/h\" ECU\n";
+    let source = import_dbc(DbcSourceId::new(1), true, text).unwrap().source;
+    let channel = DbcChannel {
+        source: SourceId::new(1),
+        channel: CHANNEL,
+    };
+    let catalog = DbcCatalog::new(channel, vec![source]).unwrap();
+    let observed = Observed {
+        id: RawEventId {
+            source: channel.source,
+            sequence: 0,
+        },
+        channel: CHANNEL,
+        timestamp: EventTimestamp::new(
+            0,
+            ClockDomainId::new(1),
+            TimestampResolution::new(1, 1).unwrap(),
+            TimestampOrigin::Synthetic,
+            TimestampQuality::Uncorrelated,
+        ),
+        direction: EventDirection::Rx,
+        value: CanFrame::new(
+            CanId::standard(291).unwrap(),
+            CanFrameFlags::CLASSIC,
+            0,
+            &[],
+        )
+        .unwrap(),
+    };
+    catalog
+        .default_interpretation(&observed)
+        .unwrap()
+        .definition
+        .clone()
+}
+
+#[test]
+fn signal_update_is_owned_and_preserves_scheduler_phase() {
+    let mut rig = Rig::new();
+    let worker = rig.worker(true);
+    let other = rig.worker(true);
+    let id = rig.start(
+        worker,
+        definition(
+            TxJobSpec::SignalDriven {
+                channel: CHANNEL,
+                id: CanId::standard(0x123).unwrap(),
+                flags: CanFrameFlags::CLASSIC,
+                message: speed_message(),
+                values: vec![("Speed".into(), 60.0)],
+                initial_delay: Duration::ZERO,
+                period: ms(10),
+                repetitions: Some(2),
+            },
+            None,
+        ),
+        ms(0),
+    );
+    let first = rig.scheduler.poll(ms(0)).unwrap();
+    assert_eq!(&first[0].frame.data()[..2], &[0xe8, 0x03]);
+    rig.scheduler
+        .confirm(first[0].request, ms(0), TimestampOrigin::Synthetic)
+        .unwrap();
+    rig.deliver();
+    assert!(rig
+        .jobs
+        .update_signal(&rig.service, &mut rig.scheduler, other, id, ("Speed", 0.0), ms(5))
+        .is_err());
+    rig.jobs
+        .update_signal(&rig.service, &mut rig.scheduler, worker, id, ("Speed", 100.0), ms(5))
+        .unwrap();
+    assert!(rig.scheduler.poll(ms(9)).unwrap().is_empty());
+    let last = rig.scheduler.poll(ms(10)).unwrap();
+    assert_eq!(&last[0].frame.data()[..2], &[0x78, 0x05]);
+    rig.scheduler
+        .confirm(last[0].request, ms(10), TimestampOrigin::Hardware)
+        .unwrap();
+    rig.deliver();
+    let result = rig.result(worker, id);
+    assert_eq!(result["outcome"], "completed");
+    // Synthetic fixture of the provenance path, not physical hardware proof.
+    assert_eq!(result["evidence"]["hardware_confirmed"], 1);
+}
+
+#[test]
+fn revocation_and_regrant_cannot_resurrect_a_pending_operation() {
+    let mut rig = Rig::new();
+    let worker = rig.worker(true);
+    let old = rig.start(worker, cyclic(None), ms(0));
+    let pending = rig.scheduler.poll(ms(10)).unwrap();
+    let scope = Scope::Session(rig.session);
+    let permission = Permission::Transmit(ENDPOINT);
+    rig.service.revoke(worker, scope, permission);
+    rig.service.grant(worker, scope, permission).unwrap();
+    assert!(rig
+        .jobs
+        .validate_dispatch(&rig.service, &rig.scheduler, &pending[0], ms(10))
+        .is_err());
+    rig.jobs.reconcile(&mut rig.service, &mut rig.scheduler, ms(10));
+    assert!(!rig.scheduler.is_request_pending(pending[0].request));
+    assert_eq!(rig.service.operation_status(worker, old).unwrap().state,
+        OperationState::Cancelled);
+    let new = rig.start(worker, cyclic(Some(1)), ms(10));
+    assert_ne!(old, new);
+    assert_eq!(rig.tick(ms(20)), 1);
+    assert_eq!(rig.result(worker, new)["outcome"], "completed");
+}
+
+#[test]
+fn duplicate_fanout_is_indeterminate_not_success() {
+    let mut rig = Rig::new();
+    let worker = rig.worker(true);
+    let id = rig.start(worker, cyclic(Some(1)), ms(0));
+    let pending = rig.scheduler.poll(ms(10)).unwrap();
+    rig.scheduler
+        .confirm(pending[0].request, ms(10), TimestampOrigin::Synthetic)
+        .unwrap();
+    let events = rig.scheduler.drain_events(usize::MAX);
+    for event in &events {
+        rig.jobs.observe(event);
+        rig.jobs.observe(event);
+    }
+    rig.jobs.finish(&mut rig.service, &rig.scheduler);
     let result = rig.result(worker, id);
     assert_eq!(result["outcome"], "indeterminate");
     assert_eq!(result["event_loss"], true);
