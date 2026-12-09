@@ -141,6 +141,22 @@ fn same_dispatcher_denies_every_origin_until_explicitly_granted() {
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id, ProviderId::VirtualCan);
         assert!(!providers[0].transmit);
+        if origin == Origin::Plugin {
+            // Capture control belongs to the measurement owner, not plugins.
+            assert_eq!(
+                host.grant(
+                    client,
+                    Scope::Project(project),
+                    Permission::StartCapture(ProviderId::VirtualCan),
+                )
+                .unwrap_err()
+                .kind(),
+                ErrorKind::PermissionDenied
+            );
+            error(run(&mut host, client, command), ErrorKind::PermissionDenied);
+            host.disconnect(client);
+            continue;
+        }
         host.grant(
             client,
             Scope::Project(project),
