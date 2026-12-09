@@ -382,9 +382,15 @@ def main():
         return
 
     verify_trace_control_names(find_app, click_app)
-    for theme in ("System theme", "Dark theme", "Light theme"):
-        find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON)
-    click_app("Dark theme", pyatspi.ROLE_TOGGLE_BUTTON)
+    # Verify the compact menu and all three preferences via native accessibility.
+    current_theme = "System"
+    for next_theme in ("Dark", "Light", "System", "Dark"):
+        click_app(f"Theme: {current_theme}")
+        for theme in ("System theme", "Dark theme", "Light theme"):
+            find_app(theme, pyatspi.ROLE_TOGGLE_BUTTON, actionable=True)
+        click_app(f"{next_theme} theme", pyatspi.ROLE_TOGGLE_BUTTON)
+        find_app(f"Theme: {next_theme}", actionable=True)
+        current_theme = next_theme
     # Pin both Trace views to their first page so Follow cannot scroll row 1
     # out of the small Xvfb window before the click (CI race). Both panels
     # name the checkbox "Follow", so switch off every match, not the first.
@@ -405,7 +411,7 @@ def main():
     assert verify_capture_pressure(find_app) >= live_peak, "Capture reset its queue peak on stop"
     print(
         "AT-SPI API check passed: distinct primary/comparison Trace controls, named theme "
-        "controls, Dark theme action, virtual capture with queue peak, FD Inspector and both Trace modes"
+        "menu, all theme actions, virtual capture with queue peak, FD Inspector and both Trace modes"
     )
 
 
