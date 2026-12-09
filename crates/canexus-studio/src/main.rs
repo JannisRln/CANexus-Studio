@@ -10,6 +10,7 @@ mod capture;
 mod channel_map_ui;
 mod dbc_library;
 mod demo_traffic;
+mod design_system;
 mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
@@ -72,6 +73,7 @@ use craft_ui::{
     },
     layout::{SplitAxis, SplitSize},
 };
+use design_system::configure_theme;
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
@@ -2813,6 +2815,10 @@ impl App {
                 self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
                 self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
                 self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
+                ui.separator();
+                self.menu_command(ui, CommandId::ShowBusStatistics, "Show Bus Statistics");
+                self.menu_command(ui, CommandId::ShowAccessAudit, "Show Access & Audit");
+                ui.separator();
                 if self.project.open_project().is_none()
                     && ui.button("Manage workspace panels").clicked()
                 {
@@ -4969,37 +4975,6 @@ fn default_layout() -> Layout<Panel> {
         }),
         floating: Vec::new(),
     }
-}
-
-fn configure_theme(ctx: &egui::Context) {
-    let color = egui::Color32::from_rgb;
-    // Dark palette from docs/design/tokens.json.
-    let mut dark = egui::Visuals::dark();
-    dark.panel_fill = color(11, 18, 26);
-    dark.window_fill = color(16, 28, 39);
-    dark.faint_bg_color = color(21, 37, 50);
-    dark.extreme_bg_color = color(16, 28, 39);
-    dark.widgets.inactive.weak_bg_fill = color(21, 37, 50);
-    dark.widgets.hovered.weak_bg_fill = color(29, 51, 66);
-    dark.selection.bg_fill = color(29, 51, 66);
-    dark.selection.stroke.color = color(37, 211, 191);
-    ctx.set_visuals_of(egui::Theme::Dark, dark);
-
-    // Keep the entire desktop, not just dock bodies, on a readable light palette.
-    let mut light = egui::Visuals::light();
-    light.panel_fill = color(244, 247, 250);
-    light.window_fill = color(255, 255, 255);
-    light.faint_bg_color = color(235, 240, 245);
-    light.extreme_bg_color = color(255, 255, 255);
-    light.widgets.noninteractive.bg_fill = color(235, 240, 245);
-    light.widgets.noninteractive.bg_stroke.color = color(186, 199, 210);
-    light.widgets.noninteractive.fg_stroke.color = color(32, 45, 59);
-    light.widgets.inactive.weak_bg_fill = color(226, 234, 241);
-    light.widgets.inactive.fg_stroke.color = color(32, 45, 59);
-    light.widgets.hovered.weak_bg_fill = color(211, 226, 239);
-    light.selection.bg_fill = color(190, 223, 242);
-    light.selection.stroke.color = color(16, 74, 105);
-    ctx.set_visuals_of(egui::Theme::Light, light);
 }
 
 fn main() -> eframe::Result {
