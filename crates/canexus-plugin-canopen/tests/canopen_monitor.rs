@@ -2,16 +2,16 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        decode, DecodeError, Emergency, Heartbeat, Message, NetworkMonitor, NmtCommand, NmtTarget,
-        NodeId, ObserveError, Presence, PresenceError,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{BatchBudget, BoundedIngest, IngestConfig},
     session::{CaptureSession, FlushClock, SessionConfig},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     virtual_can::{VirtualCanAdapter, VirtualCanFixture},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    decode, DecodeError, Emergency, Heartbeat, Message, NetworkMonitor, NmtCommand, NmtTarget,
+    NodeId, ObserveError, Presence, PresenceError,
 };
 use std::time::Duration;
 

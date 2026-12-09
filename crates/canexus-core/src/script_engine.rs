@@ -2116,4 +2116,178 @@ def start():
         }
         service.lock().unwrap().stop_capture(session).unwrap();
     }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn event_wait_batches_sparse_delivery_and_stop_do_not_block_capture() {
+        use crate::app_service::{
+            AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION,
+        };
+        use crate::can::{CanFrame, CanFrameFlags, CanId};
+        use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::script_ipc::ScriptCanChannel;
+        use crate::session::{
+            provider::{CaptureProviders, ProviderId, StartedProvider},
+            FlushClock, SessionConfig,
+        };
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+        use crate::SourceId;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "wait.py",
+            r#"import canexus
+from pathlib import Path
+import threading
+import time
+
+assert canexus.transport_info() == {
+    "control": "inherited_pipe_json_v1", "data": "loopback_json_v1"}
+# A control request must complete while a separate live-data wait is pending.
+started = threading.Event()
+results = []
+def receive_empty():
+    started.set()
+    results.append(canexus.wait_can(timeout_ms=1000, max_bytes=4096))
+worker = threading.Thread(target=receive_empty)
+worker.start()
+assert started.wait(1)
+time.sleep(0.05)
+assert canexus.ping() == {"ipc_version": 1}
+assert worker.is_alive(), "control request was serialized behind data wait"
+worker.join(3)
+assert not worker.is_alive()
+assert len(results) == 1 and not results[0]["frames"], results
+Path("waiting").touch()
+batches = []
+def receive(page):
+    assert page["generation"] > 0
+    assert len(page["frames"]) == 1
+    assert page["frames"][0]["sequence"] == 0
+    assert page["frames"][0]["data"] == [42]
+    batches.append(page)
+canexus.run(on_batch=receive, batch_size=1, max_bytes=4096, stop=lambda: bool(batches))
+Path("received").touch()
+# The owner can stop capture while the worker is in a live wait.
+Path("stopping").touch()
+while True:
+    try:
+        canexus.wait_can(timeout_ms=1000)
+    except canexus.ScriptApiError as error:
+        if error.code == "unavailable":
+            continue
+        raise
+"#,
+        );
+        let service = Arc::new(Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(4, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::RealTime,
+            },
+            BatchBudget::new(64 * 1024),
+        )));
+        let source = SourceId::new(1);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(source, 1).unwrap(),
+            )
+        };
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_sdk(
+                1,
+                &fixture.project(),
+                "wait.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: Some(session),
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_channels: vec![ScriptCanChannel {
+                        name: "powertrain".into(),
+                        source,
+                        channel: ChannelId::new(1),
+                        dbc: None,
+                    }],
+                },
+            )
+            .unwrap();
+        wait_until(|| fixture.0.join("waiting").exists());
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source,
+                        sequence: 0,
+                    },
+                    channel: ChannelId::new(1),
+                    timestamp: EventTimestamp::new(
+                        0,
+                        ClockDomainId::new(1),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        1,
+                        &[42],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+        // Sparse input never fills the four-frame capture batch; both
+        // consumers must wake from the capture-owned flush deadline.
+        let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(received.batch.events()[0].id.sequence, 0);
+        wait_until(|| fixture.0.join("stopping").exists());
+        assert!(fixture.0.join("received").exists());
+        service.lock().unwrap().stop_capture(session).unwrap();
+        finished(&mut engine, 1);
+        assert_ne!(engine.poll(1).unwrap(), ScriptState::Running);
+        assert_eq!(independent.status().unwrap().overflow_events, 0);
+    }
 }

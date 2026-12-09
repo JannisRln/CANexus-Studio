@@ -3,6 +3,8 @@ import copy
 import json
 import os
 import runpy
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -22,8 +24,6 @@ _wire_in = sys.stdin.buffer
 os.dup2(2, 1)
 sys.stdout = sys.stderr
 sys.stdin = open(os.devnull, encoding="utf-8")
-_lock = threading.Lock()
-_next_id = 0
 
 
 class ScriptApiError(RuntimeError):
@@ -34,44 +34,98 @@ class ScriptApiError(RuntimeError):
         self.code = code
 
 
-def _call(method, params):
-    global _next_id
-    with _lock:
-        _next_id += 1
-        request = json.dumps(
-            {"version": _VERSION, "id": _next_id, "method": method, "params": params},
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8") + b"\n"
-        if len(request) > _MAX_REQUEST:
-            raise ScriptApiError("request_too_large")
-        try:
-            _wire_out.write(request)
-            _wire_out.flush()
-            line = _wire_in.readline(_MAX_RESPONSE + 1)
-        except OSError as error:
-            raise ScriptApiError("connection_closed") from error
-        if not line:
-            raise ScriptApiError("connection_closed")
-        if len(line) > _MAX_RESPONSE or not line.endswith(b"\n"):
-            raise ScriptApiError("invalid_response")
-        try:
-            reply = json.loads(line)
-        except (ValueError, UnicodeError) as error:
-            raise ScriptApiError("invalid_response") from error
-        if (
-            not isinstance(reply, dict)
-            or reply.get("version") != _VERSION
-            or reply.get("id") != _next_id
-            or ("result" in reply) == ("error" in reply)
-        ):
-            raise ScriptApiError("invalid_response")
-        if "error" in reply:
-            error = reply["error"]
-            if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+class _Wire:
+    """Independent ordered request/reply stream with a bounded frame size."""
+
+    def __init__(self, reader, writer):
+        self._reader = reader
+        self._writer = writer
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self._broken = False
+
+    def call(self, method, params):
+        with self._lock:
+            if self._broken:
+                raise ScriptApiError("connection_closed")
+            self._next_id += 1
+            request = json.dumps(
+                {"version": _VERSION, "id": self._next_id,
+                 "method": method, "params": params},
+                separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8") + b"\n"
+            if len(request) > _MAX_REQUEST:
+                raise ScriptApiError("request_too_large")
+            try:
+                self._writer.write(request)
+                self._writer.flush()
+                line = self._reader.readline(_MAX_RESPONSE + 1)
+            except OSError as error:
+                self._broken = True
+                raise ScriptApiError("connection_closed") from error
+            if not line:
+                self._broken = True
+                raise ScriptApiError("connection_closed")
+            if len(line) > _MAX_RESPONSE or not line.endswith(b"\n"):
+                self._broken = True
                 raise ScriptApiError("invalid_response")
-            raise ScriptApiError(error["code"])
-        return reply["result"]
+            try:
+                reply = json.loads(line)
+            except (ValueError, UnicodeError) as error:
+                self._broken = True
+                raise ScriptApiError("invalid_response") from error
+            if (
+                not isinstance(reply, dict)
+                or reply.get("version") != _VERSION
+                or reply.get("id") != self._next_id
+                or ("result" in reply) == ("error" in reply)
+            ):
+                self._broken = True
+                raise ScriptApiError("invalid_response")
+            if "error" in reply:
+                error = reply["error"]
+                if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+                    self._broken = True
+                    raise ScriptApiError("invalid_response")
+                raise ScriptApiError(error["code"])
+            return reply["result"]
+
+
+_control = _Wire(_wire_in, _wire_out)
+
+
+def _call(method, params):
+    return _control.call(method, params)
+
+
+def _open_data():
+    # The secret crosses only the inherited control pipe and the loopback
+    # authentication exchange, never project configuration or process args.
+    token = secrets.token_hex(32)
+    info = _call("open_data", {"token": token})
+    if info.get("transport") != "loopback_json_v1":
+        raise ScriptApiError("unsupported_data_transport")
+    try:
+        connection = socket.create_connection(("127.0.0.1", info["port"]), timeout=5)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        connection.sendall(token.encode("ascii") + b"\n")
+        reader = connection.makefile("rb")
+        if reader.readline(4) != b"OK\n":
+            raise ScriptApiError("data_authentication_failed")
+        connection.settimeout(None)
+        return connection, _Wire(reader, connection.makefile("wb"))
+    except OSError as error:
+        raise ScriptApiError("data_unavailable") from error
+
+
+# Establish the independent stream before loading any project code, including
+# authorized Prepare. A live binding is still mandatory for actual delivery.
+_data_socket, _data = _open_data()
+
+
+def transport_info():
+    """Report the negotiated transport; no implicit downgrade is performed."""
+    return {"control": "inherited_pipe_json_v1", "data": "loopback_json_v1"}
 
 
 def ping():
@@ -110,7 +164,30 @@ def poll_can(limit=32, *, channel=None):
     """Read live CAN observations and cumulative subscription overflow."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
-    return _call("poll_can", {"limit": limit, **_channel_params(channel)})
+    return _data.call("poll_can", {"limit": limit, **_channel_params(channel)})
+
+
+def _wait_timeout(timeout_ms):
+    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 1000:
+        raise ValueError("timeout_ms must be 1..1000")
+    return timeout_ms
+
+
+def _byte_budget(max_bytes, decoded):
+    minimum = 16384 if decoded else 2560
+    if type(max_bytes) is not int or not minimum <= max_bytes <= _MAX_RESPONSE:
+        raise ValueError(f"max_bytes must be {minimum}..{_MAX_RESPONSE}")
+    return max_bytes
+
+
+def wait_can(limit=32, *, channel=None, timeout_ms=1000, max_bytes=_MAX_RESPONSE):
+    """Wait for a bounded live CAN batch or deadline, without periodic polling."""
+    if type(limit) is not int or not 1 <= limit <= 32:
+        raise ValueError("limit must be an integer from 1 to 32")
+    return _data.call("wait_can", {
+        "limit": limit, "timeout_ms": _wait_timeout(timeout_ms),
+        "max_bytes": _byte_budget(max_bytes, False), **_channel_params(channel),
+    })
 
 
 def signal_key(can_id, name, *, extended=False):
@@ -135,12 +212,7 @@ def _signal_keys(signals):
     return keys
 
 
-def poll_signals(limit=4, *, signals=None, channel=None):
-    """Read live frames with the default DBC interpretation and omission counts.
-
-    Shares the same cursor as poll_can; do not alternate them to duplicate
-    delivery. Each frame has signals and signals_omitted fields.
-    """
+def _signal_page_params(limit, signals, channel):
     if type(limit) is not int or not 1 <= limit <= 4:
         raise ValueError("limit must be an integer from 1 to 4")
     params = {"limit": limit, **_channel_params(channel)}
@@ -149,7 +221,25 @@ def poll_signals(limit=4, *, signals=None, channel=None):
             {"can_id": can_id, "extended": extended, "name": name}
             for can_id, extended, name in _signal_keys(signals)
         ]
-    return _call("poll_signals", params)
+    return params
+
+
+def poll_signals(limit=4, *, signals=None, channel=None):
+    """Read live frames with the default DBC interpretation and omission counts.
+
+    Shares the same cursor as poll_can; do not alternate them to duplicate
+    delivery. Each frame has signals and signals_omitted fields.
+    """
+    return _data.call("poll_signals", _signal_page_params(limit, signals, channel))
+
+
+def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000,
+                 max_bytes=_MAX_RESPONSE):
+    """Wait for a bounded DBC-decoded batch on the same live cursor."""
+    params = _signal_page_params(limit, signals, channel)
+    params["timeout_ms"] = _wait_timeout(timeout_ms)
+    params["max_bytes"] = _byte_budget(max_bytes, True)
+    return _data.call("wait_signals", params)
 
 
 class SignalCache:
@@ -172,10 +262,14 @@ class SignalCache:
         self.pending_events = None
         self.last_poll_error = None
 
-    def refresh(self):
-        """Consume one bounded selected page and update last-observed samples."""
+    def refresh(self, *, timeout_ms=None, max_bytes=_MAX_RESPONSE):
+        """Consume a selected page; optionally block until an event/deadline."""
         try:
-            page = poll_signals(signals=self._keys, channel=self._channel)
+            if timeout_ms is None:
+                page = poll_signals(signals=self._keys, channel=self._channel)
+            else:
+                page = wait_signals(signals=self._keys, channel=self._channel,
+                                    timeout_ms=timeout_ms, max_bytes=max_bytes)
         except ScriptApiError as error:
             self.last_poll_error = error.code
             if error.code not in ("unavailable", "rate_limited"):
@@ -225,80 +319,106 @@ class SignalCache:
         }
 
 
-def run(*, on_frame=None, on_signal=None, on_timer=None, on_loss=None,
-        on_signal_loss=None, signals=None, cache=None, channel=None,
-        interval_ms=100, poll_ms=20, stop=None):
-    """Run callbacks serially on this script thread until stop() is true.
+def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
+        on_loss=None, on_signal_loss=None, signals=None, cache=None, channel=None,
+        interval_ms=100, poll_ms=20, batch_size=None, max_bytes=_MAX_RESPONSE,
+        stop=None):
+    """Wait for live batches and dispatch callbacks serially on this thread.
 
-    Timers use host monotonic time, skip missed ticks and do not claim real-time
-    or replay-clock scheduling. Callback exceptions terminate the loop.
-    on_loss receives the cumulative subscription overflow count.
-    on_signal(signal, frame) includes per-signal decode errors. If entries are
-    omitted, on_signal_loss(count, frame) is called or the loop raises.
+    The host wakes the wait on publication, or it returns at a deadline.
+    poll_ms is retained as the stop-predicate check / busy-retry interval,
+    not a live-data polling interval. The capture session owns sparse flush.
+    on_batch receives the bounded page (including generation and loss).
+    Timers remain Python orchestration timers, not native engineering jobs.
     """
-    if on_frame is None and on_signal is None and on_timer is None:
-        raise ValueError("at least one callback is required")
+    if all(fn is None for fn in (on_frame, on_signal, on_batch, on_timer)) and cache is None:
+        raise ValueError("at least one callback or cache is required")
     _channel_params(channel)
     if cache is not None and channel is not None:
         raise ValueError("choose the channel on SignalCache instead")
     if cache is not None and not isinstance(cache, SignalCache):
         raise TypeError("cache must be a SignalCache")
     if signals is not None:
-        if cache is not None or on_signal is None:
-            raise ValueError("signals requires on_signal and no cache")
+        if cache is not None or (on_signal is None and on_batch is None):
+            raise ValueError("signals requires on_signal or on_batch and no cache")
         signals = _signal_keys(signals)
-    if on_loss is not None and on_frame is None and on_signal is None and cache is None:
-        raise ValueError("on_loss requires a frame or signal callback")
-    if on_signal_loss is not None and on_signal is None:
-        raise ValueError("on_signal_loss requires on_signal")
-    if any(fn is not None and not callable(fn)
-           for fn in (on_frame, on_signal, on_timer, on_loss, on_signal_loss, stop)):
+    live = any(fn is not None for fn in (on_frame, on_signal, on_batch)) or cache is not None
+    decoded = on_signal is not None or signals is not None or cache is not None
+    if on_loss is not None and not live:
+        raise ValueError("on_loss requires a live callback or cache")
+    if on_signal_loss is not None and not decoded:
+        raise ValueError("on_signal_loss requires decoded events")
+    if any(fn is not None and not callable(fn) for fn in (
+            on_frame, on_signal, on_batch, on_timer, on_loss, on_signal_loss, stop)):
         raise TypeError("callbacks must be callable")
     if type(interval_ms) is not int or not 10 <= interval_ms <= 3600000:
         raise ValueError("interval_ms must be 10..3600000")
     if type(poll_ms) is not int or not 10 <= poll_ms <= 1000:
         raise ValueError("poll_ms must be 10..1000")
+    _byte_budget(max_bytes, decoded)
+    maximum = 4 if decoded else 32
+    if batch_size is None:
+        batch_size = maximum
+    if type(batch_size) is not int or not 1 <= batch_size <= maximum:
+        raise ValueError("invalid batch_size for the selected event type")
+    if cache is not None and batch_size != maximum:
+        raise ValueError("SignalCache uses its fixed bounded page size")
     period = interval_ms / 1000
     next_timer = time.monotonic() + period
     overflow = 0
     while stop is None or not stop():
-        if on_frame is not None or on_signal is not None or cache is not None:
-            try:
-                if cache is not None:
-                    page = cache.refresh()
-                elif on_signal is not None:
-                    page = poll_signals(signals=signals, channel=channel)
-                else:
-                    page = poll_can(channel=channel)
-            except ScriptApiError as error:
-                if error.code not in ("unavailable", "rate_limited"):
-                    raise
-            else:
-                if page["overflow_events"] != overflow:
-                    overflow = page["overflow_events"]
-                    if on_loss is not None:
-                        on_loss(overflow)
-                for frame in page["frames"]:
-                    if stop is not None and stop():
-                        return
-                    if on_signal is not None:
-                        if frame["signals_omitted"]:
-                            if on_signal_loss is None:
-                                raise ScriptApiError("signal_page_truncated")
-                            on_signal_loss(frame["signals_omitted"], frame)
-                        for signal in frame["signals"]:
-                            if stop is not None and stop():
-                                return
-                            on_signal(signal, frame)
-                    if on_frame is not None:
-                        on_frame(frame)
         now = time.monotonic()
         if on_timer is not None and now >= next_timer:
             on_timer()
-            # Skip missed periods without a burst of callbacks.
             now = time.monotonic()
             next_timer += (int((now - next_timer) / period) + 1) * period
-        time.sleep(poll_ms / 1000)
+            if stop is not None and stop():
+                return
+        timeout_ms = poll_ms if stop is not None else 1000
+        if on_timer is not None:
+            timeout_ms = min(timeout_ms, max(1, int((next_timer - now) * 1000) + 1))
+        if not live:
+            time.sleep(timeout_ms / 1000)
+            continue
+        try:
+            if cache is not None:
+                page = cache.refresh(timeout_ms=timeout_ms, max_bytes=max_bytes)
+            elif decoded:
+                page = wait_signals(batch_size, signals=signals, channel=channel,
+                                    timeout_ms=timeout_ms, max_bytes=max_bytes)
+            else:
+                page = wait_can(batch_size, channel=channel, timeout_ms=timeout_ms,
+                                max_bytes=max_bytes)
+        except ScriptApiError as error:
+            if error.code not in ("unavailable", "rate_limited"):
+                raise
+            # Explicit transient control-plane contention, not empty-queue polling.
+            time.sleep(min(timeout_ms, poll_ms) / 1000)
+            continue
+        lost = page["overflow_events"] != overflow
+        if lost:
+            overflow = page["overflow_events"]
+            if on_loss is not None:
+                on_loss(overflow)
+        if stop is not None and stop():
+            return
+        if on_batch is not None and (page["frames"] or lost):
+            on_batch(page)
+        for frame in page["frames"]:
+            if stop is not None and stop():
+                return
+            if decoded and frame["signals_omitted"]:
+                if on_signal_loss is not None:
+                    on_signal_loss(frame["signals_omitted"], frame)
+                elif on_signal is not None:
+                    raise ScriptApiError("signal_page_truncated")
+            if on_signal is not None:
+                for signal in frame["signals"]:
+                    if stop is not None and stop():
+                        return
+                    on_signal(signal, frame)
+            if on_frame is not None:
+                on_frame(frame)
 
 
 # Inject only the host-owned API into the interpreter. No ECU-side install.
@@ -309,8 +429,11 @@ sdk.ping = ping
 sdk.project_info = project_info
 sdk.trace = trace
 sdk.channels = channels
+sdk.transport_info = transport_info
 sdk.poll_can = poll_can
+sdk.wait_can = wait_can
 sdk.poll_signals = poll_signals
+sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
 sdk.SignalCache = SignalCache
 sdk.run = run

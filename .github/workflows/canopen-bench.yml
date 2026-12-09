@@ -4,13 +4,14 @@ on:
     branches: [main]
     paths:
       - 'crates/canexus-hardware/examples/canopen_probe.rs'
+      - 'crates/canexus-plugin-canopen/**'
       - '.github/workflows/canopen-bench.yml'
   push:
     branches: [main]
     paths:
       - 'crates/canexus-hardware/examples/canopen_probe.rs'
       - 'crates/canexus-hardware/src/**'
-      - 'crates/canexus-core/src/canopen/**'
+      - 'crates/canexus-plugin-canopen/**'
       - '.github/workflows/canopen-bench.yml'
   workflow_dispatch:
 permissions:

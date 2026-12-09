@@ -1,13 +1,8 @@
 //! Streaming, single-channel offline CANopen network monitoring.
 
 use crate::{log_format, open_frame_source, LogFormat};
-use canexus_core::{
-    can::CanFormat,
-    canopen::{NetworkMonitor, NodeId, ObserveError, Presence},
-    event::ChannelId,
-    time::EventTimestamp,
-    SourceId,
-};
+use canexus_core::{can::CanFormat, event::ChannelId, time::EventTimestamp, SourceId};
+use canexus_plugin_canopen::canopen::{NetworkMonitor, NodeId, ObserveError, Presence};
 use std::{
     ffi::OsString,
     io::{BufWriter, Write},

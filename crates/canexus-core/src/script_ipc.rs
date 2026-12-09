@@ -1,6 +1,8 @@
 //! Internal, versioned JSON-line IPC for trusted Python workers.
 //! Stdout is protocol-only; stderr carries user output.
 
+mod data_transport;
+
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Origin, Permission, ProjectHandle, Reply, Scope,
     SessionHandle, TraceQuery, TraceSelector, SERVICE_VERSION,
@@ -21,6 +23,7 @@ use crate::script_engine::{
 };
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
+use data_transport::DataTransport;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -38,6 +41,10 @@ pub const IPC_VERSION: u16 = 1;
 pub const MAX_REQUEST_BYTES: usize = 4096;
 /// Maximum response bytes, including the newline.
 pub const MAX_RESPONSE_BYTES: usize = 65536;
+// Conservative encoded bounds include escaping, numeric fields and separators.
+const PAGE_ENVELOPE_BYTES: usize = 1024;
+const RAW_FRAME_JSON_BYTES: usize = 1536;
+const DECODED_FRAME_JSON_BYTES: usize = 15360;
 /// The script API deliberately exposes smaller pages than the core service.
 pub const MAX_SCRIPT_TRACE_ROWS: u32 = 64;
 /// Maximum logical CAN channels per managed worker.
@@ -326,7 +333,7 @@ impl Binding {
             match subscription {
                 Ok(subscription) => events.push(CanEvents {
                     channel,
-                    subscription,
+                    subscription: Arc::new(subscription),
                     batch: None,
                     offset: 0,
                     last_poll: None,
@@ -507,67 +514,112 @@ impl Binding {
             .map_err(|error| error.kind())
     }
 
-    fn poll_can(
-        &self,
-        limit: u32,
-        decode: bool,
-        selected: Option<&[SignalSelector]>,
-        channel: Option<&str>,
-    ) -> Result<Value, &'static str> {
+    fn receive_can(&self, query: CanQuery<'_>) -> Result<Value, &'static str> {
         let session = self.session.ok_or("invalid_scope")?;
-        let service = self.service.upgrade().ok_or("unavailable")?;
-        let service = service.try_lock().map_err(|_| "unavailable")?;
-        if self.closed.load(Ordering::Acquire) {
-            return Err("unknown_client");
-        }
-        let mut events = self.events.lock().map_err(|_| "unavailable")?;
-        let index = channel_index(&events, channel, self.requires_channel)?;
-        let source = events[index].channel.source;
-        if let Err(error) =
-            service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
-        {
-            events.retain(|state| state.channel.source != source);
-            return Err(error_name(error.kind()));
-        }
-        let state = &mut events[index];
-        let dbc = if decode {
-            Some(Arc::clone(state.channel.dbc.as_ref().ok_or("missing_dbc")?))
-        } else {
-            None
-        };
-        let now = Instant::now();
-        if state
-            .last_poll
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(10))
-        {
-            return Err("rate_limited");
-        }
-        state.last_poll = Some(now);
-        if let (Some(dbc), Some(selected)) = (&dbc, selected) {
-            validate_signal_selection(dbc, selected)?;
-        }
-        // Keep authorization and dequeue under the same service guard.
-        // Copy at most one bounded page, then release the service before JSON.
-        let (frames, overflow, pending) = state.take(limit as usize)?;
-        let logical_channel = state.channel.name.clone();
-        drop(events);
-        drop(service);
-        Ok(json!({
-            "generation": session.generation().get(),
-            "logical_channel": logical_channel,
-            "frames": frames.iter().map(|frame| {
-                let mut value = can_json(frame);
-                value["logical_channel"] = json!(logical_channel);
-                if let Some(dbc) = &dbc {
-                    let (signals, omitted) = decode_signals(dbc, frame, selected);
-                    value["signals"] = json!(signals);
-                    value["signals_omitted"] = json!(omitted);
+        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let began = Instant::now();
+        let mut first = true;
+        loop {
+            let service = shared_service.try_lock().map_err(|_| "unavailable")?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("unknown_client");
+            }
+            let mut events = self.events.lock().map_err(|_| "unavailable")?;
+            let index = channel_index(&events, query.channel, self.requires_channel)?;
+            let source = events[index].channel.source;
+            if let Err(error) =
+                service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
+            {
+                events.retain(|state| state.channel.source != source);
+                return Err(error_name(error.kind()));
+            }
+            let state = &mut events[index];
+            let dbc = if query.decode {
+                Some(Arc::clone(state.channel.dbc.as_ref().ok_or("missing_dbc")?))
+            } else {
+                None
+            };
+            if first {
+                if query.wait.is_none() {
+                    let now = Instant::now();
+                    if state
+                        .last_poll
+                        .is_some_and(|last| now.duration_since(last) < Duration::from_millis(10))
+                    {
+                        return Err("rate_limited");
+                    }
+                    state.last_poll = Some(now);
                 }
-                value
-            }).collect::<Vec<_>>(),
-            "overflow_events": overflow,
-            "pending_events": pending,
-        }))
+                if let (Some(dbc), Some(selected)) = (&dbc, query.selected) {
+                    validate_signal_selection(dbc, selected)?;
+                }
+                first = false;
+            }
+            // Authorize each dequeue. The bounded scan may consume a page of
+            // unrelated observations sharing the same physical source.
+            let (frames, overflow, pending) = state.take(query.limit as usize)?;
+            let remaining = query
+                .wait
+                .unwrap_or_default()
+                .saturating_sub(began.elapsed());
+            if !frames.is_empty() || remaining.is_zero() {
+                let logical_channel = state.channel.name.clone();
+                drop(events);
+                drop(service);
+                return Ok(json!({
+                    "generation": session.generation().get(),
+                    "logical_channel": logical_channel,
+                    "frames": frames.iter().map(|frame| {
+                        let mut value = can_json(frame);
+                        value["logical_channel"] = json!(logical_channel);
+                        if let Some(dbc) = &dbc {
+                            let (signals, omitted) = decode_signals(dbc, frame, query.selected);
+                            value["signals"] = json!(signals);
+                            value["signals_omitted"] = json!(omitted);
+                        }
+                        value
+                    }).collect::<Vec<_>>(),
+                    "overflow_events": overflow,
+                    "pending_events": pending,
+                }));
+            }
+            let subscription = Arc::clone(&state.subscription);
+            drop(events);
+            drop(service);
+            if pending != 0 {
+                // Already queued/retained work: scan again within the same
+                // deadline rather than waiting for another publication.
+                continue;
+            }
+
+            // The existing capture condition variable wakes on publication or
+            // detach. No service or event mutex is held during the wait.
+            match subscription.recv_timeout(remaining) {
+                Ok(batch) => {
+                    let mut events = self.events.lock().map_err(|_| "unavailable")?;
+                    let state = events
+                        .iter_mut()
+                        .find(|state| Arc::ptr_eq(&state.subscription, &subscription))
+                        .ok_or("stale_handle")?;
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err("unknown_client");
+                    }
+                    // One serial IPC reader owns the cursor. Keep the newly
+                    // received batch even if the service is busy on recheck.
+                    if state.batch.is_some() {
+                        return Err("invalid_event_state");
+                    }
+                    state.batch = Some(batch);
+                    state.offset = 0;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("stale_handle");
+                }
+            }
+            // Recheck the live client, session and source grant before any
+            // delivery, including a timeout response. No stale batch escapes.
+        }
     }
 
     fn channels(&self) -> Result<Value, &'static str> {
@@ -695,7 +747,13 @@ impl Binding {
                 if !(1..=32).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(params.limit, false, None, params.channel.as_deref())
+                self.receive_can(CanQuery {
+                    limit: params.limit,
+                    decode: false,
+                    selected: None,
+                    channel: params.channel.as_deref(),
+                    wait: None,
+                })
             }
             "poll_signals" => {
                 let params: SignalPollParams =
@@ -703,12 +761,34 @@ impl Binding {
                 if !(1..=4).contains(&params.limit) {
                     return Err("invalid_params");
                 }
-                self.poll_can(
-                    params.limit,
-                    true,
-                    params.signals.as_deref(),
-                    params.channel.as_deref(),
-                )
+                self.receive_can(CanQuery {
+                    limit: params.limit,
+                    decode: true,
+                    selected: params.signals.as_deref(),
+                    channel: params.channel.as_deref(),
+                    wait: None,
+                })
+            }
+            "wait_can" | "wait_signals" => {
+                let params: WaitParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                let decode = request.method == "wait_signals";
+                let maximum = if decode { 4 } else { 32 };
+                if !(1..=maximum).contains(&params.limit)
+                    || !(1..=1000).contains(&params.timeout_ms)
+                    || (!decode && params.signals.is_some())
+                {
+                    return Err("invalid_params");
+                }
+                let max_bytes = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
+                let limit = bounded_wait_limit(params.limit, decode, max_bytes)?;
+                self.receive_can(CanQuery {
+                    limit,
+                    decode,
+                    selected: params.signals.as_deref(),
+                    channel: params.channel.as_deref(),
+                    wait: Some(Duration::from_millis(params.timeout_ms)),
+                })
             }
             _ => Err("unsupported_method"),
         }
@@ -760,10 +840,26 @@ fn channel_index(
 // allocations occur on the capture path and no extra publisher is installed.
 struct CanEvents {
     channel: ScriptCanChannel,
-    subscription: Subscription,
+    subscription: Arc<Subscription>,
     batch: Option<CaptureBatch>,
     offset: usize,
     last_poll: Option<Instant>,
+}
+
+// A waiting bridge may hold an Arc temporarily; detach explicitly so close
+// wakes that wait without waiting for the last Arc to be dropped.
+impl Drop for CanEvents {
+    fn drop(&mut self) {
+        self.subscription.unsubscribe();
+    }
+}
+
+struct CanQuery<'a> {
+    limit: u32,
+    decode: bool,
+    selected: Option<&'a [SignalSelector]>,
+    channel: Option<&'a str>,
+    wait: Option<Duration>,
 }
 
 type CanPage = (Vec<Observed<CanFrame>>, u64, u64);
@@ -994,6 +1090,29 @@ struct SignalPollParams {
     signals: Option<Vec<SignalSelector>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitParams {
+    limit: u32,
+    timeout_ms: u64,
+    max_bytes: Option<usize>,
+    channel: Option<String>,
+    signals: Option<Vec<SignalSelector>>,
+}
+
+fn bounded_wait_limit(limit: u32, decode: bool, max_bytes: usize) -> Result<u32, &'static str> {
+    let frame_bound = if decode {
+        DECODED_FRAME_JSON_BYTES
+    } else {
+        RAW_FRAME_JSON_BYTES
+    };
+    if max_bytes > MAX_RESPONSE_BYTES || max_bytes < PAGE_ENVELOPE_BYTES + frame_bound {
+        return Err("invalid_byte_budget");
+    }
+    let fits = (max_bytes - PAGE_ENVELOPE_BYTES) / frame_bound;
+    Ok(limit.min(fits as u32))
+}
+
 #[derive(Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct SignalSelector {
@@ -1042,7 +1161,25 @@ fn error_reply(id: u64, code: &str) -> Value {
     json!({"version": IPC_VERSION, "id": id, "error": {"code": code}})
 }
 
-fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) -> io::Result<()> {
+fn is_data_method(method: &str) -> bool {
+    matches!(
+        method,
+        "poll_can" | "poll_signals" | "wait_can" | "wait_signals"
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenDataParams {
+    token: String,
+}
+
+fn serve(
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    binding: &Binding,
+    mut execute: impl FnMut(&Request) -> Result<Value, &'static str>,
+) -> io::Result<()> {
     let mut previous = 0;
     while !binding.closed.load(Ordering::Acquire) {
         let Some(request) = read_request(&mut reader)? else {
@@ -1055,12 +1192,23 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) ->
             ));
         }
         previous = request.id;
-        let reply = match binding.execute(&request) {
+        let reply = match execute(&request) {
             Ok(result) => json!({"version": IPC_VERSION, "id": request.id, "result": result}),
             Err(code) => error_reply(request.id, code),
         };
         let mut encoded = serde_json::to_vec(&reply)?;
-        if encoded.len() >= MAX_RESPONSE_BYTES {
+        let response_limit = if matches!(request.method.as_str(), "wait_can" | "wait_signals") {
+            request
+                .params
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| (PAGE_ENVELOPE_BYTES..=MAX_RESPONSE_BYTES).contains(value))
+                .unwrap_or(MAX_RESPONSE_BYTES)
+        } else {
+            MAX_RESPONSE_BYTES
+        };
+        if encoded.len() >= response_limit {
             encoded = serde_json::to_vec(&error_reply(request.id, "response_too_large"))?;
         }
         encoded.push(b'\n');
@@ -1073,6 +1221,7 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) ->
 pub(super) struct Bridge {
     binding: Arc<Binding>,
     failed: Arc<AtomicBool>,
+    data: Arc<DataTransport>,
     thread: JoinHandle<()>,
 }
 
@@ -1084,24 +1233,47 @@ impl Bridge {
     ) -> io::Result<Self> {
         let binding = Arc::new(binding);
         let failed = Arc::new(AtomicBool::new(false));
+        let data = Arc::new(DataTransport::default());
+        let thread_data = Arc::clone(&data);
         let thread_binding = Arc::clone(&binding);
         let thread_failed = Arc::clone(&failed);
         let thread = thread::Builder::new()
             .name("canexus-script-ipc".into())
             .spawn(move || {
-                if serve(BufReader::new(output), input, &thread_binding).is_err() {
+                let result = serve(BufReader::new(output), input, &thread_binding, |request| {
+                    if request.version != IPC_VERSION {
+                        return Err("incompatible_version");
+                    }
+                    if thread_binding.closed.load(Ordering::Acquire) {
+                        return Err("unknown_client");
+                    }
+                    if is_data_method(&request.method) {
+                        return Err("wrong_transport");
+                    }
+                    if request.method == "open_data" {
+                        let params: OpenDataParams = serde_json::from_value(request.params.clone())
+                            .map_err(|_| "invalid_params")?;
+                        let port = thread_data.open(&thread_binding, &params.token)?;
+                        return Ok(json!({"port": port, "transport": "loopback_json_v1"}));
+                    }
+                    thread_binding.execute(request)
+                });
+                if result.is_err() {
                     thread_failed.store(true, Ordering::Release);
                 }
+                thread_data.close();
                 thread_binding.close();
             })?;
         Ok(Self {
             binding,
             failed,
+            data,
             thread,
         })
     }
 
     pub(super) fn close(&self) {
+        self.data.close();
         self.binding.close();
     }
 
@@ -1125,11 +1297,11 @@ impl Bridge {
     }
 
     pub(super) fn finished(&self) -> bool {
-        self.thread.is_finished()
+        self.thread.is_finished() && self.data.finished()
     }
 
     pub(super) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.failed.load(Ordering::Acquire) || self.data.failed()
     }
 }
 
@@ -1245,5 +1417,195 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decode_signals(&catalog, &event, None), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn wait_page_byte_budget_is_bounded_before_dequeue() {
+        use crate::can::CanFrameFlags;
+        use crate::event::RawEventId;
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+
+        assert_eq!(bounded_wait_limit(32, false, 4096), Ok(2));
+        assert_eq!(bounded_wait_limit(4, true, 16384), Ok(1));
+        assert_eq!(bounded_wait_limit(32, false, MAX_RESPONSE_BYTES), Ok(32));
+        assert_eq!(bounded_wait_limit(4, true, MAX_RESPONSE_BYTES), Ok(4));
+        assert_eq!(
+            bounded_wait_limit(1, false, 1024),
+            Err("invalid_byte_budget")
+        );
+        assert_eq!(
+            bounded_wait_limit(1, true, MAX_RESPONSE_BYTES + 1),
+            Err("invalid_byte_budget")
+        );
+        let event = Observed {
+            id: RawEventId {
+                source: SourceId::new(u64::MAX),
+                sequence: u64::MAX,
+            },
+            channel: ChannelId::new(u32::MAX),
+            timestamp: EventTimestamp::new(
+                u64::MAX,
+                ClockDomainId::new(u64::MAX),
+                TimestampResolution::new(u64::MAX, u64::MAX).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Discontinuous,
+            ),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::extended(0x1fffffff).unwrap(),
+                CanFrameFlags::FD,
+                15,
+                &[255; 64],
+            )
+            .unwrap(),
+        };
+        let mut frame = can_json(&event);
+        frame["logical_channel"] = json!("\"".repeat(128));
+        let raw_len = serde_json::to_vec(&frame).unwrap().len();
+        assert!(raw_len < RAW_FRAME_JSON_BYTES, "{raw_len}");
+        frame["signals"] = json!(vec![
+            "x".repeat(MAX_SIGNAL_BYTES - 2);
+            MAX_SIGNALS_PER_FRAME
+        ]);
+        frame["signals_omitted"] = json!(512);
+        let decoded_len = serde_json::to_vec(&frame).unwrap().len();
+        assert!(decoded_len < DECODED_FRAME_JSON_BYTES, "{decoded_len}");
+    }
+
+    #[test]
+    fn blocking_wait_rechecks_revoked_grant_before_delivery() {
+        use crate::can::CanFrameFlags;
+        use crate::event::RawEventId;
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::session::{
+            provider::{CaptureProviders, ProviderId},
+            FlushClock, SessionConfig,
+        };
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+
+        let service = Arc::new(Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )));
+        let source = SourceId::new(1);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(source, 1).unwrap(),
+            )
+        };
+        let binding = Arc::new(
+            Binding::connect(
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: Some(session),
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_channels: vec![ScriptCanChannel {
+                        name: "test".into(),
+                        source,
+                        channel: ChannelId::new(1),
+                        dbc: None,
+                    }],
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let client = binding.client;
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let waiting = Arc::clone(&binding);
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            waiting.receive_can(CanQuery {
+                limit: 1,
+                decode: false,
+                selected: None,
+                channel: None,
+                wait: Some(Duration::from_secs(1)),
+            })
+        });
+        started_rx.recv().unwrap();
+        // Let the bridge enter the empty subscription's condition wait.
+        // The service stays usable while it waits.
+        thread::sleep(Duration::from_millis(30));
+        service.lock().unwrap().revoke(
+            client,
+            Scope::Session(session),
+            Permission::ReceiveCapture(source),
+        );
+        input
+            .submit(
+                session.generation(),
+                Observed {
+                    id: RawEventId {
+                        source,
+                        sequence: 0,
+                    },
+                    channel: ChannelId::new(1),
+                    timestamp: EventTimestamp::new(
+                        0,
+                        ClockDomainId::new(1),
+                        TimestampResolution::new(1, 1).unwrap(),
+                        TimestampOrigin::Synthetic,
+                        TimestampQuality::Uncorrelated,
+                    ),
+                    direction: EventDirection::Rx,
+                    value: CanFrame::new(
+                        CanId::standard(0x123).unwrap(),
+                        CanFrameFlags::CLASSIC,
+                        1,
+                        &[42],
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(worker.join().unwrap(), Err("permission_denied"));
+        let received = independent.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(received.batch.events()[0].value.data(), &[42]);
+        assert_eq!(independent.status().unwrap().overflow_events, 0);
+        binding.close();
+        service.lock().unwrap().stop_capture(session).unwrap();
     }
 }

@@ -220,6 +220,15 @@ impl ProjectUi {
         self.open.as_ref()
     }
 
+    /// True only while the project resource watcher has not reported a change.
+    /// A worker must still verify snapshot contents before publishing results.
+    pub(crate) fn elf_snapshot_current(&self, index: usize) -> bool {
+        self.job.is_none()
+            && !self.close_pending
+            && self.scan_error.is_none()
+            && !self.changes.contains_key(&(ResourceKind::Elf, index))
+    }
+
     pub(crate) fn workspace_busy(&self) -> bool {
         self.workspace_save.is_some()
             || self.channel_save.is_some()
@@ -1285,6 +1294,7 @@ mod tests {
         let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &file);
         assert!(ui.changes.is_empty());
+        assert!(ui.elf_snapshot_current(0));
         assert_eq!(signals.project_dbc_count(), 1);
         let original_id = signals.dbc_library().slots()[0].entry.id;
 
@@ -1302,6 +1312,7 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(ui.changes.len(), 2);
+        assert!(!ui.elf_snapshot_current(0));
         assert_eq!(
             ui.changes[&(ResourceKind::Elf, 0)].current.status(),
             ResourceStatus::Missing
