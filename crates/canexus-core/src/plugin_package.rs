@@ -19,7 +19,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub mod dependencies;
 pub mod trust;
+
+use dependencies::{Dependency, PlanError, MAX_DEPENDENCIES};
 
 pub const SCHEMA_VERSION: u16 = 2;
 pub const MANIFEST_FILE: &str = "plugin.json";
@@ -179,6 +182,8 @@ struct RawManifest {
     host_contract: u16,
     kind: Role,
     capabilities: DeclaredCapabilities,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
     actions: Vec<Action>,
     artifacts: Vec<Artifact>,
 }
@@ -191,6 +196,7 @@ pub struct Manifest {
     host_contract: u16,
     kind: Kind,
     capabilities: Capabilities,
+    dependencies: Vec<Dependency>,
     actions: Vec<Action>,
     artifacts: Vec<Artifact>,
 }
@@ -222,6 +228,11 @@ impl Manifest {
     }
 
     #[must_use]
+    pub fn dependencies(&self) -> &[Dependency] {
+        &self.dependencies
+    }
+
+    #[must_use]
     pub fn actions(&self) -> &[Action] {
         &self.actions
     }
@@ -245,6 +256,7 @@ pub enum Problem {
     UnsupportedSchema(u16),
     InvalidId,
     InvalidAction,
+    InvalidDependency,
     InvalidArtifact,
     InvalidDigest,
     DigestMismatch(Target),
@@ -308,6 +320,21 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
     if !valid_id(&raw.id) {
         return Err(Problem::InvalidId);
     }
+    if raw.dependencies.len() > MAX_DEPENDENCIES {
+        return Err(Problem::InvalidDependency);
+    }
+    let mut dependencies = raw.dependencies;
+    dependencies.sort_by(|left, right| {
+        left.requirement().id.cmp(right.requirement().id)
+    });
+    let mut dependency_ids = BTreeSet::new();
+    for dependency in &dependencies {
+        dependency.validate()?;
+        if !dependency_ids.insert(dependency.requirement().id) {
+            return Err(Problem::InvalidDependency);
+        }
+    }
+    drop(dependency_ids);
     if raw.actions.len() > MAX_ACTIONS {
         return Err(Problem::InvalidAction);
     }
@@ -345,6 +372,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
             read_capture_health: raw.capabilities.read_capture_health,
             receive_capture: raw.capabilities.receive_capture,
         },
+        dependencies,
         actions: raw.actions,
         artifacts: raw.artifacts,
     })
@@ -554,6 +582,16 @@ impl Catalog {
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// Plan the complete external dependency graph without loading code.
+    /// Built-in providers use the same planner with the common catalog.
+    pub fn plan(
+        &self,
+        requirements: &[Requirement<'_>],
+        target: Target,
+    ) -> Result<Vec<&Package>, PlanError<ResolveError>> {
+        dependencies::plan(requirements, |requirement| self.resolve(requirement, target))
     }
 
     /// Resolve exactly one ID across all roots. Even an invalid duplicate
