@@ -307,3 +307,77 @@ fn management_cli_refuses_relative_paths_and_noncanonical_versions() {
     }
     assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
 }
+
+#[test]
+fn project_check_reports_transitive_dependencies_and_requires_their_own_pins() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("installed");
+    let project = fixture.0.join("canexus.toml");
+    let store_file = fixture.0.join("trust.json");
+    fs::create_dir(&root).unwrap();
+    let target = Target::current().unwrap();
+    let name = match target {
+        Target::LinuxX86_64 => "linux-x86_64",
+        Target::LinuxAarch64 => "linux-aarch64",
+        Target::WindowsX86_64 => "windows-x86_64",
+        Target::WindowsAarch64 => "windows-aarch64",
+    };
+    let bytes = b"fixture";
+    let digest = Sha256Digest::of(bytes);
+    let write = |id: &str, dependencies: &str| {
+        let path = root.join(id);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(target.filename()), bytes).unwrap();
+        fs::write(
+            path.join(MANIFEST_FILE),
+            format!(
+                r#"{{"schema_version":2,"id":"{id}","version":[1,0,0],"host_contract":2,"kind":"panel","capabilities":{{"discover_capture":false,"read_capture_health":false,"receive_capture":false}},"dependencies":{dependencies},"actions":[],"artifacts":[{{"target":"{name}","size":{},"sha256":"{digest}"}}]}}"#,
+                bytes.len()
+            ),
+        )
+        .unwrap();
+        Pin::candidate(&inspect_package(&path).unwrap(), target).unwrap()
+    };
+    let parent = write(
+        "example.parent",
+        r#"[{"id":"example.child","minimum":[1,0,0]}]"#,
+    );
+    let child = write("example.child", "[]");
+    let text = "schema_version = 1\n[project]\nname = 'ECU'\n[plugins.\"example.parent\"]\nminimum = [1,0,0]\n";
+    fs::write(&project, text).unwrap();
+    let mut store = Store::default();
+    store.approve(parent).unwrap();
+    fs::write(&store_file, store.encode().unwrap()).unwrap();
+
+    let out = run(&project, &root, Some(&store_file));
+    assert_eq!(out.status.code(), Some(1));
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("example.child transitive unapproved"));
+    store.approve(child).unwrap();
+    fs::write(&store_file, store.encode().unwrap()).unwrap();
+
+    let out = run_with_options(
+        &project,
+        &root,
+        Some(&store_file),
+        &["--verify-integrity"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("example.child transitive approved-metadata"));
+    assert!(out.contains("example.child integrity-verified"));
+    assert!(out.find("example.child").unwrap() < out.find("example.parent").unwrap());
+
+    write(
+        "example.child",
+        r#"[{"id":"example.parent","minimum":[1,0,0]}]"#,
+    );
+    let out = run(&project, &root, Some(&store_file));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Cycle"));
+    fs::remove_dir_all(root.join("example.child")).unwrap();
+    let out = run(&project, &root, Some(&store_file));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Missing"));
+    assert_eq!(fs::read_to_string(&project).unwrap(), text);
+}
