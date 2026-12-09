@@ -507,13 +507,14 @@ impl ChannelMapUi {
                 });
                 ui.label(&row.detail);
                 if row.declared {
-                    let requires_fd = project
-                        .definition
-                        .channels
-                        .get(&row.name)
-                        .is_some_and(|definition| {
-                            definition.kind == canexus_project::ChannelKind::CanFd
-                        });
+                    let requires_fd =
+                        project
+                            .definition
+                            .channels
+                            .get(&row.name)
+                            .is_some_and(|definition| {
+                                definition.kind == canexus_project::ChannelKind::CanFd
+                            });
                     ui.add_enabled_ui(editable, |ui| {
                         ui.add_enabled_ui(!devices.is_empty(), |ui| {
                             vector_picker(ui, &row.name, draft, devices, requires_fd);
