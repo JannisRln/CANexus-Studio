@@ -32,6 +32,10 @@ impl Drop for Fixture {
 }
 
 fn run(project: &Path, root: &Path, store: Option<&Path>) -> Output {
+    run_with_options(project, root, store, &[])
+}
+
+fn run_with_options(project: &Path, root: &Path, store: Option<&Path>, options: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_canexus-cli"));
     command
         .args(["plugins", "check"])
@@ -41,7 +45,7 @@ fn run(project: &Path, root: &Path, store: Option<&Path>) -> Output {
     if let Some(store) = store {
         command.arg("--trust-store").arg(store);
     }
-    command.output().unwrap()
+    command.args(options).output().unwrap()
 }
 
 #[test]
@@ -88,6 +92,46 @@ fn inspect_missing_unapproved_and_approved_metadata_without_execution() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("approved-metadata"));
+    let verified = run_with_options(&project, &root, Some(&store_file), &["--verify-integrity"]);
+    assert_eq!(verified.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("integrity-verified"));
+
+    let unapproved = run_with_options(&project, &root, None, &["--verify-integrity"]);
+    assert_eq!(unapproved.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unapproved.stdout).contains("integrity-verified"));
+
+    let inspect = || {
+        Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
+            .args(["plugins", "inspect"])
+            .arg(&package)
+            .output()
+            .unwrap()
+    };
+    let out = inspect();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no approval or ABI validation"));
+
+    // Preserve size and manifest identity while changing the executable bytes.
+    fs::write(package.join(target.filename()), vec![0; bytes.len()]).unwrap();
+    assert_eq!(
+        run(&project, &root, Some(&store_file)).status.code(),
+        Some(0)
+    );
+    let out = run_with_options(&project, &root, Some(&store_file), &["--verify-integrity"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("DigestMismatch"));
+    let out = inspect();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("DigestMismatch"));
+
+    let out = run_with_options(
+        &project,
+        &root,
+        Some(&store_file),
+        &["--verify-integrity", "--verify-integrity"],
+    );
+    assert_eq!(out.status.code(), Some(2));
+
     fs::write(&store_file, b"invalid").unwrap();
     assert_eq!(
         run(&project, &root, Some(&store_file)).status.code(),
@@ -95,4 +139,13 @@ fn inspect_missing_unapproved_and_approved_metadata_without_execution() {
     );
     assert_eq!(fs::read_to_string(&project).unwrap(), text);
     assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
+}
+
+#[test]
+fn inspect_requires_an_absolute_package_path() {
+    let out = Command::new(env!("CARGO_BIN_EXE_canexus-cli"))
+        .args(["plugins", "inspect", "relative"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }
