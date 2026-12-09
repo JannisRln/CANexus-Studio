@@ -1389,7 +1389,11 @@ mod tests {
             "XCP CTO Monitor",
             "XCP monitor"
         ));
-        assert!(catalog_matches("builtin.signals", "Signal Explorer", "explorer"));
+        assert!(catalog_matches(
+            "builtin.signals",
+            "Signal Explorer",
+            "explorer"
+        ));
         assert!(catalog_matches("builtin.trace", "Trace", "  "));
         assert!(!catalog_matches("builtin.trace", "Trace", "CANopen"));
         assert!(!catalog_matches(
@@ -1402,8 +1406,7 @@ mod tests {
     #[test]
     fn rendering_page_controls_at_different_widths_preserves_the_workspace() {
         let directory = tempfile::tempdir().unwrap();
-        let (mut pages, _, _) =
-            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let (mut pages, _, _) = ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
         let original = pages.model().clone();
         let context = egui::Context::default();
         for width in [320.0, 740.0, 1280.0] {
