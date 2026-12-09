@@ -196,9 +196,7 @@ impl NativeRuntime {
             .name("canexus-native-plugin".into())
             .spawn(move || {
                 // SAFETY: start's caller guarantees the native trust contract.
-                unsafe {
-                    run_worker(image, trust, root, requests, responses, &worker_cancelled)
-                };
+                unsafe { run_worker(image, trust, root, requests, responses, &worker_cancelled) };
                 // Completion means the library and instance have been dropped.
                 drop(slot);
                 let _ = send_finished.send(());
