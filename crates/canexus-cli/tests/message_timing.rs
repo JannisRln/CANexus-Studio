@@ -72,10 +72,7 @@ fn offline_periods_and_timeout_with_unrelated_traffic() {
 
 #[test]
 fn skipped_frame_fences_statistics_and_returns_nonzero() {
-    let fixture = Fixture::new(&LOG.replace(
-        "0.020 1 123",
-        "0.010 1 123 Rx d 9\n0.020 1 123",
-    ));
+    let fixture = Fixture::new(&LOG.replace("0.020 1 123", "0.010 1 123 Rx d 9\n0.020 1 123"));
     let text = check(fixture.run(ARGS), 1);
     assert!(text.contains("observations=4 discontinuities=1 skipped=1"));
     assert!(text.contains("periods=2 min_ns=8000000 max_ns=10000000 mean_ns=9000000"));
