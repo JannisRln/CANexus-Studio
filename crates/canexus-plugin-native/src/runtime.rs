@@ -14,7 +14,7 @@ use canexus_core::{
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
         Arc, RwLock,
     },
@@ -168,6 +168,7 @@ struct NativeRuntime {
     worker: Option<JoinHandle<()>>,
     timeout: Duration,
     terminal_fault: Option<Fault>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl NativeRuntime {
@@ -189,11 +190,15 @@ impl NativeRuntime {
         let (send_request, requests) = mpsc::sync_channel(1);
         let (responses, receive_response) = mpsc::sync_channel(1);
         let (send_finished, finished) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         let worker = thread::Builder::new()
             .name("canexus-native-plugin".into())
             .spawn(move || {
                 // SAFETY: start's caller guarantees the native trust contract.
-                unsafe { run_worker(image, trust, root, requests, responses) };
+                unsafe {
+                    run_worker(image, trust, root, requests, responses, &worker_cancelled)
+                };
                 // Completion means the library and instance have been dropped.
                 drop(slot);
                 let _ = send_finished.send(());
@@ -206,6 +211,7 @@ impl NativeRuntime {
             worker: Some(worker),
             timeout: NATIVE_PHASE_TIMEOUT,
             terminal_fault: None,
+            cancelled,
         };
         match runtime.receive() {
             Ok(_) => Ok(runtime),
@@ -219,6 +225,7 @@ impl NativeRuntime {
 
     fn abandon(&mut self, fault: Fault) {
         self.terminal_fault = Some(fault);
+        self.cancelled.store(true, Ordering::Release);
         // No subsequent request or late response can be delivered. A stuck
         // native thread retains its worker slot and library until it exits.
         self.requests.take();
@@ -342,7 +349,11 @@ unsafe fn run_worker(
     root: PathBuf,
     requests: Receiver<Request>,
     responses: SyncSender<Response>,
+    cancelled: &AtomicBool,
 ) {
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
     // Snapshot under the lock, then drop the lock before any native call.
     // A revocation completed before the next request is always observed.
     let startup = snapshot(&trust).and_then(|store| {
@@ -357,6 +368,9 @@ unsafe fn run_worker(
         }
     };
     drop(image);
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
     let mut instance =
         match snapshot(&trust).and_then(|store| module.open(&store).map_err(native_fault)) {
             Ok(instance) => instance,
@@ -365,10 +379,15 @@ unsafe fn run_worker(
                 return;
             }
         };
-    if responses.send(Ok(Vec::new())).is_err() {
+    if cancelled.load(Ordering::Acquire) || responses.send(Ok(Vec::new())).is_err() {
         return;
     }
     while let Ok(request) = requests.recv() {
+        // A request already inside a native callback cannot be interrupted.
+        // Do not deliberately start a queued request after abandonment.
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         match request {
             Request::Invoke {
                 action,
@@ -423,10 +442,12 @@ mod tests {
             worker: None,
             timeout: Duration::ZERO,
             terminal_fault: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
         // Keep both worker endpoints live but deliberately do not reply.
         assert_eq!(runtime.request(Request::Close), Err(FAULT_TIMEOUT));
         assert!(matches!(receive_request.try_recv(), Ok(Request::Close)));
+        assert!(runtime.cancelled.load(Ordering::Acquire));
         send_response.send(Ok(vec![42])).unwrap();
         assert_eq!(runtime.request(Request::Close), Err(FAULT_TIMEOUT));
         assert_eq!(runtime.terminal_fault(), Some(FAULT_TIMEOUT));
