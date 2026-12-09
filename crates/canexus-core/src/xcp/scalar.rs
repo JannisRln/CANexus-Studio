@@ -417,7 +417,7 @@ impl MappedScalar {
         (self.codec.kind.bytes() / self.granularity.bytes()) as u8
     }
 
-    fn check_session(self, session: &Session) -> Result<(), MapError> {
+    pub(super) fn check_session(self, session: &Session) -> Result<(), MapError> {
         match session.state() {
             State::Connected(info) if info.granularity == self.granularity => Ok(()),
             State::Connected(_) => Err(MapError::GranularityChanged),

@@ -2487,6 +2487,418 @@ mod calibration_tests {
             );
         }
 
+        fn dynamic_exchange(
+            host: &mut CanHost<'_>,
+            scheduler: &mut TxScheduler,
+            auth: &TxAuthorization,
+            operation: Operation<'_>,
+            expected: &[u8],
+            response: &[u8],
+            sequence: u64,
+        ) -> Outcome {
+            let ep = route(1, 2, 0x700);
+            let request = dispatch(host, scheduler, auth, operation, TX);
+            assert_eq!(request.frame.data(), expected);
+            // Exercise the early terminal response path for every command.
+            assert_eq!(
+                host.receive(observed(ep, response, sequence), scheduler, NOW),
+                Ok(Receive::Buffered {
+                    endpoint: TX.endpoint
+                })
+            );
+            let Report::Confirmed {
+                response: Some(notice),
+                ..
+            } = host
+                .confirm(request.request, scheduler, NOW, NOW, TimestampOrigin::Host)
+                .unwrap()
+            else {
+                panic!("expected confirmed terminal response");
+            };
+            notice.outcome
+        }
+
+        fn discover_dynamic(
+            host: &mut CanHost<'_>,
+            scheduler: &mut TxScheduler,
+            auth: &TxAuthorization,
+            protection: u8,
+        ) {
+            use canexus_core::xcp::daq::Control;
+            for (index, (op, request, response)) in [
+                (
+                    Operation::Connect,
+                    &[0xff, 0][..],
+                    &[0xff, 5, 0, 8, 8, 0, 1, 1][..],
+                ),
+                (
+                    Operation::Identify,
+                    &[0xfa, 128][..],
+                    &[0xff, 0, 0, 0, 8, 0, 0, 0][..],
+                ),
+                (
+                    Operation::ContinueIdentity,
+                    &[0xf5, 7][..],
+                    &[0xff, b'0', b'1', b'0', b'2', b'0', b'3', b'0'][..],
+                ),
+                (
+                    Operation::ContinueIdentity,
+                    &[0xf5, 1][..],
+                    &[0xff, b'4'][..],
+                ),
+                (
+                    Operation::Daq(Control::ProcessorInfo),
+                    &[0xda][..],
+                    &[0xff, 0x11, 0, 0, 4, 0, 0, 0][..],
+                ),
+                (
+                    Operation::Daq(Control::ResolutionInfo),
+                    &[0xd9][..],
+                    &[0xff, 1, 4, 0, 0, 0x32, 1, 0][..],
+                ),
+                (
+                    Operation::Daq(Control::EventInfo(3)),
+                    &[0xd7, 0, 3, 0][..],
+                    &[0xff, 4, 1, 0, 10, 6, 0][..],
+                ),
+                (
+                    Operation::Status,
+                    &[0xfd][..],
+                    &[0xff, 0, protection, 0, 0, 0][..],
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ =
+                    dynamic_exchange(host, scheduler, auth, op, request, response, index as u64);
+            }
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().compatibility,
+                Compatibility::Match
+            );
+        }
+
+        #[test]
+        fn dynamic_daq_configures_elf_member_and_decodes_confirmed_samples() {
+            use canexus_core::xcp::{
+                daq::{Control, ListLayout, ListSpec, Reply},
+                dynamic_daq::{Signal, Step},
+            };
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(false)];
+            let ep = route(1, 2, 0x700);
+            let (mut scheduler, auth) = setup(&[ep]);
+            let mut host = CanHost::new();
+            register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
+            discover_dynamic(&mut host, &mut scheduler, &auth, 0);
+            let alias = symbol();
+            let signals = [Signal {
+                id: 17,
+                symbol: &alias,
+            }];
+            let spec = ListSpec {
+                list: 0,
+                event: 3,
+                prescaler: 1,
+                timestamp: true,
+            };
+            assert!(host.configured_dynamic_daq(TX.endpoint).is_none());
+            assert!(host
+                .submit(
+                    Operation::BeginDynamicDaq {
+                        spec,
+                        signals: &signals,
+                        exclusive: false
+                    },
+                    TX,
+                    &mut scheduler,
+                    &auth,
+                    NOW
+                )
+                .is_err());
+            assert!(host
+                .submit(
+                    Operation::Daq(Control::Configure(Step::Free)),
+                    TX,
+                    &mut scheduler,
+                    &auth,
+                    NOW
+                )
+                .is_err());
+            for (index, (op, expected, step)) in [
+                (
+                    Operation::BeginDynamicDaq {
+                        spec,
+                        signals: &signals,
+                        exclusive: true,
+                    },
+                    &[0xd6][..],
+                    Step::Free,
+                ),
+                (
+                    Operation::ContinueDynamicDaq,
+                    &[0xd5, 0, 1, 0][..],
+                    Step::AllocateList,
+                ),
+                (
+                    Operation::ContinueDynamicDaq,
+                    &[0xd4, 0, 0, 0, 1][..],
+                    Step::AllocateOdts(1),
+                ),
+                (
+                    Operation::ContinueDynamicDaq,
+                    &[0xd3, 0, 0, 0, 0, 1][..],
+                    Step::AllocateEntries { odt: 0, count: 1 },
+                ),
+                (
+                    Operation::ContinueDynamicDaq,
+                    &[0xe2, 0, 0, 0, 0, 0][..],
+                    Step::SetPointer { odt: 0, entry: 0 },
+                ),
+                (
+                    Operation::ContinueDynamicDaq,
+                    &[0xe1, 0xff, 4, 2, 4, 1, 0, 0][..],
+                    Step::Write {
+                        size: 4,
+                        extension: 2,
+                        address: 0x104,
+                    },
+                ),
+                (
+                    Operation::ContinueDynamicDaq,
+                    &[0xe0, 0x10, 0, 0, 3, 0, 1, 0][..],
+                    Step::SetMode(spec),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert!(host.configured_dynamic_daq(TX.endpoint).is_none());
+                assert_eq!(
+                    dynamic_exchange(
+                        &mut host,
+                        &mut scheduler,
+                        &auth,
+                        op,
+                        expected,
+                        &[0xff],
+                        10 + index as u64
+                    ),
+                    Outcome::Daq(Reply::Configured(step))
+                );
+                if index < 6 {
+                    assert!(host
+                        .submit(Operation::Status, TX, &mut scheduler, &auth, NOW)
+                        .is_err());
+                }
+            }
+            let layout = host.configured_dynamic_daq(TX.endpoint).unwrap();
+            assert_eq!(layout.event().cycle, 10);
+            assert_eq!(layout.spec(), spec);
+            let odts = layout.odts();
+            let lists = [ListLayout { spec, odts: &odts }];
+            let mut decoder = layout.decoder(&lists).unwrap();
+            assert!(host
+                .submit(
+                    Operation::Daq(Control::StartList(spec)),
+                    TX,
+                    &mut scheduler,
+                    &auth,
+                    NOW
+                )
+                .is_err());
+            dynamic_exchange(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                Operation::Daq(Control::ListMode(0)),
+                &[0xdf, 0, 0, 0],
+                &[0xff, 0x10, 0, 0, 3, 0, 1, 0],
+                20,
+            );
+            let request = dispatch(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                Operation::Daq(Control::StartList(spec)),
+                TX,
+            );
+            assert_eq!(request.frame.data(), &[0xde, 1, 0, 0]);
+            let Receive::Event(early) = host
+                .receive(
+                    observed(ep, &[0x21, 0, 0, 100, 0, 0, 0], 21),
+                    &mut scheduler,
+                    NOW,
+                )
+                .unwrap()
+            else {
+                panic!("DTO");
+            };
+            assert!(decoder.receive(&early).unwrap().is_none());
+            host.confirm(
+                request.request,
+                &mut scheduler,
+                NOW,
+                NOW,
+                TimestampOrigin::Host,
+            )
+            .unwrap();
+            let Receive::Event(start) = host
+                .receive(observed(ep, &[0xff, 0x21], 22), &mut scheduler, NOW)
+                .unwrap()
+            else {
+                panic!("start");
+            };
+            assert!(decoder.receive(&start).unwrap().is_none());
+            assert!(host.configured_dynamic_daq(TX.endpoint).is_none());
+            let frame = observed(ep, &[0x21, 0x34, 0x12, 100, 0, 0, 0], 23);
+            let Receive::Event(data) = host.receive(frame, &mut scheduler, NOW).unwrap() else {
+                panic!("DTO");
+            };
+            let dto = decoder.receive(&data).unwrap().unwrap();
+            assert_eq!(dto.frame, &frame);
+            assert_eq!(dto.ecu_timestamp.unwrap().counter, 0x1234);
+            let sample = dto.samples().next().unwrap();
+            assert_eq!(sample.signal, 17);
+            assert_eq!(sample.raw, Ok(RawValue::Unsigned(100)));
+            assert_eq!(sample.physical, Ok(50.0));
+            assert!(host
+                .submit(Operation::Disconnect, TX, &mut scheduler, &auth, NOW)
+                .is_err());
+            let request = dispatch(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                Operation::Daq(Control::StopList(0)),
+                TX,
+            );
+            host.confirm(
+                request.request,
+                &mut scheduler,
+                NOW,
+                NOW,
+                TimestampOrigin::Host,
+            )
+            .unwrap();
+            let Receive::Event(stop) = host
+                .receive(observed(ep, &[0xff, 0x21], 24), &mut scheduler, NOW)
+                .unwrap()
+            else {
+                panic!("stop");
+            };
+            decoder.receive(&stop).unwrap();
+            let Receive::Event(late) = host
+                .receive(
+                    observed(ep, &[0x21, 0, 0, 20, 0, 0, 0], 25),
+                    &mut scheduler,
+                    NOW,
+                )
+                .unwrap()
+            else {
+                panic!("late");
+            };
+            assert!(decoder.receive(&late).unwrap().is_none());
+            assert_eq!(scheduler.pending_requests(), 0);
+        }
+
+        #[test]
+        fn dynamic_daq_rejects_protection_duplicate_symbols_and_partial_configuration() {
+            use canexus_core::xcp::{
+                daq::{Control, ListSpec},
+                dynamic_daq::{Signal, Step},
+                CommandKind,
+            };
+            let bytes = firmware([1, 2, 3, 4], false);
+            let maps = [mapping(false)];
+            let ep = route(1, 2, 0x700);
+            let (mut scheduler, auth) = setup(&[ep]);
+            let mut host = CanHost::new();
+            register(&mut host, &bytes, &maps, ep, TX.endpoint).unwrap();
+            let alias = symbol();
+            let signals = [Signal {
+                id: 17,
+                symbol: &alias,
+            }];
+            let spec = ListSpec {
+                list: 0,
+                event: 3,
+                prescaler: 1,
+                timestamp: true,
+            };
+            let begin = Operation::BeginDynamicDaq {
+                spec,
+                signals: &signals,
+                exclusive: true,
+            };
+            assert!(host.submit(begin, TX, &mut scheduler, &auth, NOW).is_err());
+            discover_dynamic(&mut host, &mut scheduler, &auth, 4);
+            assert!(host.submit(begin, TX, &mut scheduler, &auth, NOW).is_err());
+            dynamic_exchange(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                Operation::Status,
+                &[0xfd],
+                &[0xff, 0, 0, 0, 0, 0],
+                9,
+            );
+            let duplicate = [signals[0], signals[0]];
+            assert!(host
+                .submit(
+                    Operation::BeginDynamicDaq {
+                        spec,
+                        signals: &duplicate,
+                        exclusive: true
+                    },
+                    TX,
+                    &mut scheduler,
+                    &auth,
+                    NOW
+                )
+                .is_err());
+            assert_eq!(scheduler.pending_requests(), 0);
+            dynamic_exchange(
+                &mut host,
+                &mut scheduler,
+                &auth,
+                begin,
+                &[0xd6],
+                &[0xff],
+                10,
+            );
+            assert_eq!(
+                dynamic_exchange(
+                    &mut host,
+                    &mut scheduler,
+                    &auth,
+                    Operation::ContinueDynamicDaq,
+                    &[0xd5, 0, 1, 0],
+                    &[0xfe, 0x30],
+                    11
+                ),
+                Outcome::Rejected {
+                    command: CommandKind::Daq(Control::Configure(Step::AllocateList)),
+                    code: 0x30
+                }
+            );
+            assert_eq!(
+                host.view(TX.endpoint).unwrap().state,
+                State::RecoveryRequired
+            );
+            assert!(host.configured_dynamic_daq(TX.endpoint).is_none());
+            assert!(host
+                .submit(
+                    Operation::ContinueDynamicDaq,
+                    TX,
+                    &mut scheduler,
+                    &auth,
+                    NOW
+                )
+                .is_err());
+            assert_eq!(scheduler.pending_requests(), 0);
+        }
+
         #[test]
         fn predefined_daq_uses_scheduler_confirmation_and_original_dto_notice() {
             use canexus_core::xcp::{
