@@ -3,7 +3,9 @@
 //! Internal API only. The owner drives callbacks on a worker, never on a
 //! capture producer or GUI thread. Plugins cannot obtain receiver handles.
 
-use super::{matches_measurement, Diagnostic, Error, Event, Handle, Host, NEXT_HANDLE};
+use super::{
+    matches_measurement, Diagnostic, Error, Event, Handle, Host, LifecycleState, NEXT_HANDLE,
+};
 use crate::{
     app_service::{AppService, ErrorKind, Permission, SessionHandle},
     can::CanFrame,
@@ -223,6 +225,14 @@ impl Host<'_> {
         if let Err(error) = result {
             instance.feeds.remove(&id);
             if let Some(registration) = self.plugins.get_mut(instance.plugin_id) {
+                if instance.terminal_fault.is_some() {
+                    registration.transition(
+                        self.limits.diagnostics_per_plugin,
+                        Some(handle),
+                        LifecycleState::Faulted,
+                        Some(error),
+                    );
+                }
                 registration.record(
                     self.limits.diagnostics_per_plugin,
                     Diagnostic {
