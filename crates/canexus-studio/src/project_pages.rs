@@ -1325,6 +1325,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rendering_page_controls_at_different_widths_preserves_the_workspace() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) =
+            ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let original = pages.model().clone();
+        let context = egui::Context::default();
+        for width in [320.0, 740.0, 1280.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 420.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, |ui| {
+                assert!(pages.controls(ui).is_none());
+            });
+            output.textures_delta.clear();
+            assert_eq!(pages.model(), &original);
+        }
+    }
+
+    #[test]
     fn default_workspace_has_editable_pages_and_round_trips_without_changes() {
         let directory = tempfile::tempdir().unwrap();
         let (mut pages, layout, views) =
