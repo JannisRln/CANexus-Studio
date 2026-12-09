@@ -9,7 +9,7 @@ use canexus_core::{
     recording::reader::CancelToken,
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, TraceHistory},
-    trace_query::{HistoryProbe, ProbeError, RetainedView},
+    trace_query::{HistoryProbe, ProbeError, RetainedView, MAX_PENDING_RETAINED_VIEWS},
     SourceId,
 };
 
@@ -185,4 +185,110 @@ fn independent_sequence_page_tickets_are_bounded_and_served_separately() {
     ));
     probe.close();
     assert!(matches!(tickets[0].poll(), Err(SequencePageError::Closed)));
+}
+
+#[test]
+fn simultaneous_readers_share_the_snapshot_handle_list() {
+    let history = history(5);
+    let probe = HistoryProbe::new();
+    let first = probe.request().unwrap();
+    let second = probe.request().unwrap();
+    probe.serve(&history);
+    let cancel = CancelToken::new();
+    let a = first.wait(&cancel, Duration::from_secs(1)).unwrap();
+    let b = second.wait(&cancel, Duration::from_secs(1)).unwrap();
+    assert!(std::ptr::eq(a.batches(), b.batches()));
+    let batches = a.into_batches();
+    assert_eq!(batches.len(), 5);
+    assert!(batches[0].shares_storage_with(&b.batches()[0]));
+    assert_eq!(b.event_by_sequence(29).unwrap().id.sequence, 29);
+}
+
+#[test]
+fn retained_requests_bound_pending_and_unread_replies() {
+    let history = history(2);
+    let probe = HistoryProbe::new();
+    let mut tickets: Vec<_> = (0..MAX_PENDING_RETAINED_VIEWS)
+        .map(|_| probe.request().unwrap())
+        .collect();
+    assert!(matches!(probe.request(), Err(ProbeError::Busy)));
+
+    // Serving replies does not allow an unresponsive reader to accumulate more.
+    probe.serve(&history);
+    assert!(matches!(probe.request(), Err(ProbeError::Busy)));
+    let cancel = CancelToken::new();
+    let view = tickets[0].wait(&cancel, Duration::from_secs(1)).unwrap();
+    assert_eq!(view.len(), 8);
+    let replacement = probe.request().unwrap();
+    assert!(matches!(probe.request(), Err(ProbeError::Busy)));
+    drop(tickets.pop());
+    let another = probe.request().unwrap();
+    probe.serve(&history);
+    assert_eq!(
+        replacement
+            .wait(&cancel, Duration::from_secs(1))
+            .unwrap()
+            .len(),
+        8
+    );
+    assert_eq!(
+        another.wait(&cancel, Duration::from_secs(1)).unwrap().len(),
+        8
+    );
+}
+
+#[test]
+fn abandoned_requests_do_not_exhaust_slots_or_trigger_page_work() {
+    use canexus_core::{
+        trace_history::SequenceAnchor,
+        trace_query::MAX_PENDING_SEQUENCE_PAGES,
+    };
+
+    let history = history(1);
+    let probe = HistoryProbe::new();
+    for _ in 0..MAX_PENDING_RETAINED_VIEWS * 4 {
+        drop(probe.request().unwrap());
+    }
+    probe.serve(&history);
+    assert!(!probe.has_request());
+    assert!(probe.request().is_ok());
+
+    for _ in 0..MAX_PENDING_SEQUENCE_PAGES * 4 {
+        drop(probe.request_page(SequenceAnchor::Latest, 1).unwrap());
+    }
+    probe.serve_pages_with(|_, _| panic!("abandoned page must not be evaluated"));
+    let ticket = probe.request_page(SequenceAnchor::Latest, 1).unwrap();
+    probe.serve_pages(&history);
+    assert_eq!(ticket.poll().unwrap().unwrap()[0].id.sequence, 13);
+}
+
+#[test]
+fn unread_sequence_pages_consume_admission_slots_until_read_or_dropped() {
+    use canexus_core::{
+        trace_history::SequenceAnchor,
+        trace_query::{SequencePageError, MAX_PENDING_SEQUENCE_PAGES},
+    };
+
+    let history = history(1);
+    let probe = HistoryProbe::new();
+    let mut tickets: Vec<_> = (0..MAX_PENDING_SEQUENCE_PAGES)
+        .map(|_| probe.request_page(SequenceAnchor::Latest, 1).unwrap())
+        .collect();
+    for _ in 0..MAX_PENDING_SEQUENCE_PAGES {
+        probe.serve_pages(&history);
+    }
+    assert!(matches!(
+        probe.request_page(SequenceAnchor::Latest, 1),
+        Err(SequencePageError::Busy)
+    ));
+    assert!(tickets[0].poll().unwrap().is_some());
+    let replacement = probe.request_page(SequenceAnchor::Latest, 1).unwrap();
+    assert!(matches!(
+        probe.request_page(SequenceAnchor::Latest, 1),
+        Err(SequencePageError::Busy)
+    ));
+    drop(tickets.pop());
+    assert!(probe.request_page(SequenceAnchor::Latest, 1).is_ok());
+    probe.serve_pages(&history);
+    assert!(replacement.poll().unwrap().is_some());
 }

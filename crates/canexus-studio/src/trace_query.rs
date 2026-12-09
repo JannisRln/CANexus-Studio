@@ -131,6 +131,9 @@ impl HistorySource {
                     ProbeError::TimedOut => QueryError::Source(
                         "The capture worker did not answer the history request.".to_owned(),
                     ),
+                    ProbeError::Busy => QueryError::Source(
+                        "Too many pending Trace history requests; search again.".to_owned(),
+                    ),
                 }),
         }
     }

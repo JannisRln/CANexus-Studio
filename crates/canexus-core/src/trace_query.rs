@@ -6,17 +6,19 @@
 //! the worker clones the `Arc` handles of the retained batches (no event is
 //! copied) between two of its ordinary loop passes and the query scans the
 //! view on its own thread. The worker never waits for the query, and the
-//! request itself costs O(retained batches).
+//! request itself costs O(retained batches), regardless of the number of
+//! readers served together. Readers share the immutable batch-handle list.
 //!
 //! A view pins its batches, and therefore their memory charge, until it is
 //! dropped. Scanners should consume it batch by batch with
 //! [`RetainedView::into_batches`] so the pin shrinks as the scan advances.
 
 use std::{
+    cell::Cell,
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, PoisonError,
+        mpsc, Arc, Mutex, PoisonError, Weak,
     },
     time::{Duration, Instant},
 };
@@ -31,14 +33,14 @@ use crate::{
 /// An immutable, ordered set of retained batches captured at one instant.
 #[derive(Debug)]
 pub struct RetainedView<T> {
-    batches: Vec<SharedBatch<T>>,
+    batches: Arc<Vec<SharedBatch<T>>>,
     events: usize,
 }
 
 impl<T> Clone for RetainedView<T> {
     fn clone(&self) -> Self {
         Self {
-            batches: self.batches.clone(),
+            batches: Arc::clone(&self.batches),
             events: self.events,
         }
     }
@@ -48,9 +50,10 @@ impl<T> RetainedView<T> {
     /// Captures the batches currently retained by `history`.
     #[must_use]
     pub fn from_history(history: &TraceHistory<T>) -> Self {
-        let batches = history.retained_batches();
-        let events = batches.iter().map(SharedBatch::len).sum();
-        Self { batches, events }
+        Self {
+            batches: Arc::new(history.retained_batches()),
+            events: history.stats().retained_events,
+        }
     }
 
     /// Number of events in the view.
@@ -90,9 +93,12 @@ impl<T> RetainedView<T> {
     }
 
     /// Consumes the view so a scanner can release each batch once it is done.
+    ///
+    /// The last reader takes ownership of the list without copying it. Other
+    /// readers clone only batch handles on their own query thread.
     #[must_use]
     pub fn into_batches(self) -> Vec<SharedBatch<T>> {
-        self.batches
+        Arc::unwrap_or_clone(self.batches)
     }
 
     /// Finds one event by source sequence with two binary searches.
@@ -124,9 +130,14 @@ pub enum ProbeError {
     Cancelled,
     /// The worker did not answer within the allowed time.
     TimedOut,
+    /// All whole-history request slots are occupied; retry later.
+    Busy,
 }
 
-/// Independent indexed-page requests are bounded and served in small batches.
+/// Maximum outstanding whole-history requests, including unread replies.
+pub const MAX_PENDING_RETAINED_VIEWS: usize = 32;
+
+/// Maximum outstanding indexed-page requests, including unread replies.
 pub const MAX_PENDING_SEQUENCE_PAGES: usize = 32;
 const PAGES_PER_PASS: usize = 4;
 
@@ -140,6 +151,7 @@ pub enum SequencePageError {
 type PageReply<T> = Result<Arc<[Observed<T>]>, SequencePageError>;
 
 struct SequencePageRequest<T> {
+    live: Weak<()>,
     anchor: SequenceAnchor,
     limit: usize,
     reply: mpsc::Sender<PageReply<T>>,
@@ -149,14 +161,21 @@ struct SequencePageRequest<T> {
 /// complete retained history or starts a query thread.
 pub struct SequencePageTicket<T> {
     receiver: mpsc::Receiver<PageReply<T>>,
+    live: Cell<Option<Arc<()>>>,
 }
 
 impl<T> SequencePageTicket<T> {
     pub fn poll(&self) -> Result<Option<Arc<[Observed<T>]>>, SequencePageError> {
         match self.receiver.try_recv() {
-            Ok(result) => result.map(Some),
+            Ok(result) => {
+                drop(self.live.take());
+                result.map(Some)
+            }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => Err(SequencePageError::Closed),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                drop(self.live.take());
+                Err(SequencePageError::Closed)
+            }
         }
     }
 }
@@ -167,10 +186,30 @@ struct ProbeShared<T> {
     state: Mutex<ProbeState<T>>,
 }
 
+struct ViewRequest<T> {
+    live: Weak<()>,
+    reply: mpsc::Sender<RetainedView<T>>,
+}
+
 struct ProbeState<T> {
-    waiting: Vec<mpsc::Sender<RetainedView<T>>>,
+    waiting: Vec<ViewRequest<T>>,
     pages: VecDeque<SequencePageRequest<T>>,
+    view_slots: Vec<Weak<()>>,
+    page_slots: Vec<Weak<()>>,
     closed: bool,
+}
+
+// Tickets own the admission token until their reply is read or they are
+// dropped. Weak tokens let the producer skip abandoned requests without
+// touching a reader's lock or requiring an explicit cancellation message.
+fn reserve_ticket(slots: &mut Vec<Weak<()>>, limit: usize) -> Option<Arc<()>> {
+    slots.retain(|slot| slot.strong_count() != 0);
+    if slots.len() >= limit {
+        return None;
+    }
+    let live = Arc::new(());
+    slots.push(Arc::downgrade(&live));
+    Some(live)
 }
 
 /// Request channel between query threads and the history's owning worker.
@@ -203,8 +242,11 @@ impl<T> std::fmt::Debug for HistoryProbe<T> {
 }
 
 /// A registered request for a [`RetainedView`].
+///
+/// Drop an abandoned ticket to release its request slot and any unread view.
 pub struct ProbeTicket<T> {
     receiver: mpsc::Receiver<RetainedView<T>>,
+    live: Cell<Option<Arc<()>>>,
 }
 
 impl<T> HistoryProbe<T> {
@@ -218,6 +260,8 @@ impl<T> HistoryProbe<T> {
                 state: Mutex::new(ProbeState {
                     waiting: Vec::new(),
                     pages: VecDeque::new(),
+                    view_slots: Vec::new(),
+                    page_slots: Vec::new(),
                     closed: false,
                 }),
             }),
@@ -233,24 +277,26 @@ impl<T> HistoryProbe<T> {
     /// Answers every waiting reader from `history`. Worker side; never blocks
     /// on a reader.
     pub fn serve(&self, history: &TraceHistory<T>) {
-        if !self.shared.pending.swap(false, Ordering::Relaxed) {
+        if !self.shared.pending.load(Ordering::Relaxed) {
             return;
         }
-        let waiting = std::mem::take(
-            &mut self
+        let mut waiting = {
+            let mut state = self
                 .shared
                 .state
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .waiting,
-        );
+                .unwrap_or_else(PoisonError::into_inner);
+            self.shared.pending.store(false, Ordering::Relaxed);
+            std::mem::take(&mut state.waiting)
+        };
+        waiting.retain(|request| request.live.strong_count() != 0);
         if waiting.is_empty() {
             return;
         }
         let view = RetainedView::from_history(history);
-        for sender in waiting {
-            // A reader that gave up has dropped its receiver.
-            let _ = sender.send(view.clone());
+        for request in waiting {
+            // All readers share this immutable handle list.
+            let _ = request.reply.send(view.clone());
         }
     }
 
@@ -270,16 +316,20 @@ impl<T> HistoryProbe<T> {
         if state.closed {
             return Err(SequencePageError::Closed);
         }
-        if state.pages.len() >= MAX_PENDING_SEQUENCE_PAGES {
-            return Err(SequencePageError::Busy);
-        }
+        state.pages.retain(|request| request.live.strong_count() != 0);
+        let live = reserve_ticket(&mut state.page_slots, MAX_PENDING_SEQUENCE_PAGES)
+            .ok_or(SequencePageError::Busy)?;
         state.pages.push_back(SequencePageRequest {
+            live: Arc::downgrade(&live),
             anchor,
             limit,
             reply,
         });
         self.shared.page_pending.store(true, Ordering::Relaxed);
-        Ok(SequencePageTicket { receiver })
+        Ok(SequencePageTicket {
+            receiver,
+            live: Cell::new(Some(live)),
+        })
     }
 
     /// Worker-side bounded service for additional independent page consumers.
@@ -311,6 +361,7 @@ impl<T> HistoryProbe<T> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            state.pages.retain(|request| request.live.strong_count() != 0);
             let count = state.pages.len().min(PAGES_PER_PASS);
             let requests: Vec<_> = state.pages.drain(..count).collect();
             self.shared
@@ -319,6 +370,9 @@ impl<T> HistoryProbe<T> {
             requests
         };
         for request in requests {
+            if request.live.strong_count() == 0 {
+                continue;
+            }
             let result =
                 page(request.anchor, request.limit).map_err(SequencePageError::InvalidPage);
             let _ = request.reply.send(result);
@@ -339,7 +393,10 @@ impl<T> HistoryProbe<T> {
         self.shared.page_pending.store(false, Ordering::Relaxed);
     }
 
-    /// Registers a request for a view of the history. Reader side.
+    /// Registers a bounded request for a view of the history. Reader side.
+    ///
+    /// An unread reply occupies a slot until consumed or the ticket is dropped.
+    /// Returned views remain subject to the existing shared batch memory budget.
     pub fn request(&self) -> Result<ProbeTicket<T>, ProbeError> {
         let (sender, receiver) = mpsc::channel();
         let mut state = self
@@ -350,9 +407,20 @@ impl<T> HistoryProbe<T> {
         if state.closed {
             return Err(ProbeError::Closed);
         }
-        state.waiting.push(sender);
+        state
+            .waiting
+            .retain(|request| request.live.strong_count() != 0);
+        let live = reserve_ticket(&mut state.view_slots, MAX_PENDING_RETAINED_VIEWS)
+            .ok_or(ProbeError::Busy)?;
+        state.waiting.push(ViewRequest {
+            live: Arc::downgrade(&live),
+            reply: sender,
+        });
         self.shared.pending.store(true, Ordering::Relaxed);
-        Ok(ProbeTicket { receiver })
+        Ok(ProbeTicket {
+            receiver,
+            live: Cell::new(Some(live)),
+        })
     }
 }
 
@@ -370,8 +438,14 @@ impl<T> ProbeTicket<T> {
                 return Err(ProbeError::Cancelled);
             }
             match self.receiver.recv_timeout(SLICE) {
-                Ok(view) => return Ok(view),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(ProbeError::Closed),
+                Ok(view) => {
+                    drop(self.live.take());
+                    return Ok(view);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(self.live.take());
+                    return Err(ProbeError::Closed);
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if Instant::now() >= deadline {
                         return Err(ProbeError::TimedOut);
