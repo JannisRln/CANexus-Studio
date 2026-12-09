@@ -896,16 +896,6 @@ impl BookmarkStore {
     /// Bookmarks list. No bookmark means no new focusable control.
     pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, panel: Panel) {
         self.poll_export();
-        if let Some((text, at, target)) = &self.message {
-            if at.elapsed() < Duration::from_secs(MESSAGE_SECONDS) {
-                if target.is_none_or(|target| target == panel) {
-                    ui.label(text);
-                }
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-            } else {
-                self.message = None;
-            }
-        }
         if self.items.is_empty() {
             return;
         }
@@ -918,6 +908,20 @@ impl BookmarkStore {
         let response = menu.response.on_hover_text(tooltip);
         if panel == Panel::ComparisonTrace {
             response.accessible_name("Comparison Bookmarks");
+        }
+    }
+
+    /// Draws transient feedback without changing the controls' layout.
+    pub(crate) fn status(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        if let Some((text, at, target)) = &self.message {
+            if at.elapsed() < Duration::from_secs(MESSAGE_SECONDS) {
+                if target.is_none_or(|target| target == panel) {
+                    ui.label(text);
+                }
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.message = None;
+            }
         }
     }
 

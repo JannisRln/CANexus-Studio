@@ -803,6 +803,15 @@ fn whole_history_scope(snapshot: &Snapshot, index: usize) -> bool {
     snapshot.query[index].is_some() || snapshot.retained == 0
 }
 
+/// Reserves one status line independently of the length of live feedback.
+fn stable_status_strip(ui: &mut egui::Ui, id: &str, content: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show(ui, |ui| ui.horizontal(content));
+}
+
 /// Accessible name of the Comparison Trace filter toggle; it reports the active count.
 fn comparison_filters_accessible_name(active: usize) -> String {
     match active {
@@ -821,8 +830,7 @@ fn filters_toggle_label(open: bool, active: usize) -> String {
 }
 
 impl Panels<'_> {
-    /// Adds the paging controls to the caller's (wrapping) row so paging and
-    /// mode switching share one line in small windows.
+    /// Paging actions have stable geometry, independent of changing status text.
     fn page_controls(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -832,7 +840,6 @@ impl Panels<'_> {
     ) {
         if let Some(query) = snapshot.query[index].clone() {
             Self::query_page_controls(ui, &query.state, trace, frozen);
-            Self::gap_labels(ui, &snapshot.gaps[index]);
             return;
         }
         let pending = snapshot.anchors[index] != trace.page_anchor;
@@ -862,6 +869,33 @@ impl Panels<'_> {
             trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
             trace.controls.get_mut(trace.mode).follow = false;
         }
+        // Reserve this control in both page paths, even when it is disabled.
+        ui.add_enabled(false, egui::Button::new("Refresh search"));
+    }
+
+    /// Draws changing paging text in the independent status strip.
+    fn page_status(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        trace: &Trace,
+        index: usize,
+        frozen: bool,
+    ) {
+        if let Some(query) = &snapshot.query[index] {
+            ui.label(query.state.headline())
+                .on_hover_text(format!("{} events indexed", query.state.scanned));
+            for warning in query.state.warnings() {
+                ui.label(warning);
+            }
+            if frozen {
+                ui.label("Frozen: filter and sort changes apply after Resume.");
+            }
+            Self::gap_labels(ui, &snapshot.gaps[index]);
+            return;
+        }
+        let pending = snapshot.anchors[index] != trace.page_anchor;
+        let first = snapshot.rows.first().map(|event| event.id.sequence);
+        let last = snapshot.rows.last().map(|event| event.id.sequence);
         if pending {
             ui.label("Loading Trace page");
         } else if let (Some(first), Some(last)) = (first, last) {
@@ -917,15 +951,14 @@ impl Panels<'_> {
             trace.query.go_page(1);
             trace.controls.get_mut(trace.mode).follow = false;
         }
-        ui.label(state.headline());
-        for warning in state.warnings() {
-            ui.label(warning);
-        }
-        if frozen {
-            ui.label("Frozen: filter and sort changes apply after Resume.");
-        }
         let stale = state.newer_events > 0 || state.released > 0;
-        if !state.auto_refresh && stale && ui.button("Refresh search").clicked() {
+        if ui
+            .add_enabled(
+                !frozen && ready && !state.auto_refresh && stale,
+                egui::Button::new("Refresh search"),
+            )
+            .clicked()
+        {
             trace.query.request_refresh();
         }
     }
@@ -940,13 +973,47 @@ impl Panels<'_> {
         (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
     ) {
         trace_tools::TraceTools::note_hover(ui, *panel);
+        Self::trace_toolbar(
+            ui,
+            (snapshot, page_index, frozen),
+            trace,
+            panel,
+            (jump_to_live, freeze_toggle),
+        );
+        Self::trace_status(ui, snapshot, page_index, frozen, trace, *panel);
+        let mode = trace.mode;
+        let groups = &trace.controls.get(mode).groups;
+        if groups.active() {
+            if let Err(error) = groups.compile(preset_ui.dbc) {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
+            }
+        }
+        ui.push_id(mode == TraceMode::Fixed, |ui| {
+            Self::trace_view(
+                ui,
+                snapshot,
+                mode,
+                trace,
+                inspector_source,
+                panel,
+                preset_ui,
+            )
+        });
+    }
+
+    /// Only interactive controls belong to this wrapping row. Live counters
+    /// and worker messages must never move a button under the pointer.
+    fn trace_toolbar(
+        ui: &mut egui::Ui,
+        (snapshot, page_index, frozen): (&Snapshot, usize, bool),
+        trace: &mut Trace,
+        panel: &Panel,
+        (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
+    ) {
         ui.horizontal_wrapped(|ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
-            // The paging status shows a varying number of labels (query
-            // warnings, gaps, wrapped lines). A scope consumes exactly one
-            // automatic id, so the mode toggles and later controls keep stable
-            // ids, and accessibility actions aimed at them are not lost.
+            // Keep the existing scope so later controls retain stable ids.
             ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
             ui.separator();
             let chronological =
@@ -978,17 +1045,6 @@ impl Panels<'_> {
                 .clicked()
             {
                 *freeze_toggle = Some(*panel);
-            }
-            if trace.mode == TraceMode::Fixed {
-                ui.label(if whole_history_scope(snapshot, page_index) {
-                    "One row per message · counts over the whole retained history"
-                } else {
-                    "One row per message · counts within current page"
-                });
-            }
-            ui.label(format!("Matching rows: {}", trace.matching_rows));
-            if let Some(text) = &trace.unseen_label {
-                ui.label(text);
             }
             let mode = trace.mode;
             if !trace.filters_open {
@@ -1041,7 +1097,6 @@ impl Panels<'_> {
                 &mut trace.bus_events,
                 mode,
                 *panel == Panel::ComparisonTrace,
-                snapshot.bus_events.dropped,
             );
             // Last toolbar item: existing Tab paths only gain one stop here.
             trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
@@ -1066,23 +1121,34 @@ impl Panels<'_> {
                 }
             }
         });
-        let mode = trace.mode;
-        let groups = &trace.controls.get(mode).groups;
-        if groups.active() {
-            if let Err(error) = groups.compile(preset_ui.dbc) {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
+    }
+
+    /// A single, horizontally scrollable status line. Reserve the scrollbar
+    /// even when the text fits, so capture progress cannot change table height.
+    fn trace_status(
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        index: usize,
+        frozen: bool,
+        trace: &mut Trace,
+        panel: Panel,
+    ) {
+        stable_status_strip(ui, "trace-status", |ui| {
+            trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
+            ui.label(format!("Matching rows: {}", trace.matching_rows));
+            if trace.mode == TraceMode::Fixed {
+                ui.label(if whole_history_scope(snapshot, index) {
+                    "One row per message · counts over the whole retained history"
+                } else {
+                    "One row per message · counts within current page"
+                });
             }
-        }
-        ui.push_id(mode == TraceMode::Fixed, |ui| {
-            Self::trace_view(
-                ui,
-                snapshot,
-                mode,
-                trace,
-                inspector_source,
-                panel,
-                preset_ui,
-            )
+            if let Some(text) = &trace.unseen_label {
+                ui.label(text);
+            }
+            Self::page_status(ui, snapshot, trace, index, frozen);
+            trace.tools.status(ui);
+            trace.bookmarks.borrow_mut().status(ui, panel);
         });
     }
 
@@ -1140,13 +1206,17 @@ impl Panels<'_> {
             let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
-                ui.label(
-                    if whole_history_scope(snapshot, usize::from(*panel == Panel::ComparisonTrace))
-                    {
-                        "Whole history"
-                    } else {
-                        "Current page"
-                    },
+                let scope = if whole_history_scope(
+                    snapshot,
+                    usize::from(*panel == Panel::ComparisonTrace),
+                ) {
+                    "Whole history"
+                } else {
+                    "Current page"
+                };
+                ui.add_sized(
+                    [100.0, ui.spacing().interact_size.y],
+                    egui::Label::new(scope).truncate(),
                 );
                 for (label, value, hint) in [
                     ("CAN ID", &mut controls.id, "ID/range/mask"),
@@ -4736,25 +4806,11 @@ impl eframe::App for App {
                 ui.colored_label(ui.visuals().warn_fg_color, reason);
             }
         }
-        // One health line per hardware channel: phase, bus state, overflow
-        // and transmit counters.
-        for status in self
-            .capture
-            .as_ref()
-            .map(Capture::hardware_statuses)
-            .unwrap_or_default()
-        {
-            let line = status.line();
-            if status.health.tx_armed {
-                ui.colored_label(ui.visuals().warn_fg_color, line);
-            } else {
-                ui.label(line);
-            }
-        }
         if let Some(change) = self.recording.replay_bar(ui) {
             self.apply_view_change(change);
         }
-        ui.horizontal_wrapped(|ui| {
+        // Measurement counters must not wrap and move every docked panel.
+        stable_status_strip(ui, "measurement-status", |ui| {
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
                 Some(_) => "Capturing",
@@ -4790,6 +4846,27 @@ impl eframe::App for App {
             counter_response.on_hover_text(
                 "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
             );
+            self.recording.status(ui);
+            if self.frozen[0].is_some() {
+                ui.label("View frozen");
+            }
+            if self.frozen[1].is_some() {
+                ui.label("Comparison view frozen");
+            }
+            // Hardware status shares the non-wrapping measurement line.
+            for status in self
+                .capture
+                .as_ref()
+                .map(Capture::hardware_statuses)
+                .unwrap_or_default()
+            {
+                let line = status.line();
+                if status.health.tx_armed {
+                    ui.colored_label(ui.visuals().warn_fg_color, line);
+                } else {
+                    ui.label(line);
+                }
+            }
             match &self.resource_manager {
                 Ok(manager) => {
                     let usage = manager.usage();
@@ -4804,16 +4881,17 @@ impl eframe::App for App {
                     ui.label(error);
                 }
             }
-            let (held, peak) = snapshot
-                .query
-                .iter()
-                .flatten()
-                .fold((0, 0), |(held, peak), query| {
-                    (
-                        held + query.state.memory_bytes,
-                        peak + query.state.peak_bytes,
-                    )
-                });
+            let (held, peak) =
+                snapshot
+                    .query
+                    .iter()
+                    .flatten()
+                    .fold((0, 0), |(held, peak), query| {
+                        (
+                            held + query.state.memory_bytes,
+                            peak + query.state.peak_bytes,
+                        )
+                    });
             if held > 0 {
                 const MIB: f64 = 1024.0 * 1024.0;
                 ui.label(format!(
@@ -4834,13 +4912,6 @@ impl eframe::App for App {
             if let Some(error) = self.spill_pager.error() {
                 ui.label(error);
             }
-            if self.frozen[0].is_some() {
-                ui.label("View frozen");
-            }
-            if self.frozen[1].is_some() {
-                ui.label("Comparison view frozen");
-            }
-            self.recording.status(ui);
             self.project.status(ui, self.signals.project_dbc_count());
             self.spill.status(ui, self.recording.directory());
         });
@@ -5284,6 +5355,64 @@ mod tests {
     ) {
         let mut output = context.run_ui(input, |ui| content(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn live_status_changes_do_not_move_trace_controls_or_table() {
+        for width in [340.0, 900.0] {
+            let context = egui::Context::default();
+            let mut trace = Trace {
+                mode: TraceMode::Fixed,
+                filters_open: false,
+                ..Default::default()
+            };
+            let mut snapshot = Snapshot::default();
+            let mut expected = None;
+            for step in 0..4 {
+                if step == 2 {
+                    trace.matching_rows = 123_456_789;
+                    trace.unseen_label = Some("123456789 new since pause".to_owned());
+                    snapshot.query[0] = Some(Arc::new(trace_query_view::QueryView {
+                        stats: Arc::default(),
+                        state: trace_query_view::QueryState {
+                            searching: Some(0.95),
+                            total_matches: 123_456_789,
+                            newer_events: 999_999,
+                            ..Default::default()
+                        },
+                    }));
+                }
+                let mut anchors = None;
+                run_ui_frame(
+                    &context,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        Panels::trace_toolbar(
+                            ui,
+                            (&snapshot, 0, false),
+                            &mut trace,
+                            &Panel::Trace,
+                            (&mut None, &mut None),
+                        );
+                        let toolbar_end = ui.label("Toolbar anchor").rect;
+                        Panels::trace_status(ui, &snapshot, 0, false, &mut trace, Panel::Trace);
+                        let table_start = ui.label("Table anchor").rect;
+                        anchors = Some((toolbar_end, table_start));
+                    },
+                );
+                if step == 1 {
+                    expected = anchors;
+                } else if step == 3 {
+                    assert_eq!(anchors, expected, "geometry changed at width {width}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -6190,8 +6319,9 @@ mod tests {
                 &ViewContext::default()
             ));
             let mut view = trace_bus_events::BusEventView::default();
-            trace_bus_events::toolbar(ui, &mut view, TraceMode::Fixed, false, 7);
-            trace_bus_events::toolbar(ui, &mut view, TraceMode::Chronological, true, 0);
+            trace_bus_events::toolbar(ui, &mut view, TraceMode::Fixed, false);
+            trace_bus_events::loss_status(ui, 7);
+            trace_bus_events::toolbar(ui, &mut view, TraceMode::Chronological, true);
             assert!(view.show && view.selected.is_none());
         });
     }
