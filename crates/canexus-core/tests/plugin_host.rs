@@ -20,7 +20,7 @@ use canexus_core::{
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -853,4 +853,200 @@ fn shared_service_rejects_and_clears_a_reply_after_owner_retirement() {
     assert_eq!(host.health(handle).unwrap().failed_calls, 1);
     host.close(&mut access, handle).unwrap();
     assert!(access.service.client_summaries().is_empty());
+}
+
+fn start_virtual_measurement(service: &mut AppService, project: ProjectHandle) -> SessionHandle {
+    let owner = service
+        .connect(project, Origin::Cli, Instant::now() + LIFETIME)
+        .unwrap();
+    service
+        .grant(
+            owner,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    let Reply::Started(session) = service
+        .dispatch(
+            owner,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected virtual measurement");
+    };
+    session
+}
+
+struct OrderedRuntime {
+    index: usize,
+    shutdowns: Arc<Mutex<Vec<usize>>>,
+    fail_shutdown: bool,
+}
+
+impl Runtime for OrderedRuntime {
+    fn invoke(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        reply: &mut [u8],
+        _: &mut Context<'_>,
+    ) -> Result<usize, Fault> {
+        reply[0] = self.index as u8;
+        Ok(1)
+    }
+
+    fn shutdown(&mut self) -> Result<(), Fault> {
+        self.shutdowns.lock().unwrap().push(self.index);
+        if self.fail_shutdown {
+            Err(Fault(81))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn measurement_group_preflights_every_requirement_before_starting_any_factory() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let attempts = AtomicUsize::new(0);
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register::<Broken, _>(MANIFEST, || {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        Err(Fault(80))
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let missing = Requirement {
+        id: "example.missing",
+        ..requirement()
+    };
+    let before = service.client_summaries().len();
+    let failure = host
+        .open_measurement_group(
+            &mut service,
+            session,
+            &[requirement(), missing],
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap_err();
+    assert_eq!(failure.error, Error::MissingPlugin);
+    assert_eq!(failure.rollback, ShutdownReport::default());
+    assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(service.client_summaries().len(), before);
+    service.stop_capture(session).unwrap();
+}
+
+#[test]
+fn measurement_group_rolls_back_only_new_instances_in_reverse_order() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let attempts = AtomicUsize::new(0);
+    let shutdowns = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || {
+        let index = attempts.fetch_add(1, Ordering::Relaxed);
+        if index == 3 {
+            return Err(Fault(80));
+        }
+        Ok(OrderedRuntime {
+            index,
+            shutdowns: Arc::clone(&shutdowns),
+            fail_shutdown: index == 2,
+        })
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let existing = host
+        .open_measurement(
+            &mut service,
+            session,
+            requirement(),
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap();
+    let before = service.client_summaries().len();
+    let failure = host
+        .open_measurement_group(
+            &mut service,
+            session,
+            &[requirement(); 3],
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap_err();
+    assert_eq!(failure.error, Error::Plugin(Fault(80)));
+    assert_eq!(
+        failure.rollback,
+        ShutdownReport {
+            closed: 2,
+            failed: 1,
+        }
+    );
+    assert_eq!(*shutdowns.lock().unwrap(), [2, 1]);
+    assert_eq!(service.client_summaries().len(), before);
+    let mut reply = [0; 4];
+    assert_eq!(
+        host.invoke(&mut service, existing, ACTION.id, &[], &mut reply),
+        Ok(1)
+    );
+    assert_eq!(reply[0], 0);
+    assert_eq!(host.retire_measurement(&mut service, session).closed, 1);
+    assert_eq!(*shutdowns.lock().unwrap(), [2, 1, 0]);
+    service.stop_capture(session).unwrap();
+}
+
+#[test]
+fn successful_group_has_independent_handles_and_retires_in_reverse_order() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let attempts = AtomicUsize::new(0);
+    let shutdowns = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || {
+        Ok(OrderedRuntime {
+            index: attempts.fetch_add(1, Ordering::Relaxed),
+            shutdowns: Arc::clone(&shutdowns),
+            fail_shutdown: false,
+        })
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let handles = host
+        .open_measurement_group(
+            &mut service,
+            session,
+            &[requirement(); 3],
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap();
+    assert_eq!(handles.len(), 3);
+    assert!(handles.windows(2).all(|pair| pair[0] < pair[1]));
+    for (index, &handle) in handles.iter().enumerate() {
+        let mut reply = [0; 4];
+        assert_eq!(
+            host.invoke(&mut service, handle, ACTION.id, &[], &mut reply),
+            Ok(1)
+        );
+        assert_eq!(usize::from(reply[0]), index);
+    }
+    service.stop_capture(session).unwrap();
+    assert!(host.commands(&service).is_empty());
+    assert_eq!(host.reap_measurements(&mut service).closed, 3);
+    assert_eq!(*shutdowns.lock().unwrap(), [2, 1, 0]);
+    for handle in handles {
+        assert_eq!(host.health(handle), Err(Error::StaleHandle));
+    }
+    assert_eq!(host.close_all(&mut service), ShutdownReport::default());
 }
