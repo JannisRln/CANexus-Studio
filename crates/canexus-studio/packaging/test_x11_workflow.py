@@ -1690,17 +1690,22 @@ def verify_trace_columns_restart():
 def verify_canopen_virtual_network():
     """Exercise authorization, independent nodes, real virtual SDO, and fault UI."""
     find("CANopen", "page tab")
-    click("Virtual network", "toggle button")
+    click("Simulation", "toggle button")
     find("Node 1", "toggle button")
     find("Node 2", "toggle button")
+    click("Node 1", "toggle button")
     enter("Virtual object filter", "2000:00")
 
     def enabled(name):
         return find(name, "button").get_state_set().contains(Atspi.StateType.SENSITIVE)
 
+    # The NMT buttons have a leading icon gutter, distinguishing their
+    # accessible names from the main measurement Start/Stop buttons.
+    nmt_buttons = ("    Start", "    Stop", "    Pre-op", "    Reset node", "    Reset comm.")
+    assert all(not enabled(name) for name in nmt_buttons), "NMT enabled without measurement"
     assert not enabled("Read SDO"), "disarmed SDO read was enabled"
     assert not find("Authorize virtual NMT and SDO", "check box").get_state_set().contains(Atspi.StateType.SENSITIVE), "virtual authorization enabled without capture"
-    find("Start a virtual capture to authorize virtual NMT and SDO.", "label")
+    find("Measurement stopped — start a measurement to send NMT", "label")
     click("Start")
     poll(lambda nodes: True if any(
         name == "Authorize virtual NMT and SDO"
@@ -1708,11 +1713,16 @@ def verify_canopen_virtual_network():
         for role, name, node in nodes if role == "check box"
     ) else None, "virtual capture service did not become available")
     click("Authorize virtual NMT and SDO", "check box")
+    # Starting a measurement clears the previous NMT selection.
+    find("Select a channel or node", "label")
+    assert all(not enabled(name) for name in nmt_buttons), "NMT enabled without destination"
+    click("Node 1", "toggle button")
+    find("CAN 1 / Node 1", "label")
     poll(lambda nodes: True if any(
         name == "Read SDO" and node.get_state_set().contains(Atspi.StateType.SENSITIVE)
         for role, name, node in nodes if role == "button"
     ) else None, "SDO did not become enabled")
-    click("NMT Start")
+    click("    Start")
     find("Operational", "label")
     click("Inject virtual EMCY")
     poll(lambda nodes: True if any(
@@ -1767,16 +1777,18 @@ def verify_canopen_virtual_network():
         name == "Read SDO" and not node.get_state_set().contains(Atspi.StateType.SENSITIVE)
         for role, name, node in nodes if role == "button"
     ) else None, "capture stop did not revoke virtual SDO")
+    find("Measurement stopped — start a measurement to send NMT", "label")
+    assert all(not enabled(name) for name in nmt_buttons), "NMT enabled after measurement stop"
     print("Passed CANopen native virtual capture authorization, NMT, EMCY, verified SDO, abort, timeout, disconnect, independent node values and stop revocation", flush=True)
 
 
 def verify_canopen_descriptions():
     """Drive the installed CANopen workbench and inspect the real UI output."""
     find("CANopen", "page tab")
-    click("Device descriptions", "toggle button")
+    click("Device setup", "toggle button")
     path = Path(os.environ["XDG_STATE_HOME"]) / "device.eds"
     original = path.read_bytes()
-    enter("EDS/DCF file", str(path))
+    enter("Absolute EDS/DCF file", str(path))
     enter("Node ID (optional for DCF)", "3")
     click("Import description")
     poll(lambda nodes: True if any(
@@ -1803,7 +1815,7 @@ def verify_canopen_descriptions():
     assert path.read_bytes() == original, "read-only workbench changed the EDS"
     print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
     verify_canopen_virtual_network()
-    click("Live CANopen", "toggle button")
+    click("Live network", "toggle button")
     find("Passive monitoring — no automatic CANopen transmission.", "label")
     find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
     print("Passed CANopen live view does not expose virtual fixture nodes as hardware", flush=True)

@@ -2145,7 +2145,7 @@ pub(crate) mod tests {
     }
 
     fn physical_sdo_request(write: bool) -> SdoRequest {
-        use canexus_core::canopen::{
+        use canexus_plugin_canopen::canopen::{
             dictionary::Address,
             eds::{Description, Format, Limits},
             sdo::client::Endpoint,

@@ -2,22 +2,6 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        dictionary::{Address, Value},
-        eds::{Description, Format, Limits},
-        sdo::{
-            client::{Authorization, Config, Endpoint, Permission},
-            scheduler::{host::Routed, Dispatch, Status},
-        },
-        tools::{
-            live_read::{
-                physical::{Error, PhysicalRead, Plan, State},
-                ReadPlan,
-            },
-            live_write::{PlanError, WritePlan},
-        },
-        Heartbeat, NodeId,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     transmit::{
@@ -25,6 +9,22 @@ use canexus_core::{
         TxScheduler, TxTimestampKind,
     },
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    dictionary::{Address, Value},
+    eds::{Description, Format, Limits},
+    sdo::{
+        client::{Authorization, Config, Endpoint, Permission},
+        scheduler::{host::Routed, Dispatch, Status},
+    },
+    tools::{
+        live_read::{
+            physical::{Error, PhysicalRead, Plan, State},
+            ReadPlan,
+        },
+        live_write::{PlanError, WritePlan},
+    },
+    Heartbeat, NodeId,
 };
 use std::time::Duration;
 
@@ -50,8 +50,8 @@ fn config() -> Config {
 fn live(
     endpoint: Endpoint,
     tx: &TxAuthorization,
-) -> canexus_core::canopen::sdo::scheduler::Live<'_> {
-    canexus_core::canopen::sdo::scheduler::Live {
+) -> canexus_plugin_canopen::canopen::sdo::scheduler::Live<'_> {
+    canexus_plugin_canopen::canopen::sdo::scheduler::Live {
         device: Authorization {
             endpoint,
             permission: Permission::ReadOnly,
@@ -66,7 +66,7 @@ fn permitted(
     endpoint: Endpoint,
     tx: &TxAuthorization,
     permission: Permission,
-) -> canexus_core::canopen::sdo::scheduler::Live<'_> {
+) -> canexus_plugin_canopen::canopen::sdo::scheduler::Live<'_> {
     let mut context = live(endpoint, tx);
     context.device.permission = permission;
     context

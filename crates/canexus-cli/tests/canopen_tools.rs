@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const EDS: &str = include_str!("../../canexus-core/tests/fixtures/virtual_canopen.eds");
+const EDS: &str = include_str!("../../canexus-plugin-canopen/tests/fixtures/virtual_canopen.eds");
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Dir(PathBuf);

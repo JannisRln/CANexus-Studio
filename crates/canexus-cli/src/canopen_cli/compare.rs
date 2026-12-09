@@ -1,7 +1,7 @@
 //! Explicit read-only description comparison.
 
 use super::{address_text, read, value_text};
-use canexus_core::canopen::{
+use canexus_plugin_canopen::canopen::{
     tools::compare::{rows, Kind, Selected},
     NodeId,
 };
@@ -34,7 +34,7 @@ fn execute(out: &mut impl Write, base: &Path, target: &Path, node: NodeId) -> Re
         .iter()
         .chain(&target_errors)
         .filter(|diagnostic| {
-            diagnostic.error.problem != canexus_core::canopen::eds::Problem::Unsupported
+            diagnostic.error.problem != canexus_plugin_canopen::canopen::eds::Problem::Unsupported
         })
         .count();
     writeln!(
