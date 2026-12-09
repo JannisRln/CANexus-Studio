@@ -32,6 +32,10 @@ use crate::{
 /// Built-in catalog. A known type can still be unavailable in the current renderer.
 pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.trace", "Trace"),
+    (
+        "builtin.measurement_configuration",
+        "Measurement Configuration",
+    ),
     ("builtin.inspector", "Inspector"),
     ("builtin.graphics", "Graphics"),
     ("builtin.numeric", "Numeric Display"),
@@ -144,6 +148,7 @@ enum View {
     Numeric(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
+    MeasurementConfiguration,
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
     Scripts,
@@ -166,6 +171,10 @@ impl Binding {
     }
     pub(crate) fn title(&self) -> &str {
         &self.instance.title
+    }
+
+    pub(crate) fn is_measurement_configuration(&self) -> bool {
+        matches!(self.view, View::MeasurementConfiguration)
     }
 
     pub(crate) fn render_extra(
@@ -318,6 +327,12 @@ fn read_view(
             value.validate()?;
             Ok(View::Trace(Box::new(value)))
         }
+        "builtin.measurement_configuration" if config.is_empty() => {
+            Ok(View::MeasurementConfiguration)
+        }
+        "builtin.measurement_configuration" => {
+            Err("Measurement Configuration does not accept instance settings".into())
+        }
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
@@ -378,7 +393,9 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
-        View::Scripts | View::Stateless | View::Unavailable(_) => Ok(String::new()),
+        View::Scripts | View::Stateless | View::MeasurementConfiguration | View::Unavailable(_) => {
+            Ok(String::new())
+        }
     }
 }
 
@@ -432,6 +449,7 @@ fn projected_binding(
     let panel = match &view {
         View::Unavailable(_)
         | View::Monitor(_)
+        | View::MeasurementConfiguration
         | View::Xcp(_)
         | View::Scripts
         | View::Native(_)
@@ -864,6 +882,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.numeric"
         | "builtin.canopen.monitor"
         | "builtin.xcp.monitor"
+        | "builtin.measurement_configuration"
         | "builtin.scripts" => true,
         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
     }
@@ -1393,6 +1412,7 @@ impl ProjectPages {
                         | "builtin.numeric"
                         | "builtin.canopen.monitor"
                         | "builtin.xcp.monitor"
+                        | "builtin.measurement_configuration"
                         | "builtin.scripts" => true,
                         _ => count == 0,
                     };
@@ -1816,6 +1836,119 @@ mod tests {
             .unwrap();
         assert_eq!(pages.maximized_panel(&other), None);
         assert_eq!(pages.model().pages(), model.pages());
+    }
+
+    #[test]
+    fn measurement_configuration_instances_have_independent_slots_and_no_portable_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let kind = "builtin.measurement_configuration";
+        let first = widget("configuration-a", kind, "Measurement Configuration");
+        let second = widget("configuration-b", kind, "Another configuration view");
+        let mut slots = WidgetSlots::default();
+        let mut used = HashSet::new();
+        let first_binding =
+            projected_binding(first.clone(), &mut slots, &mut used, directory.path(), true)
+                .unwrap();
+        let second_binding = projected_binding(
+            second.clone(),
+            &mut slots,
+            &mut used,
+            directory.path(),
+            true,
+        )
+        .unwrap();
+        assert!(first_binding.is_measurement_configuration());
+        assert!(second_binding.is_measurement_configuration());
+        assert_ne!(first_binding.panel(), second_binding.panel());
+        assert!(first_binding.baseline.is_empty());
+        assert!(second_binding.baseline.is_empty());
+        let mut target = empty_page("target", "Target");
+        target.widgets.push(first.clone());
+        assert!(widget_room(&second, &target));
+
+        let restored = projected_binding(
+            first,
+            &mut slots,
+            &mut HashSet::new(),
+            directory.path(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(restored.panel(), first_binding.panel());
+        let mut unsupported = second;
+        unsupported.configuration = "{}".into();
+        assert!(read_view(&unsupported, directory.path(), None).is_err());
+    }
+
+    #[test]
+    fn measurement_configuration_moves_duplicates_closes_and_restores() {
+        let directory = tempfile::tempdir().unwrap();
+        let kind = "builtin.measurement_configuration";
+        let project_dir = directory.path().to_path_buf();
+        let (mut pages, _, _) = ProjectPages::open(None, project_dir).unwrap();
+        pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "setup".into(),
+                name: "Setup".into(),
+            })
+            .unwrap();
+        pages
+            .apply(WorkspaceCommand::AddWidget {
+                page: "setup".into(),
+                tabs: "root".into(),
+                widget: widget("config", kind, "Measurement Configuration"),
+            })
+            .unwrap();
+        let panel = pages.bindings[0].panel();
+        pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "analysis".into(),
+                name: "Analysis".into(),
+            })
+            .unwrap();
+        let (layout, _) = pages
+            .apply(WorkspaceCommand::MoveWidget {
+                widget: "config".into(),
+                page: "analysis".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        assert!(layout.contains(&panel));
+        let (layout, views) = pages
+            .apply(WorkspaceCommand::DuplicateWidget {
+                widget: "config".into(),
+                new_id: "config-copy".into(),
+                title: "Configuration copy".into(),
+                page: "analysis".into(),
+                tabs: "root".into(),
+            })
+            .unwrap();
+        assert_eq!(pages.bindings.len(), 2);
+        let copy = pages.bindings[1].panel();
+        assert_ne!(panel, copy);
+        assert!(layout.contains(&copy));
+        pages.capture(&layout, &views).unwrap();
+        let saved = pages.model().clone();
+        assert!(saved
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .all(|widget| widget.configuration.is_empty()));
+        pages
+            .apply(WorkspaceCommand::RemoveWidget {
+                widget: "config".into(),
+            })
+            .unwrap();
+        assert!(!pages.contains_dynamic_panel(panel));
+        assert!(pages.contains_dynamic_panel(copy));
+
+        let (restored, layout, _) =
+            ProjectPages::open(Some(saved.clone()), directory.path().to_path_buf()).unwrap();
+        assert_eq!(restored.model(), &saved);
+        assert_eq!(restored.bindings.len(), 2);
+        assert!(restored.bindings.iter().all(|binding| {
+            binding.is_measurement_configuration() && layout.contains(&binding.panel())
+        }));
     }
 
     #[test]
