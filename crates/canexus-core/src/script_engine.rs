@@ -1517,4 +1517,181 @@ if __name__ == "__main__":
         assert_eq!(import.cases[0].outcome, TestOutcome::NotRun);
         assert!(import.diagnostic.contains("import failed"));
     }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn discovery_is_inert_and_selection_checks_all_names_before_import() {
+        use crate::SourceId;
+        use test_runner::TestOutcome;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "selection.py",
+            r#"from pathlib import Path
+Path("imported").touch()
+
+def test_first():
+    Path("first").touch()
+
+def test_second():
+    Path("second").touch()
+
+def test_unselected():
+    raise AssertionError("not selected")
+"#,
+        );
+        let service = service();
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
+        let mut engine = ScriptEngine::default();
+        let interpreter = python();
+        for (id, selection) in [
+            (1, TestSelection::Discover),
+            (2, TestSelection::Only(vec!["test_missing".into()])),
+            (
+                3,
+                TestSelection::Only(vec!["test_second".into(), "test_first".into()]),
+            ),
+        ] {
+            engine
+                .start_tests(
+                    id,
+                    &fixture.project(),
+                    "selection.py",
+                    &interpreter,
+                    LaunchApproval::TrustedScript,
+                    TestLaunch {
+                        access: test_access(&service, project),
+                        limits: TestLimits::default(),
+                        selection,
+                    },
+                )
+                .unwrap();
+            finished(&mut engine, id);
+            let report = engine.test_report(id).unwrap().unwrap();
+            match id {
+                1 => {
+                    assert_eq!(report.phase, TestPhase::Discovered);
+                    assert!(report.discovery_only);
+                    assert_eq!(report.exit_code(), Some(0));
+                    assert_eq!(report.cases.len(), 3);
+                    assert!(report.cases.iter().all(|case| case.outcome == TestOutcome::Pending));
+                    assert!(report.junit_xml().is_none());
+                    assert!(!fixture.0.join("imported").exists());
+                }
+                2 => {
+                    assert_eq!(report.exit_code(), Some(2));
+                    assert!(report.diagnostic.contains("test_missing"));
+                    assert!(!fixture.0.join("imported").exists());
+                }
+                3 => {
+                    assert_eq!(report.exit_code(), Some(0));
+                    assert_eq!(report.cases.len(), 2);
+                    assert_eq!(report.cases[0].name, "test_first");
+                    assert_eq!(report.cases[1].name, "test_second");
+                    assert!(fixture.0.join("first").exists());
+                    assert!(fixture.0.join("second").exists());
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn managed_workers_follow_exact_session_project_and_lease_lifetime() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::session::provider::ProviderId;
+        use crate::SourceId;
+
+        let fixture = Fixture::new();
+        fixture.write("idle.py", "import time\nwhile True: time.sleep(0.1)\n");
+        let service = service();
+        let (project, other, session) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[SourceId::new(1)]).unwrap();
+            let other = host.open_project(&[SourceId::new(2)]).unwrap();
+            let owner = host
+                .connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60))
+                .unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected capture");
+            };
+            (project, other, session)
+        };
+        let mut engine = ScriptEngine::default();
+        let interpreter = python();
+        let mut measurement = test_access(&service, project);
+        measurement.session = Some(session);
+        for (id, access) in [(1, measurement), (2, test_access(&service, other))] {
+            engine
+                .start_sdk(
+                    id,
+                    &fixture.project(),
+                    "idle.py",
+                    &interpreter,
+                    LaunchApproval::TrustedScript,
+                    access,
+                )
+                .unwrap();
+        }
+        service.lock().unwrap().stop_capture(session).unwrap();
+        let states = engine.poll_all();
+        assert_eq!(states[0].1.as_ref().unwrap(), &ScriptState::Cancelled);
+        assert_eq!(states[1].1.as_ref().unwrap(), &ScriptState::Running);
+        assert_eq!(engine.stop_reason(1).unwrap(), Some(ScriptStopReason::SessionEnded));
+        let mut stale = test_access(&service, project);
+        stale.session = Some(session);
+        assert!(matches!(
+            engine.start_sdk(
+                3,
+                &fixture.project(),
+                "idle.py",
+                &interpreter,
+                LaunchApproval::TrustedScript,
+                stale,
+            ),
+            Err(ScriptError::Service(ErrorKind::StaleHandle))
+        ));
+        service.lock().unwrap().close_project(other);
+        assert_eq!(engine.poll(2).unwrap(), ScriptState::Cancelled);
+        assert_eq!(
+            engine.stop_reason(2).unwrap(),
+            Some(ScriptStopReason::ProjectOrClientEnded)
+        );
+
+        let mut expiring = test_access(&service, project);
+        expiring.expires_at = Instant::now() + Duration::from_secs(1);
+        engine
+            .start_sdk(
+                3,
+                &fixture.project(),
+                "idle.py",
+                &interpreter,
+                LaunchApproval::TrustedScript,
+                expiring,
+            )
+            .unwrap();
+        wait_until(|| engine.poll(3).unwrap() == ScriptState::Cancelled);
+        assert_eq!(engine.stop_reason(3).unwrap(), Some(ScriptStopReason::LeaseExpired));
+    }
 }

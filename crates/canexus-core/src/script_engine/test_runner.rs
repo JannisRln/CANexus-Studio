@@ -535,4 +535,23 @@ mod tests {
         assert_eq!(report.cases[0].outcome, TestOutcome::Error);
         assert_eq!(report.cases[1].outcome, TestOutcome::NotRun);
     }
+
+    #[test]
+    fn selection_is_bounded_and_discovery_cannot_run_tests() {
+        assert!(!TestSelection::Only(Vec::new()).valid());
+        assert!(!TestSelection::Only(vec!["test_a".into(), "test_a".into()]).valid());
+        assert!(!TestSelection::Only(vec!["other".into()]).valid());
+        let mut run = TestRun::new(
+            "tests.py".into(),
+            TestLimits::default(),
+            TestSelection::Discover,
+        );
+        run.request("test_register", json!({"name":"test_a","line":1})).unwrap();
+        assert_eq!(run.request("test_ready", json!({})), Err("invalid_test_state"));
+        run.request("test_discovered", json!({})).unwrap();
+        assert_eq!(run.snapshot().exit_code(), None);
+        run.process_exit(true);
+        assert_eq!(run.snapshot().phase, TestPhase::Discovered);
+        assert!(run.snapshot().junit_xml().is_none());
+    }
 }
