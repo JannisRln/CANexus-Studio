@@ -1,5 +1,13 @@
 # Architecture coverage and delivery gates
 
+## ADR-014 modular project storage gates
+
+| Requirement | Implementation owner | Evidence required | Status |
+|---|---|---|---|
+| REQ-PROJ-004/006/011, REQ-GIT-001–004 | DEV-029/025 | Independent page creation, stable IDs, deterministic ordering, one-field diff, byte-identical no-op | Open |
+| REQ-GIT-005–008 | DEV-029/025 | Bounded discovery, external edit/delete conflicts, partial failure, Windows/Linux Git merge fixtures | Open |
+| REQ-GIT-009/010 | DEV-025/029/022 | Local transient state; direct prototype cutover without migration; no implicit active operations | Open |
+
 Review baseline: main at `9f1723b`, 2026-11-24. The [target architecture](TARGET-ARCHITECTURE.md) is suitable for incremental development. The three existing crates can accommodate these responsibilities as modules. No new process or public ABI is needed for the analysis path. This review maps every requirement family in specifications 00–27 to a boundary and a proof. A mapped family can still contain open decisions and unimplemented requirements. Individual IDs, priorities and acceptance criteria remain in the [canonical specifications](../requirements/README.md).
 
 ## Project page/widget delivery gates (ADR-013)

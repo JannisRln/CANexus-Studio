@@ -1,5 +1,7 @@
 # Implementation status
 
+**Owner direction (2026-12-09):** ADR-014 specifies discovered page files, Git-friendly modular persistence and no prototype migration. DEV-029/025 remain In Progress. Existing inline workspace is prototype evidence only. Documentation change; no Rust changes or new test evidence. Coordinate channel edits with #325.
+
 ## DEV-032 message timing analysis — integrated increment
 
 - [#323](https://github.com/JannisRln/CANexus-Studio/pull/323) squash-merged as `9f767cafd4d19c41826a36b35f37b72155e00a7a` on 2026-12-09. Bounded source/channel/ID/direction-qualified cycle timing, jitter, timeout evidence and loss fences; streaming offline CLI for ASC/BLF/MDF4/PCAPNG.

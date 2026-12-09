@@ -22,7 +22,7 @@ The ECU checkout needs only one **mandatory** CANexus file (provisionally `canex
 | Dashboard definition | One dashboard per file: stable dashboard ID, panels, bindings, layout | ELF addresses, authority to perform ECU writes |
 | Runtime/cache | Artifact index, resolved addresses, transient values, XCP bindings | Never committed or generated in checkout by default |
 
-One dashboard per file applies to *shared persisted dashboards*. Personal/unsaved dashboards stay user-local unless explicitly exported/shared. The opened project's overall docking layout is stored in `canexus.toml` (owner direction 2026-12-08, REQ-PROJ-011).
+One dashboard per file applies to *shared persisted dashboards*. Personal/unsaved dashboards stay user-local unless explicitly exported/shared. The opened project's docking layout is stored in independently discovered page files (owner direction 2026-12-09, REQ-PROJ-011, ADR-014).
 
 Illustrative layout, not mandatory:
 

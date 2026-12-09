@@ -11,7 +11,7 @@ CANexus-Studio is a standalone engineering desktop application for observing, de
 - Windows and Linux desktop.
 - Rust performance core; Slint UI; pbSlintDock for dockable workspaces.
 - Standalone installation independent of any ECU repository.
-- A single CANexus project configuration file in an existing ECU repository references its existing resources.
+- One mandatory root manifest references existing ECU resources; optional shared files follow ADR-014.
 - Project-internal paths are relative to the project file; checked-out copies/worktrees use their own resources.
 - No requirement to open or manage multiple worktrees simultaneously.
 - Requirements live in Markdown in the CANexus-Studio repository, without GitHub Issues.

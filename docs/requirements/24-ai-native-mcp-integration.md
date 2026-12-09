@@ -13,7 +13,7 @@ This proposal covers **both**:
 
 AI is not required for normal local operation. AI suggestions are not verified engineering facts, and model output never grants itself permission to perform risky actions. Features absent from CANexus (for example, production UDS/XCP or dashboard editor capabilities) must appear as unavailable, not as functional MCP endpoints.
 
-**Existing constraints remain authoritative:** headless Rust core, bounded queues and toolkit-neutral service contracts; typed CAN fast path extensible to Ethernet; a single CANexus configuration file inside an ECU checkout; project layouts in `canexus.toml` by default, application-only layouts user-local; explicit authorized TX/diagnostic/calibration/flash operations; Python worker isolation; reusable command dispatcher; no implicit script auto-run.
+**Existing constraints remain authoritative:** headless Rust core, bounded queues and toolkit-neutral service contracts; typed CAN fast path extensible to Ethernet; one mandatory root manifest with optional modular files; project pages discovered per ADR-014, application-only layouts user-local; explicit authorized TX/diagnostic/calibration/flash operations; Python worker isolation; reusable command dispatcher; no implicit script auto-run.
 
 The [desktop migration](26-adr-012-egui-craft-ui.md) separates development-time inspection from this runtime surface. UI test drivers and any optional Craft developer tools operate on synthetic fixtures in explicit development builds, with inspection ports disabled by default. Runtime MCP continues to use application commands, capability checks, budgeted queries and audited authorization. Evaluate a pinned release of `rmcp` for local stdio and optional Craft provider interfaces separately. Normal engineering workflows remain available offline.
 
@@ -67,7 +67,7 @@ All new IDs are **Proposed**. Priorities and release placement must be reviewed 
 | REQ-AI-014 | P1 | Proposed | Return evidence references for debug findings: raw-event/source sequence or bounded query cursor, clock domain/quality, decoding resource version and any data gaps. |
 | REQ-AI-015 | P1 | Proposed | Create a project configuration from an empty project or an existing ECU checkout by discovering and proposing available DBC/ELF-DWARF/optional A2L/EDS/diagnostic/script resources. |
 | REQ-AI-016 | P1 | Proposed | Validate and update existing project configurations through schema-aware operations with preview/diff, explicit resource resolution and non-destructive failure handling. |
-| REQ-AI-017 | P0 | Proposed | AI project creation/editing must preserve the single configuration file within an ECU repository; never reorganize, duplicate or modify ECU source/resources without separately authorized action. |
+| REQ-AI-017 | P0 | Proposed | AI project creation/editing must preserve the root manifest and typed modular project structure; never reorganize, duplicate or modify ECU source/resources without separately authorized action. |
 | REQ-AI-018 | P1 | Proposed | Project operations preserve relative paths, per-worktree resource isolation, machine-local hardware mapping and deterministic, Git-diff-friendly serialization. |
 | REQ-AI-019 | P1 | Proposed | Let agents create, rename, update, clone and remove dashboard definitions using a typed workspace/dashboard model with stable IDs and schema validation. |
 | REQ-AI-020 | P1 | Proposed | Let agents add, configure and arrange built-in dashboard widgets (numeric, plot, gauges/status) and bind available signals with units, quality and source identity. |
@@ -105,7 +105,7 @@ The tool catalog below is illustrative. Exact service/tool names and output sche
 
 1. Discover an existing ECU checkout or start with an explicit empty target path.
 2. Propose the project name, logical channels and found resource references, without modifying source files.
-3. Validate paths against the chosen checkout and schema; display a diff of the one CANexus configuration file.
+3. Validate paths against the chosen checkout and schema; display a per-file diff of affected configuration files.
 4. Obtain approval for filesystem creation/update and commit atomically; report the final project path and diagnostics.
 5. Resolve machine-specific adapter bindings outside the portable file; do not silently select real transmit hardware.
 6. A project copied to another worktree resolves **that** checkout's resources, not a globally cached sibling.
@@ -116,7 +116,7 @@ The tool catalog below is illustrative. Exact service/tool names and output sche
 2. Discover typed signal catalog, physical units, real/virtual availability and suitable built-in or installed widget types.
 3. Construct a validated draft dashboard: named plots/numerics, signal bindings, axes and a dock/layout model, with stable widget IDs.
 4. Preview changes (including missing signals or unavailable plugins), without resetting live acquisitions or the recorder.
-5. Apply/save an opened project's workspace layout to the single project file only after explicit preview/approval and when supported by the project schema; use application-local storage for a workspace without a project. Reusable shared dashboard definitions retain their separate file contract (ADR-007).
+5. Apply/save an opened project's workspace layout to affected page files only after explicit preview/approval and when supported by the project schema; use application-local storage for a workspace without a project. Reusable shared dashboard definitions retain their separate file contract (ADR-007).
 6. Reopen the dashboard and verify bindings, layout, ownership and signal quality; edits must remain possible manually.
 
 ### D. Test and automation authoring
@@ -171,7 +171,7 @@ No item in this sequence is currently implemented by this document. A new agent 
 - Exact MCP protocol version(s), Rust SDK, tool naming/versioning, schema generation, stdio process startup and host lifecycle.
 - Is an in-app model runtime required in v1 or are optional configured model providers sufficient?
 - Minimum authorization UX, consent persistence, non-interactive/headless policy and safety-critical approval mechanism.
-- Which project/dashboard settings are serializable in the single ECU configuration versus user-local workspace state?
+- Which project/dashboard settings are serializable in the modular ECU configuration versus user-local workspace state?
 - How to preview/apply or rollback multiple interdependent project/dashboard edits; exact atomic persistence strategy.
 - Which dashboards/widgets/plot types exist in the initial product and their stable schema/panel lifecycle contract.
 - Scope of physical UDS/XCP active reads, CAN TX and remote-access permissions for early MCP milestones.
