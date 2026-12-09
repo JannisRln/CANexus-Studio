@@ -19,7 +19,7 @@ use crate::{
     time::TimestampOrigin,
     transmit::{
         JobId, TxAuthorization, TxError, TxEvent, TxEventKind, TxJobSpec, TxRequest, TxScheduler,
-        TxStep, TxTimestampKind,
+        TxFailure, TxStep, TxTimestampKind,
     },
 };
 
@@ -102,6 +102,10 @@ struct Evidence {
     confirmed: u64,
     hardware_confirmed: u64,
     failed: u64,
+    adapter_timeouts: u64,
+    adapter_rejected: u64,
+    bus_errors: u64,
+    disconnected: u64,
     cancelled: u64,
     skipped_slots: u64,
     max_late_ns: u64,
@@ -122,6 +126,7 @@ struct Owned {
     client: ClientHandle,
     operation: OperationId,
     binding: NativeTxBinding,
+    authorization: TxAuthorization,
     deadline: Option<Duration>,
     stop_generation: u64,
     events_dropped_at_start: u64,
@@ -142,11 +147,6 @@ impl Owned {
                 .is_ok_and(|op| {
                     op.scope == Scope::Session(session) && op.state == OperationState::Running
                 })
-    }
-
-    fn authorization(&self) -> TxAuthorization {
-        TxAuthorization::new([self.binding.channel])
-            .with_allow_physical(matches!(self.binding.endpoint, TxEndpoint::Physical(_)))
     }
 
     fn expired(&self, now: Duration) -> bool {
@@ -204,12 +204,15 @@ impl NativeTxJobs {
             client,
             operation,
             binding: definition.binding,
+            authorization: TxAuthorization::new([definition.binding.channel]).with_allow_physical(
+                matches!(definition.binding.endpoint, TxEndpoint::Physical(_)),
+            ),
             deadline: definition.deadline,
             stop_generation: scheduler.stop_generation(),
             events_dropped_at_start: scheduler.stats().events_dropped,
             evidence: Evidence::default(),
         };
-        let job = match scheduler.start(definition.spec, &owned.authorization(), now) {
+        let job = match scheduler.start(definition.spec, &owned.authorization, now) {
             Ok(job) => job,
             Err(error) => {
                 let _ = service.fail_operation(
@@ -222,6 +225,17 @@ impl NativeTxJobs {
         };
         self.jobs.insert(job, owned);
         Ok(operation)
+    }
+
+    /// Earliest deadline of any still-active owned job. Include this in the
+    /// existing worker's next-wake calculation; do not create a timer thread.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Duration> {
+        self.jobs
+            .values()
+            .filter(|owned| !owned.evidence.deadline_expired)
+            .filter_map(|owned| owned.deadline)
+            .min()
     }
 
     /// Whether a scheduler request belongs to this registry.
@@ -246,7 +260,7 @@ impl NativeTxJobs {
         {
             return Err(NativeTxError::NotAuthorized);
         }
-        scheduler.validate_dispatch(request, &owned.authorization())?;
+        scheduler.validate_dispatch(request, &owned.authorization)?;
         Ok(())
     }
 
@@ -323,8 +337,7 @@ impl NativeTxJobs {
         scheduler: &mut TxScheduler,
         client: ClientHandle,
         operation: OperationId,
-        name: &str,
-        value: f64,
+        update: (&str, f64),
         now: Duration,
     ) -> Result<(), NativeTxError> {
         let (job, owned) = self
@@ -338,7 +351,7 @@ impl NativeTxJobs {
         {
             return Err(NativeTxError::NotAuthorized);
         }
-        scheduler.update_signal(*job, name, value)?;
+        scheduler.update_signal(*job, update.0, update.1)?;
         Ok(())
     }
 
@@ -372,7 +385,16 @@ impl NativeTxJobs {
                     evidence.hardware_confirmed = evidence.hardware_confirmed.saturating_add(1);
                 }
             }
-            TxEventKind::Failed { .. } => evidence.failed = evidence.failed.saturating_add(1),
+            TxEventKind::Failed { error, .. } => {
+                evidence.failed = evidence.failed.saturating_add(1);
+                let counter = match error {
+                    TxFailure::AdapterTimeout => &mut evidence.adapter_timeouts,
+                    TxFailure::Rejected => &mut evidence.adapter_rejected,
+                    TxFailure::BusError => &mut evidence.bus_errors,
+                    TxFailure::Disconnected => &mut evidence.disconnected,
+                };
+                *counter = counter.saturating_add(1);
+            }
             TxEventKind::Cancelled { .. } => {
                 evidence.cancelled = evidence.cancelled.saturating_add(1);
             }
@@ -404,7 +426,10 @@ impl NativeTxJobs {
                 "cancelled"
             } else if evidence.failed != 0 || evidence.skipped_slots != 0 {
                 "failed"
-            } else if evidence.scheduling_completed && evidence.requested == evidence.confirmed {
+            } else if evidence.scheduling_completed
+                && evidence.requested != 0
+                && evidence.requested == evidence.confirmed
+            {
                 "completed"
             } else {
                 "indeterminate"
