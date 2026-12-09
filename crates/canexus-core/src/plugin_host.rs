@@ -571,7 +571,13 @@ impl<'project> Host<'project> {
         lifetime: Duration,
     ) -> Result<Handle, Error> {
         if let Some(session) = service.bound_measurement() {
-            return self.open_measurement(service, session, requirement, contract_version, lifetime);
+            return self.open_measurement(
+                service,
+                session,
+                requirement,
+                contract_version,
+                lifetime,
+            );
         }
         self.open_inner(service, None, requirement, contract_version, lifetime)
     }
