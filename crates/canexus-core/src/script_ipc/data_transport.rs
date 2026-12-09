@@ -15,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_CHECK: Duration = Duration::from_millis(100);
 const MAX_ATTEMPTS: usize = 8;
 const TOKEN_BYTES: usize = 64;
 
@@ -91,13 +92,13 @@ impl DataTransport {
                     let mut received = [0; TOKEN_BYTES + 1];
                     // Even a peer sending one byte at a time cannot extend
                     // the total handshake deadline.
-                    if read_before(&mut socket, &mut received, began).is_err()
+                    if read_before(&mut socket, &mut received, began, &self.closed).is_err()
                         || received[TOKEN_BYTES] != b'\n'
                         || !same_token(&received[..TOKEN_BYTES], token)
                     {
                         continue;
                     }
-                    socket.set_read_timeout(None)?;
+                    socket.set_read_timeout(Some(CANCEL_CHECK))?;
                     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
                     socket.set_nodelay(true)?;
                     {
@@ -115,7 +116,10 @@ impl DataTransport {
                     // Stop accepting connections as soon as the capability is consumed.
                     drop(listener);
                     socket.write_all(b"OK\n")?;
-                    let reader = BufReader::new(socket.try_clone()?);
+                    let reader = BufReader::new(CancellableRead {
+                        socket: socket.try_clone()?,
+                        closed: &self.closed,
+                    });
                     return serve(reader, socket, binding, |request| {
                         if !super::is_data_method(&request.method) {
                             return Err("wrong_transport");
@@ -159,16 +163,50 @@ impl DataTransport {
     }
 }
 
-fn read_before(socket: &mut TcpStream, mut buffer: &mut [u8], began: Instant) -> io::Result<()> {
+// On Windows a shutdown on a cloned socket need not unblock an already
+// pending blocking read. Bound the idle read interval independently of that
+// OS behavior. Retry inside Read, so BufReader keeps partial request bytes.
+struct CancellableRead<'a> {
+    socket: TcpStream,
+    closed: &'a AtomicBool,
+}
+
+impl Read for CancellableRead<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            match self.socket.read(buffer) {
+                Err(error) if retry_read(&error) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+fn retry_read(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+fn read_before(
+    socket: &mut TcpStream,
+    mut buffer: &mut [u8],
+    began: Instant,
+    closed: &AtomicBool,
+) -> io::Result<()> {
     while !buffer.is_empty() {
         let remaining = HANDSHAKE_TIMEOUT.saturating_sub(began.elapsed());
-        if remaining.is_zero() {
+        if remaining.is_zero() || closed.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "data authentication deadline",
             ));
         }
-        socket.set_read_timeout(Some(remaining))?;
+        socket.set_read_timeout(Some(remaining.min(CANCEL_CHECK)))?;
         match socket.read(buffer) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -177,7 +215,7 @@ fn read_before(socket: &mut TcpStream, mut buffer: &mut [u8], began: Instant) ->
                 ))
             }
             Ok(count) => buffer = &mut buffer[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if retry_read(&error) => {}
             Err(error) => return Err(error),
         }
     }
