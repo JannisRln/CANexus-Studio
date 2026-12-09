@@ -455,7 +455,10 @@ fn has_active_filters(trace: &Trace) -> bool {
         .any(|mode| {
             !active_filter_columns(trace.controls.get(mode), mode).is_empty()
                 || trace.controls.get(mode).signal_filter_active()
-                || !trace.controls.get(mode).groups.groups.is_empty()
+                || {
+                    let groups = &trace.controls.get(mode).groups;
+                    !groups.groups.is_empty() && !groups.is_starter()
+                }
         })
 }
 
@@ -1363,6 +1366,10 @@ impl Panels<'_> {
                 ui.selectable_value(&mut display.base, NumberBase::Hex, "Hex");
                 ui.selectable_value(&mut display.base, NumberBase::Dec, "Dec");
             });
+            if ui.button("Analysis columns").on_hover_text("Show message name, direction and DLC with a wide data column.").clicked() {
+                trace.columns = workspace_layout::TraceColumns::analysis();
+                trace.selected_preset.clear();
+            }
             if ui.button("Reset columns").clicked() {
                 trace.reset_columns();
             } else {
@@ -1421,7 +1428,7 @@ impl Panels<'_> {
         egui::ScrollArea::horizontal().show(ui, |ui| {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
             ui.horizontal(|ui| {
                 if trace.expansion.enabled {
                     // Aligns the headers with the disclosure cell of each row.
@@ -1451,7 +1458,7 @@ impl Panels<'_> {
                     let header = ui
                         .add_sized(
                             [width, 24.0],
-                            egui::Button::new(label.clone())
+                            egui::Button::new(egui::RichText::new(label.clone()).strong())
                                 .truncate()
                                 .corner_radius(0)
                                 .frame_when_inactive(false)
