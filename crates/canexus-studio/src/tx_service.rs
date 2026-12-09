@@ -800,14 +800,10 @@ struct SdoSession {
     live: LiveService,
     client: ClientHandle,
     endpoint: TxEndpoint,
-    /// Whether this approval armed the endpoint (nobody had before). Only
-    /// then does ending the approval disarm it again.
-    armed_by_me: bool,
 }
 
-const SDO_PERMISSIONS: fn(TxEndpoint) -> [Permission; 3] = |endpoint| {
+const SDO_PERMISSIONS: fn(TxEndpoint) -> [Permission; 2] = |endpoint| {
     [
-        Permission::ArmTransmit(endpoint),
         Permission::Transmit(endpoint),
         Permission::DiagnosticRequest(endpoint),
     ]
@@ -819,9 +815,9 @@ const SDO_PERMISSIONS: fn(TxEndpoint) -> [Permission; 3] = |endpoint| {
 /// The explorer has no service of its own: it needs the running virtual
 /// capture and shares its service, session and virtual endpoint. The user's
 /// "Authorize virtual NMT and SDO" is the explicit owner action: it grants
-/// `ArmTransmit`, `Transmit` (NMT) and `DiagnosticRequest` (SDO) for the
-/// virtual endpoint and arms it. The approvals are listed with the worker's,
-/// the worker's disarm and Stop all revoke them, and each SDO request is an
+/// `Transmit` (NMT) and `DiagnosticRequest` (SDO) for the already-ready
+/// virtual endpoint. This client cannot establish TX readiness. Stop all
+/// cancels operations and revokes diagnostic approval, and each SDO request is an
 /// operation whose response is delivered under the scope it started in, so a
 /// stale response is refused. All calls are short and never wait for the
 /// worker; a busy service is an explicit failure. A hardware capture is
@@ -877,28 +873,20 @@ impl SdoGate {
         })?;
         let session = live.session;
         let project = live.project;
-        let (client, armed_by_me) = live
+        let client = live
             .with(|service| {
+                if !service.armed_endpoints(session).contains(&endpoint) {
+                    return Err("Measurement TX readiness is unavailable".to_owned());
+                }
                 let client = service
                     .connect(project, Origin::Gui, Instant::now() + GUI_LEASE)
                     .map_err(|error| describe(&error))?;
                 let scope = Scope::Session(session);
-                let armed = SDO_PERMISSIONS(endpoint)
+                let result = SDO_PERMISSIONS(endpoint)
                     .into_iter()
-                    .try_for_each(|permission| service.grant(client, scope, permission))
-                    .and_then(|()| {
-                        service.dispatch(
-                            client,
-                            SERVICE_VERSION,
-                            Command::ArmTransmit { session, endpoint },
-                        )
-                    });
-                match armed {
-                    Ok(Reply::TxArmed { changed }) => Ok((client, changed)),
-                    Ok(_) => {
-                        service.disconnect(client);
-                        Err("unexpected service reply".to_owned())
-                    }
+                    .try_for_each(|permission| service.grant(client, scope, permission));
+                match result {
+                    Ok(()) => Ok(client),
                     Err(error) => {
                         service.disconnect(client);
                         Err(describe(&error))
@@ -910,15 +898,13 @@ impl SdoGate {
             live: live.clone(),
             client,
             endpoint,
-            armed_by_me,
         });
         self.last_approved.set(true);
         Ok(())
     }
 
-    /// Ends the approval: revokes this client's grants, disarms the endpoint
-    /// only if this approval armed it and nobody else holds it, and
-    /// disconnects (which cancels open requests).
+    /// Ends this client's approvals and disconnects, cancelling open requests.
+    /// Measurement TX readiness is owned by the worker and is not changed.
     pub fn revoke(&mut self) {
         self.last_approved.set(false);
         let Some(inner) = self.inner.take() else {
@@ -928,24 +914,12 @@ impl SdoGate {
             live,
             client,
             endpoint,
-            armed_by_me,
         } = inner;
         let session = live.session;
         let result = live.with(|service| {
             let scope = Scope::Session(session);
             for permission in SDO_PERMISSIONS(endpoint) {
                 service.revoke(client, scope, permission);
-            }
-            let shared = service
-                .active_approvals()
-                .iter()
-                .any(|info| info.session == session && info.endpoint == endpoint);
-            if armed_by_me && !shared {
-                let _ = service.dispatch(
-                    client,
-                    SERVICE_VERSION,
-                    Command::DisarmTransmit { session, endpoint },
-                );
             }
             service.disconnect(client);
         });
@@ -1894,7 +1868,8 @@ pub(crate) mod tests {
         };
         let service = SharedService::new(service);
         let live = LiveService::new(&service, project, session, Some(TxEndpoint::Virtual(0)));
-        let gate = TxGate::new(project, session, &TxTarget::Virtual, None, shared);
+        let mut gate = TxGate::new(project, session, &TxTarget::Virtual, None, shared);
+        gate.arm(&mut service.lock()).unwrap();
         SdoRig {
             service,
             live,
@@ -1905,6 +1880,12 @@ pub(crate) mod tests {
     impl SdoRig {
         fn approvals(&self) -> Vec<ApprovalInfo> {
             self.service.lock().active_approvals()
+        }
+
+        fn only_measurement_approvals(&self) -> bool {
+            self.approvals()
+                .iter()
+                .all(|info| Some(info.client) == self.gate.client())
         }
     }
 
@@ -1921,7 +1902,7 @@ pub(crate) mod tests {
         gate.revoke();
         assert!(!gate.is_approved(true));
         assert!(gate.begin().is_err());
-        assert!(rig.approvals().is_empty());
+        assert!(rig.only_measurement_approvals());
     }
 
     #[test]
@@ -1936,7 +1917,7 @@ pub(crate) mod tests {
         rig.live.virtual_endpoint = None;
         let error = gate.approve(Some(&rig.live)).unwrap_err();
         assert!(error.contains("virtual"), "{error}");
-        assert!(rig.approvals().is_empty());
+        assert!(rig.only_measurement_approvals());
         // A capture that ended is a stale handle, not an approval.
         let live = sdo_rig().live;
         let error = gate.approve(Some(&live)).unwrap_err();
@@ -2041,7 +2022,6 @@ pub(crate) mod tests {
         }
         let mut gate = SdoGate::new();
         gate.approve(Some(&rig.live)).unwrap();
-        assert!(!gate.inner.as_ref().unwrap().armed_by_me);
         gate.revoke();
         let listed = rig.approvals();
         assert!(!listed.is_empty() && listed.iter().all(|info| info.armed));
@@ -2051,12 +2031,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn revoking_sdo_disarms_what_only_sdo_armed() {
-        let rig = sdo_rig();
+    fn sdo_approval_cannot_restore_revoked_measurement_readiness() {
+        let mut rig = sdo_rig();
+        rig.gate.disarm(&mut rig.service.lock());
         let mut gate = SdoGate::new();
-        gate.approve(Some(&rig.live)).unwrap();
-        assert!(gate.inner.as_ref().unwrap().armed_by_me);
-        gate.revoke();
+        assert!(gate.approve(Some(&rig.live)).is_err());
         let service = rig.service.lock();
         assert!(service.armed_endpoints(rig.live.session).is_empty());
         assert!(service.active_approvals().is_empty());
@@ -2070,7 +2049,7 @@ pub(crate) mod tests {
         let old = gate.begin().unwrap();
         let second = sdo_rig();
         gate.approve(Some(&second.live)).unwrap();
-        assert!(first.approvals().is_empty(), "the old session was released");
+        assert!(first.only_measurement_approvals());
         let fresh = gate.begin().unwrap();
         assert!(gate.complete(old, vec![1]).is_err(), "stale generation");
         gate.complete(fresh, vec![2]).unwrap();
@@ -2121,10 +2100,12 @@ pub(crate) mod tests {
         gate.revoke();
         assert!(!gate.is_approved(true));
         drop(guard);
-        let service = rig.service.lock();
-        assert!(service.active_approvals().is_empty());
-        assert!(service.armed_endpoints(rig.live.session).is_empty());
-        drop(service);
+        assert!(rig.only_measurement_approvals());
+        assert!(!rig
+            .service
+            .lock()
+            .armed_endpoints(rig.live.session)
+            .is_empty());
         assert!(gate.begin().is_err());
         gate.approve(Some(&rig.live)).unwrap();
         assert!(gate.begin().is_ok());

@@ -3597,6 +3597,8 @@ mod tests {
     fn measurement_start_enables_one_shot_without_arming() {
         let mut harness = Harness::start();
         harness.wait_for("ready", |h| h.tx.status().armed);
+        thread::sleep(Duration::from_millis(100));
+        assert!(harness.test_frames().is_empty());
         harness
             .tx
             .send(TxCommand::Start {
