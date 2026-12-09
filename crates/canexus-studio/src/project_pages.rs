@@ -1052,19 +1052,32 @@ impl ProjectPages {
     /// The caller commits the live dock arrangement before applying a command.
     pub(crate) fn controls(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
         let mut command = None;
+        // Page tabs use a single scrolling row so many pages do not consume
+        // the engineering work area. Management remains outside the scroll.
+        egui::ScrollArea::horizontal()
+            .id_salt("workspace-page-tabs")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for page in self.model.pages() {
+                        ui.push_id(&page.id, |ui| {
+                            let active = page.id == self.model.active_page();
+                            if ui.selectable_label(active, &page.name).clicked() && !active {
+                                command = Some(WorkspaceCommand::SelectPage {
+                                    page: page.id.clone(),
+                                });
+                            }
+                        });
+                    }
+                });
+            });
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Pages");
-            for page in self.model.pages() {
-                if ui
-                    .selectable_label(page.id == self.model.active_page(), &page.name)
-                    .clicked()
-                    && page.id != self.model.active_page()
-                {
-                    command = Some(WorkspaceCommand::SelectPage {
-                        page: page.id.clone(),
-                    });
-                }
-            }
+            ui.strong(format!(
+                "{} | {} widgets",
+                active_page(&self.model).name,
+                active_page(&self.model).widgets.len()
+            ));
+            ui.separator();
             if ui
                 .add_enabled(
                     self.model.pages().len() < MAX_WORKSPACE_PAGES,
@@ -1124,11 +1137,13 @@ impl ProjectPages {
             });
             ui.menu_button("Manage page", |ui| {
                 let page = active_page(&self.model);
+                let name_label = ui.label("Page name");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name_input)
                         .char_limit(128)
                         .hint_text("Page name"),
-                );
+                )
+                .labelled_by(name_label.id);
                 if ui.button("Rename page").clicked() {
                     command = Some(WorkspaceCommand::RenamePage {
                         page: page.id.clone(),
@@ -1219,11 +1234,13 @@ impl ProjectPages {
                         .find(|widget| widget.id == self.selected_widget)
                         .map_or_else(String::new, |widget| widget.title.clone());
                 }
+                let title_label = ui.label("Widget title");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.widget_title)
                         .char_limit(128)
                         .hint_text("Widget title"),
-                );
+                )
+                .labelled_by(title_label.id);
                 if ui
                     .add_enabled(
                         !self.selected_widget.is_empty(),
