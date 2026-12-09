@@ -526,10 +526,7 @@ impl ScriptEngine {
                 if timeout.is_zero() || timeout > Duration::from_secs(300) {
                     return Err(ScriptError::InvalidPreparation);
                 }
-                compile_only = Some((
-                    preparation::source_digest(&path)?,
-                    Instant::now() + timeout,
-                ));
+                compile_only = Some((preparation::source_digest(&path)?, Instant::now() + timeout));
                 (None, None)
             }
             LaunchMode::Plain => (None, None),
@@ -905,7 +902,10 @@ mod tests {
             "from pathlib import Path\nPath('sentinel').touch()\nimport missing_fixture_package\n",
         );
         fixture.write("broken.py", "# first line\ndef broken(:\n");
-        fixture.write("sitecustomize.py", "raise RuntimeError('must not import')\n");
+        fixture.write(
+            "sitecustomize.py",
+            "raise RuntimeError('must not import')\n",
+        );
         let interpreter = python();
         let mut engine = ScriptEngine::default();
         for (id, name, success) in [(1, "valid.py", true), (2, "broken.py", false)] {
