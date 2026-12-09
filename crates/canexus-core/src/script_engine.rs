@@ -420,9 +420,9 @@ impl ScriptEngine {
     /// Stage all prepared bindings before releasing any worker. The caller
     /// must keep the existing measurement ingress gate closed until success.
     /// This does not open capture or grant active operation permissions.
-    pub fn activate_prepared_group(
+    fn activate_prepared_group(
         &mut self,
-        requests: Vec<service::PreparedActivation>,
+        mut requests: Vec<service::PreparedActivation>,
     ) -> Result<(), service::GroupActivationError> {
         use service::GroupActivationError;
 
@@ -443,14 +443,16 @@ impl ScriptEngine {
             return Err(GroupActivationError::InvalidGroup);
         }
 
+        requests.sort_unstable_by_key(|request| request.id);
         let ids: Vec<_> = requests.iter().map(|request| request.id).collect();
         let activation = Arc::new(AtomicBool::new(false));
         let result = (|| {
             for request in requests {
+                let id = request.id;
                 let stage = (|| {
                     let worker = self
                         .sessions
-                        .get_mut(&request.id)
+                        .get_mut(&id)
                         .ok_or(ScriptError::UnknownSession)?;
                     if worker.poll()? != ScriptState::Running {
                         return Err(ScriptError::InvalidPreparation);
@@ -465,7 +467,7 @@ impl ScriptEngine {
                             Arc::clone(&activation),
                         )
                 })();
-                stage.map_err(|error| (request.id, error))?;
+                stage.map_err(|error| (id, error))?;
             }
             // Detect a worker that died or lost its lease during staging.
             for &id in &ids {
@@ -1918,6 +1920,188 @@ def test_unselected():
                 != preparation::PreparationPhase::Preparing
         });
         engine.preparation_status(id).unwrap().unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn project_script_group_releases_all_bindings_or_none() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::can::{CanFrame, CanFrameFlags, CanId};
+        use crate::event::{ChannelId, EventDirection, Observed, RawEventId};
+        use crate::script_ipc::ScriptCanChannel;
+        use crate::session::provider::{ProviderId, StartedProvider};
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+        use crate::SourceId;
+        use service::{
+            GroupActivationError, PreparedActivation, Readiness, ScriptPolicy, ScriptService,
+            ScriptServiceError,
+        };
+
+        for fail in [true, false] {
+            let fixture = Fixture::new();
+            for id in [1, 2] {
+                fixture.write(
+                    &format!("script{id}.py"),
+                    &format!(
+                        r#"import canexus
+from canexus import measurement
+from pathlib import Path
+@measurement.on_start
+def start():
+    Path("started{id}").touch()
+    batches = []
+    canexus.run(on_batch=batches.append, batch_size=1, stop=lambda: bool(batches))
+    assert batches[0]["frames"][0]["sequence"] == 0
+    assert batches[0]["frames"][0]["data"] == [42]
+    Path("received{id}").touch()
+"#
+                    ),
+                );
+            }
+            let application = service();
+            let source = SourceId::new(1);
+            let project = application.lock().unwrap().open_project(&[source]).unwrap();
+            let mut scripts = ScriptService::new(project, Arc::clone(&application));
+            scripts.register(1, ScriptPolicy::Required).unwrap();
+            scripts.register(2, ScriptPolicy::Required).unwrap();
+            scripts.register(3, ScriptPolicy::Optional).unwrap();
+            assert!(matches!(
+                scripts.disable_optional(1),
+                Err(ScriptServiceError::Required)
+            ));
+            let mut launches = Vec::new();
+            for id in [1, 2] {
+                let launch = prepare_fixture(&application, project, false);
+                launches.push((id, launch.revision, launch.access.expires_at));
+                scripts
+                    .prepare(
+                        id,
+                        &fixture.project(),
+                        &format!("script{id}.py"),
+                        &python(),
+                        LaunchApproval::TrustedScript,
+                        launch,
+                    )
+                    .unwrap();
+            }
+            wait_until(|| {
+                scripts.readiness()
+                    == vec![
+                        (1, Readiness::Ready),
+                        (2, Readiness::Ready),
+                        (3, Readiness::Pending),
+                    ]
+            });
+            let (session, input) = {
+                let mut host = application.lock().unwrap();
+                let owner = host.connect(project, Origin::Gui, launches[0].2).unwrap();
+                host.grant(
+                    owner,
+                    Scope::Project(project),
+                    Permission::StartCapture(ProviderId::VirtualCan),
+                )
+                .unwrap();
+                let Reply::Started(session) = host
+                    .dispatch(
+                        owner,
+                        SERVICE_VERSION,
+                        Command::StartCapture {
+                            project,
+                            provider: ProviderId::VirtualCan,
+                        },
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected virtual capture");
+                };
+                let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                    panic!("expected CAN capture");
+                };
+                (session, capture.input())
+            };
+            assert!(matches!(
+                scripts.activate(session, Vec::new()),
+                Err(ScriptServiceError::NotReady(ids)) if ids == vec![3]
+            ));
+            scripts.disable_optional(3).unwrap();
+            let requests = launches
+                .into_iter()
+                .map(|(id, mut revision, expiry)| {
+                    if fail && id == 2 {
+                        revision.configuration += 1;
+                    }
+                    let mut access = test_access(&application, project);
+                    access.expires_at = expiry;
+                    access.session = Some(session);
+                    access.can_channels.push(ScriptCanChannel {
+                        name: "powertrain".into(),
+                        source,
+                        channel: ChannelId::new(1),
+                        dbc: None,
+                    });
+                    PreparedActivation {
+                        id,
+                        revision,
+                        access,
+                    }
+                })
+                .collect();
+            let result = scripts.activate(session, requests);
+            if fail {
+                assert!(matches!(
+                    result,
+                    Err(ScriptServiceError::Activation(GroupActivationError::Worker {
+                        id: 2,
+                        cleanup,
+                        ..
+                    })) if cleanup.is_empty()
+                ));
+                assert!(!fixture.0.join("started1").exists());
+                assert!(!fixture.0.join("started2").exists());
+            } else {
+                result.unwrap();
+                // The test producer is explicitly held until all subscriptions
+                // have been staged. No application-wide ingress gate is claimed.
+                input
+                    .submit(
+                        session.generation(),
+                        Observed {
+                            id: RawEventId {
+                                source,
+                                sequence: 0,
+                            },
+                            channel: ChannelId::new(1),
+                            timestamp: EventTimestamp::new(
+                                0,
+                                ClockDomainId::new(1),
+                                TimestampResolution::new(1, 1).unwrap(),
+                                TimestampOrigin::Synthetic,
+                                TimestampQuality::Uncorrelated,
+                            ),
+                            direction: EventDirection::Rx,
+                            value: CanFrame::new(
+                                CanId::standard(0x123).unwrap(),
+                                CanFrameFlags::CLASSIC,
+                                1,
+                                &[42],
+                            )
+                            .unwrap(),
+                        },
+                    )
+                    .unwrap();
+                wait_until(|| {
+                    scripts.poll_all();
+                    fixture.0.join("received1").exists() && fixture.0.join("received2").exists()
+                });
+            }
+            assert!(scripts.stop_all().into_iter().all(|(_, result)| result.is_ok()));
+            // The project-wide script service must not stop acquisition.
+            assert!(application.lock().unwrap().capture(session).is_some());
+            application.lock().unwrap().stop_capture(session).unwrap();
+            wait_until(|| scripts.reset().is_ok());
+        }
     }
 
     #[test]
