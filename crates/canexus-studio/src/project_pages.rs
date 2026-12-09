@@ -362,7 +362,16 @@ fn read_view(
     let config = &instance.configuration;
     match instance.kind.as_str() {
         "builtin.trace" => {
-            let value: TraceView = decode(config)?;
+            let mut value: TraceView = decode(config)?;
+            for group in &mut value.preferences.groups.groups {
+                for rule in &mut group.rules {
+                    if let Some(binding) = &mut rule.target.dbc {
+                        if let Some(path) = &binding.path {
+                            binding.path = Some(directory.join(portable_path(path)?));
+                        }
+                    }
+                }
+            }
             value.validate()?;
             Ok(View::Trace(Box::new(value)))
         }
@@ -394,7 +403,23 @@ fn read_view(
 
 fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
     match view {
-        View::Trace(value) => encode(value),
+        View::Trace(value) => {
+            let mut value = value.as_ref().clone();
+            value.validate()?;
+            for group in &mut value.preferences.groups.groups {
+                for rule in &mut group.rules {
+                    if let Some(binding) = &mut rule.target.dbc {
+                        if let Some(path) = &binding.path {
+                            let relative = path.strip_prefix(directory).map_err(|_| {
+                                "Trace uses a DBC outside this project; remove that filter binding before saving"
+                            })?;
+                            binding.path = Some(portable_path(relative)?);
+                        }
+                    }
+                }
+            }
+            encode(&value)
+        }
         View::Plot(value) | View::Numeric(value) => {
             encode(&portable_plot(value.clone(), directory)?)
         }
@@ -1444,6 +1469,50 @@ mod tests {
         pages.capture(&layout, &views).unwrap();
         let (_, restored) = pages.restore_saved(Some(pages.model().clone())).unwrap();
         assert_eq!(restored.graphics, views.graphics);
+    }
+
+    #[test]
+    fn named_trace_filter_groups_are_portable_and_mode_independent() {
+        use crate::trace_filter_groups::{DbcBinding, FilterKind, Target};
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut view = TraceView::default();
+        let key = view.preferences.groups.add_group(FilterKind::Pass).unwrap();
+        let target = Target {
+            id: 0x123,
+            extended: false,
+            channel: Some(0),
+            dbc: Some(DbcBinding {
+                path: Some(first.path().join("signals.dbc")),
+                scope: Some(0),
+                message: "Engine".into(),
+                signal: Some("Speed".into()),
+            }),
+        };
+        view.preferences.groups.add_targets(key, &[target]).unwrap();
+        view.preferences.groups.groups[0].name = "Engine signals".into();
+        view.preferences.groups.groups[0].rules[0].condition = "> 42".into();
+        let mut instance = widget("trace-a", "builtin.trace", "A");
+        instance.configuration = encode_view(&View::Trace(Box::new(view)), first.path()).unwrap();
+        assert!(!instance
+            .configuration
+            .contains(&first.path().display().to_string()));
+        let View::Trace(relocated) = read_view(&instance, second.path(), None).unwrap() else {
+            panic!("expected Trace configuration");
+        };
+        let groups = &relocated.preferences.groups;
+        assert_eq!(groups.groups[0].name, "Engine signals");
+        assert_eq!(groups.groups[0].rules[0].condition, "> 42");
+        assert_eq!(
+            groups.groups[0].rules[0].target.dbc.as_ref().unwrap().path,
+            Some(second.path().join("signals.dbc"))
+        );
+        let mut trace = Trace::default();
+        relocated.restore(&mut trace, false);
+        assert_eq!(
+            trace.controls.get(TraceMode::Chronological).groups,
+            trace.controls.get(TraceMode::Fixed).groups
+        );
     }
 
     #[test]
