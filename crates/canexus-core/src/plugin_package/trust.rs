@@ -187,7 +187,10 @@ impl Store {
         let name = path.file_name().ok_or(Problem::NotRegularFile)?;
         let parent = super::directory(path.parent().ok_or(Problem::NotDirectory)?)?;
         // Reserve all package transaction paths, including the writer lock.
-        if name.to_str().is_none_or(|name| name.starts_with(".canexus-")) {
+        if name
+            .to_str()
+            .is_none_or(|name| name.to_ascii_lowercase().starts_with(".canexus-"))
+        {
             return Err(Problem::NotRegularFile.into());
         }
         let path = parent.join(name);
@@ -201,7 +204,11 @@ impl Store {
         let original = store.clone();
         edit(&mut store)?;
         if store == original {
-            return Ok(());
+            return if optional_snapshot(&path)? == baseline {
+                Ok(())
+            } else {
+                Err(EditError::Changed)
+            };
         }
         let bytes = store.encode()?;
         let stage = super::unused_stage(&parent)?;
