@@ -138,3 +138,50 @@ def test_skip(canexus):
     assert!(xml.contains("skipped=\"1\""), "{xml}");
     assert!(xml.contains("expected &lt;failure&gt;&amp;"), "{xml}");
 }
+
+#[test]
+#[ignore = "requires Python; executed by script-engine CI"]
+fn discovery_and_case_selection_do_not_execute_unrequested_functions() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("selection.py"),
+        r#"from pathlib import Path
+Path("imported").touch()
+def test_one(): Path("one").touch()
+def test_two(): Path("two").touch()
+"#,
+    )
+    .unwrap();
+    let output = fixture.run("selection.py", &["--discover"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains("\"phase\":\"discovered\""), "{json}");
+    assert!(json.contains("\"name\":\"test_one\""), "{json}");
+    assert!(json.contains("\"name\":\"test_two\""), "{json}");
+    assert!(!fixture.0.join("imported").exists());
+
+    let output = fixture.run(
+        "selection.py",
+        &["--trust-script", "--case", "test_missing"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!fixture.0.join("imported").exists());
+    let output = fixture.run("selection.py", &["--trust-script", "--case", "test_two"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains("\"name\":\"test_two\""), "{json}");
+    assert!(!json.contains("\"name\":\"test_one\""), "{json}");
+    assert!(fixture.0.join("imported").exists());
+    assert!(fixture.0.join("two").exists());
+    assert!(!fixture.0.join("one").exists());
+}
