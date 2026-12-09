@@ -31,7 +31,8 @@ use canexus_core::{
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     trace_history::{HistoryLimits, SequenceAnchor, TraceHistory},
     trace_spill::{
-        GapReason, SpillConfig, SpillGap, SpillPhase, SpillQuery, SpillStats, SpilledPage, TraceSpill,
+        GapReason, SpillConfig, SpillGap, SpillPhase, SpillQuery, SpillStats, SpilledPage,
+        TraceSpill,
     },
     SourceId,
 };
