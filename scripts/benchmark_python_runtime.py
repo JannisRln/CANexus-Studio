@@ -27,7 +27,7 @@ from pathlib import Path
 def distribution_version(name):
     """Report a version only after an explicitly requested import succeeds."""
     module = importlib.import_module(name)
-    return importlib.metadata.version(name), getattr(module, "__file__", None)
+    return importlib.metadata.version("mypy" if name == "mypyc" else name), getattr(module, "__file__", None)
 
 
 def identity(packages):
@@ -329,12 +329,19 @@ def main():
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--probe", action="store_true",
+                        help="report current interpreter identity and requested imports")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not (1 <= args.items <= 1_000_000 and 2 <= args.repeats <= 1000
             and 1 <= args.batch_size <= 128 and 1 <= args.workers <= 16
             and 1 <= args.timeout <= 600):
         parser.error("workload outside bounded configuration")
+    if args.probe:
+        runtime, errors = identity(args.package)
+        print(json.dumps({"identity": runtime, "build": build_info(),
+                          "diagnostics": errors}, indent=2, allow_nan=False))
+        return int(bool(errors) or runtime["implementation"] != "cpython")
     if args.child:
         print(json.dumps(child(args), allow_nan=False))
         return 0
