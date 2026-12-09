@@ -164,6 +164,11 @@ type ChannelSaveResult = (
     Result<WorkspaceSaveOutcome, String>,
 );
 
+type ScriptSaveResult = (
+    WorkspaceEdit,
+    Result<(WorkspaceSaveOutcome, LoadedProject), String>,
+);
+
 /// State of the project control.
 pub struct ProjectUi {
     path_text: String,
@@ -175,6 +180,7 @@ pub struct ProjectUi {
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
     scripts: RefCell<crate::script_ui::ScriptUi>,
+    script_save: Option<mpsc::Receiver<ScriptSaveResult>>,
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
@@ -224,6 +230,7 @@ impl ProjectUi {
             job: None,
             open: None,
             scripts: RefCell::default(),
+            script_save: None,
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
@@ -261,6 +268,8 @@ impl ProjectUi {
             || self.workspace_save.is_some()
             || self.navigation_busy()
             || self.channel_save.is_some()
+            || self.script_save.is_some()
+            || self.scripts.borrow().pending_reference_edit()
             || self.channels.is_busy()
             || self.scan_job.is_some()
             || self.recent.is_loading()
@@ -311,16 +320,19 @@ impl ProjectUi {
     pub(crate) fn poll_scripts(
         &self,
         live: Option<crate::service_link::LiveService>,
+        measurement_active: bool,
         ctx: &egui::Context,
     ) {
         let mut scripts = self.scripts.borrow_mut();
         scripts.set_live(live);
+        scripts.set_measurement_active(measurement_active);
         scripts.poll(ctx);
     }
 
     /// Renders a view of the shared manager; closing it never stops scripts.
     pub(crate) fn show_scripts(&self, ui: &mut egui::Ui) {
-        self.scripts.borrow_mut().show(ui);
+        let edit_allowed = !self.workspace_busy() && !self.channel_draft_dirty();
+        self.scripts.borrow_mut().show(ui, edit_allowed);
     }
 
     /// True only while the project resource watcher has not reported a change.
@@ -335,6 +347,8 @@ impl ProjectUi {
     pub(crate) fn workspace_busy(&self) -> bool {
         self.workspace_save.is_some()
             || self.channel_save.is_some()
+            || self.script_save.is_some()
+            || self.scripts.borrow().pending_reference_edit()
             || self.job.is_some()
             || self.close_pending
     }
@@ -395,6 +409,75 @@ impl ProjectUi {
             Some((_, _, Err(error))) => format!("Unable to save measurement channels: {error}"),
             None => "Measurement channel save worker stopped unexpectedly".into(),
         });
+    }
+
+    fn request_script_save(&mut self, references: Vec<String>) -> Result<(), String> {
+        if self.workspace_busy() || self.channel_draft_dirty() {
+            return Err("A project operation is already in progress".into());
+        }
+        let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("project-script-save".into())
+            .spawn(move || {
+                let result = editor.save_scripts(&references).map_err(|error| error.to_string());
+                let _ = sender.send((editor, result));
+            })
+            .map_err(|error| error.to_string())?;
+        self.script_save = Some(receiver);
+        Ok(())
+    }
+
+    fn poll_script_save(&mut self) {
+        if let Some(receiver) = &self.script_save {
+            let result = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            self.script_save = None;
+            match result {
+                Some((editor, Ok((outcome, loaded)))) => {
+                    if let Some(project) = &mut self.open {
+                        // Only the script resource list changed. Preserve
+                        // other resource revisions so the watcher still
+                        // reports external edits, and preserve page drafts.
+                        project.definition.resources.remove(&ResourceKind::Scripts);
+                        if let Some(references) = loaded.definition.resources.get(&ResourceKind::Scripts) {
+                            project.definition.resources.insert(ResourceKind::Scripts, references.clone());
+                        }
+                        project.resources.retain(|resource| resource.kind != ResourceKind::Scripts);
+                        project.resources.extend(loaded.resources.into_iter()
+                            .filter(|resource| resource.kind == ResourceKind::Scripts));
+                        project.resources.sort_by_key(|resource| (resource.kind, resource.index));
+                        let script_diagnostic = |diagnostic: &Diagnostic| {
+                            diagnostic.key_path == "resources.scripts"
+                                || diagnostic.key_path.starts_with("resources.scripts[")
+                                || diagnostic.key_path.starts_with("resources.scripts.")
+                        };
+                        project.diagnostics.retain(|diagnostic| !script_diagnostic(diagnostic));
+                        project.diagnostics.extend(loaded.diagnostics.into_iter().filter(script_diagnostic));
+                        self.watch_generation += 1;
+                        self.watch = Some(Arc::new(ResourceWatch::new(project)));
+                        self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
+                        self.changes.retain(|(kind, _), _| *kind != ResourceKind::Scripts);
+                        self.scripts.get_mut().references_saved(project, match outcome {
+                            WorkspaceSaveOutcome::Unchanged => "Script references unchanged".into(),
+                            WorkspaceSaveOutcome::Updated => "Script references saved in canexus.toml".into(),
+                        });
+                    }
+                    self.workspace_edit = Some(editor);
+                    self.publish_facts();
+                }
+                Some((_, Err(error))) => self.scripts.get_mut().reference_edit_failed(error),
+                None => self.scripts.get_mut().reference_edit_failed("Save worker stopped unexpectedly".into()),
+            }
+        }
+        if let Some(references) = self.scripts.get_mut().take_reference_edit() {
+            if let Err(error) = self.request_script_save(references) {
+                self.scripts.get_mut().reference_edit_failed(error);
+            }
+        }
     }
 
     /// Saves the current project's workspace on a worker using the original bytes.
@@ -623,6 +706,7 @@ impl ProjectUi {
         self.folder_picker.poll();
         self.poll_workspace_save();
         self.poll_channel_save();
+        self.poll_script_save();
         self.poll_navigation_save();
         if self.close_pending {
             self.close_pending = false;

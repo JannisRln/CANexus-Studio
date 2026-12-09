@@ -13,7 +13,7 @@ use canexus_core::{
     session::{provider::CaptureProviders, FlushClock, SessionConfig},
     SourceId,
 };
-use canexus_project::{LoadedProject, ProjectInput, ResourceKind};
+use canexus_project::{LoadedProject, ProjectInput, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
 use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -113,6 +113,7 @@ struct Start {
 struct Edit {
     input: ProjectInput,
     editor: PathBuf,
+    project_open: Arc<AtomicBool>,
     ticket: Arc<Mutex<String>>,
 }
 
@@ -317,7 +318,9 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool) {
                 }
             }
             Ok(Request::Edit(edit)) => {
-                let result = if editors.len() >= 8 {
+                let result = if !edit.project_open.load(Ordering::Acquire) {
+                    Err("Project was closed before editor launch".into())
+                } else if editors.len() >= 8 {
                     Err("External editor launch limit reached".into())
                 } else {
                     edit.input
@@ -326,6 +329,9 @@ fn control_loop(receiver: &mpsc::Receiver<Request>, shutdown: &AtomicBool) {
                         .and_then(|_| {
                             if !edit.editor.is_absolute() || !edit.editor.is_file() {
                                 return Err("Choose an absolute editor executable".into());
+                            }
+                            if !edit.project_open.load(Ordering::Acquire) {
+                                return Err("Project was closed before editor launch".into());
                             }
                             Command::new(&edit.editor)
                                 .arg(edit.input.path())
@@ -437,6 +443,12 @@ pub(crate) struct ScriptUi {
     context: Option<ProjectPathContext>,
     rows: Vec<Row>,
     selected: Option<usize>,
+    filter: String,
+    new_reference: String,
+    pending_references: Option<Vec<String>>,
+    saving_references: bool,
+    measurement_active: bool,
+    project_open: Arc<AtomicBool>,
     interpreter: String,
     editor: String,
     approved: bool,
@@ -452,6 +464,12 @@ pub(crate) struct ScriptUi {
 impl ScriptUi {
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
         self.stop_all();
+        self.project_open.store(false, Ordering::Release);
+        self.project_open = Arc::new(AtomicBool::new(project.is_some()));
+        self.pending_references = None;
+        self.saving_references = false;
+        self.filter.clear();
+        self.new_reference.clear();
         self.blocked_live = self.live.take().or_else(|| self.blocked_live.take());
         self.approved = false;
         self.use_live = false;
@@ -459,7 +477,14 @@ impl ScriptUi {
         self.notice.clear();
         self.editor_notice = None;
         self.context = project.map(|project| project.instance.context().clone());
-        self.rows.clear();
+        self.rows = Self::project_rows(project);
+        if !self.rows.is_empty() {
+            self.selected = Some(0);
+        }
+    }
+
+    fn project_rows(project: Option<&LoadedProject>) -> Vec<Row> {
+        let mut rows = Vec::new();
         if let Some(project) = project {
             if let Some(scripts) = project.definition.resources.get(&ResourceKind::Scripts) {
                 for expression in scripts {
@@ -476,7 +501,7 @@ impl ScriptUi {
                             path.components().map(|part| part.as_os_str().to_str()).collect();
                         Some(parts?.join("/"))
                     });
-                    self.rows.push(Row {
+                    rows.push(Row {
                         expression: expression.clone(),
                         input,
                         relative,
@@ -487,9 +512,59 @@ impl ScriptUi {
                 }
             }
         }
-        if !self.rows.is_empty() {
+        rows
+    }
+
+    pub(crate) fn pending_reference_edit(&self) -> bool {
+        self.pending_references.is_some()
+    }
+
+    pub(crate) fn take_reference_edit(&mut self) -> Option<Vec<String>> {
+        self.pending_references.take()
+    }
+
+    pub(crate) fn reference_edit_failed(&mut self, error: String) {
+        self.saving_references = false;
+        self.notice = format!("Script references: {error}");
+    }
+
+    pub(crate) fn references_saved(&mut self, project: &LoadedProject, notice: String) {
+        let selected = self.selected
+            .and_then(|index| self.rows.get(index))
+            .map(|row| row.expression.clone());
+        let mut previous = std::mem::take(&mut self.rows);
+        self.rows = Self::project_rows(Some(project));
+        for row in &mut self.rows {
+            if let Some(index) = previous.iter().position(|old| {
+                old.expression == row.expression && old.input == row.input && old.relative == row.relative
+            }) {
+                // All runs are terminal before reference editing. Preserve
+                // enable selection and results only for retained sources.
+                let old = previous.swap_remove(index);
+                row.enabled = old.enabled;
+                row.run = old.run;
+                row.cases = old.cases;
+            }
+        }
+        self.selected = selected.and_then(|selected| self.rows.iter().position(|row| row.expression == selected));
+        if self.selected.is_none() && !self.rows.is_empty() {
             self.selected = Some(0);
         }
+        self.new_reference.clear();
+        self.saving_references = false;
+        self.approved = false;
+        self.notice = notice;
+    }
+
+    fn queue_references(&mut self, references: Vec<String>) {
+        self.pending_references = Some(references);
+        self.saving_references = true;
+        self.approved = false;
+        self.notice = "Saving script references…".into();
+    }
+
+    pub(crate) fn set_measurement_active(&mut self, active: bool) {
+        self.measurement_active = active;
     }
 
     pub(crate) fn set_live(&mut self, live: Option<LiveService>) {
@@ -559,7 +634,7 @@ impl ScriptUi {
 
     fn start(&mut self, index: usize, tests: Option<TestSelection>) -> Result<(), String> {
         let row = self.rows.get(index).ok_or("Select a script")?;
-        if !self.approved || !row.enabled || row.busy() {
+        if self.saving_references || !self.approved || !row.enabled || row.busy() {
             return Err("Enable the script and explicitly approve this launch".into());
         }
         let interpreter = PathBuf::from(self.interpreter.trim());
@@ -601,6 +676,7 @@ impl ScriptUi {
         let request = Request::Edit(Edit {
             input: row.input.clone().filter(|_| row.runnable()).ok_or("Invalid script")?,
             editor,
+            project_open: Arc::clone(&self.project_open),
             ticket: Arc::clone(&notice),
         });
         self.worker()?.send(request)?;
@@ -608,7 +684,7 @@ impl ScriptUi {
         Ok(())
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, project_edit_allowed: bool) {
         ui.heading("Script Manager");
         ui.label("Enable selects scripts for explicit execution. Opening a project never runs code.");
         ui.small("Trusted CPython processes are not an OS sandbox. No application TX, calibration or diagnostic write grants are issued.");
@@ -616,16 +692,54 @@ impl ScriptUi {
             ui.label("Open a project to manage its scripts.");
             return;
         }
+        let can_edit = project_edit_allowed
+            && !self.measurement_active
+            && !self.saving_references
+            && !self.rows.iter().any(Row::busy);
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Python source");
+            ui.add(egui::TextEdit::singleline(&mut self.new_reference)
+                .char_limit(MAX_RESOURCE_LEN)
+                .hint_text("scripts/my_test.py"))
+                .labelled_by(label.id);
+            let expression = self.new_reference.trim();
+            let valid = !expression.is_empty()
+                && expression.len() <= MAX_RESOURCE_LEN
+                && !self.rows.iter().any(|row| row.expression == expression)
+                && self.rows.len() < MAX_RESOURCES_PER_KIND;
+            if ui.add_enabled(can_edit && valid, egui::Button::new("Add reference")).clicked() {
+                let mut references: Vec<_> = self.rows.iter().map(|row| row.expression.clone()).collect();
+                references.push(expression.into());
+                self.queue_references(references);
+            }
+            if ui.add_enabled(can_edit && self.selected.is_some(),
+                egui::Button::new("Remove selected reference"))
+                .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
+                .clicked() {
+                let references = self.rows.iter().enumerate()
+                    .filter(|(index, _)| Some(*index) != self.selected)
+                    .map(|(_, row)| row.expression.clone()).collect();
+                self.queue_references(references);
+            }
+        });
+        if !can_edit {
+            ui.small("Stop scripts and measurement and finish project saves before changing source references.");
+        }
         if self.rows.is_empty() {
-            ui.label("No scripts configured. Reference Python files in [resources].scripts in canexus.toml, then reload the project.");
+            ui.label("No scripts configured. Add an existing project-relative Python file above.");
+            if !self.notice.is_empty() {
+                ui.label(&self.notice);
+            }
             return;
         }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("CPython executable");
-            ui.add(egui::TextEdit::singleline(&mut self.interpreter)
+            if ui.add(egui::TextEdit::singleline(&mut self.interpreter)
                 .char_limit(4096)
                 .hint_text("Absolute path to python / python.exe"))
-                .labelled_by(label.id);
+                .labelled_by(label.id).changed() {
+                self.approved = false;
+            }
         });
         ui.horizontal_wrapped(|ui| {
             let label = ui.label("External editor executable");
@@ -634,12 +748,16 @@ impl ScriptUi {
                 .hint_text("Absolute path to Code / VS Code"))
                 .labelled_by(label.id);
         });
+        let previous_mode = self.use_live;
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.use_live, false, "Offline SDK / tests");
             ui.add_enabled_ui(self.live.is_some(), |ui| {
                 ui.radio_value(&mut self.use_live, true, "Live virtual CAN (read-only)");
             });
         });
+        if previous_mode != self.use_live {
+            self.approved = false;
+        }
         if self.live.is_none() {
             ui.small("Live mode requires a running virtual measurement. Hardware channel mapping is not available in this increment.");
         } else if self.use_live {
@@ -650,11 +768,13 @@ impl ScriptUi {
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{enabled} enabled · {busy} active"));
             if ui.button("Enable all").clicked() {
+                self.approved = false;
                 for row in &mut self.rows {
                     row.enable(true);
                 }
             }
             if ui.button("Disable all").clicked() {
+                self.approved = false;
                 for row in &mut self.rows {
                     row.enable(false);
                 }
@@ -663,8 +783,9 @@ impl ScriptUi {
                 self.stop_all();
             }
         });
-        ui.checkbox(&mut self.approved, "I trust the selected Python code and approve the next launch");
+        ui.checkbox(&mut self.approved, "I trust the Python code launched by the next action");
         let can_launch = self.approved
+            && !self.saving_references
             && PathBuf::from(self.interpreter.trim()).is_absolute()
             && (!self.use_live || self.live.is_some());
         if ui.add_enabled(can_launch && enabled > 0, egui::Button::new("Run enabled scripts")).clicked() {
@@ -683,16 +804,24 @@ impl ScriptUi {
                 errors.first().map_or_else(String::new, |error| format!(": {error}")));
         }
         ui.separator();
+        ui.add(egui::TextEdit::singleline(&mut self.filter)
+            .char_limit(256).hint_text("Filter scripts…"));
+        let filter = self.filter.to_lowercase();
         egui::ScrollArea::vertical().id_salt("scripts-list").max_height(240.0).show(ui, |ui| {
             for (index, row) in self.rows.iter_mut().enumerate() {
+                if !row.expression.to_lowercase().contains(&filter) {
+                    continue;
+                }
                 ui.push_id(index, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let mut enabled = row.enabled;
                         if ui.add_enabled(row.runnable(), egui::Checkbox::new(&mut enabled, "Enabled")).changed() {
                             row.enable(enabled);
+                            self.approved = false;
                         }
                         if ui.selectable_label(self.selected == Some(index), &row.expression).clicked() {
                             self.selected = Some(index);
+                            self.approved = false;
                         }
                         let status = row.run.as_ref().and_then(Ticket::snapshot);
                         if !row.runnable() {
@@ -710,6 +839,7 @@ impl ScriptUi {
         let Some(index) = self.selected.filter(|index| *index < self.rows.len()) else {
             return;
         };
+        let can_launch = can_launch && self.approved;
         let mut launch = None;
         let mut edit = false;
         {
@@ -828,6 +958,7 @@ impl ScriptUi {
 
 impl Drop for ScriptUi {
     fn drop(&mut self) {
+        self.project_open.store(false, Ordering::Release);
         self.stop_all();
     }
 }

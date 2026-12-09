@@ -4631,6 +4631,7 @@ impl eframe::App for App {
                 .as_ref()
                 .filter(|capture| !capture.is_stopping())
                 .and_then(Capture::live_service),
+            self.capture.is_some(),
             ui.ctx(),
         );
         if self.project_first && self.project.open_project().is_none() {
