@@ -1,0 +1,473 @@
+//! Explicit project creation, local recent projects and an asynchronous folder picker.
+
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
+
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+const MAX_RECENT: usize = 12;
+const MAX_RECENT_BYTES: u64 = 128 * 1024;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_DIRECTORY_ENTRIES: usize = 512;
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn linked(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Creates only the root manifest. Never overwrites an existing file.
+pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.len() > canexus_project::MAX_NAME_LEN
+        || name.chars().any(char::is_control)
+    {
+        return Err("Enter a non-empty project name without control characters.".into());
+    }
+    if directory.as_os_str().is_empty() {
+        return Err("Choose a project folder.".into());
+    }
+    let mut project = toml::Table::new();
+    project.insert("name".into(), toml::Value::String(name.into()));
+    let mut document = toml::Table::new();
+    document.insert(
+        "schema_version".into(),
+        toml::Value::Integer(i64::from(canexus_project::SCHEMA_VERSION)),
+    );
+    document.insert("project".into(), toml::Value::Table(project));
+    let bytes = toml::to_string(&document).map_err(|error| error.to_string())?;
+    canexus_project::parse_definition(&bytes).map_err(|error| error.to_string())?;
+    let create = || -> io::Result<PathBuf> {
+        fs::create_dir_all(directory)?;
+        let directory = fs::canonicalize(directory)?;
+        let manifest = directory.join("canexus.toml");
+        let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+        temp.write_all(bytes.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&manifest).map_err(|error| error.error)?;
+        Ok(manifest)
+    };
+    create().map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            "A canexus.toml already exists in this folder. Open the existing project instead."
+                .into()
+        } else {
+            format!("Cannot create project in {}: {error}", directory.display())
+        }
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub(crate) struct RecentProject {
+    pub(crate) name: String,
+    pub(crate) path: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RecentFile {
+    schema_version: u32,
+    projects: Vec<RecentProject>,
+}
+
+fn read_recent(path: &Path) -> io::Result<Vec<RecentProject>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if linked(&metadata) || !metadata.is_file() || metadata.len() > MAX_RECENT_BYTES {
+        return Err(invalid("Invalid recent project file"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_RECENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECENT_BYTES {
+        return Err(invalid("Recent project file exceeds its size limit"));
+    }
+    let record: RecentFile = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if record.schema_version != 1
+        || record.projects.len() > MAX_RECENT
+        || record.projects.iter().any(|entry| {
+            entry.path.len() > MAX_PATH_BYTES
+                || !Path::new(&entry.path).is_absolute()
+                || entry.name.len() > canexus_project::MAX_NAME_LEN
+        })
+    {
+        return Err(invalid("Unsupported recent project data"));
+    }
+    Ok(record.projects)
+}
+
+fn promote(entries: &mut Vec<RecentProject>, entry: RecentProject) {
+    entries.retain(|old| old.path != entry.path);
+    entries.insert(0, entry);
+    entries.truncate(MAX_RECENT);
+}
+
+fn recent_entry(file: &Path, name: &str) -> Result<RecentProject, String> {
+    let path = file.to_str().ok_or("Project path is not UTF-8")?;
+    if path.len() > MAX_PATH_BYTES || !file.is_absolute() {
+        return Err("Project path cannot be stored in recent projects".into());
+    }
+    Ok(RecentProject {
+        name: name.into(),
+        path: path.into(),
+    })
+}
+
+/// Stores the successful open in user-local state, never in the ECU checkout.
+pub(crate) fn remember(
+    store: Option<&Path>,
+    file: &Path,
+    name: &str,
+) -> Result<Vec<RecentProject>, String> {
+    let entry = recent_entry(file, name)?;
+    let Some(store) = store else {
+        return Ok(vec![entry]);
+    };
+    let save = || -> io::Result<Vec<RecentProject>> {
+        let dir = store.parent().ok_or_else(|| invalid("Missing recent store directory"))?;
+        let project_root = fs::canonicalize(
+            file.parent().ok_or_else(|| invalid("Missing project directory"))?,
+        )?;
+        let mut existing = dir;
+        while !existing.exists() {
+            existing = existing.parent().ok_or_else(|| invalid("Invalid local state path"))?;
+        }
+        let metadata = fs::symlink_metadata(existing)?;
+        if linked(&metadata)
+            || !metadata.is_dir()
+            || fs::canonicalize(existing)?.starts_with(&project_root)
+        {
+            return Err(invalid("Recent project state must be outside the project"));
+        }
+        let mut entries = read_recent(store)?;
+        promote(&mut entries, entry);
+        fs::create_dir_all(dir)?;
+        if fs::canonicalize(dir)?.starts_with(&project_root) {
+            return Err(invalid("Recent project state must be outside the project"));
+        }
+        let bytes = serde_json::to_vec(&RecentFile {
+            schema_version: 1,
+            projects: entries.clone(),
+        })
+        .map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_RECENT_BYTES {
+            return Err(invalid("Recent project state exceeds its size limit"));
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(store).map_err(|error| error.error)?;
+        Ok(entries)
+    };
+    save().map_err(|error| format!("Recent projects unavailable: {error}"))
+}
+
+pub(crate) struct RecentProjects {
+    pub(crate) store: Option<PathBuf>,
+    pub(crate) entries: Vec<RecentProject>,
+    pub(crate) warning: Option<String>,
+    job: Option<mpsc::Receiver<io::Result<Vec<RecentProject>>>>,
+}
+
+impl RecentProjects {
+    pub(crate) fn new(store: Option<PathBuf>) -> Self {
+        let mut recent = Self {
+            store,
+            entries: Vec::new(),
+            warning: None,
+            job: None,
+        };
+        if let Some(path) = recent.store.clone() {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            match thread::Builder::new()
+                .name("recent-projects-load".into())
+                .spawn(move || {
+                    let _ = sender.send(read_recent(&path));
+                })
+            {
+                Ok(_) => recent.job = Some(receiver),
+                Err(error) => recent.warning = Some(error.to_string()),
+            }
+        }
+        recent
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub(crate) fn poll(&mut self) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        match job.try_recv() {
+            Ok(Ok(entries)) => self.entries = entries,
+            Ok(Err(error)) => self.warning = Some(error.to_string()),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.warning = Some("Recent projects worker stopped".into());
+            }
+        }
+        self.job = None;
+    }
+
+    pub(crate) fn opened(
+        &mut self,
+        result: Result<Vec<RecentProject>, String>,
+        file: &Path,
+        name: &str,
+    ) {
+        // The successful open contains a newer snapshot than the startup read.
+        self.job = None;
+        match result {
+            Ok(entries) if self.store.is_some() => {
+                self.entries = entries;
+                self.warning = None;
+            }
+            result => {
+                if let Err(error) = result {
+                    self.warning = Some(error);
+                }
+                if let Ok(entry) = recent_entry(file, name) {
+                    promote(&mut self.entries, entry);
+                }
+            }
+        }
+    }
+}
+
+struct FolderListing {
+    directory: PathBuf,
+    children: Vec<PathBuf>,
+    truncated: bool,
+}
+
+fn scan_folder(path: &Path) -> io::Result<FolderListing> {
+    let directory = fs::canonicalize(path)?;
+    let mut children = Vec::new();
+    let mut truncated = false;
+    for (index, entry) in fs::read_dir(&directory)?.enumerate() {
+        if index == MAX_DIRECTORY_ENTRIES {
+            truncated = true;
+            break;
+        }
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            children.push(entry.path());
+        }
+    }
+    children.sort();
+    Ok(FolderListing {
+        directory,
+        children,
+        truncated,
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct FolderPicker {
+    pub(crate) visible: bool,
+    path: String,
+    listing: Option<FolderListing>,
+    job: Option<mpsc::Receiver<io::Result<FolderListing>>>,
+    error: Option<String>,
+}
+
+impl FolderPicker {
+    pub(crate) fn open(&mut self, initial: &str) {
+        self.visible = true;
+        if self.job.is_none() {
+            let path = if initial.trim().is_empty() {
+                std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map_or_else(|| PathBuf::from("."), PathBuf::from)
+            } else {
+                PathBuf::from(initial.trim())
+            };
+            self.scan(path);
+        }
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn scan(&mut self, path: PathBuf) {
+        if self.job.is_some() {
+            return;
+        }
+        self.path = path.display().to_string();
+        self.error = None;
+        self.listing = None;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match thread::Builder::new()
+            .name("project-folder-picker".into())
+            .spawn(move || {
+                let _ = sender.send(scan_folder(&path));
+            })
+        {
+            Ok(_) => self.job = Some(receiver),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
+        if let Some(job) = &self.job {
+            match job.try_recv() {
+                Ok(Ok(listing)) => {
+                    self.path = listing.directory.display().to_string();
+                    self.listing = Some(listing);
+                    self.job = None;
+                }
+                Ok(Err(error)) => {
+                    self.error = Some(error.to_string());
+                    self.job = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = Some("Folder picker worker stopped".into());
+                    self.job = None;
+                }
+            }
+        }
+        if !self.visible {
+            return None;
+        }
+        let mut navigate = None;
+        let mut selected = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let label = ui.label("Browse folder");
+                ui.add_enabled(
+                    self.job.is_none(),
+                    egui::TextEdit::singleline(&mut self.path).char_limit(MAX_PATH_BYTES),
+                )
+                .labelled_by(label.id);
+                if ui.add_enabled(self.job.is_none(), egui::Button::new("Go")).clicked() {
+                    navigate = Some(PathBuf::from(self.path.trim()));
+                }
+                if ui.button("Cancel browse").clicked() {
+                    self.visible = false;
+                }
+            });
+            if self.job.is_some() {
+                ui.spinner();
+                ui.label("Reading folders…");
+            }
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if let Some(listing) = &self.listing {
+                ui.horizontal(|ui| {
+                    if let Some(parent) = listing.directory.parent() {
+                        if ui.button("Up one folder").clicked() {
+                            navigate = Some(parent.to_path_buf());
+                        }
+                    }
+                    if ui.button("Use this folder").clicked() {
+                        selected = Some(listing.directory.clone());
+                    }
+                });
+                if listing.truncated {
+                    ui.label("Folder listing limited. Enter a folder path to navigate directly.");
+                }
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    for child in &listing.children {
+                        let label = child.file_name().unwrap_or_default().to_string_lossy();
+                        if ui.button(label.as_ref()).clicked() {
+                            navigate = Some(child.clone());
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(path) = navigate {
+            self.scan(path);
+        }
+        if selected.is_some() {
+            self.visible = false;
+        }
+        selected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_project_is_root_only_and_never_overwrites_existing_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("ecu");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("firmware.c"), "existing").unwrap();
+        let manifest = create_manifest(&directory, "My \"ECU\"").unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        assert_eq!(project.definition.name, "My \"ECU\"");
+        assert!(project.definition.workspace.is_none());
+        assert!(project.definition.channels.is_empty());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        let before = fs::read(&manifest).unwrap();
+        assert!(create_manifest(&directory, "Replacement").is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert_eq!(fs::read_to_string(directory.join("firmware.c")).unwrap(), "existing");
+        assert!(create_manifest(&root.path().join("invalid"), " ").is_err());
+        assert!(!root.path().join("invalid").exists());
+    }
+
+    #[test]
+    fn recent_projects_are_local_deduplicated_and_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("ecu");
+        let manifest = create_manifest(&directory, "ECU").unwrap();
+        let store = root.path().join("state").join("recent.json");
+        for index in 0..15 {
+            let file = root.path().join(format!("ecu-{index}")).join("canexus.toml");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            remember(Some(&store), &file, "Other").unwrap();
+        }
+        remember(Some(&store), &manifest, "ECU").unwrap();
+        remember(Some(&store), &manifest, "Renamed").unwrap();
+        let entries = read_recent(&store).unwrap();
+        assert_eq!(entries.len(), MAX_RECENT);
+        assert_eq!(entries[0].name, "Renamed");
+        assert_eq!(entries[0].path, manifest.to_str().unwrap());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert!(remember(Some(&directory.join("recent.json")), &manifest, "ECU").is_err());
+        fs::write(&store, "bad").unwrap();
+        assert!(remember(Some(&store), &manifest, "ECU").is_err());
+        assert_eq!(fs::read_to_string(&store).unwrap(), "bad");
+    }
+
+    #[test]
+    fn folder_picker_lists_folders_without_modifying_them() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("b")).unwrap();
+        fs::create_dir(root.path().join("a")).unwrap();
+        fs::write(root.path().join("canexus.toml"), "").unwrap();
+        let listing = scan_folder(root.path()).unwrap();
+        assert_eq!(listing.children.len(), 2);
+        assert!(listing.children[0].ends_with("a"));
+        assert!(!listing.truncated);
+    }
+}
