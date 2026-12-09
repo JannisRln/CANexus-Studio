@@ -149,7 +149,7 @@ impl<P: Provider> State<P> {
                 actual: id.to_owned(),
             });
         }
-        if let Some(start) = self.visiting.iter().position(|active| active == id) {
+        if let Some(start) = self.visiting.iter().position(|active| active.as_str() == id) {
             let mut cycle = self.visiting[start..].to_vec();
             cycle.push(id.to_owned());
             return Err(PlanError::Cycle(cycle));
@@ -178,11 +178,12 @@ impl<P: Provider> State<P> {
                 });
             }
         }
+        drop(ids);
         self.visiting.push(id.to_owned());
         for dependency in dependencies {
             self.visit(dependency.requirement(), resolve)?;
         }
-        self.visiting.pop();
+        let _ = self.visiting.pop();
         self.complete.insert(id.to_owned());
         self.ordered.push(provider);
         Ok(())
