@@ -1017,7 +1017,7 @@ impl TxEngine {
         self.canopen.cancel(&mut self.scheduler);
         self.sequences.stop_all(self.now, &mut self.scheduler);
         if let Some(runtime) = &mut self.interactive {
-            runtime.close(&self.scheduler);
+            runtime.close(&mut self.scheduler);
         }
         self.scheduler.dispose(reason);
         self.armed = false;
