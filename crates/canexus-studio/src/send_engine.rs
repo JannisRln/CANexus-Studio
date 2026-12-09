@@ -35,7 +35,9 @@ use canexus_core::{
     time::TimestampOrigin,
     transmit::{
         generator::{CompiledGenerator, GeneratorRun},
-        interactive::{InteractiveError, InteractiveRequest, InteractiveRuntime, InteractiveSnapshot},
+        interactive::{
+            InteractiveError, InteractiveRequest, InteractiveRuntime, InteractiveSnapshot,
+        },
         sequence::{SequenceDefinition, SequenceStep},
         DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
         TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
