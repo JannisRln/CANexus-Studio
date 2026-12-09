@@ -266,6 +266,32 @@ struct ScanJob {
     receiver: mpsc::Receiver<Result<Vec<Row>, String>>,
 }
 
+/// Render validated controls from owned host data. No runtime or service
+/// access is available to this renderer; it returns only a command intent.
+fn render_controls(
+    ui: &mut egui::Ui,
+    panel: &canexus_core::plugin_host::panel::Panel,
+    replies: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
+    let mut intent = None;
+    for control in &panel.controls {
+        ui.push_id(control.id(), |ui| match control {
+            Control::Text { text, .. } => {
+                ui.label(text);
+            }
+            Control::Button { label, .. } | Control::Readout { label, .. } => {
+                if ui.button(label).clicked() {
+                    intent = Some(control.id().to_owned());
+                }
+                if let Some(value) = replies.and_then(|values| values.get(control.id())) {
+                    ui.label(value);
+                }
+            }
+        });
+    }
+    intent
+}
+
 /// One independently scheduled provider. A busy native callback cannot
 /// consume another provider's command slot or overwrite its view replies.
 struct ActivePanel {
@@ -275,7 +301,9 @@ struct ActivePanel {
     message: Option<String>,
     last_reply: Option<(String, String, String)>,
     pending_reply: Option<(String, String)>,
-    dock_replies: BTreeMap<String, (String, String)>,
+    pending_dock_view: Option<String>,
+    dock_replies: BTreeMap<String, BTreeMap<String, String>>,
+    dock_errors: BTreeMap<String, String>,
 }
 
 impl ActivePanel {
@@ -287,7 +315,9 @@ impl ActivePanel {
             message: None,
             last_reply: None,
             pending_reply: None,
+            pending_dock_view: None,
             dock_replies: BTreeMap::new(),
+            dock_errors: BTreeMap::new(),
         }
     }
 
@@ -305,7 +335,24 @@ impl ActivePanel {
         }
         if let Some(update) = self.session.as_mut().and_then(Session::poll) {
             if let Some(snapshot) = update.snapshot {
+                // A reply belongs to a renderer incarnation, not just its
+                // persistent view ID. Hide/rebind/removal must discard it.
+                let previous = self.snapshot.as_ref();
+                self.dock_replies.retain(|id, _| {
+                    let before = previous.and_then(|old| {
+                        old.views.iter().find(|view| view.saved.id() == id)
+                    });
+                    let after = snapshot.views.iter().find(|view| view.saved.id() == id);
+                    matches!(
+                        (before.map(|view| view.status), after.map(|view| view.status)),
+                        (Some(Status::Bound(a)), Some(Status::Bound(b))) if a == b
+                    )
+                });
                 self.snapshot = Some(snapshot);
+            }
+            let origin = self.pending_dock_view.take();
+            if let Some(id) = &origin {
+                self.dock_errors.remove(id);
             }
             match update.result {
                 Ok(Some(reply)) => {
@@ -315,7 +362,10 @@ impl ActivePanel {
                     };
                     if let Some((view, control)) = self.pending_reply.take() {
                         if view.starts_with("dock-") {
-                            self.dock_replies.insert(view, (control, text));
+                            self.dock_replies
+                                .entry(view)
+                                .or_default()
+                                .insert(control, text);
                         } else {
                             self.last_reply = Some((view, control, text));
                         }
@@ -323,7 +373,14 @@ impl ActivePanel {
                     self.message = None;
                 }
                 Ok(None) => self.message = None,
-                Err(error) => self.message = Some(format!("{error:?}")),
+                Err(error) => {
+                    let message = format!("{error:?}");
+                    if let Some(id) = origin.filter(|_| !update.closed) {
+                        self.dock_errors.insert(id, message);
+                    } else {
+                        self.message = Some(message);
+                    }
+                }
             }
             self.pending_reply = None;
             if update.closed {
@@ -334,6 +391,15 @@ impl ActivePanel {
     }
 
     fn submit(&mut self, operation: Operation, reply: Option<(String, String)>) {
+        let origin = match &operation {
+            Operation::Create { view, .. }
+            | Operation::Show { view }
+            | Operation::Remove { view }
+            | Operation::Reset { view } => Some(view.as_str()),
+            _ => reply.as_ref().map(|(view, _)| view.as_str()),
+        }
+        .filter(|view| view.starts_with("dock-"))
+        .map(str::to_owned);
         if let Some(session) = self.session.as_mut() {
             match session.submit(operation) {
                 Ok(()) => {
@@ -341,9 +407,17 @@ impl ActivePanel {
                         self.last_reply = None;
                     }
                     self.pending_reply = reply;
+                    self.pending_dock_view = origin;
                     self.message = None;
                 }
-                Err(error) => self.message = Some(format!("{error:?}")),
+                Err(error) => {
+                    let message = format!("{error:?}");
+                    if let Some(id) = origin {
+                        self.dock_errors.insert(id, message);
+                    } else {
+                        self.message = Some(message);
+                    }
+                }
             }
         }
     }
@@ -393,6 +467,7 @@ impl ActivePanel {
             })
             .map(|widget| dock_view_id(&widget.id))
             .collect();
+        self.dock_errors.retain(|id, _| desired.contains(id));
         let orphan = snapshot.views.iter().find(|view| {
             view.saved.id().starts_with("dock-") && !desired.contains(view.saved.id())
         });
@@ -439,6 +514,9 @@ impl ActivePanel {
         if let Some(message) = &self.message {
             ui.label(message);
         }
+        if let Some(message) = self.dock_errors.get(&id) {
+            ui.label(message);
+        }
         ui.add_enabled_ui(!busy, |ui| {
             let Some(view) = snapshot.views.iter().find(|view| view.saved.id() == id) else {
                 if ui
@@ -472,26 +550,14 @@ impl ActivePanel {
                 }
                 Status::Bound(token) => {
                     if let Some(panel) = &view.panel {
-                        for control in &panel.controls {
-                            ui.push_id(control.id(), |ui| match control {
-                                Control::Text { text, .. } => {
-                                    ui.label(text);
-                                }
-                                Control::Button { label, .. } | Control::Readout { label, .. } => {
-                                    if ui.button(label).clicked() {
-                                        operation = Some(Operation::Invoke {
-                                            token,
-                                            control: control.id().to_owned(),
-                                        });
-                                        reply = Some((id.clone(), control.id().to_owned()));
-                                    }
-                                    if let Some((control_id, value)) = self.dock_replies.get(&id) {
-                                        if control_id == control.id() {
-                                            ui.label(value);
-                                        }
-                                    }
-                                }
+                        if let Some(control) =
+                            render_controls(ui, panel, self.dock_replies.get(&id))
+                        {
+                            operation = Some(Operation::Invoke {
+                                token,
+                                control: control.clone(),
                             });
+                            reply = Some((id.clone(), control));
                         }
                     }
                     if ui.button("Save local plugin state").clicked() {
@@ -1285,7 +1351,10 @@ mod tests {
             Some((first.clone(), "value".into())),
         );
         wait(&mut manager, &ctx);
-        assert_eq!(manager.active["example.echo"].dock_replies[&first].1, "3");
+        assert_eq!(
+            manager.active["example.echo"].dock_replies[&first]["value"],
+            "3"
+        );
         assert!(!manager.active["example.echo"].dock_replies.contains_key(&second));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             manager.render_docked(ui, "widget-a", &binding);
@@ -1366,7 +1435,8 @@ mod tests {
             Some((second.clone(), "value".into())),
         );
         wait(&mut manager, &ctx);
-        assert!(manager.active["example.echo"].message.is_some());
+        assert!(manager.active["example.echo"].message.is_none());
+        assert!(manager.active["example.echo"].dock_errors.contains_key(&second));
         manager.active.get_mut("example.echo").unwrap().submit(
             Operation::Invoke {
                 token: restored,
@@ -1375,7 +1445,11 @@ mod tests {
             Some((second.clone(), "value".into())),
         );
         wait(&mut manager, &ctx);
-        assert_eq!(manager.active["example.echo"].dock_replies[&second].1, "0");
+        assert_eq!(
+            manager.active["example.echo"].dock_replies[&second]["value"],
+            "0"
+        );
+        assert!(!manager.active["example.echo"].dock_errors.contains_key(&second));
         manager
             .active
             .get_mut("example.echo")
