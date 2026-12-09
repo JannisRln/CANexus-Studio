@@ -76,7 +76,7 @@ use craft_ui::{
     },
     layout::{SplitAxis, SplitSize},
 };
-use design_system::configure_theme;
+use design_system::{configure_theme, toolbar_icon, ToolbarIcon};
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
@@ -836,10 +836,13 @@ impl Panels<'_> {
         let first = snapshot.rows.first().map(|event| event.id.sequence);
         let last = snapshot.rows.last().map(|event| event.id.sequence);
         let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
-        if ui
-            .add_enabled(
+        if toolbar_icon(
+                ui,
+                ToolbarIcon::Older,
+                "Older page",
+                "Older page — show the preceding retained events.",
+                None,
                 !frozen && !pending && older.is_some(),
-                egui::Button::new("Older page"),
             )
             .clicked()
         {
@@ -849,10 +852,13 @@ impl Panels<'_> {
         let newer = last
             .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
             .and_then(|last| last.checked_add(1));
-        if ui
-            .add_enabled(
+        if toolbar_icon(
+                ui,
+                ToolbarIcon::Newer,
+                "Newer page",
+                "Newer page — show the next retained events.",
+                None,
                 !frozen && !pending && newer.is_some(),
-                egui::Button::new("Newer page"),
             )
             .clicked()
         {
@@ -860,7 +866,14 @@ impl Panels<'_> {
             trace.controls.get_mut(trace.mode).follow = false;
         }
         // Reserve this control in both page paths, even when it is disabled.
-        ui.add_enabled(false, egui::Button::new("Refresh search"));
+        toolbar_icon(
+            ui,
+            ToolbarIcon::Refresh,
+            "Refresh search",
+            "Refresh search is available for whole-history queries.",
+            None,
+            false,
+        );
     }
 
     /// Draws changing paging text in the independent status strip.
@@ -920,20 +933,26 @@ impl Panels<'_> {
         frozen: bool,
     ) {
         let ready = state.searching.is_none() && !state.loading_page;
-        if ui
-            .add_enabled(
+        if toolbar_icon(
+                ui,
+                ToolbarIcon::Older,
+                "Older page",
+                "Older page — preceding page of query results.",
+                None,
                 !frozen && ready && state.page > 0,
-                egui::Button::new("Older page"),
             )
             .clicked()
         {
             trace.query.go_page(-1);
             trace.controls.get_mut(trace.mode).follow = false;
         }
-        if ui
-            .add_enabled(
+        if toolbar_icon(
+                ui,
+                ToolbarIcon::Newer,
+                "Newer page",
+                "Newer page — next page of query results.",
+                None,
                 !frozen && ready && state.page + 1 < state.pages,
-                egui::Button::new("Newer page"),
             )
             .clicked()
         {
@@ -941,10 +960,13 @@ impl Panels<'_> {
             trace.controls.get_mut(trace.mode).follow = false;
         }
         let stale = state.newer_events > 0 || state.released > 0;
-        if ui
-            .add_enabled(
+        if toolbar_icon(
+                ui,
+                ToolbarIcon::Refresh,
+                "Refresh search",
+                "Refresh search — update the whole-history query.",
+                None,
                 !frozen && ready && !state.auto_refresh && stale,
-                egui::Button::new("Refresh search"),
             )
             .clicked()
         {
@@ -1012,8 +1034,13 @@ impl Panels<'_> {
                 chronological.accessible_name("Comparison Chronological");
                 fixed.accessible_name("Comparison Fixed");
             }
-            let jump = ui.button("Jump to Live").on_hover_text(
-                "Resume the display and follow the latest matching frame; filters are retained.",
+            let jump = toolbar_icon(
+                ui,
+                ToolbarIcon::Live,
+                "Jump to Live",
+                "Jump to Live — resume and follow the latest matching frame; filters are retained.",
+                None,
+                true,
             );
             let clicked = jump.clicked();
             if *panel == Panel::ComparisonTrace {
@@ -1028,10 +1055,17 @@ impl Panels<'_> {
                 (_, true) => "Resume view",
                 (_, false) => "Freeze view",
             };
-            if ui
-                .button(label)
-                .on_hover_text("Freeze or resume this Trace only; capture and recording continue.")
-                .clicked()
+            let icon = if frozen {
+                ToolbarIcon::Resume
+            } else {
+                ToolbarIcon::Freeze
+            };
+            let tooltip = if frozen {
+                "Resume view — capture and recording continue independently."
+            } else {
+                "Freeze view — capture and recording continue."
+            };
+            if toolbar_icon(ui, icon, label, tooltip, Some(frozen), true).clicked()
             {
                 *freeze_toggle = Some(*panel);
             }
@@ -1056,9 +1090,22 @@ impl Panels<'_> {
             let active = active_filter_columns(controls, mode).len()
                 + usize::from(controls.signal_filter_active())
                 + controls.groups.active_count();
-            let toggle = ui.selectable_label(
-                trace.filters_open,
-                filters_toggle_label(trace.filters_open, active),
+            let filter_name = filters_toggle_label(trace.filters_open, active);
+            let filter_icon = if active > 0 {
+                ToolbarIcon::ActiveFilter
+            } else {
+                ToolbarIcon::Filter
+            };
+            let filter_tooltip = format!(
+                "View filters — {active} active. Show or hide filter settings; capture is unchanged."
+            );
+            let toggle = toolbar_icon(
+                ui,
+                filter_icon,
+                &filter_name,
+                &filter_tooltip,
+                Some(trace.filters_open),
+                true,
             );
             if *panel == Panel::ComparisonTrace {
                 toggle
@@ -1071,7 +1118,14 @@ impl Panels<'_> {
                     trace.columns_open = false;
                 }
             }
-            let columns = ui.selectable_label(trace.columns_open, "Columns");
+            let columns = toolbar_icon(
+                ui,
+                ToolbarIcon::Columns,
+                "Columns",
+                "Columns — configure visibility, widths, presets, time and number format.",
+                Some(trace.columns_open),
+                true,
+            );
             if *panel == Panel::ComparisonTrace {
                 columns.clone().accessible_name("Comparison Columns");
             }
@@ -1090,11 +1144,14 @@ impl Panels<'_> {
             // Last toolbar item: existing Tab paths only gain one stop here.
             trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
-            let side = ui
-                .selectable_label(trace.side_tools, "Side tools")
-                .on_hover_text(
-                    "Move Filters and Columns to a side pane when there is enough space.",
-                );
+            let side = toolbar_icon(
+                ui,
+                ToolbarIcon::SidePane,
+                "Side tools",
+                "Side tools — move Filters and Columns to a side pane when space permits.",
+                Some(trace.side_tools),
+                true,
+            );
             if *panel == Panel::ComparisonTrace {
                 side.clone().accessible_name("Comparison Side tools");
             }
@@ -1130,6 +1187,13 @@ impl Panels<'_> {
                 ui.horizontal(|ui| {
                     trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
                     ui.label(format!("Matching rows: {}", trace.matching_rows));
+                    let controls = trace.controls.get(trace.mode);
+                    let active = active_filter_columns(controls, trace.mode).len()
+                        + usize::from(controls.signal_filter_active())
+                        + controls.groups.active_count();
+                    if active > 0 {
+                        ui.label(format!("Filters: {active} active"));
+                    }
                     if trace.mode == TraceMode::Fixed {
                         ui.label(if whole_history_scope(snapshot, index) {
                             "One row per message · counts over the whole retained history"
