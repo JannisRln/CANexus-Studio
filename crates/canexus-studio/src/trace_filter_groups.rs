@@ -204,7 +204,14 @@ impl FilterGroups {
     }
 
     pub(crate) fn is_starter(&self) -> bool {
-        self == &Self::starter()
+        !self.bypass
+            && self.next_key == 1
+            && matches!(self.groups.as_slice(), [group]
+                if group.key == 1
+                    && group.name == "Pass filter 1"
+                    && group.kind == FilterKind::Pass
+                    && !group.enabled
+                    && group.rules.is_empty())
     }
 
     pub(crate) fn active(&self) -> bool {
