@@ -1053,6 +1053,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_channel_draft_is_rejected_before_starting_save_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let mut ui = ProjectUi::with_store_path(Some(local.path().join("map.toml")));
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        let before = fs::read_to_string(&file).unwrap();
+        ui.channel_draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::CanFd,
+                bitrate: 500_000,
+                data_bitrate: Some(250_000),
+            },
+        );
+        assert!(ui.request_channel_save().is_err());
+        assert!(ui.channel_save.is_none());
+        assert!(ui.channel_draft_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
     fn channel_draft_blocks_physical_setup_and_save_refreshes_mappings() {
         let dir = tempfile::tempdir().unwrap();
         let local = tempfile::tempdir().unwrap();

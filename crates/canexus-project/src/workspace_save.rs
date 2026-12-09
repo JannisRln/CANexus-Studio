@@ -316,6 +316,7 @@ fn edit_channels(
                 }
             } else {
                 let mut fields = Table::new();
+                fields.set_dotted(section.is_dotted());
                 fields.insert("type", value(channel.kind.key()));
                 fields.insert("bitrate", value(i64::from(channel.bitrate)));
                 if let Some(rate) = channel.data_bitrate {
@@ -402,6 +403,96 @@ mod channel_tests {
             .0
             .channels
             .is_empty());
+    }
+
+    #[test]
+    fn changing_one_rate_preserves_retained_channel_comments_and_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        let original = concat!(
+            "\u{feff}schema_version = 1\n",
+            "[project]\nname = 'ecu'\n",
+            "# Z channel is intentionally first\n[channels.Z]\n",
+            "type = 'can' # keep kind spelling\n",
+            "bitrate  =  500_000 # nominal rate\n",
+            "# untouched channel\n[channels.A]\n",
+            "type = 'canfd'\nbitrate = 0x7a120\ndata_bitrate = 2_000_000\n",
+        );
+        fs::write(&path, original).unwrap();
+        let mut edit = WorkspaceEdit::open(&path).unwrap();
+        let mut channels = parse_definition(original).unwrap().0.channels;
+        channels.get_mut("Z").unwrap().bitrate = 250_000;
+        assert_eq!(
+            edit.save_channels(&channels).unwrap(),
+            WorkspaceSaveOutcome::Updated
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("500_000 # nominal rate", "250000 # nominal rate")
+        );
+    }
+
+    #[test]
+    fn inline_and_dotted_channels_support_add_update_and_remove() {
+        for original in [
+            concat!(
+                "schema_version = 1\n",
+                "channels = { A = { type = 'can', bitrate = 500000 } }\n",
+                "[project]\nname = 'ecu'\n",
+            ),
+            concat!(
+                "schema_version = 1\n",
+                "channels.A.type = 'can'\nchannels.A.bitrate = 500000\n",
+                "[project]\nname = 'ecu'\n",
+            ),
+            concat!(
+                "schema_version = 1\n",
+                "[project]\nname = 'ecu'\n",
+                "[channels]\nA = { type = 'can', bitrate = 500000 }\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("canexus.toml");
+            fs::write(&path, original).unwrap();
+            let mut edit = WorkspaceEdit::open(&path).unwrap();
+            let mut channels = parse_definition(original).unwrap().0.channels;
+            channels.insert("A".into(), channel());
+            channels.insert("B".into(), channel());
+            assert_eq!(
+                edit.save_channels(&channels).unwrap(),
+                WorkspaceSaveOutcome::Updated
+            );
+            let updated = fs::read_to_string(&path).unwrap();
+            assert_eq!(parse_definition(&updated).unwrap().0.channels, channels);
+            assert_eq!(
+                without_section(original, "channels").unwrap(),
+                without_section(&updated, "channels").unwrap()
+            );
+            channels.remove("A");
+            channels.get_mut("B").unwrap().kind = ChannelKind::Can;
+            channels.get_mut("B").unwrap().data_bitrate = None;
+            edit.save_channels(&channels).unwrap();
+            assert_eq!(
+                parse_definition(&fs::read_to_string(&path).unwrap())
+                    .unwrap()
+                    .0
+                    .channels,
+                channels
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_typed_draft_is_rejected_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        fs::write(&path, ORIGINAL).unwrap();
+        let mut edit = WorkspaceEdit::open(&path).unwrap();
+        let channels = (0..=crate::MAX_CHANNELS)
+            .map(|index| (format!("Bus{index}"), channel()))
+            .collect();
+        assert!(edit.save_channels(&channels).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
     }
 
     #[test]

@@ -375,3 +375,41 @@ fn parse_channel(
         data_bitrate,
     })
 }
+
+#[cfg(test)]
+mod channel_validation_tests {
+    use super::*;
+
+    #[test]
+    fn typed_validation_matches_portable_parser() {
+        for kind in [ChannelKind::Can, ChannelKind::CanFd] {
+            for bitrate in [0, 10_000, 500_000, 1_000_000, 1_000_001] {
+                for data_bitrate in [None, Some(0), Some(10_000), Some(2_000_000), Some(12_000_001)] {
+                    let channels = BTreeMap::from([(
+                        "Bus".into(),
+                        ChannelDefinition {
+                            kind,
+                            bitrate,
+                            data_bitrate,
+                        },
+                    )]);
+                    let text = ProjectDefinition::new(
+                        "ecu".into(),
+                        BTreeMap::new(),
+                        channels.clone(),
+                    )
+                    .to_toml_string();
+                    let (parsed, diagnostics) = parse_definition(&text).unwrap();
+                    assert_eq!(
+                        validate_channel_definitions(&channels).is_ok(),
+                        diagnostics.is_empty() && parsed.channels == channels
+                    );
+                }
+            }
+        }
+        assert!(!valid_channel_name(""));
+        assert!(!valid_channel_name("bad name"));
+        assert!(!valid_channel_name(&"a".repeat(MAX_CHANNEL_NAME_LEN + 1)));
+        assert!(valid_channel_name("CAN_FD-2"));
+    }
+}
