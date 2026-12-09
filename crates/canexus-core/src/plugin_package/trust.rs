@@ -10,7 +10,12 @@ use super::{
 };
 use crate::plugin_host::{Requirement, Version};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+};
 
 pub const STORE_SCHEMA_VERSION: u16 = 1;
 pub const MAX_APPROVALS: usize = 256;
@@ -162,22 +167,66 @@ impl Store {
     /// must keep the file and its ancestors protected from other writers.
     /// No default path, project-relative lookup, creation or approval.
     pub fn load(path: &Path) -> Result<Self, TrustError> {
+        Self::decode(&read_snapshot(path)?)
+    }
+
+    /// Edit the explicitly selected machine-local snapshot under a cooperative
+    /// lock. The caller must protect the parent directory from other writers.
+    /// No project or package may select this path or invoke owner approval.
+    ///
+    /// The edit is published by a synced same-directory rename; malformed
+    /// existing data, conflicts and stale locks fail closed. No-op edits do
+    /// not rewrite the file. This is not a crash-durable security boundary.
+    pub fn edit(
+        path: &Path,
+        edit: impl FnOnce(&mut Self) -> Result<(), TrustError>,
+    ) -> Result<(), EditError> {
         if !path.is_absolute() {
             return Err(Problem::NotAbsolute.into());
         }
-        let metadata = super::regular(path)?;
-        if metadata.len() > MAX_STORE_BYTES as u64 {
-            return Err(TrustError::Limit);
-        }
-        let mut bytes = Vec::new();
-        let file = File::open(path).map_err(Problem::from)?;
-        if !file.metadata().map_err(Problem::from)?.is_file() {
+        let name = path.file_name().ok_or(Problem::NotRegularFile)?;
+        let parent = super::directory(path.parent().ok_or(Problem::NotDirectory)?)?;
+        // Reserve all package transaction paths, including the writer lock.
+        if name.to_str().is_none_or(|name| name.starts_with(".canexus-")) {
             return Err(Problem::NotRegularFile.into());
         }
-        file.take(MAX_STORE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(Problem::from)?;
-        Self::decode(&bytes)
+        let path = parent.join(name);
+        let _lock = super::RootLock::acquire_named(&parent, ".canexus-trust-lock")?;
+        let baseline = optional_snapshot(&path)?;
+        let mut store = baseline
+            .as_deref()
+            .map(Self::decode)
+            .transpose()?
+            .unwrap_or_default();
+        let original = store.clone();
+        edit(&mut store)?;
+        if store == original {
+            return Ok(());
+        }
+        let bytes = store.encode()?;
+        let stage = super::unused_stage(&parent)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&stage).map_err(Problem::from)?;
+        let result = (|| {
+            file.write_all(&bytes).map_err(Problem::from)?;
+            file.sync_all().map_err(Problem::from)?;
+            drop(file);
+            if optional_snapshot(&path)? != baseline {
+                return Err(EditError::Changed);
+            }
+            fs::rename(&stage, &path).map_err(Problem::from)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(stage);
+        }
+        result
     }
 
     /// Restore a complete snapshot from owner-protected local storage only.
@@ -258,6 +307,57 @@ impl Store {
             manifest: current.manifest().clone(),
             bytes: bytes.into_boxed_slice(),
         })
+    }
+}
+
+/// Local snapshot publication failures, distinct from trust decisions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EditError {
+    Trust(TrustError),
+    Changed,
+}
+
+impl From<TrustError> for EditError {
+    fn from(error: TrustError) -> Self {
+        Self::Trust(error)
+    }
+}
+
+impl From<Problem> for EditError {
+    fn from(problem: Problem) -> Self {
+        Self::Trust(problem.into())
+    }
+}
+
+fn read_snapshot(path: &Path) -> Result<Vec<u8>, TrustError> {
+    if !path.is_absolute() {
+        return Err(Problem::NotAbsolute.into());
+    }
+    let metadata = super::regular(path)?;
+    if metadata.len() > MAX_STORE_BYTES as u64 {
+        return Err(TrustError::Limit);
+    }
+    let mut bytes = Vec::new();
+    let file = File::open(path).map_err(Problem::from)?;
+    if !file.metadata().map_err(Problem::from)?.is_file() {
+        return Err(Problem::NotRegularFile.into());
+    }
+    file.take(MAX_STORE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(Problem::from)?;
+    if bytes.len() > MAX_STORE_BYTES {
+        return Err(TrustError::Limit);
+    }
+    Ok(bytes)
+}
+
+fn optional_snapshot(path: &Path) -> Result<Option<Vec<u8>>, TrustError> {
+    // Only absence of the directory entry permits a new snapshot. A broken
+    // link or unreadable/malformed existing store is never treated as empty.
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_snapshot(path).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Problem::from(error).into()),
     }
 }
 
