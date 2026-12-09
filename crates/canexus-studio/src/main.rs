@@ -1650,16 +1650,16 @@ impl Panels<'_> {
                 .id_salt(trace_scroll_id_salt(mode))
                 .stick_to_bottom(follow);
             if std::mem::take(&mut trace.jump_to_live_pending) && follow {
-                let height = 25.0 + ui.spacing().item_spacing.y;
+                let height = trace_signals::LINE_HEIGHT + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(trace_signals::live_end_offset(total_lines, height));
             }
             if let Some(frame_index) = search_scroll {
                 // Map row -> merged position -> line (child lines shift rows).
-                let height = 25.0 + ui.spacing().item_spacing.y;
+                let height = trace_signals::LINE_HEIGHT + ui.spacing().item_spacing.y;
                 let line = layout.line_of(merged.position_of_frame(frame_index));
                 scroll = scroll.vertical_scroll_offset(line.saturating_sub(2) as f32 * height);
             }
-            let scroll_output = scroll.show_rows(ui, 25.0, total_lines, |ui, visible| {
+            let scroll_output = scroll.show_rows(ui, trace_signals::LINE_HEIGHT, total_lines, |ui, visible| {
                 let lines = layout.visible_lines(merged.len(), visible);
                 let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
                     return;
@@ -1696,9 +1696,7 @@ impl Panels<'_> {
                                 bus.channel,
                                 bus.id.sequence,
                             ));
-                            let builder = egui::UiBuilder::new()
-                                .scope_id(row_id)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center));
+                            let builder = trace_signals::row_builder(ui, row_id);
                             ui.scope_builder(builder, |ui| {
                                 if expandable {
                                     ui.allocate_space(egui::vec2(
@@ -1724,9 +1722,7 @@ impl Panels<'_> {
                         ..view
                     };
                     let row_id = ui.make_persistent_id((event.id.source, row.first_sequence));
-                    let builder = egui::UiBuilder::new()
-                        .scope_id(row_id)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center));
+                    let builder = trace_signals::row_builder(ui, row_id);
                     let background = ui.painter().add(egui::Shape::Noop);
                     let scope = ui.scope_builder(builder, |ui| {
                         let selected = trace.selected.as_ref().is_some_and(|row| {
@@ -1764,7 +1760,7 @@ impl Panels<'_> {
                             };
                             let response = if column == Column::Sequence {
                                 let response = ui.add_sized(
-                                    [width, 25.0],
+                                    [width, trace_signals::LINE_HEIGHT],
                                     egui::Button::selectable(selected, text)
                                         .truncate()
                                         .corner_radius(0)
@@ -1798,7 +1794,7 @@ impl Panels<'_> {
                                 response
                             } else {
                                 ui.add_sized(
-                                    [width, 25.0],
+                                    [width, trace_signals::LINE_HEIGHT],
                                     egui::Label::new(text)
                                         .truncate()
                                         .sense(egui::Sense::CLICK),
