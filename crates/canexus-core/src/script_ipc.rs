@@ -75,6 +75,15 @@ pub struct ScriptCanChannel {
 struct PreparedState {
     status: PreparationStatus,
     active: Option<Arc<Binding>>,
+    activation: Option<Arc<AtomicBool>>,
+}
+
+impl PreparedState {
+    fn released(&self) -> bool {
+        self.activation
+            .as_ref()
+            .is_some_and(|gate| gate.load(Ordering::Acquire))
+    }
 }
 
 /// One gate per worker. No capture service mutex is held while the worker waits.
@@ -127,20 +136,39 @@ impl PreparedControl {
                     diagnostic: String::new(),
                 },
                 active: None,
+                activation: None,
             }),
             changed: Condvar::new(),
         }
     }
 
     fn status(&self) -> Option<PreparationStatus> {
-        self.state.lock().ok().map(|state| state.status.clone())
+        self.state.lock().ok().map(|state| {
+            let mut status = state.status.clone();
+            if status.phase == PreparationPhase::Ready && state.released() {
+                status.phase = PreparationPhase::Active;
+            }
+            status
+        })
     }
 
     fn active(&self) -> Option<Arc<Binding>> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|state| state.active.clone())
+        let state = self.state.lock().ok()?;
+        if state.released() {
+            state.active.clone()
+        } else {
+            None
+        }
+    }
+
+    fn bound(&self) -> Option<Arc<Binding>> {
+        self.state.lock().ok()?.active.clone()
+    }
+
+    fn wake_activation(&self) {
+        // Synchronize with the wait predicate to avoid a lost notification.
+        let _state = self.state.lock();
+        self.changed.notify_all();
     }
 
     fn fail(&self, detail: &str) {
@@ -214,13 +242,16 @@ impl PreparedControl {
                 state.status.preparation_ms =
                     Some(u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX));
                 state.status.phase = PreparationPhase::Ready;
-                let state = self
+                let mut state = self
                     .changed
-                    .wait_while(state, |state| state.status.phase == PreparationPhase::Ready)
+                    .wait_while(state, |state| {
+                        state.status.phase == PreparationPhase::Ready && !state.released()
+                    })
                     .map_err(|_| "unavailable")?;
-                if state.status.phase != PreparationPhase::Active {
+                if state.status.phase != PreparationPhase::Ready || !state.released() {
                     return Err("preparation_cancelled");
                 }
+                state.status.phase = PreparationPhase::Active;
                 Ok(json!({}))
             }
             "prepare_failed" => {
@@ -386,7 +417,7 @@ impl Binding {
             return None;
         }
         if let Some(prepared) = &self.prepared {
-            if let Some(active) = prepared.active() {
+            if let Some(active) = prepared.bound() {
                 return active.scope_end();
             }
             if prepared.expired() {
@@ -428,10 +459,11 @@ impl Binding {
         self.prepared.is_some()
     }
 
-    fn activate_prepared(
+    fn stage_prepared(
         &self,
         revision: PreparationRevision,
         access: ScriptAccess,
+        activation: Arc<AtomicBool>,
     ) -> Result<(), ScriptError> {
         let prepared = self
             .prepared
@@ -490,13 +522,22 @@ impl Binding {
             .state
             .lock()
             .map_err(|_| ScriptError::InvalidPreparation)?;
-        if state.status.phase != PreparationPhase::Ready || self.closed.load(Ordering::Acquire) {
+        if state.status.phase != PreparationPhase::Ready
+            || state.active.is_some()
+            || self.closed.load(Ordering::Acquire)
+            || activation.load(Ordering::Acquire)
+        {
             return Err(ScriptError::InvalidPreparation);
         }
         state.active = Some(active);
-        state.status.phase = PreparationPhase::Active;
-        prepared.changed.notify_all();
+        state.activation = Some(activation);
         Ok(())
+    }
+
+    fn wake_activation(&self) {
+        if let Some(prepared) = &self.prepared {
+            prepared.wake_activation();
+        }
     }
 
     fn dispatch(&self, command: Command) -> Result<Reply, ErrorKind> {
@@ -1386,7 +1427,24 @@ impl Bridge {
         revision: PreparationRevision,
         access: ScriptAccess,
     ) -> Result<(), ScriptError> {
-        self.binding.activate_prepared(revision, access)
+        let activation = Arc::new(AtomicBool::new(false));
+        self.stage_prepared(revision, access, Arc::clone(&activation))?;
+        activation.store(true, Ordering::Release);
+        self.wake_activation();
+        Ok(())
+    }
+
+    pub(super) fn stage_prepared(
+        &self,
+        revision: PreparationRevision,
+        access: ScriptAccess,
+        activation: Arc<AtomicBool>,
+    ) -> Result<(), ScriptError> {
+        self.binding.stage_prepared(revision, access, activation)
+    }
+
+    pub(super) fn wake_activation(&self) {
+        self.binding.wake_activation();
     }
 
     pub(super) fn finished(&self) -> bool {
