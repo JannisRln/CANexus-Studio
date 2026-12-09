@@ -119,13 +119,20 @@ def _wait_timeout(timeout_ms):
     return timeout_ms
 
 
-def wait_can(limit=32, *, channel=None, timeout_ms=1000):
+def _byte_budget(max_bytes, decoded):
+    minimum = 16384 if decoded else 2560
+    if type(max_bytes) is not int or not minimum <= max_bytes <= _MAX_RESPONSE:
+        raise ValueError(f"max_bytes must be {minimum}..{_MAX_RESPONSE}")
+    return max_bytes
+
+
+def wait_can(limit=32, *, channel=None, timeout_ms=1000, max_bytes=_MAX_RESPONSE):
     """Wait for a bounded live CAN batch or deadline, without periodic polling."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
     return _call("wait_can", {
         "limit": limit, "timeout_ms": _wait_timeout(timeout_ms),
-        **_channel_params(channel),
+        "max_bytes": _byte_budget(max_bytes, False), **_channel_params(channel),
     })
 
 
@@ -172,10 +179,12 @@ def poll_signals(limit=4, *, signals=None, channel=None):
     return _call("poll_signals", _signal_page_params(limit, signals, channel))
 
 
-def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000):
+def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000,
+                 max_bytes=_MAX_RESPONSE):
     """Wait for a bounded DBC-decoded batch on the same live cursor."""
     params = _signal_page_params(limit, signals, channel)
     params["timeout_ms"] = _wait_timeout(timeout_ms)
+    params["max_bytes"] = _byte_budget(max_bytes, True)
     return _call("wait_signals", params)
 
 
@@ -199,14 +208,14 @@ class SignalCache:
         self.pending_events = None
         self.last_poll_error = None
 
-    def refresh(self, *, timeout_ms=None):
+    def refresh(self, *, timeout_ms=None, max_bytes=_MAX_RESPONSE):
         """Consume a selected page; optionally block until an event/deadline."""
         try:
             if timeout_ms is None:
                 page = poll_signals(signals=self._keys, channel=self._channel)
             else:
                 page = wait_signals(signals=self._keys, channel=self._channel,
-                                    timeout_ms=timeout_ms)
+                                    timeout_ms=timeout_ms, max_bytes=max_bytes)
         except ScriptApiError as error:
             self.last_poll_error = error.code
             if error.code not in ("unavailable", "rate_limited"):
@@ -258,7 +267,8 @@ class SignalCache:
 
 def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
         on_loss=None, on_signal_loss=None, signals=None, cache=None, channel=None,
-        interval_ms=100, poll_ms=20, batch_size=None, stop=None):
+        interval_ms=100, poll_ms=20, batch_size=None, max_bytes=_MAX_RESPONSE,
+        stop=None):
     """Wait for live batches and dispatch callbacks serially on this thread.
 
     The host wakes the wait on publication, or it returns at a deadline.
@@ -291,6 +301,7 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
         raise ValueError("interval_ms must be 10..3600000")
     if type(poll_ms) is not int or not 10 <= poll_ms <= 1000:
         raise ValueError("poll_ms must be 10..1000")
+    _byte_budget(max_bytes, decoded)
     maximum = 4 if decoded else 32
     if batch_size is None:
         batch_size = maximum
@@ -307,6 +318,8 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             on_timer()
             now = time.monotonic()
             next_timer += (int((now - next_timer) / period) + 1) * period
+            if stop is not None and stop():
+                return
         timeout_ms = poll_ms if stop is not None else 1000
         if on_timer is not None:
             timeout_ms = min(timeout_ms, max(1, int((next_timer - now) * 1000) + 1))
@@ -315,12 +328,13 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             continue
         try:
             if cache is not None:
-                page = cache.refresh(timeout_ms=timeout_ms)
+                page = cache.refresh(timeout_ms=timeout_ms, max_bytes=max_bytes)
             elif decoded:
                 page = wait_signals(batch_size, signals=signals, channel=channel,
-                                    timeout_ms=timeout_ms)
+                                    timeout_ms=timeout_ms, max_bytes=max_bytes)
             else:
-                page = wait_can(batch_size, channel=channel, timeout_ms=timeout_ms)
+                page = wait_can(batch_size, channel=channel, timeout_ms=timeout_ms,
+                                max_bytes=max_bytes)
         except ScriptApiError as error:
             if error.code not in ("unavailable", "rate_limited"):
                 raise

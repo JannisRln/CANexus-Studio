@@ -2138,7 +2138,7 @@ import time
 
 # No live observations: the blocking wait returns at the deadline.
 start = time.monotonic()
-page = canexus.wait_can(timeout_ms=40)
+page = canexus.wait_can(timeout_ms=40, max_bytes=4096)
 assert not page["frames"], page
 assert time.monotonic() - start >= 0.02
 Path("waiting").touch()
@@ -2149,7 +2149,7 @@ def receive(page):
     assert page["frames"][0]["sequence"] == 0
     assert page["frames"][0]["data"] == [42]
     batches.append(page)
-canexus.run(on_batch=receive, batch_size=1, stop=lambda: bool(batches))
+canexus.run(on_batch=receive, batch_size=1, max_bytes=4096, stop=lambda: bool(batches))
 Path("received").touch()
 # The owner can stop capture while the worker is in a live wait.
 Path("stopping").touch()

@@ -38,6 +38,10 @@ pub const IPC_VERSION: u16 = 1;
 pub const MAX_REQUEST_BYTES: usize = 4096;
 /// Maximum response bytes, including the newline.
 pub const MAX_RESPONSE_BYTES: usize = 65536;
+// Conservative encoded bounds include escaping, numeric fields and separators.
+const PAGE_ENVELOPE_BYTES: usize = 1024;
+const RAW_FRAME_JSON_BYTES: usize = 1536;
+const DECODED_FRAME_JSON_BYTES: usize = 15360;
 /// The script API deliberately exposes smaller pages than the core service.
 pub const MAX_SCRIPT_TRACE_ROWS: u32 = 64;
 /// Maximum logical CAN channels per managed worker.
@@ -770,8 +774,10 @@ impl Binding {
                 {
                     return Err("invalid_params");
                 }
+                let max_bytes = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
+                let limit = bounded_wait_limit(params.limit, decode, max_bytes)?;
                 self.receive_can(CanQuery {
-                    limit: params.limit,
+                    limit,
                     decode,
                     selected: params.signals.as_deref(),
                     channel: params.channel.as_deref(),
@@ -1083,8 +1089,22 @@ struct SignalPollParams {
 struct WaitParams {
     limit: u32,
     timeout_ms: u64,
+    max_bytes: Option<usize>,
     channel: Option<String>,
     signals: Option<Vec<SignalSelector>>,
+}
+
+fn bounded_wait_limit(limit: u32, decode: bool, max_bytes: usize) -> Result<u32, &'static str> {
+    let frame_bound = if decode {
+        DECODED_FRAME_JSON_BYTES
+    } else {
+        RAW_FRAME_JSON_BYTES
+    };
+    if max_bytes > MAX_RESPONSE_BYTES || max_bytes < PAGE_ENVELOPE_BYTES + frame_bound {
+        return Err("invalid_byte_budget");
+    }
+    let fits = (max_bytes - PAGE_ENVELOPE_BYTES) / frame_bound;
+    Ok(limit.min(fits as u32))
 }
 
 #[derive(Deserialize, Eq, PartialEq)]
@@ -1153,7 +1173,15 @@ fn serve(mut reader: impl BufRead, mut writer: impl Write, binding: &Binding) ->
             Err(code) => error_reply(request.id, code),
         };
         let mut encoded = serde_json::to_vec(&reply)?;
-        if encoded.len() >= MAX_RESPONSE_BYTES {
+        let response_limit = if matches!(request.method.as_str(), "wait_can" | "wait_signals") {
+            request.params.get("max_bytes").and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| (PAGE_ENVELOPE_BYTES..=MAX_RESPONSE_BYTES).contains(value))
+                .unwrap_or(MAX_RESPONSE_BYTES)
+        } else {
+            MAX_RESPONSE_BYTES
+        };
+        if encoded.len() >= response_limit {
             encoded = serde_json::to_vec(&error_reply(request.id, "response_too_large"))?;
         }
         encoded.push(b'\n');
@@ -1338,5 +1366,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decode_signals(&catalog, &event, None), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn wait_page_byte_budget_is_bounded_before_dequeue() {
+        use crate::can::CanFrameFlags;
+        use crate::event::RawEventId;
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+
+        assert_eq!(bounded_wait_limit(32, false, 4096), Ok(2));
+        assert_eq!(bounded_wait_limit(4, true, 16384), Ok(1));
+        assert_eq!(bounded_wait_limit(32, false, MAX_RESPONSE_BYTES), Ok(32));
+        assert_eq!(bounded_wait_limit(4, true, MAX_RESPONSE_BYTES), Ok(4));
+        assert_eq!(bounded_wait_limit(1, false, 1024), Err("invalid_byte_budget"));
+        assert_eq!(bounded_wait_limit(1, true, MAX_RESPONSE_BYTES + 1), Err("invalid_byte_budget"));
+        let event = Observed {
+            id: RawEventId { source: SourceId::new(u32::MAX), sequence: u64::MAX },
+            channel: ChannelId::new(u32::MAX),
+            timestamp: EventTimestamp::new(
+                u64::MAX,
+                ClockDomainId::new(u32::MAX),
+                TimestampResolution::new(u64::MAX, u64::MAX).unwrap(),
+                TimestampOrigin::Synthetic,
+                TimestampQuality::Discontinuous,
+            ),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::extended(0x1fffffff).unwrap(),
+                CanFrameFlags::FD,
+                15,
+                &[255; 64],
+            )
+            .unwrap(),
+        };
+        let mut frame = can_json(&event);
+        frame["logical_channel"] = json!("\"".repeat(128));
+        let raw_len = serde_json::to_vec(&frame).unwrap().len();
+        assert!(raw_len < RAW_FRAME_JSON_BYTES, "{raw_len}");
+        frame["signals"] = json!(vec!["x".repeat(MAX_SIGNAL_BYTES - 2); MAX_SIGNALS_PER_FRAME]);
+        frame["signals_omitted"] = json!(512);
+        let decoded_len = serde_json::to_vec(&frame).unwrap().len();
+        assert!(decoded_len < DECODED_FRAME_JSON_BYTES, "{decoded_len}");
     }
 }
