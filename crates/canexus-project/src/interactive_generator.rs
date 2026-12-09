@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance};
 
-pub const WIDGET_KIND: &str = "builtin.interactive_generator";
+pub const WIDGET_KIND: &str = "builtin.send";
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_BYTES: usize = 16_384;
 pub const MAX_MESSAGES: usize = 64;
@@ -239,6 +239,11 @@ impl GeneratorConfig {
         if widget.kind != WIDGET_KIND || widget.configuration_version != CONFIG_VERSION {
             return Err("unsupported generator widget kind or version".into());
         }
+        if widget.configuration.is_empty() {
+            // Existing Send widgets have no provider payload. Opening one is
+            // passive and must not rewrite the page merely to add defaults.
+            return Ok(Self::default());
+        }
         Self::decode(&widget.configuration)
     }
 
@@ -251,7 +256,11 @@ impl GeneratorConfig {
             return Ok(false);
         }
         let text = self.encode()?;
-        widget.configuration = patch_payload(&widget.configuration, &text)?;
+        widget.configuration = if widget.configuration.is_empty() {
+            text
+        } else {
+            patch_payload(&widget.configuration, &text)?
+        };
         Ok(true)
     }
 

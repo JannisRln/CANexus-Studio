@@ -170,9 +170,14 @@ fn invalid_schema_paths_runtime_fields_and_payloads_are_refused() {
     let config = config();
     let text = config.encode().unwrap();
     assert!(GeneratorConfig::decode("not TOML").is_err());
-    assert!(GeneratorConfig::decode(&text.replace("schema_version = 1", "schema_version = 2")).is_err());
+    assert!(
+        GeneratorConfig::decode(&text.replace("schema_version = 1", "schema_version = 2"))
+            .is_err()
+    );
     assert!(GeneratorConfig::decode(&format!("active_transmission = true\n{text}")).is_err());
-    assert!(GeneratorConfig::decode(&format!("session_authorization = true\n{text}")).is_err());
+    assert!(
+        GeneratorConfig::decode(&format!("session_authorization = true\n{text}")).is_err()
+    );
     for path in ["/tmp/a.dbc", "C:/a.dbc", "../a.dbc", "\\\\host\\a.dbc"] {
         let mut bad = config.clone();
         bad.messages[0].dbc.as_mut().unwrap().path = path.into();
@@ -188,6 +193,14 @@ fn invalid_schema_paths_runtime_fields_and_payloads_are_refused() {
     bad.messages[0].period_ms = 0;
     assert!(bad.encode().is_err());
     let mut widget = config.new_widget("Generator".into()).unwrap();
+    widget.configuration.clear();
+    assert_eq!(
+        GeneratorConfig::from_widget(&widget).unwrap(),
+        GeneratorConfig::default()
+    );
+    assert!(!GeneratorConfig::default().update_widget(&mut widget).unwrap());
+    assert!(widget.configuration.is_empty());
+    assert!(config.update_widget(&mut widget).unwrap());
     widget.configuration_version = 99;
     let original = widget.clone();
     assert!(config.update_widget(&mut widget).is_err());
