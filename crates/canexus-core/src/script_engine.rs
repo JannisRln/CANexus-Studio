@@ -432,10 +432,10 @@ impl ScriptEngine {
             return Err(ScriptError::InvalidInterpreter);
         }
         let root = project.project_dir().canonicalize()?;
-        let path = project
+        let source_path = project
             .resolve_literal(script)
-            .map_err(ScriptError::ProjectPath)?
-            .canonicalize()?;
+            .map_err(ScriptError::ProjectPath)?;
+        let path = source_path.canonicalize()?;
         if !path.starts_with(&root) || !path.is_file() {
             return Err(ScriptError::InvalidScript);
         }
@@ -456,7 +456,7 @@ impl ScriptEngine {
                 }
                 let digest = preparation::source_digest(&path)?;
                 prepared = Some(crate::script_ipc::PreparedControl::new(
-                    path.clone(), digest, launch.revision, launch.timeout, launch.warmup,
+                    source_path, path.clone(), digest, launch.revision, launch.timeout, launch.warmup,
                 ));
                 (Some(launch.access), None)
             }
@@ -518,7 +518,7 @@ impl ScriptEngine {
             command.args(["-I", "-c", bootstrap]);
             command.stdin(Stdio::piped());
         } else {
-            command.args(["-c", include_str!("script_engine/plain_worker.py")]);
+            command.args(["-I", "-c", include_str!("script_engine/plain_worker.py")]);
             command.stdin(Stdio::null());
         }
         command.arg(path);
@@ -1790,5 +1790,223 @@ def test_unselected():
             engine.stop_reason(3).unwrap(),
             Some(ScriptStopReason::LeaseExpired)
         );
+    }
+
+    fn prepare_fixture(
+        service: &Arc<Mutex<crate::app_service::AppService>>,
+        project: crate::app_service::ProjectHandle,
+        warmup: bool,
+    ) -> PrepareLaunch {
+        PrepareLaunch {
+            access: test_access(service, project),
+            revision: PreparationRevision {
+                configuration: 7,
+                environment: 3,
+            },
+            timeout: Duration::from_secs(10),
+            warmup,
+        }
+    }
+
+    fn wait_preparation(engine: &mut ScriptEngine, id: u64) -> PreparationStatus {
+        wait_until(|| {
+            engine.poll(id).unwrap();
+            engine.preparation_status(id).unwrap().unwrap().phase
+                != preparation::PreparationPhase::Preparing
+        });
+        engine.preparation_status(id).unwrap().unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn prepared_worker_initializes_before_capture_and_activates_existing_process() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::event::ChannelId;
+        use crate::script_ipc::ScriptCanChannel;
+        use crate::session::provider::ProviderId;
+        use crate::SourceId;
+        use preparation::PreparationPhase;
+
+        let fixture = Fixture::new();
+        fixture.write("local.py", "VALUE = 42\n");
+        fixture.write(
+            "prepare.py",
+            r#"import canexus
+from canexus import measurement
+from pathlib import Path
+from local import VALUE
+import os
+
+assert VALUE == 42
+Path("initialized").write_text(str(os.getpid()))
+@measurement.on_prepare
+def prepare():
+    try:
+        canexus.channels()
+    except canexus.ScriptApiError as error:
+        assert error.code == "not_activated", error.code
+    else:
+        raise AssertionError("live access during prepare")
+    Path("prepared").touch()
+
+@measurement.on_warmup
+def warm():
+    Path("warm").touch()
+
+@measurement.on_start
+def start():
+    assert [row["name"] for row in canexus.channels()] == ["powertrain"]
+    assert Path("initialized").read_text() == str(os.getpid())
+    Path("activated").touch()
+"#,
+        );
+        let service = service();
+        let source = SourceId::new(1);
+        let project = service.lock().unwrap().open_project(&[source]).unwrap();
+        let mut engine = ScriptEngine::default();
+        let launch = prepare_fixture(&service, project, true);
+        let revision = launch.revision;
+        let expiry = launch.access.expires_at;
+        let pid = engine
+            .prepare(
+                1,
+                &fixture.project(),
+                "prepare.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                launch,
+            )
+            .unwrap();
+        let status = wait_preparation(&mut engine, 1);
+        assert_eq!(status.phase, PreparationPhase::Ready, "{status:?}");
+        assert_eq!(status.runtime.unwrap().implementation, "cpython");
+        assert!(status.preparation_ms.is_some());
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("initialized")).unwrap(),
+            pid.to_string()
+        );
+        assert!(fixture.0.join("prepared").exists());
+        assert!(fixture.0.join("warm").exists());
+        assert!(!fixture.0.join("activated").exists());
+        assert!(!fixture.0.join("__pycache__").exists());
+
+        let session = {
+            let mut host = service.lock().unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual session");
+            };
+            session
+        };
+        let mut access = test_access(&service, project);
+        access.expires_at = expiry;
+        access.session = Some(session);
+        access.can_channels.push(ScriptCanChannel {
+            name: "powertrain".into(),
+            source,
+            channel: ChannelId::new(1),
+            dbc: None,
+        });
+        engine.activate_prepared(1, revision, access).unwrap();
+        finished(&mut engine, 1);
+        assert_eq!(
+            engine.poll(1).unwrap(),
+            ScriptState::Exited {
+                success: true,
+                code: Some(0)
+            }
+        );
+        assert!(fixture.0.join("activated").exists());
+        assert_eq!(engine.preparation_status(1).unwrap().unwrap().phase, PreparationPhase::Stopped);
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn preparation_failures_are_reported_and_ready_workers_cancel_without_start() {
+        use crate::SourceId;
+        use preparation::PreparationPhase;
+
+        let fixture = Fixture::new();
+        fixture.write("syntax.py", "def broken(:\n");
+        fixture.write("dependency.py", "import canexus_missing_fixture_dependency\n");
+        fixture.write(
+            "ready.py",
+            r#"from canexus import measurement
+from pathlib import Path
+@measurement.on_warmup
+def warm():
+    Path("warm").touch()
+@measurement.on_start
+def start():
+    Path("activated").touch()
+"#,
+        );
+        let service = service();
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
+        let mut engine = ScriptEngine::default();
+        let interpreter = python();
+        assert!(matches!(
+            engine.prepare(
+                9,
+                &fixture.project(),
+                "ready.py",
+                &interpreter,
+                LaunchApproval::Denied,
+                prepare_fixture(&service, project, false),
+            ),
+            Err(ScriptError::NotApproved)
+        ));
+        for (id, name, expected) in [(1, "syntax.py", "SyntaxError"), (2, "dependency.py", "ModuleNotFoundError")] {
+            engine
+                .prepare(
+                    id,
+                    &fixture.project(),
+                    name,
+                    &interpreter,
+                    LaunchApproval::TrustedScript,
+                    prepare_fixture(&service, project, false),
+                )
+                .unwrap();
+            finished(&mut engine, id);
+            let status = engine.preparation_status(id).unwrap().unwrap();
+            assert_eq!(status.phase, PreparationPhase::Failed);
+            assert!(status.diagnostic.contains(expected), "{status:?}");
+            assert!(status.diagnostic.contains(name), "{status:?}");
+        }
+        engine
+            .prepare(
+                3,
+                &fixture.project(),
+                "ready.py",
+                &interpreter,
+                LaunchApproval::TrustedScript,
+                prepare_fixture(&service, project, false),
+            )
+            .unwrap();
+        assert_eq!(wait_preparation(&mut engine, 3).phase, PreparationPhase::Ready);
+        assert_eq!(engine.stop(3).unwrap(), ScriptState::Cancelled);
+        assert!(!fixture.0.join("warm").exists());
+        assert!(!fixture.0.join("activated").exists());
     }
 }

@@ -69,6 +69,7 @@ struct PreparedState {
 
 /// One gate per worker. No capture service mutex is held while the worker waits.
 pub(super) struct PreparedControl {
+    source_path: PathBuf,
     path: PathBuf,
     revision: PreparationRevision,
     timeout: Duration,
@@ -93,6 +94,7 @@ struct PreparedFailure {
 
 impl PreparedControl {
     pub(super) fn new(
+        source_path: PathBuf,
         path: PathBuf,
         digest: String,
         revision: PreparationRevision,
@@ -100,6 +102,7 @@ impl PreparedControl {
         warmup: bool,
     ) -> Self {
         Self {
+            source_path,
             path,
             revision,
             timeout,
@@ -433,7 +436,12 @@ impl Binding {
         }
         // Never start an old compiled revision. Hash again on the control
         // worker, not on the measurement/capture path.
-        let current = source_digest(&prepared.path);
+        let current = prepared.source_path.canonicalize().and_then(|path| {
+            if path != prepared.path {
+                return Err(io::Error::other("script target changed"));
+            }
+            source_digest(&path)
+        });
         if !current.is_ok_and(|digest| digest == status.source_sha256) {
             prepared.fail("script source changed or became unreadable");
             return Err(ScriptError::InvalidPreparation);
