@@ -1,5 +1,5 @@
 //! Passive CANopen view of the existing hardware capture stream.
-//! No adapter, TX command, independent capture session or per-frame history.
+//! No adapter, TX command or independent capture session.
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
@@ -13,13 +13,15 @@ use canexus_plugin_canopen::{
         pdo::{Decoded, Mapping},
         sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence,
     },
-    monitor::{default_pdo, transfer, LatestError, PdoActivity},
+    monitor::{default_pdo, history, transfer, LatestError, PdoActivity},
 };
 use eframe::egui;
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
+
+mod diagnostic_history;
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CHANNELS: usize = canexus_core::app_service::MAX_PHYSICAL_ENDPOINTS;
@@ -73,6 +75,7 @@ struct ChannelSnapshot {
     channel: ChannelId,
     label: String,
     rows: Vec<Row>,
+    history: history::Snapshot,
     overflow_reports: u64,
     rejected_frames: u64,
     malformed: u64,
@@ -161,6 +164,7 @@ struct ChannelState {
     channel: ChannelId,
     label: String,
     monitor: NetworkMonitor,
+    history: history::History,
     sdo: [[u64; 2]; 127],
     sdo_last: [Option<SdoObservation>; 127],
     transfers: Vec<transfer::Tracker>,
@@ -206,6 +210,7 @@ impl<'a> Collector<'a> {
                 channel,
                 label,
                 monitor: NetworkMonitor::new(source, channel),
+                history: history::History::new(source, channel),
                 sdo: [[0; 2]; 127],
                 sdo_last: [None; 127],
                 transfers: (1..=127)
@@ -259,6 +264,7 @@ impl<'a> Collector<'a> {
             else {
                 continue;
             };
+            channel.history.observe(event, now);
             if event.timestamp.quality == TimestampQuality::Discontinuous {
                 channel.malformed = channel.malformed.saturating_add(1);
             }
@@ -357,10 +363,10 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn publish(&self, finished: bool) {
+    fn publish(&mut self, finished: bool) {
         let channels: Vec<_> = self
             .channels
-            .iter()
+            .iter_mut()
             .map(|channel| {
                 let rows = (1..=127)
                     .filter_map(|raw| {
@@ -394,6 +400,7 @@ impl<'a> Collector<'a> {
                     channel: channel.channel,
                     label: channel.label.clone(),
                     rows,
+                    history: channel.history.snapshot(),
                     overflow_reports: channel.overflow_reports,
                     rejected_frames: channel.rejected_frames,
                     malformed: channel.malformed,
@@ -523,6 +530,9 @@ pub(crate) fn show_selectable(
         ui.add(egui::DragValue::new(timeout_ms).range(100..=10_000))
             .labelled_by(label.id);
     });
+    if diagnostic_history::show_tabs(ui, snapshot) {
+        return;
+    }
     let timeout = Duration::from_millis(u64::from(*timeout_ms));
     // Scope transient filter state to the actual widget's UI identity.
     let filter_id = ui.make_persistent_id("canopen-monitor-filters");
@@ -661,6 +671,34 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    #[test]
+    fn diagnostic_history_survives_stop_and_loss_without_inventing_nodes() {
+        let output = Mutex::new(Snapshot::default());
+        {
+            let mut collector =
+                Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+            let mut local = event(0, 0, 0x83, &[0; 8]);
+            local.direction = EventDirection::Tx;
+            collector.observe(&[local, event(0, 1, 0x583, &[1])], ms(0));
+            collector.tick(ms(0), 0);
+            let before = output.lock().unwrap().clone();
+            assert!(before.channels[0].rows.is_empty());
+            assert_eq!(before.channels[0].history.emergency[0].event, local);
+            assert!(before.channels[0].history.sdo[0].is_error());
+            collector.tick(ms(100), 2);
+            let after = output.lock().unwrap().clone();
+            assert_eq!(after.capture_loss, 2);
+            assert!(Arc::ptr_eq(
+                &before.channels[0].history.emergency,
+                &after.channels[0].history.emergency
+            ));
+        }
+        let stopped = output.lock().unwrap();
+        assert!(stopped.finished);
+        assert_eq!(stopped.channels[0].history.sdo.len(), 1);
+        assert_eq!(stopped.channels[0].history.sdo_evicted, 0);
     }
 
     #[test]

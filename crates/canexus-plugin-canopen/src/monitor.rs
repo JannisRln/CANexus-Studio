@@ -7,6 +7,9 @@ use canexus_core::{
 };
 use std::time::Duration;
 
+/// Bounded diagnostic frame history.
+pub mod history;
+
 /// Passive SDO correlation and bounded payload preview.
 pub mod transfer;
 
