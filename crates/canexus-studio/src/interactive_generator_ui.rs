@@ -8,6 +8,7 @@ use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
 use eframe::egui;
 
 const MAX_ROWS: usize = 64; // Agent 4 portable configuration limit.
+const MAX_GROUP_START: usize = 32; // Agent 1 atomic admission limit.
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024; // Agent 4 native codec limit.
 const HEIGHT: f32 = 24.0;
 const CELL_GAP: f32 = 2.0;
@@ -154,14 +155,32 @@ pub struct Status {
     pub active: bool,
     pub pending: bool,
     pub requested: u64,
-    pub confirmed: u64,
+    pub host_accepted: u64,
+    pub hardware_confirmed: u64,
+    pub synthetic_confirmed: u64,
+    pub other_confirmed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub missed_slots: u64,
+    pub evidence_incomplete: bool,
     pub effective_payload: Option<String>,
     pub requested_revision: Option<u64>,
     pub effective_revision: Option<u64>,
     pub timestamp_quality: Option<String>,
     pub error: Option<String>,
-    pub timing_deviation_us: Option<i64>,
+    /// Host scheduler lateness; never presented as measured bus jitter.
+    pub last_lateness_us: Option<u64>,
+    pub max_lateness_us: u64,
+    pub max_request_jitter_us: u64,
     pub label: String,
+}
+
+impl Status {
+    fn confirmed(&self) -> u64 {
+        self.hardware_confirmed
+            .saturating_add(self.synthetic_confirmed)
+            .saturating_add(self.other_confirmed)
+    }
 }
 
 /// One message in the current authoritative view snapshot.
@@ -279,7 +298,8 @@ fn ordered(rows: &[Message], sort: Sort, descending: bool) -> Vec<usize> {
 }
 
 fn startable(row: &Message, channels: &[Channel]) -> bool {
-    !row.status.active
+    row.draft.enabled
+        && !row.status.active
         && !row.status.pending
         && row.problem.is_none()
         && row.draft.mode != Mode::Waveform
@@ -399,7 +419,9 @@ fn status_text(row: &Message, channels: &[Channel]) -> String {
 fn status_detail(row: &Message, channels: &[Channel]) -> String {
     let mut lines = vec![
         status_text(row, channels),
-        format!("Confirmed: {} / requested: {}", row.status.confirmed, row.status.requested),
+        format!("Confirmed: {} / requested: {}", row.status.confirmed(), row.status.requested),
+        format!("Host accepted: {}; hardware confirmed: {}; synthetic confirmed: {}; other confirmed: {}", row.status.host_accepted, row.status.hardware_confirmed, row.status.synthetic_confirmed, row.status.other_confirmed),
+        format!("Failed: {}; cancelled: {}; missed slots: {}", row.status.failed, row.status.cancelled, row.status.missed_slots),
         format!("Timestamp: {}", row.status.timestamp_quality.as_deref().unwrap_or("unknown")),
     ];
     if let Err(error) = row.draft.validate() {
@@ -414,8 +436,12 @@ fn status_detail(row: &Message, channels: &[Channel]) -> String {
     if !channels.iter().any(|c| c.key == row.draft.channel && c.ready) {
         lines.push("Logical channel is not TX-ready".into());
     }
-    if let Some(delta) = row.status.timing_deviation_us {
-        lines.push(format!("Timing deviation: {delta:+} µs"));
+    if let Some(delta) = row.status.last_lateness_us {
+        lines.push(format!("Host scheduler lateness: {delta} µs"));
+    }
+    lines.push(format!("Maximum host lateness: {} µs; request jitter: {} µs", row.status.max_lateness_us, row.status.max_request_jitter_us));
+    if row.status.evidence_incomplete {
+        lines.push("TX event evidence incomplete; counters may undercount".into());
     }
     if let Some(payload) = &row.status.effective_payload {
         lines.push(format!("Effective payload: {payload}"));
@@ -540,6 +566,7 @@ impl GeneratorUi {
         let enabled: Vec<_> = selected.iter().filter(|row| row.draft.enabled).collect();
         let capacity = MAX_ROWS.saturating_sub(view.rows.len());
         let can_start = !enabled.is_empty()
+            && enabled.len() <= MAX_GROUP_START
             && enabled.iter().all(|row| startable(row, view.channels));
         let can_delete = !selected.is_empty() && selected.iter().all(|row| removable(row));
         let can_duplicate = !selected.is_empty() && selected.len() <= capacity;
@@ -575,6 +602,7 @@ impl GeneratorUi {
             });
             if ui
                 .add_enabled(can_start, egui::Button::new("Start selected"))
+                .on_disabled_hover_text("Select up to 32 enabled, valid, idle and TX-ready messages")
                 .clicked()
             {
                 actions.push(Action::Start(
@@ -863,9 +891,12 @@ impl GeneratorUi {
                     {
                         label.push_str(" · draft");
                     }
-                    label.push_str(&format!(" · {}/{}", row.status.confirmed, row.status.requested));
-                    if let Some(delta) = row.status.timing_deviation_us {
-                        label.push_str(&format!(" · {delta:+} µs"));
+                    label.push_str(&format!(" · {}/{}", row.status.confirmed(), row.status.requested));
+                    if row.status.evidence_incomplete {
+                        label.push_str(" · incomplete");
+                    }
+                    if let Some(delta) = row.status.last_lateness_us {
+                        label.push_str(&format!(" · {delta} µs late"));
                     }
                     let detail = status_detail(row, view.channels);
                     let color = if row.problem.is_some() || row.status.error.is_some() || draft.validate().is_err() {
@@ -881,7 +912,7 @@ impl GeneratorUi {
                 cell(ui, "group", GROUP, |ui| group_picker(ui, &mut draft.group, view.groups));
                 cell(ui, "use", USE, |ui| {
                     ui.checkbox(&mut draft.enabled, "Use")
-                        .on_hover_text("Include in selected/group starts");
+                        .on_hover_text("Enable explicit TX starts; disabling withdraws active/pending work");
                 });
                 cell(ui, "channel", CHANNEL, |ui| {
                     ui.add_enabled_ui(idle, |ui| {
@@ -1132,9 +1163,9 @@ mod tests {
             assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
             let controls = state.test_controls.clone();
             assert!(controls.contains_key(&("frame".into(), "start")));
-            rows[0].status.confirmed = 100_000;
+            rows[0].status.hardware_confirmed = 100_000;
             rows[0].status.requested = 100_001;
-            rows[0].status.timing_deviation_us = Some(999);
+            rows[0].status.last_lateness_us = Some(999);
             rows[0].status.error = Some("Long driver error message".repeat(12));
             rows[0].draft.brs = true;
             rows[0].draft.dlc = 255;
@@ -1184,6 +1215,9 @@ mod tests {
     fn readiness_and_pending_state_gate_start_but_allow_stop() {
         let (mut rows, mut channels) = fixture();
         assert!(startable(&rows[0], &channels));
+        rows[0].draft.enabled = false;
+        assert!(!startable(&rows[0], &channels));
+        rows[0].draft.enabled = true;
         channels[0].ready = false;
         assert!(!startable(&rows[0], &channels));
         channels[0].ready = true;
@@ -1197,6 +1231,18 @@ mod tests {
         rows[0].status.active = true;
         assert!(!startable(&rows[0], &channels));
         assert!(!removable(&rows[0]));
+    }
+
+    #[test]
+    fn host_acceptance_never_counts_as_confirmation() {
+        let status = Status {
+            host_accepted: 100,
+            hardware_confirmed: 4,
+            synthetic_confirmed: 6,
+            other_confirmed: 1,
+            ..Status::default()
+        };
+        assert_eq!(status.confirmed(), 11);
     }
 
     #[test]
