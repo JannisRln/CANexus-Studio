@@ -21,7 +21,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use test_runner::{TestLimits, TestPhase, TestReport, TestRun, TestSelection};
 
 /// Maximum number of retained sessions, including finished sessions.
@@ -45,6 +45,37 @@ pub enum ScriptState {
     Exited { success: bool, code: Option<i32> },
     Cancelled,
     TimedOut,
+}
+
+/// Observed natural process termination; a nonzero exit is not necessarily a crash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerExit {
+    Success,
+    ExitCode(i32),
+    UnixSignal(i32),
+    WindowsExceptionLike(u32),
+    Unknown,
+}
+
+fn classify_exit(status: ExitStatus) -> WorkerExit {
+    if status.success() {
+        return WorkerExit::Success;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return WorkerExit::UnixSignal(signal);
+        }
+    }
+    if let Some(code) = status.code() {
+        #[cfg(windows)]
+        if (code as u32 & 0xC000_0000) == 0xC000_0000 {
+            return WorkerExit::WindowsExceptionLike(code as u32);
+        }
+        return WorkerExit::ExitCode(code);
+    }
+    WorkerExit::Unknown
 }
 
 /// Why a managed worker was cancelled by its owner or lifecycle fence.
@@ -175,6 +206,8 @@ struct ScriptWorker {
     bridge: Option<Bridge>,
     tests: Option<Arc<Mutex<TestRun>>>,
     stop_reason: Option<ScriptStopReason>,
+    natural_exit: Option<WorkerExit>,
+    compile_deadline: Option<Instant>,
 }
 
 fn exited(status: ExitStatus) -> ScriptState {
@@ -189,7 +222,13 @@ impl ScriptWorker {
         if self.state == ScriptState::Running {
             if let Some(status) = self.child.try_wait()? {
                 self.state = exited(status);
+                self.natural_exit = Some(classify_exit(status));
                 self.test_exit(status.success());
+            } else if self
+                .compile_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return self.terminate(ScriptState::TimedOut, None);
             } else if self
                 .tests
                 .as_ref()
@@ -224,6 +263,7 @@ impl ScriptWorker {
         if let Err(error) = self.child.kill() {
             if let Some(status) = self.child.try_wait()? {
                 self.state = exited(status);
+                self.natural_exit = Some(classify_exit(status));
                 self.test_exit(status.success());
             } else {
                 return Err(error);
@@ -276,6 +316,7 @@ impl Drop for ScriptWorker {
 }
 
 enum LaunchMode {
+    CompileOnly(Duration),
     Plain,
     Managed(ScriptAccess),
     Tests(TestLaunch),
@@ -320,6 +361,30 @@ impl ScriptEngine {
             interpreter,
             approval,
             LaunchMode::Plain,
+        )
+    }
+
+    /// Compiles a bounded project source without importing or executing it.
+    ///
+    /// The interpreter must be selected by the trusted host. Site initialization
+    /// is disabled for this operation. Poll on the control worker to enforce the
+    /// deadline; read the bounded JSON diagnostic from stdout after completion.
+    /// No script-execution approval, service binding or on-disk artifact is used.
+    pub fn start_compile(
+        &mut self,
+        id: u64,
+        project: &ProjectPathContext,
+        script: &str,
+        interpreter: &Path,
+        timeout: Duration,
+    ) -> Result<u32, ScriptError> {
+        self.start_inner(
+            id,
+            project,
+            script,
+            interpreter,
+            LaunchApproval::Denied,
+            LaunchMode::CompileOnly(timeout),
         )
     }
 
@@ -425,7 +490,8 @@ impl ScriptEngine {
         approval: LaunchApproval,
         mode: LaunchMode,
     ) -> Result<u32, ScriptError> {
-        if approval != LaunchApproval::TrustedScript {
+        if approval != LaunchApproval::TrustedScript && !matches!(&mode, LaunchMode::CompileOnly(_))
+        {
             return Err(ScriptError::NotApproved);
         }
         if self.sessions.contains_key(&id) {
@@ -447,7 +513,18 @@ impl ScriptEngine {
         }
 
         let mut prepared = None;
+        let mut compile_only = None;
         let (access, tests) = match mode {
+            LaunchMode::CompileOnly(timeout) => {
+                if timeout.is_zero() || timeout > Duration::from_secs(300) {
+                    return Err(ScriptError::InvalidPreparation);
+                }
+                compile_only = Some((
+                    preparation::source_digest(&path)?,
+                    Instant::now() + timeout,
+                ));
+                (None, None)
+            }
             LaunchMode::Plain => (None, None),
             LaunchMode::Managed(access) => (Some(access), None),
             LaunchMode::Prepared(launch) => {
@@ -510,7 +587,15 @@ impl ScriptEngine {
         let is_prepared = binding.as_ref().is_some_and(Binding::is_prepared);
         let mut command = Command::new(interpreter);
         command.args(["-E", "-B", "-u"]);
-        if binding.is_some() {
+        if compile_only.is_some() {
+            command.args([
+                "-I",
+                "-S",
+                "-c",
+                include_str!("script_engine/compile_worker.py"),
+            ]);
+            command.stdin(Stdio::null());
+        } else if binding.is_some() {
             let bootstrap = if tests.is_some() {
                 concat!(
                     include_str!("script_engine/worker.py"),
@@ -533,7 +618,9 @@ impl ScriptEngine {
             command.stdin(Stdio::null());
         }
         command.arg(path);
-        if tests.is_some() {
+        if let Some((digest, _)) = &compile_only {
+            command.arg(digest);
+        } else if tests.is_some() {
             command.arg("--canexus-tests");
         } else if is_prepared {
             command.arg("--canexus-prepare");
@@ -584,6 +671,8 @@ impl ScriptEngine {
                 bridge,
                 tests,
                 stop_reason: None,
+                natural_exit: None,
+                compile_deadline: compile_only.map(|(_, deadline)| deadline),
             },
         );
         Ok(pid)
@@ -606,6 +695,16 @@ impl ScriptEngine {
             .iter_mut()
             .map(|(&id, worker)| (id, worker.poll().map_err(ScriptError::from)))
             .collect()
+    }
+
+    /// Returns the observed natural termination, including OS-specific details.
+    /// Explicit cancellation and supervisor timeouts do not masquerade as crashes.
+    pub fn natural_exit(&self, id: u64) -> Result<Option<WorkerExit>, ScriptError> {
+        Ok(self
+            .sessions
+            .get(&id)
+            .ok_or(ScriptError::UnknownSession)?
+            .natural_exit)
     }
 
     /// Returns the reason for a cancelled session (None for natural exit/timeouts).
@@ -785,6 +884,81 @@ mod tests {
             Err(ScriptError::NotApproved)
         ));
         assert!(matches!(engine.poll(1), Err(ScriptError::UnknownSession)));
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn compile_only_is_inert_and_reports_original_syntax_location() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "valid.py",
+            "from pathlib import Path\nPath('sentinel').touch()\nimport missing_fixture_package\n",
+        );
+        fixture.write("broken.py", "# first line\ndef broken(:\n");
+        fixture.write("sitecustomize.py", "raise RuntimeError('must not import')\n");
+        let interpreter = python();
+        let mut engine = ScriptEngine::default();
+        for (id, name, success) in [(1, "valid.py", true), (2, "broken.py", false)] {
+            engine
+                .start_compile(
+                    id,
+                    &fixture.project(),
+                    name,
+                    &interpreter,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            finished(&mut engine, id);
+            assert_eq!(
+                engine.natural_exit(id).unwrap(),
+                Some(if success {
+                    WorkerExit::Success
+                } else {
+                    WorkerExit::ExitCode(1)
+                })
+            );
+            let mut output = Vec::new();
+            while let Some(chunk) = engine.read_output(id, OutputStream::Stdout).unwrap() {
+                output.extend(chunk);
+            }
+            let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(report["ok"], success);
+            assert!(report["source"].as_str().unwrap().ends_with(name));
+            if !success {
+                assert_eq!(report["line"], 2);
+                assert_eq!(report["kind"], "SyntaxError");
+            }
+            engine.remove(id).unwrap();
+        }
+        assert!(!fixture.0.join("sentinel").exists());
+        assert!(!fixture.0.join("__pycache__").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn natural_signal_exit_is_distinct_from_supervisor_cancellation() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "signal.py",
+            "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+        );
+        let mut engine = ScriptEngine::default();
+        engine
+            .start(
+                1,
+                &fixture.project(),
+                "signal.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+            )
+            .unwrap();
+        finished(&mut engine, 1);
+        assert_eq!(
+            engine.natural_exit(1).unwrap(),
+            Some(WorkerExit::UnixSignal(9))
+        );
+        engine.remove(1).unwrap();
     }
 
     #[test]
@@ -2031,6 +2205,40 @@ def start():
         assert_eq!(engine.stop(3).unwrap(), ScriptState::Cancelled);
         assert!(!fixture.0.join("warm").exists());
         assert!(!fixture.0.join("activated").exists());
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn source_change_during_preparation_never_reaches_ready() {
+        use crate::SourceId;
+        use preparation::PreparationPhase;
+
+        let fixture = Fixture::new();
+        fixture.write(
+            "changed.py",
+            "from pathlib import Path\nfrom canexus import measurement\n@measurement.on_prepare\ndef prepare():\n    Path(__file__).write_text('# replaced')\n",
+        );
+        let service = service();
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
+        let mut engine = ScriptEngine::default();
+        engine
+            .prepare(
+                1,
+                &fixture.project(),
+                "changed.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                prepare_fixture(&service, project, false),
+            )
+            .unwrap();
+        finished(&mut engine, 1);
+        let status = engine.preparation_status(1).unwrap().unwrap();
+        assert_eq!(status.phase, PreparationPhase::Failed);
+        assert!(status.diagnostic.contains("source changed"), "{status:?}");
     }
 
     #[test]

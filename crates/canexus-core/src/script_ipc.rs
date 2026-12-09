@@ -195,9 +195,22 @@ impl PreparedControl {
             "prepare_ready" => {
                 let ready: PreparedReady =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                // Recheck the resolved path and bytes after user initialization,
+                // outside the state mutex. Activation independently checks again.
+                let current = self.source_path.canonicalize().and_then(|path| {
+                    if path != self.path {
+                        return Err(io::Error::other("script target changed"));
+                    }
+                    source_digest(&path)
+                });
                 let mut state = self.state.lock().map_err(|_| "unavailable")?;
                 if state.status.phase != PreparationPhase::Preparing {
                     return Err("invalid_preparation_state");
+                }
+                if !current.is_ok_and(|digest| digest == state.status.source_sha256) {
+                    state.status.phase = PreparationPhase::Failed;
+                    state.status.diagnostic = "script source changed during preparation".into();
+                    return Err("invalid_preparation_identity");
                 }
                 if !ready.runtime.valid() || ready.source_sha256 != state.status.source_sha256 {
                     state.status.phase = PreparationPhase::Failed;
