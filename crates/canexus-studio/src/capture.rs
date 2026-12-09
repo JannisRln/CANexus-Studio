@@ -3601,6 +3601,62 @@ mod tests {
     }
 
     #[test]
+    fn interactive_worker_requires_current_measurement_readiness() {
+        use canexus_core::transmit::{
+            interactive::{
+                GeneratorId, InteractiveAction, InteractiveError, InteractiveRequest, MessageId,
+                MessageKey, MessagePlan, StartMessage,
+            },
+            TxJobSpec,
+        };
+
+        let mut harness = Harness::start();
+        harness.wait_for("interactive readiness", |h| {
+            let status = h.tx.status();
+            status.armed && status.interactive.is_some()
+        });
+        let generation = harness.tx.status().interactive.unwrap().generation;
+        let key = MessageKey {
+            generator: GeneratorId(1),
+            message: MessageId(1),
+        };
+        let request = |serial| {
+            TxCommand::Interactive(Box::new(InteractiveRequest {
+                generation,
+                serial,
+                action: InteractiveAction::Start(StartMessage {
+                    key,
+                    group: None,
+                    enabled: true,
+                    plan: MessagePlan::Scheduled(TxJobSpec::OneShot {
+                        channel: ChannelId::new(1),
+                        frame: CanFrame::new(
+                            CanId::standard(TEST_ID).unwrap(),
+                            CanFrameFlags::CLASSIC,
+                            3,
+                            &[1, 2, 3],
+                        )
+                        .unwrap(),
+                    }),
+                }),
+            }))
+        };
+
+        harness.tx.send(request(1)).unwrap();
+        harness.wait_for("interactive TX", |h| !h.test_frames().is_empty());
+        harness.tx.request_disarm();
+        harness.wait_for("disarmed", |h| !h.tx.status().armed);
+        harness.tx.send(request(2)).unwrap();
+        harness.wait_for("interactive refusal", |h| {
+            matches!(
+                h.tx.status().interactive.unwrap().last_result,
+                Some((2, Err(InteractiveError::HostDenied(_))))
+            )
+        });
+        harness.finish();
+    }
+
+    #[test]
     fn revoked_measurement_readiness_refuses_a_queued_start() {
         let mut harness = Harness::start();
         harness.wait_for("ready", |h| h.tx.status().armed);
