@@ -3,11 +3,23 @@ on:
   pull_request:
     paths:
       - 'sdk/native/**'
+      - 'crates/canexus-plugin-native/**'
+      - 'crates/canexus-core/src/plugin_host*/**'
+      - 'crates/canexus-core/src/plugin_host.rs'
+      - 'crates/canexus-core/src/plugin_package*/**'
+      - 'crates/canexus-core/src/plugin_package.rs'
+      - 'crates/canexus-core/src/app_service.rs'
       - '.github/workflows/native-sdk-preview.yml'
   push:
     branches: [main]
     paths:
       - 'sdk/native/**'
+      - 'crates/canexus-plugin-native/**'
+      - 'crates/canexus-core/src/plugin_host*/**'
+      - 'crates/canexus-core/src/plugin_host.rs'
+      - 'crates/canexus-core/src/plugin_package*/**'
+      - 'crates/canexus-core/src/plugin_package.rs'
+      - 'crates/canexus-core/src/app_service.rs'
       - '.github/workflows/native-sdk-preview.yml'
 permissions:
   contents: read
@@ -27,3 +39,9 @@ jobs:
       - run: cargo +stable fmt --manifest-path sdk/native/rust/Cargo.toml -- --check
       - run: cargo +stable clippy --manifest-path sdk/native/rust/Cargo.toml --locked --all-targets -- -D warnings
       - run: cargo +stable test --manifest-path sdk/native/rust/Cargo.toml --locked
+      - name: Build packages for real host acceptance
+        run: python -c "import sys; sys.path.insert(0, 'sdk/native'); import build; from pathlib import Path; [build.build(name, Path('sdk/native/ci-packages') / name) for name in build.EXAMPLES]"
+      - name: Install, discover, approve and execute via host APIs
+        env:
+          CANEXUS_SDK_PACKAGES: ${{ github.workspace }}/sdk/native/ci-packages
+        run: cargo test --locked -p canexus-plugin-native --test sdk_preview -- --ignored

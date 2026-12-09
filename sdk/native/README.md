@@ -96,3 +96,20 @@ audit the unsafe C entry points separately (including panic containment).
 
     cargo test --manifest-path rust/Cargo.toml --locked
     cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
+
+### Host integration acceptance
+
+The dedicated SDK workflow builds the six packages independently, then runs
+`crates/canexus-plugin-native/tests/sdk_preview.rs` against those artifacts.
+It exercises package install/discovery/integrity, deny-by-default trust,
+explicit approval, native module negotiation and negative fixtures, revocation,
+and the actual scoped host protocol and panel dispatch paths. This is headless
+integration, not desktop Plugin Manager UI or native docking acceptance.
+
+    # CANEXUS_SDK_PACKAGES must point to a trusted absolute directory
+    # containing the six packages, one subdirectory per example name.
+    cargo test --locked -p canexus-plugin-native --test sdk_preview -- --ignored
+
+Only execute the included trusted test fixtures. The existing native crate's
+version-specific headers remain the host baseline; the standalone combined
+header mirrors the same signatures for distribution. Keep them in sync.
