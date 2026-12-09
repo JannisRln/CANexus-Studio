@@ -676,7 +676,10 @@ fn update_verifies_all_artifacts_and_requires_exact_previous_identity() {
     // Corruption of the non-selected target must also prevent publication.
     fs::write(replacement.join(Target::WindowsX86_64.filename()), b"wrong").unwrap();
     let error = plugin_package::update(&root, &replacement, digest).unwrap_err();
-    assert_eq!(error.problem, Problem::DigestMismatch(Target::WindowsX86_64));
+    assert_eq!(
+        error.problem,
+        Problem::DigestMismatch(Target::WindowsX86_64)
+    );
     assert_eq!(error.retained_stage, None);
     assert_eq!(
         plugin_package::inspect_package(&root.join(ID)).unwrap(),
@@ -714,4 +717,84 @@ fn update_verifies_all_artifacts_and_requires_exact_previous_identity() {
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     assert!(replacement.join(MANIFEST_FILE).exists());
+}
+
+#[test]
+fn trust_edit_preserves_exact_baseline_and_rejects_external_changes() {
+    use plugin_package::trust::{EditError, Pin, Store, TrustError};
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("trust.json");
+    let pin = Pin::new(
+        ID,
+        VERSION,
+        Target::LinuxX86_64,
+        plugin_package::Sha256Digest::of(b"manifest"),
+    )
+    .unwrap();
+    Store::edit(&path, |store| store.approve(pin.clone())).unwrap();
+    assert!(Store::load(&path).unwrap().is_approved(&pin));
+
+    let mut baseline = fs::read(&path).unwrap();
+    baseline.push(b' ');
+    fs::write(&path, &baseline).unwrap();
+    Store::edit(&path, |store| store.approve(pin.clone())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), baseline);
+
+    let external = Store::default().encode().unwrap();
+    let result = Store::edit(&path, |store| {
+        assert!(store.revoke(&pin));
+        fs::write(&path, &external).unwrap();
+        Ok(())
+    });
+    assert_eq!(result, Err(EditError::Changed));
+    assert_eq!(fs::read(&path).unwrap(), external);
+
+    fs::write(&path, b"malformed").unwrap();
+    assert_eq!(
+        Store::edit(&path, |store| store.approve(pin.clone())),
+        Err(EditError::Trust(TrustError::MalformedStore))
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"malformed");
+
+    let lock = fixture.0.join(".canexus-trust-lock");
+    fs::write(&lock, b"other owner").unwrap();
+    assert_eq!(
+        Store::edit(&path, |store| store.approve(pin)),
+        Err(EditError::Trust(TrustError::Package(Problem::Locked)))
+    );
+    assert_eq!(fs::read(&lock).unwrap(), b"other owner");
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_ancestors_are_rejected_for_package_and_trust_operations() {
+    use plugin_package::trust::{EditError, Store, TrustError};
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let real = fixture.dir("real");
+    let root = real.join("installed");
+    fs::create_dir(&root).unwrap();
+    let source = real.join("source");
+    write_package(&source, ID);
+    let link = fixture.0.join("link");
+    symlink(&real, &link).unwrap();
+
+    assert_eq!(
+        plugin_package::inspect_package(&link.join("source")),
+        Err(Problem::Link)
+    );
+    assert_eq!(
+        plugin_package::install(&link.join("installed"), &source)
+            .unwrap_err()
+            .problem,
+        Problem::Link
+    );
+    assert_eq!(
+        Store::edit(&link.join("trust.json"), |_| Ok(())),
+        Err(EditError::Trust(TrustError::Package(Problem::Link)))
+    );
+    assert!(!real.join("trust.json").exists());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
