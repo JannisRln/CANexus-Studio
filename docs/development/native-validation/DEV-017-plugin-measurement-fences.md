@@ -77,3 +77,8 @@ on both operating systems (format, Clippy, build, all-target tests, native
 packaging/smoke/accessibility), independent review, then real native
 interaction and hardware acceptance as applicable. A green CI result is not
 manual native acceptance. No task or requirement status is promoted.
+
+CI routing: #352 targets main for the existing pull_request workflows.
+It is a combined validation candidate, not an instruction to merge both
+#342 and #352. Reconcile this candidate with #344 after exact-head checks;
+never replace newer GUI work or reuse stale CI evidence.
