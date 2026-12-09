@@ -18,7 +18,7 @@ use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, PoisonError, Weak,
+        mpsc, Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
     },
     time::{Duration, Instant},
 };
@@ -268,6 +268,16 @@ impl<T> HistoryProbe<T> {
         }
     }
 
+    // A preempted requester must not stall the capture worker. Leave the
+    // pending flags set if the request lock is busy and retry next pass.
+    fn try_state(&self) -> Option<MutexGuard<'_, ProbeState<T>>> {
+        match self.shared.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
     /// Whether a reader is waiting. Cheap enough for every worker pass.
     #[must_use]
     pub fn has_request(&self) -> bool {
@@ -281,11 +291,9 @@ impl<T> HistoryProbe<T> {
             return;
         }
         let mut waiting = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let Some(mut state) = self.try_state() else {
+                return;
+            };
             self.shared.pending.store(false, Ordering::Relaxed);
             std::mem::take(&mut state.waiting)
         };
@@ -356,11 +364,9 @@ impl<T> HistoryProbe<T> {
             return;
         }
         let requests = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let Some(mut state) = self.try_state() else {
+                return;
+            };
             state.pages.retain(|request| request.live.strong_count() != 0);
             let count = state.pages.len().min(PAGES_PER_PASS);
             let requests: Vec<_> = state.pages.drain(..count).collect();
@@ -453,5 +459,47 @@ impl<T> ProbeTicket<T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{trace_history::HistoryLimits, SourceId};
+    use std::thread;
+
+    #[test]
+    fn capture_service_does_not_wait_for_request_lock() {
+        let history = TraceHistory::<u8>::new(
+            SourceId::new(1),
+            HistoryLimits::new(1024, 2, 1).unwrap(),
+        );
+        let probe = HistoryProbe::new();
+        let view = probe.request().unwrap();
+        let page = probe.request_page(SequenceAnchor::Latest, 1).unwrap();
+        let guard = probe.shared.state.lock().unwrap();
+        let worker_probe = probe.clone();
+        let (done, completed) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            worker_probe.serve(&history);
+            worker_probe.serve_pages(&history);
+            done.send(history).unwrap();
+        });
+
+        // Release the lock even on a regression, so the test cannot deadlock.
+        let result = completed.recv_timeout(Duration::from_secs(2));
+        drop(guard);
+        worker.join().unwrap();
+        let history = result.expect("capture service waited for a reader's lock");
+        assert!(probe.has_request());
+        assert!(page.poll().unwrap().is_none());
+
+        probe.serve(&history);
+        probe.serve_pages(&history);
+        assert!(view
+            .wait(&CancelToken::new(), Duration::from_secs(1))
+            .unwrap()
+            .is_empty());
+        assert!(page.poll().unwrap().unwrap().is_empty());
     }
 }
