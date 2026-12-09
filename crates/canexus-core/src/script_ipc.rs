@@ -537,6 +537,17 @@ impl Binding {
         }))
     }
 
+    /// A zero wire deadline waits until an event, teardown or lease expiry.
+    /// Positive deadlines are bounded snapshots of the same event stream.
+    fn live_wait(&self, timeout_ms: u64) -> Result<Duration, &'static str> {
+        let lease = self.expires_at.saturating_duration_since(Instant::now());
+        match timeout_ms {
+            0 => Ok(lease),
+            1..=1000 => Ok(lease.min(Duration::from_millis(timeout_ms))),
+            _ => Err("invalid_params"),
+        }
+    }
+
     fn receive_buffer(&self, request: &Request) -> Result<WireReply, &'static str> {
         if request.version != IPC_VERSION {
             return Err("incompatible_version");
@@ -553,7 +564,6 @@ impl Binding {
         let params: WaitParams =
             serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
         if !(1..=can_buffer::MAX_ITEMS).contains(&params.limit)
-            || !(1..=1000).contains(&params.timeout_ms)
             || params.signals.is_some()
         {
             return Err("invalid_params");
@@ -565,7 +575,7 @@ impl Binding {
             decode: false,
             selected: None,
             channel: params.channel.as_deref(),
-            wait: Some(Duration::from_millis(params.timeout_ms)),
+            wait: Some(self.live_wait(params.timeout_ms)?),
         })?;
         let bytes = can_buffer::encode(&page.frames);
         Ok(WireReply::Binary {
@@ -880,7 +890,6 @@ impl Binding {
                 let decode = request.method == "wait_signals";
                 let maximum = if decode { 4 } else { 32 };
                 if !(1..=maximum).contains(&params.limit)
-                    || !(1..=1000).contains(&params.timeout_ms)
                     || (!decode && params.signals.is_some())
                 {
                     return Err("invalid_params");
@@ -892,7 +901,7 @@ impl Binding {
                     decode,
                     selected: params.signals.as_deref(),
                     channel: params.channel.as_deref(),
-                    wait: Some(Duration::from_millis(params.timeout_ms)),
+                    wait: Some(self.live_wait(params.timeout_ms)?),
                 })
             }
             _ => Err("unsupported_method"),
@@ -1411,7 +1420,7 @@ impl Bridge {
                         let params: OpenDataParams = serde_json::from_value(request.params.clone())
                             .map_err(|_| "invalid_params")?;
                         let port = thread_data.open(&thread_binding, &params.token)?;
-                        return Ok(WireReply::Json(json!({"port": port, "transport": "loopback_json_v1", "can_buffer": can_buffer::FORMAT})));
+                        return Ok(WireReply::Json(json!({"port": port, "transport": "loopback_json_v1", "can_buffer": can_buffer::FORMAT, "event_wait": "lease_v1"})));
                     }
                     thread_binding.execute(request).map(WireReply::Json)
                 });
