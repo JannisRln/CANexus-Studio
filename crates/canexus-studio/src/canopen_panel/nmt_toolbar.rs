@@ -51,7 +51,11 @@ pub(super) struct Toolbar {
 }
 
 const COMMANDS: [(NmtCommand, &str, &str); 5] = [
-    (NmtCommand::Start, "Start", "Start remote node (Operational)"),
+    (
+        NmtCommand::Start,
+        "Start",
+        "Start remote node (Operational)",
+    ),
     (NmtCommand::Stop, "Stop", "Stop remote node"),
     (
         NmtCommand::EnterPreOperational,
