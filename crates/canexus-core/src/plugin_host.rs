@@ -313,6 +313,17 @@ impl Context<'_> {
 /// Factories and shutdown must not start or leave background I/O. This is
 /// not a per-frame transport callback or a fault containment boundary.
 pub trait Runtime: Send {
+    /// Prepare local instance state after creation. No service grant is implied.
+    fn initialize(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    /// Enter a live measurement after initialization and generation validation.
+    /// This callback must not create an independent capture or TX worker.
+    fn start(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+
     /// Writes at most the supplied reply slice length and returns bytes used.
     fn invoke(
         &mut self,
@@ -341,6 +352,30 @@ pub trait Runtime: Send {
     fn terminal_fault(&self) -> Option<Fault> {
         None
     }
+}
+
+/// Owner-observed lifecycle phases of the functional host. Native factories
+/// may combine module loading and ABI instance creation in one callback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleState {
+    Discovery,
+    Validation,
+    Loading,
+    Initialization,
+    Ready,
+    Running,
+    Stopping,
+    Unloading,
+    Unloaded,
+    Faulted,
+}
+
+/// Bounded phase history. Registration phases have no instance handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LifecycleTransition {
+    pub handle: Option<Handle>,
+    pub state: LifecycleState,
+    pub error: Option<Error>,
 }
 
 /// Observable state of a live instance.
@@ -390,6 +425,8 @@ struct Registration<'project> {
     factory: Box<Factory<'project>>,
     diagnostics: VecDeque<Diagnostic>,
     dropped: u64,
+    lifecycle: VecDeque<LifecycleTransition>,
+    lifecycle_dropped: u64,
 }
 
 impl Registration<'_> {
@@ -399,6 +436,24 @@ impl Registration<'_> {
             self.dropped = self.dropped.saturating_add(1);
         }
         self.diagnostics.push_back(diagnostic);
+    }
+
+    fn transition(
+        &mut self,
+        limit: usize,
+        handle: Option<Handle>,
+        state: LifecycleState,
+        error: Option<Error>,
+    ) {
+        if self.lifecycle.len() == limit {
+            self.lifecycle.pop_front();
+            self.lifecycle_dropped = self.lifecycle_dropped.saturating_add(1);
+        }
+        self.lifecycle.push_back(LifecycleTransition {
+            handle,
+            state,
+            error,
+        });
     }
 }
 
@@ -528,18 +583,21 @@ impl<'project> Host<'project> {
         if self.plugins.len() == self.limits.plugins {
             return Err(Error::PluginLimit);
         }
-        self.plugins.insert(
-            manifest.id,
-            Registration {
-                manifest,
-                enabled: false,
-                factory: Box::new(move || {
-                    factory().map(|runtime| Box::new(runtime) as Box<dyn Runtime + 'project>)
-                }),
-                diagnostics: VecDeque::new(),
-                dropped: 0,
-            },
-        );
+        let mut registration = Registration {
+            manifest,
+            enabled: false,
+            factory: Box::new(move || {
+                factory().map(|runtime| Box::new(runtime) as Box<dyn Runtime + 'project>)
+            }),
+            diagnostics: VecDeque::new(),
+            dropped: 0,
+            lifecycle: VecDeque::new(),
+            lifecycle_dropped: 0,
+        };
+        let limit = self.limits.diagnostics_per_plugin;
+        registration.transition(limit, None, LifecycleState::Discovery, None);
+        registration.transition(limit, None, LifecycleState::Validation, None);
+        self.plugins.insert(manifest.id, registration);
         Ok(())
     }
 
@@ -628,6 +686,8 @@ impl<'project> Host<'project> {
             .plugins
             .get_mut(manifest.id)
             .ok_or(Error::MissingPlugin)?;
+        let limit = self.limits.diagnostics_per_plugin;
+        entry.transition(limit, Some(handle), LifecycleState::Validation, None);
         let binding = match measurement {
             Some(session) => service.connect_measurement_plugin(self.project, session, expires_at),
             None => service.connect_plugin(self.project, expires_at),
@@ -636,8 +696,9 @@ impl<'project> Host<'project> {
             Ok(binding) => binding,
             Err(error) => {
                 let error = Error::Service(error);
+                entry.transition(limit, Some(handle), LifecycleState::Faulted, Some(error));
                 entry.record(
-                    self.limits.diagnostics_per_plugin,
+                    limit,
                     Diagnostic {
                         handle: None,
                         event: Event::OpenFailed(error),
@@ -646,13 +707,15 @@ impl<'project> Host<'project> {
                 return Err(error);
             }
         };
+        entry.transition(limit, Some(handle), LifecycleState::Loading, None);
         let mut runtime = match (entry.factory)() {
             Ok(runtime) => runtime,
             Err(fault) => {
                 service.disconnect_plugin(client);
                 let error = Error::Plugin(fault);
+                entry.transition(limit, Some(handle), LifecycleState::Faulted, Some(error));
                 entry.record(
-                    self.limits.diagnostics_per_plugin,
+                    limit,
                     Diagnostic {
                         handle: None,
                         event: Event::OpenFailed(error),
@@ -661,18 +724,51 @@ impl<'project> Host<'project> {
                 return Err(error);
             }
         };
-        let validation = match measurement {
-            Some(session) => service.validate_plugin_measurement(self.project, session),
-            None => Ok(()),
-        }
-        .and_then(|()| service.validate_plugin_client(self.project, client));
-        if let Err(error) = validation {
+        let validate = || {
+            if let Some(session) = measurement {
+                service
+                    .validate_plugin_measurement(self.project, session)
+                    .map_err(Error::Service)?;
+            }
+            service
+                .validate_plugin_client(self.project, client)
+                .map_err(Error::Service)
+        };
+        let startup = (|| {
+            validate()?;
+            entry.transition(limit, Some(handle), LifecycleState::Initialization, None);
+            runtime.initialize().map_err(Error::Plugin)?;
+            validate()?;
+            entry.transition(limit, Some(handle), LifecycleState::Ready, None);
+            if measurement.is_some() {
+                runtime.start().map_err(Error::Plugin)?;
+                validate()?;
+                entry.transition(limit, Some(handle), LifecycleState::Running, None);
+            }
+            if let Some(fault) = runtime.terminal_fault() {
+                return Err(Error::Plugin(fault));
+            }
+            Ok(())
+        })();
+        if let Err(error) = startup {
             service.disconnect_plugin(client);
             drop(lease);
-            let _ = runtime.shutdown();
-            let error = Error::Service(error);
+            entry.transition(limit, Some(handle), LifecycleState::Stopping, None);
+            let shutdown = runtime.shutdown();
+            entry.transition(limit, Some(handle), LifecycleState::Unloading, None);
+            drop(runtime);
+            if let Err(fault) = shutdown {
+                entry.record(
+                    limit,
+                    Diagnostic {
+                        handle: Some(handle),
+                        event: Event::ShutdownFailed(fault),
+                    },
+                );
+            }
+            entry.transition(limit, Some(handle), LifecycleState::Faulted, Some(error));
             entry.record(
-                self.limits.diagnostics_per_plugin,
+                limit,
                 Diagnostic {
                     handle: None,
                     event: Event::OpenFailed(error),
@@ -957,6 +1053,9 @@ impl<'project> Host<'project> {
             .plugins
             .get_mut(instance.plugin_id)
             .ok_or(Error::MissingPlugin)?;
+        if instance.terminal_fault.is_some() {
+            return Err(Error::StaleHandle);
+        }
         let mut result = invoke(
             self.project,
             service,
@@ -971,6 +1070,12 @@ impl<'project> Host<'project> {
             service.disconnect_plugin(instance.client);
             reply.fill(0);
             result = Err(Error::Plugin(fault));
+            entry.transition(
+                self.limits.diagnostics_per_plugin,
+                Some(handle),
+                LifecycleState::Faulted,
+                Some(Error::Plugin(fault)),
+            );
         }
         match result {
             Ok(_) => {
@@ -1023,6 +1128,30 @@ impl<'project> Host<'project> {
         self.close_handles(service, handles)
     }
 
+    /// Last owner-observed phase. A generation may have become invalid since
+    /// the last callback; this is not an authorization or liveness check.
+    pub fn lifecycle_state(&self, handle: Handle) -> Result<LifecycleState, Error> {
+        let instance = self.instances.get(&handle).ok_or(Error::StaleHandle)?;
+        Ok(if instance.terminal_fault.is_some() {
+            LifecycleState::Faulted
+        } else if instance.measurement.is_some() {
+            LifecycleState::Running
+        } else {
+            LifecycleState::Ready
+        })
+    }
+
+    /// Bounded phase history, separate from the existing diagnostic ring.
+    pub fn lifecycle_history(
+        &self,
+        id: &str,
+    ) -> Result<(&VecDeque<LifecycleTransition>, u64), Error> {
+        self.plugins
+            .get(id)
+            .map(|entry| (&entry.lifecycle, entry.lifecycle_dropped))
+            .ok_or(Error::MissingPlugin)
+    }
+
     /// Retained plugin-local evidence in insertion order, with loss count.
     pub fn diagnostics(&self, id: &str) -> Result<(&VecDeque<Diagnostic>, u64), Error> {
         self.plugins
@@ -1047,11 +1176,24 @@ impl<'project> Host<'project> {
         plugin_id: &'project str,
         mut runtime: Box<dyn Runtime + 'project>,
     ) -> Result<(), Error> {
-        let result = runtime.shutdown();
         let entry = self
             .plugins
             .get_mut(plugin_id)
             .ok_or(Error::MissingPlugin)?;
+        let limit = self.limits.diagnostics_per_plugin;
+        entry.transition(limit, Some(handle), LifecycleState::Stopping, None);
+        let result = runtime.shutdown();
+        entry.transition(limit, Some(handle), LifecycleState::Unloading, None);
+        drop(runtime);
+        match result {
+            Ok(()) => entry.transition(limit, Some(handle), LifecycleState::Unloaded, None),
+            Err(fault) => entry.transition(
+                limit,
+                Some(handle),
+                LifecycleState::Faulted,
+                Some(Error::Plugin(fault)),
+            ),
+        }
         entry.record(
             self.limits.diagnostics_per_plugin,
             Diagnostic {
