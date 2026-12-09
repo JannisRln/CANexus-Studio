@@ -59,7 +59,10 @@ const HELP: &str = "CANexus-Studio headless tools\n\nUsage:\n  canexus-cli      
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = env::args_os().skip(1).collect();
-    if arguments.first().is_some_and(|first| first == "message-timing") {
+    if arguments
+        .first()
+        .is_some_and(|first| first == "message-timing")
+    {
         let rest: Result<Vec<String>, ()> = arguments[1..]
             .iter()
             .map(|argument| argument.to_str().map(str::to_owned).ok_or(()))
