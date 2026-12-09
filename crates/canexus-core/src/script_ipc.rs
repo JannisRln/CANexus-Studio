@@ -12,15 +12,20 @@ use crate::dbc::{
     DbcCatalog,
 };
 use crate::event::{ChannelId, EventDirection, Observed};
-use crate::script_engine::{test_runner::TestRun, ScriptStopReason};
+use crate::script_engine::{
+    preparation::{source_digest, PreparationPhase, PreparationRevision, PreparationStatus, RuntimeIdentity},
+    test_runner::TestRun,
+    ScriptError, ScriptStopReason,
+};
 use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
 use crate::SourceId;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, TryLockError, Weak,
+    Arc, Condvar, Mutex, TryLockError, Weak,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -57,6 +62,165 @@ pub struct ScriptCanChannel {
     pub dbc: Option<Arc<DbcCatalog<DbcMessage>>>,
 }
 
+struct PreparedState {
+    status: PreparationStatus,
+    active: Option<Arc<Binding>>,
+}
+
+/// One gate per worker. No capture service mutex is held while the worker waits.
+pub(super) struct PreparedControl {
+    path: PathBuf,
+    revision: PreparationRevision,
+    timeout: Duration,
+    began: Instant,
+    warmup: bool,
+    state: Mutex<PreparedState>,
+    changed: Condvar,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedReady {
+    source_sha256: String,
+    runtime: RuntimeIdentity,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedFailure {
+    detail: String,
+}
+
+impl PreparedControl {
+    pub(super) fn new(
+        path: PathBuf,
+        digest: String,
+        revision: PreparationRevision,
+        timeout: Duration,
+        warmup: bool,
+    ) -> Self {
+        Self {
+            path,
+            revision,
+            timeout,
+            began: Instant::now(),
+            warmup,
+            state: Mutex::new(PreparedState {
+                status: PreparationStatus {
+                    phase: PreparationPhase::Preparing,
+                    runtime: None,
+                    source_sha256: digest,
+                    preparation_ms: None,
+                    diagnostic: String::new(),
+                },
+                active: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn status(&self) -> Option<PreparationStatus> {
+        self.state.lock().ok().map(|state| state.status.clone())
+    }
+
+    fn active(&self) -> Option<Arc<Binding>> {
+        self.state.lock().ok().and_then(|state| state.active.clone())
+    }
+
+    fn fail(&self, detail: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if matches!(state.status.phase, PreparationPhase::Preparing | PreparationPhase::Ready) {
+                state.status.phase = PreparationPhase::Failed;
+                state.status.diagnostic = detail.into();
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let active = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.status.phase != PreparationPhase::Failed {
+                state.status.phase = PreparationPhase::Stopped;
+            }
+            self.changed.notify_all();
+            state.active.take()
+        };
+        if let Some(active) = active {
+            active.close();
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.status().is_some_and(|status| {
+            status.phase == PreparationPhase::Preparing && self.began.elapsed() >= self.timeout
+        })
+    }
+
+    fn execute(&self, request: &Request) -> Result<Value, &'static str> {
+        match request.method.as_str() {
+            "prepare_plan" => {
+                serde_json::from_value::<EmptyParams>(request.params.clone())
+                    .map_err(|_| "invalid_params")?;
+                let state = self.state.lock().map_err(|_| "unavailable")?;
+                if state.status.phase != PreparationPhase::Preparing {
+                    return Err("invalid_preparation_state");
+                }
+                Ok(json!({
+                    "source_sha256": state.status.source_sha256,
+                    "warmup": self.warmup,
+                }))
+            }
+            "prepare_ready" => {
+                let ready: PreparedReady = serde_json::from_value(request.params.clone())
+                    .map_err(|_| "invalid_params")?;
+                let mut state = self.state.lock().map_err(|_| "unavailable")?;
+                if state.status.phase != PreparationPhase::Preparing {
+                    return Err("invalid_preparation_state");
+                }
+                if !ready.runtime.valid() || ready.source_sha256 != state.status.source_sha256 {
+                    state.status.phase = PreparationPhase::Failed;
+                    state.status.diagnostic = "incompatible runtime or changed script source".into();
+                    return Err("invalid_preparation_identity");
+                }
+                if self.began.elapsed() >= self.timeout {
+                    state.status.phase = PreparationPhase::Failed;
+                    state.status.diagnostic = "script preparation deadline exceeded".into();
+                    return Err("preparation_timeout");
+                }
+                state.status.runtime = Some(ready.runtime);
+                state.status.preparation_ms =
+                    Some(u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX));
+                state.status.phase = PreparationPhase::Ready;
+                let state = self.changed.wait_while(state, |state| {
+                    state.status.phase == PreparationPhase::Ready
+                }).map_err(|_| "unavailable")?;
+                if state.status.phase != PreparationPhase::Active {
+                    return Err("preparation_cancelled");
+                }
+                Ok(json!({}))
+            }
+            "prepare_failed" => {
+                let failure: PreparedFailure = serde_json::from_value(request.params.clone())
+                    .map_err(|_| "invalid_params")?;
+                if failure.detail.len() > 512 {
+                    return Err("invalid_params");
+                }
+                self.fail(&failure.detail);
+                Ok(json!({}))
+            }
+            "ping" => {
+                serde_json::from_value::<EmptyParams>(request.params.clone())
+                    .map_err(|_| "invalid_params")?;
+                Ok(json!({"ipc_version": IPC_VERSION}))
+            }
+            _ => self.active().ok_or("not_activated")?.execute(request),
+        }
+    }
+}
+
 pub(super) struct Binding {
     service: Weak<Mutex<AppService>>,
     client: ClientHandle,
@@ -67,12 +231,21 @@ pub(super) struct Binding {
     events: Mutex<Vec<CanEvents>>,
     requires_channel: bool,
     tests: Option<Arc<Mutex<TestRun>>>,
+    prepared: Option<PreparedControl>,
 }
 
 impl Binding {
     pub(super) fn connect(
         access: ScriptAccess,
         tests: Option<Arc<Mutex<TestRun>>>,
+    ) -> Result<Self, ErrorKind> {
+        Self::connect_prepared(access, tests, None)
+    }
+
+    pub(super) fn connect_prepared(
+        access: ScriptAccess,
+        tests: Option<Arc<Mutex<TestRun>>>,
+        prepared: Option<PreparedControl>,
     ) -> Result<Self, ErrorKind> {
         if access
             .session
@@ -161,6 +334,7 @@ impl Binding {
             events: Mutex::new(events),
             requires_channel,
             tests,
+            prepared,
         })
     }
 
@@ -169,6 +343,9 @@ impl Binding {
     pub(super) fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if let Some(prepared) = &self.prepared {
+            prepared.close();
         }
         if let Some(service) = self.service.upgrade() {
             if let Ok(mut service) = service.lock() {
@@ -186,6 +363,15 @@ impl Binding {
         // EOF may precede normal child exit; the process supervisor owns exit.
         if self.closed.load(Ordering::Acquire) {
             return None;
+        }
+        if let Some(prepared) = &self.prepared {
+            if let Some(active) = prepared.active() {
+                return active.scope_end();
+            }
+            if prepared.expired() {
+                prepared.fail("script preparation deadline exceeded");
+                return Some(ScriptStopReason::PreparationTimeout);
+            }
         }
         if Instant::now() >= self.expires_at {
             return Some(ScriptStopReason::LeaseExpired);
@@ -215,6 +401,64 @@ impl Binding {
             return Some(ScriptStopReason::SessionEnded);
         }
         None
+    }
+
+    pub(super) fn is_prepared(&self) -> bool {
+        self.prepared.is_some()
+    }
+
+    fn activate_prepared(
+        &self,
+        revision: PreparationRevision,
+        access: ScriptAccess,
+    ) -> Result<(), ScriptError> {
+        let prepared = self.prepared.as_ref().ok_or(ScriptError::InvalidPreparation)?;
+        let service = self.service.upgrade().ok_or(ScriptError::InvalidPreparation)?;
+        if self.closed.load(Ordering::Acquire)
+            || !Arc::ptr_eq(&service, &access.service)
+            || access.project != self.project
+            || access.session.is_none()
+            || Instant::now() >= self.expires_at
+            || access.expires_at > self.expires_at
+        {
+            return Err(ScriptError::InvalidPreparation);
+        }
+        let status = prepared.status().ok_or(ScriptError::InvalidPreparation)?;
+        if status.phase != PreparationPhase::Ready {
+            return Err(ScriptError::InvalidPreparation);
+        }
+        if revision != prepared.revision {
+            prepared.fail("configuration or environment revision changed");
+            return Err(ScriptError::InvalidPreparation);
+        }
+        // Never start an old compiled revision. Hash again on the control
+        // worker, not on the measurement/capture path.
+        let current = source_digest(&prepared.path);
+        if !current.is_ok_and(|digest| digest == status.source_sha256) {
+            prepared.fail("script source changed or became unreadable");
+            return Err(ScriptError::InvalidPreparation);
+        }
+        // The original client must still exist. A failed/expired preparation
+        // binding cannot be exchanged for a new live client.
+        {
+            let service = service.lock().map_err(|_| ScriptError::InvalidPreparation)?;
+            if !service.client_summaries().iter().any(|client| {
+                client.client == self.client && client.project == self.project
+                    && !client.expires_in.is_zero()
+            }) {
+                prepared.fail("preparation client no longer live");
+                return Err(ScriptError::InvalidPreparation);
+            }
+        }
+        let active = Arc::new(Self::connect(access, None).map_err(ScriptError::Service)?);
+        let mut state = prepared.state.lock().map_err(|_| ScriptError::InvalidPreparation)?;
+        if state.status.phase != PreparationPhase::Ready || self.closed.load(Ordering::Acquire) {
+            return Err(ScriptError::InvalidPreparation);
+        }
+        state.active = Some(active);
+        state.status.phase = PreparationPhase::Active;
+        prepared.changed.notify_all();
+        Ok(())
     }
 
     fn dispatch(&self, command: Command) -> Result<Reply, ErrorKind> {
@@ -332,6 +576,12 @@ impl Binding {
     fn execute(&self, request: &Request) -> Result<Value, &'static str> {
         if request.version != IPC_VERSION {
             return Err("incompatible_version");
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return Err("unknown_client");
+        }
+        if let Some(prepared) = &self.prepared {
+            return prepared.execute(request);
         }
         if request.method.starts_with("test_") {
             if self.closed.load(Ordering::Acquire) {
@@ -827,6 +1077,18 @@ impl Bridge {
 
     pub(super) fn scope_end(&self) -> Option<ScriptStopReason> {
         self.binding.scope_end()
+    }
+
+    pub(super) fn preparation_status(&self) -> Option<PreparationStatus> {
+        self.binding.prepared.as_ref().and_then(PreparedControl::status)
+    }
+
+    pub(super) fn activate_prepared(
+        &self,
+        revision: PreparationRevision,
+        access: ScriptAccess,
+    ) -> Result<(), ScriptError> {
+        self.binding.activate_prepared(revision, access)
     }
 
     pub(super) fn finished(&self) -> bool {
