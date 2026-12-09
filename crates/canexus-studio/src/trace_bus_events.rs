@@ -403,9 +403,11 @@ pub(crate) fn draw_row(
     if !described {
         // The Data column is hidden: keep the description visible.
         clicked |= ui
-            .add(egui::Label::new(text(description))
+            .add(
+                egui::Label::new(text(description))
                     .extend()
-                    .sense(egui::Sense::CLICK))
+                    .sense(egui::Sense::CLICK),
+            )
             .clicked();
     }
     clicked
