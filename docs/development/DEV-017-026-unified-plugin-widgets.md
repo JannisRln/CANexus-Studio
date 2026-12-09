@@ -2,9 +2,10 @@
 
 Status: In Progress, branch `feat/DEV-017-unified-plugin-lifecycle`; based on main 270b23ed.
 This is a coordinated implementation increment, not a public SDK freeze or
-completion of the three P0 product goals. Coordinate the narrow main.rs and
-project_pages.rs changes with the active Page/docking work (#341); no protocol
-engine or dependency changes.
+completion of the three P0 product goals. Reconciled with main 64c292fb
+including #341: its Page-tab drag, widget transfer and maximize/close chrome
+are preserved. Coordinate the narrow main.rs/project_pages.rs changes with
+active #343 and #337; no protocol engine or dependency changes.
 
 ## Decisions and boundaries
 

@@ -22,7 +22,7 @@ use canexus_project::{LoadedProject, PluginRequirements, Severity, WorkspaceDefi
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, RwLock},
     thread,
@@ -536,16 +536,22 @@ impl PluginUi {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
+        if !snapshot
+            .views
+            .iter()
+            .any(|view| view.saved.id().starts_with("dock-"))
+        {
+            return;
+        }
+        let desired: BTreeSet<_> = model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .filter(|widget| widget.kind == NATIVE_WIDGET_KIND)
+            .map(|widget| dock_view_id(&widget.id))
+            .collect();
         let orphan = snapshot.views.iter().find(|view| {
-            view.saved.id().starts_with("dock-")
-                && !model
-                    .pages()
-                    .iter()
-                    .flat_map(|page| &page.widgets)
-                    .any(|widget| {
-                        widget.kind == NATIVE_WIDGET_KIND
-                            && dock_view_id(&widget.id) == view.saved.id()
-                    })
+            view.saved.id().starts_with("dock-") && !desired.contains(view.saved.id())
         });
         if let Some(view) = orphan {
             let id = view.saved.id().to_owned();
