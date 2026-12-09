@@ -1205,7 +1205,7 @@ mod tests {
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let _ = context.run_ui(input, |ui| {
+        let mut output = context.run_ui(input, |ui| {
             actions = state.show(
                 ui,
                 View {
@@ -1218,6 +1218,7 @@ mod tests {
                 |_, _, _| None,
             );
         });
+        output.textures_delta.clear();
         actions
     }
 
@@ -1358,7 +1359,7 @@ mod tests {
             .collect();
         state.expanded.insert(rows[0].id.clone());
         let mut rendered = 0;
-        let _ = context.run_ui(
+        let mut output = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1386,6 +1387,7 @@ mod tests {
                     .is_empty());
             },
         );
+        output.textures_delta.clear();
         assert!(
             rendered > 0 && rendered < 128,
             "{rendered} signals rendered"
