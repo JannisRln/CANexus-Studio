@@ -1,5 +1,6 @@
-//! Explicit, optimistic workspace-only manifest updates (REQ-PROJ-011).
+//! Explicit, optimistic workspace and logical-channel manifest updates (DEV-029).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -8,8 +9,8 @@ use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
 use crate::{
-    load_str, parse_definition, read_project_text, LoadError, LoadedProject, WorkspaceDefinition,
-    MAX_PROJECT_FILE_BYTES,
+    load_str, parse_definition, read_project_text, ChannelDefinition, LoadError, LoadedProject,
+    ProjectDefinition, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
 };
 
 /// Whether the save changed the file.
@@ -33,8 +34,8 @@ impl fmt::Display for WorkspaceSaveError {
         match self {
             Self::Load(error) => write!(f, "{error}"),
             Self::Conflict => f.write_str("project changed on disk; reload before saving"),
-            Self::Edit(message) => write!(f, "cannot edit project workspace: {message}"),
-            Self::Io(error) => write!(f, "cannot save project workspace: {error}"),
+            Self::Edit(message) => write!(f, "cannot edit project manifest: {message}"),
+            Self::Io(error) => write!(f, "cannot save project manifest: {error}"),
         }
     }
 }
@@ -55,7 +56,7 @@ impl From<io::Error> for WorkspaceSaveError {
 
 /// An explicit edit session retaining the exact opened manifest bytes.
 ///
-/// Opening does not write. Saves replace only the workspace section using a
+/// Opening does not write. Saves replace only the selected section using a
 /// format-preserving TOML editor and a synced same-directory temporary file.
 /// The optimistic byte check detects ordinary external edits, not an
 /// adversarial replacement racing the final rename. Concurrent writers must
@@ -133,6 +134,62 @@ impl WorkspaceEdit {
             ));
         }
 
+        self.persist_edit(edited)?;
+        self.workspace = workspace.cloned();
+        Ok(WorkspaceSaveOutcome::Updated)
+    }
+
+    /// Saves portable logical channels without modifying the workspace,
+    /// resources, local hardware mappings or authorization.
+    ///
+    /// Unknown or malformed existing channel fields are refused rather than
+    /// overwritten. The caller must reload after an external edit.
+    pub fn save_channels(
+        &mut self,
+        channels: &BTreeMap<String, ChannelDefinition>,
+    ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
+        if read_project_text(&self.path)? != self.original {
+            return Err(WorkspaceSaveError::Conflict);
+        }
+        let (current, diagnostics) = parse_definition(&self.original)?;
+        if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| {
+            diagnostic.key_path == "channels" || diagnostic.key_path.starts_with("channels.")
+        }) {
+            return Err(WorkspaceSaveError::Edit(format!(
+                "repair the existing channel configuration first: {diagnostic}"
+            )));
+        }
+        if &current.channels == channels {
+            return Ok(WorkspaceSaveOutcome::Unchanged);
+        }
+
+        let replacement = ProjectDefinition::new(current.name, BTreeMap::new(), channels.clone())
+            .to_toml_string();
+        let edited = replace_section(&self.original, &replacement, "channels")?;
+        if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
+            return Err(LoadError::TooLarge {
+                limit: MAX_PROJECT_FILE_BYTES,
+            }
+            .into());
+        }
+        let (definition, diagnostics) = parse_definition(&edited)?;
+        if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| {
+            diagnostic.key_path == "channels" || diagnostic.key_path.starts_with("channels.")
+        }) {
+            return Err(WorkspaceSaveError::Edit(diagnostic.to_string()));
+        }
+        if &definition.channels != channels
+            || without_section(&self.original, "channels")? != without_section(&edited, "channels")?
+        {
+            return Err(WorkspaceSaveError::Edit(
+                "channel round-trip failed or unrelated project data would change".into(),
+            ));
+        }
+        self.persist_edit(edited)?;
+        Ok(WorkspaceSaveOutcome::Updated)
+    }
+
+    fn persist_edit(&mut self, edited: String) -> Result<(), WorkspaceSaveError> {
         let parent = self
             .path
             .parent()
@@ -159,18 +216,21 @@ impl WorkspaceEdit {
         }
 
         self.original = edited;
-        self.workspace = workspace.cloned();
-        Ok(WorkspaceSaveOutcome::Updated)
+        Ok(())
     }
 }
 
 fn without_workspace(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
+    without_section(text, "workspace")
+}
+
+fn without_section(text: &str, section: &str) -> Result<toml::Table, WorkspaceSaveError> {
     let mut table: toml::Table = text
         .strip_prefix('\u{feff}')
         .unwrap_or(text)
         .parse()
         .map_err(|error: toml::de::Error| WorkspaceSaveError::Edit(error.to_string()))?;
-    table.remove("workspace");
+    table.remove(section);
     Ok(table)
 }
 
@@ -203,4 +263,123 @@ fn edit_document(
     } else {
         edited
     })
+}
+
+/// Replace only a named TOML section, preserving unrelated syntax and the BOM.
+fn replace_section(
+    original: &str,
+    replacement: &str,
+    section: &str,
+) -> Result<String, WorkspaceSaveError> {
+    let bom = original.starts_with('\u{feff}');
+    let mut document: DocumentMut = original
+        .strip_prefix('\u{feff}')
+        .unwrap_or(original)
+        .parse()
+        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
+    let mut replacement: DocumentMut = replacement
+        .parse()
+        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
+    document.as_table_mut().remove(section);
+    if let Some(item) = replacement.as_table_mut().remove(section) {
+        document.as_table_mut().insert(section, item);
+    }
+    let edited = document.to_string();
+    Ok(if bom {
+        format!("\u{feff}{edited}")
+    } else {
+        edited
+    })
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    use crate::ChannelKind;
+
+    const ORIGINAL: &str = concat!(
+        "schema_version = 1\n",
+        "# keep this comment\n[project]\nname = \"ecu\"\n",
+        "[channels.Bus]\ntype = \"can\"\nbitrate = 500000\n",
+        "[resources]\ndbc = [\"network.dbc\"]\n",
+        "[future]\nunknown = 42\n",
+    );
+
+    fn channel() -> ChannelDefinition {
+        ChannelDefinition {
+            kind: ChannelKind::CanFd,
+            bitrate: 500_000,
+            data_bitrate: Some(2_000_000),
+        }
+    }
+
+    #[test]
+    fn channels_save_is_scoped_and_repeatable() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let path = a.path().join("canexus.toml");
+        let other = b.path().join("canexus.toml");
+        fs::write(&path, ORIGINAL).unwrap();
+        fs::write(&other, ORIGINAL).unwrap();
+        let mut edit = WorkspaceEdit::open(&path).unwrap();
+        let channels = BTreeMap::from([("Drive".to_owned(), channel())]);
+        assert_eq!(
+            edit.save_channels(&channels).unwrap(),
+            WorkspaceSaveOutcome::Updated
+        );
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# keep this comment"));
+        assert_eq!(
+            without_section(ORIGINAL, "channels").unwrap(),
+            without_section(&updated, "channels").unwrap()
+        );
+        assert_eq!(parse_definition(&updated).unwrap().0.channels, channels);
+        assert_eq!(
+            edit.save_channels(&channels).unwrap(),
+            WorkspaceSaveOutcome::Unchanged
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        assert_eq!(fs::read_to_string(&other).unwrap(), ORIGINAL);
+        assert_eq!(fs::read_dir(a.path()).unwrap().count(), 1);
+        assert_eq!(
+            edit.save_channels(&BTreeMap::new()).unwrap(),
+            WorkspaceSaveOutcome::Updated
+        );
+        assert!(parse_definition(&fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .0
+            .channels
+            .is_empty());
+    }
+
+    #[test]
+    fn invalid_or_unknown_channels_and_external_edits_are_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        fs::write(&path, ORIGINAL).unwrap();
+        let mut edit = WorkspaceEdit::open(&path).unwrap();
+        let invalid = BTreeMap::from([("invalid name".to_owned(), channel())]);
+        assert!(edit.save_channels(&invalid).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+
+        let invalid_rate = BTreeMap::from([(
+            "Bus".to_owned(),
+            ChannelDefinition {
+                bitrate: 0,
+                ..channel()
+            },
+        )]);
+        assert!(edit.save_channels(&invalid_rate).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+
+        let unknown = ORIGINAL.replace("bitrate = 500000", "bitrate = 500000\nfuture = true");
+        fs::write(&path, &unknown).unwrap();
+        assert!(matches!(
+            edit.save_channels(&BTreeMap::new()),
+            Err(WorkspaceSaveError::Conflict)
+        ));
+        let mut edit = WorkspaceEdit::open(&path).unwrap();
+        assert!(edit.save_channels(&BTreeMap::new()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), unknown);
+    }
 }

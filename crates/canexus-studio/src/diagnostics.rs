@@ -14,14 +14,17 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use canexus_core::can::isotp::receive::{ActiveReceiver, FlowPoll, RxConfig, RxEvent};
-use canexus_core::can::isotp::transmit::{Padding, Poll, Sender, TxConfig, TxLink};
-use canexus_core::can::isotp::{Addressing, SeparationTime};
 use canexus_core::can::{CanFrameFlags, CanId};
 use canexus_core::uds::{
     Authorization, Client, ClientConfig, DataRecord, DidAccess, DidEntry, DtcRecord, DtcReport,
     Nrc, ReadDtc, Request, ResetType, Response, ServerConfig, SessionType, Tick, UdsError,
     VirtualServer,
+};
+use canexus_plugin_isotp::{
+    receive::RxConfig,
+    transmit::{Padding, TxConfig, TxLink},
+    virtual_link::{Error as VirtualError, Event as VirtualEvent, FrameKind, Link},
+    Addressing, SeparationTime,
 };
 
 /// Maximum number of retained history entries.
@@ -922,13 +925,13 @@ fn record(
 
 type ResponseStart<'a> = dyn FnMut(&[u8], Duration) -> Result<(), String> + 'a;
 
-/// Moves one message between ISO-TP sender and receiver on a virtual bus.
-/// Every frame costs [`FRAME_TIME`]. Returns the message and the end time.
+/// Moves one message through the registered virtual ISO-TP transport.
+/// Returns the complete message and end time; UDS consumes only message bytes.
 fn transfer(
     from: u16,
     to: u16,
     message: &[u8],
-    mut now: Duration,
+    now: Duration,
     tester_sends: bool,
     entry: &mut HistoryEntry,
     mut on_response_start: Option<&mut ResponseStart<'_>>,
@@ -941,23 +944,17 @@ fn transfer(
     } else {
         (Direction::Rx, Direction::Tx)
     };
-    let mut sender = Sender::new(
-        TxConfig {
+    let transport = Link {
+        tx: TxConfig {
             link: link(from)?,
             flow_id: to_id,
             flow_addressing: Addressing::Normal,
-            max_payload: 4095,
+            max_payload: INPUT_BYTES_LIMIT,
             flow_timeout: ms(100),
             confirmation_timeout: ms(50),
             max_wait_frames: 2,
         },
-        message,
-        now,
-    )
-    .map_err(|e| format!("ISO-TP send: {e:?}"))?;
-    let mut buffer = vec![0u8; 4095];
-    let mut receiver = ActiveReceiver::new(
-        RxConfig {
+        rx: RxConfig {
             data_id: from_id,
             data_addressing: Addressing::Normal,
             flow_link: link(to)?,
@@ -966,48 +963,33 @@ fn transfer(
             flow_timeout: ms(100),
             consecutive_timeout: ms(100),
         },
-        &mut buffer,
-        now,
-    )
-    .map_err(|e| format!("ISO-TP receive: {e:?}"))?;
-    for _ in 0..TRANSFER_STEP_LIMIT {
-        now += FRAME_TIME;
-        if let Poll::Frame { index, frame } = sender
-            .poll(now)
-            .map_err(|e| format!("ISO-TP send: {e:?}"))?
-        {
-            record(entry, data_dir, now, &frame);
-            let event = receiver
-                .on_frame(&frame, now)
-                .map_err(|e| format!("ISO-TP receive: {e:?}"))?;
-            if !tester_sends && frame.data().first().is_some_and(|byte| byte >> 4 == 1) {
-                if let RxEvent::InProgress(_) = event {
+        receive_capacity: INPUT_BYTES_LIMIT,
+        step: FRAME_TIME,
+        max_steps: TRANSFER_STEP_LIMIT as u32,
+    };
+    transport
+        .transfer(message, now, |event| {
+            match event {
+                VirtualEvent::Frame { kind, frame, at } => {
+                    let direction = match kind {
+                        FrameKind::Data => data_dir,
+                        FrameKind::FlowControl => flow_dir,
+                    };
+                    record(entry, direction, at, frame);
+                }
+                VirtualEvent::FirstFrame { data, at } if !tester_sends => {
                     if let Some(callback) = on_response_start.as_deref_mut() {
-                        callback(&frame.data()[2..], now)?;
+                        callback(data, at)?;
                     }
                 }
+                VirtualEvent::FirstFrame { .. } => {}
             }
-            sender
-                .confirm_sent(index, now)
-                .map_err(|e| format!("ISO-TP send: {e:?}"))?;
-            if let RxEvent::Complete(data) = event {
-                return Ok((data.to_vec(), now));
-            }
-        }
-        if let FlowPoll::Frame { index, frame } = receiver
-            .poll_flow(now)
-            .map_err(|e| format!("ISO-TP receive: {e:?}"))?
-        {
-            record(entry, flow_dir, now, &frame);
-            receiver
-                .confirm_flow(index, now)
-                .map_err(|e| format!("ISO-TP receive: {e:?}"))?;
-            sender
-                .on_flow_control(&frame, now)
-                .map_err(|e| format!("ISO-TP send: {e:?}"))?;
-        }
-    }
-    Err("ISO-TP transfer did not finish".into())
+            Ok(())
+        })
+        .map_err(|error| match error {
+            VirtualError::Observer(error) => error,
+            other => format!("ISO-TP virtual transport: {other:?}"),
+        })
 }
 
 #[cfg(test)]

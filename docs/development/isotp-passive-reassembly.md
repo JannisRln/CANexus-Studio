@@ -1,5 +1,9 @@
 # Passive ISO-TP decoding and bounded receive reassembly
 
+Historical handoff for the original passive implementation (#107). The current
+source and tests have moved to `crates/canexus-plugin-isotp`; see
+[standalone plugin migration](isotp-protocol-plugin.md) for the current boundary.
+
 ## Scope and ownership
 
 Independent headless CAN transport increment. The branch owns only
