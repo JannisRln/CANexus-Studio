@@ -705,14 +705,9 @@ fn update_verifies_all_artifacts_and_requires_exact_previous_identity() {
         Err(Problem::ManifestChanged)
     );
     assert_eq!(
-        plugin_package::uninstall_exact(
-            &root,
-            ID,
-            [1, 3, 0],
-            update.package.manifest_digest()
-        )
-        .unwrap()
-        .retained_stage,
+        plugin_package::uninstall_exact(&root, ID, [1, 3, 0], update.package.manifest_digest())
+            .unwrap()
+            .retained_stage,
         None
     );
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
