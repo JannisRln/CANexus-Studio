@@ -650,7 +650,11 @@ struct RootLock(PathBuf);
 
 impl RootLock {
     fn acquire(root: &Path) -> Result<Self, Problem> {
-        let path = root.join(LOCK);
+        Self::acquire_named(root, LOCK)
+    }
+
+    fn acquire_named(root: &Path, name: &str) -> Result<Self, Problem> {
+        let path = root.join(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => Ok(Self(path)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Problem::Locked),
