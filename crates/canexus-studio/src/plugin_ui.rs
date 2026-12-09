@@ -1143,7 +1143,7 @@ mod tests {
             "activation needs explicit consent"
         );
         manager.consent = true;
-        manager.activate(pin);
+        manager.activate(pin.clone());
         wait(&mut manager, &ctx);
         assert!(
             manager.active.contains_key("example.echo"),
@@ -1350,6 +1350,38 @@ mod tests {
         assert!(manager.active.contains_key("example.other"));
         assert_eq!(manager.widget_types().len(), 1);
         assert!(manager.message.is_none());
+        // Restore the saved local view through a fresh runtime. The portable
+        // binding remains unchanged, but the retired token must not revive.
+        manager.consent = true;
+        manager.activate(pin);
+        wait(&mut manager, &ctx);
+        assert_eq!(manager.widget_types().len(), 2);
+        let restored = token_for(&manager, &second);
+        assert_ne!(restored, second_token);
+        manager.active.get_mut("example.echo").unwrap().submit(
+            Operation::Invoke {
+                token: second_token,
+                control: "value".into(),
+            },
+            Some((second.clone(), "value".into())),
+        );
+        wait(&mut manager, &ctx);
+        assert!(manager.active["example.echo"].message.is_some());
+        manager.active.get_mut("example.echo").unwrap().submit(
+            Operation::Invoke {
+                token: restored,
+                control: "value".into(),
+            },
+            Some((second.clone(), "value".into())),
+        );
+        wait(&mut manager, &ctx);
+        assert_eq!(manager.active["example.echo"].dock_replies[&second].1, "0");
+        manager
+            .active
+            .get_mut("example.echo")
+            .unwrap()
+            .submit(Operation::Shutdown, None);
+        wait(&mut manager, &ctx);
         manager
             .active
             .get_mut("example.other")
