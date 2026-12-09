@@ -20,7 +20,7 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
                 let mut first = GeneratorUi::default();
                 let mut second = GeneratorUi::default();
                 let rows = vec![Message {
-                    id: 1,
+                    id: "row-1".into(),
                     draft: Draft {
                         channel: "powertrain".into(),
                         ..Draft::default()
@@ -46,10 +46,10 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
                     };
                     let _ = context.run_ui(input, |ui| {
                         assert!(first
-                            .show(ui, "first", &rows, &channels, &[], |_, _| None)
+                            .show(ui, "first", &rows, &channels, &[], &[], |_, _| None)
                             .is_empty());
                         assert!(second
-                            .show(ui, "second", &rows, &channels, &[], |_, _| None)
+                            .show(ui, "second", &rows, &channels, &[], &[], |_, _| None)
                             .is_empty());
                     });
                 }
