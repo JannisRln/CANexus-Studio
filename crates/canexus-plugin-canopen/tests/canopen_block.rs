@@ -2,16 +2,16 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        sdo::{
-            block::{
-                crc16, decode_control, decode_segment, Ack, BlockSize, Control, End, Error,
-                Received, Receiver, Segment, Sender,
-            },
-            Object, Side,
+};
+use canexus_plugin_canopen::canopen::{
+    sdo::{
+        block::{
+            crc16, decode_control, decode_segment, Ack, BlockSize, Control, End, Error,
+            Received, Receiver, Segment, Sender,
         },
-        NodeId,
+        Object, Side,
     },
+    NodeId,
 };
 
 const OBJECT: Object = Object {

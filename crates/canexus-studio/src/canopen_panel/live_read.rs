@@ -8,13 +8,11 @@ use crate::{
         TxCommand,
     },
 };
-use canexus_core::{
-    canopen::{
-        dictionary::Address,
-        tools::live_read::{physical::Plan, ReadPlan},
-        NodeId,
-    },
-    event::ChannelId,
+use canexus_core::event::ChannelId;
+use canexus_plugin_canopen::canopen::{
+    dictionary::Address,
+    tools::live_read::{physical::Plan, ReadPlan},
+    NodeId,
 };
 use eframe::egui;
 use std::time::Duration;

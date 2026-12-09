@@ -2,10 +2,9 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{Heartbeat, Message, NodeId, Presence},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     protocol_plugin::{
-        builtin::{Canopen, CanopenConfig, Xcp, XcpConfig},
+        builtin::{Xcp, XcpConfig},
         Error, Input, Manifest, OpenError, ProtocolPlugin, Registry, CONTRACT_VERSION,
     },
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
@@ -15,6 +14,10 @@ use canexus_core::{
         AddressGranularity, ByteOrder, Padding, Response, State,
     },
     SourceId,
+};
+use canexus_plugin_canopen::{
+    canopen::{Heartbeat, Message, NodeId, Presence},
+    plugin::{Canopen, CanopenConfig},
 };
 use std::{convert::Infallible, time::Duration};
 

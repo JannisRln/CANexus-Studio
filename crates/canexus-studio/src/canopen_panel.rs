@@ -1,6 +1,6 @@
 //! Dockable CANopen network explorer using a separate virtual controller.
 
-use canexus_core::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
+use canexus_plugin_canopen::canopen::{dictionary::Address, Heartbeat, NmtCommand, NodeId, Presence};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 

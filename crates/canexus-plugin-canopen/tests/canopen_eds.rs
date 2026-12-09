@@ -2,16 +2,16 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        dictionary::{Access, Address, DataType, PdoAccess, Value, Width},
-        eds::{resolve_resource, Description, Error, Format, Limits, Problem, ReadError},
-        pdo::{Kind, MappingError, Number},
-        NodeId,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     project_path::{ProjectPathContext, ProjectPathError},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    dictionary::{Access, Address, DataType, PdoAccess, Value, Width},
+    eds::{resolve_resource, Description, Error, Format, Limits, Problem, ReadError},
+    pdo::{Kind, MappingError, Number},
+    NodeId,
 };
 use std::time::Duration;
 
@@ -124,7 +124,7 @@ fn problem(text: &str) -> Error {
 
 fn mapping(
     description: &Description,
-) -> Result<Option<canexus_core::canopen::pdo::Mapping>, Error> {
+) -> Result<Option<canexus_plugin_canopen::canopen::pdo::Mapping>, Error> {
     description.compile_pdo(
         SourceId::new(1),
         ChannelId::new(2),

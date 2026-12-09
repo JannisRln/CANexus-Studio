@@ -3,10 +3,10 @@
 
 use canexus_core::{
     can::CanFrame,
-    canopen::{sdo, NodeId},
     event::{ChannelId, Observed},
     SourceId,
 };
+use canexus_plugin_canopen::canopen::{sdo, NodeId};
 use std::time::Duration;
 
 const CAPACITY: usize = 256;

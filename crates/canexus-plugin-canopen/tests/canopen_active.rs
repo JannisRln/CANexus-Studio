@@ -2,22 +2,22 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        nmt,
-        sdo::{
-            self,
-            client::{
-                self, Authorization, Config, Endpoint, Error, Permission, Poll, Request, Status,
-                Transfer, Update,
-            },
-            virtual_node::{self, Access, Fixture, Length, Node},
-            Object,
-        },
-        Heartbeat, NetworkMonitor, NmtCommand, NmtTarget, NodeId, Presence,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    nmt,
+    sdo::{
+        self,
+        client::{
+            self, Authorization, Config, Endpoint, Error, Permission, Poll, Request, Status,
+            Transfer, Update,
+        },
+        virtual_node::{self, Access, Fixture, Length, Node},
+        Object,
+    },
+    Heartbeat, NetworkMonitor, NmtCommand, NmtTarget, NodeId, Presence,
 };
 use std::time::Duration;
 

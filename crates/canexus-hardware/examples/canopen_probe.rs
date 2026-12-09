@@ -3,18 +3,18 @@
 
 use canexus_core::{
     can::CanFrame,
-    canopen::{
-        sdo::{
-            client::{Authorization, Config, Endpoint, Permission, Request},
-            scheduler::{Dispatch, Drive, Live, Owner, Receive, Report},
-            Object,
-        },
-        Heartbeat, NetworkMonitor, NodeId, Presence,
-    },
     event::{ChannelId, EventDirection, Observed},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality},
     transmit::{TargetKind, TxAuthorization, TxConfig, TxRequest, TxScheduler},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    sdo::{
+        client::{Authorization, Config, Endpoint, Permission, Request},
+        scheduler::{Dispatch, Drive, Live, Owner, Receive, Report},
+        Object,
+    },
+    Heartbeat, NetworkMonitor, NodeId, Presence,
 };
 use canexus_hardware::{Adapter, BusHealth, BusState, Channel, OpenMode, Poll, Timing, TxOutcome};
 use std::{

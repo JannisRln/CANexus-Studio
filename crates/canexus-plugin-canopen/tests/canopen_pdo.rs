@@ -2,18 +2,18 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        dictionary::{
-            Access, Address, DataType, Dictionary, DictionaryError, Entry, PdoAccess, Value,
-            ValueError, Width,
-        },
-        pdo::{DecodeError, Descriptor, EncodeError, Kind, Mapping, MappingError, Number, Route},
-        NodeId,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     virtual_can::{VirtualCanAdapter, VirtualCanFixture},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    dictionary::{
+        Access, Address, DataType, Dictionary, DictionaryError, Entry, PdoAccess, Value,
+        ValueError, Width,
+    },
+    pdo::{DecodeError, Descriptor, EncodeError, Kind, Mapping, MappingError, Number, Route},
+    NodeId,
 };
 use std::time::Duration;
 

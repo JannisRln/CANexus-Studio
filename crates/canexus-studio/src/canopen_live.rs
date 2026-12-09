@@ -3,11 +3,11 @@
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
-    canopen::{sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence},
     event::{ChannelId, EventDirection, Observed},
     time::TimestampQuality,
     SourceId,
 };
+use canexus_plugin_canopen::canopen::{sdo, NetworkMonitor, NmtCommand, NodeId, NodeSnapshot, Presence};
 use canexus_hardware::{worker::Health, BusState};
 use eframe::egui;
 use std::{
@@ -823,7 +823,7 @@ mod tests {
         assert_eq!(row.command, Some(NmtCommand::Start));
         assert_eq!(
             row.report.unwrap().heartbeat.unwrap().value,
-            canexus_core::canopen::Heartbeat::PreOperational
+            canexus_plugin_canopen::canopen::Heartbeat::PreOperational
         );
         assert!(row.report.unwrap().emergency.is_none());
     }

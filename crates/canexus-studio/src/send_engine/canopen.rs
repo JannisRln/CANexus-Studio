@@ -6,22 +6,22 @@
 
 use canexus_core::{
     can::CanFrame,
-    canopen::{
-        self,
-        sdo::{
-            client::{Authorization, Completion, Config, Permission},
-            scheduler::{host::Routed, Dispatch, Live},
-        },
-        tools::live_read::{
-            physical::{PhysicalRead, Plan, State, MAX_READ_BYTES},
-            Interpretation,
-        },
-        Heartbeat, Message, NmtTarget,
-    },
     event::{ChannelId, EventDirection, Observed},
     time::{TimestampOrigin, TimestampQuality},
     transmit::{RequestId, TxAuthorization, TxFailure, TxRequest, TxScheduler},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    self,
+    sdo::{
+        client::{Authorization, Completion, Config, Permission},
+        scheduler::{host::Routed, Dispatch, Live},
+    },
+    tools::live_read::{
+        physical::{PhysicalRead, Plan, State, MAX_READ_BYTES},
+        Interpretation,
+    },
+    Heartbeat, Message, NmtTarget,
 };
 use canexus_hardware::{
     worker::{Health, Phase},
@@ -585,10 +585,10 @@ mod tests {
     };
     use canexus_core::{
         can::{CanFrameFlags, CanId},
-        canopen::{dictionary::Address, sdo::client::Endpoint, tools::live_read::ReadPlan, NodeId},
         event::RawEventId,
         time::{ClockDomainId, EventTimestamp, TimestampResolution},
     };
+    use canexus_plugin_canopen::canopen::{dictionary::Address, sdo::client::Endpoint, tools::live_read::ReadPlan, NodeId};
     use canexus_hardware::{
         worker::{TxFault, TxReport},
         BusHealth, ChannelCaps,
@@ -1015,7 +1015,7 @@ mod tests {
     }
 
     fn write_request() -> SdoRequest {
-        use canexus_core::canopen::{
+        use canexus_plugin_canopen::canopen::{
             eds::{Description, Format, Limits},
             tools::live_write::WritePlan,
         };

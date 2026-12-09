@@ -7,24 +7,24 @@ use crate::tx_service::SdoGate;
 use canexus_core::{
     app_service::ErrorKind,
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        dictionary::{Address, Value},
-        eds::{Description, Format, Limits},
-        nmt,
-        pdo::{Kind, Mapping, Number},
-        sdo::{
-            client::{
-                self, Authorization, Config, Endpoint, Permission, Poll, Request, Transfer, Update,
-            },
-            virtual_node::{self, Access, Fixture, Length, Node},
-            Object,
-        },
-        Emergency, Heartbeat, NetworkMonitor, NmtCommand, NmtTarget, NodeId, NodeSnapshot,
-        Presence,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    dictionary::{Address, Value},
+    eds::{Description, Format, Limits},
+    nmt,
+    pdo::{Kind, Mapping, Number},
+    sdo::{
+        client::{
+            self, Authorization, Config, Endpoint, Permission, Poll, Request, Transfer, Update,
+        },
+        virtual_node::{self, Access, Fixture, Length, Node},
+        Object,
+    },
+    Emergency, Heartbeat, NetworkMonitor, NmtCommand, NmtTarget, NodeId, NodeSnapshot,
+    Presence,
 };
 use std::{collections::VecDeque, time::Duration};
 
@@ -659,7 +659,7 @@ impl Network {
             .description
             .object(address)
             .ok_or(OperationError::UnknownObject)?;
-        if object.access != canexus_core::canopen::dictionary::Access::ReadWrite {
+        if object.access != canexus_plugin_canopen::canopen::dictionary::Access::ReadWrite {
             return Err(OperationError::AccessDenied);
         }
         let entry = object.entry().ok_or(OperationError::InvalidFixture)?;

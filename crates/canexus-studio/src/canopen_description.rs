@@ -3,15 +3,15 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags},
-    canopen::{
-        dictionary::{Address, Value},
-        eds::{Description, Diagnostic, Format, Limits, Problem},
-        pdo::{Kind, Mapping, Number, Sample},
-        NodeId,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    dictionary::{Address, Value},
+    eds::{Description, Diagnostic, Format, Limits, Problem},
+    pdo::{Kind, Mapping, Number, Sample},
+    NodeId,
 };
 use eframe::egui;
 use std::{
@@ -570,8 +570,8 @@ impl DescriptionWorkbench {
     /// Snapshot a readable selected object; metadata is not TX permission.
     pub(crate) fn selected_read_plan(
         &self,
-        endpoint: canexus_core::canopen::sdo::client::Endpoint,
-    ) -> Result<canexus_core::canopen::tools::live_read::ReadPlan, String> {
+        endpoint: canexus_plugin_canopen::canopen::sdo::client::Endpoint,
+    ) -> Result<canexus_plugin_canopen::canopen::tools::live_read::ReadPlan, String> {
         if self.job.is_some() || self.error.is_some() {
             return Err("Description is loading or has an import error".into());
         }
@@ -585,7 +585,7 @@ impl DescriptionWorkbench {
         let address = self
             .selected
             .ok_or("Select an Object Dictionary entry first")?;
-        canexus_core::canopen::tools::live_read::ReadPlan::described(
+        canexus_plugin_canopen::canopen::tools::live_read::ReadPlan::described(
             endpoint,
             &loaded.description,
             address,
@@ -596,9 +596,9 @@ impl DescriptionWorkbench {
     /// Build a typed write plan from the selected validated description.
     pub(crate) fn selected_write_plan(
         &self,
-        endpoint: canexus_core::canopen::sdo::client::Endpoint,
+        endpoint: canexus_plugin_canopen::canopen::sdo::client::Endpoint,
         value: &str,
-    ) -> Result<canexus_core::canopen::tools::live_write::WritePlan, String> {
+    ) -> Result<canexus_plugin_canopen::canopen::tools::live_write::WritePlan, String> {
         if self.job.is_some() || self.error.is_some() {
             return Err("Description is loading or has an import error".into());
         }
@@ -612,7 +612,7 @@ impl DescriptionWorkbench {
         let address = self
             .selected
             .ok_or("Select an Object Dictionary entry first")?;
-        canexus_core::canopen::tools::live_write::WritePlan::described(
+        canexus_plugin_canopen::canopen::tools::live_write::WritePlan::described(
             endpoint,
             &loaded.description,
             address,

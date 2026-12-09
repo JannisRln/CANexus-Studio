@@ -2,16 +2,16 @@
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
-    canopen::{
-        sdo::{
-            self, ConfigError, DecodeError, Direction, Error, Mode, Monitor, Object, Side, Update,
-        },
-        NodeId,
-    },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
     virtual_can::{VirtualCanAdapter, VirtualCanFixture},
     SourceId,
+};
+use canexus_plugin_canopen::canopen::{
+    sdo::{
+        self, ConfigError, DecodeError, Direction, Error, Mode, Monitor, Object, Side, Update,
+    },
+    NodeId,
 };
 use std::time::Duration;
 

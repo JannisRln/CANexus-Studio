@@ -11,6 +11,9 @@ rust-version.workspace = true
 canexus-core = { path = "../canexus-core" }
 libloading = "0.8.9"
 
+[dev-dependencies]
+canexus-plugin-canopen = { path = "../canexus-plugin-canopen" }
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
