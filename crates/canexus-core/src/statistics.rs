@@ -5,6 +5,7 @@
 //! decimated data.
 
 pub mod bus_load;
+pub mod message_timing;
 pub mod traffic;
 
 /// Invalid input to finite-sample statistics.
