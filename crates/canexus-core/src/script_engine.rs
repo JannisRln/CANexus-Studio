@@ -1311,15 +1311,29 @@ mod tests {
         fixture.write(
             "sdk.py",
             r#"import canexus
+import time
+
+# The host deliberately refuses a busy service lock rather than blocking capture.
+# Retry only read-only fixture requests, not authorization or transport errors.
+def read_with_backpressure(call):
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            return call()
+        except canexus.ScriptApiError as error:
+            if error.code != "unavailable" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
 assert canexus.ping() == {"ipc_version": 1}
 try:
-    canexus.poll_signals()
+    read_with_backpressure(canexus.poll_signals)
 except canexus.ScriptApiError as error:
     assert error.code == "permission_denied"
 else:
     raise AssertionError("unexpected DBC catalog")
-assert canexus.project_info()["name"] == "fixture"
-page = canexus.trace(1)
+assert read_with_backpressure(canexus.project_info)["name"] == "fixture"
+page = read_with_backpressure(lambda: canexus.trace(1))
 assert page["rows"][0]["data"] == [0, 255]
 assert page["rows"][0]["sequence"] == 12
 print("sdk success")
@@ -1328,9 +1342,23 @@ print("sdk success")
         fixture.write(
             "denied.py",
             r#"import canexus
+import time
+
+# The host deliberately refuses a busy service lock rather than blocking capture.
+# Retry only read-only fixture requests, not authorization or transport errors.
+def read_with_backpressure(call):
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            return call()
+        except canexus.ScriptApiError as error:
+            if error.code != "unavailable" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
 for call in (canexus.project_info, canexus.trace, canexus.poll_can):
     try:
-        call()
+        read_with_backpressure(call)
     except canexus.ScriptApiError as error:
         assert error.code == "permission_denied"
     else:
@@ -1359,18 +1387,21 @@ print("denial success")
                 )
                 .unwrap();
             finished(&mut engine, id);
-            assert_eq!(
-                engine.poll(id).unwrap(),
-                ScriptState::Exited {
-                    success: true,
-                    code: Some(0),
-                }
-            );
+            let state = engine.poll(id).unwrap();
             let mut output = Vec::new();
             while let Some(chunk) = engine.read_output(id, OutputStream::Stderr).unwrap() {
                 output.extend(chunk);
             }
-            assert!(String::from_utf8_lossy(&output).contains("success"));
+            let diagnostic = String::from_utf8_lossy(&output);
+            assert_eq!(
+                state,
+                ScriptState::Exited {
+                    success: true,
+                    code: Some(0),
+                },
+                "{name}: {diagnostic}"
+            );
+            assert!(diagnostic.contains("success"), "{name}: {diagnostic}");
             assert!(engine
                 .read_output(id, OutputStream::Stdout)
                 .unwrap()
