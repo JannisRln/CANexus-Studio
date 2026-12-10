@@ -438,8 +438,9 @@ fn authorized_host_delivery_resets_on_queue_loss_and_revokes_feed() {
     .unwrap();
     host.set_enabled(MANIFEST.id, true).unwrap();
     let instance = host
-        .open(
+        .open_measurement(
             &mut service,
+            session,
             Requirement {
                 id: MANIFEST.id,
                 minimum: MANIFEST.version,
@@ -477,7 +478,8 @@ fn authorized_host_delivery_resets_on_queue_loss_and_revokes_feed() {
         id: CanId::standard(0x123).unwrap(),
         ..cfg
     };
-    submit(1, unrelated, &[0]);
+    // A queued complete message predating a known loss must not be published.
+    submit(1, cfg, &[0x01, 0x42]);
     submit(2, unrelated, &[0]); // bounded queue deliberately overflows
     assert_eq!(
         host.capture_status(instance, feed).unwrap().overflow_events,
