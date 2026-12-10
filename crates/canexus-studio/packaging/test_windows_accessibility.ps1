@@ -1352,14 +1352,23 @@ function Wait-ForMatchingRows {
             Start-Sleep -Milliseconds 100
             continue
         }
-        foreach ($element in (Get-RawWindowDescendants -Window $window)) {
-            try {
-                if ($element.Current.Name -match '^Matching rows: ([1-9]\d*)$') {
-                    return [int] $Matches[1]
+        $sequences = @(
+            foreach ($element in (Get-RawWindowDescendants -Window $window)) {
+                try {
+                    $current = $element.Current
+                    $name = Get-AccessibleElementName -Element $element
+                    if ($current.ControlType -eq [System.Windows.Automation.ControlType]::Button -and
+                        -not $current.IsOffscreen -and $name -match '^\d+$') {
+                        [int] $name
+                    }
+                }
+                catch [System.Windows.Automation.ElementNotAvailableException] {
                 }
             }
-            catch [System.Windows.Automation.ElementNotAvailableException] {
-            }
+        )
+        # The virtual fixture emits CAN ID 0x123 every fourth sequence.
+        if ($sequences.Count -gt 0 -and @($sequences | Where-Object { ($_ % 4) -ne 0 }).Count -eq 0) {
+            return $sequences.Count
         }
         Start-Sleep -Milliseconds 100
     }
