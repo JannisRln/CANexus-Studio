@@ -463,11 +463,21 @@ fn failed_segment_is_cut_back_to_committed_length_despite_transient_failure() {
     wait_until(|| spill.stats().failed_batches == 1);
     // The buffered bytes of the failed batch must not reach the file when the
     // writer is dropped, even though the device works again.
-    wait_until(|| spill.stats().segments == 1);
+    // Failure counters are published before sealing the segment. Segment count
+    // alone does not distinguish an active segment from a sealed one.
+    wait_until(|| {
+        let state = spill.shared.lock();
+        state.segments.len() == 1 && state.segments[0].sealed
+    });
     let committed = spill.stats().bytes;
     let files: Vec<_> = fs::read_dir(spill.directory()).unwrap().flatten().collect();
     assert_eq!(files.len(), 1);
-    assert_eq!(files[0].metadata().unwrap().len(), committed);
+    // Windows directory enumeration can return cached metadata. Query the
+    // file handle after the worker has finished truncating and closed it.
+    assert_eq!(
+        File::open(files[0].path()).unwrap().metadata().unwrap().len(),
+        committed
+    );
     let (rows, _) = query_all(&spill);
     assert_eq!(rows, (0..3 * PER_BATCH).collect::<Vec<_>>());
     spill.stop(WAIT);
