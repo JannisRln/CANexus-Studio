@@ -189,8 +189,6 @@ struct Trace {
     /// Whether this view's filter row is shown. Per view and transient; the
     /// Comparison Trace starts collapsed to leave rows visible in small windows.
     filters_open: bool,
-    /// Matching row count of the last drawn frame, shown on the paging row.
-    matching_rows: usize,
     /// Whether the column editor is shown; toggled from the paging row.
     columns_open: bool,
     /// Per-view placement preference; narrow panes keep the inline editors.
@@ -227,7 +225,6 @@ impl Default for Trace {
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
             filters_open: false,
-            matching_rows: 0,
             columns_open: false,
             side_tools: true,
             unseen: trace_unseen::UnseenTracker::default(),
@@ -922,7 +919,7 @@ impl Panels<'_> {
         );
     }
 
-    /// Draws changing paging text in the independent status strip.
+    /// Shows actionable page problems, not routine live-query progress.
     fn page_status(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -931,8 +928,12 @@ impl Panels<'_> {
         frozen: bool,
     ) {
         if let Some(query) = &snapshot.query[index] {
-            ui.label(query.state.headline())
-                .on_hover_text(format!("{} events indexed", query.state.scanned));
+            if query.state.error.is_some()
+                || (!query.state.auto_refresh
+                    && (query.state.searching.is_some() || query.state.loading_page))
+            {
+                ui.label(query.state.headline());
+            }
             for warning in query.state.warnings() {
                 ui.label(warning);
             }
@@ -943,16 +944,9 @@ impl Panels<'_> {
             return;
         }
         let pending = snapshot.anchors[index] != trace.page_anchor;
-        let first = snapshot.rows.first().map(|event| event.id.sequence);
-        let last = snapshot.rows.last().map(|event| event.id.sequence);
         if pending {
             ui.label("Loading Trace page");
-        } else if let (Some(first), Some(last)) = (first, last) {
-            ui.label(format!(
-                "Page {first}–{last} · {} retained",
-                snapshot.retained
-            ));
-        } else if snapshot.retained != 0 {
+        } else if snapshot.rows.is_empty() && snapshot.retained != 0 {
             ui.label("Requested range unavailable; Jump to Live");
         }
         Self::gap_labels(ui, &snapshot.gaps[index]);
@@ -1007,11 +1001,16 @@ impl Panels<'_> {
             trace.controls.get_mut(trace.mode).follow = false;
         }
         let stale = state.newer_events > 0 || state.released > 0;
+        let details = format!(
+            "Refresh search — update the whole-history query.\n{}\n{} events indexed",
+            state.headline(),
+            state.scanned
+        );
         if toolbar_icon(
             ui,
             ToolbarIcon::Refresh,
             "Refresh search",
-            "Refresh search — update the whole-history query.",
+            &details,
             None,
             !frozen && ready && !state.auto_refresh && stale,
         )
@@ -1193,8 +1192,7 @@ impl Panels<'_> {
         });
     }
 
-    /// A single, horizontally scrollable status line. Reserve the scrollbar
-    /// even when the text fits, so capture progress cannot change table height.
+    /// A reserved line for warnings and explicit user-action feedback only.
     fn trace_status(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -1204,22 +1202,8 @@ impl Panels<'_> {
         panel: Panel,
     ) {
         stable_status_strip(ui, "trace-status", |ui| {
+            ui.set_min_height(ui.spacing().interact_size.y);
             trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
-            ui.label(format!("Matching rows: {}", trace.matching_rows));
-            let controls = trace.controls.get(trace.mode);
-            let active = active_filter_columns(controls, trace.mode).len()
-                + usize::from(controls.signal_filter_active())
-                + controls.groups.active_count();
-            if active > 0 {
-                ui.label(format!("Filters: {active} active"));
-            }
-            if trace.mode == TraceMode::Fixed {
-                ui.label(if whole_history_scope(snapshot, index) {
-                    "One row per message · counts over the whole retained history"
-                } else {
-                    "One row per message · counts within current page"
-                });
-            }
             if let Some(text) = &trace.unseen_label {
                 ui.label(text);
             }
@@ -1766,21 +1750,10 @@ impl Panels<'_> {
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
                 Err(error) => {
-                    trace.matching_rows = 0;
                     ui.label(error);
                     return;
                 }
             };
-            // Whole-history results report all matches, not the page's rows.
-            let matching = snapshot.query[usize::from(*panel == Panel::ComparisonTrace)]
-                .as_ref()
-                .map_or(rows.len(), |query| {
-                    usize::try_from(query.state.total_matches).unwrap_or(usize::MAX)
-                });
-            if trace.matching_rows != matching {
-                trace.matching_rows = matching;
-                ui.ctx().request_repaint();
-            }
             trace.tools.selection.sync_mode(mode);
             let row_columns = visible_columns(mode, &trace.columns);
             let search_scroll = trace.tools.frame(
@@ -1811,11 +1784,7 @@ impl Panels<'_> {
             } else {
                 &[]
             };
-            let usable = trace_bus_events::mergeable(&rows, candidate, descending);
-            if !usable {
-                ui.label("Bus events hidden: non-monotonic time");
-            }
-            let bus_slice = if usable { candidate } else { &[] };
+            let bus_slice = trace.bus_events.visible_events(&rows, candidate, descending);
             let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
             if merged.is_empty() {
                 ui.label("No frames match the current view.");
@@ -5726,12 +5695,12 @@ mod tests {
             let mut expected = None;
             for step in 0..4 {
                 if step == 2 {
-                    trace.matching_rows = 123_456_789;
                     trace.unseen_label = Some("123456789 new since pause".to_owned());
                     snapshot.query[0] = Some(Arc::new(trace_query_view::QueryView {
                         stats: Arc::default(),
                         state: trace_query_view::QueryState {
                             searching: Some(0.95),
+                            auto_refresh: true,
                             total_matches: 123_456_789,
                             newer_events: 999_999,
                             ..Default::default()
