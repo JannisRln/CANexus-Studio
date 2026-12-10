@@ -228,12 +228,10 @@ impl ScriptWorker {
             } else if self
                 .compile_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                return self.terminate(ScriptState::TimedOut, None);
-            } else if self
-                .tests
-                .as_ref()
-                .is_some_and(|tests| tests.lock().is_ok_and(|tests| tests.expired()))
+                || self
+                    .tests
+                    .as_ref()
+                    .is_some_and(|tests| tests.lock().is_ok_and(|tests| tests.expired()))
             {
                 return self.terminate(ScriptState::TimedOut, None);
             } else if let Some(reason) = self.bridge.as_ref().and_then(Bridge::scope_end) {
