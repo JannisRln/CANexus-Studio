@@ -1,9 +1,10 @@
 //! Project-aware native plugin manager. No native calls or file reads on
-//! the GUI thread. The initial renderer lives in a manager window; the
-//! independent Craft docking adapter is a separate integration gate.
+//! the GUI thread. Native descriptors can contribute host-rendered widgets
+//! to the existing Craft project workspace after explicit activation.
 
 use canexus_core::{
     plugin_host::{
+        catalog::{Catalog, Provider},
         panel::{Control, Reply, Status, MAX_VIEWS},
         Capabilities, Kind,
     },
@@ -12,13 +13,16 @@ use canexus_core::{
         trust::{Pin, Store},
         Sha256Digest, Target,
     },
+    protocol_plugin::{self, builtin::Xcp, j1939::J1939, ProtocolPlugin},
 };
 use canexus_plugin_native::panel_session::{
     self, Operation, Prepared, ServiceBinding, Session, Snapshot,
 };
-use canexus_project::{LoadedProject, PluginRequirements, PluginState, Severity};
+use canexus_project::{LoadedProject, PluginRequirements, Severity, WorkspaceDefinition};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, RwLock},
     thread,
@@ -30,6 +34,44 @@ use crate::service_link::{LiveService, ServiceLink};
 mod j1939;
 
 const MAX_PATH: usize = 4096;
+
+const BUILTINS: [protocol_plugin::Manifest; 4] = [
+    canexus_plugin_canopen::plugin::Canopen::MANIFEST,
+    canexus_plugin_isotp::plugin::Isotp::MANIFEST,
+    J1939::MANIFEST,
+    Xcp::MANIFEST,
+];
+
+pub(crate) const NATIVE_WIDGET_KIND: &str = "plugin.native";
+
+/// Portable provider reference only. Loading a page never approves or
+/// executes code, and no package path or worker token is persisted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeWidget {
+    pub(crate) plugin: String,
+    pub(crate) panel: String,
+    pub(crate) state_version: u16,
+}
+
+impl NativeWidget {
+    pub(crate) fn valid(&self) -> bool {
+        plugin_package::valid_id(&self.plugin)
+            && plugin_package::valid_id(&self.panel)
+            && self.state_version != 0
+    }
+}
+
+pub(crate) struct NativeWidgetType {
+    pub(crate) title: String,
+    pub(crate) binding: NativeWidget,
+}
+
+// IDs are stable across page moves and float/redock. Hashing also maps
+// legacy mixed-case portable widget IDs into the native ID grammar.
+fn dock_view_id(widget: &str) -> String {
+    format!("dock-{}", Sha256Digest::of(widget.as_bytes()))
+}
 
 #[derive(Clone)]
 struct Project {
@@ -131,45 +173,53 @@ fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
     let catalog = plugin_package::discover(&[paths.root])
         .map_err(|error| format!("{:?}: {:?}", error.path, error.problem))?;
     let trust = Store::load(&paths.trust).map_err(|error| format!("Local trust: {error:?}"))?;
+    let catalog = Catalog::new(&BUILTINS, &catalog);
     Ok(project
         .requirements
-        .resolve(&catalog, target, &trust)
-        .into_iter()
-        .map(|row| {
-            let id = row.requirement.id().to_owned();
-            match row.state {
-                PluginState::Unavailable(error) => Row {
-                    id,
-                    status: format!("{error:?}"),
-                    pin: None,
-                    activatable: false,
-                },
-                PluginState::Available { pin, approved } => {
-                    let package = catalog
-                        .resolve(row.requirement.requirement(), target)
-                        .expect("same catalog resolution");
-                    let eligible = package.manifest().kind() == Kind::Panel
-                        && package.manifest().capabilities() == Capabilities::default();
-                    let [a, b, c] = pin.version();
-                    Row {
-                        id,
-                        status: format!(
-                            "{a}.{b}.{c} · {} · {}",
-                            if approved {
-                                "Approved metadata"
-                            } else {
-                                "Unapproved"
-                            },
-                            if eligible {
-                                "Command-only panel"
-                            } else {
-                                "Runtime integration not available"
-                            }
-                        ),
-                        pin: Some(pin),
-                        activatable: approved && eligible && !project.invalid,
-                    }
+        .iter()
+        .map(|requirement| {
+            let id = requirement.id().to_owned();
+            let unavailable = |status: String| Row {
+                id: id.clone(),
+                status,
+                pin: None,
+                activatable: false,
+            };
+            let package = match catalog.resolve(requirement.requirement(), target) {
+                Ok(Provider::Native(package)) => package,
+                Ok(Provider::Builtin(manifest)) => {
+                    let [a, b, c] = manifest.version;
+                    return unavailable(format!(
+                        "{a}.{b}.{c} · Built-in protocol; configured through its protocol tools"
+                    ));
                 }
+                Err(error) => return unavailable(format!("{error:?}")),
+            };
+            let pin = match Pin::candidate(package, target) {
+                Ok(pin) => pin,
+                Err(error) => return unavailable(format!("{error:?}")),
+            };
+            let approved = trust.is_approved(&pin);
+            let eligible = package.manifest().kind() == Kind::Panel
+                && package.manifest().capabilities() == Capabilities::default();
+            let [a, b, c] = pin.version();
+            Row {
+                id,
+                status: format!(
+                    "{a}.{b}.{c} · {} · {}",
+                    if approved {
+                        "Approved metadata"
+                    } else {
+                        "Unapproved"
+                    },
+                    if eligible {
+                        "Command-only panel"
+                    } else {
+                        "Runtime integration not available"
+                    }
+                ),
+                pin: Some(pin),
+                activatable: approved && eligible && !project.invalid,
             }
         })
         .collect())
@@ -182,6 +232,18 @@ fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel
     let catalog = plugin_package::discover(std::slice::from_ref(&paths.root))
         .map_err(|error| fail(format!("Catalog: {:?}", error.problem)))?;
     let trust = Store::load(&paths.trust).map_err(|error| fail(format!("Trust: {error:?}")))?;
+    let requirement = project
+        .requirements
+        .get(pin.id())
+        .ok_or_else(|| fail("Plugin is not declared".into()))?;
+    if !matches!(
+        Catalog::new(&BUILTINS, &catalog).resolve(requirement.requirement(), target),
+        Ok(Provider::Native(_))
+    ) {
+        return Err(fail(
+            "Plugin provider is ambiguous or unavailable; scan again".into(),
+        ));
+    }
     let image = project
         .requirements
         .prepare(pin.id(), &catalog, target, &trust)
@@ -220,6 +282,7 @@ pub(crate) struct PluginUi {
     message: Option<String>,
     last_reply: Option<(String, String, String)>,
     pending_reply: Option<(String, String)>,
+    dock_replies: BTreeMap<String, (String, String)>,
     j1939: j1939::Panel,
 }
 
@@ -248,6 +311,7 @@ impl PluginUi {
             message: None,
             last_reply: None,
             pending_reply: None,
+            dock_replies: BTreeMap::new(),
             j1939: j1939::Panel::default(),
         }
     }
@@ -277,6 +341,7 @@ impl PluginUi {
         self.consent = false;
         self.pending_reply = None;
         self.last_reply = None;
+        self.dock_replies.clear();
     }
 
     /// Called by the application on capture start and final stop.
@@ -362,7 +427,11 @@ impl PluginUi {
                         Reply::Command(bytes) => format!("{bytes:02X?}"),
                     };
                     if let Some((view, control)) = self.pending_reply.take() {
-                        self.last_reply = Some((view, control, text));
+                        if view.starts_with("dock-") {
+                            self.dock_replies.insert(view, (control, text));
+                        } else {
+                            self.last_reply = Some((view, control, text));
+                        }
                     }
                     self.message = None;
                 }
@@ -440,6 +509,162 @@ impl PluginUi {
         }
     }
 
+    /// Offer only verified live schema descriptors, not manifest guesses.
+    pub(crate) fn widget_types(&self) -> Vec<NativeWidgetType> {
+        self.snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
+            snapshot
+                .panels
+                .iter()
+                .map(|panel| NativeWidgetType {
+                    title: panel.title.clone(),
+                    binding: NativeWidget {
+                        plugin: snapshot.plugin_id.clone(),
+                        panel: panel.id.clone(),
+                        state_version: panel.state_version,
+                    },
+                })
+                .collect()
+        })
+    }
+
+    /// Drop removed dock presentations only, across all pages, never the
+    /// plugin runtime or views owned by the independent manager.
+    pub(crate) fn prune_docked(&mut self, model: &WorkspaceDefinition) {
+        if self.session.as_ref().is_none_or(Session::busy) {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if !snapshot
+            .views
+            .iter()
+            .any(|view| view.saved.id().starts_with("dock-"))
+        {
+            return;
+        }
+        let desired: BTreeSet<_> = model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .filter(|widget| widget.kind == NATIVE_WIDGET_KIND)
+            .map(|widget| dock_view_id(&widget.id))
+            .collect();
+        let orphan = snapshot.views.iter().find(|view| {
+            view.saved.id().starts_with("dock-") && !desired.contains(view.saved.id())
+        });
+        if let Some(view) = orphan {
+            let id = view.saved.id().to_owned();
+            self.dock_replies.remove(&id);
+            self.submit(Operation::Remove { view: id }, None);
+        }
+    }
+
+    /// Render a single stable Craft widget using only the worker snapshot.
+    /// Moving or floating a widget never recreates its native runtime.
+    pub(crate) fn render_docked(
+        &mut self,
+        ui: &mut egui::Ui,
+        widget: &str,
+        binding: &NativeWidget,
+    ) {
+        let Some(snapshot) = self
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.plugin_id == binding.plugin)
+        else {
+            ui.label(format!("Plugin {} is not active.", binding.plugin));
+            ui.label("The saved widget remains in the project.");
+            if ui.button("Open Plugin Manager").clicked() {
+                self.open();
+            }
+            return;
+        };
+        if !snapshot
+            .panels
+            .iter()
+            .any(|panel| panel.id == binding.panel && panel.state_version == binding.state_version)
+        {
+            ui.label("The installed plugin does not provide this compatible widget schema.");
+            return;
+        }
+        let id = dock_view_id(widget);
+        let busy = self.session.as_ref().is_some_and(Session::busy);
+        let mut operation = None;
+        let mut reply = None;
+        if busy {
+            ui.spinner();
+        }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
+        ui.add_enabled_ui(!busy, |ui| {
+            let Some(view) = snapshot.views.iter().find(|view| view.saved.id() == id) else {
+                if ui
+                    .add_enabled(
+                        snapshot.views.len() < MAX_VIEWS,
+                        egui::Button::new("Open plugin widget"),
+                    )
+                    .clicked()
+                {
+                    operation = Some(Operation::Create {
+                        view: id.clone(),
+                        panel: binding.panel.clone(),
+                    });
+                }
+                return;
+            };
+            if view.saved.panel_id() != binding.panel
+                || view.saved.state_version() != binding.state_version
+            {
+                ui.label("Saved local plugin state is incompatible; no command is enabled.");
+                return;
+            }
+            match view.status {
+                Status::Hidden => {
+                    if ui.button("Reopen plugin widget").clicked() {
+                        operation = Some(Operation::Show { view: id.clone() });
+                    }
+                }
+                Status::Placeholder(problem) => {
+                    ui.label(format!("Unavailable: {problem:?}"));
+                }
+                Status::Bound(token) => {
+                    if let Some(panel) = &view.panel {
+                        for control in &panel.controls {
+                            ui.push_id(control.id(), |ui| match control {
+                                Control::Text { text, .. } => {
+                                    ui.label(text);
+                                }
+                                Control::Button { label, .. } | Control::Readout { label, .. } => {
+                                    if ui.button(label).clicked() {
+                                        operation = Some(Operation::Invoke {
+                                            token,
+                                            control: control.id().to_owned(),
+                                        });
+                                        reply = Some((id.clone(), control.id().to_owned()));
+                                    }
+                                    if let Some((control_id, value)) = self.dock_replies.get(&id) {
+                                        if control_id == control.id() {
+                                            ui.label(value);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if ui.button("Save local plugin state").clicked() {
+                        operation = Some(Operation::Save);
+                        reply = None;
+                    }
+                }
+            }
+        });
+        if let Some(operation) = operation {
+            self.submit(operation, reply);
+        }
+    }
+
     pub(crate) fn window(&mut self, ctx: &egui::Context) {
         self.j1939
             .window(ctx, self.capture.as_ref().and_then(ServiceLink::live));
@@ -461,6 +686,10 @@ impl PluginUi {
 
     fn render(&mut self, ui: &mut egui::Ui) {
         ui.heading("Built-in protocol plugins");
+        for manifest in BUILTINS {
+            let [a, b, c] = manifest.version;
+            ui.label(format!("{} {a}.{b}.{c}", manifest.id));
+        }
         if ui.button("J1939 Network & Diagnostics").clicked() {
             self.j1939.open();
         }
@@ -580,7 +809,7 @@ impl PluginUi {
                         }
                     }
                 }
-                for view in &snapshot.views {
+                for view in snapshot.views.iter().filter(|view| !view.saved.id().starts_with("dock-")) {
                     let id = view.saved.id().to_owned();
                     ui.push_id(&id, |ui| {
                         ui.group(|ui| {
@@ -812,6 +1041,91 @@ mod tests {
         );
         wait(&mut manager, &ctx);
         assert_eq!(manager.last_reply.as_ref().unwrap().2, "[03]");
+
+        // Independently built native schema contributes an actual Craft
+        // widget type; the worker state is shared, view identities are not.
+        let types = manager.widget_types();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].title, "Native counter");
+        let binding = types[0].binding.clone();
+        let first = dock_view_id("widget-a");
+        let second = dock_view_id("widget-b");
+        for id in [&first, &second] {
+            manager.submit(
+                Operation::Create {
+                    view: id.clone(),
+                    panel: binding.panel.clone(),
+                },
+                None,
+            );
+            wait(&mut manager, &ctx);
+        }
+        let token_for = |manager: &PluginUi, id: &str| {
+            let view = manager
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .views
+                .iter()
+                .find(|view| view.saved.id() == id)
+                .unwrap();
+            let Status::Bound(token) = view.status else {
+                panic!("dock widget was not bound");
+            };
+            token
+        };
+        let first_token = token_for(&manager, &first);
+        let second_token = token_for(&manager, &second);
+        assert_ne!(first_token, second_token);
+        manager.submit(
+            Operation::Invoke {
+                token: first_token,
+                control: "value".into(),
+            },
+            Some((first.clone(), "value".into())),
+        );
+        wait(&mut manager, &ctx);
+        assert_eq!(manager.dock_replies[&first].1, "3");
+        assert!(!manager.dock_replies.contains_key(&second));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            manager.render_docked(ui, "widget-a", &binding);
+            manager.render_docked(ui, "widget-b", &binding);
+        });
+        // Headless renderer test: no GPU consumes the font atlas upload.
+        output.textures_delta.clear();
+        assert_eq!(token_for(&manager, &first), first_token);
+        assert_eq!(token_for(&manager, &second), second_token);
+
+        // A widget removal only releases that view; the other view and
+        // shared plugin command runtime remain usable.
+        let model = WorkspaceDefinition::new(
+            "page".into(),
+            vec![canexus_project::WorkspacePage {
+                id: "page".into(),
+                name: "Page".into(),
+                floating: false,
+                root: Some("root".into()),
+                widgets: vec![canexus_project::WidgetInstance {
+                    id: "widget-b".into(),
+                    kind: NATIVE_WIDGET_KIND.into(),
+                    title: "Native counter".into(),
+                    configuration_version: 1,
+                    configuration: serde_json::to_string(&binding).unwrap(),
+                }],
+                nodes: vec![canexus_project::DockNode::Tabs {
+                    id: "root".into(),
+                    widgets: vec!["widget-b".into()],
+                    active: 0,
+                }],
+                floating_groups: Vec::new(),
+            }],
+        )
+        .unwrap();
+        manager.prune_docked(&model);
+        wait(&mut manager, &ctx);
+        assert!(!manager.dock_replies.contains_key(&first));
+        assert_eq!(manager.snapshot.as_ref().unwrap().views.len(), 2);
+        assert_eq!(token_for(&manager, &second), second_token);
         manager.submit(Operation::Save, None);
         wait(&mut manager, &ctx);
         let path = workspace_file(
@@ -829,6 +1143,8 @@ mod tests {
         manager.set_project(None);
         wait(&mut manager, &ctx);
         assert!(manager.rows.is_empty() && manager.snapshot.is_none());
+        assert!(manager.widget_types().is_empty());
+        assert!(manager.dock_replies.is_empty());
         assert!(!manager.scanned);
         assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
     }
