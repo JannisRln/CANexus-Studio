@@ -992,7 +992,10 @@ impl ProjectUi {
             "Saved configuration · not an active runtime snapshot"
         });
         ui.label("Logical channels and saved local assignments");
-        if ui.selectable_label(selected.is_none(), "All channels").clicked() {
+        if ui
+            .selectable_label(selected.is_none(), "All channels")
+            .clicked()
+        {
             selected = None;
         }
         egui::Grid::new(id.with("assignments"))
