@@ -19,7 +19,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub mod dependencies;
 pub mod trust;
+
+use dependencies::{Dependency, PlanError, MAX_DEPENDENCIES};
 
 pub const SCHEMA_VERSION: u16 = 2;
 pub const MANIFEST_FILE: &str = "plugin.json";
@@ -179,6 +182,8 @@ struct RawManifest {
     host_contract: u16,
     kind: Role,
     capabilities: DeclaredCapabilities,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
     actions: Vec<Action>,
     artifacts: Vec<Artifact>,
 }
@@ -191,6 +196,7 @@ pub struct Manifest {
     host_contract: u16,
     kind: Kind,
     capabilities: Capabilities,
+    dependencies: Vec<Dependency>,
     actions: Vec<Action>,
     artifacts: Vec<Artifact>,
 }
@@ -222,6 +228,11 @@ impl Manifest {
     }
 
     #[must_use]
+    pub fn dependencies(&self) -> &[Dependency] {
+        &self.dependencies
+    }
+
+    #[must_use]
     pub fn actions(&self) -> &[Action] {
         &self.actions
     }
@@ -245,6 +256,7 @@ pub enum Problem {
     UnsupportedSchema(u16),
     InvalidId,
     InvalidAction,
+    InvalidDependency,
     InvalidArtifact,
     InvalidDigest,
     DigestMismatch(Target),
@@ -308,6 +320,19 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
     if !valid_id(&raw.id) {
         return Err(Problem::InvalidId);
     }
+    if raw.dependencies.len() > MAX_DEPENDENCIES {
+        return Err(Problem::InvalidDependency);
+    }
+    let mut dependencies = raw.dependencies;
+    dependencies.sort_by(|left, right| left.requirement().id.cmp(right.requirement().id));
+    let mut dependency_ids = BTreeSet::new();
+    for dependency in &dependencies {
+        dependency.validate()?;
+        if !dependency_ids.insert(dependency.requirement().id) {
+            return Err(Problem::InvalidDependency);
+        }
+    }
+    drop(dependency_ids);
     if raw.actions.len() > MAX_ACTIONS {
         return Err(Problem::InvalidAction);
     }
@@ -345,6 +370,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, Problem> {
             read_capture_health: raw.capabilities.read_capture_health,
             receive_capture: raw.capabilities.receive_capture,
         },
+        dependencies,
         actions: raw.actions,
         artifacts: raw.artifacts,
     })
@@ -370,6 +396,13 @@ fn checked_metadata(path: &Path) -> Result<Metadata, Problem> {
     let metadata = fs::symlink_metadata(path)?;
     if is_link(&metadata) {
         return Err(Problem::Link);
+    }
+    // Reject links and Windows junctions in the owner-selected path as well
+    // as the leaf. This remains a preflight, not a race-proof open primitive.
+    for ancestor in path.ancestors().skip(1).filter(|path| path.is_absolute()) {
+        if is_link(&fs::symlink_metadata(ancestor)?) {
+            return Err(Problem::Link);
+        }
     }
     Ok(metadata)
 }
@@ -549,6 +582,18 @@ impl Catalog {
         &self.entries
     }
 
+    /// Plan the complete external dependency graph without loading code.
+    /// Built-in providers use the same planner with the common catalog.
+    pub fn plan(
+        &self,
+        requirements: &[Requirement<'_>],
+        target: Target,
+    ) -> Result<Vec<&Package>, PlanError<ResolveError>> {
+        dependencies::plan(requirements, |requirement| {
+            self.resolve(requirement, target)
+        })
+    }
+
     /// Resolve exactly one ID across all roots. Even an invalid duplicate
     /// with the same directory ID blocks resolution; there is no fallback.
     pub fn resolve(
@@ -650,7 +695,11 @@ struct RootLock(PathBuf);
 
 impl RootLock {
     fn acquire(root: &Path) -> Result<Self, Problem> {
-        let path = root.join(LOCK);
+        Self::acquire_named(root, LOCK)
+    }
+
+    fn acquire_named(root: &Path, name: &str) -> Result<Self, Problem> {
+        let path = root.join(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => Ok(Self(path)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Problem::Locked),
@@ -826,17 +875,7 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
     let stage = unused_stage(&root)?;
     fs::create_dir(&stage).map_err(Problem::from)?;
     let result = (|| {
-        let bytes = read_manifest(&source.directory.join(MANIFEST_FILE))?;
-        if Sha256Digest::of(&bytes) != source.manifest_digest {
-            return Err(Problem::ManifestChanged);
-        }
-        write_new(&stage.join(MANIFEST_FILE), &bytes)?;
-        for artifact in source.manifest.artifacts() {
-            let name = artifact.target.filename();
-            copy_artifact(&source.directory.join(name), &stage.join(name), *artifact)?;
-        }
-        let mut package = inspect(stage.clone(), Some(source.manifest.id()))?;
-        verify_integrity(&package)?;
+        let mut package = populate_stage(&source, &stage)?;
         ensure_absent(&destination)?;
         fs::rename(&stage, &destination)?;
         package.directory = destination;
@@ -846,6 +885,146 @@ pub fn install(root: &Path, source: &Path) -> Result<Package, InstallError> {
         problem,
         retained_stage: if cleanup(&stage) { None } else { Some(stage) },
     })
+}
+
+/// Populate an empty private stage and verify every declared artifact using
+/// the same bounded integrity verifier as package inspection.
+fn populate_stage(source: &Package, stage: &Path) -> Result<Package, Problem> {
+    let bytes = read_manifest(&source.directory.join(MANIFEST_FILE))?;
+    if Sha256Digest::of(&bytes) != source.manifest_digest {
+        return Err(Problem::ManifestChanged);
+    }
+    write_new(&stage.join(MANIFEST_FILE), &bytes)?;
+    for artifact in source.manifest.artifacts() {
+        let name = artifact.target.filename();
+        copy_artifact(&source.directory.join(name), &stage.join(name), *artifact)?;
+    }
+    let package = inspect(stage.to_path_buf(), Some(source.manifest.id()))?;
+    verify_integrity(&package)?;
+    Ok(package)
+}
+
+/// A published replacement. A retained previous directory requires owner
+/// inspection; it is not discovered as an installed plugin.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Update {
+    pub package: Package,
+    pub retained_previous: Option<PathBuf>,
+}
+
+/// Failed update. If rollback itself failed, the old package is preserved
+/// at `retained_previous`; never discard that directory automatically.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateError {
+    pub problem: Problem,
+    pub retained_stage: Option<PathBuf>,
+    pub retained_previous: Option<PathBuf>,
+    pub rollback_problem: Option<Problem>,
+}
+
+impl From<Problem> for UpdateError {
+    fn from(problem: Problem) -> Self {
+        Self {
+            problem,
+            retained_stage: None,
+            retained_previous: None,
+            rollback_problem: None,
+        }
+    }
+}
+
+/// Update a local package to a strictly newer numeric version, requiring
+/// the exact previously observed manifest digest. Verify both releases
+/// before retiring the old directory. Trust pins are never changed.
+///
+/// The owner must stop affected runtimes and exclude non-cooperating writers.
+/// The cooperative root lock prevents concurrent package operations; a
+/// process crash can leave a stale lock and private stages for owner recovery.
+/// This is not a crash-durable filesystem transaction or an ABI check.
+pub fn update(
+    root: &Path,
+    source: &Path,
+    expected_manifest: Sha256Digest,
+) -> Result<Update, UpdateError> {
+    let root = directory(root)?;
+    let source = inspect_package(source)?;
+    let _lock = RootLock::acquire(&root)?;
+    let destination = root.join(source.manifest.id());
+    let previous = installed_package(&destination, source.manifest.id())?;
+    if previous.manifest_digest != expected_manifest {
+        return Err(Problem::ManifestChanged.into());
+    }
+    if source.manifest.version <= previous.manifest.version {
+        return Err(Problem::VersionChanged.into());
+    }
+    verify_integrity(&previous)?;
+    let stage = unused_stage(&root)?;
+    let backup = unused_stage(&root)?;
+    fs::create_dir(&stage).map_err(Problem::from)?;
+
+    let prepared: Result<Package, Problem> = (|| {
+        let package = populate_stage(&source, &stage)?;
+        verify_integrity(&previous)?;
+        Ok(package)
+    })();
+    let mut package = prepared.map_err(|problem| UpdateError {
+        retained_stage: retain_if_cleanup_fails(&stage),
+        ..UpdateError::from(problem)
+    })?;
+    if let Err(problem) = fs::rename(&destination, &backup) {
+        return Err(UpdateError {
+            retained_stage: retain_if_cleanup_fails(&stage),
+            ..UpdateError::from(Problem::from(problem))
+        });
+    }
+
+    publish_replacement(&stage, &destination, &backup, |from, to| {
+        fs::rename(from, to)
+    })?;
+    package.directory = destination;
+    Ok(Update {
+        package,
+        retained_previous: retain_if_cleanup_fails(&backup),
+    })
+}
+
+fn retain_if_cleanup_fails(path: &Path) -> Option<PathBuf> {
+    if cleanup(path) {
+        None
+    } else {
+        Some(path.to_path_buf())
+    }
+}
+
+/// Publish the already verified stage, or restore the old directory on failure.
+/// The rename adapter permits deterministic failure-injection tests.
+fn publish_replacement(
+    stage: &Path,
+    destination: &Path,
+    backup: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), UpdateError> {
+    let publish =
+        ensure_absent(destination).and_then(|()| rename(stage, destination).map_err(Problem::from));
+    if let Err(problem) = publish {
+        let rollback = ensure_absent(destination)
+            .and_then(|()| rename(backup, destination).map_err(Problem::from));
+        return Err(UpdateError {
+            problem,
+            retained_stage: retain_if_cleanup_fails(stage),
+            retained_previous: rollback.as_ref().err().map(|_| backup.to_path_buf()),
+            rollback_problem: rollback.err(),
+        });
+    }
+    Ok(())
+}
+
+fn installed_package(path: &Path, id: &str) -> Result<Package, Problem> {
+    let path = match directory(path) {
+        Err(Problem::Io(io::ErrorKind::NotFound)) => return Err(Problem::NotInstalled),
+        result => result?,
+    };
+    inspect(path, Some(id))
 }
 
 /// Removal first retires a validated package from discovery by rename.
@@ -858,23 +1037,95 @@ pub struct Removal {
 /// Remove exactly the expected version, never an arbitrary path. Does not
 /// stop any live runtime: package execution is not implemented here.
 pub fn uninstall(root: &Path, id: &str, expected: Version) -> Result<Removal, Problem> {
+    uninstall_checked(root, id, expected, None)
+}
+
+/// Remove only the exact version and manifest identity reviewed by the owner.
+/// No native runtime is stopped and no trust pin is revoked by this operation.
+pub fn uninstall_exact(
+    root: &Path,
+    id: &str,
+    expected: Version,
+    expected_manifest: Sha256Digest,
+) -> Result<Removal, Problem> {
+    uninstall_checked(root, id, expected, Some(expected_manifest))
+}
+
+fn uninstall_checked(
+    root: &Path,
+    id: &str,
+    expected: Version,
+    expected_manifest: Option<Sha256Digest>,
+) -> Result<Removal, Problem> {
     if !valid_id(id) {
         return Err(Problem::InvalidId);
     }
     let root = directory(root)?;
     let _lock = RootLock::acquire(&root)?;
     let path = root.join(id);
-    let path = match directory(&path) {
-        Err(Problem::Io(io::ErrorKind::NotFound)) => return Err(Problem::NotInstalled),
-        result => result?,
-    };
-    let package = inspect(path.clone(), Some(id))?;
+    let package = installed_package(&path, id)?;
     if package.manifest.version != expected {
         return Err(Problem::VersionChanged);
+    }
+    if expected_manifest.is_some_and(|digest| digest != package.manifest_digest) {
+        return Err(Problem::ManifestChanged);
     }
     let stage = unused_stage(&root)?;
     fs::rename(path, &stage)?;
     Ok(Removal {
-        retained_stage: if cleanup(&stage) { None } else { Some(stage) },
+        retained_stage: retain_if_cleanup_fails(&stage),
     })
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn failed_publication_restores_previous_or_retains_it_on_rollback_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "canexus-update-rollback-{}-{}",
+            std::process::id(),
+            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let stage = root.join("stage");
+        let backup = root.join("backup");
+        let destination = root.join("installed");
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join(MANIFEST_FILE), b"previous").unwrap();
+
+        let error = publish_replacement(&stage, &destination, &backup, |from, to| {
+            if from == stage {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.problem, Problem::Io(io::ErrorKind::PermissionDenied));
+        assert_eq!(error.rollback_problem, None);
+        assert_eq!(error.retained_stage, None);
+        assert_eq!(error.retained_previous, None);
+        assert_eq!(
+            fs::read(destination.join(MANIFEST_FILE)).unwrap(),
+            b"previous"
+        );
+
+        fs::rename(&destination, &backup).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let error = publish_replacement(&stage, &destination, &backup, |_, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.rollback_problem,
+            Some(Problem::Io(io::ErrorKind::PermissionDenied))
+        );
+        assert_eq!(error.retained_previous.as_ref(), Some(&backup));
+        assert_eq!(fs::read(backup.join(MANIFEST_FILE)).unwrap(), b"previous");
+        assert!(!destination.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
