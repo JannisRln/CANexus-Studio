@@ -653,6 +653,73 @@ fn physical_grants_for_unknown_or_mismatched_backends_are_rejected() {
 }
 
 #[test]
+fn physical_selection_rejects_the_same_resource_in_different_opening_modes() {
+    let a = endpoint(7, 0, false);
+    let b = endpoint(7, 0, true);
+    assert_eq!(
+        PhysicalSelection::new(&[a, b]).unwrap_err().kind(),
+        ErrorKind::InvalidSources
+    );
+    let mut other_controller = b;
+    other_controller.controller = 1;
+    assert!(PhysicalSelection::new(&[a, other_controller]).is_ok());
+}
+
+#[test]
+fn physical_reservations_are_exclusive_across_projects_and_reusable_after_stop() {
+    let (mut host, starts) = physical_host(false);
+    let p1 = host.open_project(&[SOURCE]).unwrap();
+    let p2 = host.open_project(&[SOURCE]).unwrap();
+    let c1 = connect(&mut host, p1, Origin::Gui);
+    let c2 = connect(&mut host, p2, Origin::Cli);
+    let read_only = endpoint(7, 0, false);
+    let transmit = endpoint(7, 0, true);
+    let independent = endpoint(7, 1, false);
+    for (client, project, ep) in [
+        (c1, p1, read_only),
+        (c2, p2, transmit),
+        (c2, p2, independent),
+    ] {
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartPhysical(ep),
+        )
+        .unwrap();
+    }
+
+    let first = start_physical_session(&mut host, c1, p1, read_only);
+    error(
+        run(&mut host, c1, start_physical(p1, &[read_only])),
+        ErrorKind::ResourceBusy,
+    );
+    let conflict = start_physical(p2, &[independent, transmit]);
+    error(run(&mut host, c2, conflict), ErrorKind::ResourceBusy);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(host.audit().any(|entry| {
+        entry.action == AuditAction::Command(conflict)
+            && entry.outcome == Err(ErrorKind::ResourceBusy)
+    }));
+
+    // A rejected multi-endpoint start did not reserve the independent endpoint.
+    let second = start_physical_session(&mut host, c2, p2, independent);
+    assert_ne!(first, second);
+    host.stop_capture(first).unwrap();
+    let third = start_physical_session(&mut host, c2, p2, transmit);
+    assert_ne!(first, third);
+    assert_eq!(starts.load(Ordering::SeqCst), 3);
+    host.close_project(p2);
+    assert!(host.capture(second).is_none());
+    assert!(host.capture(third).is_none());
+
+    // Project close releases the same resource for another live project.
+    let fourth = start_physical_session(&mut host, c1, p1, read_only);
+    assert_ne!(first, fourth);
+    host.stop_capture(fourth).unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 4);
+}
+
+#[test]
 fn physical_start_failure_is_a_provider_failure_and_leaves_no_session() {
     let (mut host, starts) = physical_host(true);
     let project = host.open_project(&[SOURCE]).unwrap();
@@ -669,6 +736,9 @@ fn physical_start_failure_is_a_provider_failure_and_leaves_no_session() {
     assert!(matches!(err, ServiceError::Physical(_)));
     assert_eq!(err.kind(), ErrorKind::ProviderFailure);
     assert_eq!(starts.load(Ordering::SeqCst), 1);
+    // Failed starts never register a reservation; retry reaches the backend.
+    error(run(&mut host, client, command), ErrorKind::ProviderFailure);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
     assert_eq!(
         host.audit().last().unwrap().outcome,
         Err(ErrorKind::ProviderFailure)
