@@ -86,7 +86,7 @@ jobs:
       - run: cargo test --locked -p canexus-studio
         if: github.event_name == 'workflow_dispatch'
       - name: Exercise desktop Script Manager with CPython
-        run: cargo test --locked -p canexus-studio script_ui::tests:: -- --include-ignored
+        run: 'cargo test --locked -p canexus-studio script_ui::tests:: -- --include-ignored'
       - name: Build the Linux release
         if: runner.os == 'Linux'
         run: cargo build --locked -p canexus-studio --release --bins --examples
