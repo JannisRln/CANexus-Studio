@@ -647,6 +647,288 @@ fn trust_snapshot_is_bounded_strict_deterministic_and_deny_by_default() {
 }
 
 #[test]
+fn update_verifies_all_artifacts_and_requires_exact_previous_identity() {
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    let source = fixture.0.join("source");
+    let replacement = fixture.0.join("replacement");
+    write_package(&source, ID);
+    write_package(&replacement, ID);
+    let previous = plugin_package::install(&root, &source).unwrap();
+    let digest = previous.manifest_digest();
+    let mut next = manifest(ID);
+    next["version"] = json!([1, 3, 0]);
+    write_manifest(&replacement, &next);
+
+    let wrong = plugin_package::Sha256Digest::of(b"not the previous manifest");
+    assert_eq!(
+        plugin_package::update(&root, &replacement, wrong)
+            .unwrap_err()
+            .problem,
+        Problem::ManifestChanged
+    );
+    assert_eq!(
+        plugin_package::update(&root, &source, digest)
+            .unwrap_err()
+            .problem,
+        Problem::VersionChanged
+    );
+    // Corruption of the non-selected target must also prevent publication.
+    fs::write(replacement.join(Target::WindowsX86_64.filename()), b"wrong").unwrap();
+    let error = plugin_package::update(&root, &replacement, digest).unwrap_err();
+    assert_eq!(
+        error.problem,
+        Problem::DigestMismatch(Target::WindowsX86_64)
+    );
+    assert_eq!(error.retained_stage, None);
+    assert_eq!(
+        plugin_package::inspect_package(&root.join(ID)).unwrap(),
+        previous
+    );
+    fs::write(replacement.join(Target::WindowsX86_64.filename()), b"probe").unwrap();
+
+    fs::write(root.join(".canexus-package-lock"), b"other writer").unwrap();
+    assert_eq!(
+        plugin_package::update(&root, &replacement, digest)
+            .unwrap_err()
+            .problem,
+        Problem::Locked
+    );
+    fs::remove_file(root.join(".canexus-package-lock")).unwrap();
+
+    let update = plugin_package::update(&root, &replacement, digest).unwrap();
+    assert_eq!(update.package.manifest().version(), [1, 3, 0]);
+    assert_eq!(update.retained_previous, None);
+    assert_ne!(update.package.manifest_digest(), digest);
+    assert_eq!(
+        plugin_package::uninstall_exact(&root, ID, [1, 3, 0], digest),
+        Err(Problem::ManifestChanged)
+    );
+    assert_eq!(
+        plugin_package::uninstall_exact(&root, ID, [1, 3, 0], update.package.manifest_digest())
+            .unwrap()
+            .retained_stage,
+        None
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert!(replacement.join(MANIFEST_FILE).exists());
+}
+
+#[test]
+fn trust_edit_preserves_exact_baseline_and_rejects_external_changes() {
+    use plugin_package::trust::{EditError, Pin, Store, TrustError};
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("trust.json");
+    let pin = Pin::new(
+        ID,
+        VERSION,
+        Target::LinuxX86_64,
+        plugin_package::Sha256Digest::of(b"manifest"),
+    )
+    .unwrap();
+    Store::edit(&path, |store| store.approve(pin.clone())).unwrap();
+    assert!(Store::load(&path).unwrap().is_approved(&pin));
+
+    let mut baseline = fs::read(&path).unwrap();
+    baseline.push(b' ');
+    fs::write(&path, &baseline).unwrap();
+    Store::edit(&path, |store| store.approve(pin.clone())).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), baseline);
+
+    let external = Store::default().encode().unwrap();
+    let result = Store::edit(&path, |store| {
+        assert!(store.revoke(&pin));
+        fs::write(&path, &external).unwrap();
+        Ok(())
+    });
+    assert_eq!(result, Err(EditError::Changed));
+    assert_eq!(fs::read(&path).unwrap(), external);
+
+    fs::write(&path, b"malformed").unwrap();
+    assert_eq!(
+        Store::edit(&path, |store| store.approve(pin.clone())),
+        Err(EditError::Trust(TrustError::MalformedStore))
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"malformed");
+
+    let lock = fixture.0.join(".canexus-trust-lock");
+    fs::write(&lock, b"other owner").unwrap();
+    assert_eq!(
+        Store::edit(&path, |store| store.approve(pin)),
+        Err(EditError::Trust(TrustError::Package(Problem::Locked)))
+    );
+    assert_eq!(fs::read(&lock).unwrap(), b"other owner");
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_ancestors_are_rejected_for_package_and_trust_operations() {
+    use plugin_package::trust::{EditError, Store, TrustError};
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let real = fixture.dir("real");
+    let root = real.join("installed");
+    fs::create_dir(&root).unwrap();
+    let source = real.join("source");
+    write_package(&source, ID);
+    let link = fixture.0.join("link");
+    symlink(&real, &link).unwrap();
+
+    assert_eq!(
+        plugin_package::inspect_package(&link.join("source")),
+        Err(Problem::Link)
+    );
+    assert_eq!(
+        plugin_package::install(&link.join("installed"), &source)
+            .unwrap_err()
+            .problem,
+        Problem::Link
+    );
+    assert_eq!(
+        Store::edit(&link.join("trust.json"), |_| Ok(())),
+        Err(EditError::Trust(TrustError::Package(Problem::Link)))
+    );
+    assert!(!real.join("trust.json").exists());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+fn dependency_package(root: &Path, id: &str, dependencies: Value) {
+    let path = root.join(id);
+    write_package(&path, id);
+    let mut value = manifest(id);
+    value["dependencies"] = dependencies;
+    write_manifest(&path, &value);
+}
+
+#[test]
+fn dependency_plan_is_deterministic_and_checks_every_version_range() {
+    use plugin_package::dependencies::PlanError;
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    dependency_package(
+        &root,
+        "example.a",
+        json!([
+            {"id": "example.c", "minimum": [1, 0, 0]},
+            {"id": "example.b", "minimum": [1, 0, 0]}
+        ]),
+    );
+    dependency_package(
+        &root,
+        "example.b",
+        json!([{"id": "example.d", "minimum": [1, 0, 0]}]),
+    );
+    dependency_package(
+        &root,
+        "example.c",
+        json!([{"id": "example.d", "minimum": [1, 0, 0]}]),
+    );
+    write_package(&root.join("example.d"), "example.d");
+    let requirement = |id| Requirement {
+        id,
+        minimum: [1, 0, 0],
+        maximum_exclusive: None,
+    };
+    let roots = [requirement("example.c"), requirement("example.a")];
+    let catalog = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    let order = |roots: &[Requirement<'_>]| {
+        catalog
+            .plan(roots, Target::LinuxX86_64)
+            .unwrap()
+            .iter()
+            .map(|package| package.manifest().id())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order(&roots),
+        vec!["example.d", "example.b", "example.c", "example.a"]
+    );
+    assert_eq!(order(&[roots[1], roots[0]]), order(&roots));
+
+    // The dependency already visited through B must still satisfy C.
+    let mut changed = manifest("example.c");
+    changed["dependencies"] = json!([{"id": "example.d", "minimum": [2, 0, 0]}]);
+    write_manifest(&root.join("example.c"), &changed);
+    let catalog = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    assert_eq!(
+        catalog.plan(&roots, Target::LinuxX86_64),
+        Err(PlanError::Resolution {
+            id: "example.d".into(),
+            required_by: Some("example.c".into()),
+            error: ResolveError::VersionMismatch { installed: VERSION },
+        })
+    );
+
+    // A real cycle is diagnosed instead of a partial activation order.
+    changed["dependencies"] = json!([{"id": "example.a", "minimum": [1, 0, 0]}]);
+    write_manifest(&root.join("example.c"), &changed);
+    let catalog = plugin_package::discover(std::slice::from_ref(&root)).unwrap();
+    assert_eq!(
+        catalog.plan(&roots, Target::LinuxX86_64),
+        Err(PlanError::Cycle(vec![
+            "example.a".into(),
+            "example.c".into(),
+            "example.a".into(),
+        ]))
+    );
+
+    fs::remove_dir_all(root.join("example.b")).unwrap();
+    let catalog = plugin_package::discover(&[root]).unwrap();
+    assert_eq!(
+        catalog.plan(&roots, Target::LinuxX86_64),
+        Err(PlanError::Resolution {
+            id: "example.b".into(),
+            required_by: Some("example.a".into()),
+            error: ResolveError::Missing,
+        })
+    );
+}
+
+#[test]
+fn dependency_metadata_rejects_bad_ranges_and_legacy_preparation_cannot_skip_edges() {
+    use plugin_package::trust::{Pin, Store, TrustError};
+
+    let mut invalid = manifest(ID);
+    invalid["dependencies"] = json!([{"id": "../escape", "minimum": [1, 0, 0]}]);
+    assert_eq!(parse(&invalid), Err(Problem::InvalidDependency));
+    invalid["dependencies"] = json!([{
+        "id": "example.other",
+        "minimum": [2, 0, 0],
+        "maximum_exclusive": [1, 0, 0]
+    }]);
+    assert_eq!(parse(&invalid), Err(Problem::InvalidDependency));
+    invalid["dependencies"] = json!([
+        {"id": "example.other", "minimum": [1, 0, 0]},
+        {"id": "example.other", "minimum": [2, 0, 0]}
+    ]);
+    assert_eq!(parse(&invalid), Err(Problem::InvalidDependency));
+
+    let fixture = Fixture::new();
+    let root = fixture.dir("root");
+    dependency_package(
+        &root,
+        ID,
+        json!([{"id": "example.other", "minimum": [1, 0, 0]}]),
+    );
+    write_package(&root.join("example.other"), "example.other");
+    let catalog = plugin_package::discover(&[root]).unwrap();
+    let plan = catalog.plan(&[requirement()], Target::LinuxX86_64).unwrap();
+    assert_eq!(plan.len(), 2);
+    let package = plan[1];
+    let mut store = Store::default();
+    store
+        .approve(Pin::candidate(package, Target::LinuxX86_64).unwrap())
+        .unwrap();
+    assert!(matches!(
+        store.prepare(package, requirement(), Target::LinuxX86_64),
+        Err(TrustError::UnresolvedDependencies)
+    ));
+}
+
+#[test]
 fn unified_catalog_refuses_native_shadowing_of_a_linked_factory() {
     use canexus_core::{
         plugin_host::catalog::{Catalog, Error, Provider},
