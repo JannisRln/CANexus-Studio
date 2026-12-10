@@ -96,11 +96,19 @@ impl GeneratorBinding<'_> {
             if !row.enabled {
                 return Err("message disabled".into());
             }
-            let channel = *self.channels.get(&row.channel).ok_or("unbound logical channel")?;
+            let channel = *self
+                .channels
+                .get(&row.channel)
+                .ok_or("unbound logical channel")?;
             let group = row
                 .group
                 .as_ref()
-                .map(|group| self.groups.get(group).copied().ok_or("unbound group identity"))
+                .map(|group| {
+                    self.groups
+                        .get(group)
+                        .copied()
+                        .ok_or("unbound group identity")
+                })
                 .transpose()?;
             starts.push(StartMessage {
                 key,
@@ -164,7 +172,11 @@ fn compile(
         if dbc.path != reference.path || dbc.id != id || dbc.message.name != reference.message {
             return Err("DBC message identity mismatch".into());
         }
-        let values: Vec<_> = reference.signals.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let values: Vec<_> = reference
+            .signals
+            .iter()
+            .map(|(n, v)| (n.as_str(), *v))
+            .collect();
         let frame = dbc
             .message
             .encode_frame(id, flags, &values)
@@ -175,7 +187,11 @@ fn compile(
                 id,
                 flags,
                 message: dbc.message,
-                values: reference.signals.iter().map(|(n, v)| (n.clone(), *v)).collect(),
+                values: reference
+                    .signals
+                    .iter()
+                    .map(|(n, v)| (n.clone(), *v))
+                    .collect(),
                 initial_delay,
                 period,
                 repetitions,
@@ -184,7 +200,9 @@ fn compile(
         frame
     } else {
         let dlc = (0..=15)
-            .find(|&dlc| payload_len_from_dlc(flags.format, dlc).map(usize::from) == Some(row.payload.len()))
+            .find(|&dlc| {
+                payload_len_from_dlc(flags.format, dlc).map(usize::from) == Some(row.payload.len())
+            })
             .ok_or("invalid payload length")?;
         CanFrame::new(id, flags, dlc, &row.payload)
             .map_err(|error| format!("invalid frame: {error:?}"))?
@@ -198,7 +216,12 @@ fn compile(
             period,
             repetitions,
         }),
-        SendMode::OnChange => MessagePlan::OnChange { channel, baseline: frame },
-        SendMode::Waveform => return Err("waveform requires the qualified generator compiler".into()),
+        SendMode::OnChange => MessagePlan::OnChange {
+            channel,
+            baseline: frame,
+        },
+        SendMode::Waveform => {
+            return Err("waveform requires the qualified generator compiler".into())
+        }
     })
 }

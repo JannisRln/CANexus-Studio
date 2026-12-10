@@ -78,7 +78,10 @@ fn narrow_and_wide_docks_render_without_implicit_transmission() {
 /// scheduler; rendering and request construction alone never start a job.
 #[test]
 fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
-    use std::{collections::BTreeMap, time::{Duration, Instant}};
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, Instant},
+    };
 
     use canexus_core::{
         app_service::{AppService, Command, Origin, Permission, Reply, Scope, SERVICE_VERSION},
@@ -111,18 +114,38 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         BatchBudget::new(64 * 1024),
     );
     let project = host.open_project(&[SourceId::new(1)]).unwrap();
-    let client = host.connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60)).unwrap();
-    host.grant(client, Scope::Project(project), Permission::StartCapture(ProviderId::VirtualCan)).unwrap();
-    let Reply::Started(session) = host.dispatch(client, SERVICE_VERSION, Command::StartCapture {
-        project,
-        provider: ProviderId::VirtualCan,
-    }).unwrap() else {
+    let client = host
+        .connect(
+            project,
+            Origin::Gui,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartCapture(ProviderId::VirtualCan),
+    )
+    .unwrap();
+    let Reply::Started(session) = host
+        .dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        )
+        .unwrap()
+    else {
         panic!("expected virtual measurement");
     };
     let generation = session.generation();
     let channel = ChannelId::new(0);
     let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
-    scheduler.register_channel(channel, TargetKind::Virtual).unwrap();
+    scheduler
+        .register_channel(channel, TargetKind::Virtual)
+        .unwrap();
     let mut runtime = InteractiveRuntime::new(generation);
     let auth = TxAuthorization::new([channel]);
     let mut config = GeneratorConfig::default();
@@ -154,22 +177,47 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         groups: &groups,
         channels: &channels,
     };
-    let second = GeneratorBinding { generator: GeneratorId(2), ..first };
+    let second = GeneratorBinding {
+        generator: GeneratorId(2),
+        ..first
+    };
     let Action::Start(selected) = Action::Start(vec!["row-1".into()]) else {
         unreachable!();
     };
     let start = first.start(&config, &selected, 1, |_| None).unwrap();
     assert!(scheduler.poll(Duration::ZERO).unwrap().is_empty());
-    assert!(runtime.apply(&mut scheduler, start.clone(), &TxAuthorization::new([]), Duration::ZERO).is_err());
-    let InteractiveOutcome::Started(first_runs) = runtime.apply(&mut scheduler, start, &auth, Duration::ZERO).unwrap() else {
+    assert!(runtime
+        .apply(
+            &mut scheduler,
+            start.clone(),
+            &TxAuthorization::new([]),
+            Duration::ZERO
+        )
+        .is_err());
+    let InteractiveOutcome::Started(first_runs) = runtime
+        .apply(&mut scheduler, start, &auth, Duration::ZERO)
+        .unwrap()
+    else {
         panic!("expected explicit start");
     };
-    let InteractiveOutcome::Started(second_runs) = runtime.apply(&mut scheduler, second.start(&config, &selected, 2, |_| None).unwrap(), &auth, Duration::ZERO).unwrap() else {
+    let InteractiveOutcome::Started(second_runs) = runtime
+        .apply(
+            &mut scheduler,
+            second.start(&config, &selected, 2, |_| None).unwrap(),
+            &auth,
+            Duration::ZERO,
+        )
+        .unwrap()
+    else {
         panic!("expected second start");
     };
     assert_ne!(first_runs[0].key, second_runs[0].key);
-    assert!(first.start(&config, &["missing".into()], 3, |_| None).is_err());
-    assert!(first.start(&config, &["row-1".into(), "row-1".into()], 4, |_| None).is_err());
+    assert!(first
+        .start(&config, &["missing".into()], 3, |_| None)
+        .is_err());
+    assert!(first
+        .start(&config, &["row-1".into(), "row-1".into()], 4, |_| None)
+        .is_err());
     config.messages[0].channel = "unmapped".into();
     assert!(first.start(&config, &selected, 5, |_| None).is_err());
     config.messages[0].channel = "powertrain".into();
@@ -179,7 +227,14 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         signals: BTreeMap::new(),
     });
     assert!(first.start(&config, &selected, 6, |_| None).is_err());
-    runtime.apply(&mut scheduler, first.stop_generator(7), &auth, Duration::ZERO).unwrap();
+    runtime
+        .apply(
+            &mut scheduler,
+            first.stop_generator(7),
+            &auth,
+            Duration::ZERO,
+        )
+        .unwrap();
     let due = scheduler.poll(Duration::from_millis(5)).unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].job, second_runs[0].job);
