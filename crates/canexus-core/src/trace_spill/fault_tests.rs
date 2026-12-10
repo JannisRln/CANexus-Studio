@@ -475,7 +475,11 @@ fn failed_segment_is_cut_back_to_committed_length_despite_transient_failure() {
     // Windows directory enumeration can return cached metadata. Query the
     // file handle after the worker has finished truncating and closed it.
     assert_eq!(
-        File::open(files[0].path()).unwrap().metadata().unwrap().len(),
+        File::open(files[0].path())
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len(),
         committed
     );
     let (rows, _) = query_all(&spill);
