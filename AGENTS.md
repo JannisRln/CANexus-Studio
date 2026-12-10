@@ -12,6 +12,7 @@ This repository uses Markdown specifications under `docs/requirements/` as the s
 - ECU projects must not be reorganized or populated with CANexus runtime files. Only the root `canexus.toml` is mandatory; optional shared configuration is modular per [ADR-014](docs/requirements/29-adr-014-modular-project-storage.md). Pages are discovered without include lists.
 - Resolve project resources relative to that project's configuration file; do not require simultaneous worktree management.
 - Keep UI responsive and data acquisition independent of display refresh.
+- UI/UX work must follow the owner-supplied root `DESIGN.md` (Design Reference V2) as the binding visual reference once imported. Reuse the native shared `design_system` and Craft components; HTML/CSS references are not an application frontend. Until the original assets are available, preserve the existing palette and do not invent replacement design values. Product requirements and ADRs remain authoritative for behavior and safety. Record technical deviations and native qualification evidence in [the V2 integration register](docs/development/DEV-025-design-reference-v2.md).
 - Do not implement a CAN-only generic event model: the architecture must allow future Ethernet and other transport plugins, while preserving efficient typed CAN hot paths.
 - Trace must support chronological/fixed modes, column sorting/filtering, and independent per-view state.
 - The unified Signal Explorer supports module-specific details; native plugins and scripts are distinct extension mechanisms.
