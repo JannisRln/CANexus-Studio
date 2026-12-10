@@ -3864,20 +3864,20 @@ mod tests {
             let status = h.tx.status();
             status.armed && status.active.is_empty()
         });
-        // Frames already handed to the driver may still be relayed; wait
-        // until the count is quiet, then require that it stays quiet.
-        let mut settled = harness.test_frames().len();
-        let quiet_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            thread::sleep(Duration::from_millis(100));
-            let now = harness.test_frames().len();
-            if now == settled {
-                break;
-            }
-            settled = now;
-            assert!(Instant::now() < quiet_deadline, "traffic never settled");
-        }
+        // The virtual adapter confirms synchronously, but Trace publishes
+        // independently. Fence on the actual confirmed count, not a quiet
+        // interval that could expire before a delayed publication.
+        let stopped = harness.tx.status().rows[&1].clone();
+        assert_eq!(stopped.state, RowState::Stopped);
+        assert!(stopped.confirmed >= 2);
+        let settled = usize::try_from(stopped.confirmed).unwrap();
+        harness.wait_for("confirmed frames published", |h| {
+            h.test_frames().len() == settled
+        });
         thread::sleep(Duration::from_millis(200));
+        let status = harness.tx.status();
+        assert_eq!(status.rows[&1].requested, stopped.requested);
+        assert_eq!(status.rows[&1].confirmed, stopped.confirmed);
         assert_eq!(harness.test_frames().len(), settled);
         harness
             .tx
@@ -3886,9 +3886,17 @@ mod tests {
                 job: test_job(Schedule::OneShot),
             })
             .unwrap();
-        harness.wait_for("new explicit send", |h| h.test_frames().len() > settled);
+        harness.wait_for("new explicit send", |h| {
+            h.tx.status().rows.get(&2).map(|row| row.confirmed) == Some(1)
+                && h.test_frames().len() == settled + 1
+        });
         assert!(harness.tx.status().armed);
         harness.finish();
+        let status = harness.tx.status();
+        assert_eq!(status.rows[&1].requested, stopped.requested);
+        assert_eq!(status.rows[&1].confirmed, stopped.confirmed);
+        assert_eq!(status.rows[&2].confirmed, 1);
+        assert_eq!(harness.test_frames().len(), settled + 1);
     }
 
     #[test]
