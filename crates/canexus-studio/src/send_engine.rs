@@ -31,9 +31,13 @@ use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
     dbc::import::DbcMessage,
     event::{ChannelId, Observed},
+    session::Generation,
     time::TimestampOrigin,
     transmit::{
         generator::{CompiledGenerator, GeneratorRun},
+        interactive::{
+            InteractiveError, InteractiveRequest, InteractiveRuntime, InteractiveSnapshot,
+        },
         sequence::{SequenceDefinition, SequenceStep},
         DisposeReason, JobId, RequestId, TargetKind, TxAuthorization, TxConfig, TxEvent,
         TxEventKind, TxFailure, TxJobKind, TxJobSpec, TxRequest, TxScheduler, TxTimestampKind,
@@ -334,9 +338,7 @@ pub enum TxCommand {
     Stop(RowId),
     /// Central stop (REQ-TX-007).
     StopAll,
-    /// Replaces the active signal values of a running DBC row. Same signal
-    /// set: in-place re-encode. Different set (multiplexor change): the job is
-    /// restarted, because the core cannot remove a signal from a job.
+    /// Atomically replaces the active signal set of a running DBC row.
     SetSignals {
         /// Row.
         row: RowId,
@@ -357,6 +359,9 @@ pub enum TxCommand {
     CanopenSdo(canopen::SdoRequest),
     /// Explicit physical CANopen NMT command; worker admission required.
     CanopenNmt(nmt::Request),
+    /// Measurement-scoped Interactive Generator command, supplied by its widget.
+    #[cfg_attr(not(test), allow(dead_code))] // Public integration surface for the renderer PR.
+    Interactive(Box<InteractiveRequest>),
 }
 
 /// A frame the virtual adapter must emit as a Tx observation.
@@ -488,16 +493,13 @@ pub struct TxStatus {
     /// Physical CANopen operation owned by this transmit session.
     pub(crate) canopen: canopen::SdoStatus,
     pub(crate) nmt: nmt::Status,
+    /// Independent Interactive Generator message state in this measurement.
+    pub interactive: Option<InteractiveSnapshot>,
 }
 
-/// Active DBC job data needed for in-place updates and restarts.
+/// Immutable DBC job routing needed by the service's update authorization.
 struct DbcRun {
     channel: ChannelId,
-    id: CanId,
-    flags: CanFrameFlags,
-    message: Arc<DbcMessage>,
-    values: Vec<(String, f64)>,
-    schedule: Schedule,
 }
 
 struct Running {
@@ -511,6 +513,8 @@ pub struct TxEngine {
     armed: bool,
     disposed: bool,
     outbox: VecDeque<TxRequest>,
+    poll_batch: Vec<TxRequest>,
+    interactive: Option<InteractiveRuntime>,
     running: HashMap<RowId, Running>,
     job_rows: BTreeMap<JobId, RowId>,
     rows: BTreeMap<RowId, RowStatus>,
@@ -585,7 +589,9 @@ impl TxEngine {
             scheduler,
             armed: false,
             disposed: false,
-            outbox: VecDeque::new(),
+            outbox: VecDeque::with_capacity(config.max_pending),
+            poll_batch: Vec::with_capacity(config.max_batch),
+            interactive: None,
             running: HashMap::new(),
             job_rows: BTreeMap::new(),
             rows: BTreeMap::new(),
@@ -601,6 +607,66 @@ impl TxEngine {
             forced_disarms: 0,
             refused_arms: 0,
         }
+    }
+
+    /// Binds the generator registry once to the capture worker's generation.
+    pub fn bind_interactive(&mut self, generation: Generation) {
+        if self.interactive.is_none() && !self.disposed {
+            self.interactive = Some(InteractiveRuntime::new(generation));
+            self.dirty = true;
+        }
+    }
+
+    /// The service checks exactly these channels before any active operation.
+    pub fn interactive_channels(
+        &self,
+        request: &InteractiveRequest,
+    ) -> Result<Vec<u32>, InteractiveError> {
+        self.interactive
+            .as_ref()
+            .ok_or(InteractiveError::Closed)?
+            .channels(request)
+            .map(|channels| channels.into_iter().map(ChannelId::get).collect())
+    }
+
+    /// Exposes a gate refusal in the command result without admitting work.
+    pub fn refuse_interactive(&mut self, serial: u64, error: InteractiveError) {
+        self.dirty = true;
+        if let Some(runtime) = &mut self.interactive {
+            runtime.refuse(serial, error);
+        } else {
+            self.notice = Some(format!("Interactive Generator: {error:?}"));
+        }
+    }
+
+    fn apply_interactive(&mut self, request: InteractiveRequest, now: Duration) {
+        let serial = request.serial;
+        let channels = match self.interactive_channels(&request) {
+            Ok(channels) => channels,
+            Err(error) => {
+                self.refuse_interactive(serial, error);
+                return;
+            }
+        };
+        let refusal = if !channels.is_empty() && !self.is_armed() {
+            Some("Measurement TX is not ready")
+        } else if !channels.is_empty() && (self.canopen.busy() || self.nmt.status().busy()) {
+            Some("A protected CANopen operation owns TX")
+        } else if self.physical && request.action.contains_waveform() {
+            Some("Waveforms require Virtual CAN until physical qualification")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.refuse_interactive(serial, InteractiveError::HostDenied(reason.into()));
+            return;
+        }
+        let auth = TxAuthorization::new(channels.into_iter().map(ChannelId::new))
+            .with_allow_physical(self.physical);
+        if let Some(runtime) = &mut self.interactive {
+            let _ = runtime.apply(&mut self.scheduler, request, &auth, now);
+        }
+        self.purge_cancelled();
     }
 
     /// Refuses an arm request that the adapter denied (for example a
@@ -790,7 +856,8 @@ impl TxEngine {
             TxCommand::StopAll => self.stop_every_job(),
             TxCommand::Stop(row) => self.stop_row(row),
             TxCommand::Start { row, job } => self.start(row, job, now),
-            TxCommand::SetSignals { row, values } => self.set_signals(row, values, now),
+            TxCommand::SetSignals { row, values } => self.set_signals(row, values),
+            TxCommand::Interactive(request) => self.apply_interactive(*request, self.now),
             TxCommand::SeqStart { id, def } => {
                 if self.canopen.busy() {
                     self.sequences
@@ -853,10 +920,10 @@ impl TxEngine {
         self.sequences.on_time(self.now, &mut self.scheduler);
         let armed = self.is_armed();
         self.canopen.tick(&mut self.scheduler, armed, self.now);
-        match self.scheduler.poll(now) {
-            Ok(requests) => self.outbox.extend(requests),
-            Err(error) => self.notice = Some(format!("Scheduler: {error:?}")),
+        if let Err(error) = self.scheduler.poll_into(now, &mut self.poll_batch) {
+            self.notice = Some(format!("Scheduler: {error:?}"));
         }
+        self.outbox.extend(self.poll_batch.drain(..));
         if let Err(error) = self.scheduler.expire_pending(now) {
             self.notice = Some(format!("Scheduler: {error:?}"));
         }
@@ -951,6 +1018,9 @@ impl TxEngine {
         );
         self.canopen.cancel(&mut self.scheduler);
         self.sequences.stop_all(self.now, &mut self.scheduler);
+        if let Some(runtime) = &mut self.interactive {
+            runtime.close(&mut self.scheduler);
+        }
         self.scheduler.dispose(reason);
         self.armed = false;
         self.disposed = true;
@@ -1007,6 +1077,10 @@ impl TxEngine {
             sequence_log: self.sequences.log(),
             canopen: self.canopen.snapshot(),
             nmt: self.nmt.status().clone(),
+            interactive: self
+                .interactive
+                .as_ref()
+                .map(|runtime| runtime.snapshot(&self.scheduler)),
         }
     }
 
@@ -1126,6 +1200,9 @@ impl TxEngine {
             .filter(|(job, _)| self.scheduler.has_job_work(**job))
             .map(|(_, row)| *row)
             .collect();
+        if let Some(runtime) = &mut self.interactive {
+            runtime.mark_central_stop(&self.scheduler);
+        }
         self.scheduler.stop_all();
         for row in affected {
             self.status_mut(row).state = RowState::Stopped;
@@ -1143,98 +1220,21 @@ impl TxEngine {
             .map(|dbc| dbc.channel.get())
     }
 
-    fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>, now: Duration) {
-        let Some(running) = self.running.get_mut(&row) else {
+    fn set_signals(&mut self, row: RowId, values: Vec<(String, f64)>) {
+        let Some(running) = self.running.get(&row) else {
             return;
         };
         let job = running.job;
-        let Some(dbc) = running.dbc.as_mut() else {
+        if running.dbc.is_none() {
             self.status_mut(row).error = Some("Row is not DBC driven".into());
             return;
-        };
-        let same_set = values.len() == dbc.values.len()
-            && values
-                .iter()
-                .all(|(name, _)| dbc.values.iter().any(|(known, _)| known == name));
-        if same_set {
-            let mut failure = None;
-            for (name, value) in &values {
-                let current = dbc.values.iter_mut().find(|(known, _)| known == name);
-                let Some(current) = current else { continue };
-                if current.1 == *value {
-                    continue;
-                }
-                match self.scheduler.update_signal(job, name, *value) {
-                    Ok(()) => current.1 = *value,
-                    Err(error) => failure = Some(format!("{name}: {error:?}")),
-                }
-            }
-            self.status_mut(row).error = failure;
-            return;
         }
-        // A different active set cannot be expressed as signal updates.
-        let Some(Running {
-            dbc: Some(mut previous),
-            job,
-        }) = self.running.remove(&row)
-        else {
-            return;
-        };
-        // Keep the cyclic phase and the remaining count across the restart.
-        let (frames, next_due) = self
+        let failure = self
             .scheduler
-            .active_jobs()
-            .into_iter()
-            .find(|active| active.id == job)
-            .map_or((0, now), |active| {
-                (active.frames_requested, active.next_due)
-            });
-        if let Err(error) = self.scheduler.stop(job) {
-            self.notice = Some(format!("Restart failed: {error:?}"));
-        }
-        self.purge_cancelled();
-        previous.values = values;
-        if let Schedule::Cyclic {
-            period,
-            repetitions,
-            ..
-        } = previous.schedule
-        {
-            let remaining = repetitions
-                .map(|total| u32::try_from(u64::from(total).saturating_sub(frames)).unwrap_or(0));
-            if remaining == Some(0) {
-                self.status_mut(row).state = RowState::Completed;
-                return;
-            }
-            previous.schedule = Schedule::Cyclic {
-                initial_delay: next_due.saturating_sub(now),
-                period,
-                repetitions: remaining,
-            };
-        }
-        let counters = self.rows.get(&row).cloned().unwrap_or_default();
-        self.start(
-            row,
-            RowJob::Dbc {
-                channel: previous.channel,
-                id: previous.id,
-                flags: previous.flags,
-                message: previous.message,
-                values: previous.values,
-                schedule: previous.schedule,
-            },
-            now,
-        );
-        // Counters survive the restart; the error of a failed restart stays.
-        let status = self.status_mut(row);
-        if status.state == RowState::Running {
-            status.requested = counters.requested;
-            status.confirmed = counters.confirmed;
-            status.late = counters.late;
-            status.failed = counters.failed;
-            status.missed = counters.missed;
-            status.last_confirmed = counters.last_confirmed;
-        }
+            .replace_signals(job, values)
+            .err()
+            .map(|error| format!("{error:?}"));
+        self.status_mut(row).error = failure;
     }
 
     fn purge_cancelled(&mut self) {
@@ -1292,10 +1292,16 @@ impl TxEngine {
             }
             for event in events {
                 self.nmt.event(&event);
+                if let Some(runtime) = &mut self.interactive {
+                    runtime.observe(&event, LATE_TOLERANCE);
+                }
                 self.handle_event(&event);
             }
         }
         self.nmt.reconcile(&self.scheduler);
+        if let Some(runtime) = &mut self.interactive {
+            runtime.reconcile(&self.scheduler);
+        }
     }
 
     fn handle_event(&mut self, event: &TxEvent) {
@@ -1467,7 +1473,7 @@ fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
             message,
             values,
             schedule:
-                schedule @ Schedule::Cyclic {
+                Schedule::Cyclic {
                     initial_delay,
                     period,
                     repetitions,
@@ -1478,19 +1484,12 @@ fn build_spec(job: RowJob) -> Result<(TxJobSpec, Option<DbcRun>), String> {
                 id,
                 flags,
                 message: (*message).clone(),
-                values: values.clone(),
+                values,
                 initial_delay,
                 period,
                 repetitions,
             },
-            Some(DbcRun {
-                channel,
-                id,
-                flags,
-                message,
-                values,
-                schedule,
-            }),
+            Some(DbcRun { channel }),
         )),
     }
 }
@@ -1943,7 +1942,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_driven_rows_re_encode_in_place_and_restart_on_multiplexor_change() {
+    fn signal_driven_rows_re_encode_in_place_on_multiplexor_change() {
         let (id, message) = demo_message("EngineStatus");
         let mut engine = armed();
         engine.apply(
@@ -1982,7 +1981,7 @@ mod tests {
         assert!(engine.snapshot().rows[&1].error.is_some());
         assert_eq!(run(&mut engine, 16, 25)[0].frame.data(), &[50, 52]);
 
-        // Multiplexor change: the active signal set differs, the job restarts.
+        // Multiplexor change: the active signal set differs, the job remains.
         let (id, message) = demo_message("FdSensorBlock");
         engine.apply(
             TxCommand::Start {
@@ -2002,6 +2001,7 @@ mod tests {
         let first = sent.iter().find(|e| e.frame.data()[0] == 165).unwrap();
         assert_eq!(first.frame.data()[1], 65);
         let before = engine.snapshot().rows[&2].clone();
+        let job_before = engine.running[&2].job;
         engine.apply(
             TxCommand::SetSignals {
                 row: 2,
@@ -2010,8 +2010,9 @@ mod tests {
             at(31),
         );
         let sent = run(&mut engine, 31, 40);
-        let restarted = sent.iter().find(|e| e.frame.data()[0] == 3).unwrap();
-        assert_eq!(restarted.frame.data()[1], 7);
+        let updated = sent.iter().find(|e| e.frame.data()[0] == 3).unwrap();
+        assert_eq!(updated.frame.data()[1], 7);
+        assert_eq!(engine.running[&2].job, job_before);
         let after = engine.snapshot().rows[&2].clone();
         assert_eq!(after.state, RowState::Running);
         assert!(after.confirmed >= before.confirmed);
@@ -2066,7 +2067,7 @@ mod tests {
     }
 
     #[test]
-    fn multiplexor_restart_keeps_phase_and_remaining_repetitions() {
+    fn multiplexor_update_keeps_phase_and_remaining_repetitions() {
         let (id, message) = demo_message("FdSensorBlock");
         let mut engine = armed();
         engine.apply(
@@ -2083,7 +2084,7 @@ mod tests {
             },
             Duration::ZERO,
         );
-        // Frames at 0, 10 and 20 ms; the restart at 24 ms precedes slot 30.
+        // Frames at 0, 10 and 20 ms; the update at 24 ms precedes slot 30.
         assert_eq!(run(&mut engine, 0, 24).len(), 3);
         engine.apply(
             TxCommand::SetSignals {

@@ -21,6 +21,7 @@
 
 pub mod event;
 pub mod generator;
+pub mod interactive;
 pub mod job;
 pub mod scheduler;
 pub mod sequence;
