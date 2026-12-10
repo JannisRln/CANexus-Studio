@@ -976,7 +976,7 @@ impl ProjectUi {
         use crate::channel_map_ui::StateLabel;
 
         let id = ui
-            .id()
+            .scope_id()
             .with(("measurement-channel-selection", self.watch_generation));
         let mut selected = ui.data_mut(|data| data.get_temp::<String>(id));
         if selected
@@ -1574,7 +1574,7 @@ mod tests {
         history.redo(&mut draft);
         assert_eq!(draft, edited);
         history.undo(&mut draft);
-        draft.insert("Other".into(), edited["Drive"].clone());
+        draft.insert("Other".into(), edited["Drive"]);
         history.record(original, &draft);
         assert!(history.redo.is_empty());
         for rate in 0..64 {
