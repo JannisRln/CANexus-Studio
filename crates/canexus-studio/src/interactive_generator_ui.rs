@@ -1,0 +1,1396 @@
+//! Dock-independent Interactive Generator view. The host owns configuration,
+//! stable identities, DBC encoding, session authorization and scheduler jobs.
+//! Rendering only emits user intents; it never accesses a bus or a file.
+
+use std::collections::BTreeSet;
+
+use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
+use eframe::egui;
+
+const MAX_ROWS: usize = 64; // Agent 4 portable configuration limit.
+const MAX_GROUP_START: usize = 32; // Agent 1 atomic admission limit.
+const MAX_CLIPBOARD_BYTES: usize = 16 * 1024; // Agent 4 native codec limit.
+const HEIGHT: f32 = 24.0;
+const CELL_GAP: f32 = 2.0;
+
+/// A stable message key within the owning widget.
+pub type MessageId = String;
+
+/// The requested mode; the host implements its scheduling semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    OneShot,
+    Cyclic,
+    OnChange,
+    /// A waveform definition is preserved; its editor is outside this renderer.
+    Waveform,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OneShot => "One-shot",
+            Self::Cyclic => "Cyclic",
+            Self::OnChange => "Send on change",
+            Self::Waveform => "Waveform",
+        }
+    }
+}
+
+/// Editable projection, not the project's authoritative storage schema.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draft {
+    pub name: String,
+    pub group: Option<String>,
+    /// Inclusion in an explicit group operation, not a running flag.
+    pub enabled: bool,
+    pub channel: String,
+    pub can_id: String,
+    pub extended: bool,
+    pub fd: bool,
+    pub brs: bool,
+    pub dlc: u8,
+    pub payload: String,
+    pub cycle_ms: u64,
+    pub mode: Mode,
+    /// Host-resolved portable resource/message key, never a hardware path.
+    pub dbc: Option<DbcKey>,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            name: "Frame".into(),
+            group: None,
+            enabled: true,
+            channel: String::new(),
+            can_id: "123".into(),
+            extended: false,
+            fd: false,
+            brs: false,
+            dlc: 2,
+            payload: "00 00".into(),
+            cycle_ms: 100,
+            mode: Mode::OneShot,
+            dbc: None,
+        }
+    }
+}
+
+impl Draft {
+    /// Validate the literal frame representation before offering Start.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let id = parse_can_id(&self.can_id).ok_or("Invalid hexadecimal CAN ID")?;
+        let valid = if self.extended {
+            CanId::extended(id).is_some()
+        } else {
+            u16::try_from(id).ok().and_then(CanId::standard).is_some()
+        };
+        if !valid {
+            return Err("CAN ID exceeds selected identifier width");
+        }
+        if self
+            .dbc
+            .as_ref()
+            .is_some_and(|key| key.can_id != id || key.extended != self.extended)
+        {
+            return Err("DBC message identity does not match the frame");
+        }
+        if self.brs && !self.fd {
+            return Err("BRS requires CAN FD");
+        }
+        let format = if self.fd {
+            CanFormat::Fd
+        } else {
+            CanFormat::Classic
+        };
+        let len = payload_len_from_dlc(format, self.dlc).ok_or("Invalid DLC")?;
+        if !self.fd && self.dlc > 8 {
+            return Err("Classic CAN DLC must be 0–8");
+        }
+        if self.payload.len() > 256 {
+            return Err("Payload text too long");
+        }
+        let mut count = 0;
+        for byte in self.payload.split_ascii_whitespace() {
+            if byte.len() != 2 || !byte.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Enter hexadecimal bytes separated by spaces");
+            }
+            count += 1;
+        }
+        if count != usize::from(len) {
+            return Err("Payload length does not match DLC");
+        }
+        if !(1..=3_600_000).contains(&self.cycle_ms) {
+            return Err("Cycle must be 1–3600000 ms");
+        }
+        Ok(())
+    }
+}
+
+/// Exact DBC message identity, separate from a local adapter binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbcKey {
+    pub path: String,
+    pub message: String,
+    pub can_id: u32,
+    pub extended: bool,
+}
+
+/// A named group with a stable portable identity.
+pub struct Group {
+    pub id: String,
+    pub name: String,
+}
+
+/// Read-only signal projection from the host's DBC editor.
+#[derive(Clone, Debug)]
+pub struct Signal {
+    pub name: String,
+    pub value: f64,
+    pub unit: String,
+    pub editable: bool,
+}
+
+/// Scheduler snapshot. Confirmation counts must never include mere requests.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub active: bool,
+    pub pending: bool,
+    pub requested: u64,
+    pub host_accepted: u64,
+    pub hardware_confirmed: u64,
+    pub synthetic_confirmed: u64,
+    pub other_confirmed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub missed_slots: u64,
+    pub evidence_incomplete: bool,
+    pub effective_payload: Option<String>,
+    pub requested_revision: Option<u64>,
+    pub effective_revision: Option<u64>,
+    pub timestamp_quality: Option<String>,
+    pub error: Option<String>,
+    /// Host scheduler lateness; never presented as measured bus jitter.
+    pub last_lateness_us: Option<u64>,
+    pub max_lateness_us: u64,
+    pub max_request_jitter_us: u64,
+    pub label: String,
+}
+
+impl Status {
+    fn confirmed(&self) -> u64 {
+        self.hardware_confirmed
+            .saturating_add(self.synthetic_confirmed)
+            .saturating_add(self.other_confirmed)
+    }
+}
+
+/// One message in the current authoritative view snapshot.
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub id: MessageId,
+    pub draft: Draft,
+    pub signals: Vec<Signal>,
+    /// Missing resource, invalid signal encoding, or other host validation.
+    pub problem: Option<String>,
+    pub status: Status,
+}
+
+/// A logical project channel, with session-specific readiness.
+pub struct Channel {
+    pub key: String,
+    pub label: String,
+    pub ready: bool,
+}
+
+/// A DBC choice from an already loaded resource catalog.
+pub struct DbcChoice {
+    pub key: DbcKey,
+    pub label: String,
+}
+
+/// Explicit intents for the integration adapter. It must allocate identities,
+/// validate edits, fence stale sessions and dispatch through the shared TX service.
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    AddManual,
+    AddDbc(DbcKey),
+    Edit(MessageId, Draft),
+    SignalValue(MessageId, String, f64),
+    Start(Vec<MessageId>),
+    Stop(Vec<MessageId>),
+    Duplicate(Vec<MessageId>),
+    Delete(Vec<MessageId>),
+    SetGroup(Vec<MessageId>, Option<String>),
+    CreateGroup(String),
+    /// The host copies a lossless, versioned subset of its portable configuration.
+    Copy(Vec<MessageId>),
+    /// The host validates the native clipboard format before creating new identities.
+    Paste(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Sort {
+    #[default]
+    Original,
+    Name,
+    Group,
+    Channel,
+    Id,
+    Cycle,
+}
+
+/// Local-only view state. Create one per stable workspace widget identity.
+#[derive(Default)]
+pub struct GeneratorUi {
+    selected: BTreeSet<MessageId>,
+    expanded: BTreeSet<MessageId>,
+    anchor: Option<MessageId>,
+    sort: Sort,
+    descending: bool,
+    group: Option<String>,
+    new_group: String,
+    dbc_filter: String,
+    notice: Option<String>,
+    focus_next: Option<MessageId>,
+    #[cfg(test)]
+    test_controls: std::collections::BTreeMap<(MessageId, &'static str), egui::Rect>,
+}
+
+fn parse_can_id(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Complete input for a render pass. The host supplies immutable snapshots.
+pub struct View<'a> {
+    pub widget_key: &'a str,
+    pub rows: &'a [Message],
+    pub channels: &'a [Channel],
+    pub groups: &'a [Group],
+    pub dbc: &'a [DbcChoice],
+}
+
+fn ordered(rows: &[Message], sort: Sort, descending: bool) -> Vec<usize> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    if sort != Sort::Original {
+        order.sort_by(|&a, &b| {
+            let a = &rows[a];
+            let b = &rows[b];
+            let result = match sort {
+                Sort::Original => std::cmp::Ordering::Equal,
+                Sort::Name => a.draft.name.cmp(&b.draft.name),
+                Sort::Group => a.draft.group.cmp(&b.draft.group),
+                Sort::Channel => a.draft.channel.cmp(&b.draft.channel),
+                Sort::Id => parse_can_id(&a.draft.can_id).cmp(&parse_can_id(&b.draft.can_id)),
+                Sort::Cycle => a.draft.cycle_ms.cmp(&b.draft.cycle_ms),
+            };
+            let result = if descending { result.reverse() } else { result };
+            result.then(a.id.cmp(&b.id))
+        });
+    }
+    order
+}
+
+fn startable(row: &Message, channels: &[Channel]) -> bool {
+    row.draft.enabled
+        && !row.status.active
+        && !row.status.pending
+        && row.problem.is_none()
+        && row.draft.mode != Mode::Waveform
+        && row.draft.validate().is_ok()
+        && channels
+            .iter()
+            .any(|c| c.key == row.draft.channel && c.ready)
+}
+
+fn removable(row: &Message) -> bool {
+    !row.status.active && !row.status.pending
+}
+
+fn paste_intent(text: String, remaining: usize) -> Result<Action, &'static str> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err("Clipboard exceeds the 16 KiB portable configuration limit");
+    }
+    if remaining == 0 || text.trim().is_empty() {
+        return Err("No room for pasted messages or clipboard is empty");
+    }
+    Ok(Action::Paste(text))
+}
+
+// Fixed cells keep adjacent columns stable as values change. Start and Stop
+// precede the scrollable engineering fields so a narrow dock retains them.
+const SELECT: f32 = 26.0;
+const EXPAND: f32 = 24.0;
+const NAME: f32 = 118.0;
+const COMMAND: f32 = 112.0;
+const STATUS: f32 = 192.0;
+const GROUP: f32 = 108.0;
+const USE: f32 = 44.0;
+const CHANNEL: f32 = 116.0;
+const CAN_ID: f32 = 88.0;
+const FLAGS: f32 = 148.0;
+const DLC: f32 = 46.0;
+const PAYLOAD: f32 = 216.0;
+const CYCLE: f32 = 88.0;
+const MODE: f32 = 126.0;
+const WIDTH: f32 = SELECT
+    + EXPAND
+    + NAME
+    + COMMAND
+    + STATUS
+    + GROUP
+    + USE
+    + CHANNEL
+    + CAN_ID
+    + FLAGS
+    + DLC
+    + PAYLOAD
+    + CYCLE
+    + MODE
+    + 14.0 * CELL_GAP;
+
+fn cell<R>(
+    ui: &mut egui::Ui,
+    key: &'static str,
+    width: f32,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let height = ui.spacing().interact_size.y.max(HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(key)
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child.spacing_mut().item_spacing.x = CELL_GAP;
+    contents(&mut child)
+}
+
+fn group_picker(ui: &mut egui::Ui, group: &mut Option<String>, groups: &[Group]) {
+    let label = group.as_ref().map_or("None", |id| {
+        groups
+            .iter()
+            .find(|group| &group.id == id)
+            .map_or("Missing group", |g| g.name.as_str())
+    });
+    egui::ComboBox::from_id_salt("group")
+        .width(ui.available_width().max(0.0))
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(group, None, "None");
+            for entry in groups {
+                ui.selectable_value(group, Some(entry.id.clone()), &entry.name);
+            }
+        });
+}
+
+fn edit_text(ui: &mut egui::Ui, value: &mut String, limit: usize, mono: bool) {
+    let mut edit = egui::TextEdit::singleline(value)
+        .desired_width(ui.available_width().max(0.0))
+        .char_limit(limit);
+    if mono {
+        edit = edit.font(egui::TextStyle::Monospace);
+    }
+    ui.add(edit);
+}
+
+fn status_text(row: &Message, channels: &[Channel]) -> String {
+    if row.status.pending {
+        "Pending".into()
+    } else if row.problem.is_some() || row.status.error.is_some() || row.draft.validate().is_err() {
+        "Error".into()
+    } else if row.status.active {
+        "Active".into()
+    } else if !channels
+        .iter()
+        .any(|c| c.key == row.draft.channel && c.ready)
+    {
+        "Not ready".into()
+    } else if row.status.label.is_empty() {
+        "Idle".into()
+    } else {
+        row.status.label.clone()
+    }
+}
+
+fn status_detail(row: &Message, channels: &[Channel]) -> String {
+    let mut lines = vec![
+        status_text(row, channels),
+        format!("Confirmed: {} / requested: {}", row.status.confirmed(), row.status.requested),
+        format!("Host accepted: {}; hardware confirmed: {}; synthetic confirmed: {}; other confirmed: {}", row.status.host_accepted, row.status.hardware_confirmed, row.status.synthetic_confirmed, row.status.other_confirmed),
+        format!("Failed: {}; cancelled: {}; missed slots: {}", row.status.failed, row.status.cancelled, row.status.missed_slots),
+        format!("Timestamp: {}", row.status.timestamp_quality.as_deref().unwrap_or("unknown")),
+    ];
+    if let Err(error) = row.draft.validate() {
+        lines.push(error.into());
+    }
+    if let Some(error) = &row.problem {
+        lines.push(error.clone());
+    }
+    if let Some(error) = &row.status.error {
+        lines.push(error.clone());
+    }
+    if !channels
+        .iter()
+        .any(|c| c.key == row.draft.channel && c.ready)
+    {
+        lines.push("Logical channel is not TX-ready".into());
+    }
+    if let Some(delta) = row.status.last_lateness_us {
+        lines.push(format!("Host scheduler lateness: {delta} µs"));
+    }
+    lines.push(format!(
+        "Maximum host lateness: {} µs; request jitter: {} µs",
+        row.status.max_lateness_us, row.status.max_request_jitter_us
+    ));
+    if row.status.evidence_incomplete {
+        lines.push("TX event evidence incomplete; counters may undercount".into());
+    }
+    if let Some(payload) = &row.status.effective_payload {
+        lines.push(format!("Effective payload: {payload}"));
+        lines.push(format!(
+            "Requested revision: {:?}; effective revision: {:?}",
+            row.status.requested_revision, row.status.effective_revision
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Selection bookkeeping and navigation are independent of configuration order.
+impl GeneratorUi {
+    fn select(
+        &mut self,
+        id: MessageId,
+        order: &[usize],
+        rows: &[Message],
+        modifiers: egui::Modifiers,
+    ) {
+        if modifiers.shift {
+            let anchor = self.anchor.as_ref().unwrap_or(&id);
+            let a = order.iter().position(|&i| &rows[i].id == anchor);
+            let b = order.iter().position(|&i| rows[i].id == id);
+            if let (Some(a), Some(b)) = (a, b) {
+                if !modifiers.command {
+                    self.selected.clear();
+                }
+                self.selected.extend(
+                    order[a.min(b)..=a.max(b)]
+                        .iter()
+                        .map(|&i| rows[i].id.clone()),
+                );
+                return;
+            }
+        }
+        if modifiers.command {
+            if !self.selected.insert(id.clone()) {
+                self.selected.remove(&id);
+            }
+        } else {
+            self.selected.clear();
+            self.selected.insert(id.clone());
+        }
+        self.anchor = Some(id);
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, sort: Sort, label: &'static str, width: f32) {
+        cell(ui, label, width, |ui| {
+            let text = if self.sort == sort {
+                format!("{label} {}", if self.descending { "↓" } else { "↑" })
+            } else {
+                label.to_owned()
+            };
+            if ui.button(text).clicked() {
+                if self.sort == sort {
+                    self.descending = !self.descending;
+                } else {
+                    self.sort = sort;
+                    self.descending = false;
+                }
+            }
+        });
+    }
+
+    /// Render a dockable view using the host's current theme and logical points.
+    /// The injected signal editor draws one line per visible signal and may
+    /// return a physical value. It must not perform I/O.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: View<'_>,
+        mut signal_editor: impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
+    ) -> Vec<Action> {
+        ui.push_id(view.widget_key, |ui| {
+            self.render(ui, &view, &mut signal_editor)
+        })
+        .inner
+    }
+
+    fn render(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        signal_editor: &mut impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let ids: BTreeSet<_> = view.rows.iter().map(|row| row.id.clone()).collect();
+        self.selected.retain(|id| ids.contains(id));
+        self.expanded.retain(|id| ids.contains(id));
+        #[cfg(test)]
+        self.test_controls.clear();
+        let focus = self.toolbar(ui, view, &ids, &mut actions);
+        let order = ordered(view.rows, self.sort, self.descending);
+        let row_focus = self.table(ui, view, &order, signal_editor, &mut actions);
+        if focus.iter().any(|id| ui.memory(|m| m.has_focus(*id))) || row_focus.is_some() {
+            self.keyboard(ui, view, &order, row_focus.as_ref(), &mut actions);
+        }
+        // Never start from a stale pre-edit snapshot, including group starts.
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Edit(..) | Action::SignalValue(..) | Action::SetGroup(..)
+            )
+        }) {
+            actions.retain(|a| !matches!(a, Action::Start(_)));
+        }
+        actions
+    }
+
+    fn selected_rows<'a>(&self, rows: &'a [Message]) -> Vec<&'a Message> {
+        rows.iter()
+            .filter(|row| self.selected.contains(&row.id))
+            .collect()
+    }
+
+    fn toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        ids: &BTreeSet<MessageId>,
+        actions: &mut Vec<Action>,
+    ) -> Vec<egui::Id> {
+        let selected = self.selected_rows(view.rows);
+        let keys: Vec<_> = selected.iter().map(|row| row.id.clone()).collect();
+        let enabled: Vec<_> = selected.iter().filter(|row| row.draft.enabled).collect();
+        let capacity = MAX_ROWS.saturating_sub(view.rows.len());
+        let can_start = !enabled.is_empty()
+            && enabled.len() <= MAX_GROUP_START
+            && enabled.iter().all(|row| startable(row, view.channels));
+        let can_delete = !selected.is_empty() && selected.iter().all(|row| removable(row));
+        let can_duplicate = !selected.is_empty() && selected.len() <= capacity;
+        let mut focus_ids = Vec::new();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(capacity > 0, egui::Button::new("+ Frame"))
+                .clicked()
+            {
+                actions.push(Action::AddManual);
+            }
+            ui.add_enabled_ui(capacity > 0, |ui| {
+                egui::ComboBox::from_id_salt("dbc-picker")
+                    .selected_text("+ DBC message")
+                    .show_ui(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.dbc_filter)
+                                .hint_text("Find message")
+                                .char_limit(128),
+                        );
+                        let filter = self.dbc_filter.to_lowercase();
+                        for choice in view
+                            .dbc
+                            .iter()
+                            .filter(|c| c.label.to_lowercase().contains(&filter))
+                            .take(100)
+                        {
+                            if ui.selectable_label(false, &choice.label).clicked() {
+                                actions.push(Action::AddDbc(choice.key.clone()));
+                            }
+                        }
+                    });
+            });
+            if ui
+                .add_enabled(can_start, egui::Button::new("Start selected"))
+                .on_disabled_hover_text(
+                    "Select up to 32 enabled, valid, idle and TX-ready messages",
+                )
+                .clicked()
+            {
+                actions.push(Action::Start(
+                    enabled.iter().map(|row| row.id.clone()).collect(),
+                ));
+            }
+            if ui
+                .add_enabled(!keys.is_empty(), egui::Button::new("Stop selected"))
+                .clicked()
+            {
+                actions.push(Action::Stop(keys.clone()));
+            }
+            if ui
+                .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
+                .clicked()
+            {
+                actions.push(Action::Duplicate(keys.clone()));
+            }
+            if ui
+                .add_enabled(can_delete, egui::Button::new("Delete"))
+                .clicked()
+            {
+                actions.push(Action::Delete(keys.clone()));
+            }
+            if ui
+                .add_enabled(!keys.is_empty(), egui::Button::new("Copy"))
+                .clicked()
+            {
+                actions.push(Action::Copy(keys.clone()));
+            }
+            let paste = ui
+                .add_enabled(capacity > 0, egui::Button::new("Paste"))
+                .on_hover_text("Paste portable message definitions");
+            if paste.clicked() {
+                paste.request_focus();
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            focus_ids.push(paste.id);
+            let select_all = ui.button("Select all");
+            if select_all.clicked() {
+                self.selected.clone_from(ids);
+            }
+            focus_ids.push(select_all.id);
+            ui.label(format!(
+                "{} / {} selected",
+                self.selected.len(),
+                view.rows.len()
+            ));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(125.0, HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(125.0);
+                    group_picker(ui, &mut self.group, view.groups);
+                },
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_group)
+                    .hint_text("New group")
+                    .desired_width(120.0)
+                    .char_limit(128),
+            );
+            if ui
+                .add_enabled(
+                    !self.new_group.trim().is_empty() && view.groups.len() < MAX_ROWS,
+                    egui::Button::new("+ Group"),
+                )
+                .clicked()
+            {
+                actions.push(Action::CreateGroup(std::mem::take(&mut self.new_group)));
+            }
+            if ui
+                .add_enabled(!keys.is_empty(), egui::Button::new("Assign group"))
+                .clicked()
+            {
+                actions.push(Action::SetGroup(keys, self.group.clone()));
+            }
+            if ui.button("Select group").clicked() {
+                self.selected = view
+                    .rows
+                    .iter()
+                    .filter(|row| row.draft.group == self.group)
+                    .map(|row| row.id.clone())
+                    .collect();
+            }
+            if ui.button("Clear selection").clicked() {
+                self.selected.clear();
+            }
+            if ui.button("Original order").clicked() {
+                self.sort = Sort::Original;
+                self.descending = false;
+            }
+        });
+        if let Some(notice) = &self.notice {
+            ui.colored_label(ui.visuals().warn_fg_color, notice);
+        }
+        focus_ids
+    }
+
+    fn table(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        order: &[usize],
+        signal_editor: &mut impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
+        actions: &mut Vec<Action>,
+    ) -> Option<MessageId> {
+        let mut focus_ids = Vec::new();
+        egui::ScrollArea::horizontal()
+            .id_salt("columns")
+            .show(ui, |ui| {
+                ui.set_min_width(WIDTH);
+                ui.spacing_mut().item_spacing.x = CELL_GAP;
+                ui.horizontal(|ui| {
+                    cell(ui, "select", SELECT, |ui| ui.label("Sel"));
+                    cell(ui, "expand", EXPAND, |ui| ui.label("+"));
+                    self.header(ui, Sort::Name, "Name", NAME);
+                    cell(ui, "actions", COMMAND, |ui| ui.label("TX actions"));
+                    cell(ui, "status", STATUS, |ui| ui.label("Status / TX"));
+                    self.header(ui, Sort::Group, "Group", GROUP);
+                    cell(ui, "use", USE, |ui| ui.label("Use"));
+                    self.header(ui, Sort::Channel, "Channel", CHANNEL);
+                    self.header(ui, Sort::Id, "CAN ID", CAN_ID);
+                    cell(ui, "flags", FLAGS, |ui| ui.label("Frame / flags"));
+                    cell(ui, "dlc", DLC, |ui| ui.label("DLC"));
+                    cell(ui, "payload", PAYLOAD, |ui| ui.label("Payload (hex)"));
+                    self.header(ui, Sort::Cycle, "Cycle ms", CYCLE);
+                    cell(ui, "mode", MODE, |ui| ui.label("Mode"));
+                });
+                // Prefix index: one entry per message, not one per signal.
+                let mut ends = Vec::with_capacity(order.len());
+                let mut total = 0usize;
+                for &index in order {
+                    total = total.saturating_add(1);
+                    if self.expanded.contains(&view.rows[index].id) {
+                        total = total.saturating_add(view.rows[index].signals.len());
+                    }
+                    ends.push(total);
+                }
+                let height = ui.spacing().interact_size.y.max(HEIGHT);
+                let mut scroll = egui::ScrollArea::vertical().id_salt("messages");
+                if let Some(position) = self
+                    .focus_next
+                    .as_ref()
+                    .and_then(|target| order.iter().position(|&i| &view.rows[i].id == target))
+                {
+                    let line = if position == 0 { 0 } else { ends[position - 1] };
+                    scroll = scroll.vertical_scroll_offset(
+                        line as f32 * (height + ui.spacing().item_spacing.y),
+                    );
+                }
+                scroll.show_rows(ui, height, total, |ui, visible| {
+                    for line in visible {
+                        let position = ends.partition_point(|&end| end <= line);
+                        let start = if position == 0 { 0 } else { ends[position - 1] };
+                        let signal = (line - start).checked_sub(1);
+                        let row = &view.rows[order[position]];
+                        ui.push_id(&row.id, |ui| {
+                            if let Some(index) = signal {
+                                let signal = &row.signals[index];
+                                ui.push_id(&signal.name, |ui| {
+                                    self.signal_row(ui, row, signal, signal_editor, actions);
+                                });
+                            } else {
+                                let response = self.message_row(ui, view, row, order, actions);
+                                focus_ids.push((row.id.clone(), response.id));
+                            }
+                        });
+                    }
+                });
+            });
+        let focused = ui.memory(|m| m.focused());
+        focus_ids
+            .into_iter()
+            .find_map(|(id, focus)| (Some(focus) == focused).then_some(id))
+    }
+
+    fn signal_row(
+        &self,
+        ui: &mut egui::Ui,
+        row: &Message,
+        signal: &Signal,
+        editor: &mut impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
+        actions: &mut Vec<Action>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.add_space(SELECT + EXPAND + 2.0 * CELL_GAP);
+            cell(ui, "signal-name", 210.0, |ui| ui.label(&signal.name));
+            cell(ui, "signal-editor", 550.0, |ui| {
+                let value = ui
+                    .add_enabled_ui(signal.editable, |ui| editor(ui, row, signal))
+                    .inner;
+                if let Some(value) =
+                    value.filter(|v| v.is_finite() && *v != signal.value && signal.editable)
+                {
+                    actions.push(Action::SignalValue(
+                        row.id.clone(),
+                        signal.name.clone(),
+                        value,
+                    ));
+                }
+                ui.label(&signal.unit);
+            });
+        });
+    }
+
+    fn message_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        row: &Message,
+        order: &[usize],
+        actions: &mut Vec<Action>,
+    ) -> egui::Response {
+        let mut draft = row.draft.clone();
+        let idle = removable(row);
+        let response = ui
+            .horizontal(|ui| {
+                let response = cell(ui, "select", SELECT, |ui| {
+                    ui.selectable_label(self.selected.contains(&row.id), "✓")
+                        .on_hover_text("Select message (Ctrl/Shift for multi-selection)")
+                });
+                #[cfg(test)]
+                self.test_controls
+                    .insert((row.id.clone(), "select"), response.rect);
+                if self.focus_next.as_ref() == Some(&row.id) {
+                    response.request_focus();
+                    self.focus_next = None;
+                }
+                if response.clicked() {
+                    self.select(row.id.clone(), order, view.rows, ui.input(|i| i.modifiers));
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Select message group").clicked() {
+                        self.selected = view
+                            .rows
+                            .iter()
+                            .filter(|r| r.draft.group == row.draft.group)
+                            .map(|r| r.id.clone())
+                            .collect();
+                        ui.close();
+                    }
+                    if ui.button("Copy message").clicked() {
+                        actions.push(Action::Copy(vec![row.id.clone()]));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(view.rows.len() < MAX_ROWS, egui::Button::new("Duplicate"))
+                        .clicked()
+                    {
+                        actions.push(Action::Duplicate(vec![row.id.clone()]));
+                        ui.close();
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("Delete")).clicked() {
+                        actions.push(Action::Delete(vec![row.id.clone()]));
+                        ui.close();
+                    }
+                });
+                cell(ui, "expand", EXPAND, |ui| {
+                    let expanded = self.expanded.contains(&row.id);
+                    let symbol = if expanded { "−" } else { "+" };
+                    let toggle = ui
+                        .add_enabled(!row.signals.is_empty(), egui::Button::new(symbol))
+                        .on_hover_text("Expand or collapse DBC signals");
+                    #[cfg(test)]
+                    self.test_controls
+                        .insert((row.id.clone(), "expand"), toggle.rect);
+                    if toggle.clicked() && !self.expanded.insert(row.id.clone()) {
+                        self.expanded.remove(&row.id);
+                    }
+                });
+                cell(ui, "name", NAME, |ui| {
+                    edit_text(ui, &mut draft.name, 128, false)
+                });
+                cell(ui, "actions", COMMAND, |ui| {
+                    let start =
+                        ui.add_enabled(startable(row, view.channels), egui::Button::new("Start"));
+                    if start.clicked() {
+                        actions.push(Action::Start(vec![row.id.clone()]));
+                    }
+                    let stop = ui.add_enabled(!idle, egui::Button::new("Stop"));
+                    if stop.clicked() {
+                        actions.push(Action::Stop(vec![row.id.clone()]));
+                    }
+                    #[cfg(test)]
+                    {
+                        self.test_controls
+                            .insert((row.id.clone(), "start"), start.rect);
+                        self.test_controls
+                            .insert((row.id.clone(), "stop"), stop.rect);
+                    }
+                });
+                cell(ui, "status", STATUS, |ui| {
+                    let mut label = status_text(row, view.channels);
+                    if row.status.requested_revision.is_some()
+                        && row.status.requested_revision != row.status.effective_revision
+                    {
+                        label.push_str(" · draft");
+                    }
+                    label.push_str(&format!(
+                        " · {}/{}",
+                        row.status.confirmed(),
+                        row.status.requested
+                    ));
+                    if row.status.evidence_incomplete {
+                        label.push_str(" · incomplete");
+                    }
+                    if let Some(delta) = row.status.last_lateness_us {
+                        label.push_str(&format!(" · {delta} µs late"));
+                    }
+                    let detail = status_detail(row, view.channels);
+                    let color = if row.problem.is_some()
+                        || row.status.error.is_some()
+                        || draft.validate().is_err()
+                    {
+                        ui.visuals().error_fg_color
+                    } else if row.status.pending {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(label).color(color)).truncate())
+                        .on_hover_text(detail);
+                });
+                cell(ui, "group", GROUP, |ui| {
+                    group_picker(ui, &mut draft.group, view.groups)
+                });
+                cell(ui, "use", USE, |ui| {
+                    ui.checkbox(&mut draft.enabled, "Use").on_hover_text(
+                        "Enable explicit TX starts; disabling withdraws active/pending work",
+                    );
+                });
+                cell(ui, "channel", CHANNEL, |ui| {
+                    ui.add_enabled_ui(idle, |ui| {
+                        let label = view
+                            .channels
+                            .iter()
+                            .find(|c| c.key == draft.channel)
+                            .map_or(draft.channel.as_str(), |c| c.label.as_str());
+                        egui::ComboBox::from_id_salt("channel")
+                            .width(ui.available_width())
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for channel in view.channels {
+                                    ui.selectable_value(
+                                        &mut draft.channel,
+                                        channel.key.clone(),
+                                        &channel.label,
+                                    );
+                                }
+                            });
+                    });
+                });
+                cell(ui, "can-id", CAN_ID, |ui| {
+                    ui.add_enabled_ui(idle && draft.dbc.is_none(), |ui| {
+                        edit_text(ui, &mut draft.can_id, 10, true);
+                    });
+                });
+                cell(ui, "flags", FLAGS, |ui| {
+                    ui.add_enabled_ui(idle, |ui| {
+                        ui.add_enabled(
+                            draft.dbc.is_none(),
+                            egui::Checkbox::new(&mut draft.extended, "Ext"),
+                        );
+                        if ui.checkbox(&mut draft.fd, "FD").changed() && !draft.fd {
+                            draft.brs = false;
+                        }
+                        ui.add_enabled(draft.fd, egui::Checkbox::new(&mut draft.brs, "BRS"));
+                    });
+                });
+                cell(ui, "dlc", DLC, |ui| {
+                    ui.add_enabled(
+                        idle && draft.dbc.is_none(),
+                        egui::DragValue::new(&mut draft.dlc)
+                            .range(0..=15)
+                            .clamp_existing_to_range(false),
+                    );
+                });
+                cell(ui, "payload", PAYLOAD, |ui| {
+                    edit_text(ui, &mut draft.payload, 256, true);
+                });
+                cell(ui, "cycle", CYCLE, |ui| {
+                    ui.add_enabled(
+                        idle,
+                        egui::DragValue::new(&mut draft.cycle_ms)
+                            .range(1..=3_600_000)
+                            .clamp_existing_to_range(false),
+                    );
+                });
+                cell(ui, "mode", MODE, |ui| {
+                    ui.add_enabled_ui(idle && draft.mode != Mode::Waveform, |ui| {
+                        egui::ComboBox::from_id_salt("mode")
+                            .width(ui.available_width())
+                            .selected_text(draft.mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [Mode::OneShot, Mode::Cyclic, Mode::OnChange] {
+                                    ui.selectable_value(&mut draft.mode, mode, mode.label());
+                                }
+                            });
+                    });
+                });
+                response
+            })
+            .inner;
+        if draft != row.draft {
+            actions.push(Action::Edit(row.id.clone(), draft));
+        }
+        response
+    }
+
+    fn keyboard(
+        &mut self,
+        ui: &egui::Ui,
+        view: &View<'_>,
+        order: &[usize],
+        row_focus: Option<&MessageId>,
+        actions: &mut Vec<Action>,
+    ) {
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::Copy => {
+                    let keys: Vec<_> = self.selected.iter().cloned().collect();
+                    if !keys.is_empty() {
+                        actions.push(Action::Copy(keys));
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    match paste_intent(text, MAX_ROWS.saturating_sub(view.rows.len())) {
+                        Ok(action) => {
+                            self.notice = None;
+                            actions.push(action);
+                        }
+                        Err(error) => self.notice = Some(error.into()),
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::Delete,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => {
+                    let rows = self.selected_rows(view.rows);
+                    if !rows.is_empty() && rows.iter().all(|row| removable(row)) {
+                        actions.push(Action::Delete(
+                            rows.iter().map(|row| row.id.clone()).collect(),
+                        ));
+                    }
+                }
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.command => {
+                    self.selected = view.rows.iter().map(|row| row.id.clone()).collect();
+                }
+                egui::Event::Key {
+                    key: key @ (egui::Key::ArrowUp | egui::Key::ArrowDown),
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if let Some(position) =
+                        row_focus.and_then(|id| order.iter().position(|&i| &view.rows[i].id == id))
+                    {
+                        let next = if key == egui::Key::ArrowUp {
+                            position.checked_sub(1)
+                        } else {
+                            position.checked_add(1).filter(|&p| p < order.len())
+                        };
+                        if let Some(next) = next {
+                            let id = view.rows[order[next]].id.clone();
+                            self.select(id.clone(), order, view.rows, modifiers);
+                            self.focus_next = Some(id);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_validation_checks_width_dlc_and_brs() {
+        let mut row = Draft::default();
+        assert!(row.validate().is_ok());
+        row.can_id = "800".into();
+        assert!(row.validate().is_err());
+        row.extended = true;
+        assert!(row.validate().is_ok());
+        row.brs = true;
+        assert!(row.validate().is_err());
+        row.fd = true;
+        row.dlc = 9;
+        assert!(row.validate().is_err());
+        row.payload = ["FF"; 12].join(" ");
+        assert!(row.validate().is_ok());
+    }
+
+    #[test]
+    fn clipboard_is_bounded_and_delegates_to_portable_codec() {
+        let text = "portable configuration".to_owned();
+        assert_eq!(paste_intent(text.clone(), 1), Ok(Action::Paste(text)));
+        assert!(paste_intent("definition".into(), 0).is_err());
+        assert!(paste_intent("x".repeat(MAX_CLIPBOARD_BYTES + 1), 1).is_err());
+        assert!(paste_intent(String::new(), 1).is_err());
+    }
+
+    #[test]
+    fn selection_is_independent_and_survives_sorting() {
+        let rows: Vec<_> = (1..=3)
+            .map(|id| Message {
+                id: id.to_string(),
+                draft: Draft {
+                    name: format!("Row {}", 4 - id),
+                    ..Draft::default()
+                },
+                signals: Vec::new(),
+                problem: None,
+                status: Status::default(),
+            })
+            .collect();
+        let mut first = GeneratorUi::default();
+        let second = GeneratorUi::default();
+        let order = ordered(&rows, Sort::Name, false);
+        assert_eq!(order, vec![2, 1, 0]);
+        first.select("3".into(), &order, &rows, egui::Modifiers::NONE);
+        first.select("1".into(), &order, &rows, egui::Modifiers::SHIFT);
+        assert_eq!(
+            first.selected,
+            BTreeSet::from(["1".into(), "2".into(), "3".into()])
+        );
+        assert!(second.selected.is_empty());
+    }
+
+    fn fixture() -> (Vec<Message>, Vec<Channel>) {
+        (
+            vec![Message {
+                id: "frame".into(),
+                draft: Draft {
+                    channel: "can".into(),
+                    ..Draft::default()
+                },
+                signals: Vec::new(),
+                problem: None,
+                status: Status::default(),
+            }],
+            vec![Channel {
+                key: "can".into(),
+                label: "CAN".into(),
+                ready: true,
+            }],
+        )
+    }
+
+    fn frame(
+        context: &egui::Context,
+        state: &mut GeneratorUi,
+        rows: &[Message],
+        channels: &[Channel],
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> Vec<Action> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut output = context.run_ui(input, |ui| {
+            actions = state.show(
+                ui,
+                View {
+                    widget_key: "widget",
+                    rows,
+                    channels,
+                    groups: &[],
+                    dbc: &[],
+                },
+                |_, _, _| None,
+            );
+        });
+        output.textures_delta.clear();
+        actions
+    }
+
+    #[test]
+    fn layout_is_stable_across_status_updates_and_invalid_drafts_are_inert() {
+        for width in [340.0, 1440.0] {
+            let context = egui::Context::default();
+            let mut state = GeneratorUi::default();
+            let (mut rows, channels) = fixture();
+            assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
+            assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
+            let controls = state.test_controls.clone();
+            assert!(controls.contains_key(&("frame".into(), "start")));
+            rows[0].status.hardware_confirmed = 100_000;
+            rows[0].status.requested = 100_001;
+            rows[0].status.last_lateness_us = Some(999);
+            rows[0].status.error = Some("Long driver error message".repeat(12));
+            rows[0].draft.brs = true;
+            rows[0].draft.dlc = 255;
+            rows[0].draft.cycle_ms = 0;
+            assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
+            assert_eq!(state.test_controls, controls);
+        }
+    }
+
+    #[test]
+    fn clicking_start_and_stop_emits_only_the_scoped_row_intent() {
+        let context = egui::Context::default();
+        let mut state = GeneratorUi::default();
+        let (mut rows, channels) = fixture();
+        let width = 1440.0;
+        for _ in 0..2 {
+            assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
+        }
+        let click = |position: egui::Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let start = state.test_controls[&("frame".into(), "start")].center();
+        assert!(frame(
+            &context,
+            &mut state,
+            &rows,
+            &channels,
+            width,
+            click(start, true)
+        )
+        .is_empty());
+        assert_eq!(
+            frame(
+                &context,
+                &mut state,
+                &rows,
+                &channels,
+                width,
+                click(start, false)
+            ),
+            vec![Action::Start(vec!["frame".into()])]
+        );
+        rows[0].status.active = true;
+        assert!(frame(&context, &mut state, &rows, &channels, width, Vec::new()).is_empty());
+        let stop = state.test_controls[&("frame".into(), "stop")].center();
+        assert!(frame(
+            &context,
+            &mut state,
+            &rows,
+            &channels,
+            width,
+            click(stop, true)
+        )
+        .is_empty());
+        assert_eq!(
+            frame(
+                &context,
+                &mut state,
+                &rows,
+                &channels,
+                width,
+                click(stop, false)
+            ),
+            vec![Action::Stop(vec!["frame".into()])]
+        );
+    }
+
+    #[test]
+    fn readiness_and_pending_state_gate_start_but_allow_stop() {
+        let (mut rows, mut channels) = fixture();
+        assert!(startable(&rows[0], &channels));
+        rows[0].draft.enabled = false;
+        assert!(!startable(&rows[0], &channels));
+        rows[0].draft.enabled = true;
+        channels[0].ready = false;
+        assert!(!startable(&rows[0], &channels));
+        channels[0].ready = true;
+        rows[0].problem = Some("Missing DBC".into());
+        assert!(!startable(&rows[0], &channels));
+        rows[0].problem = None;
+        rows[0].status.pending = true;
+        assert!(!startable(&rows[0], &channels));
+        assert!(!removable(&rows[0]));
+        rows[0].status.pending = false;
+        rows[0].status.active = true;
+        assert!(!startable(&rows[0], &channels));
+        assert!(!removable(&rows[0]));
+    }
+
+    #[test]
+    fn host_acceptance_never_counts_as_confirmation() {
+        let status = Status {
+            host_accepted: 100,
+            hardware_confirmed: 4,
+            synthetic_confirmed: 6,
+            other_confirmed: 1,
+            ..Status::default()
+        };
+        assert_eq!(status.confirmed(), 11);
+    }
+
+    #[test]
+    fn expanded_signal_rendering_is_viewport_bounded() {
+        let context = egui::Context::default();
+        let mut state = GeneratorUi::default();
+        let (mut rows, channels) = fixture();
+        rows[0].signals = (0..4096)
+            .map(|index| Signal {
+                name: format!("signal-{index}"),
+                value: 0.0,
+                unit: "V".into(),
+                editable: true,
+            })
+            .collect();
+        state.expanded.insert(rows[0].id.clone());
+        let mut rendered = 0;
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                assert!(state
+                    .show(
+                        ui,
+                        View {
+                            widget_key: "widget",
+                            rows: &rows,
+                            channels: &channels,
+                            groups: &[],
+                            dbc: &[],
+                        },
+                        |ui, _, signal| {
+                            rendered += 1;
+                            ui.label(signal.value.to_string());
+                            None
+                        },
+                    )
+                    .is_empty());
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            rendered > 0 && rendered < 128,
+            "{rendered} signals rendered"
+        );
+    }
+}
