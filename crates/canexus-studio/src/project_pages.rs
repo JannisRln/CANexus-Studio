@@ -1548,6 +1548,60 @@ impl ProjectPages {
         self.install_model(model, self.windows.clone(), unconfigured)
     }
 
+    fn create_page_menu(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
+        let mut command = None;
+        let menu = ui.menu_button("+", |ui| {
+            let name = ui.label("Page file name (required)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_page_name)
+                    .char_limit(64)
+                    .hint_text("engine-analysis"),
+            )
+            .labelled_by(name.id);
+            ui.label("Lowercase letters, digits, - and _. Starts with a letter.");
+            let title = ui.label("Display title (optional)");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_page_title)
+                    .char_limit(128)
+                    .hint_text("Engine analysis"),
+            )
+            .labelled_by(title.id);
+            let valid = canexus_project::valid_page_name(&self.new_page_name);
+            let duplicate = self.has_pages()
+                && self
+                    .model
+                    .pages()
+                    .iter()
+                    .any(|page| page.id == self.new_page_name);
+            if duplicate {
+                ui.label("This page file name already exists.");
+            }
+            if valid && !duplicate {
+                ui.label(format!("canexus/pages/{}.toml", self.new_page_name));
+            }
+            if ui
+                .add_enabled(
+                    valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
+                    egui::Button::new("Create page"),
+                )
+                .clicked()
+            {
+                let id = self.new_page_name.clone();
+                let name = if self.new_page_title.trim().is_empty() {
+                    id.clone()
+                } else {
+                    self.new_page_title.trim().to_owned()
+                };
+                command = Some(WorkspaceCommand::AddPage { id, name });
+                self.new_page_name.clear();
+                self.new_page_title.clear();
+                ui.close();
+            }
+        });
+        menu.response.on_hover_text("Create page");
+        command
+    }
+
     /// The caller commits the live dock arrangement before applying a command.
     pub(crate) fn controls(
         &mut self,
@@ -1558,124 +1612,77 @@ impl ProjectPages {
         let mut window_action = None;
         // Page creation belongs to the page tab strip, including empty projects.
         // Widget management remains a separate row.
-        {
-            egui::ScrollArea::horizontal()
-                .id_salt("workspace-page-tabs")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (index, page) in self.model.pages().iter().enumerate() {
-                            if !self.has_pages() || page.floating {
-                                continue;
-                            }
-                            ui.push_id(&page.id, |ui| {
-                                let active = page.id == self.model.active_page();
-                                let tab = ui.add(
-                                    egui::Button::selectable(active, &page.name)
-                                        .sense(egui::Sense::click_and_drag()),
-                                );
-                                tab.clone().on_hover_text(format!(
-                                    "Page: {}\nDrag to reorder; right-click for page actions",
-                                    page.id
-                                ));
-                                if tab.clicked() && !active {
-                                    command = Some(WorkspaceCommand::SelectPage {
-                                        page: page.id.clone(),
-                                    });
-                                }
-                                if ui.is_enabled() {
-                                    tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
-                                    if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
-                                        window_action = drop_on_page(
-                                            &self.model,
-                                            &self.windows,
-                                            source.as_ref(),
-                                            &page.id,
-                                        );
-                                    }
-                                }
-                                tab.context_menu(|ui| {
-                                    if let Some(action) = window_menu(ui, &page.id, &self.windows) {
-                                        window_action = Some(PageAction::Window(action));
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .add_enabled(index > 0, egui::Button::new("Move page left"))
-                                        .clicked()
-                                    {
-                                        command = Some(WorkspaceCommand::ReorderPage {
-                                            page: page.id.clone(),
-                                            index: index - 1,
-                                        });
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            index + 1 < self.model.pages().len(),
-                                            egui::Button::new("Move page right"),
-                                        )
-                                        .clicked()
-                                    {
-                                        command = Some(WorkspaceCommand::ReorderPage {
-                                            page: page.id.clone(),
-                                            index: index + 1,
-                                        });
-                                        ui.close();
-                                    }
-                                });
-                            });
+        egui::ScrollArea::horizontal()
+            .id_salt("workspace-page-tabs")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, page) in self.model.pages().iter().enumerate() {
+                        if !self.has_pages() || page.floating {
+                            continue;
                         }
-                        ui.menu_button("+", |ui| {
-                            let name = ui.label("Page file name (required)");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.new_page_name)
-                                    .char_limit(64)
-                                    .hint_text("engine-analysis"),
-                            )
-                            .labelled_by(name.id);
-                            ui.label("Lowercase letters, digits, - and _. Starts with a letter.");
-                            let title = ui.label("Display title (optional)");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.new_page_title)
-                                    .char_limit(128)
-                                    .hint_text("Engine analysis"),
-                            )
-                            .labelled_by(title.id);
-                            let valid = canexus_project::valid_page_name(&self.new_page_name);
-                            let duplicate = self.has_pages()
-                                && self
-                                    .model
-                                    .pages()
-                                    .iter()
-                                    .any(|page| page.id == self.new_page_name);
-                            if duplicate {
-                                ui.label("This page file name already exists.");
+                        ui.push_id(&page.id, |ui| {
+                            let active = page.id == self.model.active_page();
+                            let tab = ui.add(
+                                egui::Button::selectable(active, &page.name)
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
+                            tab.clone().on_hover_text(format!(
+                                "Page: {}\nDrag to reorder; right-click for page actions",
+                                page.id
+                            ));
+                            if tab.clicked() && !active {
+                                command = Some(WorkspaceCommand::SelectPage {
+                                    page: page.id.clone(),
+                                });
                             }
-                            if valid && !duplicate {
-                                ui.label(format!("canexus/pages/{}.toml", self.new_page_name));
+                            if ui.is_enabled() {
+                                tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
+                                if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
+                                    window_action = drop_on_page(
+                                        &self.model,
+                                        &self.windows,
+                                        source.as_ref(),
+                                        &page.id,
+                                    );
+                                }
                             }
-                            if ui
-                                .add_enabled(
-                                    valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
-                                    egui::Button::new("Create page"),
-                                )
-                                .clicked()
-                            {
-                                let id = self.new_page_name.clone();
-                                let name = if self.new_page_title.trim().is_empty() {
-                                    id.clone()
-                                } else {
-                                    self.new_page_title.trim().to_owned()
-                                };
-                                command = Some(WorkspaceCommand::AddPage { id, name });
-                                self.new_page_name.clear();
-                                self.new_page_title.clear();
-                                ui.close();
-                            }
-                        }).response.on_hover_text("Create page");
-                    });
+                            tab.context_menu(|ui| {
+                                if let Some(action) = window_menu(ui, &page.id, &self.windows) {
+                                    window_action = Some(PageAction::Window(action));
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(index > 0, egui::Button::new("Move page left"))
+                                    .clicked()
+                                {
+                                    command = Some(WorkspaceCommand::ReorderPage {
+                                        page: page.id.clone(),
+                                        index: index - 1,
+                                    });
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        index + 1 < self.model.pages().len(),
+                                        egui::Button::new("Move page right"),
+                                    )
+                                    .clicked()
+                                {
+                                    command = Some(WorkspaceCommand::ReorderPage {
+                                        page: page.id.clone(),
+                                        index: index + 1,
+                                    });
+                                    ui.close();
+                                }
+                            });
+                        });
+                    }
+                    if let Some(new_page) = self.create_page_menu(ui) {
+                        command = Some(new_page);
+                    }
                 });
-        }
+            });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if self.has_root_pages() {

@@ -205,6 +205,7 @@ pub struct ProjectUi {
     new_directory: PathInput,
     folder_picker: FolderPicker,
     recent: RecentProjects,
+    recent_query: String,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
     workspace_edit: Option<WorkspaceEdit>,
@@ -254,6 +255,7 @@ impl ProjectUi {
                     .and_then(Path::parent)
                     .map(|dir| dir.join("recent-projects.json")),
             ),
+            recent_query: String::new(),
             job: None,
             open: None,
             workspace_edit: None,
@@ -878,6 +880,14 @@ impl ProjectUi {
                 ui.add_space(16.0);
                 ui.separator();
                 ui.heading("Recent projects");
+                let search = ui.label("Search recent projects");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.recent_query)
+                        .char_limit(128)
+                        .hint_text("Name or folder"),
+                )
+                .labelled_by(search.id);
+                let query = self.recent_query.trim().to_lowercase();
                 if self.recent.is_loading() {
                     ui.spinner();
                 } else if self.recent.entries.is_empty() {
@@ -887,14 +897,24 @@ impl ProjectUi {
                     .id_salt("recent-projects")
                     .max_height(240.0)
                     .show(ui, |ui| {
+                        let mut matches = 0;
                         for entry in &self.recent.entries {
                             let shown = project_start::display_path(&entry.path);
+                            if !entry.name.to_lowercase().contains(&query)
+                                && !shown.to_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            matches += 1;
                             if ui.button(&entry.name).on_hover_text(&shown).clicked() {
                                 recent = Some(entry.path.clone());
                             }
                             ui.small(shown);
                             ui.add_space(6.0);
                             ui.separator();
+                        }
+                        if matches == 0 && !self.recent.entries.is_empty() {
+                            ui.label("No matching projects.");
                         }
                     });
             }

@@ -4,7 +4,7 @@ Base: `b6699af6e14499d0ee8128d8f6812e4ce643676f`. Owner requested the profession
 
 | Requirement | Delivery | Evidence / remaining |
 |---|---|---|
-| REQ-UX-020 | Partial | Centered launcher, recent project readability, display/actual path separation, expanded folder list. New path regression test. Native OS dialog, recent search and native screenshot verification remain open. |
+| REQ-UX-020 | Partial | Centered launcher, recent project readability, display/actual path separation, expanded folder list. New path regression test. Recent project name/path search added; native OS dialog and native screenshot verification remain open. |
 | REQ-UX-021 | Partial | Create page (+) moved into the page strip, including root-only workspace. Context menu consolidation, detached window parity and full shell hierarchy remain open. |
 | REQ-UX-019/022–027 | Specification only | Existing design and command infrastructure retained; additional implementation and qualification required. |
 
