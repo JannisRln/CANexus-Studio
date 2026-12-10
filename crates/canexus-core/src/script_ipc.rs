@@ -1244,6 +1244,7 @@ fn error_name(error: ErrorKind) -> &'static str {
         ErrorKind::InvalidScope => "invalid_scope",
         ErrorKind::InvalidSources => "invalid_sources",
         ErrorKind::LimitReached => "limit_reached",
+        ErrorKind::ResourceBusy => "resource_busy",
         ErrorKind::Unavailable => "unavailable",
         ErrorKind::ProviderFailure => "provider_failure",
         ErrorKind::RateLimited => "rate_limited",
