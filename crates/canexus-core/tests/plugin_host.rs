@@ -976,7 +976,6 @@ fn project_scoped_plugin_cannot_get_capture_control_grants() {
     service.stop_capture(session).unwrap();
 }
 
-
 fn start_virtual_measurement(service: &mut AppService, project: ProjectHandle) -> SessionHandle {
     let owner = service
         .connect(project, Origin::Cli, Instant::now() + LIFETIME)
