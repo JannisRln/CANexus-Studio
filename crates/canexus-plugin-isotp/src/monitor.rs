@@ -10,14 +10,16 @@ use canexus_core::{
     can::{CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed, RawEventId},
     plugin_host::capture::{Batch, Delivery},
-    protocol_plugin::{Error as HostError, Handle, OpenError, Registry, CONTRACT_VERSION},
+    protocol_plugin::{Error as HostError, OpenError, ProtocolPlugin},
     session::{CaptureBatch, Generation, SubscriptionId},
     time::EventTimestamp,
     SourceId,
 };
 
 use crate::{
-    plugin::{Config, Error as PluginError, Isotp, Mode, Observation, Route, MAX_PAYLOAD},
+    plugin::{
+        Config, Error as PluginError, Instance, Isotp, Mode, Observation, Route, MAX_PAYLOAD,
+    },
     Addressing, Outcome, Progress, ReceiveError,
 };
 
@@ -104,6 +106,7 @@ pub enum Error {
     WrongTransport,
     WrongSubscription,
     LossCounterRegressed,
+    InvalidLossWatermark,
     NonMonotonicTime,
     StaleObservation,
     UnexpectedPluginOutcome,
@@ -120,7 +123,7 @@ fn prefix(addressing: Addressing) -> Option<u8> {
 }
 
 struct Stream {
-    handle: Handle,
+    instance: Instance,
     config: StreamConfig,
     first: Option<Provenance>,
     last_data: Duration,
@@ -132,23 +135,25 @@ struct Stream {
 /// and configured address byte. Only explicitly configured traffic is decoded.
 /// The source sequence is checked before filtering so interleaved unrelated
 /// frames do not create false discontinuities. Do not feed prefiltered input.
+/// Each stream holds typed local state directly; the enclosing runtime owns
+/// its lifecycle. No registry lookup or downcast occurs in the frame path.
 /// Independent sources use independent monitors; no state crosses generations.
 pub struct Monitor {
     generation: Generation,
     source: SourceId,
-    registry: Registry,
     streams: Vec<Stream>,
     index: HashMap<Key, usize>,
     last_sequence: Option<u64>,
     last_time: Option<Duration>,
     subscription: Option<(SubscriptionId, u64)>,
+    loss_through: Option<u64>,
     closed: bool,
 }
 
 impl Monitor {
     /// Allocates bounded receiver storage once, rejecting ambiguous routes.
     /// The budget covers the sum of configured payload buffers; the stream
-    /// count separately bounds registry and routing metadata.
+    /// count separately bounds stream and routing metadata.
     pub fn new(
         generation: Generation,
         source: SourceId,
@@ -181,30 +186,24 @@ impl Monitor {
             }
         }
 
-        let mut registry = Registry::new(1, configs.len());
-        registry.register::<Isotp>().map_err(Error::Registry)?;
         let mut streams = Vec::with_capacity(configs.len());
         let mut index = HashMap::with_capacity(configs.len());
         for (i, config) in configs.iter().copied().enumerate() {
-            let handle = registry
-                .open::<Isotp>(
-                    CONTRACT_VERSION,
-                    Config {
-                        route: Route {
-                            source,
-                            channel: config.channel,
-                            direction: config.direction,
-                        },
-                        mode: Mode::Passive {
-                            id: config.id,
-                            addressing: config.addressing,
-                            capacity: config.capacity,
-                        },
-                    },
-                )
-                .map_err(Error::Open)?;
+            let instance = Isotp::create(Config {
+                route: Route {
+                    source,
+                    channel: config.channel,
+                    direction: config.direction,
+                },
+                mode: Mode::Passive {
+                    id: config.id,
+                    addressing: config.addressing,
+                    capacity: config.capacity,
+                },
+            })
+            .map_err(|error| Error::Open(OpenError::Factory(error)))?;
             streams.push(Stream {
-                handle,
+                instance,
                 config,
                 first: None,
                 last_data: Duration::ZERO,
@@ -222,12 +221,12 @@ impl Monitor {
         Ok(Self {
             generation,
             source,
-            registry,
             streams,
             index,
             last_sequence: None,
             last_time: None,
             subscription: None,
+            loss_through: None,
             closed: false,
         })
     }
@@ -245,18 +244,9 @@ impl Monitor {
         Ok(())
     }
 
-    fn reset_stream(
-        &mut self,
-        i: usize,
-        reason: ResetReason,
-        emit: &mut impl FnMut(Notice<'_>),
-    ) -> Result<(), Error> {
+    fn reset_stream(&mut self, i: usize, reason: ResetReason, emit: &mut impl FnMut(Notice<'_>)) {
         let stream = &mut self.streams[i];
-        let progress = self
-            .registry
-            .get_mut::<Isotp>(stream.handle)
-            .map_err(Error::Registry)?
-            .abort_gap();
+        let progress = stream.instance.abort_gap();
         if let (Some(first), Some(progress)) = (stream.first.take(), progress) {
             emit(Notice::Reset {
                 stream: StreamId(i),
@@ -265,31 +255,19 @@ impl Monitor {
                 reason,
             });
         }
-        Ok(())
     }
 
-    fn reset_all(
-        &mut self,
-        reason: ResetReason,
-        emit: &mut impl FnMut(Notice<'_>),
-    ) -> Result<(), Error> {
+    fn reset_all(&mut self, reason: ResetReason, emit: &mut impl FnMut(Notice<'_>)) {
         for i in 0..self.streams.len() {
-            self.reset_stream(i, reason, emit)?;
+            self.reset_stream(i, reason, emit);
         }
-        Ok(())
     }
 
-    fn expire_stream(
-        &mut self,
-        i: usize,
-        now: Duration,
-        emit: &mut impl FnMut(Notice<'_>),
-    ) -> Result<(), Error> {
+    fn expire_stream(&mut self, i: usize, now: Duration, emit: &mut impl FnMut(Notice<'_>)) {
         let stream = &self.streams[i];
         if stream.first.is_some() && now.saturating_sub(stream.last_data) >= stream.config.timeout {
-            self.reset_stream(i, ResetReason::Timeout, emit)?;
+            self.reset_stream(i, ResetReason::Timeout, emit);
         }
-        Ok(())
     }
 
     /// Expires incomplete messages even when no frames arrive. The owner
@@ -303,7 +281,7 @@ impl Monitor {
         self.check(generation, now)?;
         self.last_time = Some(now);
         for i in 0..self.streams.len() {
-            self.expire_stream(i, now, &mut emit)?;
+            self.expire_stream(i, now, &mut emit);
         }
         Ok(())
     }
@@ -316,19 +294,15 @@ impl Monitor {
         mut emit: impl FnMut(Notice<'_>),
     ) -> Result<(), Error> {
         self.check(generation, self.last_time.unwrap_or_default())?;
-        self.reset_all(ResetReason::CaptureLoss, &mut emit)
+        self.reset_all(ResetReason::CaptureLoss, &mut emit);
+        Ok(())
     }
 
     /// Permanently fences this monitor and reports incomplete transfers.
     /// A new capture generation must construct a new monitor.
     pub fn close(&mut self, mut emit: impl FnMut(Notice<'_>)) -> Result<(), Error> {
         if !self.closed {
-            self.reset_all(ResetReason::Stopped, &mut emit)?;
-            for stream in &self.streams {
-                self.registry
-                    .close(stream.handle)
-                    .map_err(Error::Registry)?;
-            }
+            self.reset_all(ResetReason::Stopped, &mut emit);
             self.streams.clear();
             self.index.clear();
             self.closed = true;
@@ -356,7 +330,8 @@ impl Monitor {
     /// The first delivery binds this instance to one subscription. Replacing
     /// that feed requires closing and opening a fresh monitor. Increased
     /// consumer loss counters conservatively invalidate pending messages;
-    /// source sequences independently fence the precise gap in queued data.
+    /// queued frames through the latest loss watermark are discarded, and
+    /// source sequences independently detect additional gaps.
     ///
     /// The host must additionally report upstream producer rejections and
     /// close the runtime when the feed is revoked, detached or stopped.
@@ -376,22 +351,38 @@ impl Monitor {
         };
         self.validate_events(generation, events, now)?;
         let id = delivery.status.id;
-        let lost = delivery.status.delivery.dropped_events;
-        if let Some((bound, previous)) = self.subscription {
+        let stats = delivery.status.delivery;
+        let lost = stats.dropped_events;
+        let previous = if let Some((bound, previous)) = self.subscription {
             if bound != id {
                 return Err(Error::WrongSubscription);
             }
-            if lost < previous {
-                return Err(Error::LossCounterRegressed);
+            previous
+        } else {
+            0
+        };
+        if lost < previous {
+            return Err(Error::LossCounterRegressed);
+        }
+        if lost > previous {
+            let loss = stats.last_loss.ok_or(Error::InvalidLossWatermark)?;
+            if loss.source != self.source || loss.first_sequence > loss.last_sequence {
+                return Err(Error::InvalidLossWatermark);
             }
-            if lost > previous {
-                self.notify_loss(generation, &mut emit)?;
-            }
-        } else if lost != 0 {
             self.notify_loss(generation, &mut emit)?;
+            self.loss_through = Some(
+                self.loss_through
+                    .map_or(loss.last_sequence, |old| old.max(loss.last_sequence)),
+            );
         }
         self.subscription = Some((id, lost));
-        self.process_events(generation, events, now, &mut emit)
+        let skip = self.loss_through.map_or(0, |fence| {
+            events.partition_point(|event| event.id.sequence <= fence)
+        });
+        if skip != 0 {
+            self.last_sequence = Some(events[skip - 1].id.sequence);
+        }
+        self.process_events(generation, &events[skip..], now, &mut emit)
     }
 
     fn validate_events(
@@ -452,7 +443,7 @@ impl Monitor {
                         next: event.id.sequence,
                     },
                     &mut emit,
-                )?;
+                );
             }
         }
         self.last_sequence = Some(event.id.sequence);
@@ -467,12 +458,9 @@ impl Monitor {
         let Some(i) = selected.copied() else {
             return Ok(());
         };
-        self.expire_stream(i, now, &mut emit)?;
+        self.expire_stream(i, now, &mut emit);
         let stream = &mut self.streams[i];
-        let instance = self
-            .registry
-            .get_mut::<Isotp>(stream.handle)
-            .map_err(Error::Registry)?;
+        let instance = &mut stream.instance;
         let current = Provenance::new(generation, event);
         let result = match instance.observe(event, now) {
             Ok(Observation::Passive(outcome)) => Ok(outcome),
