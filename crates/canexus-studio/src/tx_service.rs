@@ -1801,8 +1801,8 @@ pub(crate) mod tests {
         let cli = script(Origin::Cli);
         assert_eq!(gui, cli);
         assert_eq!(gui.1, vec![false, true, false]);
-        // Plugins never hold the approval at all.
-        let (mut service, project, _starter, _shared) = open_service();
+        // Plugins cannot acquire capture control or active TX approvals.
+        let (mut service, project, starter, _shared) = open_service();
         let plugin = service
             .connect(
                 project,
@@ -1810,13 +1810,57 @@ pub(crate) mod tests {
                 Instant::now() + Duration::from_secs(60),
             )
             .unwrap();
-        assert!(service
+        assert_eq!(
+            service
+                .grant(
+                    plugin,
+                    Scope::Project(project),
+                    Permission::StartCapture(ProviderId::VirtualCan),
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        service
             .grant(
-                plugin,
+                starter,
                 Scope::Project(project),
-                Permission::StartCapture(ProviderId::VirtualCan)
+                Permission::StartCapture(ProviderId::VirtualCan),
             )
-            .is_ok());
+            .unwrap();
+        let Reply::Started(session) = service
+            .dispatch(
+                starter,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("start")
+        };
+        let endpoint = TxEndpoint::Virtual(0);
+        for permission in [
+            Permission::StopCapture,
+            Permission::ArmTransmit(endpoint),
+            Permission::Transmit(endpoint),
+        ] {
+            assert_eq!(
+                service
+                    .grant(plugin, Scope::Session(session), permission)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        service
+            .grant(starter, Scope::Session(session), Permission::StopCapture)
+            .unwrap();
+        service
+            .dispatch(starter, SERVICE_VERSION, Command::StopCapture(session))
+            .unwrap();
     }
 
     // ---- Providers ----

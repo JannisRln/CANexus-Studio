@@ -102,8 +102,9 @@ impl MonitorTracker {
         frame: &eframe::Frame,
         ctx: &egui::Context,
         layout: &mut Layout<Panel>,
+        native_pages: bool,
     ) -> MonitorUpdate {
-        if layout.floating.is_empty() || ctx.embed_viewports() {
+        if (layout.floating.is_empty() && !native_pages) || ctx.embed_viewports() {
             self.reset();
             return MonitorUpdate {
                 monitors: Vec::new(),
@@ -261,6 +262,33 @@ fn bar_reachable(window: [f32; 4], monitors: &[Monitor]) -> bool {
     })
 }
 
+/// The OS title bar must remain reachable; only use comparable monitor data.
+pub(crate) fn page_position_reachable(
+    position: [i32; 2],
+    size: [u32; 2],
+    monitors: &[Monitor],
+) -> bool {
+    bar_reachable(
+        [
+            position[0] as f32,
+            position[1] as f32,
+            size[0] as f32,
+            size[1] as f32,
+        ],
+        monitors,
+    )
+}
+
+pub(crate) fn recover_page_position(size: [u32; 2], monitors: &[Monitor]) -> Option<[i32; 2]> {
+    let monitor = monitors
+        .iter()
+        .find(|monitor| monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT)?;
+    let [x, y, width, height] = monitor.rect;
+    let offset_x = ((width - size[0] as f32) / 2.0).max(0.0);
+    let offset_y = ((height - size[1] as f32) / 2.0).max(0.0);
+    Some([(x + offset_x).round() as i32, (y + offset_y).round() as i32])
+}
+
 /// Recover only unreachable native windows after a compatible topology change.
 /// Keep the window identity, tab tree, active panel and minimized state intact.
 /// Invalid geometry is rejected atomically.
@@ -322,6 +350,16 @@ mod tests {
             size: [width, 1080],
             scale,
         }
+    }
+
+    #[test]
+    fn page_window_recovery_never_reuses_a_missing_monitor_position() {
+        let monitors = logical_monitors(&[physical(0, 1920, 1.0)], 1.0, 1.0);
+        let size = [900, 600];
+        assert!(!page_position_reachable([2400, 50], size, &monitors));
+        let position = recover_page_position(size, &monitors).unwrap();
+        assert!(page_position_reachable(position, size, &monitors));
+        assert!(recover_page_position(size, &[]).is_none());
     }
 
     #[test]

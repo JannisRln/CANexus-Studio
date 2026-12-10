@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 use canexus_project::{DockNode, WorkspaceDefinition};
 use serde::{Deserialize, Serialize};
 
+use crate::project_pages::WindowPlacement;
+
 const MAX_BYTES: u64 = 512 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Navigation {
     active_page: String,
     tabs: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    windows: WindowPlacement,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,7 +57,17 @@ impl Navigation {
         Self {
             active_page: model.active_page().into(),
             tabs,
+            windows: WindowPlacement::default(),
         }
+    }
+
+    pub(crate) fn with_windows(mut self, windows: &WindowPlacement) -> Self {
+        self.windows = windows.clone();
+        self
+    }
+
+    pub(crate) fn windows(&self) -> &WindowPlacement {
+        &self.windows
     }
 
     pub(crate) fn apply(&self, model: &WorkspaceDefinition) -> WorkspaceDefinition {
