@@ -2197,7 +2197,11 @@ def test_unselected():
         let session = {
             let mut host = other.lock().unwrap();
             let owner = host
-                .connect(live_project, Origin::Gui, Instant::now() + Duration::from_secs(30))
+                .connect(
+                    live_project,
+                    Origin::Gui,
+                    Instant::now() + Duration::from_secs(30),
+                )
                 .unwrap();
             host.grant(
                 owner,

@@ -161,9 +161,10 @@ impl ScriptService {
         }
         let session = access.session.ok_or(ScriptServiceError::InvalidScope)?;
         if session.project() != access.project
-            || self.manual_measurement.as_ref().is_some_and(|bound| {
-                !bound.matches(access) && !self.manual_live.is_empty()
-            })
+            || self
+                .manual_measurement
+                .as_ref()
+                .is_some_and(|bound| !bound.matches(access) && !self.manual_live.is_empty())
         {
             return Err(ScriptServiceError::InvalidScope);
         }
