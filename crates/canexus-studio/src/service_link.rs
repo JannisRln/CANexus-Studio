@@ -256,10 +256,7 @@ impl ServiceAccess for LiveService {
         project: ProjectHandle,
         expires_at: Instant,
     ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
-        if project != self.project {
-            return Err(ErrorKind::PermissionDenied);
-        }
-        self.plugin_service(|service| ServiceAccess::connect_plugin(service, project, expires_at))
+        self.connect_measurement_plugin(project, self.session, expires_at)
     }
 
     fn validate_plugin_client(
@@ -972,7 +969,10 @@ mod tests {
             .client_summaries()
             .iter()
             .any(|entry| {
-                entry.client == client && entry.origin == Origin::Plugin && entry.grants == 0
+                entry.client == client
+                    && entry.origin == Origin::Plugin
+                    && entry.plugin_measurement == Some(live.session)
+                    && entry.grants == 0
             }));
         assert_eq!(
             live.dispatch_plugin(client, Command::Discover(project))
@@ -980,6 +980,13 @@ mod tests {
             ErrorKind::PermissionDenied
         );
         host.rig.service.lock().stop_capture(live.session).unwrap();
+        assert!(!host
+            .rig
+            .service
+            .lock()
+            .client_summaries()
+            .iter()
+            .any(|entry| entry.client == client));
         assert_eq!(
             live.validate_plugin_client(project, client),
             Err(ErrorKind::StaleHandle)

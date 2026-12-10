@@ -313,6 +313,17 @@ impl Context<'_> {
 /// Factories and shutdown must not start or leave background I/O. This is
 /// not a per-frame transport callback or a fault containment boundary.
 pub trait Runtime: Send {
+    /// Prepare local instance state after creation. No service grant is implied.
+    fn initialize(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    /// Enter a live measurement after initialization and generation validation.
+    /// This callback must not create an independent capture or TX worker.
+    fn start(&mut self) -> Result<(), Fault> {
+        Ok(())
+    }
+
     /// Writes at most the supplied reply slice length and returns bytes used.
     fn invoke(
         &mut self,
@@ -333,6 +344,38 @@ pub trait Runtime: Send {
     fn shutdown(&mut self) -> Result<(), Fault> {
         Ok(())
     }
+
+    /// Report a terminal runtime fault after a callback. Unlike an ordinary
+    /// action error, this permanently fences the instance's client and feeds.
+    /// The owner must open a new instance to recover. Implementations must
+    /// return promptly without I/O.
+    fn terminal_fault(&self) -> Option<Fault> {
+        None
+    }
+}
+
+/// Owner-observed lifecycle phases of the functional host. Native factories
+/// may combine module loading and ABI instance creation in one callback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleState {
+    Discovery,
+    Validation,
+    Loading,
+    Initialization,
+    Ready,
+    Running,
+    Stopping,
+    Unloading,
+    Unloaded,
+    Faulted,
+}
+
+/// Bounded phase history. Registration phases have no instance handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LifecycleTransition {
+    pub handle: Option<Handle>,
+    pub state: LifecycleState,
+    pub error: Option<Error>,
 }
 
 /// Observable state of a live instance.
@@ -366,6 +409,14 @@ pub struct ShutdownReport {
     pub failed: usize,
 }
 
+/// Failure to activate an ordered group. Rollback failures are retained
+/// separately from the original error; all newly opened handles are retired.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActivationError {
+    pub error: Error,
+    pub rollback: ShutdownReport,
+}
+
 type Factory<'project> = dyn Fn() -> Result<Box<dyn Runtime + 'project>, Fault> + Send + 'project;
 
 struct Registration<'project> {
@@ -374,6 +425,8 @@ struct Registration<'project> {
     factory: Box<Factory<'project>>,
     diagnostics: VecDeque<Diagnostic>,
     dropped: u64,
+    lifecycle: VecDeque<LifecycleTransition>,
+    lifecycle_dropped: u64,
 }
 
 impl Registration<'_> {
@@ -384,6 +437,24 @@ impl Registration<'_> {
         }
         self.diagnostics.push_back(diagnostic);
     }
+
+    fn transition(
+        &mut self,
+        limit: usize,
+        handle: Option<Handle>,
+        state: LifecycleState,
+        error: Option<Error>,
+    ) {
+        if self.lifecycle.len() == limit {
+            self.lifecycle.pop_front();
+            self.lifecycle_dropped = self.lifecycle_dropped.saturating_add(1);
+        }
+        self.lifecycle.push_back(LifecycleTransition {
+            handle,
+            state,
+            error,
+        });
+    }
 }
 
 struct Instance<'project> {
@@ -391,10 +462,20 @@ struct Instance<'project> {
     client: ClientHandle,
     measurement: Option<SessionHandle>,
     // Drop the lease before dropping plugin state, even on implicit disposal.
-    lease: Arc<()>,
+    lease: Option<Arc<()>>,
+    terminal_fault: Option<Fault>,
     feeds: BTreeMap<capture::FeedId, capture::Feed>,
     runtime: Box<dyn Runtime + 'project>,
     health: Health,
+}
+
+impl Instance<'_> {
+    fn fence_fault(&mut self, fault: Fault) {
+        self.terminal_fault = Some(fault);
+        self.health.last_error = Some(Error::Plugin(fault));
+        self.lease.take();
+        self.feeds.clear();
+    }
 }
 
 /// Owner-local plugin runtime for one project instance.
@@ -421,6 +502,9 @@ fn validate_instance(
     project: ProjectHandle,
     instance: &Instance<'_>,
 ) -> Result<(), ErrorKind> {
+    if instance.terminal_fault.is_some() {
+        return Err(ErrorKind::StaleHandle);
+    }
     if let Some(session) = instance.measurement {
         service.validate_plugin_measurement(project, session)?;
     }
@@ -499,18 +583,21 @@ impl<'project> Host<'project> {
         if self.plugins.len() == self.limits.plugins {
             return Err(Error::PluginLimit);
         }
-        self.plugins.insert(
-            manifest.id,
-            Registration {
-                manifest,
-                enabled: false,
-                factory: Box::new(move || {
-                    factory().map(|runtime| Box::new(runtime) as Box<dyn Runtime + 'project>)
-                }),
-                diagnostics: VecDeque::new(),
-                dropped: 0,
-            },
-        );
+        let mut registration = Registration {
+            manifest,
+            enabled: false,
+            factory: Box::new(move || {
+                factory().map(|runtime| Box::new(runtime) as Box<dyn Runtime + 'project>)
+            }),
+            diagnostics: VecDeque::new(),
+            dropped: 0,
+            lifecycle: VecDeque::new(),
+            lifecycle_dropped: 0,
+        };
+        let limit = self.limits.diagnostics_per_plugin;
+        registration.transition(limit, None, LifecycleState::Discovery, None);
+        registration.transition(limit, None, LifecycleState::Validation, None);
+        self.plugins.insert(manifest.id, registration);
         Ok(())
     }
 
@@ -561,7 +648,8 @@ impl<'project> Host<'project> {
     }
 
     /// Opens a fresh deny-by-default client and runtime. A failed factory
-    /// cannot retain the application-service client.
+    /// cannot retain the application-service client. A measurement-bound
+    /// service always opens a measurement-bound runtime.
     pub fn open(
         &mut self,
         service: &mut dyn ServiceAccess,
@@ -569,6 +657,15 @@ impl<'project> Host<'project> {
         contract_version: u16,
         lifetime: Duration,
     ) -> Result<Handle, Error> {
+        if let Some(session) = service.bound_measurement() {
+            return self.open_measurement(
+                service,
+                session,
+                requirement,
+                contract_version,
+                lifetime,
+            );
+        }
         self.open_inner(service, None, requirement, contract_version, lifetime)
     }
 
@@ -599,6 +696,8 @@ impl<'project> Host<'project> {
             .plugins
             .get_mut(manifest.id)
             .ok_or(Error::MissingPlugin)?;
+        let limit = self.limits.diagnostics_per_plugin;
+        entry.transition(limit, Some(handle), LifecycleState::Validation, None);
         let binding = match measurement {
             Some(session) => service.connect_measurement_plugin(self.project, session, expires_at),
             None => service.connect_plugin(self.project, expires_at),
@@ -607,8 +706,9 @@ impl<'project> Host<'project> {
             Ok(binding) => binding,
             Err(error) => {
                 let error = Error::Service(error);
+                entry.transition(limit, Some(handle), LifecycleState::Faulted, Some(error));
                 entry.record(
-                    self.limits.diagnostics_per_plugin,
+                    limit,
                     Diagnostic {
                         handle: None,
                         event: Event::OpenFailed(error),
@@ -617,13 +717,15 @@ impl<'project> Host<'project> {
                 return Err(error);
             }
         };
+        entry.transition(limit, Some(handle), LifecycleState::Loading, None);
         let mut runtime = match (entry.factory)() {
             Ok(runtime) => runtime,
             Err(fault) => {
                 service.disconnect_plugin(client);
                 let error = Error::Plugin(fault);
+                entry.transition(limit, Some(handle), LifecycleState::Faulted, Some(error));
                 entry.record(
-                    self.limits.diagnostics_per_plugin,
+                    limit,
                     Diagnostic {
                         handle: None,
                         event: Event::OpenFailed(error),
@@ -632,18 +734,51 @@ impl<'project> Host<'project> {
                 return Err(error);
             }
         };
-        let validation = match measurement {
-            Some(session) => service.validate_plugin_measurement(self.project, session),
-            None => Ok(()),
-        }
-        .and_then(|()| service.validate_plugin_client(self.project, client));
-        if let Err(error) = validation {
+        let validate = || {
+            if let Some(session) = measurement {
+                service
+                    .validate_plugin_measurement(self.project, session)
+                    .map_err(Error::Service)?;
+            }
+            service
+                .validate_plugin_client(self.project, client)
+                .map_err(Error::Service)
+        };
+        let startup = (|| {
+            validate()?;
+            entry.transition(limit, Some(handle), LifecycleState::Initialization, None);
+            runtime.initialize().map_err(Error::Plugin)?;
+            validate()?;
+            entry.transition(limit, Some(handle), LifecycleState::Ready, None);
+            if measurement.is_some() {
+                runtime.start().map_err(Error::Plugin)?;
+                validate()?;
+                entry.transition(limit, Some(handle), LifecycleState::Running, None);
+            }
+            if let Some(fault) = runtime.terminal_fault() {
+                return Err(Error::Plugin(fault));
+            }
+            Ok(())
+        })();
+        if let Err(error) = startup {
             service.disconnect_plugin(client);
             drop(lease);
-            let _ = runtime.shutdown();
-            let error = Error::Service(error);
+            entry.transition(limit, Some(handle), LifecycleState::Stopping, None);
+            let shutdown = runtime.shutdown();
+            entry.transition(limit, Some(handle), LifecycleState::Unloading, None);
+            drop(runtime);
+            if let Err(fault) = shutdown {
+                entry.record(
+                    limit,
+                    Diagnostic {
+                        handle: Some(handle),
+                        event: Event::ShutdownFailed(fault),
+                    },
+                );
+            }
+            entry.transition(limit, Some(handle), LifecycleState::Faulted, Some(error));
             entry.record(
-                self.limits.diagnostics_per_plugin,
+                limit,
                 Diagnostic {
                     handle: None,
                     event: Event::OpenFailed(error),
@@ -657,7 +792,8 @@ impl<'project> Host<'project> {
                 plugin_id: manifest.id,
                 client,
                 measurement,
-                lease,
+                lease: Some(lease),
+                terminal_fault: None,
                 feeds: BTreeMap::new(),
                 runtime,
                 health: Health::default(),
@@ -698,6 +834,73 @@ impl<'project> Host<'project> {
         )
     }
 
+    /// Open an ordered group for one live measurement as a single transaction.
+    ///
+    /// The owner provides dependency order. Repeated requirements create
+    /// independent instances. No grants are issued and no handles are returned
+    /// until all factories and final generation checks succeed. On failure,
+    /// retire only this transaction's instances, in reverse creation order.
+    /// Must run on the owner worker, not a capture producer or GUI thread.
+    pub fn open_measurement_group(
+        &mut self,
+        service: &mut dyn ServiceAccess,
+        session: SessionHandle,
+        requirements: &[Requirement<'_>],
+        contract_version: u16,
+        lifetime: Duration,
+    ) -> Result<Vec<Handle>, ActivationError> {
+        let preflight = || -> Result<(), Error> {
+            check_contract(contract_version)?;
+            if session.project() != self.project {
+                return Err(Error::Service(ErrorKind::PermissionDenied));
+            }
+            if requirements.len() > self.limits.instances - self.instances.len() {
+                return Err(Error::InstanceLimit);
+            }
+            if lifetime.is_zero() || lifetime > MAX_CLIENT_LIFETIME {
+                return Err(Error::InvalidLifetime);
+            }
+            service
+                .validate_plugin_measurement(self.project, session)
+                .map_err(Error::Service)?;
+            for requirement in requirements {
+                self.resolve(*requirement)?;
+            }
+            Ok(())
+        };
+        preflight().map_err(|error| ActivationError {
+            error,
+            rollback: ShutdownReport::default(),
+        })?;
+
+        let mut handles = Vec::with_capacity(requirements.len());
+        let activation = (|| {
+            for requirement in requirements {
+                handles.push(self.open_measurement(
+                    service,
+                    session,
+                    *requirement,
+                    contract_version,
+                    lifetime,
+                )?);
+            }
+            // A later factory may have outlasted an earlier client's lease,
+            // or the owner may have retired the measurement during startup.
+            for handle in &handles {
+                let instance = self.instances.get(handle).ok_or(Error::StaleHandle)?;
+                validate_instance(service, self.project, instance).map_err(Error::Service)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = activation {
+            return Err(ActivationError {
+                error,
+                rollback: self.close_handles(service, handles),
+            });
+        }
+        Ok(handles)
+    }
+
     /// Retire exactly the stopped measurement, not offline instances or
     /// other concurrent sessions. Disconnect before invoking shutdown.
     pub fn retire_measurement(
@@ -736,9 +939,20 @@ impl<'project> Host<'project> {
         handles: Vec<Handle>,
     ) -> ShutdownReport {
         let mut report = ShutdownReport::default();
-        for handle in handles {
+        let mut retiring = Vec::with_capacity(handles.len());
+        // Remove every target and release its access and feeds before the
+        // first plugin callback. A slow shutdown cannot leave siblings live.
+        for handle in handles.into_iter().rev() {
+            if let Some(mut instance) = self.instances.remove(&handle) {
+                service.disconnect_plugin(instance.client);
+                drop(instance.lease);
+                instance.feeds.clear();
+                retiring.push((handle, instance.plugin_id, instance.runtime));
+            }
+        }
+        for (handle, plugin_id, runtime) in retiring {
             report.closed += 1;
-            if self.close(service, handle).is_err() {
+            if self.finish_close(handle, plugin_id, runtime).is_err() {
                 report.failed += 1;
             }
         }
@@ -849,7 +1063,10 @@ impl<'project> Host<'project> {
             .plugins
             .get_mut(instance.plugin_id)
             .ok_or(Error::MissingPlugin)?;
-        let result = invoke(
+        if instance.terminal_fault.is_some() {
+            return Err(Error::StaleHandle);
+        }
+        let mut result = invoke(
             self.project,
             service,
             instance,
@@ -858,6 +1075,18 @@ impl<'project> Host<'project> {
             request,
             reply,
         );
+        if let Some(fault) = instance.runtime.terminal_fault() {
+            instance.fence_fault(fault);
+            service.disconnect_plugin(instance.client);
+            reply.fill(0);
+            result = Err(Error::Plugin(fault));
+            entry.transition(
+                self.limits.diagnostics_per_plugin,
+                Some(handle),
+                LifecycleState::Faulted,
+                Some(Error::Plugin(fault)),
+            );
+        }
         match result {
             Ok(_) => {
                 instance.health.successful_calls =
@@ -886,6 +1115,53 @@ impl<'project> Host<'project> {
             .ok_or(Error::StaleHandle)
     }
 
+    /// Terminal faults retain diagnostic state but never live access.
+    pub fn terminal_fault(&self, handle: Handle) -> Result<Option<Fault>, Error> {
+        self.instances
+            .get(&handle)
+            .map(|instance| instance.terminal_fault)
+            .ok_or(Error::StaleHandle)
+    }
+
+    /// Reap all invalid clients, including project-only clients, on the owner
+    /// worker. A faulted handle is never reactivated or assigned a new lease.
+    pub fn reap_invalid(&mut self, service: &mut dyn ServiceAccess) -> ShutdownReport {
+        let handles = self
+            .instances
+            .iter()
+            .filter_map(|(&handle, instance)| {
+                validate_instance(service, self.project, instance)
+                    .is_err()
+                    .then_some(handle)
+            })
+            .collect();
+        self.close_handles(service, handles)
+    }
+
+    /// Last owner-observed phase. A generation may have become invalid since
+    /// the last callback; this is not an authorization or liveness check.
+    pub fn lifecycle_state(&self, handle: Handle) -> Result<LifecycleState, Error> {
+        let instance = self.instances.get(&handle).ok_or(Error::StaleHandle)?;
+        Ok(if instance.terminal_fault.is_some() {
+            LifecycleState::Faulted
+        } else if instance.measurement.is_some() {
+            LifecycleState::Running
+        } else {
+            LifecycleState::Ready
+        })
+    }
+
+    /// Bounded phase history, separate from the existing diagnostic ring.
+    pub fn lifecycle_history(
+        &self,
+        id: &str,
+    ) -> Result<(&VecDeque<LifecycleTransition>, u64), Error> {
+        self.plugins
+            .get(id)
+            .map(|entry| (&entry.lifecycle, entry.lifecycle_dropped))
+            .ok_or(Error::MissingPlugin)
+    }
+
     /// Retained plugin-local evidence in insertion order, with loss count.
     pub fn diagnostics(&self, id: &str) -> Result<(&VecDeque<Diagnostic>, u64), Error> {
         self.plugins
@@ -901,11 +1177,33 @@ impl<'project> Host<'project> {
         service.disconnect_plugin(instance.client);
         drop(instance.lease);
         instance.feeds.clear();
-        let result = instance.runtime.shutdown();
+        self.finish_close(handle, instance.plugin_id, instance.runtime)
+    }
+
+    fn finish_close(
+        &mut self,
+        handle: Handle,
+        plugin_id: &'project str,
+        mut runtime: Box<dyn Runtime + 'project>,
+    ) -> Result<(), Error> {
         let entry = self
             .plugins
-            .get_mut(instance.plugin_id)
+            .get_mut(plugin_id)
             .ok_or(Error::MissingPlugin)?;
+        let limit = self.limits.diagnostics_per_plugin;
+        entry.transition(limit, Some(handle), LifecycleState::Stopping, None);
+        let result = runtime.shutdown();
+        entry.transition(limit, Some(handle), LifecycleState::Unloading, None);
+        drop(runtime);
+        match result {
+            Ok(()) => entry.transition(limit, Some(handle), LifecycleState::Unloaded, None),
+            Err(fault) => entry.transition(
+                limit,
+                Some(handle),
+                LifecycleState::Faulted,
+                Some(Error::Plugin(fault)),
+            ),
+        }
         entry.record(
             self.limits.diagnostics_per_plugin,
             Diagnostic {
@@ -922,14 +1220,8 @@ impl<'project> Host<'project> {
     /// Closes all instances even if individual shutdown callbacks fail.
     /// Invoke before closing the project and disposing its borrowed resources.
     pub fn close_all(&mut self, service: &mut dyn ServiceAccess) -> ShutdownReport {
-        let mut report = ShutdownReport::default();
-        while let Some(&handle) = self.instances.keys().next() {
-            report.closed += 1;
-            if self.close(service, handle).is_err() {
-                report.failed += 1;
-            }
-        }
-        report
+        let handles = self.instances.keys().copied().collect();
+        self.close_handles(service, handles)
     }
 }
 

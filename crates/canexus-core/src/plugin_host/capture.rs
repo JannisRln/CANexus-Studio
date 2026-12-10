@@ -3,7 +3,9 @@
 //! Internal API only. The owner drives callbacks on a worker, never on a
 //! capture producer or GUI thread. Plugins cannot obtain receiver handles.
 
-use super::{matches_measurement, Diagnostic, Error, Event, Handle, Host, NEXT_HANDLE};
+use super::{
+    matches_measurement, Diagnostic, Error, Event, Handle, Host, LifecycleState, NEXT_HANDLE,
+};
 use crate::{
     app_service::{AppService, ErrorKind, Permission, SessionHandle},
     can::CanFrame,
@@ -209,13 +211,28 @@ impl Host<'_> {
     ) -> Result<Poll, Error> {
         let instance = self.instances.get_mut(&handle).ok_or(Error::StaleHandle)?;
         let feed = instance.feeds.get(&id).ok_or(Error::UnknownSubscription)?;
-        let result = service
+        let mut result = service
             .authorize_plugin_receive(instance.client, feed.session, feed.source)
             .map_err(Error::Service)
             .and_then(|()| deliver(feed, instance.runtime.as_mut()));
+        if let Some(fault) = instance.runtime.terminal_fault() {
+            // The read-only service borrow cannot disconnect the client, but
+            // dropping its owner lease fences every subsequent service call.
+            // Owner-worker reap removes the retired service entry.
+            instance.fence_fault(fault);
+            result = Err(Error::Plugin(fault));
+        }
         if let Err(error) = result {
             instance.feeds.remove(&id);
             if let Some(registration) = self.plugins.get_mut(instance.plugin_id) {
+                if instance.terminal_fault.is_some() {
+                    registration.transition(
+                        self.limits.diagnostics_per_plugin,
+                        Some(handle),
+                        LifecycleState::Faulted,
+                        Some(error),
+                    );
+                }
                 registration.record(
                     self.limits.diagnostics_per_plugin,
                     Diagnostic {

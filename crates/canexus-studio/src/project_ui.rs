@@ -589,11 +589,15 @@ impl ProjectUi {
         self.navigation_save.is_some() || self.navigation_pending.is_some()
     }
 
-    pub(crate) fn queue_navigation(&mut self, model: &WorkspaceDefinition) {
+    pub(crate) fn queue_navigation(
+        &mut self,
+        model: &WorkspaceDefinition,
+        windows: &crate::project_pages::WindowPlacement,
+    ) {
         let (Some(project), Some(_)) = (&self.open, &self.navigation_dir) else {
             return;
         };
-        let navigation = Navigation::from_workspace(model);
+        let navigation = Navigation::from_workspace(model).with_windows(windows);
         if self.navigation.as_ref() == Some(&navigation) {
             return;
         }

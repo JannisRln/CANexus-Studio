@@ -1104,6 +1104,18 @@ impl AppService {
         if !client.allows_scope(scope) {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        // Capture control belongs to the measurement owner, including when
+        // a plugin uses a project-scoped client rather than a live adapter.
+        if client.origin == Origin::Plugin
+            && matches!(
+                permission,
+                Permission::StartCapture(_)
+                    | Permission::StartPhysical(_)
+                    | Permission::StopCapture
+            )
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         if client.plugin_measurement.is_some()
             && !matches!(
                 permission,
@@ -1195,13 +1207,14 @@ impl AppService {
                 .forget_matching(|op| op.scope.project() == project);
         }
         self.clients.retain(|_, client| client.project != project);
-        let closing: Vec<SessionHandle> = self
+        let mut closing: Vec<SessionHandle> = self
             .sessions
             .keys()
             .copied()
             .filter(|handle| handle.project == project)
             .collect();
-        for handle in closing {
+        closing.sort_by_key(|handle| handle.generation.get());
+        for handle in closing.into_iter().rev() {
             if let Some(session) = self.sessions.remove(&handle) {
                 self.release_physical(handle);
                 stop_provider(&session);
@@ -1238,14 +1251,15 @@ impl AppService {
             .ok_or(ErrorKind::StaleHandle)?;
         // Fence measurement-bound clients before any potentially blocking
         // provider teardown. Offline and other measurement clients survive.
-        let retiring: Vec<_> = self
+        let mut retiring: Vec<_> = self
             .clients
             .iter()
             .filter_map(|(&client, entry)| {
                 (entry.plugin_measurement == Some(handle)).then_some(client)
             })
             .collect();
-        for client in retiring {
+        retiring.sort_by_key(|client| client.0);
+        for client in retiring.into_iter().rev() {
             self.disconnect_plugin(client);
         }
         self.release_physical(handle);
