@@ -204,7 +204,7 @@ struct Trace {
     /// Selection, search and export of this view (REQ-TRACE-012/013/017).
     tools: trace_tools::TraceTools,
     filter_ui: trace_filter_ui::FilterUiState,
-    /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
+    /// Inline decoded signal expansion of this view (REQ-TRACE-014/056).
     expansion: trace_signals::Expansion,
     /// Whole-history query of this view (REQ-TRACE-048/051).
     query: trace_query_view::ViewQuery,
@@ -516,7 +516,9 @@ struct Panels<'a> {
     project_page: Option<&'a str>,
     maximized_panel: Option<Panel>,
     widget_chrome_action: &'a mut Option<project_pages::WidgetChromeAction>,
-    project: &'a project_ui::ProjectUi,
+    project: &'a mut project_ui::ProjectUi,
+    measurement_configuration_locked: bool,
+    measurement_devices: &'a [hardware_source::ChannelRow],
     extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
     /// Per-view freeze flags: `[primary, comparison]` (REQ-TRACE-023/054).
@@ -703,14 +705,24 @@ impl DockContent<Panel> for Panels<'_> {
                     })
                 {
                     ui.push_id(*panel, |ui| {
-                        binding.render_extra(
-                            ui,
-                            self.raw_snapshot,
-                            self.canopen_live,
-                            self.canopen_capture_active,
-                            self.project,
-                            self.plugins,
-                        )
+                        if binding.is_measurement_configuration() {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                self.project.measurement_configuration(
+                                    ui,
+                                    self.measurement_devices,
+                                    self.measurement_configuration_locked,
+                                );
+                            });
+                        } else {
+                            binding.render_extra(
+                                ui,
+                                self.raw_snapshot,
+                                self.canopen_live,
+                                self.canopen_capture_active,
+                                self.project,
+                                self.plugins,
+                            );
+                        }
                     });
                 } else {
                     ui.label("Widget instance unavailable");
@@ -1577,15 +1589,6 @@ impl Panels<'_> {
                         }
                     });
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let mut expandable = trace.expansion.enabled;
-                    if ui
-                        .checkbox(&mut expandable, "Expandable signal rows")
-                        .changed()
-                    {
-                        trace.expansion.set_enabled(expandable);
-                    }
-                });
             }
         };
         // The Columns toggle lives on the paging row; only its body is drawn here.
@@ -1609,10 +1612,8 @@ impl Panels<'_> {
             // and rows. Long payloads are single-line, not variable-height rows.
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
             ui.horizontal(|ui| {
-                if trace.expansion.enabled {
-                    // Aligns the headers with the disclosure cell of each row.
-                    ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, 24.0));
-                }
+                // Aligns the headers with the disclosure cell of each row.
+                ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, 24.0));
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -1833,8 +1834,7 @@ impl Panels<'_> {
             // inherited by a following chronological view, where it would read as
             // a manual scroll away from the live end and pause Follow.
             // Expanded frames add fixed-height child lines to the row total; the
-            // layout is empty (and free) while the option is off.
-            let expandable = trace.expansion.enabled;
+            // layout is empty when no frame is expanded.
             let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
             let total_lines = layout.total(merged.len());
             let line_height = trace_signals::LINE_HEIGHT;
@@ -1890,12 +1890,10 @@ impl Panels<'_> {
                             ));
                             let builder = trace_signals::row_builder(ui, row_id);
                             ui.scope_builder(builder, |ui| {
-                                if expandable {
-                                    ui.allocate_space(egui::vec2(
-                                        trace_signals::DISCLOSURE_WIDTH,
-                                        trace_signals::LINE_HEIGHT,
-                                    ));
-                                }
+                                ui.allocate_space(egui::vec2(
+                                    trace_signals::DISCLOSURE_WIDTH,
+                                    trace_signals::LINE_HEIGHT,
+                                ));
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
@@ -1924,16 +1922,14 @@ impl Panels<'_> {
                                 row.id == event.id
                             }
                         });
-                        if expandable {
-                            let key = (event.id.source, row.first_sequence);
-                            let can_expand = view
-                                .message_name(event.channel, event.value.id())
-                                .is_some();
-                            let open = trace.expansion.is_expanded(&key);
-                            if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
-                                trace.expansion.toggle(key);
-                                ui.ctx().request_repaint();
-                            }
+                        let key = (event.id.source, row.first_sequence);
+                        let can_expand = view
+                            .message_name(event.channel, event.value.id())
+                            .is_some();
+                        let open = trace.expansion.is_expanded(&key);
+                        if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
+                            trace.expansion.toggle(key);
+                            ui.ctx().request_repaint();
                         }
                         for &(column, _, width) in &row_columns {
                             let cell = trace_cell(row, column, &view);
@@ -3665,6 +3661,7 @@ impl App {
                                 self.signals.project_notes(),
                                 self.hardware.discovered_channels(),
                                 dirty,
+                                !self.project_first,
                             );
                         });
                         if locked {
@@ -5148,7 +5145,11 @@ impl eframe::App for App {
             extra_traces: &mut self.extra_traces,
             raw_snapshot: &raw_snapshot,
             plugins: &mut self.plugins,
-            project: &self.project,
+            project: &mut self.project,
+            measurement_configuration_locked: self.capture.is_some()
+                || self.recording.is_active()
+                || self.recording.is_offline_open(),
+            measurement_devices: self.hardware.discovered_channels(),
             project_bindings: self
                 .project_pages
                 .as_mut()

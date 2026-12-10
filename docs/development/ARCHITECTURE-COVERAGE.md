@@ -18,6 +18,17 @@ Review baseline: main at `9f1723b`, 2026-11-24. The [target architecture](TARGET
 | REQ-UX-016 / REQ-PLG-012/013/014 | DEV-025/026: common registry and per-instance view state | Duplicate two Trace and CANopen widgets, move between pages, close/restore, missing provider recovery | Open |
 | REQ-UX-017 / REQ-WORK-002/007 | DEV-025/022: session-independent page lifecycle | Capture/recording and protocol continuity, no invisible repaint, independent filters | Open |
 
+## Interactive Generator delivery gates (DEV-012/025)
+
+| Requirement | Existing foundation / missing implementation | Evidence required | Status |
+|---|---|---|---|
+| REQ-TX-021/022; REQ-UX-015/016 | Catalog `builtin.send` and single SendPanel; independent widget identity and aggregate TX registry not wired | Two independently added/docked/floated/moved/duplicated instances; collision and stale-generation tests | Open |
+| REQ-TX-023; REQ-TX-005 | send_model DBC encoder and scheduler; live validated revision updates required | Golden Classic/FD payloads, active edit boundary, invalid/stale revision, unrelated job continuity | Open |
+| REQ-TX-024/025; REQ-PROJ-011/ADR-014 | Page identity and standalone send-list files; DBC bindings flattened in send-list export, owner cancellation and IG config absent | Portable round-trip, missing DBC, move continuity, owner-only cancel, duplicate/restore idle, no-op save | Open |
+| REQ-TX-026; REQ-TX-020/007/009 | tx_service, TxLink and global stop command; require all-producer fencing and exact owner/session admission | Full queue, simultaneous start/stop, disconnect, bus-off, stale results and explicit restart; driver-accepted boundary documented | Open |
+| REQ-TX-027; REQ-TX-010/017 | Existing capture TX observation, Trace and recording | Golden confirmed frames and status, recording replay without physical TX, Signal Explorer and statistics parity, no double count | Open |
+| REQ-TX-028 | Existing native suite; no IG journey evidence | [IG acceptance matrix](DEV-012-interactive-generator-integration.md) on Windows/Linux, separate virtual/mock/physical evidence | Open |
+
 ## Coverage by responsibility
 
 | Requirement families (REQ- prefixes) | Responsible boundary and present maturity | Proof before claiming support |
