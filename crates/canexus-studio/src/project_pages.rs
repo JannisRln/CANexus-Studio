@@ -1556,16 +1556,16 @@ impl ProjectPages {
     ) -> Option<PageAction> {
         let mut command = None;
         let mut window_action = None;
-        // Page tabs use a single scrolling row so many pages do not consume
-        // the engineering work area. Management remains outside the scroll.
-        if self.has_pages() {
+        // Page creation belongs to the page tab strip, including empty projects.
+        // Widget management remains a separate row.
+        {
             egui::ScrollArea::horizontal()
                 .id_salt("workspace-page-tabs")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for (index, page) in self.model.pages().iter().enumerate() {
-                            if page.floating {
+                            if !self.has_pages() || page.floating {
                                 continue;
                             }
                             ui.push_id(&page.id, |ui| {
@@ -1625,9 +1625,58 @@ impl ProjectPages {
                                 });
                             });
                         }
+                        ui.menu_button("+", |ui| {
+                            let name = ui.label("Page file name (required)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_page_name)
+                                    .char_limit(64)
+                                    .hint_text("engine-analysis"),
+                            )
+                            .labelled_by(name.id);
+                            ui.label("Lowercase letters, digits, - and _. Starts with a letter.");
+                            let title = ui.label("Display title (optional)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_page_title)
+                                    .char_limit(128)
+                                    .hint_text("Engine analysis"),
+                            )
+                            .labelled_by(title.id);
+                            let valid = canexus_project::valid_page_name(&self.new_page_name);
+                            let duplicate = self.has_pages()
+                                && self
+                                    .model
+                                    .pages()
+                                    .iter()
+                                    .any(|page| page.id == self.new_page_name);
+                            if duplicate {
+                                ui.label("This page file name already exists.");
+                            }
+                            if valid && !duplicate {
+                                ui.label(format!("canexus/pages/{}.toml", self.new_page_name));
+                            }
+                            if ui
+                                .add_enabled(
+                                    valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
+                                    egui::Button::new("Create page"),
+                                )
+                                .clicked()
+                            {
+                                let id = self.new_page_name.clone();
+                                let name = if self.new_page_title.trim().is_empty() {
+                                    id.clone()
+                                } else {
+                                    self.new_page_title.trim().to_owned()
+                                };
+                                command = Some(WorkspaceCommand::AddPage { id, name });
+                                self.new_page_name.clear();
+                                self.new_page_title.clear();
+                                ui.close();
+                            }
+                        }).response.on_hover_text("Create page");
                     });
                 });
         }
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
             if self.has_root_pages() {
                 ui.strong(format!(
@@ -1641,54 +1690,6 @@ impl ProjectPages {
             } else {
                 ui.strong("No project pages yet");
             }
-            ui.menu_button("+ Page", |ui| {
-                let name = ui.label("Page file name (required)");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_page_name)
-                        .char_limit(64)
-                        .hint_text("engine-analysis"),
-                )
-                .labelled_by(name.id);
-                ui.label("Lowercase letters, digits, - and _. Starts with a letter.");
-                let title = ui.label("Display title (optional)");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_page_title)
-                        .char_limit(128)
-                        .hint_text("Engine analysis"),
-                )
-                .labelled_by(title.id);
-                let valid = canexus_project::valid_page_name(&self.new_page_name);
-                let duplicate = self.has_pages()
-                    && self
-                        .model
-                        .pages()
-                        .iter()
-                        .any(|page| page.id == self.new_page_name);
-                if duplicate {
-                    ui.label("This page file name already exists.");
-                }
-                if valid && !duplicate {
-                    ui.label(format!("canexus/pages/{}.toml", self.new_page_name));
-                }
-                if ui
-                    .add_enabled(
-                        valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
-                        egui::Button::new("Create page"),
-                    )
-                    .clicked()
-                {
-                    let id = self.new_page_name.clone();
-                    let name = if self.new_page_title.trim().is_empty() {
-                        id.clone()
-                    } else {
-                        self.new_page_title.trim().to_owned()
-                    };
-                    command = Some(WorkspaceCommand::AddPage { id, name });
-                    self.new_page_name.clear();
-                    self.new_page_title.clear();
-                    ui.close();
-                }
-            });
             if !self.windows.groups().is_empty() {
                 ui.menu_button("Detached windows", |ui| {
                     for window in self.windows.groups() {

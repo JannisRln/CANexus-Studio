@@ -29,7 +29,7 @@ use canexus_project::load;
 
 use crate::channel_map_ui::ChannelMapUi;
 use crate::project_navigation::{self, Navigation};
-use crate::project_start::{self, FolderPicker, RecentProject, RecentProjects};
+use crate::project_start::{self, FolderPicker, PathInput, RecentProject, RecentProjects};
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
@@ -199,10 +199,10 @@ impl ChannelHistory {
 
 /// State of the project control.
 pub struct ProjectUi {
-    path_text: String,
+    path_text: PathInput,
     creating: bool,
     new_name: String,
-    new_directory: String,
+    new_directory: PathInput,
     folder_picker: FolderPicker,
     recent: RecentProjects,
     job: Option<ProjectJob>,
@@ -243,10 +243,10 @@ impl ProjectUi {
     #[must_use]
     pub fn with_store_path(store_path: Option<PathBuf>) -> Self {
         Self {
-            path_text: String::new(),
+            path_text: PathInput::default(),
             creating: false,
             new_name: String::new(),
-            new_directory: String::new(),
+            new_directory: PathInput::default(),
             folder_picker: FolderPicker::default(),
             recent: RecentProjects::new(
                 store_path
@@ -680,7 +680,7 @@ impl ProjectUi {
                         project.instance.project_file(),
                         &project.definition.name,
                     );
-                    self.path_text = project.instance.project_file().display().to_string();
+                    self.path_text.set_path(project.instance.project_file());
                     self.new_name.clear();
                     self.new_directory.clear();
                     self.show_new_project(false);
@@ -761,13 +761,23 @@ impl ProjectUi {
 
     /// Project-first start screen. Opening a project never starts measurement.
     pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(28.0);
-        ui.heading("Welcome to CANexus Studio");
-        ui.label("Create a project or open an existing project to begin.");
-        ui.add_space(12.0);
-        self.selection_controls(ui, !self.workspace_busy() && !self.navigation_busy());
-        ui.add_space(8.0);
-        self.status(ui, 0);
+        ui.add_space(48.0);
+        ui.horizontal(|ui| {
+            let width = ui.available_width().min(760.0);
+            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.label(egui::RichText::new("CANexus Studio").size(30.0).strong());
+                ui.label(egui::RichText::new("Measure. Analyze. Automate.").weak());
+                ui.add_space(24.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width((width - 24.0).max(0.0));
+                    self.selection_controls(ui, !self.workspace_busy() && !self.navigation_busy());
+                });
+                ui.add_space(8.0);
+                self.status(ui, 0);
+            });
+        });
     }
 
     fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
@@ -779,17 +789,27 @@ impl ProjectUi {
         ui.add_enabled_ui(can_change_project, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(!self.creating, "Open existing project")
+                    .selectable_label(
+                        !self.creating,
+                        egui::RichText::new("Open project").size(16.0).strong(),
+                    )
                     .clicked()
                 {
                     self.show_new_project(false);
                 }
-                if ui.selectable_label(self.creating, "New project").clicked() {
+                if ui
+                    .selectable_label(
+                        self.creating,
+                        egui::RichText::new("New project").size(16.0).strong(),
+                    )
+                    .clicked()
+                {
                     self.show_new_project(true);
                 }
             });
+            ui.add_space(8.0);
             if self.creating {
-                ui.label("Choose a new or existing folder. Only canexus.toml will be created.");
+                ui.label("Choose a project name and folder.");
                 let name = ui.label("Project name");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_name)
@@ -801,19 +821,20 @@ impl ProjectUi {
                 ui.horizontal_wrapped(|ui| {
                     let label = ui.label("Project folder");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.new_directory)
+                        egui::TextEdit::singleline(&mut self.new_directory.text)
                             .char_limit(MAX_PATH_BYTES)
                             .desired_width(300.0)
                             .hint_text("path/to/project"),
                     )
                     .labelled_by(label.id);
                     if ui.button("Browse folders…").clicked() {
-                        self.folder_picker.open(&self.new_directory);
+                        self.folder_picker.open(self.new_directory.value());
                     }
                 });
                 create = ui
                     .add_enabled(
-                        !self.new_name.trim().is_empty() && !self.new_directory.trim().is_empty(),
+                        !self.new_name.trim().is_empty()
+                            && !self.new_directory.value().trim().is_empty(),
                         egui::Button::new("Create project"),
                     )
                     .clicked();
@@ -822,13 +843,13 @@ impl ProjectUi {
                     let label = ui.label("Project file");
                     let edit = ui
                         .add(
-                            egui::TextEdit::singleline(&mut self.path_text)
+                            egui::TextEdit::singleline(&mut self.path_text.text)
                                 .char_limit(MAX_PATH_BYTES)
                                 .desired_width(300.0)
                                 .hint_text("path/to/canexus.toml or project folder"),
                         )
                         .labelled_by(label.id);
-                    let can_open = !self.path_text.trim().is_empty();
+                    let can_open = !self.path_text.value().trim().is_empty();
                     if can_open
                         && edit.lost_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter))
@@ -836,7 +857,7 @@ impl ProjectUi {
                         open = true;
                     }
                     if ui.button("Browse folders…").clicked() {
-                        self.folder_picker.open(&self.path_text);
+                        self.folder_picker.open(self.path_text.value());
                     }
                     if ui
                         .add_enabled(can_open, egui::Button::new("Open project"))
@@ -848,14 +869,15 @@ impl ProjectUi {
             }
             if let Some(folder) = self.folder_picker.ui(ui) {
                 if self.creating {
-                    self.new_directory = folder.display().to_string();
+                    self.new_directory.set_path(&folder);
                 } else {
-                    self.path_text = folder.join("canexus.toml").display().to_string();
+                    self.path_text.set_path(&folder.join("canexus.toml"));
                 }
             }
             if !self.creating {
-                ui.add_space(8.0);
-                ui.strong("Recent projects");
+                ui.add_space(16.0);
+                ui.separator();
+                ui.heading("Recent projects");
                 if self.recent.is_loading() {
                     ui.spinner();
                 } else if self.recent.entries.is_empty() {
@@ -866,10 +888,13 @@ impl ProjectUi {
                     .max_height(240.0)
                     .show(ui, |ui| {
                         for entry in &self.recent.entries {
-                            if ui.button(&entry.name).on_hover_text(&entry.path).clicked() {
+                            let shown = project_start::display_path(&entry.path);
+                            if ui.button(&entry.name).on_hover_text(&shown).clicked() {
                                 recent = Some(entry.path.clone());
                             }
-                            ui.small(&entry.path);
+                            ui.small(shown);
+                            ui.add_space(6.0);
+                            ui.separator();
                         }
                     });
             }
@@ -891,13 +916,13 @@ impl ProjectUi {
         } else if reload {
             self.request_reload();
         } else if create {
-            let directory = self.new_directory.clone();
+            let directory = self.new_directory.value().to_owned();
             let name = self.new_name.clone();
             self.request_create(&directory, &name);
         } else if let Some(path) = recent {
             self.request_open(&path);
         } else if open {
-            let path = self.path_text.clone();
+            let path = self.path_text.value().to_owned();
             self.request_open(&path);
         }
     }
@@ -1931,7 +1956,7 @@ mod tests {
 
         // A reload refers to the current project even if the input field
         // was edited; new resources become the baseline.
-        ui.path_text = "not-the-open-project.toml".into();
+        ui.path_text.text = "not-the-open-project.toml".into();
         ui.request_reload();
         let deadline = Instant::now() + Duration::from_secs(10);
         while ui.is_loading() || signals.is_loading() {

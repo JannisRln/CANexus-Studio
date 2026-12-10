@@ -16,6 +16,52 @@ const MAX_RECENT_BYTES: u64 = 128 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_DIRECTORY_ENTRIES: usize = 512;
 
+/// Formats conventional Windows extended paths for display only.
+/// Other verbatim namespaces remain visible rather than being misrepresented.
+pub(crate) fn display_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(drive) = path.strip_prefix(r"\\?\") {
+        let bytes = drive.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return drive.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+/// An editable display string with the original selected path kept for I/O.
+#[derive(Default)]
+pub(crate) struct PathInput {
+    pub(crate) text: String,
+    original: Option<(String, String)>,
+}
+
+impl PathInput {
+    pub(crate) fn set_path(&mut self, path: &Path) {
+        let original = path.display().to_string();
+        self.text = display_path(&original);
+        self.original = (self.text != original).then(|| (self.text.clone(), original));
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        match &self.original {
+            Some((shown, original)) if *shown == self.text => original,
+            _ => &self.text,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.original = None;
+    }
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -318,7 +364,7 @@ fn scan_folder(path: &Path) -> io::Result<FolderListing> {
 #[derive(Default)]
 pub(crate) struct FolderPicker {
     pub(crate) visible: bool,
-    path: String,
+    path: PathInput,
     listing: Option<FolderListing>,
     job: Option<mpsc::Receiver<io::Result<FolderListing>>>,
     error: Option<String>,
@@ -347,7 +393,7 @@ impl FolderPicker {
         if self.job.is_some() {
             return;
         }
-        self.path = path.display().to_string();
+        self.path.set_path(&path);
         self.error = None;
         self.listing = None;
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -365,7 +411,7 @@ impl FolderPicker {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(Ok(listing)) => {
-                    self.path = listing.directory.display().to_string();
+                    self.path.set_path(&listing.directory);
                     self.listing = Some(listing);
                     self.job = None;
                 }
@@ -390,19 +436,21 @@ impl FolderPicker {
         let mut selected = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let label = ui.label("Browse folder");
+                let label = ui.label("Location");
                 ui.add_enabled(
                     self.job.is_none(),
-                    egui::TextEdit::singleline(&mut self.path).char_limit(MAX_PATH_BYTES),
+                    egui::TextEdit::singleline(&mut self.path.text)
+                        .desired_width(320.0)
+                        .char_limit(MAX_PATH_BYTES),
                 )
                 .labelled_by(label.id);
                 if ui
                     .add_enabled(self.job.is_none(), egui::Button::new("Go"))
                     .clicked()
                 {
-                    navigate = Some(PathBuf::from(self.path.trim()));
+                    navigate = Some(PathBuf::from(self.path.value().trim()));
                 }
-                if ui.button("Cancel browse").clicked() {
+                if ui.button("Cancel").clicked() {
                     self.visible = false;
                 }
             });
@@ -416,7 +464,7 @@ impl FolderPicker {
             if let Some(listing) = &self.listing {
                 ui.horizontal(|ui| {
                     if let Some(parent) = listing.directory.parent() {
-                        if ui.button("Up one folder").clicked() {
+                        if ui.button("Up").clicked() {
                             navigate = Some(parent.to_path_buf());
                         }
                     }
@@ -427,12 +475,20 @@ impl FolderPicker {
                 if listing.truncated {
                     ui.label("Folder listing limited. Enter a folder path to navigate directly.");
                 }
+                ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(180.0)
+                    .id_salt("project-folder-list")
+                    .max_height(280.0)
                     .show(ui, |ui| {
                         for child in &listing.children {
                             let label = child.file_name().unwrap_or_default().to_string_lossy();
-                            if ui.button(label.as_ref()).clicked() {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 24.0],
+                                    egui::Button::new(label.as_ref()),
+                                )
+                                .clicked()
+                            {
                                 navigate = Some(child.clone());
                             }
                         }
@@ -507,6 +563,28 @@ mod tests {
         fs::write(&store, "bad").unwrap();
         assert!(remember(Some(&store), &manifest, "ECU").is_err());
         assert_eq!(fs::read_to_string(&store).unwrap(), "bad");
+    }
+
+    #[test]
+    fn display_paths_preserve_original_identity_until_edited() {
+        let drive = r"\\?\C:\Users\Example\Documents";
+        let unc = r"\\?\UNC\server\share\project";
+        let other = r"\\?\Volume{abc}\project";
+        assert_eq!(display_path(drive), r"C:\Users\Example\Documents");
+        assert_eq!(display_path(unc), r"\\server\share\project");
+        assert_eq!(display_path(other), other);
+        assert_eq!(display_path("/home/example/project"), "/home/example/project");
+
+        let mut input = PathInput::default();
+        input.set_path(Path::new(drive));
+        assert_eq!(input.text, r"C:\Users\Example\Documents");
+        assert_eq!(input.value(), drive);
+        input.text.push_str(r"\other");
+        assert_eq!(input.value(), r"C:\Users\Example\Documents\other");
+        input.clear();
+        assert!(input.value().is_empty());
+        input.set_path(Path::new(unc));
+        assert_eq!(input.value(), unc);
     }
 
     #[test]

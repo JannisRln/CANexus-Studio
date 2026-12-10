@@ -1,0 +1,13 @@
+# DEV-025 — Professional desktop UX increment (2026-12-10)
+
+Base: `b6699af6e14499d0ee8128d8f6812e4ce643676f`. Owner requested the professional desktop redesign and approved the UX concepts. Scope of this increment: project launcher, human-readable path fields with original-path preservation, fallback folder list, and colocated page creation. Existing Craft UI, project storage and capture architecture remain unchanged.
+
+| Requirement | Delivery | Evidence / remaining |
+|---|---|---|
+| REQ-UX-020 | Partial | Centered launcher, recent project readability, display/actual path separation, expanded folder list. New path regression test. Native OS dialog, recent search and native screenshot verification remain open. |
+| REQ-UX-021 | Partial | Create page (+) moved into the page strip, including root-only workspace. Context menu consolidation, detached window parity and full shell hierarchy remain open. |
+| REQ-UX-019/022–027 | Specification only | Existing design and command infrastructure retained; additional implementation and qualification required. |
+
+The native dialog needs an audited cross-platform dependency and locked Cargo resolution; do not introduce a shell-command workaround. No local Rust toolchain or checkout/network available in this connector-only session. Rustfmt, Clippy, workspace build/test and native desktop checks must be verified against the actual PR head; native manual acceptance remains pending.
+
+Parallel work: #364 changes adjacent desktop/project files for script integration and #369 changes Trace behavior; keep the launcher/page changes separate, reconcile before merge, and do not overwrite either branch. No requirement promoted to Implemented/Verified or DEV-025 marked Done.
