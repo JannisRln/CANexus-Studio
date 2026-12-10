@@ -573,7 +573,10 @@ mod tests {
         assert_eq!(display_path(drive), r"C:\Users\Example\Documents");
         assert_eq!(display_path(unc), r"\\server\share\project");
         assert_eq!(display_path(other), other);
-        assert_eq!(display_path("/home/example/project"), "/home/example/project");
+        assert_eq!(
+            display_path("/home/example/project"),
+            "/home/example/project"
+        );
 
         let mut input = PathInput::default();
         input.set_path(Path::new(drive));

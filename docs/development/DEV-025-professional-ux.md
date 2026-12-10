@@ -11,3 +11,5 @@ Base: `b6699af6e14499d0ee8128d8f6812e4ce643676f`. Owner requested the profession
 The native dialog needs an audited cross-platform dependency and locked Cargo resolution; do not introduce a shell-command workaround. No local Rust toolchain or checkout/network available in this connector-only session. Rustfmt, Clippy, workspace build/test and native desktop checks must be verified against the actual PR head; native manual acceptance remains pending.
 
 Parallel work: #364 changes adjacent desktop/project files for script integration and #369 changes Trace behavior; keep the launcher/page changes separate, reconcile before merge, and do not overwrite either branch. No requirement promoted to Implemented/Verified or DEV-025 marked Done.
+
+Initial exact-head `2c5587c` [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48583557999): project-state passed on Windows/Linux, Rust jobs stopped at formatting (one multiline assertion). Corrected the reported formatting diff and updated the native X11 project-start/restart workflow for the changed labels and recent-project filtering. Recheck the new head; no passing Rust/native result claimed yet.
