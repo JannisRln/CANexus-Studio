@@ -7,9 +7,9 @@ use canexus_core::{
     },
     ingest::{BatchBudget, IngestConfig},
     plugin_host::{
-        Action, Capabilities, Context, Error, Event, Fault, Host, Kind, Limits, Manifest,
-        Requirement, Runtime, ServiceAccess, ShutdownReport, CONTRACT_VERSION, MAX_PAYLOAD_BYTES,
-        MAX_SERVICE_CALLS_PER_ACTION,
+        Action, Capabilities, Context, Error, Event, Fault, Host, Kind, LifecycleState, Limits,
+        Manifest, Requirement, Runtime, ServiceAccess, ShutdownReport, CONTRACT_VERSION,
+        MAX_PAYLOAD_BYTES, MAX_SERVICE_CALLS_PER_ACTION,
     },
     session::{
         provider::{CaptureProviders, ProviderId},
@@ -20,7 +20,7 @@ use canexus_core::{
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -798,6 +798,9 @@ impl ServiceAccess for RevocableService {
         project: ProjectHandle,
         session: SessionHandle,
     ) -> Result<(), ErrorKind> {
+        if !self.live.load(Ordering::Acquire) {
+            return Err(ErrorKind::StaleHandle);
+        }
         if self.bound != Some(session) {
             return Err(ErrorKind::PermissionDenied);
         }
@@ -970,5 +973,439 @@ fn project_scoped_plugin_cannot_get_capture_control_grants() {
             ErrorKind::PermissionDenied
         );
     }
+    service.stop_capture(session).unwrap();
+}
+
+
+fn start_virtual_measurement(service: &mut AppService, project: ProjectHandle) -> SessionHandle {
+    let owner = service
+        .connect(project, Origin::Cli, Instant::now() + LIFETIME)
+        .unwrap();
+    service
+        .grant(
+            owner,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    let Reply::Started(session) = service
+        .dispatch(
+            owner,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected virtual measurement");
+    };
+    session
+}
+
+struct OrderedRuntime {
+    index: usize,
+    shutdowns: Arc<Mutex<Vec<usize>>>,
+    fail_shutdown: bool,
+}
+
+impl Runtime for OrderedRuntime {
+    fn invoke(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        reply: &mut [u8],
+        _: &mut Context<'_>,
+    ) -> Result<usize, Fault> {
+        reply[0] = self.index as u8;
+        Ok(1)
+    }
+
+    fn shutdown(&mut self) -> Result<(), Fault> {
+        self.shutdowns.lock().unwrap().push(self.index);
+        if self.fail_shutdown {
+            Err(Fault(81))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn measurement_group_preflights_every_requirement_before_starting_any_factory() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let attempts = AtomicUsize::new(0);
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register::<Broken, _>(MANIFEST, || {
+        attempts.fetch_add(1, Ordering::Relaxed);
+        Err(Fault(80))
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let missing = Requirement {
+        id: "example.missing",
+        ..requirement()
+    };
+    let before = service.client_summaries().len();
+    let failure = host
+        .open_measurement_group(
+            &mut service,
+            session,
+            &[requirement(), missing],
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap_err();
+    assert_eq!(failure.error, Error::MissingPlugin);
+    assert_eq!(failure.rollback, ShutdownReport::default());
+    assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    assert_eq!(service.client_summaries().len(), before);
+    service.stop_capture(session).unwrap();
+}
+
+#[test]
+fn measurement_group_rolls_back_only_new_instances_in_reverse_order() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let attempts = AtomicUsize::new(0);
+    let shutdowns = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || {
+        let index = attempts.fetch_add(1, Ordering::Relaxed);
+        if index == 3 {
+            return Err(Fault(80));
+        }
+        Ok(OrderedRuntime {
+            index,
+            shutdowns: Arc::clone(&shutdowns),
+            fail_shutdown: index == 2,
+        })
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let existing = host
+        .open_measurement(
+            &mut service,
+            session,
+            requirement(),
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap();
+    let before = service.client_summaries().len();
+    let failure = host
+        .open_measurement_group(
+            &mut service,
+            session,
+            &[requirement(); 3],
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap_err();
+    assert_eq!(failure.error, Error::Plugin(Fault(80)));
+    assert_eq!(
+        failure.rollback,
+        ShutdownReport {
+            closed: 2,
+            failed: 1,
+        }
+    );
+    assert_eq!(*shutdowns.lock().unwrap(), [2, 1]);
+    assert_eq!(service.client_summaries().len(), before);
+    let mut reply = [0; 4];
+    assert_eq!(
+        host.invoke(&mut service, existing, ACTION.id, &[], &mut reply),
+        Ok(1)
+    );
+    assert_eq!(reply[0], 0);
+    assert_eq!(host.retire_measurement(&mut service, session).closed, 1);
+    assert_eq!(*shutdowns.lock().unwrap(), [2, 1, 0]);
+    service.stop_capture(session).unwrap();
+}
+
+#[test]
+fn successful_group_has_independent_handles_and_retires_in_reverse_order() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let attempts = AtomicUsize::new(0);
+    let shutdowns = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || {
+        Ok(OrderedRuntime {
+            index: attempts.fetch_add(1, Ordering::Relaxed),
+            shutdowns: Arc::clone(&shutdowns),
+            fail_shutdown: false,
+        })
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let handles = host
+        .open_measurement_group(
+            &mut service,
+            session,
+            &[requirement(); 3],
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap();
+    assert_eq!(handles.len(), 3);
+    assert!(handles.windows(2).all(|pair| pair[0] < pair[1]));
+    for (index, &handle) in handles.iter().enumerate() {
+        let mut reply = [0; 4];
+        assert_eq!(
+            host.invoke(&mut service, handle, ACTION.id, &[], &mut reply),
+            Ok(1)
+        );
+        assert_eq!(usize::from(reply[0]), index);
+    }
+    service.stop_capture(session).unwrap();
+    assert!(host.commands(&service).is_empty());
+    assert_eq!(host.reap_measurements(&mut service).closed, 3);
+    assert_eq!(*shutdowns.lock().unwrap(), [2, 1, 0]);
+    for handle in handles {
+        assert_eq!(host.health(handle), Err(Error::StaleHandle));
+    }
+    assert_eq!(host.close_all(&mut service), ShutdownReport::default());
+}
+
+#[test]
+fn concurrent_owner_retirement_during_group_activation_rolls_back() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let live = Arc::new(AtomicBool::new(true));
+    let mut access = RevocableService {
+        service,
+        live: Arc::clone(&live),
+        bound: Some(session),
+    };
+    let (ready, await_ready) = mpsc::sync_channel(1);
+    let (revoked, await_revoked) = mpsc::sync_channel(1);
+    let await_revoked = Mutex::new(await_revoked);
+    let attempts = AtomicUsize::new(0);
+    let shutdowns = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || {
+        let index = attempts.fetch_add(1, Ordering::Relaxed);
+        if index == 1 {
+            ready.send(()).map_err(|_| Fault(84))?;
+            await_revoked
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Fault(84))?;
+        }
+        Ok(OrderedRuntime {
+            index,
+            shutdowns: Arc::clone(&shutdowns),
+            fail_shutdown: false,
+        })
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let before = access.service.client_summaries().len();
+    let failure = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            await_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            live.store(false, Ordering::Release);
+            revoked.send(()).unwrap();
+        });
+        host.open_measurement_group(
+            &mut access,
+            session,
+            &[requirement(); 2],
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap_err()
+    });
+    assert_eq!(failure.error, Error::Service(ErrorKind::StaleHandle));
+    assert_eq!(failure.rollback.closed, 1);
+    assert_eq!(*shutdowns.lock().unwrap(), [1, 0]);
+    assert!(host.commands(&access).is_empty());
+    assert_eq!(access.service.client_summaries().len(), before);
+    access.service.stop_capture(session).unwrap();
+}
+
+struct LifecycleProbe {
+    terminal: bool,
+    fail_start: bool,
+    shutdowns: Arc<AtomicUsize>,
+}
+
+impl Runtime for LifecycleProbe {
+    fn start(&mut self) -> Result<(), Fault> {
+        if self.fail_start {
+            Err(Fault(82))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn invoke(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        reply: &mut [u8],
+        _: &mut Context<'_>,
+    ) -> Result<usize, Fault> {
+        self.terminal = true;
+        reply[0] = 42;
+        Err(Fault(83))
+    }
+
+    fn terminal_fault(&self) -> Option<Fault> {
+        self.terminal.then_some(Fault(83))
+    }
+
+    fn shutdown(&mut self) -> Result<(), Fault> {
+        self.shutdowns.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn terminal_fault_fences_commands_and_grants_and_requires_fresh_handle() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || {
+        Ok(LifecycleProbe {
+            terminal: false,
+            fail_start: false,
+            shutdowns: Arc::clone(&shutdowns),
+        })
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    let handle = host
+        .open_measurement(
+            &mut service,
+            session,
+            requirement(),
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap();
+    assert_eq!(host.lifecycle_state(handle), Ok(LifecycleState::Running));
+    host.grant(
+        &mut service,
+        handle,
+        Scope::Project(project),
+        Permission::Discover,
+    )
+    .unwrap();
+    let mut reply = [0xff; 4];
+    assert_eq!(
+        host.invoke(&mut service, handle, ACTION.id, &[], &mut reply),
+        Err(Error::Plugin(Fault(83)))
+    );
+    assert_eq!(reply, [0; 4]);
+    assert_eq!(host.terminal_fault(handle), Ok(Some(Fault(83))));
+    assert_eq!(host.lifecycle_state(handle), Ok(LifecycleState::Faulted));
+    assert!(host.commands(&service).is_empty());
+    assert!(service
+        .client_summaries()
+        .iter()
+        .all(|client| client.origin != Origin::Plugin));
+    assert_eq!(
+        host.invoke(&mut service, handle, ACTION.id, &[], &mut reply),
+        Err(Error::StaleHandle)
+    );
+    assert!(host
+        .grant(
+            &mut service,
+            handle,
+            Scope::Project(project),
+            Permission::Discover,
+        )
+        .is_err());
+    assert_eq!(host.reap_invalid(&mut service).closed, 1);
+    assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
+    let fresh = host
+        .open_measurement(
+            &mut service,
+            session,
+            requirement(),
+            CONTRACT_VERSION,
+            LIFETIME,
+        )
+        .unwrap();
+    assert_ne!(fresh, handle);
+    assert!(service
+        .client_summaries()
+        .iter()
+        .filter(|client| client.origin == Origin::Plugin)
+        .all(|client| client.grants == 0));
+    host.close_all(&mut service);
+    let (history, _) = host.lifecycle_history(MANIFEST.id).unwrap();
+    let phases: Vec<_> = history
+        .iter()
+        .filter(|entry| entry.handle == Some(handle))
+        .map(|entry| entry.state)
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            LifecycleState::Validation,
+            LifecycleState::Loading,
+            LifecycleState::Initialization,
+            LifecycleState::Ready,
+            LifecycleState::Running,
+            LifecycleState::Faulted,
+            LifecycleState::Stopping,
+            LifecycleState::Unloading,
+            LifecycleState::Unloaded,
+        ]
+    );
+    service.stop_capture(session).unwrap();
+}
+
+#[test]
+fn failed_start_releases_client_and_reports_fault_without_running() {
+    let mut service = service();
+    let project = service.open_project(&[SourceId::new(1)]).unwrap();
+    let session = start_virtual_measurement(&mut service, project);
+    let shutdowns = Arc::new(AtomicUsize::new(0));
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    host.register(MANIFEST, || {
+        Ok(LifecycleProbe {
+            terminal: false,
+            fail_start: true,
+            shutdowns: Arc::clone(&shutdowns),
+        })
+    })
+    .unwrap();
+    host.set_enabled(MANIFEST.id, true).unwrap();
+    assert_eq!(
+        host.open_measurement(
+            &mut service,
+            session,
+            requirement(),
+            CONTRACT_VERSION,
+            LIFETIME,
+        ),
+        Err(Error::Plugin(Fault(82)))
+    );
+    assert_eq!(shutdowns.load(Ordering::Relaxed), 1);
+    assert!(host.commands(&service).is_empty());
+    assert!(service
+        .client_summaries()
+        .iter()
+        .all(|client| client.origin != Origin::Plugin));
+    let (history, _) = host.lifecycle_history(MANIFEST.id).unwrap();
+    assert!(!history
+        .iter()
+        .any(|entry| entry.state == LifecycleState::Running));
+    let last = history.back().unwrap();
+    assert_eq!(last.state, LifecycleState::Faulted);
+    assert_eq!(last.error, Some(Error::Plugin(Fault(82))));
     service.stop_capture(session).unwrap();
 }
