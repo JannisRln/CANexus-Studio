@@ -6,6 +6,7 @@ This repository uses Markdown specifications under `docs/requirements/` as the s
 
 - Read `docs/requirements/README.md` and relevant domain files before designing or implementing changes.
 - Keep requirement IDs stable; document changed/superseded behavior.
+- For desktop UI work, read the root [DESIGN.md](DESIGN.md) and [Stitch V2 design tokens](docs/design/design-tokens.json) before changing visuals. Use them as the common candidate visual baseline; accepted requirements and ADRs override illustrative content. Reuse shared Rust/Craft components and coordinate design-token or component changes with the design-system owner. Native qualification remains pending.
 - Separate **confirmed decisions** from **proposals**. Do not silently mark Proposed requirements as Accepted.
 - All code-generated Doxygen comments must be **in English**.
 - Application: headless Rust Core and Windows/Linux desktop. egui and eframe are the target with Craft UI as the preferred component and docking candidate. Follow [ADR-012](docs/requirements/26-adr-012-egui-craft-ui.md) and its evidence gates. The owner directed removal of Slint/pbSlintDock from the active repository; preserve its comparison baseline in Git history only. The egui/Craft production desktop package is `canexus-studio` in `crates/canexus-studio`, a member of the root workspace. Its independent docking/showcase examples are Cargo example targets inside that crate.
