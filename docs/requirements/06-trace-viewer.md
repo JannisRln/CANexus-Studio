@@ -26,7 +26,7 @@
 | REQ-TRACE-011 | P0 | Proposed | Active filters and resulting match count are visible; clear one or all filters in one action. |
 | REQ-TRACE-012 | P1 | Proposed | Right-click frame/cell actions: filter to value, exclude value, copy cell/row, copy selected frames, jump to source and open details. |
 | REQ-TRACE-013 | P1 | Proposed | Full-text/hex search supports next/previous matches, match count and a scope of selected columns or all columns. |
-| REQ-TRACE-014 | P0 | Proposed | A selected CAN message can expand or open an inspector showing decoded signals, raw payload, scaling, units and DBC origin. |
+| REQ-TRACE-014 | P0 | Proposed | Every decodable CAN message supports direct inline expansion in the Trace; an additional inspector exposes decoded signals, raw payload, scaling, units and DBC origin. |
 | REQ-TRACE-015 | P1 | Proposed | Absolute wall-clock, measurement-relative and inter-frame delta timestamps can be selected; time provenance/precision is exposed. |
 | REQ-TRACE-016 | P1 | Proposed | Hexadecimal/decimal ID and byte formatting, numeric/symbolic naming, and customizable event highlighting are supported. |
 | REQ-TRACE-017 | P1 | Proposed | Users can select rows/ranges and export/copy displayed selections or filtered results, with explicit view-versus-all-data scope. |
@@ -80,6 +80,12 @@ The scope of every filter must be visible; changing a view filter must **not** s
 4. Sort the fixed view by ID and chronological view by message name; verify the visible order without changing event timestamps or raw capture sequence.
 5. Pause display while continuously writing frames; resume with live-follow and verify no capture stop was issued.
 6. Reconfigure columns, close/reopen the Trace panel and verify the layout is restored without additional ECU-repository files.
+
+## Owner clarification — 2026-12-09: inline message decoding
+
+The inline portion of REQ-TRACE-014 is accepted: decoding is a permanent Trace capability, not a feature to enable in Columns or through the Inspector. Each message with an applicable interpretation has a disclosure control directly in its row. Rows start collapsed; opening one inserts decoded child rows beneath that message without replacing the raw frame. The Inspector remains an additional detail view. This applies independently to each Trace instance in Chronological and Fixed modes and to Live, Replay and Offline sources. Rows without an interpretation do not offer a misleading disclosure action.
+
+Acceptance evidence remains pending: load a matching DBC and expand/collapse from a new Trace without configuration; check physical values, units, multiplexing and invalid payload handling; verify independent expansion, keyboard access, stable scroll/Jump to Live, matching header alignment and bounded lazy decoding. Verify on Windows and Linux. Preserve the existing raw/symbolic representation requirement (REQ-TRACE-056) and the protocol event hierarchy in ADR-009; plugin-backed interpretations beyond DBC require their own integration evidence. No requirement is promoted to Verified by this clarification.
 
 ## Open details
 

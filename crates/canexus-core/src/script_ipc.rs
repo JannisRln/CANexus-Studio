@@ -223,9 +223,22 @@ impl PreparedControl {
             "prepare_ready" => {
                 let ready: PreparedReady =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                // Recheck the resolved path and bytes after user initialization,
+                // outside the state mutex. Activation independently checks again.
+                let current = self.source_path.canonicalize().and_then(|path| {
+                    if path != self.path {
+                        return Err(io::Error::other("script target changed"));
+                    }
+                    source_digest(&path)
+                });
                 let mut state = self.state.lock().map_err(|_| "unavailable")?;
                 if state.status.phase != PreparationPhase::Preparing {
                     return Err("invalid_preparation_state");
+                }
+                if !current.is_ok_and(|digest| digest == state.status.source_sha256) {
+                    state.status.phase = PreparationPhase::Failed;
+                    state.status.diagnostic = "script source changed during preparation".into();
+                    return Err("invalid_preparation_identity");
                 }
                 if !ready.runtime.valid() || ready.source_sha256 != state.status.source_sha256 {
                     state.status.phase = PreparationPhase::Failed;
@@ -356,7 +369,9 @@ impl Binding {
         for channel in access.can_channels {
             let session = access.session.expect("validated CAN scope");
             let subscription = match service.capture(session) {
-                Some(StartedProvider::Can(capture)) => capture.subscribe(channel.source, 1),
+                Some(StartedProvider::Can(capture)) => {
+                    capture.subscribe_channel(channel.source, channel.channel, 1)
+                }
                 _ => {
                     service.disconnect(client);
                     return Err(ErrorKind::InvalidScope);
@@ -576,6 +591,17 @@ impl Binding {
         }))
     }
 
+    /// A zero wire deadline waits until an event, teardown or lease expiry.
+    /// Positive deadlines are bounded snapshots of the same event stream.
+    fn live_wait(&self, timeout_ms: u64) -> Result<Duration, &'static str> {
+        let lease = self.expires_at.saturating_duration_since(Instant::now());
+        match timeout_ms {
+            0 => Ok(lease),
+            1..=1000 => Ok(lease.min(Duration::from_millis(timeout_ms))),
+            _ => Err("invalid_params"),
+        }
+    }
+
     fn receive_buffer(&self, request: &Request) -> Result<WireReply, &'static str> {
         if request.version != IPC_VERSION {
             return Err("incompatible_version");
@@ -591,10 +617,8 @@ impl Binding {
         }
         let params: WaitParams =
             serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-        if !(1..=can_buffer::MAX_ITEMS).contains(&params.limit)
-            || !(1..=1000).contains(&params.timeout_ms)
-            || params.signals.is_some()
-        {
+        let invalid_limit = !(1..=can_buffer::MAX_ITEMS).contains(&params.limit);
+        if invalid_limit || params.signals.is_some() {
             return Err("invalid_params");
         }
         let budget = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
@@ -604,7 +628,7 @@ impl Binding {
             decode: false,
             selected: None,
             channel: params.channel.as_deref(),
-            wait: Some(Duration::from_millis(params.timeout_ms)),
+            wait: Some(self.live_wait(params.timeout_ms)?),
         })?;
         let bytes = can_buffer::encode(&page.frames);
         Ok(WireReply::Binary {
@@ -663,8 +687,8 @@ impl Binding {
                 }
                 first = false;
             }
-            // Authorize each dequeue. The bounded scan may consume a page of
-            // unrelated observations sharing the same physical source.
+            // Authorize each dequeue. Mixed-channel shared batches still
+            // require exact filtering before crossing the worker boundary.
             let (frames, overflow, pending) = state.take(query.limit as usize)?;
             let remaining = query
                 .wait
@@ -720,6 +744,46 @@ impl Binding {
             // Recheck the live client, session and source grant before any
             // delivery, including a timeout response. No stale batch escapes.
         }
+    }
+
+    /// Inspect an authorized consumer without advancing its live cursor.
+    /// The control stream remains usable during a blocking data wait.
+    fn subscription_stats(&self, channel: Option<&str>) -> Result<Value, &'static str> {
+        let session = self.session.ok_or("invalid_scope")?;
+        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+        let service = shared_service.try_lock().map_err(|_| "unavailable")?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("unknown_client");
+        }
+        let mut events = self.events.lock().map_err(|_| "unavailable")?;
+        let index = channel_index(&events, channel, self.requires_channel)?;
+        let source = events[index].channel.source;
+        if let Err(error) =
+            service.verify_approval(self.client, session, Permission::ReceiveCapture(source))
+        {
+            events.retain(|state| state.channel.source != source);
+            return Err(error_name(error.kind()));
+        }
+        let state = &events[index];
+        let status = state.subscription.status().ok_or("stale_handle")?;
+        let retained = state.retained_count() as u64;
+        Ok(json!({
+            "generation": session.generation().get(),
+            "subscription_id": status.id.get(),
+            "logical_channel": state.channel.name,
+            "queued_batches": status.delivery.queued_batches,
+            "queued_events": status.delivery.queued_events,
+            "received_events": status.received_events,
+            "overflow_events": status.overflow_events,
+            "discarded_events": status.discarded_events,
+            "dropped_batches": status.delivery.dropped_batches,
+            "pending_events": status.pending_events.saturating_add(retained),
+            "capture_pending_events": status.pending_events,
+            "capture_queue_occupied": status.pending_events != 0,
+            "retained_events": retained,
+            "peak_pending_batches": status.peak_pending_batches,
+            "queue_capacity_batches": 1,
+        }))
     }
 
     fn channels(&self) -> Result<Value, &'static str> {
@@ -841,6 +905,11 @@ impl Binding {
                     .map_err(|_| "invalid_params")?;
                 self.channels()
             }
+            "subscription_stats" => {
+                let params: SubscriptionStatsParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.subscription_stats(params.channel.as_deref())
+            }
             "poll_can" => {
                 let params: PollParams =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
@@ -874,10 +943,8 @@ impl Binding {
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                 let decode = request.method == "wait_signals";
                 let maximum = if decode { 4 } else { 32 };
-                if !(1..=maximum).contains(&params.limit)
-                    || !(1..=1000).contains(&params.timeout_ms)
-                    || (!decode && params.signals.is_some())
-                {
+                let invalid_limit = !(1..=maximum).contains(&params.limit);
+                if invalid_limit || (!decode && params.signals.is_some()) {
                     return Err("invalid_params");
                 }
                 let max_bytes = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
@@ -887,7 +954,7 @@ impl Binding {
                     decode,
                     selected: params.signals.as_deref(),
                     channel: params.channel.as_deref(),
-                    wait: Some(Duration::from_millis(params.timeout_ms)),
+                    wait: Some(self.live_wait(params.timeout_ms)?),
                 })
             }
             _ => Err("unsupported_method"),
@@ -975,6 +1042,15 @@ struct ReceivedCanPage {
 type CanPage = (Vec<Observed<CanFrame>>, u64, u64);
 
 impl CanEvents {
+    fn retained_count(&self) -> usize {
+        self.batch.as_ref().map_or(0, |batch| {
+            batch.batch.events()[self.offset..]
+                .iter()
+                .filter(|event| event.channel == self.channel.channel)
+                .count()
+        })
+    }
+
     fn take(&mut self, limit: usize) -> Result<CanPage, &'static str> {
         let mut frames = Vec::with_capacity(limit);
         let mut scanned = 0;
@@ -1008,10 +1084,13 @@ impl CanEvents {
             }
         }
         let status = self.subscription.status().ok_or("stale_handle")?;
-        let retained = self
-            .batch
-            .as_ref()
-            .map_or(0, |batch| batch.batch.len() - self.offset);
+        let retained = self.retained_count();
+        // A mixed batch can end with unrelated observations. Release it before
+        // sleeping so that the next wake cannot collide with a stale tail.
+        if retained == 0 {
+            self.batch = None;
+            self.offset = 0;
+        }
         Ok((
             frames,
             status.overflow_events,
@@ -1184,6 +1263,12 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscriptionStatsParams {
+    channel: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1388,7 +1473,7 @@ impl Bridge {
                         let params: OpenDataParams = serde_json::from_value(request.params.clone())
                             .map_err(|_| "invalid_params")?;
                         let port = thread_data.open(&thread_binding, &params.token)?;
-                        return Ok(WireReply::Json(json!({"port": port, "transport": "loopback_json_v1", "can_buffer": can_buffer::FORMAT})));
+                        return Ok(WireReply::Json(json!({"port": port, "transport": "loopback_json_v1", "can_buffer": can_buffer::FORMAT, "event_wait": "lease_v1"})));
                     }
                     thread_binding.execute(request).map(WireReply::Json)
                 });

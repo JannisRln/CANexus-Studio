@@ -1,0 +1,87 @@
+"""Direct ABI smoke tests for binaries built outside the Rust workspace."""
+import ctypes as C
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build
+
+
+class Examples(unittest.TestCase):
+    def load(self, root, name):
+        path = build.build(name, root / name)
+        target, suffix = build.target()
+        lib = C.CDLL(str(path / ("plugin-" + target + suffix)))
+        lib.cx_plugin_abi_version.restype = C.c_uint32
+        lib.cx_plugin_descriptor.argtypes = [C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)]
+        lib.cx_plugin_create.argtypes = [C.POINTER(C.c_uint64)]
+        lib.cx_plugin_destroy.argtypes = [C.c_uint64]
+        lib.cx_plugin_capture.argtypes = [C.c_uint64, C.c_void_p, C.c_uint32]
+        for symbol in ("cx_plugin_descriptor", "cx_plugin_create", "cx_plugin_destroy",
+                       "cx_plugin_capture"):
+            getattr(lib, symbol).restype = C.c_uint32
+        if name != "fault-symbol":
+            lib.cx_plugin_invoke.argtypes = [
+                C.c_uint64, C.c_void_p, C.c_uint32, C.c_void_p, C.c_uint32,
+                C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)]
+            lib.cx_plugin_invoke.restype = C.c_uint32
+        return lib
+
+    def invoke(self, lib, handle, action, request=b"", capacity=4096):
+        result = C.create_string_buffer(capacity)
+        written = C.c_uint32()
+        status = lib.cx_plugin_invoke(handle, action, len(action), request,
+                                      len(request), result, capacity, C.byref(written))
+        return status, written.value, result.raw[:written.value]
+
+    def test_examples(self):
+        # Windows locks loaded DLLs until process exit. Do not fail cleanup
+        # on that platform; CI removes the temporary directory after the job.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            root = Path(temp)
+            for name in build.EXAMPLES:
+                with self.subTest(name=name):
+                    lib = self.load(root, name)
+                    self.assertEqual(lib.cx_plugin_abi_version(), build.EXAMPLES[name][3])
+                    expected = build.descriptor(build.metadata(name))
+                    output = C.create_string_buffer(len(expected))
+                    n = C.c_uint32()
+                    self.assertEqual(lib.cx_plugin_descriptor(output, len(expected), C.byref(n)), 0)
+                    self.assertEqual(output.raw[:n.value], expected)
+                    if name == "fault-symbol":
+                        with self.assertRaises(AttributeError):
+                            lib.cx_plugin_invoke
+                        continue
+                    a, b = C.c_uint64(), C.c_uint64()
+                    self.assertEqual(lib.cx_plugin_create(C.byref(a)), 0)
+                    self.assertEqual(lib.cx_plugin_create(C.byref(b)), 0)
+                    self.assertNotEqual(a.value, b.value)
+                    if name == "protocol":
+                        header = struct.pack("<4sB3x3Q4I9Q", b"CXB2", 1, 1, 1, 1,
+                                             1, 0, 1, 0, *([0] * 9))
+                        record = struct.pack("<QI4B4Q2I4B", 1, 1, 0, 2, 0, 0,
+                                             1, 1, 1, 1, 1, 0x123, 0, 1, 0, 0)
+                        chunk = header + record + b"\x2a"
+                        self.assertEqual(lib.cx_plugin_capture(a, chunk[:-1], len(chunk)-1), 1)
+                        self.assertEqual(lib.cx_plugin_capture(a, chunk, len(chunk)), 0)
+                        self.assertEqual(self.invoke(lib, a, b"sample.read")[2],
+                                         struct.pack("<QB", 1, 42))
+                        self.assertEqual(self.invoke(lib, b, b"sample.read")[2], bytes(9))
+                    elif name == "panel":
+                        import json
+                        status, _, reply = self.invoke(lib, a, b"panel.describe")
+                        self.assertEqual(status, 0)
+                        self.assertEqual(len(json.loads(reply)["panels"]), 2)
+                    elif name == "format":
+                        status, _, encoded = self.invoke(lib, a, b"format.encode", b"test")
+                        self.assertEqual(status, 0)
+                        self.assertEqual(self.invoke(lib, a, b"format.decode", encoded)[2], b"test")
+                    elif name == "fault-length":
+                        self.assertEqual(self.invoke(lib, a, b"fault.length", capacity=1)[:2], (0, 2))
+                    self.assertEqual(lib.cx_plugin_destroy(a), 0)
+                    self.assertEqual(lib.cx_plugin_destroy(a), 3)
+                    self.assertEqual(self.invoke(lib, a, b"unknown")[0], 3)
+                    self.assertEqual(lib.cx_plugin_destroy(b), 0)
