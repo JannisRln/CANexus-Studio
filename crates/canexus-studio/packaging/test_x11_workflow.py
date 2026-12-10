@@ -146,7 +146,7 @@ def verify_workflow():
     find("Capturing", "label")
     poll(lambda nodes: (n if (n := accepted(nodes)) is not None and n >= 8 else None), "fewer than eight captured frames")
     click("Fixed", "toggle button")
-    find("One row per message · counts over the whole retained history", "label")
+    find("First retained ↑", "button")
     poll(lambda nodes: True if {i for i, _, _ in fixed_rows(nodes)} == {"123", "1ABCDE", "456", "0"} else None,
          "unexpected fixed identity grouping")
     click("Freeze view")
@@ -190,16 +190,15 @@ def verify_workflow():
     counted_ids = {identifier for identifier, _, count in tracked_rows if int(count) == selected_count}
     enter("Count filter", str(selected_count))
     ids(counted_ids)
-    find(f"Matching rows: {len(counted_ids)}", "label")
     click("Clear filters")
     enter("Cycle (ms) filter", "299..301")
     ids({"123", "1ABCDE", "456", "0"})
     enter("Cycle (ms) filter", "301")
-    find("Matching rows: 0", "label")
+    find("No frames match the current view.", "label")
+    ids(set())
     click("Clear filters")
     enter("Data filter", "12 34")
     ids({"123"})
-    find("Matching rows: 1", "label")
     enter("Data filter", "A5A5")
     ids({"1ABCDE"})
     click("Clear filters")
@@ -453,7 +452,6 @@ def verify_trace_filters():
     ):
         enter_at_screen_position("CAN ID", query)
         assert_ids(expected)
-        find(f"Matching rows: {len(expected)}", "label")
     enter_at_screen_position("CAN ID", "123/")
     find("Enter a hex ID, range (100..1FF), mask (120/7F0), list (123,456), or prefix ! to exclude.",
          "label")
@@ -702,9 +700,8 @@ def trace_entry_value(nodes, name):
 
 
 def trace_panel_is_fixed(nodes, panel):
-    fixed_label = "One row per message · counts over the whole retained history"
     for role, name, node in nodes:
-        if role != "label" or name != fixed_label:
+        if role != "button" or name not in ("First retained", "First retained ↑", "First retained ↓"):
             continue
         try:
             rect = node.get_extents(Atspi.CoordType.SCREEN)
