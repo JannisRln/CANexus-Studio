@@ -17,7 +17,9 @@ use canexus_core::{
 };
 
 use crate::{
-    plugin::{Config, Error as PluginError, Instance, Isotp, Mode, Observation, Route, MAX_PAYLOAD},
+    plugin::{
+        Config, Error as PluginError, Instance, Isotp, Mode, Observation, Route, MAX_PAYLOAD,
+    },
     Addressing, Outcome, Progress, ReceiveError,
 };
 
@@ -242,12 +244,7 @@ impl Monitor {
         Ok(())
     }
 
-    fn reset_stream(
-        &mut self,
-        i: usize,
-        reason: ResetReason,
-        emit: &mut impl FnMut(Notice<'_>),
-    ) {
+    fn reset_stream(&mut self, i: usize, reason: ResetReason, emit: &mut impl FnMut(Notice<'_>)) {
         let stream = &mut self.streams[i];
         let progress = stream.instance.abort_gap();
         if let (Some(first), Some(progress)) = (stream.first.take(), progress) {
@@ -260,22 +257,13 @@ impl Monitor {
         }
     }
 
-    fn reset_all(
-        &mut self,
-        reason: ResetReason,
-        emit: &mut impl FnMut(Notice<'_>),
-    ) {
+    fn reset_all(&mut self, reason: ResetReason, emit: &mut impl FnMut(Notice<'_>)) {
         for i in 0..self.streams.len() {
             self.reset_stream(i, reason, emit);
         }
     }
 
-    fn expire_stream(
-        &mut self,
-        i: usize,
-        now: Duration,
-        emit: &mut impl FnMut(Notice<'_>),
-    ) {
+    fn expire_stream(&mut self, i: usize, now: Duration, emit: &mut impl FnMut(Notice<'_>)) {
         let stream = &self.streams[i];
         if stream.first.is_some() && now.saturating_sub(stream.last_data) >= stream.config.timeout {
             self.reset_stream(i, ResetReason::Timeout, emit);

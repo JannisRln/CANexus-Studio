@@ -191,11 +191,15 @@ fn independent_channels_loss_and_measurement_restart() {
     let feeds = [
         (
             a,
-            owner.subscribe_capture(&service, a, session, SOURCE, 1).unwrap(),
+            owner
+                .subscribe_capture(&service, a, session, SOURCE, 1)
+                .unwrap(),
         ),
         (
             b,
-            owner.subscribe_capture(&service, b, session, SOURCE, 1).unwrap(),
+            owner
+                .subscribe_capture(&service, b, session, SOURCE, 1)
+                .unwrap(),
         ),
     ];
     let StartedProvider::Can(capture) = service.capture(session).unwrap() else {
