@@ -4,6 +4,7 @@
 //! threads. Process isolation is not a security sandbox: only trusted scripts
 //! and locally selected interpreters may be launched. No device API is exposed.
 
+pub mod native_jobs;
 pub mod preparation;
 mod process_control;
 pub mod runtime_profile;
