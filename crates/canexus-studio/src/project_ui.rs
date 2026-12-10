@@ -169,6 +169,40 @@ type ScriptSaveResult = (
     Result<(WorkspaceSaveOutcome, LoadedProject), String>,
 );
 
+/// Bounded shared history of edits to the portable channel draft.
+#[derive(Default)]
+struct ChannelHistory {
+    undo: Vec<ChannelDefinitions>,
+    redo: Vec<ChannelDefinitions>,
+}
+
+impl ChannelHistory {
+    const LIMIT: usize = 32;
+
+    fn record(&mut self, before: ChannelDefinitions, after: &ChannelDefinitions) {
+        if &before == after {
+            return;
+        }
+        if self.undo.len() == Self::LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(before);
+        self.redo.clear();
+    }
+
+    fn undo(&mut self, draft: &mut ChannelDefinitions) {
+        if let Some(previous) = self.undo.pop() {
+            self.redo.push(std::mem::replace(draft, previous));
+        }
+    }
+
+    fn redo(&mut self, draft: &mut ChannelDefinitions) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(draft, next));
+        }
+    }
+}
+
 /// State of the project control.
 pub struct ProjectUi {
     path_text: String,
@@ -191,6 +225,7 @@ pub struct ProjectUi {
     navigation_save: Option<mpsc::Receiver<Result<(), String>>>,
     navigation_pending: Option<(PathBuf, Navigation)>,
     channel_draft: ChannelDefinitions,
+    channel_history: ChannelHistory,
     new_channel_name: String,
     channel_save: Option<mpsc::Receiver<ChannelSaveResult>>,
     channel_message: Option<String>,
@@ -249,6 +284,7 @@ impl ProjectUi {
             navigation_save: None,
             navigation_pending: None,
             channel_draft: BTreeMap::new(),
+            channel_history: ChannelHistory::default(),
             new_channel_name: String::new(),
             channel_save: None,
             channel_message: None,
@@ -403,6 +439,7 @@ impl ProjectUi {
                     self.channels.start_load(project);
                 }
                 self.workspace_edit = Some(editor);
+                self.channel_history = ChannelHistory::default();
                 self.publish_facts();
                 match outcome {
                     WorkspaceSaveOutcome::Unchanged => "Measurement channels unchanged".into(),
@@ -753,6 +790,7 @@ impl ProjectUi {
             self.workspace_merge_pending = false;
             self.navigation = None;
             self.channel_draft.clear();
+            self.channel_history = ChannelHistory::default();
             self.new_channel_name.clear();
             self.channel_message = None;
             self.error = None;
@@ -787,6 +825,7 @@ impl ProjectUi {
                     self.workspace_merge = None;
                     self.workspace_merge_pending = false;
                     self.channel_draft = project.definition.channels.clone();
+                    self.channel_history = ChannelHistory::default();
                     self.new_channel_name.clear();
                     self.channel_message = None;
                     let dbcs = present_dbcs(&project);
@@ -1054,8 +1093,9 @@ impl ProjectUi {
         if locked {
             ui.label("Stop measurement and recording, and close replay before editing.");
         }
+        let selected = self.channel_overview(ui);
         ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
-            self.measurement_channels(ui);
+            self.measurement_channels(ui, selected.as_deref());
             let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
             if let Some(project) = &self.open {
                 egui::CollapsingHeader::new("Channel mappings")
@@ -1070,9 +1110,91 @@ impl ProjectUi {
         });
     }
 
+    /// Projects actual draft channels and saved local assignments; no capture
+    /// state or executable routing is inferred from a saved device selector.
+    fn channel_overview(&self, ui: &mut egui::Ui) -> Option<String> {
+        use crate::channel_map_ui::StateLabel;
+
+        let id = ui
+            .scope_id()
+            .with(("measurement-channel-selection", self.watch_generation));
+        let mut selected = ui.data_mut(|data| data.get_temp::<String>(id));
+        if selected
+            .as_ref()
+            .is_some_and(|name| !self.channel_draft.contains_key(name))
+        {
+            selected = None;
+        }
+        ui.heading("Measurement configuration");
+        ui.label(if self.channel_draft_dirty() {
+            "Edited configuration · not saved"
+        } else {
+            "Saved configuration · not an active runtime snapshot"
+        });
+        ui.label("Logical channels and saved local assignments");
+        if ui
+            .selectable_label(selected.is_none(), "All channels")
+            .clicked()
+        {
+            selected = None;
+        }
+        egui::Grid::new(id.with("assignments"))
+            .striped(true)
+            .show(ui, |ui| {
+                ui.strong("Logical channel");
+                ui.strong("Type");
+                ui.strong("Local assignment");
+                ui.end_row();
+                for (name, channel) in &self.channel_draft {
+                    if ui
+                        .selectable_label(selected.as_ref() == Some(name), name)
+                        .clicked()
+                    {
+                        selected = Some(name.clone());
+                    }
+                    ui.label(channel.kind.key());
+                    let row = self.channels.rows().iter().find(|row| row.name == *name);
+                    let saved_kind = self
+                        .open
+                        .as_ref()
+                        .and_then(|project| project.definition.channels.get(name))
+                        .map(|definition| definition.kind);
+                    let status = if self.channels.is_busy() {
+                        "Resolving assignments"
+                    } else if self.channels.error().is_some() {
+                        "Assignment store unavailable"
+                    } else if saved_kind != Some(channel.kind) {
+                        "Save draft before resolving"
+                    } else {
+                        match row.map(|row| row.label) {
+                            Some(StateLabel::Mapped) => "Assigned (not device readiness)",
+                            Some(StateLabel::Ambiguous) => "Ambiguous assignment",
+                            Some(StateLabel::Stale) => "Stale assignment",
+                            Some(StateLabel::Unmapped) => "Unassigned",
+                            None => "Assignment unavailable",
+                        }
+                    };
+                    let response = ui.label(status);
+                    if let Some(row) = row {
+                        let _ = response.on_hover_text(&row.detail);
+                    }
+                    ui.end_row();
+                }
+            });
+        if self.channel_draft.is_empty() {
+            ui.label("Add a logical channel below to configure an assignment.");
+        }
+        if let Some(name) = &selected {
+            ui.data_mut(|data| data.insert_temp(id, name.clone()));
+        } else {
+            ui.data_mut(|data| data.remove::<String>(id));
+        }
+        selected
+    }
+
     /// Edits the portable draft only. Physical mappings remain in their own
     /// local store and are resolved again after a successful explicit save.
-    fn measurement_channels(&mut self, ui: &mut egui::Ui) {
+    fn measurement_channels(&mut self, ui: &mut egui::Ui, selected: Option<&str>) {
         let Some(project) = &self.open else {
             return;
         };
@@ -1087,8 +1209,15 @@ impl ProjectUi {
         let enabled = !self.workspace_busy() && !self.channels.is_busy();
         ui.label("Portable logical CAN channels. Assign physical devices below. No transmit permission is saved.");
         ui.add_enabled_ui(enabled, |ui| {
+            let before = self.channel_draft.clone();
+            if let Some(name) = selected {
+                ui.strong(format!("Properties: {name}"));
+            }
             let mut remove = None;
             for (name, channel) in &mut self.channel_draft {
+                if selected.is_some_and(|selected| selected != name.as_str()) {
+                    continue;
+                }
                 ui.push_id(name, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(name.as_str());
@@ -1177,6 +1306,27 @@ impl ProjectUi {
                     self.new_channel_name.clear();
                 }
             });
+            self.channel_history.record(before, &self.channel_draft);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !self.channel_history.undo.is_empty(),
+                        egui::Button::new("Undo channel edit"),
+                    )
+                    .clicked()
+                {
+                    self.channel_history.undo(&mut self.channel_draft);
+                }
+                if ui
+                    .add_enabled(
+                        !self.channel_history.redo.is_empty(),
+                        egui::Button::new("Redo channel edit"),
+                    )
+                    .clicked()
+                {
+                    self.channel_history.redo(&mut self.channel_draft);
+                }
+            });
             let dirty = self.channel_draft != saved;
             let validation = validate_channel_definitions(&self.channel_draft);
             if dirty {
@@ -1202,6 +1352,7 @@ impl ProjectUi {
                     .clicked()
                 {
                     self.channel_draft = saved;
+                    self.channel_history = ChannelHistory::default();
                     self.channel_message = None;
                 }
             });
@@ -1539,6 +1690,39 @@ mod tests {
         assert_ne!(ui.hardware_setup_revision(), revision);
         assert!(ui.open_project().is_none());
         assert!(!dir.path().join("map.toml").exists());
+    }
+
+    #[test]
+    fn channel_history_is_bounded_and_invalidates_redo_on_new_edit() {
+        let mut history = ChannelHistory::default();
+        let mut draft = ChannelDefinitions::new();
+        let original = draft.clone();
+        draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        let edited = draft.clone();
+        history.record(original.clone(), &draft);
+        history.record(edited.clone(), &draft);
+        assert_eq!(history.undo.len(), 1);
+        history.undo(&mut draft);
+        assert_eq!(draft, original);
+        history.redo(&mut draft);
+        assert_eq!(draft, edited);
+        history.undo(&mut draft);
+        draft.insert("Other".into(), edited["Drive"]);
+        history.record(original, &draft);
+        assert!(history.redo.is_empty());
+        for rate in 0..64 {
+            let before = draft.clone();
+            draft.get_mut("Other").unwrap().bitrate = 100_000 + rate;
+            history.record(before, &draft);
+        }
+        assert_eq!(history.undo.len(), ChannelHistory::LIMIT);
     }
 
     #[test]
