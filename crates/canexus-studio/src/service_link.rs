@@ -61,7 +61,7 @@ const LOCK_ATTEMPTS: u32 = 8;
 pub struct SharedService(Arc<SharedState>);
 
 struct SharedState {
-    service: Mutex<AppService>,
+    service: Arc<Mutex<AppService>>,
     // Only the virtual explorer's existing client handles enter here. Each
     // service acquisition drains them before admitting another client, so
     // pending cleanup is bounded by the service's live-client limit.
@@ -88,7 +88,7 @@ impl SharedService {
     #[must_use]
     pub fn new(service: AppService) -> Self {
         Self(Arc::new(SharedState {
-            service: Mutex::new(service),
+            service: Arc::new(Mutex::new(service)),
             disconnects: Mutex::new(Vec::new()),
         }))
     }
@@ -147,6 +147,40 @@ impl LiveService {
     #[must_use]
     pub fn is_alive(&self) -> bool {
         self.service.strong_count() > 0
+    }
+
+    /// Supplies a read-only script binding to the existing capture service.
+    /// This does not start a capture, grant TX or keep the capture owner alive.
+    /// Only the known virtual fixture mapping is supported in this increment.
+    pub(crate) fn script_access(
+        &self,
+        expires_at: Instant,
+    ) -> Result<canexus_core::script_ipc::ScriptAccess, ErrorKind> {
+        use canexus_core::{
+            event::ChannelId,
+            script_ipc::{ScriptAccess, ScriptCanChannel},
+        };
+
+        if self.virtual_endpoint.is_none() {
+            return Err(ErrorKind::InvalidScope);
+        }
+        let state = self.service.upgrade().ok_or(ErrorKind::StaleHandle)?;
+        Ok(ScriptAccess {
+            service: Arc::clone(&state.service),
+            project: self.project,
+            session: Some(self.session),
+            expires_at,
+            project_info: false,
+            trace: false,
+            can_channels: (0..2)
+                .map(|channel| ScriptCanChannel {
+                    name: format!("virtual{channel}"),
+                    source: crate::capture::SOURCE,
+                    channel: ChannelId::new(channel),
+                    dbc: None,
+                })
+                .collect(),
+        })
     }
 
     /// Whether both handles refer to the same capture session.

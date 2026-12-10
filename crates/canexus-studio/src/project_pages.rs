@@ -48,6 +48,7 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.trigger", "Trigger"),
     ("builtin.bus_statistics", "Bus Statistics"),
     ("builtin.access_audit", "Access & Audit"),
+    ("builtin.scripts", "Script Manager"),
 ];
 
 fn catalog_matches(kind: &str, label: &str, query: &str) -> bool {
@@ -150,6 +151,7 @@ enum View {
     MeasurementConfiguration,
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
+    Scripts,
     Native(NativeWidget),
     Unavailable(String),
 }
@@ -189,6 +191,7 @@ impl Binding {
                 crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
             }
             View::Xcp(view) => view.show(ui, snapshot, project),
+            View::Scripts => project.show_scripts(ui),
             View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {
                 ui.heading(&self.instance.title);
@@ -348,6 +351,8 @@ fn read_view(
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
             Ok(View::Xcp(Box::new(value)))
         }
+        "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
+        "builtin.scripts" => Err("Unsupported Script Manager configuration".into()),
         _ if slot.is_some() && config.is_empty() => Ok(View::Stateless),
         _ if slot.is_some() => Err("This renderer does not support the saved configuration".into()),
         _ if CATALOG.iter().any(|(kind, _)| *kind == instance.kind) => Err(
@@ -388,7 +393,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
-        View::Stateless | View::MeasurementConfiguration | View::Unavailable(_) => {
+        View::Scripts | View::Stateless | View::MeasurementConfiguration | View::Unavailable(_) => {
             Ok(String::new())
         }
     }
@@ -446,6 +451,7 @@ fn projected_binding(
         | View::Monitor(_)
         | View::MeasurementConfiguration
         | View::Xcp(_)
+        | View::Scripts
         | View::Native(_)
         | View::Trace(_)
         | View::Plot(_)
@@ -876,7 +882,8 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.numeric"
         | "builtin.canopen.monitor"
         | "builtin.xcp.monitor"
-        | "builtin.measurement_configuration" => true,
+        | "builtin.measurement_configuration"
+        | "builtin.scripts" => true,
         _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
     }
 }
@@ -1405,7 +1412,8 @@ impl ProjectPages {
                         | "builtin.numeric"
                         | "builtin.canopen.monitor"
                         | "builtin.xcp.monitor"
-                        | "builtin.measurement_configuration" => true,
+                        | "builtin.measurement_configuration"
+                        | "builtin.scripts" => true,
                         _ => count == 0,
                     };
                     if ui

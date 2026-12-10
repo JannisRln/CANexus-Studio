@@ -15,7 +15,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 /// A single owner-resolved worker binding for an exact measurement session.
@@ -74,6 +74,22 @@ pub enum ScriptServiceError {
     Activation(GroupActivationError),
 }
 
+// The desktop currently creates a separate AppService for each capture.
+// Keep the exact host-selected measurement identity, without retaining its owner.
+struct ManualMeasurement {
+    project: ProjectHandle,
+    session: SessionHandle,
+    application: Weak<Mutex<AppService>>,
+}
+
+impl ManualMeasurement {
+    fn matches(&self, access: &ScriptAccess) -> bool {
+        access.project == self.project
+            && access.session == Some(self.session)
+            && self.application.ptr_eq(&Arc::downgrade(&access.service))
+    }
+}
+
 /// Owns the script supervisor for a single live project instance.
 ///
 /// The caller owns this service on its control worker and retains it across
@@ -86,6 +102,8 @@ pub struct ScriptService {
     application: Arc<Mutex<AppService>>,
     entries: BTreeMap<u64, Entry>,
     manual: BTreeSet<u64>,
+    manual_live: BTreeSet<u64>,
+    manual_measurement: Option<ManualMeasurement>,
     active: Option<SessionHandle>,
     stopped: bool,
 }
@@ -100,6 +118,8 @@ impl ScriptService {
             application,
             entries: BTreeMap::new(),
             manual: BTreeSet::new(),
+            manual_live: BTreeSet::new(),
+            manual_measurement: None,
             active: None,
             stopped: false,
         }
@@ -107,7 +127,7 @@ impl ScriptService {
 
     /// Register a configured measurement script before preparing it.
     pub fn register(&mut self, id: u64, policy: ScriptPolicy) -> Result<(), ScriptServiceError> {
-        if self.active.is_some() || self.stopped {
+        if self.active.is_some() || self.stopped || !self.manual_live.is_empty() {
             return Err(ScriptServiceError::InvalidState);
         }
         if self.entries.contains_key(&id) || self.manual.contains(&id) {
@@ -127,19 +147,62 @@ impl ScriptService {
         Ok(())
     }
 
-    fn validate_manual(&self, id: u64, access: &ScriptAccess) -> Result<(), ScriptServiceError> {
+    /// Bind an exact read-only capture scope selected by the trusted desktop
+    /// host. The current capture worker owns a separate AppService. This
+    /// compatibility bridge grants nothing and never starts a capture.
+    /// Prepared measurement plans still require the primary service identity.
+    /// A different live scope cannot replace one with unreclaimed workers.
+    pub fn bind_manual_measurement(
+        &mut self,
+        access: &ScriptAccess,
+    ) -> Result<(), ScriptServiceError> {
+        if self.stopped || self.active.is_some() || !self.entries.is_empty() {
+            return Err(ScriptServiceError::InvalidState);
+        }
+        let session = access.session.ok_or(ScriptServiceError::InvalidScope)?;
+        if session.project() != access.project
+            || self.manual_measurement.as_ref().is_some_and(|bound| {
+                !bound.matches(access) && !self.manual_live.is_empty()
+            })
+        {
+            return Err(ScriptServiceError::InvalidScope);
+        }
+        if access
+            .service
+            .lock()
+            .map_err(|_| ScriptServiceError::InvalidScope)?
+            .capture(session)
+            .is_none()
+        {
+            return Err(ScriptServiceError::InvalidScope);
+        }
+        self.manual_measurement = Some(ManualMeasurement {
+            project: access.project,
+            session,
+            application: Arc::downgrade(&access.service),
+        });
+        Ok(())
+    }
+
+    fn validate_manual(&self, id: u64, access: &ScriptAccess) -> Result<bool, ScriptServiceError> {
         if self.stopped {
             return Err(ScriptServiceError::InvalidState);
         }
-        if access.project != self.project
-            || !Arc::ptr_eq(&access.service, &self.application)
-            || access
+        let primary = access.project == self.project
+            && Arc::ptr_eq(&access.service, &self.application)
+            && access
                 .session
-                .is_some_and(|session| session.project() != self.project)
-            || self
+                .is_none_or(|session| session.project() == self.project)
+            && self
                 .active
-                .is_some_and(|active| access.session.is_some_and(|session| session != active))
-        {
+                .is_none_or(|active| access.session.is_none_or(|session| session == active));
+        let attached = self.entries.is_empty()
+            && self.active.is_none()
+            && self
+                .manual_measurement
+                .as_ref()
+                .is_some_and(|bound| bound.matches(access));
+        if !primary && !attached {
             return Err(ScriptServiceError::InvalidScope);
         }
         if self.entries.contains_key(&id) || self.manual.contains(&id) {
@@ -148,7 +211,7 @@ impl ScriptService {
         if self.entries.len() + self.manual.len() >= MAX_SCRIPT_SESSIONS {
             return Err(ScriptServiceError::Capacity);
         }
-        Ok(())
+        Ok(attached)
     }
 
     /// Launch an explicitly approved manual SDK script using the same project
@@ -162,12 +225,15 @@ impl ScriptService {
         approval: LaunchApproval,
         access: ScriptAccess,
     ) -> Result<u32, ScriptServiceError> {
-        self.validate_manual(id, &access)?;
+        let attached = self.validate_manual(id, &access)?;
         let pid = self
             .engine
             .start_sdk(id, project, script, interpreter, approval, access)
             .map_err(ScriptServiceError::Worker)?;
         self.manual.insert(id);
+        if attached {
+            self.manual_live.insert(id);
+        }
         Ok(pid)
     }
 
@@ -181,12 +247,15 @@ impl ScriptService {
         approval: LaunchApproval,
         launch: TestLaunch,
     ) -> Result<u32, ScriptServiceError> {
-        self.validate_manual(id, &launch.access)?;
+        let attached = self.validate_manual(id, &launch.access)?;
         let pid = self
             .engine
             .start_tests(id, project, script, interpreter, approval, launch)
             .map_err(ScriptServiceError::Worker)?;
         self.manual.insert(id);
+        if attached {
+            self.manual_live.insert(id);
+        }
         Ok(pid)
     }
 
@@ -208,6 +277,10 @@ impl ScriptService {
         }
         self.engine.remove(id).map_err(ScriptServiceError::Worker)?;
         self.manual.remove(&id);
+        self.manual_live.remove(&id);
+        if self.manual_live.is_empty() {
+            self.manual_measurement = None;
+        }
         Ok(())
     }
 
@@ -393,6 +466,7 @@ impl ScriptService {
             self.remove_manual(id)?;
         }
         self.entries.clear();
+        self.manual_measurement = None;
         self.stopped = false;
         Ok(())
     }

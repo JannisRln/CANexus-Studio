@@ -2173,6 +2173,90 @@ def test_unselected():
     }
 
     #[test]
+    fn script_service_manual_measurement_requires_explicit_exact_scope() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::session::provider::ProviderId;
+        use service::{ScriptService, ScriptServiceError};
+
+        let application = service();
+        let other = service();
+        let source = crate::SourceId::new(1);
+        let project = application.lock().unwrap().open_project(&[source]).unwrap();
+        let live_project = other.lock().unwrap().open_project(&[source]).unwrap();
+        let mut scripts = ScriptService::new(project, Arc::clone(&application));
+        let fixture = Fixture::new();
+        let make_access = |session| {
+            let mut access = test_access(&other, live_project);
+            access.session = session;
+            access
+        };
+        assert!(matches!(
+            scripts.bind_manual_measurement(&make_access(None)),
+            Err(ScriptServiceError::InvalidScope)
+        ));
+        let session = {
+            let mut host = other.lock().unwrap();
+            let owner = host
+                .connect(live_project, Origin::Gui, Instant::now() + Duration::from_secs(30))
+                .unwrap();
+            host.grant(
+                owner,
+                Scope::Project(live_project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project: live_project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual capture");
+            };
+            session
+        };
+        let attempt = |scripts: &mut ScriptService, access| {
+            scripts.start_sdk(
+                1,
+                &fixture.project(),
+                "not-executed.py",
+                Path::new("not-executed"),
+                LaunchApproval::Denied,
+                access,
+            )
+        };
+        assert!(matches!(
+            attempt(&mut scripts, make_access(Some(session))),
+            Err(ScriptServiceError::InvalidScope)
+        ));
+        scripts
+            .bind_manual_measurement(&make_access(Some(session)))
+            .unwrap();
+        assert!(matches!(
+            attempt(&mut scripts, make_access(Some(session))),
+            Err(ScriptServiceError::Worker(ScriptError::NotApproved))
+        ));
+        assert!(matches!(
+            attempt(&mut scripts, test_access(&application, project)),
+            Err(ScriptServiceError::Worker(ScriptError::NotApproved))
+        ));
+        assert!(matches!(
+            attempt(&mut scripts, make_access(None)),
+            Err(ScriptServiceError::InvalidScope)
+        ));
+        other.lock().unwrap().stop_capture(session).unwrap();
+        assert!(matches!(
+            scripts.bind_manual_measurement(&make_access(Some(session))),
+            Err(ScriptServiceError::InvalidScope)
+        ));
+    }
+
+    #[test]
     fn project_script_service_denies_wrong_scope_and_reserves_capacity() {
         use service::{Readiness, ScriptPolicy, ScriptService, ScriptServiceError};
 
