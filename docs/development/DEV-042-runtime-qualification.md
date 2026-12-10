@@ -85,8 +85,12 @@ exit. Numba first call includes compilation; NumPy and Numba array conversion
 is measured separately. Repeated fresh process startup does not mean an
 OS cold page cache. Synthetic callback dispatch excludes IPC, queues and capture.
 The harness reports process CPU, current/peak RSS where available, and GC pause
-aggregates; it does not measure OS containment. No timing threshold is enforced
-on shared CI runners.
+aggregates; it does not measure OS containment. CPU duration is a raw nonnegative
+process-clock delta; short workloads can legitimately measure zero, especially
+on Windows. Reports include `cpu_clock_resolution_ns` (the runtime-reported
+clock resolution rounded up to nanoseconds, not a measured scheduler tick).
+Compare longer workloads for CPU cost; never substitute wall time or invent a
+positive sample. No timing threshold is enforced on shared CI runners.
 
 ## Preliminary local evidence — 2026-12-09
 

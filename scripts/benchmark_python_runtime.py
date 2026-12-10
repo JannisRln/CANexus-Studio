@@ -263,6 +263,8 @@ def child(args):
             "kernels": kernels, "synthetic_dispatch": dispatch,
             "gc": gc_stats, "gc_thresholds": list(gc.get_threshold()),
             "memory": memory(), "cpu_ns": time.process_time_ns() - cpu_start,
+            "cpu_clock_resolution_ns": max(1, math.ceil(
+                time.get_clock_info("process_time").resolution * 1_000_000_000)),
             "worker_elapsed_ns": time.perf_counter_ns() - started,
         }
     finally:

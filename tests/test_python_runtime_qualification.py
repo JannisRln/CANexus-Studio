@@ -7,6 +7,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = ROOT / "scripts" / "benchmark_python_runtime.py"
@@ -54,9 +55,21 @@ class RuntimeQualificationTests(unittest.TestCase):
         for worker in workers:
             self.assertIsNone(worker["activation_ns"])
             self.assertFalse(worker["diagnostics"])
-            self.assertGreater(worker["cpu_ns"], 0)
+            self.assertIsInstance(worker["cpu_ns"], int)
+            self.assertGreaterEqual(worker["cpu_ns"], 0)
+            self.assertGreater(worker["cpu_clock_resolution_ns"], 0)
             self.assertGreater(worker["memory"]["rss_bytes"], 0)
             self.assertEqual(worker["kernels"]["python"]["steady_state"]["count"], 3)
+
+    def test_cpu_sample_below_clock_resolution_is_reported_without_invention(self):
+        harness = load(HARNESS)
+        args = types.SimpleNamespace(package=[], kernel=[], items=17,
+                                     repeats=2, batch_size=8)
+        with mock.patch.object(harness.time, "process_time_ns", return_value=123):
+            worker = harness.child(args)
+        self.assertEqual(worker["cpu_ns"], 0)
+        self.assertGreater(worker["cpu_clock_resolution_ns"], 0)
+        self.assertEqual(worker["kernels"]["python"]["steady_state"]["count"], 2)
 
     def test_gc_tuning_restored_after_exception(self):
         module = load(WORKER)
