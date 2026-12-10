@@ -1609,7 +1609,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _output = context.run_ui(input, |ui| {
+            let mut output = context.run_ui(input, |ui| {
                 ui.push_id("first-view", |ui| {
                     project.measurement_configuration(ui, &[], locked);
                 });
@@ -1617,6 +1617,7 @@ mod tests {
                     project.measurement_configuration(ui, &[], locked);
                 });
             });
+            output.textures_delta.clear();
             assert_eq!(project.channel_draft, draft);
             assert!(project.channel_draft_dirty());
             assert!(project.channel_save.is_none());

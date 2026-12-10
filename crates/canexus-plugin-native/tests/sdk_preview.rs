@@ -1,0 +1,297 @@
+//! Acceptance of independently compiled C SDK packages through real host APIs.
+
+use canexus_core::{
+    app_service::{
+        AppService, Command, ErrorKind, Origin, Permission, Reply, Scope, SERVICE_VERSION,
+    },
+    ingest::{BatchBudget, IngestConfig},
+    plugin_host::{self, capture::Poll, panel, Host, Limits, Requirement},
+    plugin_package::{
+        self,
+        trust::{ArtifactImage, Pin, Store, TrustError},
+        Target,
+    },
+    session::{
+        provider::{CaptureProviders, ProviderId, StartedProvider},
+        FlushClock, SessionConfig,
+    },
+    time::{ClockDomainId, TimestampResolution},
+    virtual_can::{fixtures, VirtualCanAdapter},
+    SourceId,
+};
+use canexus_plugin_native::{runtime::Definition, Error, Module};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
+
+fn prepare(name: &str, root: &Path) -> (Store, ArtifactImage) {
+    let source =
+        PathBuf::from(std::env::var_os("CANEXUS_SDK_PACKAGES").expect("build SDK fixtures first"))
+            .join(name);
+    let id = format!("org.canexus.sdk.{name}");
+    let requirement = Requirement {
+        id: &id,
+        minimum: [0, 1, 0],
+        maximum_exclusive: Some([0, 2, 0]),
+    };
+    let target = Target::current().unwrap();
+    plugin_package::install(root, &source).unwrap();
+    let catalog = plugin_package::discover(&[root.to_path_buf()]).unwrap();
+    let package = catalog.resolve(requirement, target).unwrap();
+    plugin_package::verify_integrity(package).unwrap();
+    let mut store = Store::default();
+    assert!(matches!(
+        store.prepare(package, requirement, target),
+        Err(TrustError::Unapproved)
+    ));
+    store
+        .approve(Pin::candidate(package, target).unwrap())
+        .unwrap();
+    let image = store.prepare(package, requirement, target).unwrap();
+    (store, image)
+}
+
+fn stage(path: &Path) -> PathBuf {
+    let root = path.join("stage");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    root
+}
+
+#[test]
+#[ignore = "requires externally built SDK packages; run in native SDK CI"]
+fn install_discover_approve_and_reject_negative_sdk_packages() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("installed");
+    fs::create_dir(&root).unwrap();
+    let stage = stage(directory.path());
+
+    for (name, expected) in [
+        ("fault-version", Error::AbiMismatch { actual: 999 }),
+        ("fault-symbol", Error::Symbol("cx_plugin_invoke")),
+    ] {
+        let (store, image) = prepare(name, &root);
+        // SAFETY: independently built repository-owned fixtures and private stage.
+        let result = unsafe { Module::load(&store, &image, &stage) };
+        assert!(matches!(result, Err(error) if error == expected));
+    }
+
+    let (store, image) = prepare("fault-length", &root);
+    // SAFETY: this fixture reports an invalid length without writing out of bounds.
+    let module = unsafe { Module::load(&store, &image, &stage) }.unwrap();
+    let mut instance = module.open(&store).unwrap();
+    let mut reply = [0xaa];
+    assert_eq!(
+        instance.invoke(&store, "fault.length", &[], &mut reply),
+        Err(Error::InvalidReplyLength)
+    );
+    assert_eq!(reply, [0]);
+    assert!(matches!(module.open(&store), Err(Error::Poisoned)));
+    instance.close().unwrap();
+    drop(module);
+
+    let (mut store, image) = prepare("format", &root);
+    // SAFETY: trusted fixture; no real format registry or hardware is exposed.
+    let module = unsafe { Module::load(&store, &image, &stage) }.unwrap();
+    let mut instance = module.open(&store).unwrap();
+    let mut encoded = [0; 4096];
+    let mut decoded = [0; 4096];
+    assert_eq!(
+        instance.invoke(&store, "format.encode", b"sample", &mut encoded),
+        Ok(6)
+    );
+    assert_eq!(
+        instance.invoke(&store, "format.decode", &encoded[..6], &mut decoded),
+        Ok(6)
+    );
+    assert_eq!(&decoded[..6], b"sample");
+    assert!(store.revoke(image.pin()));
+    assert_eq!(
+        instance.invoke(&store, "format.encode", b"sample", &mut encoded),
+        Err(Error::Unapproved)
+    );
+    instance.close().unwrap();
+    drop(module);
+    assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "requires externally built SDK packages; run in native SDK CI"]
+fn scoped_sdk_protocol_and_panel_commands() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("installed");
+    fs::create_dir(&root).unwrap();
+    let stage = stage(directory.path());
+    let (store, image) = prepare("protocol", &root);
+    let protocol_image = Arc::new(image);
+    let protocol_trust = Arc::new(RwLock::new(store));
+    let protocol = Definition::new(&protocol_image);
+    let (store, image) = prepare("panel", &root);
+    let panel_image = Arc::new(image);
+    let panel_trust = Arc::new(RwLock::new(store));
+    let panel = Definition::new(&panel_image);
+    let lifetime = Duration::from_secs(60);
+    let source = SourceId::new(1);
+    let mut service = AppService::new(
+        CaptureProviders::new(true),
+        SessionConfig {
+            ingest: IngestConfig::new(1, 4, 4).unwrap(),
+            flush_after: Duration::from_millis(10),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        },
+        BatchBudget::new(64 * 1024),
+    );
+    let project = service.open_project(&[source]).unwrap();
+    let owner = service
+        .connect(project, Origin::Cli, Instant::now() + lifetime)
+        .unwrap();
+    service
+        .grant(
+            owner,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    let Reply::Started(session) = service
+        .dispatch(
+            owner,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::VirtualCan,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected virtual capture");
+    };
+    service.disconnect(owner);
+    let mut host = Host::new(project, Limits::default()).unwrap();
+    // SAFETY: both libraries were built from repository fixtures; the test owns
+    // the staging directory and loads no third-party binaries.
+    unsafe {
+        protocol
+            .register(&mut host, protocol_trust, stage.clone())
+            .unwrap();
+        panel
+            .register(&mut host, panel_trust, stage.clone())
+            .unwrap();
+    }
+    let requirement = Requirement {
+        id: protocol.manifest().id,
+        minimum: [0, 1, 0],
+        maximum_exclusive: Some([0, 2, 0]),
+    };
+    host.set_enabled(requirement.id, true).unwrap();
+    let first = host
+        .open(
+            &mut service,
+            requirement,
+            plugin_host::CONTRACT_VERSION,
+            lifetime,
+        )
+        .unwrap();
+    let second = host
+        .open(
+            &mut service,
+            requirement,
+            plugin_host::CONTRACT_VERSION,
+            lifetime,
+        )
+        .unwrap();
+    assert_eq!(
+        host.subscribe_capture(&service, first, session, source, 4),
+        Err(plugin_host::Error::Service(ErrorKind::PermissionDenied))
+    );
+    assert_eq!(
+        host.grant(
+            &mut service,
+            first,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        ),
+        Err(plugin_host::Error::UndeclaredCapability)
+    );
+    host.grant(
+        &mut service,
+        first,
+        Scope::Session(session),
+        Permission::ReceiveCapture(source),
+    )
+    .unwrap();
+    let feed = host
+        .subscribe_capture(&service, first, session, source, 4)
+        .unwrap();
+    assert_eq!(
+        host.subscribe_capture(&service, second, session, source, 4),
+        Err(plugin_host::Error::Service(ErrorKind::PermissionDenied))
+    );
+    let StartedProvider::Can(can) = service.capture(session).unwrap() else {
+        panic!("expected CAN provider");
+    };
+    let script = fixtures::mixed_classic_fd();
+    let mut adapter = VirtualCanAdapter::new(
+        source,
+        ClockDomainId::new(1),
+        TimestampResolution::new(125, 2).unwrap(),
+        &script,
+    )
+    .unwrap();
+    adapter.start().unwrap();
+    let input = can.input();
+    for frame in &script {
+        assert!(input
+            .poll_virtual(input.generation(), &mut adapter, frame.at_tick)
+            .unwrap());
+    }
+    for _ in &script {
+        assert_eq!(
+            host.poll_capture(&service, first, feed),
+            Ok(Poll::Delivered { events: 1 })
+        );
+    }
+    let mut reply = [0; 9];
+    assert_eq!(
+        host.invoke(&mut service, first, "sample.read", &[], &mut reply),
+        Ok(9)
+    );
+    assert_eq!(reply, [1, 0, 0, 0, 0, 0, 0, 0, 0x12]);
+    assert_eq!(
+        host.invoke(&mut service, second, "sample.read", &[], &mut reply),
+        Ok(9)
+    );
+    assert_eq!(reply, [0; 9]);
+    host.close(&mut service, first).unwrap();
+    assert_eq!(
+        host.invoke(&mut service, first, "sample.read", &[], &mut reply),
+        Err(plugin_host::Error::StaleHandle)
+    );
+    let requirement = Requirement {
+        id: panel.manifest().id,
+        minimum: [0, 1, 0],
+        maximum_exclusive: Some([0, 2, 0]),
+    };
+    host.set_enabled(requirement.id, true).unwrap();
+    let handle = host
+        .open(
+            &mut service,
+            requirement,
+            plugin_host::CONTRACT_VERSION,
+            lifetime,
+        )
+        .unwrap();
+    let catalog = panel::Catalog::query(&mut host, &mut service, handle).unwrap();
+    assert_eq!(catalog.panels().len(), 2);
+    assert_eq!(catalog.panels()[0].id, "overview");
+    assert_eq!(catalog.panels()[1].id, "details");
+    assert_eq!(host.close_all(&mut service).failed, 0);
+    assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
+}

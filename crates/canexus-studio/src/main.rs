@@ -204,7 +204,7 @@ struct Trace {
     /// Selection, search and export of this view (REQ-TRACE-012/013/017).
     tools: trace_tools::TraceTools,
     filter_ui: trace_filter_ui::FilterUiState,
-    /// Expandable signal rows of this view (REQ-TRACE-056); off by default.
+    /// Inline decoded signal expansion of this view (REQ-TRACE-014/056).
     expansion: trace_signals::Expansion,
     /// Whole-history query of this view (REQ-TRACE-048/051).
     query: trace_query_view::ViewQuery,
@@ -512,6 +512,7 @@ struct Panels<'a> {
     snapshot: &'a Snapshot,
     raw_snapshot: &'a Snapshot,
     project_bindings: Option<&'a mut [project_pages::Binding]>,
+    plugins: &'a mut plugin_ui::PluginUi,
     project_page: Option<&'a str>,
     maximized_panel: Option<Panel>,
     widget_chrome_action: &'a mut Option<project_pages::WidgetChromeAction>,
@@ -719,6 +720,7 @@ impl DockContent<Panel> for Panels<'_> {
                                 self.canopen_live,
                                 self.canopen_capture_active,
                                 self.project,
+                                self.plugins,
                             );
                         }
                     });
@@ -1587,15 +1589,6 @@ impl Panels<'_> {
                         }
                     });
                 }
-                ui.horizontal_wrapped(|ui| {
-                    let mut expandable = trace.expansion.enabled;
-                    if ui
-                        .checkbox(&mut expandable, "Expandable signal rows")
-                        .changed()
-                    {
-                        trace.expansion.set_enabled(expandable);
-                    }
-                });
             }
         };
         // The Columns toggle lives on the paging row; only its body is drawn here.
@@ -1619,10 +1612,8 @@ impl Panels<'_> {
             // and rows. Long payloads are single-line, not variable-height rows.
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
             ui.horizontal(|ui| {
-                if trace.expansion.enabled {
-                    // Aligns the headers with the disclosure cell of each row.
-                    ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, 24.0));
-                }
+                // Aligns the headers with the disclosure cell of each row.
+                ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, 24.0));
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -1843,8 +1834,7 @@ impl Panels<'_> {
             // inherited by a following chronological view, where it would read as
             // a manual scroll away from the live end and pause Follow.
             // Expanded frames add fixed-height child lines to the row total; the
-            // layout is empty (and free) while the option is off.
-            let expandable = trace.expansion.enabled;
+            // layout is empty when no frame is expanded.
             let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
             let total_lines = layout.total(merged.len());
             let line_height = trace_signals::LINE_HEIGHT;
@@ -1900,12 +1890,10 @@ impl Panels<'_> {
                             ));
                             let builder = trace_signals::row_builder(ui, row_id);
                             ui.scope_builder(builder, |ui| {
-                                if expandable {
-                                    ui.allocate_space(egui::vec2(
-                                        trace_signals::DISCLOSURE_WIDTH,
-                                        trace_signals::LINE_HEIGHT,
-                                    ));
-                                }
+                                ui.allocate_space(egui::vec2(
+                                    trace_signals::DISCLOSURE_WIDTH,
+                                    trace_signals::LINE_HEIGHT,
+                                ));
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
@@ -1934,16 +1922,14 @@ impl Panels<'_> {
                                 row.id == event.id
                             }
                         });
-                        if expandable {
-                            let key = (event.id.source, row.first_sequence);
-                            let can_expand = view
-                                .message_name(event.channel, event.value.id())
-                                .is_some();
-                            let open = trace.expansion.is_expanded(&key);
-                            if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
-                                trace.expansion.toggle(key);
-                                ui.ctx().request_repaint();
-                            }
+                        let key = (event.id.source, row.first_sequence);
+                        let can_expand = view
+                            .message_name(event.channel, event.value.id())
+                            .is_some();
+                        let open = trace.expansion.is_expanded(&key);
+                        if trace_signals::disclosure(ui, can_expand, open, row.first_sequence) {
+                            trace.expansion.toggle(key);
+                            ui.ctx().request_repaint();
                         }
                         for &(column, _, width) in &row_columns {
                             let cell = trace_cell(row, column, &view);
@@ -4919,9 +4905,17 @@ impl eframe::App for App {
                 }
             }
         });
+        if let Some(pages) = &self.project_pages {
+            if pages.has_pages() && !self.project.workspace_busy() {
+                self.plugins.prune_docked(pages.model());
+            }
+        }
+        let native_widgets = self.plugins.widget_types();
         let page_command = self.project_pages.as_mut().and_then(|pages| {
-            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| pages.controls(ui))
-                .inner
+            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| {
+                pages.controls(ui, &native_widgets)
+            })
+            .inner
         });
         if self.workspace_panels_open && self.project.open_project().is_none() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -5150,6 +5144,7 @@ impl eframe::App for App {
             snapshot: shown,
             extra_traces: &mut self.extra_traces,
             raw_snapshot: &raw_snapshot,
+            plugins: &mut self.plugins,
             project: &mut self.project,
             measurement_configuration_locked: self.capture.is_some()
                 || self.recording.is_active()

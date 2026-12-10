@@ -569,7 +569,7 @@ fn merge_page(
 /// Merge only proven independent keys. Array entries are matched by stable
 /// identity and unchanged ordering; arbitrary concurrent sequence edits
 /// are deliberately refused rather than guessed.
-fn merge_value(
+pub(crate) fn merge_value(
     original: Option<&Value>,
     desired: Option<&Value>,
     external: Option<&Value>,
@@ -580,6 +580,15 @@ fn merge_value(
     }
     if external == original {
         return Ok(desired.cloned());
+    }
+    if field.ends_with(".configuration") {
+        if let (Some(Value::String(a)), Some(Value::String(b)), Some(Value::String(c))) =
+            (original, desired, external)
+        {
+            return crate::interactive_generator::merge_payload(a, b, c)
+                .map(|text| Some(Value::String(text)))
+                .map_err(|detail| format!("{field}: {detail}"));
+        }
     }
     if let (Some(Value::Table(a)), Some(Value::Table(b)), Some(Value::Table(c))) =
         (original, desired, external)
@@ -747,7 +756,7 @@ fn edit_page(
     Ok(edited)
 }
 
-fn patch_table(
+pub(crate) fn patch_table(
     target: &mut toml_edit::Table,
     replacement: &toml_edit::Table,
     before: &Table,
