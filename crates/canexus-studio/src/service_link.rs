@@ -213,6 +213,10 @@ impl LiveService {
 }
 
 impl ServiceAccess for LiveService {
+    fn bound_measurement(&self) -> Option<SessionHandle> {
+        Some(self.session)
+    }
+
     fn connect_plugin(
         &mut self,
         project: ProjectHandle,
@@ -234,6 +238,33 @@ impl ServiceAccess for LiveService {
         }
         self.plugin_service(|service| {
             ServiceAccess::validate_plugin_client(service, project, client)
+        })
+    }
+
+    fn connect_measurement_plugin(
+        &mut self,
+        project: ProjectHandle,
+        session: SessionHandle,
+        expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ErrorKind> {
+        if project != self.project || session != self.session {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        self.plugin_service(|service| {
+            ServiceAccess::connect_measurement_plugin(service, project, session, expires_at)
+        })
+    }
+
+    fn validate_plugin_measurement(
+        &self,
+        project: ProjectHandle,
+        session: SessionHandle,
+    ) -> Result<(), ErrorKind> {
+        if project != self.project || session != self.session {
+            return Err(ErrorKind::PermissionDenied);
+        }
+        self.plugin_service(|service| {
+            ServiceAccess::validate_plugin_measurement(service, project, session)
         })
     }
 
@@ -770,7 +801,9 @@ fn client_row(summary: ClientSummary) -> ClientRow {
             limits.window.as_millis(),
             summary.grants,
             summary.expires_in.as_secs(),
-        ),
+        ) + &summary.plugin_measurement.map_or_else(String::new, |session| {
+            format!(" · measurement {}", session.generation().get())
+        }),
     }
 }
 

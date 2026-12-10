@@ -620,6 +620,8 @@ pub struct ClientSummary {
     pub client: ClientHandle,
     pub project: ProjectHandle,
     pub origin: Origin,
+    /// Exact measurement for a bound plugin client, never persisted.
+    pub plugin_measurement: Option<SessionHandle>,
     pub limits: ClientLimits,
     /// Remaining lease time (zero once expired).
     pub expires_in: std::time::Duration,
@@ -634,6 +636,7 @@ struct Client {
     grants: HashSet<(Scope, Permission)>,
     /// Only the plugin host owns the matching strong lease.
     plugin_lease: Option<Weak<()>>,
+    plugin_measurement: Option<SessionHandle>,
     limits: ClientLimits,
     rate: RateWindow,
     /// When each active-operation approval was granted (never persisted).
@@ -641,6 +644,16 @@ struct Client {
 }
 
 impl Client {
+    fn allows_scope(&self, scope: Scope) -> bool {
+        self.project == scope.project()
+            && match scope {
+                Scope::Project(_) => true,
+                Scope::Session(session) => {
+                    self.plugin_measurement.is_none_or(|bound| bound == session)
+                }
+            }
+    }
+
     fn check_live(&self, now: Instant) -> Result<(), ErrorKind> {
         if self
             .plugin_lease
@@ -850,6 +863,7 @@ impl AppService {
                 expires_at,
                 grants: HashSet::new(),
                 plugin_lease: None,
+                plugin_measurement: None,
                 limits: ClientLimits::for_origin(origin),
                 rate: RateWindow::new(now),
                 active_since: HashMap::new(),
@@ -899,6 +913,34 @@ impl AppService {
         Ok((handle, lease))
     }
 
+    /// Connect a plugin directly to a live measurement, not merely its
+    /// project. No permission is granted by this binding.
+    pub(crate) fn connect_measurement_plugin(
+        &mut self,
+        session: SessionHandle,
+        expires_at: Instant,
+    ) -> Result<(ClientHandle, Arc<()>), ServiceError> {
+        self.validate_scope(Scope::Session(session))?;
+        let (handle, lease) = self.connect_plugin(session.project, expires_at)?;
+        self.clients
+            .get_mut(&handle)
+            .ok_or(ErrorKind::UnknownClient)?
+            .plugin_measurement = Some(session);
+        Ok((handle, lease))
+    }
+
+    /// Idempotent host cleanup: the measurement stop may already have
+    /// disconnected the client. Never disconnect a different client origin.
+    pub(crate) fn disconnect_plugin(&mut self, client: ClientHandle) {
+        if self
+            .clients
+            .get(&client)
+            .is_some_and(|entry| entry.origin == Origin::Plugin)
+        {
+            self.disconnect(client);
+        }
+    }
+
     /// Internal plugin host preflight, without granting or dispatching anything.
     ///
     /// A locally executed plugin action must also be fenced after project
@@ -913,7 +955,11 @@ impl AppService {
             return Err(ErrorKind::PermissionDenied);
         }
         client.check_live(Instant::now())?;
-        if !self.projects.contains_key(&project) {
+        if !self.projects.contains_key(&project)
+            || client
+                .plugin_measurement
+                .is_some_and(|session| !self.sessions.contains_key(&session))
+        {
             return Err(ErrorKind::StaleHandle);
         }
         Ok(())
@@ -931,9 +977,10 @@ impl AppService {
         self.validate_scope(Scope::Session(session))
             .map_err(|error| error.kind())?;
         let client = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
-        if !client
-            .grants
-            .contains(&(Scope::Session(session), Permission::ReceiveCapture(source)))
+        if !client.allows_scope(Scope::Session(session))
+            || !client
+                .grants
+                .contains(&(Scope::Session(session), Permission::ReceiveCapture(source)))
         {
             return Err(ErrorKind::PermissionDenied);
         }
@@ -1054,7 +1101,15 @@ impl AppService {
             .get_mut(&client)
             .ok_or(ErrorKind::UnknownClient)?;
         client.check_live(Instant::now())?;
-        if client.project != scope.project() {
+        if !client.allows_scope(scope) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if client.plugin_measurement.is_some()
+            && !matches!(
+                permission,
+                Permission::Discover | Permission::ReadHealth | Permission::ReceiveCapture(_)
+            )
+        {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if let Some(endpoint) = permission.active_endpoint() {
@@ -1181,6 +1236,18 @@ impl AppService {
             .sessions
             .remove(&handle)
             .ok_or(ErrorKind::StaleHandle)?;
+        // Fence measurement-bound clients before any potentially blocking
+        // provider teardown. Offline and other measurement clients survive.
+        let retiring: Vec<_> = self
+            .clients
+            .iter()
+            .filter_map(|(&client, entry)| {
+                (entry.plugin_measurement == Some(handle)).then_some(client)
+            })
+            .collect();
+        for client in retiring {
+            self.disconnect_plugin(client);
+        }
         self.release_physical(handle);
         let status = stop_provider(&session);
         self.session_endpoints.remove(&handle);
@@ -1318,6 +1385,7 @@ impl AppService {
                 client,
                 project: entry.project,
                 origin: entry.origin,
+                plugin_measurement: entry.plugin_measurement,
                 limits: entry.limits,
                 expires_in: entry.expires_at.saturating_duration_since(now),
                 grants: entry.grants.len(),
@@ -1451,7 +1519,9 @@ impl AppService {
             .ok_or(ErrorKind::UnknownClient)?;
         client.check_live(now)?;
         // Do not leak whether a handle belonging to another project is live.
-        if client.project != scope.project() {
+        if client.project != scope.project()
+            || (!command.is_safety() && !client.allows_scope(scope))
+        {
             return Err(ErrorKind::PermissionDenied.into());
         }
         // Disarm and stop-all are never throttled.
@@ -2019,7 +2089,7 @@ impl AppService {
     ) -> Result<(), ErrorKind> {
         let entry = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
         entry.check_live(Instant::now())?;
-        if entry.project != scope.project() {
+        if !entry.allows_scope(scope) {
             return Err(ErrorKind::PermissionDenied);
         }
         self.validate_scope(scope).map_err(|e| e.kind())?;

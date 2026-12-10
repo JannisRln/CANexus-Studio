@@ -134,9 +134,7 @@ fn live_manifest<'project>(
         return Err(Error::WrongProject);
     }
     let instance = host.instances.get(&handle).ok_or(HostError::StaleHandle)?;
-    service
-        .validate_plugin_client(project, instance.client)
-        .map_err(HostError::Service)?;
+    super::validate_instance(service, project, instance).map_err(HostError::Service)?;
     let entry = host
         .plugins
         .get(instance.plugin_id)
