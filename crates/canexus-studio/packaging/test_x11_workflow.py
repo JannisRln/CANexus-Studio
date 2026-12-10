@@ -1484,8 +1484,10 @@ def verify_project_start(restart=False):
     absent("Trace")
     if restart:
         click("Startup fixture")
-        find("Engine | 1 widgets", "label")
+        find("Engine | 2 widgets", "label")
         find("Trace", "page tab")
+        click("Measurement Configuration", "page tab")
+        find("Drive", "label")
         assert page.is_file()
         return
 
@@ -1517,10 +1519,41 @@ def verify_project_start(restart=False):
     click("Trace")
     find("Engine | 1 widgets", "label")
     find("Trace", "page tab")
+    click_at_screen_position("Add widget", "button")
+    click("Measurement Configuration")
+    find("Engine | 2 widgets", "label")
+    click("Measurement Configuration", "page tab")
+    original_manifest = manifest.read_bytes()
+    enter("New logical channel", "Drive")
+    click("Add channel")
+    find("Unsaved measurement channels; save or discard before physical capture.", "label")
+    assert manifest.read_bytes() == original_manifest, "channel edit was written implicitly"
+    click("Trace", "page tab")
+    click("Measurement Configuration", "page tab")
+    find("Drive", "label")
+    click("Save measurement channels")
+    find("Measurement channels saved in canexus.toml", "label")
+    assert b"Drive" in manifest.read_bytes()
+
     click("Save layout")
     poll(lambda _: True if page.is_file() else None, "page file not saved")
+    saved_page = page.read_text(encoding="utf-8")
+    assert "builtin.measurement_configuration" in saved_page, saved_page
+    assert "Drive" not in saved_page, "measurement draft was copied into the page file"
+    click("Start")
+    find("Capturing", "label")
+    find("Stop measurement and recording, and close replay before editing.", "label")
+    assert not find("New logical channel", "entry").get_state_set().contains(
+        Atspi.StateType.ENABLED), "measurement configuration remained editable during capture"
+    click("Stop")
+    find("Stopped", "label")
+    poll(lambda nodes: True if any(
+        role == "entry" and name == "New logical channel"
+        and node.get_state_set().contains(Atspi.StateType.ENABLED)
+        for role, name, node in nodes) else None,
+        "measurement configuration was not unlocked after stopping")
     assert (directory / "firmware.c").read_text(encoding="utf-8") == "unchanged"
-    print("Passed project-first startup, folder creation, blank workspace and explicit widget")
+    print("Passed project-first startup, explicit widgets, measurement configuration save, lock and restart fixture")
 
 
 def verify_setup_workflow(binary):

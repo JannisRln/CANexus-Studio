@@ -14,6 +14,8 @@ mod elf_artifact;
 mod elf_watch;
 mod expression;
 mod input;
+pub mod interactive_generator;
+pub mod interactive_generator_binding;
 mod page_storage;
 mod parse;
 mod plugin_requirements;

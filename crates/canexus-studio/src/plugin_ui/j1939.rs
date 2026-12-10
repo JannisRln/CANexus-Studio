@@ -228,8 +228,9 @@ fn worker(
     host.set_enabled(MANIFEST.id, true)
         .map_err(|e| format!("{e:?}"))?;
     let instance = host
-        .open(
+        .open_measurement(
             &mut live,
+            session,
             Requirement {
                 id: MANIFEST.id,
                 minimum: MANIFEST.version,
