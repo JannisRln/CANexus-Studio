@@ -1,0 +1,3 @@
+# DEV-012 native validation — Interactive Generator integration (#359)
+
+Exact preceding head 4d315ca passed workspace CI 48482355697 and script-engine CI 48482355696. Native desktop run 48482355713 passed Linux but failed Windows job 148932802779 in the existing command palette acceptance: Escape did not dismiss the instruction element within 10 seconds. The command palette implementation and native test were unchanged by that revision. Reproduce on the reconciled main revision, preserving keyboard focus and dismissal requirements. Do not waive this gate or claim the cause fixed by rebasing. Production workspace binding and physical adapter qualification remain separate. No task or requirement promotion.
