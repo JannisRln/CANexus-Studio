@@ -693,26 +693,19 @@ pub fn build_frame(
     capture(state, plot, cursor).into_frame(columns)
 }
 
-/// Palette color for a slot (Okabe-Ito base, lighter variants beyond 8).
+/// Theme-aware signal hue. Light retains the previous palette pending approval
+/// of the contrast-corrected V2 candidate; dark uses the V2 reference hues.
 #[must_use]
-pub fn palette(slot: usize) -> Color32 {
-    const BASE: [(u8, u8, u8); 8] = [
-        (0, 114, 178),
-        (230, 159, 0),
-        (0, 158, 115),
-        (204, 121, 167),
-        (86, 180, 233),
-        (213, 94, 0),
-        (240, 228, 66),
-        (160, 160, 160),
-    ];
-    let (r, g, b) = BASE[slot % 8];
-    if slot % 16 < 8 {
-        Color32::from_rgb(r, g, b)
-    } else {
-        let lift = |c: u8| c + ((255 - u16::from(c)) * 2 / 5) as u8;
-        Color32::from_rgb(lift(r), lift(g), lift(b))
-    }
+pub fn palette(slot: usize, dark: bool) -> Color32 {
+    crate::design_system::signal_style(
+        slot,
+        if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        },
+    )
+    .color
 }
 
 /// Rounds `raw` up to 1, 2 or 5 times a power of ten.
@@ -810,8 +803,14 @@ impl PlotState {
         for entry in &frame.legend {
             ui.horizontal(|ui| {
                 let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                ui.painter().rect_filled(swatch, 2.0, palette(entry.color));
+                ui.painter()
+                    .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
                 ui.label(&entry.title);
+                let marker =
+                    crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
+                if !marker.label().is_empty() {
+                    ui.weak(marker.label());
+                }
                 ui.monospace(&entry.readout)
                     .on_hover_text(format!("{} samples retained", entry.samples));
                 if let Some((id, time)) = entry.sample {
@@ -1047,7 +1046,7 @@ fn paint(
         }
         let inner = area.shrink2(egui::vec2(0.0, area.height() * 0.05));
         let y_of = |v: f64| inner.bottom() - (((v - lo) / (hi - lo)) as f32) * inner.height();
-        let color = palette(trace.color);
+        let color = palette(trace.color, visuals.dark_mode);
         if lanes == LaneMode::Lanes {
             painter.text(
                 Pos2::new(outer.left() + 2.0, inner.top()),
@@ -1077,6 +1076,25 @@ fn paint(
                     clipped.circle_filled(points[0], 2.5, color);
                 }
                 _ => {
+                    use crate::design_system::SignalMarker;
+                    let marker =
+                        crate::design_system::signal_style_for(trace.color, visuals).marker;
+                    if marker != SignalMarker::None {
+                        // Bound markers per segment instead of drawing one per sample.
+                        let stride = points.len().div_ceil(12).max(1);
+                        for point in points.iter().step_by(stride) {
+                            if marker == SignalMarker::Circle {
+                                clipped.circle_stroke(*point, 3.0, Stroke::new(1.5, color));
+                            } else {
+                                clipped.rect_stroke(
+                                    Rect::from_center_size(*point, egui::vec2(5.0, 5.0)),
+                                    0.0,
+                                    Stroke::new(1.5, color),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
                     clipped.add(Shape::line(points, Stroke::new(1.5, color)));
                 }
             }
@@ -1398,9 +1416,20 @@ mod tests {
     }
 
     #[test]
-    fn palette_slots_are_distinct_within_the_selection_limit() {
-        let colors: std::collections::HashSet<_> = (0..16).map(palette).collect();
+    fn light_palette_slots_are_distinct_within_the_selection_limit() {
+        let colors: std::collections::HashSet<_> =
+            (0..16).map(|slot| palette(slot, false)).collect();
         assert_eq!(colors.len(), 16);
+    }
+
+    #[test]
+    fn dark_palette_matches_the_reference_hues() {
+        for slot in 0..16 {
+            assert_eq!(
+                palette(slot, true),
+                crate::design_system::reference_signal_color(slot, false)
+            );
+        }
     }
 
     #[test]

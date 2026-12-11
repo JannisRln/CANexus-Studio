@@ -8,6 +8,10 @@ use std::{
     thread,
 };
 
+use canexus_studio::design_system::{
+    components::{self as ds, ButtonKind, StatusKind},
+    current_density,
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +19,52 @@ const MAX_RECENT: usize = 12;
 const MAX_RECENT_BYTES: u64 = 128 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_DIRECTORY_ENTRIES: usize = 512;
+
+/// Formats conventional Windows extended paths for display only.
+/// Other verbatim namespaces remain visible rather than being misrepresented.
+pub(crate) fn display_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(drive) = path.strip_prefix(r"\\?\") {
+        let bytes = drive.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return drive.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+/// An editable display string with the original selected path kept for I/O.
+#[derive(Default)]
+pub(crate) struct PathInput {
+    pub(crate) text: String,
+    original: Option<(String, String)>,
+}
+
+impl PathInput {
+    pub(crate) fn set_path(&mut self, path: &Path) {
+        let original = path.display().to_string();
+        self.text = display_path(&original);
+        self.original = (self.text != original).then(|| (self.text.clone(), original));
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        match &self.original {
+            Some((shown, original)) if *shown == self.text => original,
+            _ => &self.text,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.original = None;
+    }
+}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -97,6 +147,10 @@ pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, S
 pub(crate) struct RecentProject {
     pub(crate) name: String,
     pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) pinned: bool,
+    #[serde(skip)]
+    pub(crate) unavailable: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -132,13 +186,86 @@ fn read_recent(path: &Path) -> io::Result<Vec<RecentProject>> {
     {
         return Err(invalid("Unsupported recent project data"));
     }
-    Ok(record.projects)
+    let mut entries = record.projects;
+    for entry in &mut entries {
+        entry.unavailable = !Path::new(&entry.path).is_file();
+    }
+    entries.sort_by_key(|entry| !entry.pinned);
+    Ok(entries)
 }
 
-fn promote(entries: &mut Vec<RecentProject>, entry: RecentProject) {
+fn promote(entries: &mut Vec<RecentProject>, mut entry: RecentProject) {
+    entry.pinned = entries
+        .iter()
+        .any(|old| old.path == entry.path && old.pinned);
     entries.retain(|old| old.path != entry.path);
     entries.insert(0, entry);
+    entries.sort_by_key(|entry| !entry.pinned);
     entries.truncate(MAX_RECENT);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RecentEdit {
+    Pin(bool),
+    Remove,
+}
+
+fn edit_recent(entries: &mut Vec<RecentProject>, path: &str, edit: RecentEdit) {
+    match edit {
+        RecentEdit::Pin(pinned) => {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
+                entry.pinned = pinned;
+            }
+        }
+        RecentEdit::Remove => entries.retain(|entry| entry.path != path),
+    }
+    entries.sort_by_key(|entry| !entry.pinned);
+}
+
+fn write_recent(store: &Path, entries: &[RecentProject]) -> io::Result<()> {
+    let dir = store
+        .parent()
+        .ok_or_else(|| invalid("Missing recent store directory"))?;
+    let bytes = serde_json::to_vec(&RecentFile {
+        schema_version: 1,
+        projects: entries.to_vec(),
+    })
+    .map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_RECENT_BYTES {
+        return Err(invalid("Recent project state exceeds its size limit"));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(store).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn edit_recent_store(store: &Path, path: &str, edit: RecentEdit) -> io::Result<Vec<RecentProject>> {
+    let mut entries = read_recent(store)?;
+    let dir = store
+        .parent()
+        .ok_or_else(|| invalid("Missing recent store directory"))?;
+    let metadata = fs::symlink_metadata(dir)?;
+    if linked(&metadata) || !metadata.is_dir() {
+        return Err(invalid("Invalid local state directory"));
+    }
+    let local_dir = fs::canonicalize(dir)?;
+    for entry in &entries {
+        if let Some(root) = Path::new(&entry.path).parent() {
+            if local_dir.starts_with(root)
+                || fs::canonicalize(root).is_ok_and(|root| local_dir.starts_with(root))
+            {
+                return Err(invalid("Recent project state must be outside the project"));
+            }
+        }
+    }
+    let before = entries.clone();
+    edit_recent(&mut entries, path, edit);
+    if before != entries {
+        write_recent(store, &entries)?;
+    }
+    Ok(entries)
 }
 
 fn recent_entry(file: &Path, name: &str) -> Result<RecentProject, String> {
@@ -149,6 +276,8 @@ fn recent_entry(file: &Path, name: &str) -> Result<RecentProject, String> {
     Ok(RecentProject {
         name: name.into(),
         path: path.into(),
+        pinned: false,
+        unavailable: false,
     })
 }
 
@@ -189,18 +318,7 @@ pub(crate) fn remember(
         if fs::canonicalize(dir)?.starts_with(&project_root) {
             return Err(invalid("Recent project state must be outside the project"));
         }
-        let bytes = serde_json::to_vec(&RecentFile {
-            schema_version: 1,
-            projects: entries.clone(),
-        })
-        .map_err(io::Error::other)?;
-        if bytes.len() as u64 > MAX_RECENT_BYTES {
-            return Err(invalid("Recent project state exceeds its size limit"));
-        }
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist(store).map_err(|error| error.error)?;
+        write_recent(store, &entries)?;
         Ok(entries)
     };
     save().map_err(|error| format!("Recent projects unavailable: {error}"))
@@ -211,6 +329,7 @@ pub(crate) struct RecentProjects {
     pub(crate) entries: Vec<RecentProject>,
     pub(crate) warning: Option<String>,
     job: Option<mpsc::Receiver<io::Result<Vec<RecentProject>>>>,
+    editing: bool,
 }
 
 impl RecentProjects {
@@ -220,6 +339,7 @@ impl RecentProjects {
             entries: Vec::new(),
             warning: None,
             job: None,
+            editing: false,
         };
         if let Some(path) = recent.store.clone() {
             let (sender, receiver) = mpsc::sync_channel(1);
@@ -239,12 +359,42 @@ impl RecentProjects {
         self.job.is_some()
     }
 
+    pub(crate) fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    /// Updates user-local history on a worker; never edits a project file.
+    pub(crate) fn edit(&mut self, path: String, edit: RecentEdit) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            edit_recent(&mut self.entries, &path, edit);
+            return;
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match thread::Builder::new()
+            .name("recent-projects-edit".into())
+            .spawn(move || {
+                let _ = sender.send(edit_recent_store(&store, &path, edit));
+            }) {
+            Ok(_) => {
+                self.job = Some(receiver);
+                self.editing = true;
+            }
+            Err(error) => self.warning = Some(error.to_string()),
+        }
+    }
+
     pub(crate) fn poll(&mut self) {
         let Some(job) = &self.job else {
             return;
         };
         match job.try_recv() {
-            Ok(Ok(entries)) => self.entries = entries,
+            Ok(Ok(entries)) => {
+                self.entries = entries;
+                self.warning = None;
+            }
             Ok(Err(error)) => self.warning = Some(error.to_string()),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -252,6 +402,7 @@ impl RecentProjects {
             }
         }
         self.job = None;
+        self.editing = false;
     }
 
     pub(crate) fn opened(
@@ -262,6 +413,7 @@ impl RecentProjects {
     ) {
         // The successful open contains a newer snapshot than the startup read.
         self.job = None;
+        self.editing = false;
         match result {
             Ok(entries) if self.store.is_some() => {
                 self.entries = entries;
@@ -318,7 +470,7 @@ fn scan_folder(path: &Path) -> io::Result<FolderListing> {
 #[derive(Default)]
 pub(crate) struct FolderPicker {
     pub(crate) visible: bool,
-    path: String,
+    path: PathInput,
     listing: Option<FolderListing>,
     job: Option<mpsc::Receiver<io::Result<FolderListing>>>,
     error: Option<String>,
@@ -347,7 +499,7 @@ impl FolderPicker {
         if self.job.is_some() {
             return;
         }
-        self.path = path.display().to_string();
+        self.path.set_path(&path);
         self.error = None;
         self.listing = None;
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -365,7 +517,7 @@ impl FolderPicker {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(Ok(listing)) => {
-                    self.path = listing.directory.display().to_string();
+                    self.path.set_path(&listing.directory);
                     self.listing = Some(listing);
                     self.job = None;
                 }
@@ -389,20 +541,21 @@ impl FolderPicker {
         let mut navigate = None;
         let mut selected = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let label = ui.label("Browse folder");
-                ui.add_enabled(
-                    self.job.is_none(),
-                    egui::TextEdit::singleline(&mut self.path).char_limit(MAX_PATH_BYTES),
-                )
-                .labelled_by(label.id);
-                if ui
-                    .add_enabled(self.job.is_none(), egui::Button::new("Go"))
-                    .clicked()
-                {
-                    navigate = Some(PathBuf::from(self.path.trim()));
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(self.job.is_none(), |ui| {
+                    ds::text_field(
+                        ui,
+                        "Location",
+                        egui::TextEdit::singleline(&mut self.path.text)
+                            .desired_width(240.0)
+                            .char_limit(MAX_PATH_BYTES),
+                        false,
+                    );
+                });
+                if ds::button(ui, ButtonKind::Primary, "Go", self.job.is_none()).clicked() {
+                    navigate = Some(PathBuf::from(self.path.value().trim()));
                 }
-                if ui.button("Cancel browse").clicked() {
+                if ds::button(ui, ButtonKind::Quiet, "Cancel", true).clicked() {
                     self.visible = false;
                 }
             });
@@ -411,28 +564,39 @@ impl FolderPicker {
                 ui.label("Reading folders…");
             }
             if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                ds::status(ui, StatusKind::Error, error);
             }
             if let Some(listing) = &self.listing {
                 ui.horizontal(|ui| {
                     if let Some(parent) = listing.directory.parent() {
-                        if ui.button("Up one folder").clicked() {
+                        if ds::button(ui, ButtonKind::Secondary, "Up", true).clicked() {
                             navigate = Some(parent.to_path_buf());
                         }
                     }
-                    if ui.button("Use this folder").clicked() {
+                    if ds::button(ui, ButtonKind::Primary, "Use this folder", true).clicked() {
                         selected = Some(listing.directory.clone());
                     }
                 });
                 if listing.truncated {
                     ui.label("Folder listing limited. Enter a folder path to navigate directly.");
                 }
+                ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(180.0)
+                    .id_salt("project-folder-list")
+                    .max_height(280.0)
                     .show(ui, |ui| {
                         for child in &listing.children {
                             let label = child.file_name().unwrap_or_default().to_string_lossy();
-                            if ui.button(label.as_ref()).clicked() {
+                            if ui
+                                .add_sized(
+                                    [
+                                        ui.available_width(),
+                                        current_density(ui.ctx()).metrics().control,
+                                    ],
+                                    egui::Button::new(label.as_ref()),
+                                )
+                                .clicked()
+                            {
                                 navigate = Some(child.clone());
                             }
                         }
@@ -507,6 +671,80 @@ mod tests {
         fs::write(&store, "bad").unwrap();
         assert!(remember(Some(&store), &manifest, "ECU").is_err());
         assert_eq!(fs::read_to_string(&store).unwrap(), "bad");
+    }
+
+    #[test]
+    fn pinned_history_survives_reopen_and_removal_does_not_delete_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let first = create_manifest(&root.path().join("first"), "First").unwrap();
+        let second = create_manifest(&root.path().join("second"), "Second").unwrap();
+        let store = root.path().join("state/recent.json");
+        remember(Some(&store), &first, "First").unwrap();
+        remember(Some(&store), &second, "Second").unwrap();
+        let first_path = first.to_str().unwrap();
+        let entries = edit_recent_store(&store, first_path, RecentEdit::Pin(true)).unwrap();
+        assert_eq!(entries[0].path, first_path);
+        assert!(entries[0].pinned);
+        remember(Some(&store), &second, "Second").unwrap();
+        let entries = remember(Some(&store), &first, "Renamed").unwrap();
+        assert!(entries[0].pinned);
+        assert_eq!(entries[0].name, "Renamed");
+        let before = fs::read(&first).unwrap();
+        let entries = edit_recent_store(&store, first_path, RecentEdit::Remove).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(fs::read(&first).unwrap(), before);
+        fs::remove_file(&second).unwrap();
+        assert!(read_recent(&store).unwrap()[0].unavailable);
+    }
+
+    #[test]
+    fn pinned_history_retains_entries_under_capacity_pressure() {
+        let root = tempfile::tempdir().unwrap();
+        let pinned = root.path().join("pinned.toml");
+        let mut entries = vec![recent_entry(&pinned, "Pinned").unwrap()];
+        edit_recent(
+            &mut entries,
+            pinned.to_str().unwrap(),
+            RecentEdit::Pin(true),
+        );
+        for index in 0..MAX_RECENT + 2 {
+            let path = root.path().join(format!("{index}.toml"));
+            promote(&mut entries, recent_entry(&path, "Recent").unwrap());
+        }
+        assert_eq!(entries.len(), MAX_RECENT);
+        assert!(entries[0].pinned);
+        assert_eq!(entries[0].path, pinned.to_str().unwrap());
+        edit_recent(
+            &mut entries,
+            pinned.to_str().unwrap(),
+            RecentEdit::Pin(false),
+        );
+        assert!(entries.iter().all(|entry| !entry.pinned));
+    }
+
+    #[test]
+    fn display_paths_preserve_original_identity_until_edited() {
+        let drive = r"\\?\C:\Users\Example\Documents";
+        let unc = r"\\?\UNC\server\share\project";
+        let other = r"\\?\Volume{abc}\project";
+        assert_eq!(display_path(drive), r"C:\Users\Example\Documents");
+        assert_eq!(display_path(unc), r"\\server\share\project");
+        assert_eq!(display_path(other), other);
+        assert_eq!(
+            display_path("/home/example/project"),
+            "/home/example/project"
+        );
+
+        let mut input = PathInput::default();
+        input.set_path(Path::new(drive));
+        assert_eq!(input.text, r"C:\Users\Example\Documents");
+        assert_eq!(input.value(), drive);
+        input.text.push_str(r"\other");
+        assert_eq!(input.value(), r"C:\Users\Example\Documents\other");
+        input.clear();
+        assert!(input.value().is_empty());
+        input.set_path(Path::new(unc));
+        assert_eq!(input.value(), unc);
     }
 
     #[test]
