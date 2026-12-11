@@ -78,7 +78,10 @@ use craft_ui::{
     },
     layout::{SplitAxis, SplitSize},
 };
-use design_system::legacy_host::configure_theme;
+use design_system::{
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    legacy_host::configure_theme,
+};
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
@@ -2997,7 +3000,11 @@ impl App {
     /// Route menu actions through the same checked commands as the palette.
     fn menu_command(&mut self, ui: &mut egui::Ui, id: CommandId, label: &str) {
         let unavailable = self.command_availability(id);
-        let response = ui.add_enabled(unavailable.is_none(), egui::Button::new(label));
+        let response = if self.project_first {
+            ds::button(ui, ButtonKind::Quiet, label, unavailable.is_none())
+        } else {
+            ui.add_enabled(unavailable.is_none(), egui::Button::new(label))
+        };
         if let Some(reason) = unavailable {
             response.on_disabled_hover_text(reason);
         } else if response.clicked() {
@@ -3064,6 +3071,11 @@ impl App {
                 if self.project_first {
                     ui.separator();
                     self.theme_menu(ui);
+                    ds::menu(ui, "Density", |ui| {
+                        if design_system::density_choices(ui) {
+                            ui.close();
+                        }
+                    });
                 }
             });
             ui.menu_button("Measurement", |ui| {
@@ -3117,8 +3129,79 @@ impl App {
                 }
             }
         });
-        ui.separator();
+        if !self.project_first {
+            ui.separator();
+        }
         page_action
+    }
+
+    /// Invoke an existing checked command with the shared accessible vector icon.
+    fn toolbar_command(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: CommandId,
+        icon: ToolbarIcon,
+        label: &str,
+    ) {
+        let unavailable = self.command_availability(id);
+        let response = toolbar_icon(ui, icon, label, label, None, unavailable.is_none());
+        if let Some(reason) = unavailable {
+            response.on_disabled_hover_text(reason);
+        } else if response.clicked() {
+            self.execute_command(id);
+        }
+    }
+
+    /// Keep project, measurement and recording actions in distinct native groups.
+    fn project_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        capture_running: bool,
+        recorder_budget: Option<canexus_core::ingest::BatchBudget>,
+    ) {
+        ds::toolbar_group(ui, |ui| {
+            self.toolbar_command(ui, CommandId::NewProject, ToolbarIcon::NewProject, "New project");
+            self.toolbar_command(ui, CommandId::OpenProject, ToolbarIcon::OpenProject, "Open project");
+            self.toolbar_command(ui, CommandId::SaveLayout, ToolbarIcon::Save, "Save project layout");
+        });
+        ui.separator();
+        ds::toolbar_group(ui, |ui| {
+            self.toolbar_command(ui, CommandId::StartCapture, ToolbarIcon::Start, "Start");
+            self.toolbar_command(ui, CommandId::StopCapture, ToolbarIcon::Stop, "Stop");
+        });
+        ui.separator();
+        ds::toolbar_group(ui, |ui| {
+            self.recording.capture_controls(ui, capture_running, recorder_budget);
+        });
+        ui.separator();
+        let restore_focus = std::mem::take(&mut self.dock_focus_pending);
+        if restore_focus {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        let response = toolbar_icon(
+            ui,
+            ToolbarIcon::Search,
+            "Commands (Ctrl+K)",
+            "Open the command palette",
+            None,
+            true,
+        );
+        if restore_focus {
+            response.request_focus();
+        }
+        if response.clicked() {
+            response.request_focus();
+            if self.palette_open {
+                self.close_command_palette(ui.ctx());
+            } else {
+                request_command_palette(
+                    &mut self.palette_open,
+                    &mut self.palette_focus_pending,
+                    &mut self.palette_return_focus,
+                    Some(response.id),
+                );
+            }
+        }
     }
 
     /// The frame source is an explicit next-measurement configuration choice.
@@ -3190,11 +3273,12 @@ impl App {
             || project_error.is_some()
             || spill_error.is_some()
             || resource_error.is_some();
-        let mut label = egui::RichText::new("Diagnostics");
-        if has_error {
-            label = egui::RichText::new("Diagnostics: error").color(ui.visuals().error_fg_color);
-        }
-        ui.menu_button(label, |ui| {
+        let label = if has_error {
+            "Diagnostics: error"
+        } else {
+            "Diagnostics"
+        };
+        ds::menu(ui, label, |ui| {
             ui.label("Current application diagnostics");
             if let Some(error) = self.error.as_deref() {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -3246,7 +3330,14 @@ impl App {
             };
             match state {
                 "Capturing" => {
-                    ui.colored_label(design_system::success_color(ui.visuals()), state);
+                    if self.project_first {
+                        ds::status(ui, StatusKind::Success, state);
+                    } else {
+                        ui.colored_label(
+                            design_system::legacy_host::success_color(ui.visuals()),
+                            state,
+                        );
+                    }
                 }
                 "Stopping" => {
                     ui.colored_label(ui.visuals().warn_fg_color, state);
@@ -5129,22 +5220,26 @@ impl eframe::App for App {
             .ok()
             .map(ResourceManager::recorder_budget);
         let native_widgets = self.plugins.widget_types();
-        let menu_page_command = self.menu_bar(ui, &native_widgets);
+        let menu_page_command = if self.project_first {
+            design_system::native_scope(ui, |ui| {
+                ds::chrome(ui, ChromeKind::Menu, |ui| self.menu_bar(ui, &native_widgets)).inner
+            })
+            .inner
+        } else {
+            self.menu_bar(ui, &native_widgets)
+        };
+        if self.project_first {
+            design_system::native_scope(ui, |ui| {
+                ds::chrome(ui, ChromeKind::GlobalToolbar, |ui| {
+                    self.project_toolbar(ui, capture_running, recorder_budget.clone());
+                });
+            });
+        } else {
         ui.horizontal_wrapped(|ui| {
             if !self.project_first {
                 ui.strong("Measurement");
                 ui.separator();
                 self.source_control(ui);
-            } else {
-                let reason = self.command_availability(CommandId::SaveLayout);
-                let save =
-                    ui.add_enabled(reason.is_none(), egui::Button::new("Save project layout"));
-                if let Some(reason) = reason {
-                    save.on_disabled_hover_text(reason);
-                } else if save.clicked() {
-                    self.execute_command(CommandId::SaveLayout);
-                }
-                ui.separator();
             }
             let start_reason = self.command_availability(CommandId::StartCapture);
             let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
@@ -5186,6 +5281,7 @@ impl eframe::App for App {
                 self.theme_menu(ui);
             }
         });
+        }
         ui.separator();
         if !self.project_first {
             ui.horizontal_wrapped(|ui| {
@@ -5247,10 +5343,12 @@ impl eframe::App for App {
         }
         if self.project_first {
             egui::Panel::bottom("application-status").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    self.shell_diagnostics(ui, &snapshot);
-                    ui.separator();
-                    self.measurement_status(ui, &snapshot);
+                design_system::native_scope(ui, |ui| {
+                    ds::chrome(ui, ChromeKind::StatusBar, |ui| {
+                        self.shell_diagnostics(ui, &snapshot);
+                        ui.separator();
+                        self.measurement_status(ui, &snapshot);
+                    });
                 });
             });
         } else {
@@ -5490,11 +5588,16 @@ impl eframe::App for App {
                         if class == egui::ViewportClass::EmbeddedWindow {
                             ui.label("Native windows are unavailable on this backend; using an embedded window.");
                         }
-                        let menu_command = egui::MenuBar::new().ui(ui, |ui| {
-                            window.widgets_menu(ui, &model, &native_widgets, busy)
+                        let menu_command = design_system::native_scope(ui, |ui| {
+                            ds::chrome(ui, ChromeKind::Menu, |ui| {
+                                egui::MenuBar::new().ui(ui, |ui| {
+                                    window.widgets_menu(ui, &model, &native_widgets, busy)
+                                }).inner
+                            }).inner
                         }).inner;
                         egui::Panel::bottom("detached-status").show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            design_system::native_scope(ui, |ui| {
+                            ds::chrome(ui, ChromeKind::StatusBar, |ui| {
                                 acquisition_loss_status(ui, &snapshot);
                                 ui.separator();
                                 let state = match &self.capture {
@@ -5504,8 +5607,9 @@ impl eframe::App for App {
                                 };
                                 ui.label(state);
                                 if snapshot.error.is_some() {
-                                    ui.colored_label(ui.visuals().error_fg_color, "Capture error");
+                                    ds::status(ui, StatusKind::Error, "Capture error");
                                 }
+                            });
                             });
                         });
                         let command = egui::Panel::bottom("detached-pages").show(ui, |ui| {
@@ -5719,11 +5823,12 @@ fn acquisition_loss_status(ui: &mut egui::Ui, snapshot: &Snapshot) {
         "RAM rejected: {} / Queue lost: {}",
         snapshot.rejected, snapshot.receiver_loss
     );
-    let response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
-        ui.colored_label(ui.visuals().warn_fg_color, label)
+    let kind = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
+        StatusKind::Warning
     } else {
-        ui.label(label)
+        StatusKind::Neutral
     };
+    let response = ds::status(ui, kind, &label);
     response.on_hover_text("Acquisition loss counters; Trace retention eviction is separate.");
 }
 
