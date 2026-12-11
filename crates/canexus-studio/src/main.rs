@@ -4087,9 +4087,7 @@ impl App {
         {
             return Some("Create or open a project first.");
         }
-        if matches!(id, CommandId::NewProject | CommandId::OpenProject)
-            && !self.project_first
-        {
+        if matches!(id, CommandId::NewProject | CommandId::OpenProject) && !self.project_first {
             return Some("Project switching is unavailable in standalone preview mode.");
         }
         if matches!(id, CommandId::NewProject | CommandId::OpenProject)
@@ -4198,7 +4196,10 @@ impl App {
             return;
         }
         if self.project.open_project().is_some()
-            && matches!(id, CommandId::ShowBusStatistics | CommandId::ShowAccessAudit)
+            && matches!(
+                id,
+                CommandId::ShowBusStatistics | CommandId::ShowAccessAudit
+            )
         {
             let kind = if id == CommandId::ShowBusStatistics {
                 "builtin.bus_statistics"
@@ -5137,7 +5138,8 @@ impl eframe::App for App {
                 self.source_control(ui);
             } else {
                 let reason = self.command_availability(CommandId::SaveLayout);
-                let save = ui.add_enabled(reason.is_none(), egui::Button::new("Save project layout"));
+                let save =
+                    ui.add_enabled(reason.is_none(), egui::Button::new("Save project layout"));
                 if let Some(reason) = reason {
                     save.on_disabled_hover_text(reason);
                 } else if save.clicked() {
@@ -6114,7 +6116,9 @@ mod tests {
             ("new project", CommandId::NewProject),
             ("open project", CommandId::OpenProject),
         ] {
-            assert!(matching_commands(query).iter().any(|command| command.id == id));
+            assert!(matching_commands(query)
+                .iter()
+                .any(|command| command.id == id));
             assert!(app.command_availability(id).is_none());
         }
         assert!(app.command_availability(CommandId::PluginManager).is_some());

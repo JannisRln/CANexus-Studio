@@ -1562,7 +1562,12 @@ impl ProjectPages {
             return Some("Widget is not registered.");
         };
         let page = active_page(&self.model);
-        let total: usize = self.model.pages().iter().map(|page| page.widgets.len()).sum();
+        let total: usize = self
+            .model
+            .pages()
+            .iter()
+            .map(|page| page.widgets.len())
+            .sum();
         if total >= MAX_WORKSPACE_WIDGETS || !widget_room(&widget("", kind, label), page) {
             return Some("Widget or workspace instance limit reached.");
         }
@@ -1578,7 +1583,12 @@ impl ProjectPages {
             .iter()
             .find(|(candidate, _)| *candidate == kind)
             .expect("catalog availability checked");
-        let total = self.model.pages().iter().map(|page| page.widgets.len()).sum();
+        let total = self
+            .model
+            .pages()
+            .iter()
+            .map(|page| page.widgets.len())
+            .sum();
         builtin_add_command(active_page(&self.model), total, kind, label)
     }
 
@@ -2072,8 +2082,7 @@ fn widgets_menu(
         if matches == 0 {
             ui.label("No matching widgets.");
         }
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(query_id, query));
+        ui.ctx().data_mut(|data| data.insert_temp(query_id, query));
     });
     command
 }
@@ -2632,7 +2641,9 @@ mod tests {
             DockNode::Tabs { widgets, active, .. } if widgets.get(*active) == Some(&second_id)
         )));
         assert_eq!(model.active_page(), root);
-        assert!(builtin_add_command(page, MAX_WORKSPACE_WIDGETS, "builtin.trace", "Trace").is_err());
+        assert!(
+            builtin_add_command(page, MAX_WORKSPACE_WIDGETS, "builtin.trace", "Trace").is_err()
+        );
     }
 
     #[test]
