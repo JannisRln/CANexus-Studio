@@ -182,7 +182,7 @@ impl SourceSelection {
             );
         }
         if response.drag_started() {
-            let targets = if self.indices.contains(&index) {
+            let targets: Vec<Target> = if self.indices.contains(&index) {
                 self.indices.iter().filter_map(|row| target(*row)).collect()
             } else {
                 target(index).into_iter().collect()
