@@ -93,7 +93,8 @@ impl DiagnosticsPanel {
             for dtc in self.controller.dtcs() {
                 ui.monospace(format!("DTC {:06X} status 0x{:02X}", dtc.code, dtc.status));
             }
-            if components::button(ui, ButtonKind::Destructive, "Reset virtual ECU", true).clicked() {
+            if components::button(ui, ButtonKind::Destructive, "Reset virtual ECU", true).clicked()
+            {
                 self.controller.reset_ecu();
             }
         });
@@ -139,7 +140,11 @@ impl DiagnosticsPanel {
                 ui.monospace(format!("Request: {}", hex(bytes)));
             }
             Err(message) => {
-                components::status(ui, StatusKind::Warning, &format!("Invalid input: {message}"));
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    &format!("Invalid input: {message}"),
+                );
             }
         }
         if components::button(ui, ButtonKind::Primary, "Send Request", bytes.is_ok()).clicked() {
