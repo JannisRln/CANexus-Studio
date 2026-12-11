@@ -78,11 +78,19 @@ fn stage_id() -> egui::Id {
 /// The last explicitly selected compatible source objects can also be added
 /// through a group's menu, without a pointer drag.
 pub(crate) fn stage(ui: &egui::Ui, targets: Vec<Target>) {
+    stage_payload(ui, DragPayload::Add(targets));
+}
+
+fn stage_payload(ui: &egui::Ui, payload: DragPayload) {
+    let count = match &payload {
+        DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => targets.len(),
+        DragPayload::Move { .. } => 0,
+    };
     ui.ctx().data_mut(|data| {
-        if targets.is_empty() || targets.len() > MAX_RULES {
-            data.remove::<Vec<Target>>(stage_id());
+        if count == 0 || count > MAX_RULES {
+            data.remove::<DragPayload>(stage_id());
         } else {
-            data.insert_temp(stage_id(), targets);
+            data.insert_temp(stage_id(), payload);
         }
     });
 }
@@ -176,10 +184,7 @@ impl SourceSelection {
                 self.indices.insert(index);
                 self.anchor = Some(index);
             }
-            stage(
-                ui,
-                self.indices.iter().filter_map(|row| target(*row)).collect(),
-            );
+            stage_payload(ui, self.payload(self.targets(&target)));
         }
         if response.drag_started() {
             let targets: Vec<Target> = if self.indices.contains(&index) {
@@ -187,18 +192,23 @@ impl SourceSelection {
             } else {
                 target(index).into_iter().collect()
             };
-            if let Some((generation, revision)) = self.explorer_scope {
-                if !targets.is_empty() && targets.len() <= MAX_RULES {
-                    stage(ui, targets.clone());
-                    response.dnd_set_drag_payload(DragPayload::Explorer {
-                        targets,
-                        generation,
-                        revision,
-                    });
-                }
-            } else {
-                source_payload(ui, response, targets);
+            if !targets.is_empty() && targets.len() <= MAX_RULES {
+                let payload = self.payload(targets);
+                stage_payload(ui, payload.clone());
+                response.dnd_set_drag_payload(payload);
             }
+        }
+    }
+
+    fn payload(&self, targets: Vec<Target>) -> DragPayload {
+        if let Some((generation, revision)) = self.explorer_scope {
+            DragPayload::Explorer {
+                targets,
+                generation,
+                revision,
+            }
+        } else {
+            DragPayload::Add(targets)
         }
     }
 }
@@ -223,6 +233,7 @@ pub(crate) fn show(
     state: &mut FilterUiState,
     groups: &mut FilterGroups,
     dbc: &[DbcSlot],
+    explorer_scope: (u64, u64),
 ) {
     let owner = egui::Id::unique(("trace-filter-groups", state.instance));
     let selection = &mut state.selection;
@@ -236,8 +247,7 @@ pub(crate) fn show(
     selection.selected.retain(|key| ordered.contains(key));
     let staged = ui
         .ctx()
-        .data(|data| data.get_temp::<Vec<Target>>(stage_id()))
-        .unwrap_or_default();
+        .data(|data| data.get_temp::<DragPayload>(stage_id()));
     let mut actions = Vec::new();
     let starter = groups.is_starter();
     let title = if starter {
@@ -303,8 +313,10 @@ pub(crate) fn show(
                                                 actions.push(Action::RemoveGroup(key));
                                                 ui.close();
                                             }
-                                            if ui.add_enabled(!staged.is_empty(), egui::Button::new("Add selected source objects")).clicked() {
-                                                actions.push(Action::Drop(key, DragPayload::Add(staged.clone())));
+                                            if ui.add_enabled(staged.is_some(), egui::Button::new("Add selected source objects")).clicked() {
+                                                if let Some(payload) = &staged {
+                                                    actions.push(Action::Drop(key, payload.clone()));
+                                                }
                                                 ui.close();
                                             }
                                             if ui.add_enabled(!selection.selected.is_empty(), egui::Button::new("Move selected rules here")).clicked() {
@@ -379,9 +391,21 @@ pub(crate) fn show(
                 groups.remove_rules(&keys);
                 Ok(())
             }
-            Action::Drop(destination, DragPayload::Add(targets))
-            | Action::Drop(destination, DragPayload::Explorer { targets, .. }) => {
+            Action::Drop(destination, DragPayload::Add(targets)) => {
                 groups.add_targets(destination, &targets)
+            }
+            Action::Drop(
+                destination,
+                DragPayload::Explorer {
+                    targets,
+                    generation,
+                    revision,
+                },
+            ) if (generation, revision) == explorer_scope => {
+                groups.add_targets(destination, &targets)
+            }
+            Action::Drop(_, DragPayload::Explorer { .. }) => {
+                Err("Selection is stale; select the source objects again")
             }
             Action::Drop(
                 destination,

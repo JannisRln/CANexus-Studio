@@ -1477,6 +1477,11 @@ impl SignalWorkspace {
         self.resolve_pending_bindings();
     }
 
+    /// Current project and catalog fence for receivers of Explorer selections.
+    pub(crate) fn selection_scope(&self) -> (u64, u64) {
+        (self.project_generation, self.revision)
+    }
+
     /// Draws the Plot panel.
     pub fn show_plot(&mut self, ui: &mut egui::Ui) {
         self.show_pending_bindings(ui);

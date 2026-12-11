@@ -557,6 +557,7 @@ struct PresetUi<'a> {
     other_selected_preset: &'a mut String,
     /// DBC slots in priority order, for the Name column (looked up per visible row).
     dbc: &'a [dbc_library::DbcSlot],
+    explorer_scope: (u64, u64),
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -594,6 +595,7 @@ impl DockContent<Panel> for Panels<'_> {
                     message: self.preset_message,
                     other_selected_preset,
                     dbc: self.signals.dbc_library().slots(),
+                    explorer_scope: self.signals.selection_scope(),
                 };
                 if *panel == Panel::ComparisonTrace {
                     ui.scope_builder(
@@ -677,6 +679,7 @@ impl DockContent<Panel> for Panels<'_> {
                         message: self.preset_message,
                         other_selected_preset: &mut self.primary.selected_preset,
                         dbc: self.signals.dbc_library().slots(),
+                        explorer_scope: self.signals.selection_scope(),
                     };
                     ui.push_id(*panel, |ui| {
                         Self::trace(
@@ -1462,7 +1465,13 @@ impl Panels<'_> {
                 });
             });
             let mut groups = trace.controls.get(mode).groups.clone();
-            trace_filter_ui::show(ui, &mut trace.filter_ui, &mut groups, dbc);
+            trace_filter_ui::show(
+                ui,
+                &mut trace.filter_ui,
+                &mut groups,
+                dbc,
+                preset_ui.explorer_scope,
+            );
             if groups != trace.controls.get(mode).groups {
                 trace.controls.set_groups(groups);
                 ui.ctx().request_repaint();
