@@ -3396,8 +3396,13 @@ impl App {
 
     fn restore_project_workspace(&mut self) {
         if self.project.save_recovery_required() {
-            if self.capture.is_some() || self.recording.is_active() || self.recording.is_offline_open() {
-                self.layout_message = Some("Stop measurement and close replay before reloading the saved project".into());
+            if self.capture.is_some()
+                || self.recording.is_active()
+                || self.recording.is_offline_open()
+            {
+                self.layout_message = Some(
+                    "Stop measurement and close replay before reloading the saved project".into(),
+                );
             } else {
                 self.layout_message = Some(match self.project.request_discard_reload() {
                     Ok(()) => "Reloading saved project after incomplete save…".into(),
@@ -3494,6 +3499,13 @@ impl App {
                     if let Some(message) = self.project.workspace_message() {
                         ds::status(ui, self.project.workspace_message_kind(), message);
                     }
+                    for file in self.project.workspace_file_results() {
+                        let description = match &file.result {
+                            Ok(action) => format!("{action:?}: {}", file.relative_path),
+                            Err(error) => format!("Failed: {}: {error}", file.relative_path),
+                        };
+                        ui.label(description);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ds::button(
                             ui,
@@ -3544,13 +3556,19 @@ impl App {
         let floating = !self.layout.floating.is_empty();
         let project_open = self.project.open_project().is_some();
         for (id, label) in [
-            (CommandId::SaveLayout, if project_open { "Save Project" } else { "Save layout" }),
-            (CommandId::RestoreLayout, if project_open { "Discard Project Changes" } else { "Restore layout" }),
+            (
+                CommandId::SaveLayout,
+                if project_open { "Save Project" } else { "Save layout" },
+            ),
+            (
+                CommandId::RestoreLayout,
+                if project_open { "Discard Project Changes" } else { "Restore layout" },
+            ),
             (CommandId::ResetPanels, "Reset panels"),
         ] {
             let unavailable = self.command_availability(id);
             let available = unavailable.is_none();
-            let button = if project_open && id == CommandId::SaveLayout {
+            let button = if project_open && matches!(id, CommandId::SaveLayout | CommandId::RestoreLayout) {
                 design_system::native_scope(ui, |ui| {
                     design_system::components::button(
                         ui,
@@ -3558,7 +3576,8 @@ impl App {
                         label,
                         available,
                     )
-                }).inner
+                })
+                .inner
             } else {
                 ui.add_enabled(available, egui::Button::new(label))
             };
@@ -3589,7 +3608,23 @@ impl App {
             ui.label(message);
         }
         if let Some(message) = self.project.workspace_message() {
-            design_system::components::status(ui, self.project.workspace_message_kind(), message);
+            let response = design_system::components::status(
+                ui,
+                self.project.workspace_message_kind(),
+                message,
+            );
+            let files = self.project.workspace_file_results();
+            if !files.is_empty() {
+                let details = files
+                    .iter()
+                    .map(|file| match &file.result {
+                        Ok(action) => format!("{action:?}: {}", file.relative_path),
+                        Err(error) => format!("Failed: {}: {error}", file.relative_path),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                response.on_hover_text(details);
+            }
         }
     }
 
@@ -4723,9 +4758,6 @@ impl eframe::App for App {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
             return;
-        }
-        if self.project.take_save_request() {
-            self.execute_command(CommandId::SaveLayout);
         }
         if !self.workspace_exit_pending
             && ui.ctx().input_mut(|input| {

@@ -19,9 +19,10 @@ use std::{
 
 use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    LoadedProject, ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch,
-    RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
-    DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
+    LoadedProject, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport, ResolvedResource,
+    ResourceChange, ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
+    WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE,
+    MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
     self,
@@ -224,7 +225,8 @@ pub struct ProjectUi {
     workspace_message: Option<String>,
     save_status: StatusKind,
     workspace_merge: Option<WorkspaceMerge>,
-    save_requested: bool,
+    retry_workspace: Option<Option<WorkspaceDefinition>>,
+    save_files: Vec<ProjectFileOutcome>,
     workspace_merge_pending: bool,
     save_recovery_required: bool,
     save_reload_required: bool,
@@ -284,7 +286,8 @@ impl ProjectUi {
             workspace_message: None,
             save_status: StatusKind::Neutral,
             workspace_merge: None,
-            save_requested: false,
+            retry_workspace: None,
+            save_files: Vec::new(),
             workspace_merge_pending: false,
             save_recovery_required: false,
             save_reload_required: false,
@@ -319,7 +322,6 @@ impl ProjectUi {
             || self.job.is_some()
             || self.workspace_save.is_some()
             || self.navigation_busy()
-            || self.save_requested
             || self.scripts.borrow().pending_reference_edit()
             || self.channels.is_busy()
             || self.scan_job.is_some()
@@ -436,6 +438,7 @@ impl ProjectUi {
         self.channel_message = None;
         self.workspace_message = None;
         self.save_status = StatusKind::Neutral;
+        self.save_files.clear();
         if self.script_draft.take().is_some() {
             self.scripts
                 .get_mut()
@@ -464,11 +467,6 @@ impl ProjectUi {
             None,
         ));
         Ok(())
-    }
-
-    /// Save intent from a widget; the shell captures the complete live workspace.
-    pub(crate) fn take_save_request(&mut self) -> bool {
-        std::mem::take(&mut self.save_requested)
     }
 
     /// Validates availability before dispatching the common save command.
@@ -516,7 +514,7 @@ impl ProjectUi {
         }
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
         let draft = ProjectSaveDraft {
-            workspace: model,
+            workspace: self.retry_workspace.clone().unwrap_or(model),
             channels: self.channel_draft_dirty().then(|| self.channel_draft.clone()),
             scripts: self.script_draft.clone(),
         };
@@ -531,6 +529,7 @@ impl ProjectUi {
         self.workspace_save = Some(receiver);
         self.workspace_message = Some("Saving project…".into());
         self.save_status = StatusKind::Info;
+        self.save_files.clear();
         Ok(())
     }
 
@@ -591,6 +590,11 @@ impl ProjectUi {
     /// The semantic status of the project save feedback.
     pub(crate) fn workspace_message_kind(&self) -> StatusKind {
         self.save_status
+    }
+
+    /// The latest save's actual file publication attempts.
+    pub(crate) fn workspace_file_results(&self) -> &[ProjectFileOutcome] {
+        &self.save_files
     }
 
     pub(crate) fn navigation(&self) -> Option<&Navigation> {
@@ -694,12 +698,14 @@ impl ProjectUi {
                     self.publish_saved_scripts(loaded);
                 }
                 self.publish_facts();
-                let published = report.files.iter().filter(|file| file.result.is_ok()).count();
+                self.save_files = report.files;
+                let published = self.save_files.iter().filter(|file| file.result.is_ok()).count();
                 let message = match report.pages {
                     Ok(outcome) => {
                         self.save_recovery_required = false;
                         self.save_reload_required = false;
                         self.save_status = StatusKind::Success;
+                        self.retry_workspace = None;
                         let saved = editor.workspace().cloned();
                         if let Some(project) = &mut self.open {
                             project.definition.workspace.clone_from(&saved);
@@ -724,6 +730,7 @@ impl ProjectUi {
                     Err(error) => {
                         self.save_recovery_required = true;
                         self.save_status = StatusKind::Warning;
+                        self.retry_workspace = Some(submitted.workspace);
                         format!(
                             "Project save incomplete ({published} file(s) published, manifest: {:?}): {error}. Retry the same page draft.",
                             report.manifest
@@ -854,7 +861,8 @@ impl ProjectUi {
             self.open = None;
             self.workspace_edit = None;
             self.script_draft = None;
-            self.save_requested = false;
+            self.retry_workspace = None;
+            self.save_files.clear();
             self.workspace_message = None;
             self.workspace_merge = None;
             self.workspace_merge_pending = false;
@@ -894,7 +902,8 @@ impl ProjectUi {
                     self.show_new_project(false);
                     self.workspace_edit = Some(editor);
                     self.script_draft = None;
-                    self.save_requested = false;
+                    self.retry_workspace = None;
+                    self.save_files.clear();
                     self.workspace_message = warning;
                     self.navigation = navigation;
                     self.workspace_merge = None;
@@ -1295,18 +1304,18 @@ impl ProjectUi {
         design_system::native_scope(ui, |ui| {
             let selected = self.channel_overview(ui);
             ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
-            self.measurement_channels(ui, selected.as_deref());
-            let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
-            if let Some(project) = &self.open {
-                egui::CollapsingHeader::new("Channel mappings")
-                    .id_salt("project-channel-map")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(mapping_enabled, |ui| {
-                            self.channels.ui(ui, project, devices);
+                self.measurement_channels(ui, selected.as_deref());
+                let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
+                if let Some(project) = &self.open {
+                    egui::CollapsingHeader::new("Channel mappings")
+                        .id_salt("project-channel-map")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(mapping_enabled, |ui| {
+                                self.channels.ui(ui, project, devices);
+                            });
                         });
-                    });
-            }
+                }
             });
         });
     }
@@ -1541,10 +1550,8 @@ impl ProjectUi {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal_wrapped(|ui| {
-                if ds::button(ui, ButtonKind::Primary, "Save Project", dirty && validation.is_ok())
-                    .clicked()
-                {
-                    self.save_requested = true;
+                if dirty {
+                    ds::status(ui, StatusKind::Info, "Use Save Project (Ctrl+S) to save all project changes.");
                 }
                 if ds::button(ui, ButtonKind::Secondary, "Discard channel changes", dirty)
                     .clicked()

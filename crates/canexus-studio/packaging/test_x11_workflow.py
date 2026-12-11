@@ -1550,6 +1550,13 @@ def verify_project_start(restart=False):
     find("Stop measurement and recording, and close replay before editing.", "label")
     assert not find("New logical channel", "entry").get_state_set().contains(
         Atspi.StateType.ENABLED), "measurement configuration remained editable during capture"
+    saved_manifest = manifest.read_bytes()
+    saved_page_bytes = page.read_bytes()
+    subprocess.run(["xdotool", "key", "ctrl+s"], check=True, timeout=5)
+    find("Project unchanged", "label")
+    find("Capturing", "label")
+    assert manifest.read_bytes() == saved_manifest
+    assert page.read_bytes() == saved_page_bytes
     click("Stop")
     find("Stopped", "label")
     poll(lambda nodes: True if any(
