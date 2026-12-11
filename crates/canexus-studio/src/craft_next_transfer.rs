@@ -34,9 +34,7 @@ pub(super) struct Transfer {
 fn tabs(node: &Node<Panel>, panel: Panel) -> Option<(&[Panel], usize)> {
     match node {
         Node::Tabs { panels, active } if panels.contains(&panel) => Some((panels, *active)),
-        Node::Split { first, second, .. } => {
-            tabs(first, panel).or_else(|| tabs(second, panel))
-        }
+        Node::Split { first, second, .. } => tabs(first, panel).or_else(|| tabs(second, panel)),
         _ => None,
     }
 }
@@ -246,9 +244,8 @@ pub(super) fn receive(
     };
     let owner = response.id.with("canexus-cross-area");
     let zone = DropZone::new(ui.layer_id(), response.rect);
-    let accepted = drag::zone_target::<PanelDrag, _>(ui, owner, zone, &target).or_else(|| {
-        drag::zone_target::<GroupDrag<Panel>, _>(ui, owner, zone, &target)
-    })?;
+    let accepted = drag::zone_target::<PanelDrag, _>(ui, owner, zone, &target)
+        .or_else(|| drag::zone_target::<GroupDrag<Panel>, _>(ui, owner, zone, &target))?;
     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
     Some(accepted.transfer)
 }
@@ -302,10 +299,13 @@ mod tests {
         .unwrap();
         assert_eq!(keys(&layout), original);
         assert_eq!(layout.floating.len(), 1);
-        assert_eq!(layout.root, Some(Node::Tabs {
-            panels: vec![Panel::Plot, Panel::Trace],
-            active: 1,
-        }));
+        assert_eq!(
+            layout.root,
+            Some(Node::Tabs {
+                panels: vec![Panel::Plot, Panel::Trace],
+                active: 1,
+            })
+        );
         assert!(layout.validate().is_ok());
     }
 
