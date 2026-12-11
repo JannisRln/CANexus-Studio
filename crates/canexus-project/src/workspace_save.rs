@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
-use crate::page_storage::PageStore;
+use crate::page_storage::{writer_lock, PageStore};
 
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
@@ -53,6 +53,62 @@ impl From<LoadError> for WorkspaceSaveError {
 impl From<io::Error> for WorkspaceSaveError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+/// Portable configuration submitted to the single project save operation.
+///
+/// Omitted manifest sections are retained. The workspace is a full snapshot:
+/// `None` means a project without pages, not an omitted participant.
+#[derive(Clone, Debug)]
+pub struct ProjectSaveDraft {
+    /// Complete portable workspace, including pending page renames.
+    pub workspace: Option<WorkspaceDefinition>,
+    /// Changed logical channel configuration, if submitted.
+    pub channels: Option<BTreeMap<String, ChannelDefinition>>,
+    /// Changed project-local Python source references, if submitted.
+    pub scripts: Option<Vec<String>>,
+}
+
+/// Dirty objects relative to the retained save baseline.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProjectDirtyState {
+    /// Added, removed or modified page identities, excluding local selection.
+    pub pages: Vec<String>,
+    /// Whether the ordered list of page identities changed.
+    pub page_order: bool,
+    /// Added, removed or modified logical channel identities.
+    pub channels: Vec<String>,
+    /// Whether the ordered Python reference list changed.
+    pub scripts: bool,
+}
+
+impl ProjectDirtyState {
+    /// Whether any submitted portable project object differs from its baseline.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        !self.pages.is_empty() || self.page_order || !self.channels.is_empty() || self.scripts
+    }
+}
+
+/// Publication results for the manifest and the independently stored pages.
+///
+/// A page failure does not roll back an already published manifest. Retain
+/// the editor and original submitted page draft for retry, including when a
+/// page failure reports that no files were published.
+#[derive(Debug)]
+pub struct ProjectSaveReport {
+    /// Outcome of the combined channel and script manifest edit.
+    pub manifest: WorkspaceSaveOutcome,
+    /// Outcome of the page publication, including conflicts or partial writes.
+    pub pages: Result<WorkspaceSaveOutcome, WorkspaceSaveError>,
+}
+
+impl ProjectSaveReport {
+    /// Whether every participant completed successfully.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.pages.is_ok()
     }
 }
 
@@ -108,15 +164,139 @@ impl WorkspaceEdit {
         self.workspace.as_ref()
     }
 
+    /// Returns the retained portable baseline for a new draft.
+    ///
+    /// Does not read the filesystem or include hardware mappings, runtime
+    /// authorization, monitor positions or other user-local preferences.
+    pub fn saved_draft(&self) -> Result<ProjectSaveDraft, LoadError> {
+        let (definition, _) = parse_definition(&self.original)?;
+        Ok(ProjectSaveDraft {
+            workspace: self.workspace.clone(),
+            channels: Some(definition.channels),
+            scripts: Some(
+                definition
+                    .resources
+                    .get(&crate::ResourceKind::Scripts)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        })
+    }
+
+    /// Compares submitted objects with their retained baselines without I/O.
+    pub fn dirty_state(
+        &self,
+        draft: &ProjectSaveDraft,
+    ) -> Result<ProjectDirtyState, LoadError> {
+        use std::collections::BTreeSet;
+
+        let baseline = self.saved_draft()?;
+        let normalized_pages = |workspace: Option<&WorkspaceDefinition>| {
+            workspace
+                .into_iter()
+                .flat_map(WorkspaceDefinition::pages)
+                .map(|page| {
+                    let mut page = page.clone();
+                    crate::workspace::clear_tab_selection(&mut page);
+                    (page.id.clone(), page)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let page_order = |workspace: Option<&WorkspaceDefinition>| {
+            workspace
+                .into_iter()
+                .flat_map(WorkspaceDefinition::pages)
+                .map(|page| page.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let old_pages = normalized_pages(baseline.workspace.as_ref());
+        let new_pages = normalized_pages(draft.workspace.as_ref());
+        let pages = old_pages
+            .keys()
+            .chain(new_pages.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|id| old_pages.get(*id) != new_pages.get(*id))
+            .cloned()
+            .collect();
+        let channels = match (&baseline.channels, &draft.channels) {
+            (Some(old), Some(new)) => old
+                .keys()
+                .chain(new.keys())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|id| old.get(*id) != new.get(*id))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(ProjectDirtyState {
+            pages,
+            page_order: page_order(baseline.workspace.as_ref())
+                != page_order(draft.workspace.as_ref()),
+            channels,
+            scripts: draft
+                .scripts
+                .as_ref()
+                .is_some_and(|scripts| baseline.scripts.as_ref() != Some(scripts)),
+        })
+    }
+
+    /// Validates and saves the submitted portable configuration on one worker.
+    ///
+    /// All submitted sections and the page graph are preflighted before any
+    /// publication. The shared writer lock excludes cooperating project saves.
+    /// The manifest is published at most once, followed by the page files.
+    /// Filesystem operations are not a multi-file atomic transaction. An outer
+    /// error means no participant was published; a page error in the report
+    /// may follow successful manifest or page publication. Retain this editor
+    /// on every result, never replace it with a stale clone. External writers
+    /// that ignore the lock can still race publication.
+    pub fn save_project(
+        &mut self,
+        draft: &ProjectSaveDraft,
+    ) -> Result<ProjectSaveReport, WorkspaceSaveError> {
+        let _lock = writer_lock(&self.path)?;
+        if read_project_text(&self.path)? != self.original {
+            return Err(WorkspaceSaveError::Conflict);
+        }
+        let dirty = self.dirty_state(draft)?;
+        let mut edited = self.original.clone();
+        if let Some(channels) = draft.channels.as_ref().filter(|_| !dirty.channels.is_empty()) {
+            edited = Self::prepare_channels(&edited, channels)?;
+        }
+        if let Some(scripts) = draft.scripts.as_ref().filter(|_| dirty.scripts) {
+            (edited, _) = self.prepare_scripts(&edited, scripts)?;
+        }
+        self.pages
+            .preflight_locked(&self.path, draft.workspace.as_ref())?;
+        let manifest = if edited == self.original {
+            WorkspaceSaveOutcome::Unchanged
+        } else {
+            self.persist_edit(edited)?;
+            WorkspaceSaveOutcome::Updated
+        };
+        let pages = self.save_workspace_locked(draft.workspace.as_ref());
+        Ok(ProjectSaveReport { manifest, pages })
+    }
+
     /// Saves independently discovered pages; never rewrites the manifest.
     pub fn save(
+        &mut self,
+        workspace: Option<&WorkspaceDefinition>,
+    ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
+        let _lock = writer_lock(&self.path)?;
+        self.save_workspace_locked(workspace)
+    }
+
+    fn save_workspace_locked(
         &mut self,
         workspace: Option<&WorkspaceDefinition>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         if read_project_text(&self.path)? != self.original {
             return Err(WorkspaceSaveError::Conflict);
         }
-        let outcome = self.pages.save(&self.path, workspace)?;
+        let outcome = self.pages.save_locked(&self.path, workspace)?;
         self.workspace = self.pages.model()?;
         if let (Some(saved), Some(draft)) = (&mut self.workspace, workspace) {
             let (mut active, mut pages) = saved.clone().into_parts();
@@ -162,10 +342,23 @@ impl WorkspaceEdit {
         &mut self,
         channels: &BTreeMap<String, ChannelDefinition>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
+        let _lock = writer_lock(&self.path)?;
         if read_project_text(&self.path)? != self.original {
             return Err(WorkspaceSaveError::Conflict);
         }
-        let (current, diagnostics) = parse_definition(&self.original)?;
+        let edited = Self::prepare_channels(&self.original, channels)?;
+        if edited == self.original {
+            return Ok(WorkspaceSaveOutcome::Unchanged);
+        }
+        self.persist_edit(edited)?;
+        Ok(WorkspaceSaveOutcome::Updated)
+    }
+
+    fn prepare_channels(
+        original: &str,
+        channels: &BTreeMap<String, ChannelDefinition>,
+    ) -> Result<String, WorkspaceSaveError> {
+        let (current, diagnostics) = parse_definition(original)?;
         if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| {
             diagnostic.key_path == "channels" || diagnostic.key_path.starts_with("channels.")
         }) {
@@ -174,11 +367,11 @@ impl WorkspaceEdit {
             )));
         }
         if &current.channels == channels {
-            return Ok(WorkspaceSaveOutcome::Unchanged);
+            return Ok(original.to_owned());
         }
 
         validate_channel_definitions(channels).map_err(WorkspaceSaveError::Edit)?;
-        let edited = edit_channels(&self.original, &current.channels, channels)?;
+        let edited = edit_channels(original, &current.channels, channels)?;
         if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
             return Err(LoadError::TooLarge {
                 limit: MAX_PROJECT_FILE_BYTES,
@@ -192,14 +385,13 @@ impl WorkspaceEdit {
             return Err(WorkspaceSaveError::Edit(diagnostic.to_string()));
         }
         if &definition.channels != channels
-            || without_section(&self.original, "channels")? != without_section(&edited, "channels")?
+            || without_section(original, "channels")? != without_section(&edited, "channels")?
         {
             return Err(WorkspaceSaveError::Edit(
                 "channel round-trip failed or unrelated project data would change".into(),
             ));
         }
-        self.persist_edit(edited)?;
-        Ok(WorkspaceSaveOutcome::Updated)
+        Ok(edited)
     }
 
     /// Replaces only the portable Python source reference list. Retained
@@ -210,12 +402,26 @@ impl WorkspaceEdit {
         &mut self,
         scripts: &[String],
     ) -> Result<(WorkspaceSaveOutcome, LoadedProject), WorkspaceSaveError> {
-        use crate::{ProjectInstance, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
-
+        let _lock = writer_lock(&self.path)?;
         if read_project_text(&self.path)? != self.original {
             return Err(WorkspaceSaveError::Conflict);
         }
-        let (current, diagnostics) = parse_definition(&self.original)?;
+        let (edited, loaded) = self.prepare_scripts(&self.original, scripts)?;
+        if edited == self.original {
+            return Ok((WorkspaceSaveOutcome::Unchanged, loaded));
+        }
+        self.persist_edit(edited)?;
+        Ok((WorkspaceSaveOutcome::Updated, loaded))
+    }
+
+    fn prepare_scripts(
+        &self,
+        original: &str,
+        scripts: &[String],
+    ) -> Result<(String, LoadedProject), WorkspaceSaveError> {
+        use crate::{ProjectInstance, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
+
+        let (current, diagnostics) = parse_definition(original)?;
         let is_script = |diagnostic: &crate::Diagnostic| {
             diagnostic.key_path == "resources"
                 || diagnostic.key_path == "resources.scripts"
@@ -232,8 +438,8 @@ impl WorkspaceEdit {
             .get(&ResourceKind::Scripts)
             .map_or(&[][..], Vec::as_slice);
         if previous == scripts {
-            let loaded = load_str_with_pages(&self.path, &self.original, self.workspace.clone())?;
-            return Ok((WorkspaceSaveOutcome::Unchanged, loaded));
+            let loaded = load_str_with_pages(&self.path, original, self.workspace.clone())?;
+            return Ok((original.to_owned(), loaded));
         }
         if scripts.len() > MAX_RESOURCES_PER_KIND {
             return Err(WorkspaceSaveError::Edit(
@@ -263,7 +469,7 @@ impl WorkspaceEdit {
             }
             input.open()?;
         }
-        let edited = edit_scripts(&self.original, scripts)?;
+        let edited = edit_scripts(original, scripts)?;
         if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
             return Err(LoadError::TooLarge {
                 limit: MAX_PROJECT_FILE_BYTES,
@@ -277,14 +483,13 @@ impl WorkspaceEdit {
             .get(&ResourceKind::Scripts)
             .map_or(&[][..], Vec::as_slice)
             != scripts
-            || without_scripts(&self.original)? != without_scripts(&edited)?
+            || without_scripts(original)? != without_scripts(&edited)?
         {
             return Err(WorkspaceSaveError::Edit(
                 "script round-trip failed or unrelated project data would change".into(),
             ));
         }
-        self.persist_edit(edited)?;
-        Ok((WorkspaceSaveOutcome::Updated, loaded))
+        Ok((edited, loaded))
     }
 
     fn persist_edit(&mut self, edited: String) -> Result<(), WorkspaceSaveError> {
