@@ -13,7 +13,11 @@ The [GUI migration plan](GUI-MIGRATION.md) lists the egui/Craft proof gates, bra
 3. Pick a Ready task with satisfied dependencies, considering independent parallel tasks. Check active task ownership and branches in STATUS.md; mark In Progress before work.
 4. Implement a small verifiable increment, add tests, run available checks.
 5. Commit changes on a task branch or main, as appropriate. Update STATUS.md and BACKLOG.md when integrating into main; avoid concurrent conflicting edits to shared status files.
-6. Report commit SHA, changed files, checks actually run, known failures and next task.
+6. Integrate eligible PRs under the standing authorization below, verify main and reconcile project state. Report commit SHA, changed files, checks actually run, known failures and next task. For open-ended assignments, continue with the next Ready task without routine confirmation.
+
+## Autonomous integration
+
+The owner delegates integration of authorized work to the Integrator and implementation agents acting in that role (see [AGENTS.md](../../AGENTS.md)). A PR is an intermediate checkpoint, not the normal endpoint. Merge completed, non-draft, dependency-ready PRs within authorized scope without additional routine owner confirmation once required reviews/approvals, branch protection, exact-revision CI and applicable acceptance gates are satisfied. Respect ownership and explicit holds; do not merge other agents' unfinished work. Recheck the merge candidate, confirm the merge result, verify main and reconcile task state. Do not waive CI or other gates; product/architecture changes outside delegated authority, security/safety policy changes and destructive operations still require explicit approval. When CI or dependencies are pending, continue independent authorized work where possible.
 
 ## Task lifecycle
 
