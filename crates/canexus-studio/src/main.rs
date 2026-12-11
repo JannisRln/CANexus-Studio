@@ -2465,12 +2465,12 @@ fn inspector(
     let (relative_ns, exact) = view.relative_ns(&event.timestamp);
     ui.strong("Frame");
     ds::property_grid(ui, "frame-properties", |ui| {
-        ui.label("Sequence");
-        ui.monospace(event.id.sequence.to_string());
-        ui.end_row();
-        ui.label("Time");
+        // Keep the observation and its time together in one native label,
+        // including for assistive technology following Trace selection.
+        ui.label("Observation");
         ui.monospace(format!(
-            "{}{} ms",
+            "Sequence {} · {}{} ms",
+            event.id.sequence,
             if exact { "" } else { "~" },
             relative_ns / 1_000_000
         ));
@@ -2491,11 +2491,12 @@ fn inspector(
             "Standard identifier"
         });
         ui.end_row();
-        ui.label("DLC");
-        ui.monospace(event.value.dlc().to_string());
-        ui.end_row();
-        ui.label("Payload length");
-        ui.monospace(format!("{} bytes", event.value.data_len()));
+        ui.label("Length");
+        ui.monospace(format!(
+            "DLC {} · {} payload bytes",
+            event.value.dlc(),
+            event.value.data_len()
+        ));
         ui.end_row();
     });
     ui.strong("Payload");
@@ -6640,7 +6641,10 @@ mod tests {
         });
         assert!(!app.inspector_states.contains_key(&original));
         assert!(app.layout.contains(&copy));
-        app.inspector_states.entry(copy).or_default().select_source(Some(source));
+        app.inspector_states
+            .entry(copy)
+            .or_default()
+            .select_source(Some(source));
         app.install_workspace_page(app.layout.clone(), app.current_workspace_views(), false);
         assert!(app.inspector_states.is_empty());
     }
