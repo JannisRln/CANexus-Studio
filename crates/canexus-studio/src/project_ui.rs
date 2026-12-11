@@ -30,7 +30,7 @@ use canexus_project::load;
 
 use crate::channel_map_ui::ChannelMapUi;
 use crate::project_navigation::{self, Navigation};
-use crate::project_start::{self, FolderPicker, PathInput, RecentProject, RecentProjects};
+use crate::project_start::{self, FolderPicker, PathInput, RecentEdit, RecentProject, RecentProjects};
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
@@ -707,7 +707,11 @@ impl ProjectUi {
     /// Starts opening `path` unless a load is already running.
     pub fn request_open(&mut self, path: &str) {
         let path = path.trim();
-        if self.workspace_busy() || self.channel_draft_dirty() || path.is_empty() {
+        if self.workspace_busy()
+            || self.channel_draft_dirty()
+            || self.recent.is_editing()
+            || path.is_empty()
+        {
             return;
         }
         self.error = None;
@@ -726,6 +730,7 @@ impl ProjectUi {
         if self.workspace_busy()
             || self.channel_draft_dirty()
             || self.navigation_busy()
+            || self.recent.is_editing()
             || directory.is_empty()
         {
             return;
@@ -752,7 +757,11 @@ impl ProjectUi {
     /// Explicitly reloads the currently opened project, not the text field.
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
-        if self.workspace_busy() || self.channel_draft_dirty() || self.navigation_busy() {
+        if self.workspace_busy()
+            || self.channel_draft_dirty()
+            || self.navigation_busy()
+            || self.recent.is_editing()
+        {
             return;
         }
         if let Some(project) = &self.open {
@@ -903,23 +912,30 @@ impl ProjectUi {
 
     /// Project-first start screen. Opening a project never starts measurement.
     pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(48.0);
-        ui.horizontal(|ui| {
-            let width = ui.available_width().min(760.0);
-            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                ui.label(egui::RichText::new("CANexus Studio").size(30.0).strong());
-                ui.label(egui::RichText::new("Measure. Analyze. Automate.").weak());
-                ui.add_space(24.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width((width - 24.0).max(0.0));
-                    self.selection_controls(ui, !self.workspace_busy() && !self.navigation_busy());
+        egui::ScrollArea::vertical()
+            .id_salt("project-welcome")
+            .show(ui, |ui| {
+                ui.add_space((ui.available_height() * 0.06).clamp(8.0, 48.0));
+                ui.horizontal(|ui| {
+                    let width = ui.available_width().min(760.0);
+                    ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.heading("CANexus Studio");
+                        ui.small(format!("Version {}", crate::build_identity::VERSION));
+                        ui.add_space(16.0);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_min_width((width - 24.0).max(0.0));
+                            self.selection_controls(
+                                ui,
+                                !self.workspace_busy() && !self.navigation_busy(),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        self.status(ui, 0);
+                    });
                 });
-                ui.add_space(8.0);
-                self.status(ui, 0);
             });
-        });
     }
 
     fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
@@ -928,6 +944,8 @@ impl ProjectUi {
         let mut reload = false;
         let mut close = false;
         let mut recent = None;
+        let mut recent_edit = None;
+        let can_change_project = can_change_project && !self.recent.is_editing();
         ui.add_enabled_ui(can_change_project, |ui| {
             ui.horizontal(|ui| {
                 if ui
@@ -1046,10 +1064,42 @@ impl ProjectUi {
                                 continue;
                             }
                             matches += 1;
-                            if ui.button(&entry.name).on_hover_text(&shown).clicked() {
-                                recent = Some(entry.path.clone());
-                            }
-                            ui.small(shown);
+                            ui.push_id(&entry.path, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button(&entry.name).on_hover_text(&shown).clicked() {
+                                        recent = Some(entry.path.clone());
+                                    }
+                                    if entry.unavailable {
+                                        ui.label("Unavailable (retry to open)");
+                                    }
+                                    let pin_label = if entry.pinned { "Unpin" } else { "Pin" };
+                                    if ui
+                                        .add_enabled(
+                                            !self.recent.is_loading(),
+                                            egui::Button::new(pin_label),
+                                        )
+                                        .on_hover_text("Keep frequently used projects at the top")
+                                        .clicked()
+                                    {
+                                        recent_edit = Some((
+                                            entry.path.clone(),
+                                            RecentEdit::Pin(!entry.pinned),
+                                        ));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.recent.is_loading(),
+                                            egui::Button::new("Remove from recent"),
+                                        )
+                                        .on_hover_text("Remove only the history entry")
+                                        .clicked()
+                                    {
+                                        recent_edit =
+                                            Some((entry.path.clone(), RecentEdit::Remove));
+                                    }
+                                });
+                                ui.small(shown);
+                            });
                             ui.add_space(6.0);
                             ui.separator();
                         }
@@ -1071,7 +1121,9 @@ impl ProjectUi {
         if !can_change_project || !ui.is_enabled() {
             return;
         }
-        if close {
+        if let Some((path, edit)) = recent_edit {
+            self.recent.edit(path, edit);
+        } else if close {
             self.request_close();
         } else if reload {
             self.request_reload();

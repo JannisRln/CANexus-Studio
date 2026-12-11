@@ -143,6 +143,10 @@ pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, S
 pub(crate) struct RecentProject {
     pub(crate) name: String,
     pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) pinned: bool,
+    #[serde(skip)]
+    pub(crate) unavailable: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,13 +182,90 @@ fn read_recent(path: &Path) -> io::Result<Vec<RecentProject>> {
     {
         return Err(invalid("Unsupported recent project data"));
     }
-    Ok(record.projects)
+    let mut entries = record.projects;
+    for entry in &mut entries {
+        entry.unavailable = !Path::new(&entry.path).is_file();
+    }
+    entries.sort_by_key(|entry| !entry.pinned);
+    Ok(entries)
 }
 
-fn promote(entries: &mut Vec<RecentProject>, entry: RecentProject) {
+fn promote(entries: &mut Vec<RecentProject>, mut entry: RecentProject) {
+    entry.pinned = entries
+        .iter()
+        .any(|old| old.path == entry.path && old.pinned);
     entries.retain(|old| old.path != entry.path);
     entries.insert(0, entry);
+    entries.sort_by_key(|entry| !entry.pinned);
     entries.truncate(MAX_RECENT);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RecentEdit {
+    Pin(bool),
+    Remove,
+}
+
+fn edit_recent(entries: &mut Vec<RecentProject>, path: &str, edit: RecentEdit) {
+    match edit {
+        RecentEdit::Pin(pinned) => {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.path == path) {
+                entry.pinned = pinned;
+            }
+        }
+        RecentEdit::Remove => entries.retain(|entry| entry.path != path),
+    }
+    entries.sort_by_key(|entry| !entry.pinned);
+}
+
+fn write_recent(store: &Path, entries: &[RecentProject]) -> io::Result<()> {
+    let dir = store
+        .parent()
+        .ok_or_else(|| invalid("Missing recent store directory"))?;
+    let bytes = serde_json::to_vec(&RecentFile {
+        schema_version: 1,
+        projects: entries.to_vec(),
+    })
+    .map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_RECENT_BYTES {
+        return Err(invalid("Recent project state exceeds its size limit"));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(store).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn edit_recent_store(
+    store: &Path,
+    path: &str,
+    edit: RecentEdit,
+) -> io::Result<Vec<RecentProject>> {
+    let mut entries = read_recent(store)?;
+    let dir = store
+        .parent()
+        .ok_or_else(|| invalid("Missing recent store directory"))?;
+    let metadata = fs::symlink_metadata(dir)?;
+    if linked(&metadata) || !metadata.is_dir() {
+        return Err(invalid("Invalid local state directory"));
+    }
+    let local_dir = fs::canonicalize(dir)?;
+    for entry in &entries {
+        if let Some(root) = Path::new(&entry.path).parent() {
+            if local_dir.starts_with(root)
+                || fs::canonicalize(root).is_ok_and(|root| local_dir.starts_with(root))
+            {
+                return Err(invalid("Recent project state must be outside the project"));
+            }
+        }
+    }
+    let before = entries.clone();
+    edit_recent(&mut entries, path, edit);
+    if before != entries {
+        write_recent(store, &entries)?;
+    }
+    Ok(entries)
 }
 
 fn recent_entry(file: &Path, name: &str) -> Result<RecentProject, String> {
@@ -195,6 +276,8 @@ fn recent_entry(file: &Path, name: &str) -> Result<RecentProject, String> {
     Ok(RecentProject {
         name: name.into(),
         path: path.into(),
+        pinned: false,
+        unavailable: false,
     })
 }
 
@@ -235,18 +318,7 @@ pub(crate) fn remember(
         if fs::canonicalize(dir)?.starts_with(&project_root) {
             return Err(invalid("Recent project state must be outside the project"));
         }
-        let bytes = serde_json::to_vec(&RecentFile {
-            schema_version: 1,
-            projects: entries.clone(),
-        })
-        .map_err(io::Error::other)?;
-        if bytes.len() as u64 > MAX_RECENT_BYTES {
-            return Err(invalid("Recent project state exceeds its size limit"));
-        }
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        temp.write_all(&bytes)?;
-        temp.as_file().sync_all()?;
-        temp.persist(store).map_err(|error| error.error)?;
+        write_recent(store, &entries)?;
         Ok(entries)
     };
     save().map_err(|error| format!("Recent projects unavailable: {error}"))
@@ -257,6 +329,7 @@ pub(crate) struct RecentProjects {
     pub(crate) entries: Vec<RecentProject>,
     pub(crate) warning: Option<String>,
     job: Option<mpsc::Receiver<io::Result<Vec<RecentProject>>>>,
+    editing: bool,
 }
 
 impl RecentProjects {
@@ -266,6 +339,7 @@ impl RecentProjects {
             entries: Vec::new(),
             warning: None,
             job: None,
+            editing: false,
         };
         if let Some(path) = recent.store.clone() {
             let (sender, receiver) = mpsc::sync_channel(1);
@@ -285,12 +359,42 @@ impl RecentProjects {
         self.job.is_some()
     }
 
+    pub(crate) fn is_editing(&self) -> bool {
+        self.editing
+    }
+
+    /// Updates user-local history on a worker; never edits a project file.
+    pub(crate) fn edit(&mut self, path: String, edit: RecentEdit) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            edit_recent(&mut self.entries, &path, edit);
+            return;
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match thread::Builder::new()
+            .name("recent-projects-edit".into())
+            .spawn(move || {
+                let _ = sender.send(edit_recent_store(&store, &path, edit));
+            }) {
+            Ok(_) => {
+                self.job = Some(receiver);
+                self.editing = true;
+            }
+            Err(error) => self.warning = Some(error.to_string()),
+        }
+    }
+
     pub(crate) fn poll(&mut self) {
         let Some(job) = &self.job else {
             return;
         };
         match job.try_recv() {
-            Ok(Ok(entries)) => self.entries = entries,
+            Ok(Ok(entries)) => {
+                self.entries = entries;
+                self.warning = None;
+            }
             Ok(Err(error)) => self.warning = Some(error.to_string()),
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -298,6 +402,7 @@ impl RecentProjects {
             }
         }
         self.job = None;
+        self.editing = false;
     }
 
     pub(crate) fn opened(
@@ -308,6 +413,7 @@ impl RecentProjects {
     ) {
         // The successful open contains a newer snapshot than the startup read.
         self.job = None;
+        self.editing = false;
         match result {
             Ok(entries) if self.store.is_some() => {
                 self.entries = entries;
@@ -563,6 +669,51 @@ mod tests {
         fs::write(&store, "bad").unwrap();
         assert!(remember(Some(&store), &manifest, "ECU").is_err());
         assert_eq!(fs::read_to_string(&store).unwrap(), "bad");
+    }
+
+    #[test]
+    fn pinned_history_survives_reopen_and_removal_does_not_delete_projects() {
+        let root = tempfile::tempdir().unwrap();
+        let first = create_manifest(&root.path().join("first"), "First").unwrap();
+        let second = create_manifest(&root.path().join("second"), "Second").unwrap();
+        let store = root.path().join("state/recent.json");
+        remember(Some(&store), &first, "First").unwrap();
+        remember(Some(&store), &second, "Second").unwrap();
+        let first_path = first.to_str().unwrap();
+        let entries = edit_recent_store(&store, first_path, RecentEdit::Pin(true)).unwrap();
+        assert_eq!(entries[0].path, first_path);
+        assert!(entries[0].pinned);
+        remember(Some(&store), &second, "Second").unwrap();
+        let entries = remember(Some(&store), &first, "Renamed").unwrap();
+        assert!(entries[0].pinned);
+        assert_eq!(entries[0].name, "Renamed");
+        let before = fs::read(&first).unwrap();
+        let entries = edit_recent_store(&store, first_path, RecentEdit::Remove).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(fs::read(&first).unwrap(), before);
+        fs::remove_file(&second).unwrap();
+        assert!(read_recent(&store).unwrap()[0].unavailable);
+    }
+
+    #[test]
+    fn pinned_history_retains_entries_under_capacity_pressure() {
+        let root = tempfile::tempdir().unwrap();
+        let pinned = root.path().join("pinned.toml");
+        let mut entries = vec![recent_entry(&pinned, "Pinned").unwrap()];
+        edit_recent(&mut entries, pinned.to_str().unwrap(), RecentEdit::Pin(true));
+        for index in 0..MAX_RECENT + 2 {
+            let path = root.path().join(format!("{index}.toml"));
+            promote(&mut entries, recent_entry(&path, "Recent").unwrap());
+        }
+        assert_eq!(entries.len(), MAX_RECENT);
+        assert!(entries[0].pinned);
+        assert_eq!(entries[0].path, pinned.to_str().unwrap());
+        edit_recent(
+            &mut entries,
+            pinned.to_str().unwrap(),
+            RecentEdit::Pin(false),
+        );
+        assert!(entries.iter().all(|entry| !entry.pinned));
     }
 
     #[test]
