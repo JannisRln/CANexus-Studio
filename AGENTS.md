@@ -1,35 +1,146 @@
-# AI contributor notes
+# AGENTS.md — CANexus-Studio
 
-This repository uses Markdown specifications under `docs/requirements/` as the sole source of truth for product requirements. Do not create GitHub Issues for requirements.
+Repository-wide instructions for human and AI contributors. Apply these rules to all work in this repository; read any more specific instructions in the directories you change.
 
-## Rules
+## 1. Mission and authority
 
-- Read `docs/requirements/README.md` and relevant domain files before designing or implementing changes.
-- Keep requirement IDs stable; document changed/superseded behavior.
-- For desktop UI work, read the root [DESIGN.md](DESIGN.md) and [Stitch V2 design tokens](docs/design/design-tokens.json) before changing visuals. Use them as the common candidate visual baseline; accepted requirements and ADRs override illustrative content. Reuse shared Rust/Craft components and coordinate design-token or component changes with the design-system owner. Read the actual media paths in [the reference index](docs/design/README.md). Native theme values are projected from the embedded V2 JSON through `design_system.rs`; use logical points, not OS-scaled pixels. HTML is illustrative only; proposed signal corrections remain proposals. Record deviations and evidence in [the V2 integration register](docs/development/DEV-025-design-reference-v2.md). Prefer the staged Craft component families and `design_system::craft_next` theme bridge for new Craft-hosted UI. Do not introduce parallel theme values or mount Craft-next components without its installed runtime; retain the legacy docking bridge until DEV-024 native parity. The existing legacy docking host temporarily uses `design_system::legacy_host` to preserve its qualified pre-V2 geometry; the V2 showcase and new Craft host use the canonical V2 APIs. Do not extend the compatibility palette or re-enable a global V2 style in the old host before native parity. Native qualification remains pending.
-- Separate **confirmed decisions** from **proposals**. Do not silently mark Proposed requirements as Accepted.
-- All code-generated Doxygen comments must be **in English**.
-- Application: headless Rust Core and Windows/Linux desktop. egui and eframe are the target with Craft UI as the preferred component and docking candidate. Follow [ADR-012](docs/requirements/26-adr-012-egui-craft-ui.md) and its evidence gates. The owner directed removal of Slint/pbSlintDock from the active repository; preserve its comparison baseline in Git history only. The egui/Craft production desktop package is `canexus-studio` in `crates/canexus-studio`, a member of the root workspace. Its independent docking/showcase examples are Cargo example targets inside that crate.
-- ECU projects must not be reorganized or populated with CANexus runtime files. Only the root `canexus.toml` is mandatory; optional shared configuration is modular per [ADR-014](docs/requirements/29-adr-014-modular-project-storage.md). Pages are discovered without include lists.
-- Resolve project resources relative to that project's configuration file; do not require simultaneous worktree management.
-- Keep UI responsive and data acquisition independent of display refresh.
-- Do not implement a CAN-only generic event model: the architecture must allow future Ethernet and other transport plugins, while preserving efficient typed CAN hot paths.
-- Trace must support chronological/fixed modes, column sorting/filtering, and independent per-view state.
-- The unified Signal Explorer supports module-specific details; native plugins and scripts are distinct extension mechanisms.
-- Prefer verifiable acceptance criteria and explicit failure handling.
+CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD analysis, measurement, diagnostics, calibration and automation. Optimize for correctness, predictable performance, maintainability, safety and verifiable requirements coverage, not the number of completed tasks.
 
-- v0.7 Accepted decisions live in `docs/requirements/17-decisions-v0.7.md`; the canonical domain files are 12–16.
-- Python tests live in user-referenced Python files, editable through external editors, and run through GUI/CLI using isolated per-script-session worker processes.
-- Third-party dockable panels and a fully configurable command dispatcher are product goals. Keep GUI toolkit types out of public extension contracts and prove lifecycle and versioning before stabilizing the SDK.
-- Do not claim generic flashing recovery, unrestricted vendor diagnostics support, or cross-device precise synchronization without evidence.
+- GitHub and the current checkout are the durable source of truth for code, decisions, ownership and evidence. Chat history is not authoritative.
+- Follow explicit owner decisions and accepted requirements/ADRs. Preserve their status and precedence; report contradictions rather than silently resolving product or architecture conflicts.
+- [Requirements](docs/requirements/README.md) are the sole source of truth for product requirements. Preserve stable REQ IDs, document supersessions and never promote Proposed requirements without approval.
+- [Backlog](docs/development/BACKLOG.md), [Status](docs/development/STATUS.md) and [Decision log](docs/development/DECISIONS.md) govern task state, evidence and implementation decisions. Do not use GitHub Issues to track requirements or implementation tasks.
+- Design references, examples and prototypes do not override accepted behavior or prove native qualification.
+- Implement and verify requested changes using available tools; do not substitute a plan for feasible implementation. Make reversible technical decisions within scope. Obtain owner approval for unresolved product scope, fundamental architecture, security or safety changes.
 
-## Chat-only implementation workflow (mandatory)
+## 2. Autonomous execution, orchestration and integration
 
-- Before any implementation, read docs/development/README.md, STATUS.md, BACKLOG.md, DECISIONS.md and relevant requirements; inspect the current main commit and code.
-- The repository is the only durable progress record across chats; never rely on previous chat memory as the implementation source of truth.
-- Choose a Ready task with satisfied dependencies; independent tasks may run in parallel. Check active branches, open PRs and task ownership before starting to avoid duplicate work.
-- Use task branches and pull requests for substantial, risky or parallel changes; direct pushes to main are allowed for small isolated changes. Do not use GitHub Issues for task tracking.
-- Mark tasks Done only after integration into main and recorded verification. Coordinate STATUS.md and BACKLOG.md updates to avoid overwriting parallel work; never force-push main.
-- Every delivery must report commit SHA, actual tests/CI results, failures, remaining tasks and next action. Do not claim CI passed unless a run confirms it.
-- Add tests and maintain Windows/Linux CI; Rust checks become active after Cargo.toml exists.
-- CAN Signal Generator and XCP-driven generation are not part of v1; retain extension points only.
+**Default operating mode: autonomous, implementation-first and outcome-driven.** Do not wait for routine instructions or stop after analysis, a plan, a first commit, a PR creation or a fixable failure. Within the authorized mission and available execution budget, continue until the acceptance criteria are met or no safe independent work remains.
+
+### Roles and responsibilities
+
+- **Lead Architect / Orchestrator:** Maintain the dependency-aware work queue; prioritize regressions, integration blockers and accepted high-priority requirements. Assign disjoint scopes, agree shared contracts, coordinate handoffs and resolve technical decisions within delegated authority. Use available subagents when beneficial and permitted by the runtime; respect its concurrency, nesting and resource limits.
+- **Integrator:** Own integration order and shared main health. Inspect open PRs, dependencies, exact revisions, reviews and applicable CI; coordinate conflict resolution and stale-branch updates with their owners. Actively merge eligible PRs into main under the standing integration authorization below; do not merely prepare them. Verify main after integration, reconcile the backlog/status, reopen regressions and identify newly unblocked work.
+- **Implementation Agent:** Own a bounded task end to end, including code, tests, documentation, review preparation, CI failure diagnosis and in-scope corrections. Continue assigned PRs instead of creating duplicates.
+- **Reviewer / QA / specialist agents:** Provide independent evidence and review where available, including architecture, security, performance, native UI and platform qualification as applicable. Record actual findings and request targeted fixes; do not claim independent review when no separate reviewer ran.
+- A single agent may combine roles for a small task or when delegation is unavailable. Use the detailed [implementation roles](docs/development/IMPLEMENTATION-ROLES.md) for specialization. A role is a responsibility, not proof that another process exists.
+
+### Autonomous work loop
+
+1. **Orient:** Refresh main, open PRs, relevant CI, task ownership, accepted requirements and the dependency graph. Resume the assigned scope first.
+2. **Select:** For an open-ended development mandate, prioritize actionable integration blockers, regressions and Ready tasks with satisfied dependencies; consider product priority and acceptance impact. Select a non-overlapping scope, record ownership and avoid duplicate work. Do not invent product requirements to keep busy.
+3. **Execute:** Implement the complete authorized behavior in verifiable increments. Add tests, check performance/safety where relevant, and update the PR and evidence. Resolve routine technical questions using source, requirements and existing patterns instead of interrupting the owner.
+4. **Verify and repair:** Run available checks, inspect actual failures and address in-scope causes. After two similar unsuccessful attempts, change the approach using root-cause analysis or seek specialist review rather than repeating the same action indefinitely.
+5. **Integrate:** Merge dependency-ready, verified PRs into main under the standing integration authorization. Reconcile main and its evidence; a handoff is a fallback for a real blocker, not the normal endpoint. If CI or another dependency is pending, preserve the current checkpoint and use available time for independent authorized work, review or tests without creating conflicting edits. Do not repeatedly poll or rerun unchanged jobs.
+6. **Continue:** For a standing or open-ended mandate, refresh task state and repeat with the next highest-value safe task, without waiting for routine owner confirmation. A narrowly assigned task does not authorize unrelated implementation; finish its remaining verification and handoff instead.
+
+Ask the owner only when progress requires an unresolved product/architecture decision outside delegated authority, a safety/security or permission change, real device authorization, or a destructive/irreversible action not already authorized. If one part is blocked, continue independent in-scope work. If all useful work is blocked, report the exact dependency, evidence and decision needed.
+
+### Standing autonomous integration authorization
+
+The owner delegates routine integration of authorized development work to agents. An assigned Integrator (or an implementation agent acting as Integrator for its own non-overlapping PR) is expected to execute the merge, not just recommend it, without requesting another routine confirmation.
+
+- Merge only completed, in-scope, non-draft PRs with satisfied dependencies, no unresolved conflicts or blocking review findings, all required approvals and exact-revision CI gates satisfied. Respect branch protection and required reviewers; do not bypass either. Use independent review for high-risk changes where required by policy or acceptance criteria.
+- For another agent's PR, verify ownership, readiness and handoff or documented integration authority; never merge work still in progress or supersede an explicit hold. Integrate dependency PRs first, then refresh dependent PRs and their checks.
+- Use the repository's merge mechanism and an expected head SHA where supported. Recheck the target base and tested merge revision immediately before merging; if either has changed, revalidate as required. Confirm the actual merge result.
+- Verify post-merge main CI and reconcile project state. If main verification fails, diagnose and repair in-scope regressions or coordinate a safe revert under existing authorization before further affected merges.
+- No separate owner approval is needed merely because a normal PR is large or was produced by AI. Explicit approval remains mandatory for out-of-scope product/architecture decisions, changes to security or safety policy, protected operations, release publication, destructive history changes and any explicitly held PR. This delegation does not waive product acceptance, native/hardware qualification or required CI.
+
+### Persistent progress and resumption
+
+- Store checkpoints in the existing repository workflow: DEV/REQ IDs, owner/session, branch, PR, owned files/contracts, last verified revision, checks, remaining acceptance gaps and next executable action. Do not maintain a competing status ledger.
+- On resumption, re-read current repository state and reconcile intervening changes before acting. Do not assume previous ownership, CI results or dependencies remain current.
+- Where a separately configured scheduler or agent runner exists, each invocation resumes this loop from current evidence. This file does not create schedules, launch agents, grant permissions or make an inactive chat run in the background. Never claim unattended execution, delegation or monitoring without a real runtime supporting it.
+- Stop at runtime limits, explicit user cancellation, authorization boundaries or when no safe useful work remains. Leave a reproducible handoff rather than promising future work. Avoid empty commits, speculative scope expansion and unbounded resource consumption.
+
+## 3. Start every task
+
+1. Inspect the current main revision, working tree, branch and relevant source. Never discard unrelated staged, unstaged or untracked work.
+2. Read [development workflow](docs/development/README.md), relevant entries in STATUS, BACKLOG and DECISIONS, the requirements index and applicable domain requirements/ADRs. Follow referenced documents rather than loading unrelated historical evidence into context.
+3. Identify DEV/REQ IDs, acceptance criteria, current implementation, missing behavior, dependencies and tests. Select a Ready task with satisfied dependencies or honor an explicitly assigned task; record blockers where dependencies remain unmet.
+4. Check open PRs, active branches and ownership; read relevant diffs and [implementation roles](docs/development/IMPLEMENTATION-ROLES.md). Record the task, branch, owner/session, owned scope and dependencies in STATUS before implementation, according to the coordination workflow.
+5. Define a small verifiable increment and the checks required to prove it. Reuse existing code and contracts before adding abstractions.
+
+## 4. Parallel work and Git
+
+- One accountable owner per task/scope. Use separate task branches and, when available, isolated Git worktrees. Follow the branch naming conventions in the development workflow.
+- Continue an assigned existing PR rather than creating a competing implementation. Inspect its actual head and dependency PRs. Do not assume another agent has completed or merged work.
+- Agree on shared interfaces, schemas, tokens and ownership before overlapping edits. Use explicit PR links, dependency commits and documented handoffs; do not claim direct agent coordination unless it occurred.
+- Do not overwrite another contributor's changes, force-push main, reset unrelated work or broadly reformat files outside the task. Reconcile shared STATUS/BACKLOG edits without losing newer evidence.
+- Use branches and PRs for substantial, risky, shared-interface or parallel changes, or when remote verification is needed. Small isolated changes may go directly to main only under the documented workflow with applicable verification. Use the standing autonomous integration authorization in this file and the development workflow; substantial size alone is not a reason to require separate owner approval.
+- Recheck main, the PR head, conflicts, dependencies and relevant CI before integration. Keep commits scoped; review the actual staged diff or API commit diff. Report changed base/head revisions.
+- If access, tools, ownership or dependencies prevent safe progress, deliver the verified independent portion and document the specific blocker and next action.
+
+## 5. Architecture and product invariants
+
+- Rust, modular in-process architecture with a headless Core; Windows and Linux. Keep GUI types out of public extension contracts and Core APIs.
+- The production desktop is `crates/canexus-studio` (`canexus-studio`), in the root workspace; standalone docking/showcase proofs are Cargo example targets there. Use egui/eframe, with Craft UI as the preferred component/docking candidate. Follow [ADR-012](docs/requirements/26-adr-012-egui-craft-ui.md) and its evidence gates. Slint/pbSlintDock is historical only; do not restore it to active development.
+- Use typed contracts, explicit errors and bounded lifecycles; preserve existing behavior and avoid unnecessary dependencies or speculative abstractions. Check licenses, provenance and compatibility of new dependencies.
+- Keep hardware behind HAL/provider contracts. Support efficient typed CAN/CAN FD paths without making the generic event model CAN-only; allow future Ethernet and other transports.
+- Keep ECU repositories portable: only the root `canexus.toml` is mandatory. Optional modular shared configuration and page discovery without include lists follow [ADR-013](docs/requirements/28-adr-013-project-pages-widgets.md) and [ADR-014](docs/requirements/29-adr-014-modular-project-storage.md). Resolve resources relative to their project's configuration file; do not require simultaneous worktree management or populate ECU trees with runtime data.
+- Preserve chronological/fixed Trace modes, column sorting/filtering and independent per-view state. Keep view filtering and display pause separate from acquisition and recording.
+- Use the unified Signal Explorer with module-specific details. Native plugins and scripts are distinct extensions. Python tests live in user-referenced, externally editable Python files; GUI/CLI use isolated per-script-session workers and shared execution semantics.
+- Third-party dockable panels and configurable commands are product goals; prove lifecycle, compatibility and versioning before stabilizing the SDK.
+- CAN Signal Generator and XCP-driven generation are post-v1: preserve extension points only. Do not claim generic flashing recovery, unrestricted vendor diagnostics or precise cross-device synchronization without evidence.
+- Consult the v0.7 [decision register](docs/requirements/17-decisions-v0.7.md) and canonical domain files 12–16 for their scope; later accepted decisions supersede older ones where applicable.
+
+## 6. Native UI and design system
+
+- Before desktop UI changes read [DESIGN.md](DESIGN.md), [design reference index](docs/design/README.md), [Stitch V2 tokens](docs/design/design-tokens.json) and relevant PNG, HTML and component references using the actual indexed paths.
+- Stitch V2 is the shared **candidate** visual baseline, not an accepted product specification or native qualification result. Preserve proposed/approved distinctions.
+- Implement natively in Rust/egui/eframe/Craft; HTML/CSS and remote assets are reference material only, never production UI dependencies. Extend the native component showcase.
+- Reuse shared theme tokens, density, typography, icons, controls, tables, dialogs and interaction contracts. Coordinate missing shared components with their owner rather than creating parallel design systems.
+- Preserve keyboard access, focus, accessible names, semantic state cues, stable widget identity, responsive layout and independent view state. Verify relevant light/dark/system themes, density, DPI and native window/docking behavior against the documented acceptance gates.
+- Native theme values are projected from the embedded V2 JSON through `design_system.rs`; use logical points, not OS-scaled pixels. Record deviations and evidence in the [V2 integration register](docs/development/DEV-025-design-reference-v2.md). Proposed signal corrections remain proposals.
+- Prefer the staged Craft component families and `design_system::craft_next` theme bridge for new Craft-hosted UI. Do not mount Craft-next components without its installed runtime; retain the legacy docking bridge until DEV-024 native parity. The legacy docking host temporarily uses `design_system::legacy_host` to preserve qualified pre-V2 geometry; the V2 showcase and new Craft host use canonical V2 APIs. Do not extend the compatibility palette or re-enable global V2 styling in the old host before native parity.
+- Do not confuse screenshots or synthetic UI fixtures with native OS, accessibility or hardware acceptance.
+
+## 7. Performance, reliability and safety
+
+- Keep acquisition, processing, recording and presentation decoupled. Never block capture on rendering, a slow view or a script callback; avoid blocking I/O in the GUI thread.
+- Minimize hot-path allocations, copies and lock contention. Use bounded queues, batching, explicit admission/retention budgets and observable loss, overflow and backpressure. Account for retained/shared data and cancellation/shutdown.
+- Virtualize large tables and plots; measure sparse, burst and sustained workloads. Benchmark before claiming optimization; record fixture, revision, configuration, platform, throughput, latency and resource usage as applicable.
+- Preserve explicit TX authorization, disarm/stop behavior and hardware/ECU write gates from accepted requirements. GUI, CLI, scripts, plugins and automation must not bypass them. Use virtual fixtures by default; do not perform real device writes or transmission without applicable authorization.
+- Treat external projects, scripts, plugins and inputs as untrusted. Do not expose credentials or weaken capability checks, error handling or resource limits to make tests pass.
+- All code-generated Doxygen and API documentation comments must be **in English**.
+
+## 8. Verification and CI
+
+Use the pinned toolchain and exact repository commands in the [development workflow](docs/development/README.md) and [CI policy](docs/development/CI.md). Add deterministic tests for new behavior and regressions, including error, boundary, overload, lifecycle and platform cases as relevant.
+
+For Rust changes, run the applicable checks locally when available (use the locked CI equivalents):
+
+```sh
+cargo fmt --all
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --workspace
+cargo test --locked --workspace --all-targets
+```
+
+- Run project-state validation (`python scripts/check_project_state.py`) and applicable project-specific checks. Avoid workspace-wide formatting in shared dirty trees; isolate work first.
+- Enable the versioned hook in local clones with `git config --local core.hooksPath .githooks`. It never stages files automatically. API commits do not run local hooks. Verify the actual committed content, including partially staged files.
+- If a local check is unavailable, state that fact; use branch/PR CI for the corresponding evidence. Never claim an unrun check passed. Fix in-scope failures and rerun affected checks; distinguish regressions, pre-existing failures and infrastructure issues. Do not suppress warnings or weaken checks merely to obtain a green result.
+- Required Windows/Linux workspace checks include formatting, Clippy, build, tests and state validation. Apply native desktop gates exactly as CI.md specifies, including Core changes affecting capture/session/Trace, native behavior or distribution. If native dispatch is unavailable, follow the documented native-validation note opt-in.
+- Merge only after all applicable required checks succeed for the current PR head or its current tested merge revision; verify the tested base/head relationship. Pending, stale, skipped required or failed checks are not passing evidence. Recheck if the head/base changes. Never bypass required gates.
+- After integration, verify main and its applicable CI; distinguish pending post-merge runs from completed verification. Native manual GUI, hardware, interoperability and reference-performance qualification remain separate evidence.
+
+## 9. Traceability, state and completion
+
+- Trace accepted requirements through REQ ID → DEV task → implementation/commit → test or acceptance criterion → actual result → remaining gap.
+- Requirement statuses: Proposed, Accepted, Implemented, Verified. Task statuses: Planned, Ready, In Progress, Blocked, Done. They are independent. Do not invent new canonical statuses, confuse implemented with verified, or infer fulfillment from a green build.
+- Done requires integration into main and recorded verification against task acceptance criteria. Record partial or blocked coverage explicitly; reopen regressions. Do not promote unrelated tasks or requirements.
+- Keep relevant STATUS, BACKLOG, DECISIONS, requirements/ADRs and user-facing documentation synchronized per the workflow. Preserve historic decisions, append supersessions, avoid duplicated ledgers and reconcile shared files on main.
+- Record evidence with revision, command or CI link, platform, result and limitations. A connector-only change is not a local execution or native GUI test.
+
+## 10. Delivery and handoff
+
+For each development delivery report:
+
+- Implemented scope, affected DEV/REQ IDs and changed modules/files.
+- Branch, commit SHA, PR link and merge state, when applicable.
+- Actual local checks, CI runs and conclusions (including formatting, Clippy, build and tests for Rust); explicitly distinguish not run, pending, failed and passed.
+- Native/manual/hardware/performance evidence where applicable, remaining acceptance gaps, blockers, decisions made and dependencies.
+- Documentation/status changes, post-merge main verification if merged, and the next concrete action.
+
+Use the user's language for communication (German by default). Be precise about what was actually changed and verified; never fabricate implementation, review, agent coordination, tool execution, CI or test evidence.

@@ -1,7 +1,7 @@
-//! Transitional production host for the next Craft DockArea.
+//! Production host for Craft DockArea.
 //!
-//! The existing application layout stays authoritative until native parity and
-//! the richer portable schema are qualified. No incompatible layout is flattened.
+//! Every floating workspace has a complete root tree. Existing portable and
+//! machine-local persistence formats remain authoritative during model migration.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -35,7 +35,7 @@ use eframe::egui;
 mod transfer;
 
 use crate::{native_monitors, Panel};
-use canexus_studio::design_system::{craft_next::root_appearance, Density};
+use canexus_studio::design_system::craft_next::root_appearance;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Specs {
@@ -126,6 +126,7 @@ impl Host {
         layout: &LegacyLayout<Panel>,
         content: &mut C,
         monitors: &[Monitor],
+        wait_for_monitors: bool,
     ) -> Result<Drawn, String> {
         // Preflight every tree before painting anything. Falling back after
         // rendering a widget would run its body twice in one pass.
@@ -137,11 +138,6 @@ impl Host {
         import(&root)?;
         for window in &layout.floating {
             import(&window_layout(window))?;
-            if window.minimized {
-                return Err(
-                    "Next Craft preview does not yet support saved minimized windows".into(),
-                );
-            }
         }
         let floor = layout
             .floating
@@ -164,12 +160,18 @@ impl Host {
         let mut windows = Vec::with_capacity(layout.floating.len());
         let mut redock = Vec::new();
         for window in &layout.floating {
+            if wait_for_monitors {
+                windows.push(window.clone());
+                continue;
+            }
             let area = id.with(("floating-dock-root", window.id));
             let viewport = egui::ViewportId::from_hash_of((id, "floating-dock-root", window.id));
             let [_, _, width, height] = window.rect;
             let size = [width.round() as u32, height.round() as u32];
+            let title = crate::first_docked_panel(&window.root)
+                .map_or_else(|| "Engineering workspace".to_owned(), |panel| content.logical_label(&panel));
             let mut builder = egui::ViewportBuilder::default()
-                .with_title("CANexus Studio | Engineering workspace")
+                .with_title(title.clone())
                 .with_inner_size([width, height])
                 .with_min_inner_size([160.0, 100.0]);
             if let Some([x, y, _, _]) = window.native {
@@ -185,8 +187,9 @@ impl Host {
                 }
             }
             let local = window_layout(window);
-            let result = context.try_show_viewport_immediate(viewport, builder, |ui, class| {
-                let close = ui.input(|input| input.viewport().close_requested());
+            let mut draw = |ui: &mut egui::Ui, class: egui::ViewportClass| {
+                let close = class != egui::ViewportClass::EmbeddedWindow
+                    && ui.input(|input| input.viewport().close_requested());
                 if close {
                     // The page owns this tree. Closing a window docks its tree;
                     // it must never destroy the widget instances.
@@ -236,7 +239,20 @@ impl Host {
                     })
                 };
                 (false, drawn, geometry)
-            });
+            };
+            let result = if craft_ui_next::runtime::windows::WindowHost::of(&context).opens_windows() {
+                context.try_show_viewport_immediate(viewport, builder, &mut draw)
+            } else {
+                // Wayland and embedded hosts do not offer reliable desktop
+                // positioning; the same full DockArea is used in-app.
+                egui::Window::new(title)
+                    .id(area)
+                    .default_pos(egui::pos2(window.rect[0], window.rect[1]))
+                    .default_size([width, height])
+                    .default_open(!window.minimized)
+                    .show(&context, |ui| draw(ui, egui::ViewportClass::EmbeddedWindow))
+                    .and_then(|response| response.inner)
+            };
             let Some((dock, drawn, geometry)) = result else {
                 error =
                     Some("Unable to create native workspace window; the layout is retained".into());
@@ -244,10 +260,13 @@ impl Host {
                 continue;
             };
             if dock {
+                context.send_viewport_cmd(egui::ViewportCommand::Focus);
                 redock.push(window.clone());
                 continue;
             }
             let mut updated = window.clone();
+            // An old title-only minimized float reopens as a full workspace.
+            updated.minimized = false;
             match drawn {
                 Ok(drawn) => {
                     if drawn.transfer.is_some() {
@@ -430,7 +449,7 @@ pub(crate) fn before_input(ctx: &egui::Context) {
         FrameInput::new(root_appearance(
             RootEnv::new(),
             preference,
-            Density::default(),
+            canexus_studio::design_system::current_density(ctx),
         ))
     });
 }
@@ -513,7 +532,7 @@ fn import(layout: &LegacyLayout<Panel>) -> Result<Workspace<Panel>, String> {
     for window in &layout.floating {
         let LegacyNode::Tabs { panels, active } = &window.root else {
             return Err(
-                "Next Craft preview retains legacy rendering for floating split trees".into(),
+                "Floating trees must be projected as independent workspaces".into(),
             );
         };
         if window.native.is_some()
@@ -521,7 +540,7 @@ fn import(layout: &LegacyLayout<Panel>) -> Result<Workspace<Panel>, String> {
             || window.monitor_size.is_some()
             || window.minimized
         {
-            return Err("Next Craft preview retains legacy native window placement".into());
+            return Err("Native placement belongs to the application window host".into());
         }
         let [x, y, width, height] = window.rect;
         floating.push(Floating::single(
@@ -545,20 +564,22 @@ fn import_node(node: &LegacyNode<Panel>) -> Result<Node<Panel>, String> {
             first,
             second,
         } => {
-            let LegacySize::Ratio(ratio) = size else {
-                return Err("Fixed splits require a portable ratio".into());
+            let size = match size {
+                LegacySize::Ratio(value) => SplitSize::Ratio(*value),
+                LegacySize::FixedFirst(value) => SplitSize::FixedFirst(*value),
+                LegacySize::FixedSecond(value) => SplitSize::FixedSecond(*value),
             };
             Ok(Node::split(
                 match axis {
                     SplitAxis::Horizontal => Axis::X,
                     SplitAxis::Vertical => Axis::Y,
                 },
-                SplitSize::Ratio(*ratio),
+                size,
                 import_node(first)?,
                 import_node(second)?,
             ))
         }
-        _ => Err("Next Craft preview retains legacy rendering for unsupported dock nodes".into()),
+        _ => Err("Unsupported saved dock node; layout retained".into()),
     }
 }
 
@@ -605,8 +626,11 @@ fn export_node(node: &Node<Panel>) -> Result<LegacyNode<Panel>, String> {
             second,
             ..
         } => {
-            let SplitSize::Ratio(ratio) = size else {
-                return Err("Fixed splits require a portable ratio".into());
+            let size = match size {
+                SplitSize::Ratio(value) => LegacySize::Ratio(*value),
+                SplitSize::FixedFirst(value) => LegacySize::FixedFirst(*value),
+                SplitSize::FixedSecond(value) => LegacySize::FixedSecond(*value),
+                _ => return Err("Unsupported split size".into()),
             };
             Ok(LegacyNode::Split {
                 axis: match axis {
@@ -614,7 +638,7 @@ fn export_node(node: &Node<Panel>) -> Result<LegacyNode<Panel>, String> {
                     Axis::Y => SplitAxis::Vertical,
                     _ => return Err("Unsupported split axis".into()),
                 },
-                size: LegacySize::Ratio(*ratio),
+                size,
                 first: Box::new(export_node(first)?),
                 second: Box::new(export_node(second)?),
             })
@@ -676,6 +700,28 @@ mod tests {
         assert!(docked.validate().is_ok());
         assert_eq!(docked.panels().len(), 5);
         assert_eq!(export(&import(&docked).unwrap()).unwrap(), docked);
+    }
+
+    #[test]
+    fn fixed_split_sizes_round_trip_from_saved_workspaces() {
+        for size in [LegacySize::FixedFirst(220.0), LegacySize::FixedSecond(180.0)] {
+            let layout = LegacyLayout {
+                root: Some(LegacyNode::Split {
+                    axis: SplitAxis::Horizontal,
+                    size,
+                    first: Box::new(LegacyNode::Tabs {
+                        panels: vec![Panel::Trace],
+                        active: 0,
+                    }),
+                    second: Box::new(LegacyNode::Tabs {
+                        panels: vec![Panel::Inspector],
+                        active: 0,
+                    }),
+                }),
+                floating: Vec::new(),
+            };
+            assert_eq!(export(&import(&layout).unwrap()).unwrap(), layout);
+        }
     }
 
     #[test]

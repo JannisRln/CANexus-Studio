@@ -70,18 +70,15 @@ jobs:
       - name: Clippy
         if: steps.workspace.outputs.present == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Check opt-in Craft framework transition
+      - name: Check mandatory Craft docking without compatibility feature
         if: steps.workspace.outputs.present == 'true'
-        run: cargo check --locked -p canexus-studio --all-targets --features craft-next
-      - name: Test Stitch V2 mapping through Craft-next
-        if: steps.workspace.outputs.present == 'true'
-        run: cargo test --locked -p canexus-studio --lib --features craft-next design_system::craft_next::tests
-      - name: Test and lint the next Craft docking adapter
+        run: cargo check --locked -p canexus-studio --all-targets --no-default-features
+      - name: Test Stitch V2 and production docking
         if: steps.workspace.outputs.present == 'true'
         run: |
-          cargo clippy --locked -p canexus-studio --features craft-next --all-targets -- -D warnings
-          cargo test --locked -p canexus-studio --features craft-next --example craft_next_dock_proof
-          cargo test --locked -p canexus-studio --features craft-next craft_next_host::
+          cargo test --locked -p canexus-studio --lib design_system::craft_next::tests
+          cargo test --locked -p canexus-studio --example craft_next_dock_proof
+          cargo test --locked -p canexus-studio craft_next_host::
       - name: Build
         if: steps.workspace.outputs.present == 'true'
         run: cargo build --locked --workspace --all-targets
