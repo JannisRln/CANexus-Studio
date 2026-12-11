@@ -714,6 +714,7 @@ dependencies = [
  "canexus-plugin-native",
  "canexus-project",
  "chrono",
+ "craft-theme",
  "craft-ui 0.1.0 (git+https://github.com/storytold/craft-libs.git?rev=09947505e1f81a1ad7c7be5297ca1de57ae8c405)",
  "craft-ui 0.1.0 (git+https://github.com/storytold/craft-libs.git?rev=249a41bd9306a1b34330ac94e596a1a8b881378a)",
  "eframe",
