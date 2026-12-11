@@ -3,6 +3,9 @@
 #[path = "../src/design_system.rs"]
 mod design_system;
 
+#[path = "../src/toolbar_icons.rs"]
+mod toolbar_icons;
+
 #[path = "../src/native_renderer.rs"]
 mod native_renderer;
 
@@ -111,6 +114,12 @@ struct App {
     theme: egui::ThemePreference,
     state: DemoState,
     selected_sample: Option<usize>,
+    filter: String,
+    brs: bool,
+    fd: bool,
+    sample_rate: u16,
+    notice: Option<&'static str>,
+    preview_light_correction: bool,
     threshold_draft: String,
     applied_threshold_mv: u16,
     threshold_error: Option<String>,
@@ -153,6 +162,10 @@ impl App {
                     });
                     evidence.controls = ui.is_rect_visible(toolbar.response.rect);
                     context.set_theme(self.theme);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Density");
+                        design_system::density_choices(ui);
+                    });
 
                     ui.add_space(8.0);
                     let status = egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -265,9 +278,110 @@ impl App {
                             });
                         evidence.inspector = columns[1].is_rect_visible(inspector.response.rect);
                     });
+
+                    ui.separator();
+                    self.component_samples(ui);
                 });
         });
         evidence
+    }
+
+    fn component_samples(&mut self, ui: &mut egui::Ui) {
+        use toolbar_icons::{toolbar_icon, ToolbarIcon};
+
+        ui.heading("Engineering controls");
+        ui.horizontal_wrapped(|ui| {
+            for (icon, label, enabled) in [
+                (ToolbarIcon::Older, "Older", true),
+                (ToolbarIcon::Newer, "Newer", true),
+                (ToolbarIcon::Refresh, "Refresh", true),
+                (ToolbarIcon::Live, "Live", true),
+                (ToolbarIcon::Freeze, "Freeze", true),
+                (ToolbarIcon::Resume, "Resume", true),
+                (ToolbarIcon::Filter, "Filters", true),
+                (ToolbarIcon::ActiveFilter, "Active filters", true),
+                (ToolbarIcon::Columns, "Columns", true),
+                (ToolbarIcon::Export, "Export", false),
+                (ToolbarIcon::Apply, "Apply", true),
+                (ToolbarIcon::Save, "Save", true),
+                (ToolbarIcon::ClearFilter, "Clear filters", true),
+            ] {
+                let selected = match icon {
+                    ToolbarIcon::Filter => Some(false),
+                    ToolbarIcon::ActiveFilter => Some(true),
+                    _ => None,
+                };
+                if toolbar_icon(ui, icon, label, label, selected, enabled).clicked() {
+                    self.notice = Some(label);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("Search samples");
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("CAN ID or signal"))
+                .labelled_by(label.id);
+            ui.checkbox(&mut self.brs, "BRS");
+            ui.radio_value(&mut self.fd, false, "Classical CAN");
+            ui.radio_value(&mut self.fd, true, "CAN FD");
+            let label = ui.label("Sample rate");
+            ui.add(
+                egui::DragValue::new(&mut self.sample_rate)
+                    .range(1..=1000)
+                    .suffix(" Hz"),
+            )
+            .labelled_by(label.id);
+            ui.add_enabled(false, egui::Button::new("Unavailable action"))
+                .on_disabled_hover_text("Synthetic disabled control");
+        });
+        if let Some(notice) = self.notice {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    design_system::success_color(ui.visuals()),
+                    format!("Demo action: {notice}"),
+                );
+                if ui.button("Dismiss").clicked() {
+                    self.notice = None;
+                }
+            });
+        }
+        let response = ui.monospace("0x18FEF100  FD BRS  8  04 8A FF 00 12 3C 00 01");
+        response.context_menu(|ui| {
+            if ui.button("Copy payload").clicked() {
+                ui.ctx().copy_text("04 8A FF 00 12 3C 00 01".to_owned());
+                ui.close();
+            }
+        });
+        ui.collapsing("Signal Explorer — long engineering label", |ui| {
+            ui.label("Powertrain_v4.dbc");
+            ui.monospace("ECM_01_Torque.EngineSpeed");
+        });
+        ui.heading("Signal palette reference");
+        ui.checkbox(
+            &mut self.preview_light_correction,
+            "Preview proposed light signal corrections (not approved)",
+        );
+        let canvas = ui.visuals().extreme_bg_color;
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), 96.0),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect_filled(rect, 0.0, canvas);
+        for slot in 0..6 {
+            let color = design_system::reference_signal_color(slot, self.preview_light_correction);
+            let y = rect.top() + 8.0 + slot as f32 * 15.0;
+            let x = rect.left() + 48.0;
+            ui.painter().text(
+                egui::pos2(rect.left() + 4.0, y),
+                egui::Align2::LEFT_CENTER,
+                format!("Ch{}", slot + 1),
+                egui::FontId::monospace(11.0),
+                ui.visuals().text_color(),
+            );
+            ui.painter().line_segment(
+                [egui::pos2(x, y), egui::pos2(rect.right().max(x), y)],
+                egui::Stroke::new(2.0, color),
+            );
+        }
     }
 }
 
@@ -316,6 +430,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 theme: egui::ThemePreference::System,
                 state: DemoState::Active,
                 selected_sample: Some(0),
+                filter: String::new(),
+                brs: true,
+                fd: true,
+                sample_rate: 100,
+                notice: None,
+                preview_light_correction: false,
                 threshold_draft: "2500".into(),
                 applied_threshold_mv: 2_500,
                 threshold_error: None,

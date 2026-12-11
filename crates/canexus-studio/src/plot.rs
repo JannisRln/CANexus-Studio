@@ -693,9 +693,13 @@ pub fn build_frame(
     capture(state, plot, cursor).into_frame(columns)
 }
 
-/// Palette color for a slot (Okabe-Ito base, lighter variants beyond 8).
+/// Theme-aware signal hue. Light retains the previous palette pending approval
+/// of the contrast-corrected V2 candidate; dark uses the V2 reference hues.
 #[must_use]
-pub fn palette(slot: usize) -> Color32 {
+pub fn palette(slot: usize, dark: bool) -> Color32 {
+    if dark {
+        return crate::design_system::reference_signal_color(slot, false);
+    }
     const BASE: [(u8, u8, u8); 8] = [
         (0, 114, 178),
         (230, 159, 0),
@@ -810,8 +814,11 @@ impl PlotState {
         for entry in &frame.legend {
             ui.horizontal(|ui| {
                 let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                ui.painter().rect_filled(swatch, 2.0, palette(entry.color));
+                ui.painter().rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
                 ui.label(&entry.title);
+                if ui.visuals().dark_mode && entry.color >= 6 {
+                    ui.weak(if entry.color < 12 { "(circle markers)" } else { "(square markers)" });
+                }
                 ui.monospace(&entry.readout)
                     .on_hover_text(format!("{} samples retained", entry.samples));
                 if let Some((id, time)) = entry.sample {
@@ -1047,7 +1054,7 @@ fn paint(
         }
         let inner = area.shrink2(egui::vec2(0.0, area.height() * 0.05));
         let y_of = |v: f64| inner.bottom() - (((v - lo) / (hi - lo)) as f32) * inner.height();
-        let color = palette(trace.color);
+        let color = palette(trace.color, visuals.dark_mode);
         if lanes == LaneMode::Lanes {
             painter.text(
                 Pos2::new(outer.left() + 2.0, inner.top()),
@@ -1077,6 +1084,22 @@ fn paint(
                     clipped.circle_filled(points[0], 2.5, color);
                 }
                 _ => {
+                    if visuals.dark_mode && trace.color >= 6 {
+                        // Bound markers per segment instead of drawing one per sample.
+                        let stride = points.len().div_ceil(12).max(1);
+                        for point in points.iter().step_by(stride) {
+                            if trace.color < 12 {
+                                clipped.circle_stroke(*point, 3.0, Stroke::new(1.5, color));
+                            } else {
+                                clipped.rect_stroke(
+                                    Rect::from_center_size(*point, egui::vec2(5.0, 5.0)),
+                                    0.0,
+                                    Stroke::new(1.5, color),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        }
+                    }
                     clipped.add(Shape::line(points, Stroke::new(1.5, color)));
                 }
             }

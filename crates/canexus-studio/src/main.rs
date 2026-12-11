@@ -30,6 +30,7 @@ mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
 mod recording_ui;
+mod script_ui;
 mod send_engine;
 mod send_list_file;
 mod send_model;
@@ -4617,6 +4618,14 @@ impl eframe::App for App {
                 self.set_setup_section(None);
             }
         }
+        self.project.poll_scripts(
+            self.capture
+                .as_ref()
+                .filter(|capture| !capture.is_stopping())
+                .and_then(Capture::live_service),
+            self.capture.is_some(),
+            ui.ctx(),
+        );
         if self.project_first && self.project.open_project().is_none() {
             if ui.button("About").clicked() {
                 self.about_open = true;
@@ -4872,6 +4881,11 @@ impl eframe::App for App {
                         if ui.selectable_value(&mut theme, value, label).clicked() {
                             ui.close();
                         }
+                    }
+                    ui.separator();
+                    ui.label("Density");
+                    if design_system::density_choices(ui) {
+                        ui.close();
                     }
                 },
             );

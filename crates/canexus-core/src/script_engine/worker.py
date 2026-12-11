@@ -141,19 +141,25 @@ def _open_data():
         if reader.readline(4) != b"OK\n":
             raise ScriptApiError("data_authentication_failed")
         connection.settimeout(None)
-        return connection, _Wire(reader, connection.makefile("wb")), info.get("can_buffer")
+        return (connection, _Wire(reader, connection.makefile("wb")),
+                info.get("can_buffer"), info.get("event_wait"))
     except OSError as error:
         raise ScriptApiError("data_unavailable") from error
 
 
 # Establish the independent stream before loading any project code, including
 # authorized Prepare. A live binding is still mandatory for actual delivery.
-_data_socket, _data, _can_buffer_format = _open_data()
+_data_socket, _data, _can_buffer_format, _event_wait_format = _open_data()
 
 
 def transport_info():
     """Report the negotiated transport; no implicit downgrade is performed."""
     return {"control": "inherited_pipe_json_v1", "data": "loopback_json_v1"}
+
+
+def transport_capabilities():
+    """Report optional negotiated wire capabilities without implicit fallback."""
+    return {"can_buffer": _can_buffer_format, "event_wait": _event_wait_format}
 
 
 def buffer_capabilities():
@@ -251,7 +257,10 @@ class CanBatch:
 
 def wait_can_buffer(limit=128, *, channel=None, timeout_ms=1000,
                     max_bytes=_MAX_RESPONSE):
-    """Wait for a typed CAN batch, explicitly requiring can_le_v1."""
+    """Wait for a typed CAN batch, explicitly requiring can_le_v1.
+
+    timeout_ms=None requires lease_v1 and waits until publication or teardown.
+    """
     if _can_buffer_format != _CAN_FORMAT:
         raise ScriptApiError("unsupported_can_buffer")
     if type(limit) is not int or not 1 <= limit <= _CAN_MAX_ITEMS:
@@ -259,7 +268,7 @@ def wait_can_buffer(limit=128, *, channel=None, timeout_ms=1000,
     if type(max_bytes) is not int or not 1168 <= max_bytes <= _MAX_RESPONSE:
         raise ValueError("max_bytes must be 1168..65536")
     return _data.call("wait_can_buffer", {
-        "limit": limit, "timeout_ms": _wait_timeout(timeout_ms),
+        "limit": limit, "timeout_ms": _event_timeout(timeout_ms),
         "max_bytes": max_bytes, **_channel_params(channel),
     })
 
@@ -278,7 +287,7 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
         try:
             batch = wait_can_buffer(
                 batch_size, channel=channel, max_bytes=max_bytes,
-                timeout_ms=stop_check_ms if stop is not None else 1000,
+                timeout_ms=stop_check_ms if stop is not None else None,
             )
         except ScriptApiError as error:
             if error.code not in ("unavailable", "rate_limited"):
@@ -328,6 +337,15 @@ def _channel_params(channel):
     return {"channel": channel}
 
 
+def subscription_stats(*, channel=None):
+    """Read cumulative channel consumer counters without consuming events.
+
+    Counters describe the host queue, not successful Python callback delivery.
+    This uses the independent control stream and does not wait for live data.
+    """
+    return _call("subscription_stats", _channel_params(channel))
+
+
 def poll_can(limit=32, *, channel=None):
     """Read live CAN observations and cumulative subscription overflow."""
     if type(limit) is not int or not 1 <= limit <= 32:
@@ -341,6 +359,14 @@ def _wait_timeout(timeout_ms):
     return timeout_ms
 
 
+def _event_timeout(timeout_ms):
+    if timeout_ms is None:
+        if _event_wait_format != "lease_v1":
+            raise ScriptApiError("unsupported_event_wait")
+        return 0
+    return _wait_timeout(timeout_ms)
+
+
 def _byte_budget(max_bytes, decoded):
     minimum = 16384 if decoded else 2560
     if type(max_bytes) is not int or not minimum <= max_bytes <= _MAX_RESPONSE:
@@ -349,11 +375,11 @@ def _byte_budget(max_bytes, decoded):
 
 
 def wait_can(limit=32, *, channel=None, timeout_ms=1000, max_bytes=_MAX_RESPONSE):
-    """Wait for a bounded live CAN batch or deadline, without periodic polling."""
+    """Wait for a bounded CAN batch; None waits until publication or teardown."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
     return _data.call("wait_can", {
-        "limit": limit, "timeout_ms": _wait_timeout(timeout_ms),
+        "limit": limit, "timeout_ms": _event_timeout(timeout_ms),
         "max_bytes": _byte_budget(max_bytes, False), **_channel_params(channel),
     })
 
@@ -403,9 +429,9 @@ def poll_signals(limit=4, *, signals=None, channel=None):
 
 def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000,
                  max_bytes=_MAX_RESPONSE):
-    """Wait for a bounded DBC-decoded batch on the same live cursor."""
+    """Wait for a DBC-decoded batch; None waits until publication or teardown."""
     params = _signal_page_params(limit, signals, channel)
-    params["timeout_ms"] = _wait_timeout(timeout_ms)
+    params["timeout_ms"] = _event_timeout(timeout_ms)
     params["max_bytes"] = _byte_budget(max_bytes, True)
     return _data.call("wait_signals", params)
 
@@ -430,10 +456,12 @@ class SignalCache:
         self.pending_events = None
         self.last_poll_error = None
 
-    def refresh(self, *, timeout_ms=None, max_bytes=_MAX_RESPONSE):
-        """Consume a selected page; optionally block until an event/deadline."""
+    def refresh(self, *, timeout_ms=None, max_bytes=_MAX_RESPONSE, wait_for_event=False):
+        """Consume a page; wait_for_event=True permits a lease-bounded wait."""
+        if type(wait_for_event) is not bool:
+            raise TypeError("wait_for_event must be bool")
         try:
-            if timeout_ms is None:
+            if timeout_ms is None and not wait_for_event:
                 page = poll_signals(signals=self._keys, channel=self._channel)
             else:
                 page = wait_signals(signals=self._keys, channel=self._channel,
@@ -542,7 +570,8 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             next_timer += (int((now - next_timer) / period) + 1) * period
             if stop is not None and stop():
                 return
-        timeout_ms = poll_ms if stop is not None else 1000
+        timeout_ms = poll_ms if stop is not None else (
+            1000 if on_timer is not None else None)
         if on_timer is not None:
             timeout_ms = min(timeout_ms, max(1, int((next_timer - now) * 1000) + 1))
         if not live:
@@ -550,7 +579,8 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             continue
         try:
             if cache is not None:
-                page = cache.refresh(timeout_ms=timeout_ms, max_bytes=max_bytes)
+                page = cache.refresh(timeout_ms=timeout_ms, max_bytes=max_bytes,
+                                     wait_for_event=timeout_ms is None)
             elif decoded:
                 page = wait_signals(batch_size, signals=signals, channel=channel,
                                     timeout_ms=timeout_ms, max_bytes=max_bytes)
@@ -561,7 +591,7 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             if error.code not in ("unavailable", "rate_limited"):
                 raise
             # Explicit transient control-plane contention, not empty-queue polling.
-            time.sleep(min(timeout_ms, poll_ms) / 1000)
+            time.sleep((poll_ms if timeout_ms is None else min(timeout_ms, poll_ms)) / 1000)
             continue
         lost = page["overflow_events"] != overflow
         if lost:
@@ -597,7 +627,9 @@ sdk.ping = ping
 sdk.project_info = project_info
 sdk.trace = trace
 sdk.channels = channels
+sdk.subscription_stats = subscription_stats
 sdk.transport_info = transport_info
+sdk.transport_capabilities = transport_capabilities
 sdk.buffer_capabilities = buffer_capabilities
 sdk.CanBatch = CanBatch
 sdk.wait_can_buffer = wait_can_buffer
@@ -609,6 +641,7 @@ sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
 sdk.SignalCache = SignalCache
 sdk.run = run
+_install_runtime_support(sdk)
 sys.modules["canexus"] = sdk
 
 script = sys.argv[1]

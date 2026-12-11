@@ -590,6 +590,8 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 
 ## DEV-042 — Python script engine and function-test runner
 
+- Active integration branch `feat/DEV-042-script-service-integration` (DEV-042 integration owner): [shared contract and file ownership](DEV-042-integration-contract.md), project-scoped script service, group readiness and staged worker activation latch. Regression fixture for held virtual ingress and failed group activation added; local Rust toolchain unavailable, exact-head CI pending. Not integrated. Coordinate with #347, #342/#352, #343/#344/#346, #348/#349/#351; application-level ingress gating and native jobs still open.
+
 - [#305](https://github.com/JannisRln/CANexus-Studio/pull/305) merged; exact main `f1a5cb3` workspace, desktop, script and recording CI passed.
 - [#313](https://github.com/JannisRln/CANexus-Studio/pull/313) merged as `dc855603616` after all ten checks passed at `fa84db2`: AST-only test discovery/selection, managed lifetime fences, authorized CPython compilation and initialization, warm-up and Ready/Activate barrier with source/revision checks. Exact merge-commit script and recording CI passed; workspace/desktop verification pending at the recorded snapshot.
 - [#319](https://github.com/JannisRln/CANexus-Studio/pull/319) merged as `0d0f78519839`: bounded blocking CAN/DBC waits and batch callbacks, item/byte limits. All six Windows/Linux checks passed at `ac41401` (CI 48237031829, Script engine 48237032285). Owner authorized merge without waiting for another PR CI cycle after integration of concurrent CANopen changes; combined-tree main CI pending at this snapshot.

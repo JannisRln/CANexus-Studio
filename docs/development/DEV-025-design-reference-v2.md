@@ -1,44 +1,58 @@
 # DEV-025 — Design Reference V2 integration
 
-Status: In Progress (native token foundation); original V2 asset integration and visual acceptance blocked.
-Baseline: `6a10bea704e5e3d2c43512fbe70c429de6eddeeb` (includes quiet Trace status PR #369).
-Owner direction: 2026-12-10.
+Status: In Progress. Native token/theme/density increment; native acceptance pending.
+Base: `b677ec2b41e4f602966803acc4168b3387f9634c` (includes PR #372 original Stitch V2 assets).
+Owner direction: 2026-12-11.
 
 ## Source and precedence
 
-Import the owner-supplied root `DESIGN.md`, design token files, component sticker sheets, reference PNGs and HTML/CSS unchanged with their provenance once supplied. The HTML/CSS is reference material only; never ship a web frontend. No original V2 assets were available to this integration session; do not treat the current Rust palette or this handoff as V2.
+Read [DESIGN.md](../../DESIGN.md), [design-tokens.json](../design/design-tokens.json) and the resolved [screen and component index](../design/README.md). PR #372 imported 13 PNGs, 13 screen HTML files and five component HTML files. HTML is illustrative only. Accepted requirements and ADR-012/013/014 govern native toolkit, workspace lifecycle and project persistence. Preserve the approval status of all proposed choices.
 
-The canonical functional requirements remain under docs/requirements. ADR-012 governs the native toolkit, ADR-013 the workspace/catalog and instance lifecycle, and ADR-014 explicit portable project persistence. If a mockup conflicts with those contracts or the latest owner direction, preserve the functional and safety contract and record a deviation below. Do not invent runtime states or engineering features from visual examples.
+## Integration API
 
-## Shared implementation and coordination
+- `design_system::configure_theme(ctx)` initializes both native theme styles with Compact density without selecting an OS theme. The JSON is embedded and parsed once into typed colors/metrics; no runtime network or external file lookup.
+- `Density::{Compact, Comfortable}.metrics()` supplies logical table row, title, global/widget toolbar, control, icon and padding metrics. `configure_density(ctx, density)` updates both theme styles; `density_choices(ui)` is shared by the root theme menu and showcase. Do not multiply by pixels-per-point. Existing table virtualization and docking geometry must explicitly adopt the metrics in their respective owners' increments.
+- `success_color(visuals)` and egui's shared visual roles are the native semantic source. The active/focused state uses a 2-point primary outline, a technical mapping decision pending native qualification. Use the existing Craft DockStyle::from_ui adapter; no second docking/theme library.
+- `toolbar_icon` remains the existing accessible native button/geometry path and now scales to the shared density. Preserve tooltip, accessible name, disabled reason and command semantics.
+- `reference_signal_color(slot, preview_light_correction)` exposes V2 reference hues and separately named candidate corrections. The production Dark plot uses V2 hues and circle/square markers for the repeated groups. Production Light retains its prior palette pending approval and native qualification of the corrected V2 candidate. This is a deliberate temporary deviation, not an assertion that the legacy palette meets contrast targets.
+- The standalone showcase now exercises the shared density selector and production toolbar icons alongside existing native controls and a labeled reference-palette preview. It is not a full native Craft docking showcase yet.
+- PR #370 owns launcher/page strip and proposes REQ-UX-019–027. Coordinate shell, inspector and widget migration through this API. DEV-042 is integrated in the base; no runtime, script behavior, capture or project persistence changes here. Density selection is session-local in this increment; local preference persistence is not implemented.
 
-- `crates/canexus-studio/src/design_system.rs` remains the single native theme entry point for the application and showcase. This increment names the existing Light/Dark colors as semantic tokens and shares success color with the same palette. No palette value, layout metric or dependency changed.
-- PR #370 owns launcher/page-strip work and introduces REQ-UX-019–027; PR #364 owns script service and measurement orchestration. Do not duplicate these changes. PR #369 is integrated in the baseline. Coordinate shell/persistence changes with DEV-029 and native docking with DEV-022/024.
-- Add shared spacing, typography, density, icon and component APIs to the existing design system after the actual V2 values are available. Migrate the native showcase and engineering widgets against that common contract, not widget-local theme implementations.
-- Preserve empty projects/pages, normal empty Trace tables, explicitly requested native file/folder selection and display-safe paths. Save Project must persist all dirty portable configuration through the authoritative save services; local geometry and preferences remain local.
-- Measurement Configuration is a registered ordinary widget sharing the existing project-wide draft. No implicit measurement, connection, transmission or script activation; no integrated Python editor.
+## Contrast analysis (sRGB relative luminance, white/near-black V2 data canvas)
 
-## Requirement traceability
+| Signal | Light original | Light proposed | Dark original |
+| --- | ---: | ---: | ---: |
+| Blue | 3.68 | unchanged | 5.06 |
+| Emerald | 2.54 | 5.48 | 7.33 |
+| Amber | 2.15 | 5.02 | 8.66 |
+| Magenta | 3.53 | unchanged | 5.27 |
+| Violet | 4.23 | unchanged | 4.39 |
+| Cyan | 2.43 | 5.36 | 7.66 |
 
-| Requirement / task | Evidence / dependency | Status |
+The three proposed replacements pass the 3:1 essential graphics threshold numerically on the specified Light canvas. Approval, actual composited native strokes, anti-aliasing, color-vision assessment and visual qualification remain pending. The 13 imported PNGs were inspected; they are illustrative, not native screenshots. The light graphics reference has original low-contrast strokes and a misleading mixed-unit axis; retain the existing actual plot axis semantics.
+
+All six projected normal/semantic text colors reach >=4.5:1 on the five tested opaque surfaces (minimum Light 4.67, Dark 4.69). Dark neutral outline drops to 2.89/2.53 on high/highest surfaces; decorative dividers are exempt, essential active/focus edges use the primary accent instead. Disabled-state compositing and selected-state native rendering still require actual interaction tests. Numerical values are not an accessibility conformance claim.
+
+## Deviation register
+
+| Source / state | Native decision | Status / verification |
 | --- | --- | --- |
-| REQ-UX-019 / DEV-025 | Shared semantic palettes, existing contrast checks, new token projection and interactive-surface contrast tests | Partial implementation; CI and V2 reference comparison pending |
-| REQ-UX-020/021 / DEV-025 | PR #370; native file/folder dialog and native acceptance still required | Pending integration |
-| REQ-UX-022/023 / DEV-025/029 | Common widget catalog/active window routing, unified Save Project, ADR-013/014 | Open |
-| REQ-UX-024/025/026 / DEV-025 | Classic shell, command/toolbar, notifications, inspector, empty Trace, typed DnD | Open for complete V2 acceptance; preserve integrated features |
-| REQ-UX-027 / DEV-024/025 | Native screenshot and functional gates below | Blocked for visual comparison; qualification open |
+| DESIGN.md typography candidates | Keep bundled egui defaults, project V2 logical font sizes; no downloads or CDN | Font redistribution, coverage, tabular digits, weight/line-height fidelity and owner approval open |
+| Light plot corrections | Preview only; retain legacy production Light palette | Proposed, numerical contrast tested; approval and native visual/performance qualification open |
+| Native button states | Tonal neutral selection with accent outline, shared egui style and existing vector icons | Mapping and contrast tests added; keyboard focus and disabled composite verification open |
+| Density | Common control/icon/font spacing applied in both styles; expose explicit engineering geometry metrics | Table rows, shell heights, dock/title/page tab dimensions and local preference persistence still need per-owner migration |
+| Craft components | Retain existing DockStyle and egui/Craft interfaces | Full shared component audit/adaptation, real Craft showcase, plugin chrome, notifications and DnD qualification open |
 
-REQ-UX-019–027 are read from PR #370, not asserted to have been integrated into the baseline. No requirement or DEV task is promoted to Done/Verified.
+## Traceability
 
-## Central deviation register
-
-No V2-specific technical deviation can be assessed without the original reference. Record each discovered deviation here with source asset/version, component/state, conflicting requirement or ADR, native implementation decision, owner review and verification evidence. Do not silently substitute new design tokens or alter product behavior.
+| Requirement / task | Evidence | Status |
+| --- | --- | --- |
+| REQ-UX-007, REQ-UX-014, DEV-025 | Existing native controls and names, shared V2 theme/density mapping, contrast tests | Partial; native keyboard, screen reader and DPI gates open |
+| REQ-UX-015/016/017/018, ADR-013/014 | Existing lifecycle and project semantics preserved | No new behavior claim |
+| REQ-UX-019–027 (PR #370) | Shared candidate tokens and component handoff | Pending integration/qualification, not promoted |
 
 ## Required native acceptance
 
-Capture real application screenshots, not HTML renders, with recorded commit, OS/window backend, scale factor, logical/physical dimensions, theme, density and deterministic fixture state. Compare to the supplied PNG references and retain separately reviewed native regression baselines. Do not hide deviations behind a global tolerance.
+Capture actual native screenshots with exact commit, OS/backend, scale, logical/physical dimensions, theme, density and fixture state. Compare to the indexed Stitch V2 PNGs and retain separately reviewed native baselines. Verify Windows/Linux X11/Wayland as supported, 100/150/200% DPI, narrow windows, keyboard/focus, AccessKit, disabled/selected/hover states, plot performance, native docking and floating, plugin widgets and measurement responsiveness. Existing native smoke scripts remain the starting point.
 
-Cover Windows and Linux X11/Wayland as supported, Light/Dark, Compact/Comfortable, multiple resolutions and high/mixed DPI, keyboard/focus and AccessKit/platform accessibility, docking and native floating/redocking, page/widget operations, explicit save/reopen, error/cancel, idle and active virtual measurement responsiveness. Use existing platform proof scripts and report unsupported combinations explicitly.
-
-Required Rust/CI checks: cargo fmt --all, cargo fmt --all -- --check, locked workspace Clippy with -D warnings, build and all-target tests, project-state validation and native desktop checks. This session has no local Rust toolchain, network Git checkout or display-backed native harness. CI must qualify the exact PR head; no local checks are claimed. Do not merge before required gates and review.
-
+Local Git network checkout and Rust toolchain are unavailable in this session. No Rustfmt, Clippy, build, Rust tests, native screenshots or benchmark pass is claimed. Exact-head workspace and native CI must run and be reviewed before merge. DEV-025 remains In Progress.

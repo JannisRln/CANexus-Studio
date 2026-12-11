@@ -31,7 +31,8 @@ pub(crate) fn toolbar_icon(
     selected: Option<bool>,
     enabled: bool,
 ) -> egui::Response {
-    let size = ui.spacing().interact_size.y.max(24.0);
+    let size = ui.spacing().interact_size.y;
+    let icon_scale = ui.spacing().icon_width / 16.0;
     let button = match selected {
         Some(selected) => egui::Button::selectable(selected, ""),
         None => egui::Button::new(""),
@@ -42,7 +43,7 @@ pub(crate) fn toolbar_icon(
     let center = response.rect.center();
     let stroke = egui::Stroke::new(1.5, ui.style().interact(&response).fg_stroke.color);
     let painter = ui.painter();
-    let point = |(x, y): (f32, f32)| center + egui::vec2(x, y);
+    let point = |(x, y): (f32, f32)| center + egui::vec2(x, y) * icon_scale;
     let line = |points: &[(f32, f32)]| {
         for pair in points.windows(2) {
             painter.line_segment([point(pair[0]), point(pair[1])], stroke);
@@ -85,7 +86,7 @@ pub(crate) fn toolbar_icon(
                 (-7.0, -6.0),
             ]);
             if matches!(icon, ToolbarIcon::ActiveFilter) {
-                painter.circle_filled(point((7.0, 6.0)), 2.0, stroke.color);
+                painter.circle_filled(point((7.0, 6.0)), 2.0 * icon_scale, stroke.color);
             }
         }
         ToolbarIcon::Columns => {
@@ -143,6 +144,7 @@ mod tests {
     #[test]
     fn icon_buttons_keep_geometry_across_labels_and_states() {
         let context = egui::Context::default();
+        crate::design_system::configure_theme(&context);
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             ui.horizontal(|ui| {
                 let plain = toolbar_icon(

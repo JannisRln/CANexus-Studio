@@ -1,0 +1,399 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Measurement Configuration Topology — CANexus Studio</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'signal-blue': '#3B82F6',
+        'signal-emerald': '#10B981',
+        'signal-amber': '#F59E0B',
+        'signal-magenta': '#EC4899',
+        'signal-violet': '#8B5CF6',
+        'signal-cyan': '#06B6D4',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#FFFFFF',
+        'light-secondary': '#475569',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E2E8F0',
+        'light-on-secondary-container': '#1E293B',
+        'light-tertiary': '#004E48',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#CCFBF1',
+        'light-on-tertiary-container': '#0F766E',
+        'light-error': '#BF0715',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FEE2E2',
+        'light-on-error-container': '#7F1D1D',
+        'light-success': '#006E2D',
+        'light-on-success': '#FFFFFF',
+        'light-success-container': '#DCFCE7',
+        'light-on-success-container': '#14532D',
+        'light-warning': '#904D00',
+        'light-on-warning': '#FFFFFF',
+        'light-warning-container': '#FEF3C7',
+        'light-on-warning-container': '#78350F',
+        'light-background': '#F1F3F6',
+        'light-on-background': '#16191D',
+        'light-surface': '#F4F5F7',
+        'light-surface-dim': '#E5E8EC',
+        'light-surface-bright': '#FFFFFF',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F8F9FA',
+        'light-surface-container': '#EBEDF0',
+        'light-surface-container-high': '#E2E5E9',
+        'light-surface-container-highest': '#D8DCE2',
+        'light-on-surface': '#16191D',
+        'light-surface-variant': '#E2E5E9',
+        'light-on-surface-variant': '#4B525E',
+        'light-outline': '#6B7280',
+        'light-outline-variant': '#D0D4DC',
+        'light-inverse-surface': '#1E2128',
+        'light-inverse-on-surface': '#F4F5F7',
+        'light-inverse-primary': '#91A7FF',
+        'dark-primary': '#91A7FF',
+        'dark-on-primary': '#001B5E',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#FFFFFF',
+        'dark-secondary': '#94A3B8',
+        'dark-on-secondary': '#0F172A',
+        'dark-secondary-container': '#2A303B',
+        'dark-on-secondary-container': '#CBD5E1',
+        'dark-tertiary': '#5EEAD4',
+        'dark-on-tertiary': '#002B27',
+        'dark-tertiary-container': '#115E59',
+        'dark-on-tertiary-container': '#CCFBF1',
+        'dark-error': '#FCA5A5',
+        'dark-on-error': '#450A0A',
+        'dark-error-container': '#7F1D1D',
+        'dark-on-error-container': '#FEE2E2',
+        'dark-success': '#6EE7B7',
+        'dark-on-success': '#022C22',
+        'dark-success-container': '#14532D',
+        'dark-on-success-container': '#DCFCE7',
+        'dark-warning': '#FCD34D',
+        'dark-on-warning': '#451A03',
+        'dark-warning-container': '#78350F',
+        'dark-on-warning-container': '#FEF3C7',
+        'dark-background': '#14161A',
+        'dark-on-background': '#E6E8EC',
+        'dark-surface': '#181A1F',
+        'dark-surface-dim': '#121418',
+        'dark-surface-bright': '#2A2E37',
+        'dark-surface-container-lowest': '#111317',
+        'dark-surface-container-low': '#1D2026',
+        'dark-surface-container': '#23272E',
+        'dark-surface-container-high': '#2A2E37',
+        'dark-surface-container-highest': '#323742',
+        'dark-on-surface': '#E6E8EC',
+        'dark-surface-variant': '#2A2E37',
+        'dark-on-surface-variant': '#9BA3B0',
+        'dark-outline': '#6C7483',
+        'dark-outline-variant': '#323742',
+        'dark-inverse-surface': '#E6E8EC',
+        'dark-inverse-on-surface': '#181A1F',
+        'dark-inverse-primary': '#1D4ED8',
+      },
+      borderRadius: {
+        'none': '0px',
+        'xs': '2px',
+        'sm': '3px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '8px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-2xs': '2px',
+        'gutter-xs': '4px',
+        'gutter-sm': '6px',
+        'gutter-md': '8px',
+        'gutter-lg': '12px',
+        'gutter-xl': '16px',
+        'section': '24px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Hubot Sans"', 'sans-serif'],
+        'headline': ['"Hubot Sans"', 'sans-serif'],
+        'title': ['"Commissioner"', 'sans-serif'],
+        'body': ['"Commissioner"', 'sans-serif'],
+        'label': ['"Commissioner"', 'sans-serif'],
+        'mono': ['"Chivo Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '600' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'title-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '80ms',
+        'surface-enter': '120ms',
+        'surface-exit': '80ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Chivo+Mono:wght@400;500;600&amp;family=Commissioner:wght@400;500;600&amp;family=Hubot+Sans:wght@500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-background dark:bg-dark-background text-light-on-surface dark:text-dark-on-surface font-body antialiased">
+
+  <div class="min-h-[1024px] flex flex-col border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface dark:bg-dark-surface" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- 1. Native Window Title Bar -->
+    <header class="h-8 px-gutter-md bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between select-none">
+      <div class="flex items-center gap-gutter-md">
+        <div class="w-4 h-4 rounded-xs bg-light-primary-container dark:bg-dark-primary-container flex items-center justify-center">
+          <span class="material-symbols-outlined text-[12px] text-light-on-primary-container dark:text-dark-on-primary-container" aria-hidden="true">hub</span>
+        </div>
+        <span class="font-label text-label-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-md">Powertrain_HIL_Bench/canexus.toml</span>
+        <span class="font-mono text-mono-md text-light-warning dark:text-dark-warning" data-design-text-token="mono-md">*</span>
+        <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">— CANexus Studio</span>
+      </div>
+      <div class="flex items-center gap-gutter-xs">
+        <button type="button" aria-label="Minimize" class="w-7 h-6 flex items-center justify-center rounded-xs text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">remove</span></button>
+        <button type="button" aria-label="Maximize" class="w-7 h-6 flex items-center justify-center rounded-xs text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">crop_square</span></button>
+        <button type="button" aria-label="Close" class="w-7 h-6 flex items-center justify-center rounded-xs text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-error-container dark:hover:bg-dark-error-container"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span></button>
+      </div>
+    </header>
+
+    <!-- 2. Global Menu Bar -->
+    <nav aria-label="Global menu bar" class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-gutter-xs">
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface"><span data-design-text-token="label-md">File</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface"><span data-design-text-token="label-md">Edit</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface"><span data-design-text-token="label-md">View</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface"><span data-design-text-token="label-md">Measurement</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface"><span data-design-text-token="label-md">Widgets</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface"><span data-design-text-token="label-md">Tools</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface"><span data-design-text-token="label-md">Help</span></button>
+    </nav>
+
+    <!-- 3. Compact Global Icon Toolbar -->
+    <div class="h-8 px-gutter-md bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+      <div class="flex items-center gap-gutter-xs">
+        <button type="button" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">note_add</span></button>
+        <button type="button" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">folder_open</span></button>
+        <button type="button" class="h-6 px-gutter-sm rounded-sm flex items-center gap-gutter-xs text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high">
+          <span class="material-symbols-outlined text-[16px] text-light-primary dark:text-dark-primary" aria-hidden="true">save</span>
+          <span class="font-label text-label-sm" data-design-text-token="label-sm">Save*</span>
+        </button>
+        <div class="w-px h-4 bg-light-outline-variant dark:bg-dark-outline-variant mx-gutter-xs"></div>
+        <button type="button" class="h-6 px-gutter-md rounded-sm bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container flex items-center gap-gutter-xs">
+          <span class="material-symbols-outlined text-[14px]" aria-hidden="true">play_arrow</span>
+          <span class="font-label text-label-sm" data-design-text-token="label-sm">Start (F9)</span>
+        </button>
+      </div>
+      <button type="button" class="h-6 px-gutter-md rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-gutter-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+        <span class="material-symbols-outlined text-[14px]" aria-hidden="true">search</span>
+        <span class="font-body text-body-sm" data-design-text-token="body-sm">Command Palette...</span>
+        <span class="font-mono text-mono-sm" data-design-text-token="mono-sm">Ctrl+K</span>
+      </button>
+    </div>
+
+    <!-- 4. Central Dockable Engineering Workspace -->
+    <main class="flex-1 grid grid-cols-1 lg:grid-cols-12 divide-x divide-light-outline-variant dark:divide-dark-outline-variant">
+
+      <!-- Topology Canvas (9 cols) -->
+      <section class="lg:col-span-9 flex flex-col bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest">
+        <div class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+          <div class="flex items-center gap-gutter-sm">
+            <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">account_tree</span>
+            <span class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">Measurement Configuration — Bus &amp; Data-Flow Topology</span>
+          </div>
+          <div class="flex items-center gap-gutter-sm">
+            <button type="button" class="h-5 px-gutter-sm rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">+ Add Channel</button>
+            <button type="button" class="h-5 px-gutter-sm rounded-xs bg-light-surface-container-high dark:bg-dark-surface-container-high font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">+ Add Filter / Block</button>
+          </div>
+        </div>
+
+        <!-- Topology Data-Flow Graph -->
+        <div class="flex-1 p-section grid grid-cols-1 md:grid-cols-4 gap-section items-center relative">
+
+          <!-- Stage 1: Hardware Interfaces -->
+          <div class="flex flex-col gap-gutter-lg">
+            <span class="font-label text-label-sm uppercase text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">1. Hardware Interfaces</span>
+            <div class="border border-light-primary dark:border-dark-primary rounded bg-light-surface-container-low dark:bg-dark-surface-container-low p-gutter-md flex flex-col gap-gutter-xs">
+              <div class="flex items-center justify-between">
+                <span class="font-title text-title-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="title-sm">VN1640A · Ch1</span>
+                <span class="material-symbols-outlined text-[14px] text-light-success dark:text-dark-success" aria-hidden="true">check_circle</span>
+              </div>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">CAN FD · 500k / 2000k</span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">Term: 120 Ω On</span>
+            </div>
+
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container-low dark:bg-dark-surface-container-low p-gutter-md flex flex-col gap-gutter-xs">
+              <div class="flex items-center justify-between">
+                <span class="font-title text-title-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="title-sm">VN1640A · Ch2</span>
+                <span class="material-symbols-outlined text-[14px] text-light-success dark:text-dark-success" aria-hidden="true">check_circle</span>
+              </div>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">CAN 2.0B · 500 kbit/s</span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">Term: Off</span>
+            </div>
+          </div>
+
+          <!-- Stage 2: Bus Channels & Databases -->
+          <div class="flex flex-col gap-gutter-lg">
+            <span class="font-label text-label-sm uppercase text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">2. Bus &amp; Databases</span>
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container dark:bg-dark-surface-container p-gutter-md flex flex-col gap-gutter-xs">
+              <div class="flex items-center gap-gutter-xs">
+                <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">cable</span>
+                <span class="font-title text-title-sm" data-design-text-token="title-sm">CAN1 — Powertrain</span>
+              </div>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">DBC: Powertrain_v4.dbc</span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">42 Msgs · 184 Signals</span>
+            </div>
+
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container dark:bg-dark-surface-container p-gutter-md flex flex-col gap-gutter-xs">
+              <div class="flex items-center gap-gutter-xs">
+                <span class="material-symbols-outlined text-[14px] text-light-tertiary dark:text-dark-tertiary" aria-hidden="true">cable</span>
+                <span class="font-title text-title-sm" data-design-text-token="title-sm">CAN2 — Chassis / UDS</span>
+              </div>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">ARXML: Chassis_2026.arxml</span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">19 Msgs · ISO-TP 0x7E0</span>
+            </div>
+          </div>
+
+          <!-- Stage 3: Processing & Filtering -->
+          <div class="flex flex-col gap-gutter-lg">
+            <span class="font-label text-label-sm uppercase text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">3. Processing Pipeline</span>
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container-low dark:bg-dark-surface-container-low p-gutter-md flex flex-col gap-gutter-xs">
+              <div class="flex items-center gap-gutter-xs">
+                <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">filter_alt</span>
+                <span class="font-title text-title-sm" data-design-text-token="title-sm">Pass Filter: Powertrain</span>
+              </div>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">Allow: 0x0C0..0x2FF</span>
+              <span class="font-mono text-mono-sm text-light-success dark:text-dark-success" data-design-text-token="mono-sm">Active · 0 Drops</span>
+            </div>
+
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container-low dark:bg-dark-surface-container-low p-gutter-md flex flex-col gap-gutter-xs">
+              <div class="flex items-center gap-gutter-xs">
+                <span class="material-symbols-outlined text-[14px] text-light-warning dark:text-dark-warning" aria-hidden="true">code</span>
+                <span class="font-title text-title-sm" data-design-text-token="title-sm">Python Hook: CRC_Check</span>
+              </div>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">scripts/validate_crc8.py</span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">OnFrame(CAN1)</span>
+            </div>
+          </div>
+
+          <!-- Stage 4: Sinks & Widgets -->
+          <div class="flex flex-col gap-gutter-md">
+            <span class="font-label text-label-sm uppercase text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">4. Sinks &amp; Analysis</span>
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container dark:bg-dark-surface-container px-gutter-md py-gutter-sm flex items-center justify-between">
+              <span class="font-body text-body-sm" data-design-text-token="body-sm">Live CAN Trace</span>
+              <span class="font-mono text-mono-sm text-light-success dark:text-dark-success" data-design-text-token="mono-sm">Bound</span>
+            </div>
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container dark:bg-dark-surface-container px-gutter-md py-gutter-sm flex items-center justify-between">
+              <span class="font-body text-body-sm" data-design-text-token="body-sm">Signal Graphics</span>
+              <span class="font-mono text-mono-sm text-light-success dark:text-dark-success" data-design-text-token="mono-sm">Bound</span>
+            </div>
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container dark:bg-dark-surface-container px-gutter-md py-gutter-sm flex items-center justify-between">
+              <span class="font-body text-body-sm" data-design-text-token="body-sm">MF4 / BLF Recorder</span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">Armed</span>
+            </div>
+            <div class="border border-light-outline-variant dark:border-dark-outline-variant rounded bg-light-surface-container dark:bg-dark-surface-container px-gutter-md py-gutter-sm flex items-center justify-between">
+              <span class="font-body text-body-sm" data-design-text-token="body-sm">Interactive Generator</span>
+              <span class="font-mono text-mono-sm text-light-primary dark:text-dark-primary" data-design-text-token="mono-sm">TX Ready</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Dock: Selected Node Property Inspector -->
+      <aside class="lg:col-span-3 flex flex-col bg-light-surface dark:bg-dark-surface">
+        <div class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+          <div class="flex items-center gap-gutter-sm">
+            <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">tune</span>
+            <span class="font-label text-label-sm" data-design-text-token="label-sm">Property Inspector — VN1640A · Ch1</span>
+          </div>
+        </div>
+        <div class="p-gutter-md flex flex-col gap-gutter-md">
+          <div class="flex flex-col gap-gutter-xs">
+            <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Protocol Mode</span>
+            <select class="h-7 px-gutter-md rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-sm">
+              <option>ISO CAN FD (BRS Enabled)</option>
+              <option>Non-ISO CAN FD</option>
+              <option>Classical CAN 2.0B</option>
+            </select>
+          </div>
+          <div class="flex flex-col gap-gutter-xs">
+            <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Nominal Bitrate (kbit/s)</span>
+            <input type="text" value="500" class="h-7 px-gutter-md rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm">
+          </div>
+          <div class="flex flex-col gap-gutter-xs">
+            <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Data Phase Bitrate (kbit/s)</span>
+            <input type="text" value="2000" class="h-7 px-gutter-md rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant font-mono text-mono-sm">
+          </div>
+          <div class="flex items-center justify-between pt-gutter-sm border-t border-light-outline-variant dark:border-dark-outline-variant">
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">120 Ω Termination</span>
+            <input type="checkbox" checked class="rounded-xs border-light-outline dark:border-dark-outline text-light-primary dark:text-dark-primary">
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Listen-Only Mode</span>
+            <input type="checkbox" class="rounded-xs border-light-outline dark:border-dark-outline text-light-primary dark:text-dark-primary">
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- 5. Dedicated Page Tab Strip -->
+    <div class="h-7 px-gutter-md bg-light-surface-container-high dark:bg-dark-surface-container-high border-t border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-gutter-xs">
+      <button type="button" class="inline-flex items-center gap-gutter-xs h-6 px-gutter-md rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container">
+        <span class="material-symbols-outlined text-[14px]" aria-hidden="true">dashboard</span>
+        <span class="font-label text-label-sm" data-design-text-token="label-sm">1. Bus Analysis</span>
+      </button>
+      <button type="button" class="inline-flex items-center gap-gutter-xs h-6 px-gutter-md rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container">
+        <span class="material-symbols-outlined text-[14px]" aria-hidden="true">show_chart</span>
+        <span class="font-label text-label-sm" data-design-text-token="label-sm">2. Signal Plots</span>
+      </button>
+      <button type="button" class="inline-flex items-center gap-gutter-xs h-6 px-gutter-md rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant">
+        <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">account_tree</span>
+        <span class="font-label text-label-sm" data-design-text-token="label-sm">3. Measurement Setup</span>
+      </button>
+      <button type="button" aria-label="New Page" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">add</span>
+      </button>
+    </div>
+
+    <!-- 6. Compact Global Status Bar -->
+    <footer class="h-6 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-t border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+      <div class="flex items-center gap-gutter-lg">
+        <span data-design-text-token="mono-sm">Measurement: Stopped</span>
+        <span data-design-text-token="mono-sm">2 Channels Configured</span>
+      </div>
+      <div class="flex items-center gap-gutter-lg">
+        <span data-design-text-token="mono-sm">Dark · Compact</span>
+      </div>
+    </footer>
+  </div>
+
+
+
+</body></html>
