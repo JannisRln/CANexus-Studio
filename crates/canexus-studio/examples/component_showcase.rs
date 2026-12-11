@@ -78,10 +78,7 @@ impl PanelSpecs<SamplePanel> for SampleSpecs {
 
 fn sample_dock_layout() -> Arc<Workspace<SamplePanel>> {
     Arc::new(Workspace::new(Layout::new(
-        Some(Node::tabs(
-            vec![SamplePanel::Trace, SamplePanel::Plugin],
-            0,
-        )),
+        Some(Node::tabs(vec![SamplePanel::Trace, SamplePanel::Plugin], 0)),
         Vec::new(),
     )))
 }

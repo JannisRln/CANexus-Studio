@@ -1302,7 +1302,7 @@ def verify_floating_panels(app):
     selection = poll(selected_sequence, "Inspector did not show a selected Trace row")
 
     click_at_screen_position("Comparison Trace", "page tab", 3)
-    click_at_screen_position("Float Panel", "button")
+    click_at_screen_position("Float", "menu item")
     def one_floating_window(_nodes):
         windows = visible_x11_windows(app.pid)
         if len(windows) == len(main_windows) + 1 and main_windows <= windows:

@@ -593,12 +593,12 @@ function Invoke-FloatingPanelsOnlyAcceptance {
     $baselineHandles = [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id)
     Send-TargetRightClick -Process $Process -Element $inspector
     $mainWindow = Get-ApplicationWindow -Process $Process
-    $float = Wait-ForWindowElement -Window $mainWindow -Name 'Float Panel' `
-        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    $float = Wait-ForWindowElement -Window $mainWindow -Name 'Float' `
+        -ControlType ([System.Windows.Automation.ControlType]::MenuItem) -TimeoutSeconds $TimeoutSeconds
     if ($float.Current.ProcessId -ne $Process.Id -or -not $float.Current.IsEnabled) {
-        throw 'Float Panel menu action is disabled or not owned by the CANexus process.'
+        throw 'Float menu action is disabled or not owned by the CANexus process.'
     }
-    Invoke-WindowElement -Element $float -Name 'Float Panel'
+    Invoke-WindowElement -Element $float -Name 'Float'
 
     $floating = Wait-ForInspectorFloatingWindow -Process $Process `
         -MainWindowHandle $mainHandle -BaselineHandles $baselineHandles -TimeoutSeconds $TimeoutSeconds
