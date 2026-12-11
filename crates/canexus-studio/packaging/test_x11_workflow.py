@@ -1582,7 +1582,19 @@ def verify_setup_workflow(binary):
     click_at_screen_position("File", "button")
     click("Open recording setup")
     find("Close setup", "button")
-    enter("Record to", str(output))
+    # A successful AT-SPI grab_focus request only queues the focus action.
+    # Use real pointer input and verify the actual editor value before
+    # closing setup; otherwise a recording can start in the default folder.
+    click_at_screen_position("Record to", "entry")
+    poll(lambda nodes: True if any(
+        role == "entry" and name == "Record to"
+        and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+        for role, name, node in nodes
+    ) else None, "recording directory editor did not receive focus")
+    subprocess.run(["xdotool", "key", "Ctrl+a", "BackSpace"], check=True, timeout=5)
+    subprocess.run(["xdotool", "type", str(output)], check=True, timeout=5)
+    poll(lambda nodes: True if trace_entry_value(nodes, "Record to") == str(output)
+         else None, "recording directory editor did not contain the requested path")
     click("Close setup")
     absent("Record to")
 
@@ -1639,8 +1651,12 @@ def verify_setup_workflow(binary):
     poll(lambda nodes: True if any(n.startswith("Recording complete:") for _, n, _ in nodes)
          else None, "recording did not finalize", timeout=15)
     find("Capturing", "label")
-    assert any(p.is_file() and p.stat().st_size > 0 for p in output.rglob("*.pcapng")), \
-        "no finalized PCAPNG file"
+    final_status = poll(lambda nodes: next(
+        (name for _, name, _ in nodes if name.startswith("Recording complete:")), None),
+        "recording completion status missing")
+    assert any(p.is_file() and p.stat().st_size > 0 for p in output.rglob("*.pcapng")), (
+        f"no finalized PCAPNG file under {output}; {final_status}"
+    )
     click("Stop")
     find("Stopped", "label")
     assert list(project_dir.iterdir()) == [project_file], "project checkout was modified"
