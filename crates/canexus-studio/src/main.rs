@@ -70,12 +70,12 @@ use canexus_core::{
     ingest::ResourceManager,
     trace_history::SequenceAnchor,
 };
+use canexus_studio::{design_system, toolbar_icons};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockArea, DockContent, Layout, Node, Permissions, Placement, Target},
     layout::{SplitAxis, SplitSize},
 };
-use canexus_studio::{design_system, toolbar_icons};
 use design_system::configure_theme;
 use eframe::egui;
 use native_renderer::configure_renderer;
@@ -4952,7 +4952,11 @@ impl eframe::App for App {
             };
             match state {
                 "Capturing" => {
-                    design_system::components::status(ui, design_system::components::StatusKind::Success, state);
+                    design_system::components::status(
+                        ui,
+                        design_system::components::StatusKind::Success,
+                        state,
+                    );
                 }
                 "Stopping" => {
                     ui.colored_label(ui.visuals().warn_fg_color, state);

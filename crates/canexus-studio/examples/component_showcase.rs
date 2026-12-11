@@ -342,7 +342,14 @@ impl App {
         use toolbar_icons::{toolbar_icon, ToolbarIcon};
 
         ui.heading("Engineering controls");
-        if controls::button(ui, controls::ButtonKind::Secondary, "Open Craft docking showcase", true).clicked() {
+        if controls::button(
+            ui,
+            controls::ButtonKind::Secondary,
+            "Open Craft docking showcase",
+            true,
+        )
+        .clicked()
+        {
             self.dock_open = true;
             self.dock_layout = sample_dock_layout();
             self.dock_error = None;
@@ -374,7 +381,13 @@ impl App {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            controls::search_field(ui, "showcase-search", "Search samples", &mut self.filter, "CAN ID or signal");
+            controls::search_field(
+                ui,
+                "showcase-search",
+                "Search samples",
+                &mut self.filter,
+                "CAN ID or signal",
+            );
             controls::checkbox(ui, &mut self.brs, "BRS");
             controls::radio(ui, &mut self.fd, false, "Classical CAN");
             controls::radio(ui, &mut self.fd, true, "CAN FD");
@@ -475,7 +488,7 @@ impl eframe::App for App {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 let style = design_system::dock_style(ui);
-                let output = DockArea::new(egui::Id::new("showcase-dock"))
+                let output = DockArea::new(egui::Id::unique("showcase-dock"))
                     .native_windows(false)
                     .show_content(ui, &self.dock_layout, &style, &mut SamplePanels);
                 if let Err(error) = self

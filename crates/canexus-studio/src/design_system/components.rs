@@ -3,7 +3,7 @@
 //! The application owns IDs, commands, validation, selection and persistence.
 //! These helpers never start measurements or mutate project state.
 
-use std::{any::Any, hash::Hash, sync::Arc};
+use std::{any::Any, sync::Arc};
 
 use eframe::egui;
 
@@ -35,12 +35,14 @@ pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -
                     _ => (t.error_container, t.on_error_container, t.error, t.on_error),
                 };
                 v.override_text_color = None;
-                for state in [&mut v.widgets.inactive, &mut v.widgets.hovered] {
-                    state.bg_fill = fill;
-                    state.weak_bg_fill = fill;
-                    state.fg_stroke.color = text;
-                    state.bg_stroke.color = t.primary;
-                }
+                v.widgets.inactive.bg_fill = fill;
+                v.widgets.inactive.weak_bg_fill = fill;
+                v.widgets.inactive.fg_stroke.color = text;
+                v.widgets.inactive.bg_stroke.color = t.primary;
+                v.widgets.hovered.bg_fill = active_fill;
+                v.widgets.hovered.weak_bg_fill = active_fill;
+                v.widgets.hovered.fg_stroke.color = active_text;
+                v.widgets.hovered.bg_stroke.color = active_text;
                 v.widgets.active.bg_fill = active_fill;
                 v.widgets.active.weak_bg_fill = active_fill;
                 v.widgets.active.fg_stroke.color = active_text;
@@ -58,7 +60,12 @@ pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -
 }
 
 /// Native selectable action; the caller owns the selected value.
-pub fn toggle_button(ui: &mut egui::Ui, selected: bool, label: &str, enabled: bool) -> egui::Response {
+pub fn toggle_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     ui.add_enabled(enabled, egui::Button::selectable(selected, label))
 }
 
@@ -85,7 +92,7 @@ pub fn text_field(
 /// A single-line, named search field; matching and filtering belong to the host.
 pub fn search_field(
     ui: &mut egui::Ui,
-    id: impl Hash,
+    id: impl egui::AsIdSalt,
     label: &str,
     value: &mut String,
     hint: &str,
@@ -93,7 +100,9 @@ pub fn search_field(
     text_field(
         ui,
         label,
-        egui::TextEdit::singleline(value).id_salt(id).hint_text(hint),
+        egui::TextEdit::singleline(value)
+            .id_salt(id)
+            .hint_text(hint),
         false,
     )
 }
@@ -107,7 +116,7 @@ pub fn numeric_field(ui: &mut egui::Ui, label: &str, edit: egui::DragValue<'_>) 
 /// Labelled native combo box with caller-defined entries and stable identity.
 pub fn combo<R>(
     ui: &mut egui::Ui,
-    id: impl Hash,
+    id: impl egui::AsIdSalt,
     label: &str,
     selected: &str,
     contents: impl FnOnce(&mut egui::Ui) -> R,
@@ -126,7 +135,12 @@ pub fn checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Respo
 }
 
 /// Native radio choice preserving caller-owned state.
-pub fn radio<T: PartialEq>(ui: &mut egui::Ui, value: &mut T, choice: T, label: &str) -> egui::Response {
+pub fn radio<T: PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    choice: T,
+    label: &str,
+) -> egui::Response {
     ui.radio_value(value, choice, label)
 }
 
@@ -140,10 +154,7 @@ pub fn menu<R>(
 }
 
 /// Native context menu attached to the originating response.
-pub fn context_menu<R>(
-    response: &egui::Response,
-    contents: impl FnOnce(&mut egui::Ui) -> R,
-) {
+pub fn context_menu(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui)) {
     response.context_menu(contents);
 }
 
@@ -179,7 +190,7 @@ pub fn chrome<R>(
         .fill(t.surface_container)
         .stroke(egui::Stroke::new(fixed.separator, t.outline_variant))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width(ui.available_width().max(0.0));
             ui.set_min_height((height - fixed.separator * 2.0).max(0.0));
             ui.horizontal_wrapped(contents).inner
         })
@@ -220,11 +231,11 @@ pub fn widget_title<R>(
 /// Large virtualized tables must use the same row metrics, not this eager grid.
 pub fn table<R>(
     ui: &mut egui::Ui,
-    id: impl Hash,
+    id: impl egui::AsIdSalt,
     striped: bool,
     rows: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    let height = current_density(ui.ctx()).metrics().table_row;
+    let height = table_row_content_height(ui);
     egui::Grid::new(id)
         .min_row_height(height)
         .striped(striped)
@@ -249,7 +260,7 @@ pub fn table_header(ui: &mut egui::Ui, label: &str) -> egui::Response {
 /// Property inspector rows use the same geometry and native field editors.
 pub fn property_grid<R>(
     ui: &mut egui::Ui,
-    id: impl Hash,
+    id: impl egui::AsIdSalt,
     rows: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     table(ui, id, false, rows)
@@ -258,7 +269,7 @@ pub fn property_grid<R>(
 /// A native tree branch. The ID is independent of the visible label.
 pub fn tree_branch<R>(
     ui: &mut egui::Ui,
-    id: impl Hash,
+    id: impl egui::AsIdSalt,
     label: &str,
     contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::CollapsingResponse<R> {
@@ -387,35 +398,38 @@ mod tests {
                 configure_density(&ctx, density);
                 for scale in [1.0, 1.5, 2.0] {
                     ctx.set_pixels_per_point(scale);
-                    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                        chrome(ui, ChromeKind::GlobalToolbar, |ui| {
-                            assert!(button(ui, ButtonKind::Primary, "Apply", true).enabled());
-                            assert!(!button(ui, ButtonKind::Destructive, "Delete", false).enabled());
-                            toggle_button(ui, true, "Selected", true);
+                    let _ =
+                        ctx.run_ui(egui::RawInput::default(), |ui| {
+                            chrome(ui, ChromeKind::GlobalToolbar, |ui| {
+                                assert!(button(ui, ButtonKind::Primary, "Apply", true).enabled());
+                                assert!(
+                                    !button(ui, ButtonKind::Destructive, "Delete", false).enabled()
+                                );
+                                toggle_button(ui, true, "Selected", true);
+                            });
+                            let mut text = String::new();
+                            let mut number = 1;
+                            let mut checked = false;
+                            let mut mode = 0;
+                            search_field(ui, "search", "Search", &mut text, "CAN ID");
+                            numeric_field(ui, "Cycle", egui::DragValue::new(&mut number));
+                            checkbox(ui, &mut checked, "BRS");
+                            radio(ui, &mut mode, 1, "CAN FD");
+                            combo(ui, "combo", "Mode", "CAN", |ui| ui.label("CAN FD"));
+                            table(ui, "table", true, |ui| {
+                                table_header(ui, "CAN ID");
+                                ui.end_row();
+                                ui.monospace("0x18FEF100");
+                                ui.end_row();
+                            });
+                            status(ui, StatusKind::Success, "Bus online");
+                            notification(ui, StatusKind::Warning, "Warning", |ui| {
+                                ui.label("Synthetic sample")
+                            });
+                            page_tab(ui, true, "Page 1");
+                            empty_state(ui, "No widgets");
+                            assert!(table_row_content_height(ui) > 0.0);
                         });
-                        let mut text = String::new();
-                        let mut number = 1;
-                        let mut checked = false;
-                        let mut mode = 0;
-                        search_field(ui, "search", "Search", &mut text, "CAN ID");
-                        numeric_field(ui, "Cycle", egui::DragValue::new(&mut number));
-                        checkbox(ui, &mut checked, "BRS");
-                        radio(ui, &mut mode, 1, "CAN FD");
-                        combo(ui, "combo", "Mode", "CAN", |ui| ui.label("CAN FD"));
-                        table(ui, "table", true, |ui| {
-                            table_header(ui, "CAN ID");
-                            ui.end_row();
-                            ui.monospace("0x18FEF100");
-                            ui.end_row();
-                        });
-                        status(ui, StatusKind::Success, "Bus online");
-                        notification(ui, StatusKind::Warning, "Warning", |ui| {
-                            ui.label("Synthetic sample")
-                        });
-                        page_tab(ui, true, "Page 1");
-                        empty_state(ui, "No widgets");
-                        assert!(table_row_content_height(ui) > 0.0);
-                    });
                 }
             }
         }

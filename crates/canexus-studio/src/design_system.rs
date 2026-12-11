@@ -171,7 +171,10 @@ pub struct TypographyToken {
 impl TypographyToken {
     fn read(value: &Value) -> Self {
         Self {
-            family: value["fontFamily"].as_str().expect("font family").to_owned(),
+            family: value["fontFamily"]
+                .as_str()
+                .expect("font family")
+                .to_owned(),
             size: points(&value["fontSize"]),
             weight: value["fontWeight"].as_u64().expect("font weight") as u16,
             line_height: points(&value["lineHeight"]),
@@ -493,11 +496,31 @@ fn visuals(theme: egui::Theme) -> egui::Visuals {
     v.window_corner_radius = Radius::Md.corner();
     v.menu_corner_radius = v.window_corner_radius;
     for (state, fill, border, width) in [
-        (&mut v.widgets.noninteractive, t.surface_container, t.outline_variant, 1.0),
+        (
+            &mut v.widgets.noninteractive,
+            t.surface_container,
+            t.outline_variant,
+            1.0,
+        ),
         (&mut v.widgets.inactive, t.surface_container, t.outline, 1.0),
-        (&mut v.widgets.hovered, t.surface_container_high, t.primary, 1.0),
-        (&mut v.widgets.active, t.surface_container_highest, t.primary, 2.0),
-        (&mut v.widgets.open, t.surface_container_high, t.primary, 1.0),
+        (
+            &mut v.widgets.hovered,
+            t.surface_container_high,
+            t.primary,
+            1.0,
+        ),
+        (
+            &mut v.widgets.active,
+            t.surface_container_highest,
+            t.primary,
+            2.0,
+        ),
+        (
+            &mut v.widgets.open,
+            t.surface_container_high,
+            t.primary,
+            1.0,
+        ),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
@@ -514,7 +537,8 @@ fn apply_density(style: &mut egui::Style, density: Density) {
     style.spacing.interact_size.y = profile.control;
     style.spacing.icon_width = profile.icon;
     style.spacing.icon_width_inner = profile.icon * 0.5;
-    style.spacing.item_spacing = egui::vec2(Spacing::GutterXs.points(), Spacing::Gutter2xs.points());
+    style.spacing.item_spacing =
+        egui::vec2(Spacing::GutterXs.points(), Spacing::Gutter2xs.points());
     style.spacing.button_padding.x = profile.pane_padding[0];
     style.spacing.window_margin = egui::Margin::same(profile.pane_padding[1] as i8);
     // Keep existing bundled fonts until the candidate families are qualified.
@@ -615,46 +639,115 @@ mod tests {
             let reference = &source["colors"][name];
             assert_eq!(palette.primary, color(&reference["primary"]));
             assert_eq!(palette.on_primary, color(&reference["on-primary"]));
-            assert_eq!(palette.primary_container, color(&reference["primary-container"]));
-            assert_eq!(palette.on_primary_container, color(&reference["on-primary-container"]));
+            assert_eq!(
+                palette.primary_container,
+                color(&reference["primary-container"])
+            );
+            assert_eq!(
+                palette.on_primary_container,
+                color(&reference["on-primary-container"])
+            );
             assert_eq!(palette.secondary, color(&reference["secondary"]));
             assert_eq!(palette.on_secondary, color(&reference["on-secondary"]));
-            assert_eq!(palette.secondary_container, color(&reference["secondary-container"]));
-            assert_eq!(palette.on_secondary_container, color(&reference["on-secondary-container"]));
+            assert_eq!(
+                palette.secondary_container,
+                color(&reference["secondary-container"])
+            );
+            assert_eq!(
+                palette.on_secondary_container,
+                color(&reference["on-secondary-container"])
+            );
             assert_eq!(palette.tertiary, color(&reference["tertiary"]));
             assert_eq!(palette.on_tertiary, color(&reference["on-tertiary"]));
-            assert_eq!(palette.tertiary_container, color(&reference["tertiary-container"]));
-            assert_eq!(palette.on_tertiary_container, color(&reference["on-tertiary-container"]));
+            assert_eq!(
+                palette.tertiary_container,
+                color(&reference["tertiary-container"])
+            );
+            assert_eq!(
+                palette.on_tertiary_container,
+                color(&reference["on-tertiary-container"])
+            );
             assert_eq!(palette.error, color(&reference["error"]));
             assert_eq!(palette.on_error, color(&reference["on-error"]));
-            assert_eq!(palette.error_container, color(&reference["error-container"]));
-            assert_eq!(palette.on_error_container, color(&reference["on-error-container"]));
+            assert_eq!(
+                palette.error_container,
+                color(&reference["error-container"])
+            );
+            assert_eq!(
+                palette.on_error_container,
+                color(&reference["on-error-container"])
+            );
             assert_eq!(palette.success, color(&reference["success"]));
             assert_eq!(palette.on_success, color(&reference["on-success"]));
-            assert_eq!(palette.success_container, color(&reference["success-container"]));
-            assert_eq!(palette.on_success_container, color(&reference["on-success-container"]));
+            assert_eq!(
+                palette.success_container,
+                color(&reference["success-container"])
+            );
+            assert_eq!(
+                palette.on_success_container,
+                color(&reference["on-success-container"])
+            );
             assert_eq!(palette.warning, color(&reference["warning"]));
             assert_eq!(palette.on_warning, color(&reference["on-warning"]));
-            assert_eq!(palette.warning_container, color(&reference["warning-container"]));
-            assert_eq!(palette.on_warning_container, color(&reference["on-warning-container"]));
+            assert_eq!(
+                palette.warning_container,
+                color(&reference["warning-container"])
+            );
+            assert_eq!(
+                palette.on_warning_container,
+                color(&reference["on-warning-container"])
+            );
             assert_eq!(palette.background, color(&reference["background"]));
             assert_eq!(palette.on_background, color(&reference["on-background"]));
             assert_eq!(palette.surface, color(&reference["surface"]));
             assert_eq!(palette.surface_dim, color(&reference["surface-dim"]));
             assert_eq!(palette.surface_bright, color(&reference["surface-bright"]));
-            assert_eq!(palette.surface_container_lowest, color(&reference["surface-container-lowest"]));
-            assert_eq!(palette.surface_container_low, color(&reference["surface-container-low"]));
-            assert_eq!(palette.surface_container, color(&reference["surface-container"]));
-            assert_eq!(palette.surface_container_high, color(&reference["surface-container-high"]));
-            assert_eq!(palette.surface_container_highest, color(&reference["surface-container-highest"]));
+            assert_eq!(
+                palette.surface_container_lowest,
+                color(&reference["surface-container-lowest"])
+            );
+            assert_eq!(
+                palette.surface_container_low,
+                color(&reference["surface-container-low"])
+            );
+            assert_eq!(
+                palette.surface_container,
+                color(&reference["surface-container"])
+            );
+            assert_eq!(
+                palette.surface_container_high,
+                color(&reference["surface-container-high"])
+            );
+            assert_eq!(
+                palette.surface_container_highest,
+                color(&reference["surface-container-highest"])
+            );
             assert_eq!(palette.on_surface, color(&reference["on-surface"]));
-            assert_eq!(palette.surface_variant, color(&reference["surface-variant"]));
-            assert_eq!(palette.on_surface_variant, color(&reference["on-surface-variant"]));
+            assert_eq!(
+                palette.surface_variant,
+                color(&reference["surface-variant"])
+            );
+            assert_eq!(
+                palette.on_surface_variant,
+                color(&reference["on-surface-variant"])
+            );
             assert_eq!(palette.outline, color(&reference["outline"]));
-            assert_eq!(palette.outline_variant, color(&reference["outline-variant"]));
-            assert_eq!(palette.inverse_surface, color(&reference["inverse-surface"]));
-            assert_eq!(palette.inverse_on_surface, color(&reference["inverse-on-surface"]));
-            assert_eq!(palette.inverse_primary, color(&reference["inverse-primary"]));
+            assert_eq!(
+                palette.outline_variant,
+                color(&reference["outline-variant"])
+            );
+            assert_eq!(
+                palette.inverse_surface,
+                color(&reference["inverse-surface"])
+            );
+            assert_eq!(
+                palette.inverse_on_surface,
+                color(&reference["inverse-on-surface"])
+            );
+            assert_eq!(
+                palette.inverse_primary,
+                color(&reference["inverse-primary"])
+            );
         }
         assert_eq!(TypographyRole::MonoMd.token().size, 12.0);
         assert_eq!(TypographyRole::DisplayLg.token().letter_spacing, -0.5);
