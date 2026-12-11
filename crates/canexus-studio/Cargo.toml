@@ -8,7 +8,7 @@ publish = false
 
 [features]
 # Opt-in transition: keep the qualified legacy docking API until native parity is proven.
-craft-next = ["dep:craft-ui-next"]
+craft-next = ["dep:craft-ui-next", "dep:craft-behavior", "dep:craft-host", "dep:craft-window"]
 
 [dependencies]
 canexus-core = { path = "../canexus-core" }
@@ -19,6 +19,9 @@ canexus-plugin-isotp = { path = "../canexus-plugin-isotp" }
 canexus-plugin-native = { path = "../canexus-plugin-native" }
 craft-ui = { git = "https://github.com/storytold/craft-libs.git", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a", default-features = false, features = ["native-windows"] }
 craft-ui-next = { package = "craft-ui", git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
+craft-behavior = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
+craft-host = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
+craft-window = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
@@ -30,3 +33,7 @@ eframe = { version = "=0.37.0", default-features = false, features = ["accesskit
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu_no_default_features"] }
 wgpu = { version = "30.0", default-features = false, features = ["dx12"] }
+
+[[example]]
+name = "craft_next_dock_proof"
+required-features = ["craft-next"]

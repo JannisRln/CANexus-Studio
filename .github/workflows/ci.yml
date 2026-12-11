@@ -73,6 +73,11 @@ jobs:
       - name: Check opt-in Craft framework transition
         if: steps.workspace.outputs.present == 'true'
         run: cargo check --locked -p canexus-studio --all-targets --features craft-next
+      - name: Test and lint the next Craft docking adapter
+        if: steps.workspace.outputs.present == 'true'
+        run: |
+          cargo clippy --locked -p canexus-studio --features craft-next --example craft_next_dock_proof -- -D warnings
+          cargo test --locked -p canexus-studio --features craft-next --example craft_next_dock_proof
       - name: Build
         if: steps.workspace.outputs.present == 'true'
         run: cargo build --locked --workspace --all-targets

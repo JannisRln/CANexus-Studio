@@ -1,0 +1,21 @@
+# DEV-022/024/025 — Next Craft docking migration
+
+Status: **In Progress**. The owner requested full migration to the new Craft docking API. Branch `feat/DEV-022-craft-next-docking`; independent proof first, in coordination with #370, #371, #373, #374, #375, #376 and #377.
+
+The prerequisite #378 was merged at `7f1c841c61b5747a6c07b16e27fb194a7a1a83d7`. All five exact-head workflows passed (workspace, desktop, layout recovery, script engine, native hardware ABI). This does not qualify the new dock renderer.
+
+## Implementation increment
+
+- Direct optional imports of the already locked craft-behavior, craft-host and craft-window at the exact same Craft revision as the next facade.
+- `craft_next_layout.rs`: validated import/export between the toolkit-neutral project page and Craft workspace; stable widget IDs, existing provider payloads, deterministic node allocation and no-op node order retained. Native monitor coordinates are never serialized to the project. Errors fail closed, without editing the input.
+- `craft_next_dock_proof`: actual next Craft DockArea with host bodies, runtime install and frame hooks. Actions are applied to a candidate copy and committed to an in-memory page only if the portable projection validates. No physical bus, project writes or production renderer changes.
+- Adapter unit tests and opt-in Clippy/locked build plus X11/Windows smoke steps. The lockfile's desktop dependency list references three already resolved packages; no checksums or external versions changed. CI must verify the locked graph.
+
+## Outstanding cutover gates
+
+- Current portable schema permits arbitrary floating split trees, while the new Craft window is a single vertical column. Multi-group floats, fixed split sizes, dock-column/accordion nodes, minimized/iconic states need a lossless mapping or an accepted schema decision. The initial adapter explicitly rejects unsupported states rather than flattening or losing widgets.
+- Integrate the runtime, stable per-page Arc workspace, catalog and provider views into the production App; coordinate with the shell, project save and design-system owners. Use the CANexus project service for commands, save/conflicts and missing-provider policy; do not make Craft's workspace schema the portable file format.
+- Implement monitor listing, DPI/placement policy, cross-page/window drags, keyboard commands and full native lifecycle; verify Windows/X11/Wayland and mixed DPI, accessibility and performance.
+- Remove old Craft source and feature bridge only after equivalence and exact-head CI; keep the project/trace/measurement and plugin contracts intact.
+
+No local Cargo or rustfmt is available; network checkout is blocked. CI evidence is pending. This increment is not a full production migration, and does not change requirement status.
