@@ -950,8 +950,13 @@ impl ScriptUi {
                 && expression.len() <= MAX_RESOURCE_LEN
                 && !self.rows.iter().any(|row| row.expression == expression)
                 && self.rows.len() < MAX_RESOURCES_PER_KIND;
-            if components::button(ui, ButtonKind::Secondary, "Add reference", can_edit && valid)
-                .clicked()
+            if components::button(
+                ui,
+                ButtonKind::Secondary,
+                "Add reference",
+                can_edit && valid,
+            )
+            .clicked()
             {
                 let mut references: Vec<_> =
                     self.rows.iter().map(|row| row.expression.clone()).collect();
@@ -1186,20 +1191,17 @@ impl ScriptUi {
             }
             components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
                 let ready = can_launch && row.enabled && !busy;
-                if components::button(ui, ButtonKind::Primary, "Run script", ready).clicked()
-                {
+                if components::button(ui, ButtonKind::Primary, "Run script", ready).clicked() {
                     launch = Some(None);
                 }
                 if components::button(ui, ButtonKind::Secondary, "Discover tests", ready).clicked()
                 {
                     launch = Some(Some(TestSelection::Discover));
                 }
-                if components::button(ui, ButtonKind::Secondary, "Run all tests", ready).clicked()
-                {
+                if components::button(ui, ButtonKind::Secondary, "Run all tests", ready).clicked() {
                     launch = Some(Some(TestSelection::All));
                 }
-                if components::button(ui, ButtonKind::Destructive, "Stop script", busy).clicked()
-                {
+                if components::button(ui, ButtonKind::Destructive, "Stop script", busy).clicked() {
                     row.stop();
                 }
                 if components::button(
@@ -1231,7 +1233,8 @@ impl ScriptUi {
                         .max_height(220.0)
                         .show(ui, |ui| {
                             components::table(ui, "script-test-results", true, |ui| {
-                                for header in ["Test case", "Line", "Result", "Duration", "Detail"] {
+                                for header in ["Test case", "Line", "Result", "Duration", "Detail"]
+                                {
                                     components::table_header(ui, header);
                                 }
                                 ui.end_row();
@@ -1283,13 +1286,17 @@ impl ScriptUi {
                         {
                             launch = Some(Some(TestSelection::Only(names)));
                         }
-                        if components::button(ui, ButtonKind::Secondary, "Copy JSON report", true).clicked() {
+                        if components::button(ui, ButtonKind::Secondary, "Copy JSON report", true)
+                            .clicked()
+                        {
                             if let Ok(json) = report.json() {
                                 ui.ctx().copy_text(json);
                             }
                         }
                         if let Some(xml) = report.junit_xml() {
-                            if components::button(ui, ButtonKind::Secondary, "Copy JUnit XML", true).clicked() {
+                            if components::button(ui, ButtonKind::Secondary, "Copy JUnit XML", true)
+                                .clicked()
+                            {
                                 ui.ctx().copy_text(xml);
                             }
                         }
@@ -1322,7 +1329,8 @@ impl ScriptUi {
                         },
                         &format!("{dropped} bytes dropped · {trimmed} bytes trimmed"),
                     );
-                    if components::button(ui, ButtonKind::Secondary, "Copy output", true).clicked() {
+                    if components::button(ui, ButtonKind::Secondary, "Copy output", true).clicked()
+                    {
                         ui.ctx().copy_text(format!(
                             "{}\n{}",
                             String::from_utf8_lossy(&view.stdout),
