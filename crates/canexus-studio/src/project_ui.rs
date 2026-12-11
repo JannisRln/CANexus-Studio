@@ -20,7 +20,7 @@ use std::{
 use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
     LoadedProject, ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch,
-    RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveOutcome,
+    RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
     DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
@@ -167,7 +167,7 @@ impl ResourceScanJob {
 type WorkspaceSaveResult = (
     WorkspaceEdit,
     ProjectSaveDraft,
-    Result<ProjectSaveReport, String>,
+    Result<ProjectSaveReport, WorkspaceSaveError>,
 );
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type WorkspaceMerge = (Option<WorkspaceDefinition>, Option<WorkspaceDefinition>);
@@ -222,10 +222,12 @@ pub struct ProjectUi {
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
+    save_status: StatusKind,
     workspace_merge: Option<WorkspaceMerge>,
     save_requested: bool,
     workspace_merge_pending: bool,
     save_recovery_required: bool,
+    save_reload_required: bool,
     navigation_dir: Option<PathBuf>,
     navigation: Option<Navigation>,
     navigation_save: Option<mpsc::Receiver<Result<(), String>>>,
@@ -280,10 +282,12 @@ impl ProjectUi {
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
+            save_status: StatusKind::Neutral,
             workspace_merge: None,
             save_requested: false,
             workspace_merge_pending: false,
             save_recovery_required: false,
+            save_reload_required: false,
             navigation_dir: store_path
                 .as_deref()
                 .and_then(Path::parent)
@@ -430,6 +434,8 @@ impl ProjectUi {
         }
         self.channel_history = ChannelHistory::default();
         self.channel_message = None;
+        self.workspace_message = None;
+        self.save_status = StatusKind::Neutral;
         if self.script_draft.take().is_some() {
             self.scripts
                 .get_mut()
@@ -473,6 +479,9 @@ impl ProjectUi {
         if self.workspace_busy() || self.channels.is_busy() {
             return Some("A project or mapping operation is already in progress".into());
         }
+        if self.save_reload_required {
+            return Some("Reload the saved project before retrying".into());
+        }
         if self.workspace_merge_pending {
             return Some("Restore the saved merged layout before saving another draft".into());
         }
@@ -515,12 +524,13 @@ impl ProjectUi {
         thread::Builder::new()
             .name("project-save".into())
             .spawn(move || {
-                let result = editor.save_project(&draft).map_err(|error| error.to_string());
+                let result = editor.save_project(&draft);
                 let _ = sender.send((editor, draft, result));
             })
             .map_err(|error| error.to_string())?;
         self.workspace_save = Some(receiver);
         self.workspace_message = Some("Saving project…".into());
+        self.save_status = StatusKind::Info;
         Ok(())
     }
 
@@ -576,6 +586,11 @@ impl ProjectUi {
 
     pub(crate) fn workspace_message(&self) -> Option<&str> {
         self.workspace_message.as_deref()
+    }
+
+    /// The semantic status of the project save feedback.
+    pub(crate) fn workspace_message_kind(&self) -> StatusKind {
+        self.save_status
     }
 
     pub(crate) fn navigation(&self) -> Option<&Navigation> {
@@ -682,6 +697,8 @@ impl ProjectUi {
                 let message = match report.pages {
                     Ok(outcome) => {
                         self.save_recovery_required = false;
+                        self.save_reload_required = false;
+                        self.save_status = StatusKind::Success;
                         let saved = editor.workspace().cloned();
                         if let Some(project) = &mut self.open {
                             project.definition.workspace.clone_from(&saved);
@@ -705,6 +722,7 @@ impl ProjectUi {
                     }
                     Err(error) => {
                         self.save_recovery_required = true;
+                        self.save_status = StatusKind::Warning;
                         format!(
                             "Project save incomplete (manifest: {:?}): {error}. Retry the same page draft.",
                             report.manifest
@@ -715,11 +733,18 @@ impl ProjectUi {
                 message
             }
             Some((editor, _, Err(error))) => {
+                if matches!(&error, WorkspaceSaveError::Conflict) {
+                    self.save_recovery_required = true;
+                    self.save_reload_required = true;
+                }
+                self.save_status = StatusKind::Error;
                 self.workspace_edit = Some(editor);
                 format!("Unable to save project: {error}")
             }
             None => {
                 self.save_recovery_required = true;
+                self.save_reload_required = true;
+                self.save_status = StatusKind::Error;
                 "Project save worker stopped unexpectedly; reload before retrying".into()
             }
         });
@@ -833,6 +858,8 @@ impl ProjectUi {
             self.workspace_merge = None;
             self.workspace_merge_pending = false;
             self.save_recovery_required = false;
+            self.save_reload_required = false;
+            self.save_status = StatusKind::Neutral;
             self.navigation = None;
             self.channel_draft.clear();
             self.channel_history = ChannelHistory::default();
@@ -872,6 +899,8 @@ impl ProjectUi {
                     self.workspace_merge = None;
                     self.workspace_merge_pending = false;
                     self.save_recovery_required = false;
+                    self.save_reload_required = false;
+                    self.save_status = StatusKind::Neutral;
                     self.channel_draft = project.definition.channels.clone();
                     self.channel_history = ChannelHistory::default();
                     self.new_channel_name.clear();
