@@ -31,6 +31,9 @@ use craft_ui_next::{
 use craft_window::system::SystemWindows;
 use eframe::egui;
 
+#[path = "craft_next_transfer.rs"]
+mod transfer;
+
 use crate::{native_monitors, Panel};
 use canexus_studio::design_system::{craft_next::root_appearance, Density};
 
@@ -86,6 +89,7 @@ pub(crate) struct Drawn {
     pub(crate) replacement: Option<LegacyLayout<Panel>>,
     pub(crate) error: Option<String>,
     visible: usize,
+    transfer: Option<transfer::Transfer>,
 }
 
 #[derive(Default)]
@@ -147,8 +151,9 @@ impl Host {
             .unwrap_or(0);
         self.next_window = self.next_window.max(floor.saturating_add(1));
         let mut candidate = layout.clone();
-        let drawn = self.show_area(ui, id, &root, content)?;
+        let drawn = self.show_area(ui, id, &root, layout, content)?;
         let visible = drawn.visible;
+        let mut cross_transfer = drawn.transfer;
         let mut error = drawn.error;
         let mut additions = Vec::new();
         if let Some(replacement) = drawn.replacement {
@@ -196,13 +201,16 @@ impl Host {
                             replacement: None,
                             error: None,
                             visible: 0,
+                            transfer: None,
                         }),
                         None,
                     );
                 }
-                let drawn = self.show_area(ui, area, &local, content);
+                let drawn = self.show_area(ui, area, &local, layout, content);
                 if class != egui::ViewportClass::EmbeddedWindow
-                    && drawn.as_ref().is_ok_and(|drawn| drawn.visible >= 3 && drawn.error.is_none())
+                    && drawn
+                        .as_ref()
+                        .is_ok_and(|drawn| drawn.visible >= 3 && drawn.error.is_none())
                     && has_axis(&window.root, SplitAxis::Horizontal)
                     && has_axis(&window.root, SplitAxis::Vertical)
                 {
@@ -230,7 +238,8 @@ impl Host {
                 (false, drawn, geometry)
             });
             let Some((dock, drawn, geometry)) = result else {
-                error = Some("Unable to create native workspace window; the layout is retained".into());
+                error =
+                    Some("Unable to create native workspace window; the layout is retained".into());
                 windows.push(window.clone());
                 continue;
             };
@@ -241,6 +250,9 @@ impl Host {
             let mut updated = window.clone();
             match drawn {
                 Ok(drawn) => {
+                    if drawn.transfer.is_some() {
+                        cross_transfer = drawn.transfer;
+                    }
                     if drawn.error.is_some() {
                         error = drawn.error;
                     }
@@ -291,19 +303,24 @@ impl Host {
             windows.push(window.with_id(id));
         }
         candidate.floating = windows;
-        if let Err(problem) = candidate.validate() {
+        let checked = cross_transfer
+            .map_or(Ok(()), |transfer| transfer.apply(&mut candidate))
+            .and_then(|_| candidate.validate().map_err(|error| error.to_string()));
+        if let Err(problem) = checked {
             // Keep the entire old forest on error; never publish only one
             // side of a move between workspaces.
             return Ok(Drawn {
                 replacement: None,
                 error: Some(format!("Workspace transaction refused: {problem}")),
                 visible,
+                transfer: None,
             });
         }
         Ok(Drawn {
             replacement: (candidate != *layout).then_some(candidate),
             error,
             visible,
+            transfer: None,
         })
     }
 
@@ -312,6 +329,7 @@ impl Host {
         ui: &mut egui::Ui,
         id: egui::Id,
         layout: &LegacyLayout<Panel>,
+        forest: &LegacyLayout<Panel>,
         content: &mut C,
     ) -> Result<Drawn, String> {
         self.seen.insert(id);
@@ -343,16 +361,22 @@ impl Host {
             .close_menu_items(false)
             .close_button(false);
         let mut bodies = Bodies(content, HashSet::new());
-        let output = ui
+        let (output, transfer) = ui
             .push_id(id, |ui| {
-                DockArea::new(
+                let output = DockArea::new(
                     "CANexus workspace",
                     Bind::given(Arc::clone(&cache.workspace)),
                     &cache.specs,
                     &mut bodies,
                     config,
                 )
-                .show(ui)
+                .show(ui);
+                let transfer = if output.error.is_none() {
+                    transfer::receive(ui, &output.response, layout, forest)
+                } else {
+                    None
+                };
+                (output, transfer)
             })
             .inner;
         let visible = bodies.1.len();
@@ -361,6 +385,7 @@ impl Host {
                 replacement: None,
                 error: Some("Next Craft rejected the dock geometry".into()),
                 visible,
+                transfer: None,
             });
         }
         let mut actions = output.actions;
@@ -370,6 +395,7 @@ impl Host {
                 replacement: None,
                 error: None,
                 visible,
+                transfer,
             });
         }
         let mut candidate = (*cache.workspace).clone();
@@ -385,12 +411,14 @@ impl Host {
                     replacement: Some(replacement),
                     error: None,
                     visible,
+                    transfer,
                 })
             }
             Err(error) => Ok(Drawn {
                 replacement: None,
                 error: Some(format!("Next Craft layout edit refused: {error}")),
                 visible,
+                transfer,
             }),
         }
     }
@@ -422,9 +450,12 @@ pub(crate) fn close_guard(ctx: &egui::Context, allow: bool) -> bool {
 
 fn has_axis(node: &LegacyNode<Panel>, wanted: SplitAxis) -> bool {
     match node {
-        LegacyNode::Split { axis, first, second, .. } => {
-            *axis == wanted || has_axis(first, wanted) || has_axis(second, wanted)
-        }
+        LegacyNode::Split {
+            axis,
+            first,
+            second,
+            ..
+        } => *axis == wanted || has_axis(first, wanted) || has_axis(second, wanted),
         _ => false,
     }
 }

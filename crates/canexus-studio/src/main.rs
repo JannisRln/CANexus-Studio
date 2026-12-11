@@ -5551,12 +5551,21 @@ impl eframe::App for App {
             if self.smoke_stopped && self.capture.is_none() {
                 #[cfg(feature = "craft-next")]
                 if let Some(started) = self.next_dock_smoke {
-                    if !self.next_dock.as_ref().is_some_and(craft_next_host::Host::native_split_rendered) {
-                        assert!(started.elapsed() < Duration::from_secs(15), "Native mixed-split workspace did not render");
+                    if !self
+                        .next_dock
+                        .as_ref()
+                        .is_some_and(craft_next_host::Host::native_split_rendered)
+                    {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(15),
+                            "Native mixed-split workspace did not render"
+                        );
                         ui.ctx().request_repaint_after(Duration::from_millis(50));
                         return;
                     }
-                    println!("Rendered three visible widget bodies in a native mixed-split workspace.");
+                    println!(
+                        "Rendered three visible widget bodies in a native mixed-split workspace."
+                    );
                 }
                 assert!(snapshot
                     .rows

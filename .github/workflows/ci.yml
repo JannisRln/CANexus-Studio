@@ -81,7 +81,7 @@ jobs:
         run: |
           cargo clippy --locked -p canexus-studio --features craft-next --all-targets -- -D warnings
           cargo test --locked -p canexus-studio --features craft-next --example craft_next_dock_proof
-          cargo test --locked -p canexus-studio --features craft-next craft_next_host::tests::
+          cargo test --locked -p canexus-studio --features craft-next craft_next_host::
       - name: Build
         if: steps.workspace.outputs.present == 'true'
         run: cargo build --locked --workspace --all-targets
