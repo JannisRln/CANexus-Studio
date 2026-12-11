@@ -1,0 +1,423 @@
+//! Shared native engineering controls built on egui and the existing Craft adapter.
+//!
+//! The application owns IDs, commands, validation, selection and persistence.
+//! These helpers never start measurements or mutate project state.
+
+use std::{any::Any, hash::Hash, sync::Arc};
+
+use eframe::egui;
+
+use super::{chrome_metrics, current_density, theme_for, Radius, Spacing, TypographyRole};
+
+/// Standard action prominence; destructive actions still require host policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    Primary,
+    Secondary,
+    Destructive,
+    Quiet,
+}
+
+/// Renders a native button with shared state styling and keyboard semantics.
+pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -> egui::Response {
+    ui.scope(|ui| {
+        let t = theme_for(ui.visuals());
+        let v = ui.visuals_mut();
+        match kind {
+            ButtonKind::Primary | ButtonKind::Destructive => {
+                let (fill, text, active_fill, active_text) = match kind {
+                    ButtonKind::Primary => (
+                        t.primary_container,
+                        t.on_primary_container,
+                        t.primary,
+                        t.on_primary,
+                    ),
+                    _ => (t.error_container, t.on_error_container, t.error, t.on_error),
+                };
+                v.override_text_color = None;
+                for state in [&mut v.widgets.inactive, &mut v.widgets.hovered] {
+                    state.bg_fill = fill;
+                    state.weak_bg_fill = fill;
+                    state.fg_stroke.color = text;
+                    state.bg_stroke.color = t.primary;
+                }
+                v.widgets.active.bg_fill = active_fill;
+                v.widgets.active.weak_bg_fill = active_fill;
+                v.widgets.active.fg_stroke.color = active_text;
+                v.widgets.active.bg_stroke.color = active_text;
+            }
+            ButtonKind::Quiet => {
+                v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            }
+            ButtonKind::Secondary => {}
+        }
+        ui.add_enabled(enabled, egui::Button::new(label))
+    })
+    .inner
+}
+
+/// Native selectable action; the caller owns the selected value.
+pub fn toggle_button(ui: &mut egui::Ui, selected: bool, label: &str, enabled: bool) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::selectable(selected, label))
+}
+
+/// A visible field label linked to its native accessibility node.
+pub fn text_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    edit: egui::TextEdit<'_>,
+    invalid: bool,
+) -> egui::Response {
+    let label = ui.label(label);
+    ui.scope(|ui| {
+        if invalid {
+            let error = theme_for(ui.visuals()).error;
+            let v = ui.visuals_mut();
+            v.widgets.inactive.bg_stroke.color = error;
+            v.widgets.hovered.bg_stroke.color = error;
+        }
+        ui.add(edit).labelled_by(label.id)
+    })
+    .inner
+}
+
+/// A single-line, named search field; matching and filtering belong to the host.
+pub fn search_field(
+    ui: &mut egui::Ui,
+    id: impl Hash,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+) -> egui::Response {
+    text_field(
+        ui,
+        label,
+        egui::TextEdit::singleline(value).id_salt(id).hint_text(hint),
+        false,
+    )
+}
+
+/// A labelled numeric editor; the host supplies range, unit and speed.
+pub fn numeric_field(ui: &mut egui::Ui, label: &str, edit: egui::DragValue<'_>) -> egui::Response {
+    let label = ui.label(label);
+    ui.add(edit).labelled_by(label.id)
+}
+
+/// Labelled native combo box with caller-defined entries and stable identity.
+pub fn combo<R>(
+    ui: &mut egui::Ui,
+    id: impl Hash,
+    label: &str,
+    selected: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let label = ui.label(label);
+    let response = egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .show_ui(ui, contents);
+    response.response.clone().labelled_by(label.id);
+    response
+}
+
+/// Native check box preserving keyboard and screen-reader behavior.
+pub fn checkbox(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    ui.checkbox(value, label)
+}
+
+/// Native radio choice preserving caller-owned state.
+pub fn radio<T: PartialEq>(ui: &mut egui::Ui, value: &mut T, choice: T, label: &str) -> egui::Response {
+    ui.radio_value(value, choice, label)
+}
+
+/// Shared native menu button, including nested egui menus.
+pub fn menu<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    ui.menu_button(label, contents)
+}
+
+/// Native context menu attached to the originating response.
+pub fn context_menu<R>(
+    response: &egui::Response,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) {
+    response.context_menu(contents);
+}
+
+/// Shared tonal chrome roles, independent of application behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromeKind {
+    Menu,
+    GlobalToolbar,
+    WidgetToolbar,
+    WidgetTitle,
+    PageStrip,
+    StatusBar,
+}
+
+/// A wrapping native chrome row with a shared logical minimum height.
+pub fn chrome<R>(
+    ui: &mut egui::Ui,
+    kind: ChromeKind,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let density = current_density(ui.ctx()).metrics();
+    let fixed = chrome_metrics();
+    let height = match kind {
+        ChromeKind::Menu => fixed.menu_bar,
+        ChromeKind::GlobalToolbar => density.global_toolbar,
+        ChromeKind::WidgetToolbar => density.widget_toolbar,
+        ChromeKind::WidgetTitle => density.widget_title,
+        ChromeKind::PageStrip => fixed.page_strip,
+        ChromeKind::StatusBar => fixed.status_bar,
+    };
+    let t = theme_for(ui.visuals());
+    egui::Frame::new()
+        .fill(t.surface_container)
+        .stroke(egui::Stroke::new(fixed.separator, t.outline_variant))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((height - fixed.separator * 2.0).max(0.0));
+            ui.horizontal_wrapped(contents).inner
+        })
+}
+
+/// A toolbar group keeps related actions together without assigning shortcuts.
+pub fn toolbar_group<R>(
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.horizontal_wrapped(contents)
+}
+
+/// Page tab presentation; page identity and lifecycle are host-owned.
+pub fn page_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        let t = theme_for(ui.visuals());
+        ui.visuals_mut().selection.bg_fill = t.surface_container_lowest;
+        ui.add(egui::Button::selectable(selected, label).corner_radius(Radius::Default.corner()))
+    })
+    .inner
+}
+
+/// Standard labelled widget title with an optional host-owned action group.
+/// Craft docked widgets use the shared DockStyle rather than a second title bar.
+pub fn widget_title<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    actions: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    chrome(ui, ChromeKind::WidgetTitle, |ui| {
+        ui.label(egui::RichText::new(title).font(TypographyRole::LabelMd.font()));
+        actions(ui)
+    })
+}
+
+/// Shared grid for modest property and engineering tables.
+/// Large virtualized tables must use the same row metrics, not this eager grid.
+pub fn table<R>(
+    ui: &mut egui::Ui,
+    id: impl Hash,
+    striped: bool,
+    rows: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let height = current_density(ui.ctx()).metrics().table_row;
+    egui::Grid::new(id)
+        .min_row_height(height)
+        .striped(striped)
+        .show(ui, rows)
+}
+
+/// A virtualized row's content height, excluding the existing egui row gap.
+pub fn table_row_content_height(ui: &egui::Ui) -> f32 {
+    let row = current_density(ui.ctx()).metrics().table_row;
+    (row - ui.spacing().item_spacing.y).max(1.0)
+}
+
+/// Standard table header label.
+pub fn table_header(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.label(
+        egui::RichText::new(label)
+            .font(TypographyRole::LabelSm.font())
+            .color(theme_for(ui.visuals()).on_surface_variant),
+    )
+}
+
+/// Property inspector rows use the same geometry and native field editors.
+pub fn property_grid<R>(
+    ui: &mut egui::Ui,
+    id: impl Hash,
+    rows: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    table(ui, id, false, rows)
+}
+
+/// A native tree branch. The ID is independent of the visible label.
+pub fn tree_branch<R>(
+    ui: &mut egui::Ui,
+    id: impl Hash,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::CollapsingResponse<R> {
+    egui::CollapsingHeader::new(label)
+        .id_salt(id)
+        .show(ui, contents)
+}
+
+/// Semantic feedback always carries a visible, meaningful text label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusKind {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl StatusKind {
+    /// Returns the canonical foreground color for the effective theme.
+    pub fn foreground(self, visuals: &egui::Visuals) -> egui::Color32 {
+        let t = theme_for(visuals);
+        match self {
+            Self::Neutral => t.on_surface_variant,
+            Self::Info => t.primary,
+            Self::Success => t.success,
+            Self::Warning => t.warning,
+            Self::Error => t.error,
+        }
+    }
+
+    /// Returns the container and on-container color pair.
+    pub fn container(self, visuals: &egui::Visuals) -> (egui::Color32, egui::Color32) {
+        let t = theme_for(visuals);
+        match self {
+            Self::Neutral => (t.surface_container, t.on_surface),
+            Self::Info => (t.primary_container, t.on_primary_container),
+            Self::Success => (t.success_container, t.on_success_container),
+            Self::Warning => (t.warning_container, t.on_warning_container),
+            Self::Error => (t.error_container, t.on_error_container),
+        }
+    }
+}
+
+/// A status text label suitable for dense engineering surfaces.
+pub fn status(ui: &mut egui::Ui, kind: StatusKind, label: &str) -> egui::Response {
+    ui.colored_label(kind.foreground(ui.visuals()), label)
+}
+
+/// A persistent inline notification; the host owns dismissal and lifetime.
+pub fn notification<R>(
+    ui: &mut egui::Ui,
+    kind: StatusKind,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let (fill, foreground) = kind.container(ui.visuals());
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, kind.foreground(ui.visuals())))
+        .corner_radius(Radius::Default.corner())
+        .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
+        .show(ui, |ui| {
+            ui.visuals_mut().override_text_color = Some(foreground);
+            ui.strong(title);
+            contents(ui)
+        })
+}
+
+/// A native modal; caller interprets its outcome and cancellation.
+pub fn dialog<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::ModalResponse<R> {
+    egui::Modal::new(id).show(ctx, |ui| {
+        ui.heading(title);
+        contents(ui)
+    })
+}
+
+/// Contextual empty state, for a panel that permits explanatory text.
+/// Do not use this in the normal empty Trace table.
+pub fn empty_state(ui: &mut egui::Ui, message: &str) -> egui::Response {
+    ui.weak(message)
+}
+
+/// Native typed drag source; the host supplies an application-level payload.
+pub fn drag_source<P: Any + Send + Sync, R>(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    payload: P,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.dnd_drag_source(id, payload, contents)
+}
+
+/// Native typed drop target; receiving a payload is not an implicit command.
+/// The host must revalidate target, identity and authorization before mutation.
+pub fn drop_zone<P: Any + Send + Sync, R>(
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::InnerResponse<R>, Option<Arc<P>>) {
+    let t = theme_for(ui.visuals());
+    let frame = egui::Frame::new()
+        .fill(t.surface)
+        .stroke(egui::Stroke::new(1.0, t.outline))
+        .corner_radius(Radius::Default.corner())
+        .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8));
+    ui.dnd_drop_zone(frame, contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::design_system::{configure_density, configure_theme, Density};
+
+    #[test]
+    fn shared_components_render_in_each_theme_and_density() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&ctx, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    ctx.set_pixels_per_point(scale);
+                    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        chrome(ui, ChromeKind::GlobalToolbar, |ui| {
+                            assert!(button(ui, ButtonKind::Primary, "Apply", true).enabled());
+                            assert!(!button(ui, ButtonKind::Destructive, "Delete", false).enabled());
+                            toggle_button(ui, true, "Selected", true);
+                        });
+                        let mut text = String::new();
+                        let mut number = 1;
+                        let mut checked = false;
+                        let mut mode = 0;
+                        search_field(ui, "search", "Search", &mut text, "CAN ID");
+                        numeric_field(ui, "Cycle", egui::DragValue::new(&mut number));
+                        checkbox(ui, &mut checked, "BRS");
+                        radio(ui, &mut mode, 1, "CAN FD");
+                        combo(ui, "combo", "Mode", "CAN", |ui| ui.label("CAN FD"));
+                        table(ui, "table", true, |ui| {
+                            table_header(ui, "CAN ID");
+                            ui.end_row();
+                            ui.monospace("0x18FEF100");
+                            ui.end_row();
+                        });
+                        status(ui, StatusKind::Success, "Bus online");
+                        notification(ui, StatusKind::Warning, "Warning", |ui| {
+                            ui.label("Synthetic sample")
+                        });
+                        page_tab(ui, true, "Page 1");
+                        empty_state(ui, "No widgets");
+                        assert!(table_row_content_height(ui) > 0.0);
+                    });
+                }
+            }
+        }
+    }
+}

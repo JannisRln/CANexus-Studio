@@ -1,10 +1,6 @@
 //! Standalone interactive component showcase with deterministic synthetic values.
 
-#[path = "../src/design_system.rs"]
-mod design_system;
-
-#[path = "../src/toolbar_icons.rs"]
-mod toolbar_icons;
+use canexus_studio::{design_system, toolbar_icons};
 
 #[path = "../src/native_renderer.rs"]
 mod native_renderer;
@@ -342,10 +338,11 @@ impl App {
     }
 
     fn component_samples(&mut self, ui: &mut egui::Ui) {
+        use design_system::components as controls;
         use toolbar_icons::{toolbar_icon, ToolbarIcon};
 
         ui.heading("Engineering controls");
-        if ui.button("Open Craft docking showcase").clicked() {
+        if controls::button(ui, controls::ButtonKind::Secondary, "Open Craft docking showcase", true).clicked() {
             self.dock_open = true;
             self.dock_layout = sample_dock_layout();
             self.dock_error = None;
@@ -377,19 +374,17 @@ impl App {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Search samples");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("CAN ID or signal"))
-                .labelled_by(label.id);
-            ui.checkbox(&mut self.brs, "BRS");
-            ui.radio_value(&mut self.fd, false, "Classical CAN");
-            ui.radio_value(&mut self.fd, true, "CAN FD");
-            let label = ui.label("Sample rate");
-            ui.add(
+            controls::search_field(ui, "showcase-search", "Search samples", &mut self.filter, "CAN ID or signal");
+            controls::checkbox(ui, &mut self.brs, "BRS");
+            controls::radio(ui, &mut self.fd, false, "Classical CAN");
+            controls::radio(ui, &mut self.fd, true, "CAN FD");
+            controls::numeric_field(
+                ui,
+                "Sample rate",
                 egui::DragValue::new(&mut self.sample_rate)
                     .range(1..=1000)
                     .suffix(" Hz"),
-            )
-            .labelled_by(label.id);
+            );
             ui.add_enabled(false, egui::Button::new("Unavailable action"))
                 .on_disabled_hover_text("Synthetic disabled control");
         });
@@ -414,6 +409,30 @@ impl App {
         ui.collapsing("Signal Explorer — long engineering label", |ui| {
             ui.label("Powertrain_v4.dbc");
             ui.monospace("ECM_01_Torque.EngineSpeed");
+        });
+        controls::chrome(ui, controls::ChromeKind::PageStrip, |ui| {
+            controls::page_tab(ui, true, "Bus Analysis");
+            controls::page_tab(ui, false, "Signal Plots");
+            controls::button(ui, controls::ButtonKind::Quiet, "+", true)
+                .on_hover_text("Example page creation");
+        });
+        controls::notification(ui, controls::StatusKind::Info, "Reference fixture", |ui| {
+            ui.label("Synthetic data; no measurement or plugin runtime is started.");
+        });
+        controls::widget_title(ui, "Property Inspector", |ui| {
+            controls::button(ui, controls::ButtonKind::Primary, "Apply", true);
+            controls::button(ui, controls::ButtonKind::Destructive, "Remove", false);
+        });
+        controls::property_grid(ui, "shared-properties", |ui| {
+            controls::table_header(ui, "Property");
+            controls::table_header(ui, "Value");
+            ui.end_row();
+            ui.label("CAN ID");
+            ui.monospace("0x18FEF100");
+            ui.end_row();
+        });
+        controls::tree_branch(ui, "shared-tree", "Powertrain.dbc", |ui| {
+            ui.label("ECM_01_Torque");
         });
         ui.heading("Signal palette reference");
         ui.checkbox(

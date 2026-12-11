@@ -238,5 +238,12 @@
     "signal-emerald": "#047857",
     "signal-amber": "#B45309",
     "signal-cyan": "#0E7490"
+  },
+  "native_chrome": {
+    "menu_bar": 26,
+    "page_strip": 28,
+    "status_bar": 24,
+    "splitter_hit": 4,
+    "separator": 1
   }
 }

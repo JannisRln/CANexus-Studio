@@ -10,7 +10,6 @@ mod capture;
 mod channel_map_ui;
 mod dbc_library;
 mod demo_traffic;
-mod design_system;
 mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
@@ -43,7 +42,6 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
-mod toolbar_icons;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_controls;
@@ -77,6 +75,7 @@ use craft_ui::{
     docking::{Action, DockArea, DockContent, Layout, Node, Permissions, Placement, Target},
     layout::{SplitAxis, SplitSize},
 };
+use canexus_studio::{design_system, toolbar_icons};
 use design_system::configure_theme;
 use eframe::egui;
 use native_renderer::configure_renderer;
@@ -4953,7 +4952,7 @@ impl eframe::App for App {
             };
             match state {
                 "Capturing" => {
-                    ui.colored_label(design_system::success_color(ui.visuals()), state);
+                    design_system::components::status(ui, design_system::components::StatusKind::Success, state);
                 }
                 "Stopping" => {
                     ui.colored_label(ui.visuals().warn_fg_color, state);

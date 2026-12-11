@@ -4,7 +4,7 @@ use eframe::egui;
 
 /// Font-independent toolbar symbols, shared by desktop engineering panels.
 #[derive(Clone, Copy)]
-pub(crate) enum ToolbarIcon {
+pub enum ToolbarIcon {
     Older,
     Newer,
     Refresh,
@@ -23,7 +23,7 @@ pub(crate) enum ToolbarIcon {
 /// A normal egui button with a compact vector icon, stable geometry and an
 /// explicit accessible name. Selected buttons retain native focus and state
 /// styling; disabled actions still explain why they are unavailable.
-pub(crate) fn toolbar_icon(
+pub fn toolbar_icon(
     ui: &mut egui::Ui,
     icon: ToolbarIcon,
     name: &str,
