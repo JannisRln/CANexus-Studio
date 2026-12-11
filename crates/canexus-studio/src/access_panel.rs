@@ -6,6 +6,10 @@
 //! on the capture worker, never on the UI thread. Every list is bounded by the
 //! snapshot and drawn inside its own `ui.scope`.
 
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
+};
 use eframe::egui;
 
 use crate::service_link::{
@@ -21,16 +25,17 @@ pub(crate) struct AccessPanel;
 impl AccessPanel {
     /// Draws the panel. `link` is `None` while no capture runs.
     pub(crate) fn show(ui: &mut egui::Ui, link: Option<&ServiceLink>) {
+        design_system::native_scope(ui, |ui| Self::show_contents(ui, link));
+    }
+
+    fn show_contents(ui: &mut egui::Ui, link: Option<&ServiceLink>) {
         ui.scope_builder(
             egui::UiBuilder::new()
                 .id_salt("access-audit")
                 .accessibility_label("Access & Audit"),
             |ui| {
                 let Some(link) = link else {
-                    ui.label(
-                        "Start a capture to inspect its application service: active approvals, \
-                         audit records, client limits and queries.",
-                    );
+                    components::empty_state(ui, "No active application service.");
                     return;
                 };
                 // The worker publishes only while this panel is drawn.
@@ -38,7 +43,7 @@ impl AccessPanel {
                 let snapshot = link.snapshot();
                 if snapshot.serial == 0 {
                     link.request(ServiceRequest::Refresh);
-                    ui.label("Waiting for the first service snapshot.");
+                    components::status(ui, StatusKind::Info, "Waiting for service snapshot.");
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(100));
                     return;
@@ -84,8 +89,7 @@ impl AccessPanel {
                             row.age.as_secs(),
                             if row.armed { " \u{2022} armed" } else { "" },
                         ));
-                        if ui
-                            .button("Revoke")
+                        if components::button(ui, ButtonKind::Destructive, "Revoke", true)
                             .on_hover_text(
                                 "Ends this approval now. Revoking an arm approval also ends \
                                  the transmit approvals of that client and endpoint.",
@@ -134,24 +138,22 @@ impl AccessPanel {
     }
 
     fn ring(ui: &mut egui::Ui, name: &str, lines: &[AuditLine]) {
-        egui::CollapsingHeader::new(format!("{name} ({})", lines.len()))
-            .default_open(false)
-            .show(ui, |ui| {
-                for line in lines.iter().rev() {
-                    let text = egui::RichText::new(&line.text).monospace();
-                    ui.label(if line.ok {
-                        text
-                    } else {
-                        text.color(ui.visuals().warn_fg_color)
-                    });
-                }
-            });
+        components::tree_branch(ui, name, &format!("{name} ({})", lines.len()), |ui| {
+            for line in lines.iter().rev() {
+                let text = egui::RichText::new(&line.text).monospace();
+                ui.label(if line.ok {
+                    text
+                } else {
+                    text.color(StatusKind::Warning.foreground(ui.visuals()))
+                });
+            }
+        });
     }
 
     fn query(ui: &mut egui::Ui, link: &ServiceLink, snapshot: &ServiceSnapshot) {
         ui.strong("Trace and project query (through the service)");
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Newest rows").clicked() {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            if components::button(ui, ButtonKind::Secondary, "Newest rows", true).clicked() {
                 link.request(ServiceRequest::Trace(panel_query(None)));
             }
             let next = snapshot
@@ -159,13 +161,11 @@ impl AccessPanel {
                 .as_ref()
                 .and_then(|trace| trace.as_ref().ok())
                 .and_then(|trace| trace.next_after);
-            if ui
-                .add_enabled(next.is_some(), egui::Button::new("Next page"))
-                .clicked()
+            if components::button(ui, ButtonKind::Secondary, "Next page", next.is_some()).clicked()
             {
                 link.request(ServiceRequest::Trace(panel_query(next)));
             }
-            if ui.button("Project info").clicked() {
+            if components::button(ui, ButtonKind::Secondary, "Project info", true).clicked() {
                 link.request(ServiceRequest::Project);
             }
         });
@@ -174,7 +174,7 @@ impl AccessPanel {
                 ui.label("No trace page requested.");
             }
             Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                components::status(ui, StatusKind::Error, error);
             }
             Some(Ok(page)) => {
                 ui.label(format!(
@@ -206,7 +206,7 @@ impl AccessPanel {
         ui.scope(|ui| match &snapshot.project {
             None => {}
             Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                components::status(ui, StatusKind::Error, error);
             }
             Some(Ok(project)) => {
                 ui.label(format!(
@@ -225,5 +225,29 @@ impl AccessPanel {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_studio::design_system::Density;
+
+    #[test]
+    fn inactive_service_renders_without_changing_parent_style() {
+        let ctx = egui::Context::default();
+        design_system::legacy_host::configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                design_system::configure_density(&ctx, density);
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let parent_fill = ui.visuals().panel_fill;
+                    AccessPanel::show(ui, None);
+                    assert_eq!(ui.visuals().panel_fill, parent_fill);
+                });
+                output.textures_delta.clear();
+            }
+        }
     }
 }

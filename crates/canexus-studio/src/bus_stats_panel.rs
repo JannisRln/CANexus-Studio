@@ -5,6 +5,10 @@
 //! snapshot and never touches the capture queue.
 
 use canexus_hardware::BusState;
+use canexus_studio::design_system::{
+    self,
+    components::{self, ChromeKind, StatusKind},
+};
 use eframe::egui;
 
 use crate::{
@@ -60,6 +64,15 @@ pub(crate) fn show(
     capture: &Snapshot,
     capture_active: bool,
 ) {
+    design_system::native_scope(ui, |ui| show_contents(ui, stats, capture, capture_active));
+}
+
+fn show_contents(
+    ui: &mut egui::Ui,
+    stats: &BusStatsSnapshot,
+    capture: &Snapshot,
+    capture_active: bool,
+) {
     ui.scope_builder(
         egui::UiBuilder::new()
             .id_salt("bus-statistics")
@@ -71,20 +84,29 @@ pub(crate) fn show(
                 .id_salt("bus-statistics-scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.strong(session_status(
-                        capture_active,
-                        stats.live,
-                        !stats.channels.is_empty(),
-                    ));
+                    components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+                        components::status(
+                            ui,
+                            if capture_active && stats.live {
+                                StatusKind::Success
+                            } else {
+                                StatusKind::Neutral
+                            },
+                            session_status(capture_active, stats.live, !stats.channels.is_empty()),
+                        );
+                    });
                     health(ui, stats, capture);
                     ui.separator();
 
                     if stats.channels.is_empty() {
-                        ui.label(if capture_active {
-                            "Waiting for the first frame of each channel."
-                        } else {
-                            "Start a capture to see per-channel rates, bus load and error counters."
-                        });
+                        components::empty_state(
+                            ui,
+                            if capture_active {
+                                "Waiting for channel statistics."
+                            } else {
+                                "No measurement statistics."
+                            },
+                        );
                     } else if use_table(ui.available_width()) {
                         egui::ScrollArea::horizontal()
                             .id_salt("bus-statistics-table")
@@ -100,17 +122,28 @@ pub(crate) fn show(
                     if !stats.live && !stats.channels.is_empty() {
                         ui.label("Final totals are retained; rates are zero after Stop.");
                     }
-                    ui.label(
-                        "\u{2014} means unavailable, not zero. Virtual and imported sources have no \
-                         controller; a load estimate requires known bit rates.",
-                    );
-                    ui.label(
-                        "Bus load is an estimate from delivered frames at the configured bit rate \
-                         (nominal bit stuffing); lost frames are not included. TX counts are echoes.",
-                    );
+                    ui.label("\u{2014} = unavailable");
+                    let _ = statistics_details(ui);
                 });
         },
     );
+}
+
+/// Explanatory material is optional; the health strip and all counters remain
+/// outside this disclosure. Returns whether the detail body was rendered.
+fn statistics_details(ui: &mut egui::Ui) -> bool {
+    components::tree_branch(ui, "statistics-methodology", "Statistics details", |ui| {
+        ui.label(
+            "Virtual and imported sources have no controller; a load estimate requires known bit rates.",
+        );
+        ui.label(
+            "Bus load is estimated from delivered frames at the configured bit rate \
+             (nominal bit stuffing); lost frames are not included.",
+        );
+        ui.label("TX counts are echoes.");
+    })
+    .body_returned
+    .is_some()
 }
 
 fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
@@ -118,23 +151,28 @@ fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
         "Capture loss: upstream {} | rejected {}",
         capture.receiver_loss, capture.rejected
     );
-    if capture_loss_detected(capture.receiver_loss, capture.rejected) {
-        ui.colored_label(ui.visuals().warn_fg_color, loss);
-    } else {
-        ui.label(loss);
-    }
+    components::status(
+        ui,
+        if capture_loss_detected(capture.receiver_loss, capture.rejected) {
+            StatusKind::Warning
+        } else {
+            StatusKind::Neutral
+        },
+        &loss,
+    );
     ui.label(format!(
         "Evicted from history: {} (retention, not acquisition loss)",
         capture.evicted
     ));
     if stats.unattributed_frames > 0 {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!("Uncounted channel frames: {}", stats.unattributed_frames),
+        components::status(
+            ui,
+            StatusKind::Warning,
+            &format!("Uncounted channel frames: {}", stats.unattributed_frames),
         );
     }
     if let Some(error) = &capture.error {
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        components::status(ui, StatusKind::Error, error);
     }
 }
 
@@ -163,16 +201,18 @@ fn driver_overflows(row: &ChannelStats) -> String {
 
 fn bus_state(ui: &mut egui::Ui, row: &ChannelStats) {
     let text = state_text(row.controller.as_ref());
-    match row.controller.map(|controller| controller.state) {
-        Some(BusState::BusOff) => {
-            ui.colored_label(ui.visuals().error_fg_color, text);
-        }
-        Some(BusState::ErrorWarning | BusState::ErrorPassive) => {
-            ui.colored_label(ui.visuals().warn_fg_color, text);
-        }
-        _ => {
-            ui.label(text);
-        }
+    components::status(
+        ui,
+        controller_status(row.controller.map(|controller| controller.state)),
+        &text,
+    );
+}
+
+fn controller_status(state: Option<BusState>) -> StatusKind {
+    match state {
+        Some(BusState::BusOff) => StatusKind::Error,
+        Some(BusState::ErrorWarning | BusState::ErrorPassive) => StatusKind::Warning,
+        _ => StatusKind::Neutral,
     }
 }
 
@@ -204,32 +244,120 @@ fn compact_channel(ui: &mut egui::Ui, row: &ChannelStats) {
 }
 
 fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
-    egui::Grid::new("bus-statistics-grid")
-        .striped(true)
-        .num_columns(HEADERS.len())
-        .show(ui, |ui| {
-            for header in HEADERS {
-                ui.strong(header);
-            }
+    components::table(ui, "bus-statistics-grid", true, |ui| {
+        for header in HEADERS {
+            components::table_header(ui, header);
+        }
+        ui.end_row();
+        for row in &stats.channels {
+            ui.label(channel_name(row));
+            ui.monospace(fps_text(row.rx_fps));
+            ui.monospace(fps_text(row.tx_fps));
+            ui.monospace(row.rx_total.to_string());
+            ui.monospace(row.tx_total.to_string());
+            ui.monospace(error_frames(row));
+            ui.monospace(load_text(row.bus_load_percent));
+            bus_state(ui, row);
+            ui.monospace(driver_overflows(row));
             ui.end_row();
-            for row in &stats.channels {
-                ui.label(channel_name(row));
-                ui.monospace(fps_text(row.rx_fps));
-                ui.monospace(fps_text(row.tx_fps));
-                ui.monospace(row.rx_total.to_string());
-                ui.monospace(row.tx_total.to_string());
-                ui.monospace(error_frames(row));
-                ui.monospace(load_text(row.bus_load_percent));
-                bus_state(ui, row);
-                ui.monospace(driver_overflows(row));
-                ui.end_row();
-            }
-        });
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statistics_methodology_is_collapsed_on_first_render() {
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = context.run_ui(input, |ui| {
+            assert!(!statistics_details(ui));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn migrated_statistics_render_with_both_themes_and_densities() {
+        use design_system::{configure_density, Density};
+
+        let context = egui::Context::default();
+        design_system::legacy_host::configure_theme(&context);
+        let stats = BusStatsSnapshot {
+            live: true,
+            channels: vec![ChannelStats {
+                channel: 0,
+                label: "Virtual".into(),
+                rx_fps: 100.0,
+                tx_fps: 1.0,
+                rx_total: 100,
+                tx_total: 1,
+                rates: None,
+                bus_load_percent: None,
+                controller: None,
+            }],
+            unattributed_frames: 2,
+        };
+        let capture = Snapshot {
+            receiver_loss: 1,
+            rejected: 2,
+            evicted: 3,
+            error: Some("Fixture error".into()),
+            ..Default::default()
+        };
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&context, density);
+                for width in [320.0, 1280.0] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = context.run_ui(input, |ui| {
+                        let parent_fill = ui.visuals().panel_fill;
+                        show(ui, &stats, &capture, true);
+                        assert_eq!(ui.visuals().panel_fill, parent_fill);
+                    });
+                    output.textures_delta.clear();
+                }
+            }
+        }
+        assert_eq!(stats.channels[0].rx_total, 100);
+        assert_eq!(capture.receiver_loss, 1);
+    }
+
+    #[test]
+    fn controller_health_is_not_inferred_from_missing_data() {
+        assert_eq!(controller_status(None), StatusKind::Neutral);
+        assert_eq!(
+            controller_status(Some(BusState::Unknown)),
+            StatusKind::Neutral
+        );
+        assert_eq!(
+            controller_status(Some(BusState::ErrorActive)),
+            StatusKind::Neutral
+        );
+        assert_eq!(
+            controller_status(Some(BusState::ErrorWarning)),
+            StatusKind::Warning
+        );
+        assert_eq!(
+            controller_status(Some(BusState::ErrorPassive)),
+            StatusKind::Warning
+        );
+        assert_eq!(controller_status(Some(BusState::BusOff)), StatusKind::Error);
+    }
 
     #[test]
     fn layout_switches_at_logical_width_boundary() {

@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
+
+- [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) merged as `3b345c3b` (Bus Statistics and Access & Audit); [#381](https://github.com/JannisRln/CANexus-Studio/pull/381) as `44896b6c` (Diagnostics); [#382](https://github.com/JannisRln/CANexus-Studio/pull/382) as `1e6ea2b8` (Script Manager/Test Runner); [#375](https://github.com/JannisRln/CANexus-Studio/pull/375) as `4cdd6aaf` (migration register). All applicable exact-head workspace and native desktop CI passed against the integrated V2 shell baseline `885d39a3`. Rechecked the disjoint renderer scopes during sequential merges, verified all four renderer blob identities on combined main, and initiated post-merge CI. Combined-code [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788478073), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477902) and [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477923) checks were pending at integration. See the [migration register](DEV-025-widget-v2-migration.md) for exact evidence.
+- DEV-025 remains In Progress. Shared native V2 component API is integrated in four widget kinds. #373/374 retain selection/save ownership; #377 shell is integrated; #379 Craft-next host remains separate with a failed X11 acceptance test and unresolved integration. Full widget-specific native screenshot, DPI, accessibility and performance qualification and remaining widget migrations are open. No requirement promoted.
+
 ## DEV-012/025 Interactive Generator integration — requirements and handoff (not integrated)
 
 - Owner requested full IG workspace and TX integration on 2026-12-09. Branch `docs/DEV-012-interactive-generator-integration` records REQ-TX-021–028, ownership boundaries, lifecycle/stop semantics, persistence and acceptance gates; see [integration contract](DEV-012-interactive-generator-integration.md). No runtime change or test execution in this increment. DEV-012/025 remain In Progress.
