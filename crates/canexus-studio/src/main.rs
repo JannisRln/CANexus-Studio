@@ -4949,7 +4949,10 @@ impl eframe::App for App {
             };
             match state {
                 "Capturing" => {
-                    ui.colored_label(design_system::legacy_host::success_color(ui.visuals()), state);
+                    ui.colored_label(
+                        design_system::legacy_host::success_color(ui.visuals()),
+                        state,
+                    );
                 }
                 "Stopping" => {
                     ui.colored_label(ui.visuals().warn_fg_color, state);
