@@ -74,9 +74,7 @@ use canexus_core::{
 };
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
-    docking::{
-        Action, DockArea, DockContent, Layout, Node, Permissions, Placement, Target,
-    },
+    docking::{Action, DockArea, DockContent, Layout, Node, Permissions, Placement, Target},
     layout::{SplitAxis, SplitSize},
 };
 use design_system::configure_theme;

@@ -2,7 +2,7 @@
 
 Status: In Progress. Native token/theme/density increment; native acceptance pending.
 Base: `b677ec2b41e4f602966803acc4168b3387f9634c` (includes PR #372 original Stitch V2 assets).
-Owner direction: 2026-12-11.
+Owner direction: 2026-12-11. The owner requested design-system release; integration is authorized subject to technical verification. This does not certify native acceptance, promote proposed requirements, or independently approve the proposed light signal overrides.
 
 ## Source and precedence
 
@@ -56,3 +56,7 @@ All six projected normal/semantic text colors reach >=4.5:1 on the five tested o
 Capture actual native screenshots with exact commit, OS/backend, scale, logical/physical dimensions, theme, density and fixture state. Compare to the indexed Stitch V2 PNGs and retain separately reviewed native baselines. Verify Windows/Linux X11/Wayland as supported, 100/150/200% DPI, narrow windows, keyboard/focus, AccessKit, disabled/selected/hover states, plot performance, native docking and floating, plugin widgets and measurement responsiveness. Existing native smoke scripts remain the starting point.
 
 Local Git network checkout and Rust toolchain are unavailable in this session. No Rustfmt, Clippy, build, Rust tests, native screenshots or benchmark pass is claimed. Exact-head workspace and native CI must run and be reviewed before merge. DEV-025 remains In Progress.
+
+## Release verification checkpoint
+
+At `c36cbf45`, [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48718936947) failed formatting on Linux and Windows; [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48718936880) failed compilation of a pre-existing plot palette test after the signature change (E0593/E0599). Both reported defects are addressed in the release preparation commit. Re-run the exact-head checks before integration; native qualification remains open.

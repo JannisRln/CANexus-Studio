@@ -1426,9 +1426,20 @@ mod tests {
     }
 
     #[test]
-    fn palette_slots_are_distinct_within_the_selection_limit() {
-        let colors: std::collections::HashSet<_> = (0..16).map(palette).collect();
+    fn light_palette_slots_are_distinct_within_the_selection_limit() {
+        let colors: std::collections::HashSet<_> =
+            (0..16).map(|slot| palette(slot, false)).collect();
         assert_eq!(colors.len(), 16);
+    }
+
+    #[test]
+    fn dark_palette_matches_the_reference_hues() {
+        for slot in 0..16 {
+            assert_eq!(
+                palette(slot, true),
+                crate::design_system::reference_signal_color(slot, false)
+            );
+        }
     }
 
     #[test]
