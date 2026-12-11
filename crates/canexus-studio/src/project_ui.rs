@@ -1088,7 +1088,11 @@ impl ProjectUi {
                                 }
                                 ui.small(shown);
                                 if entry.unavailable {
-                                    ds::status(ui, StatusKind::Warning, "Unavailable (retry to open)");
+                                    ds::status(
+                                        ui,
+                                        StatusKind::Warning,
+                                        "Unavailable (retry to open)",
+                                    );
                                 }
                                 ui.horizontal_wrapped(|ui| {
                                     let enabled = !self.recent.is_loading();
@@ -1127,12 +1131,7 @@ impl ProjectUi {
         action
     }
 
-    fn selection_controls(
-        &mut self,
-        ui: &mut egui::Ui,
-        can_change_project: bool,
-        welcome: bool,
-    ) {
+    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool, welcome: bool) {
         let mut open = false;
         let mut create = false;
         let mut reload = false;
@@ -1155,7 +1154,8 @@ impl ProjectUi {
             }
             if self.open.is_some() {
                 ui.horizontal(|ui| {
-                    reload = ds::button(ui, ButtonKind::Secondary, "Reload project", true).clicked();
+                    reload =
+                        ds::button(ui, ButtonKind::Secondary, "Reload project", true).clicked();
                     close = ds::button(ui, ButtonKind::Secondary, "Close project", true).clicked();
                 });
             }
@@ -1752,6 +1752,48 @@ mod tests {
             assert!(Instant::now() < deadline, "project load timed out");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn launcher_render_is_read_only_in_both_themes_and_densities() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("canexus.toml");
+        let original = "schema_version = 1\n[project]\nname = 'ECU'\n";
+        fs::write(&file, original).unwrap();
+        let mut project = ProjectUi::with_store_path(None);
+        project.recent.entries.push(RecentProject {
+            name: "ECU".into(),
+            path: file.to_str().unwrap().into(),
+            pinned: true,
+            unavailable: false,
+        });
+        let context = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [
+                design_system::Density::Compact,
+                design_system::Density::Comfortable,
+            ] {
+                design_system::configure_density(&context, density);
+                for width in [320.0, 740.0, 1280.0] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 420.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = context.run_ui(input, |ui| project.welcome(ui));
+                    output.textures_delta.clear();
+                    assert!(project.open_project().is_none());
+                    assert!(project.job.is_none());
+                    assert_eq!(project.recent.entries.len(), 1);
+                    assert!(project.recent.entries[0].pinned);
+                    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+                }
+            }
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

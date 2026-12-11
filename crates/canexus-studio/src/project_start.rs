@@ -589,7 +589,10 @@ impl FolderPicker {
                             let label = child.file_name().unwrap_or_default().to_string_lossy();
                             if ui
                                 .add_sized(
-                                    [ui.available_width(), current_density(ui.ctx()).metrics().control],
+                                    [
+                                        ui.available_width(),
+                                        current_density(ui.ctx()).metrics().control,
+                                    ],
                                     egui::Button::new(label.as_ref()),
                                 )
                                 .clicked()

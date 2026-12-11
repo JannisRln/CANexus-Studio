@@ -6,13 +6,13 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use canexus_studio::design_system::{
-    self,
-    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-};
 use canexus_project::{
     DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
     WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
+};
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
 };
 use craft_ui::{
     docking::{Floating, Layout, Node},
@@ -1168,8 +1168,7 @@ fn page_menu(
                 egui::TextEdit::singleline(&mut draft.file).char_limit(64),
                 invalid,
             );
-            if ds::button(ui, ButtonKind::Primary, "Rename page file", valid).clicked()
-            {
+            if ds::button(ui, ButtonKind::Primary, "Rename page file", valid).clicked() {
                 action = Some(PageAction::Workspace(WorkspaceCommand::RenamePageFile {
                     page: page.id.clone(),
                     new_id: draft.file.clone(),
@@ -1199,8 +1198,7 @@ fn page_menu(
                     egui::TextEdit::singleline(&mut draft.copy).char_limit(64),
                     invalid,
                 );
-                if ds::button(ui, ButtonKind::Primary, "Create copy", valid).clicked()
-                {
+                if ds::button(ui, ButtonKind::Primary, "Create copy", valid).clicked() {
                     let ids = page
                         .widgets
                         .iter()
@@ -1823,7 +1821,8 @@ impl ProjectPages {
                                     }
                                     if ui.is_enabled() {
                                         tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
-                                        if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
+                                        if let Some(source) = tab.dnd_release_payload::<PageDrop>()
+                                        {
                                             window_action = drop_on_page(
                                                 &self.model,
                                                 &self.windows,
@@ -2189,7 +2188,8 @@ impl DetachedPage {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for id in &self.window.pages {
-                                let Some(tab_page) = model.pages().iter().find(|page| page.id == *id)
+                                let Some(tab_page) =
+                                    model.pages().iter().find(|page| page.id == *id)
                                 else {
                                     continue;
                                 };
@@ -2208,12 +2208,16 @@ impl DetachedPage {
                                     }
                                     if ui.is_enabled() {
                                         tab.dnd_set_drag_payload(PageDrop::Page(id.clone()));
-                                        if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
-                                            action = drop_on_page(model, windows, source.as_ref(), id);
+                                        if let Some(source) = tab.dnd_release_payload::<PageDrop>()
+                                        {
+                                            action =
+                                                drop_on_page(model, windows, source.as_ref(), id);
                                         }
                                     }
                                     ds::context_menu(&tab, |ui| {
-                                        if let Some(command) = page_menu(ui, tab_page, model, windows) {
+                                        if let Some(command) =
+                                            page_menu(ui, tab_page, model, windows)
+                                        {
                                             action = Some(command);
                                         }
                                     });
@@ -2626,19 +2630,28 @@ mod tests {
         let original = pages.model().clone();
         let context = egui::Context::default();
         pages.widget_transfer_open = true;
-        for width in [320.0, 740.0, 1280.0] {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 420.0),
-                )),
-                ..Default::default()
-            };
-            let mut output = context.run_ui(input, |ui| {
-                assert!(pages.controls(ui, &[]).is_none());
-            });
-            output.textures_delta.clear();
-            assert_eq!(pages.model(), &original);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [
+                design_system::Density::Compact,
+                design_system::Density::Comfortable,
+            ] {
+                design_system::configure_density(&context, density);
+                for width in [320.0, 740.0, 1280.0] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 420.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = context.run_ui(input, |ui| {
+                        assert!(pages.controls(ui, &[]).is_none());
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(pages.model(), &original);
+                }
+            }
         }
     }
 
