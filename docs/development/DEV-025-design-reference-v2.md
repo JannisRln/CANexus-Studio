@@ -1,0 +1,88 @@
+# DEV-025 — Design Reference V2 integration
+
+Status: In Progress. Native token/theme/density increment; native acceptance pending.
+Base: `b677ec2b41e4f602966803acc4168b3387f9634c` (includes PR #372 original Stitch V2 assets).
+Owner direction: 2026-12-11. The owner requested design-system release; integration is authorized subject to technical verification. This does not certify native acceptance, promote proposed requirements, or independently approve the proposed light signal overrides.
+
+## Source and precedence
+
+Read [DESIGN.md](../../DESIGN.md), [design-tokens.json](../design/design-tokens.json) and the resolved [screen and component index](../design/README.md). PR #372 imported 13 PNGs, 13 screen HTML files and five component HTML files. HTML is illustrative only. Accepted requirements and ADR-012/013/014 govern native toolkit, workspace lifecycle and project persistence. Preserve the approval status of all proposed choices.
+
+## Integration API
+
+- `design_system::configure_theme(ctx)` initializes both native theme styles with Compact density without selecting an OS theme. The JSON is embedded and parsed once into typed colors/metrics; no runtime network or external file lookup.
+- `Density::{Compact, Comfortable}.metrics()` supplies logical table row, title, global/widget toolbar, control, icon and padding metrics. `configure_density(ctx, density)` updates both theme styles; `density_choices(ui)` is shared by the root theme menu and showcase. Do not multiply by pixels-per-point. Existing table virtualization must explicitly adopt the metrics in the widget owners' increments. The `current_density(ctx)` accessor and `dock_style(ui)` adapter share the configured profile with Craft.
+- `success_color(visuals)` and egui's shared visual roles are the native semantic source. The active/focused state uses a 2-point primary outline, a technical mapping decision pending native qualification. The shared `dock_style(ui)` builds on Craft `DockStyle::from_ui`, mapping title/tab heights, icon size and tab surfaces for both main and secondary workspaces and the showcase; no second docking/theme library.
+- `toolbar_icon` remains the existing accessible native button/geometry path and now scales to the shared density. Preserve tooltip, accessible name, disabled reason and command semantics.
+- `reference_signal_color(slot, preview_light_correction)` exposes V2 reference hues and separately named candidate corrections. The production Dark plot uses V2 hues and circle/square markers for the repeated groups. Production Light retains its prior palette pending approval and native qualification of the corrected V2 candidate. This is a deliberate temporary deviation, not an assertion that the legacy palette meets contrast targets.
+- The standalone showcase now exercises the shared density selector and production toolbar icons alongside existing native controls and a labeled reference-palette preview. A separate interactive Craft docking fixture uses the same production adapter and demonstrates Trace and synthetic plugin tabs; it does not load a plugin or persist layouts. Full native floating and plugin integration qualification is still open.
+- PR #370 owns launcher/page strip and proposes REQ-UX-019–027. Coordinate shell, inspector and widget migration through this API. DEV-042 is integrated in the base; no runtime, script behavior, capture or project persistence changes here. Density selection is session-local in this increment; local preference persistence is not implemented.
+
+## Contrast analysis (sRGB relative luminance, white/near-black V2 data canvas)
+
+| Signal | Light original | Light proposed | Dark original |
+| --- | ---: | ---: | ---: |
+| Blue | 3.68 | unchanged | 5.06 |
+| Emerald | 2.54 | 5.48 | 7.33 |
+| Amber | 2.15 | 5.02 | 8.66 |
+| Magenta | 3.53 | unchanged | 5.27 |
+| Violet | 4.23 | unchanged | 4.39 |
+| Cyan | 2.43 | 5.36 | 7.66 |
+
+The three proposed replacements pass the 3:1 essential graphics threshold numerically on the specified Light canvas. Approval, actual composited native strokes, anti-aliasing, color-vision assessment and visual qualification remain pending. The 13 imported PNGs were inspected; they are illustrative, not native screenshots. The light graphics reference has original low-contrast strokes and a misleading mixed-unit axis; retain the existing actual plot axis semantics.
+
+All six projected normal/semantic text colors reach >=4.5:1 on the five tested opaque surfaces (minimum Light 4.67, Dark 4.69). Dark neutral outline drops to 2.89/2.53 on high/highest surfaces; decorative dividers are exempt, essential active/focus edges use the primary accent instead. Disabled-state compositing and selected-state native rendering still require actual interaction tests. Numerical values are not an accessibility conformance claim.
+
+## Deviation register
+
+| Source / state | Native decision | Status / verification |
+| --- | --- | --- |
+| DESIGN.md typography candidates | Keep bundled egui defaults, project V2 logical font sizes; no downloads or CDN | Font redistribution, coverage, tabular digits, weight/line-height fidelity and owner approval open |
+| Light plot corrections | Preview only; retain legacy production Light palette | Proposed, numerical contrast tested; approval and native visual/performance qualification open |
+| Native button states | Tonal neutral selection with accent outline, shared egui style and existing vector icons | Mapping and contrast tests added; keyboard focus and disabled composite verification open |
+| Density | Common control/icon/font spacing applied in both styles; expose explicit engineering geometry metrics | Production table rows, shell heights, page tab dimensions and local preference persistence still need per-owner migration |
+| Craft components | Central Craft DockStyle projection and interactive showcase fixture | Full shared component audit/adaptation, real plugin integration, notifications and DnD qualification open |
+
+## Traceability
+
+| Requirement / task | Evidence | Status |
+| --- | --- | --- |
+| REQ-UX-007, REQ-UX-014, DEV-025 | Existing native controls and names, shared V2 theme/density mapping, contrast tests | Partial; native keyboard, screen reader and DPI gates open |
+| REQ-UX-015/016/017/018, ADR-013/014 | Existing lifecycle and project semantics preserved | No new behavior claim |
+| REQ-UX-019–027 (PR #370) | Shared candidate tokens and component handoff | Pending integration/qualification, not promoted |
+
+## Required native acceptance
+
+Capture actual native screenshots with exact commit, OS/backend, scale, logical/physical dimensions, theme, density and fixture state. Compare to the indexed Stitch V2 PNGs and retain separately reviewed native baselines. Verify Windows/Linux X11/Wayland as supported, 100/150/200% DPI, narrow windows, keyboard/focus, AccessKit, disabled/selected/hover states, plot performance, native docking and floating, plugin widgets and measurement responsiveness. Existing native smoke scripts remain the starting point.
+
+Local Git network checkout and Rust toolchain are unavailable in this session. No Rustfmt, Clippy, build, Rust tests, native screenshots or benchmark pass is claimed. Exact-head workspace and native CI must run and be reviewed before merge. DEV-025 remains In Progress.
+
+## Release verification checkpoint
+
+At `c36cbf45`, [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48718936947) failed formatting on Linux and Windows; [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48718936880) failed compilation of a pre-existing plot palette test after the signature change (E0593/E0599). Both reported defects are addressed in the release preparation commit. Re-run the exact-head checks before integration; native qualification remains open.
+
+## Public Rust integration foundation
+
+The production binary, showcase and integration tests now import the same `canexus_studio` library rather than compiling parallel copies of the design modules. Use `canexus_studio::design_system` and `canexus_studio::toolbar_icons`. `theme_tokens`/`theme_for` expose every theme color role, `TypographyRole`, `Spacing`, `Radius`, `MotionRole`, `Density` and `chrome_metrics` expose the complete typed reference metrics. `native_chrome` in the canonical JSON records the fixed menu/page/status/splitter metrics stated in DESIGN.md. Motion values are metadata, not an idle repaint requirement. Font candidates are metadata until qualified; `TypographyRole::font` uses the existing bundled fallback.
+
+`design_system::components` provides native button variants, toggle, labelled text/search/numeric fields, combo, checkbox/radio, menus/context menus, toolbar and page/status chrome, page tabs, widget titles, small grids and property grids, virtualized row sizing, trees, status/notification/empty state, modal dialog and typed egui drag/drop. These are adapters, not another renderer or business state layer. Actual docking uses `dock_style` and Craft. Caller owns stable IDs, commands, data selection, validation, drag/drop authorization and persistence. The native empty Trace remains a normal table without an onboarding message. Production migration and exact-head native qualification remain separate gates.
+
+Validation: `2fdf30f7` passed workspace formatting and project-state on both platforms; Clippy failed on deprecated `Id::new` in the showcase. The Rust library foundation `e3e6fae3` passed project-state but failed formatting. The subsequent correction applies the CI formatter output, updates the showcase to `Id::unique`, and aligns the shared ID and context-menu signatures with the pinned egui 0.37 API. Exact-head tests are required.
+
+## Expanded shared icons and signal styles
+
+The existing vector icon painter now includes project, measurement, search, widget chrome, status and engineering navigation symbols. All remain native and font-independent; the existing accessible name and tooltip contract applies. The geometry is application-owned, not downloaded Material Symbols or CDN data. The normalized 16-unit coordinates are icon path coordinates, scaled once to the configured logical icon size. The original Light plot fallback is now explicitly stored as `native_light_signal_fallback` in the same canonical JSON, separate from approved/reference hues. `signal_style` and `signal_style_for` resolve production color and non-color markers. Dark style identity remains distinct across the current 16-signal selection limit. The showcase includes interactive page selection, toggle, menu, modal and typed synthetic drag/drop; no real service or project mutation occurs.
+
+Validation checkpoint: `5f59520a` passed Rustfmt and Clippy on Windows and Linux and workspace build on Linux. Its Linux library tests reported six passing and two failures due to the egui renderer-less harness dropping unconsumed `TexturesDelta`; the correction explicitly clears the output in both harnesses. The icon/signal extension `b1012671` passed project-state checks but required further formatting. The next commit applies the actual formatter diff and harness correction. No exact-head native qualification claim is made.
+
+## DEV-024 / Craft-next integration
+
+PR #378 is merged into main (`7f1c841c`). This branch integrates that main tree, including its locked egui/eframe/winit updates and temporary legacy docking bridge. The opt-in `craft-next` feature now includes the already-resolved `craft-theme` package at the same revision. The lockfile adds only the direct dependency edge to the existing package; locked Cargo CI must verify it. `design_system::craft_next` constructs the actual Craft ThemeDef, AppSizes, UiTokens and RootEnv appearance from the same embedded Stitch V2 source. The adapter exposes actual upstream component families and a real Craft Button variant mapping for a Craft-installed host. No second authored Craft palette; unmapped roles remain framework-derived and need native contrast review. Do not mount new components in the legacy host without installing the new runtime and establishing its root environment; legacy docking remains intact per DEV-024. Follow-up migration should prefer Craft Button/IconButton/ToggleButton, form/edit/choice, Table, tabs, notices, Inspector and dialog patterns over local adapters wherever they meet requirements. No host or persisted-layout cutover is claimed. Previous head `6259f682` passed workspace CI and Windows recovery; Linux virtual desktop failed Trace filters/cell actions on X11, so native acceptance is not complete.
+
+## CI repair checkpoint
+
+`3c79a4b7` passed workspace formatting and legacy Clippy on Windows and Linux but the opt-in Craft check failed on the missing `Props` trait. Import `Props` and pass an owned label to Craft's `Button` (its borrowed label conversion accepts only static strings). The native X11 trace-filter workflow also failed after clicking `Active filters: 2`: the popup's `Clear CAN ID filter` button was not reachable via AT-SPI. Replace that particular transient popup with an inline disclosure in the existing filter editor. Keep the existing action names, per-column clearing semantics, keyboard activation and Escape/focus return; leave the native test unchanged. A headless regression covers activation and cancellation without modifying filter state. This is a presentation correction, not a change to capture/filter semantics. Exact-head feature and native CI must still confirm the fixes.
+
+## Staged foundation merge boundary
+
+The `a0ff783c` run passed Rustfmt, project-state, Windows native desktop/recovery, script engine and hardware ABI. Workspace Clippy rejected the speculative inline-filter regression's default-then-reassign initialization. The unchanged X11 workflow still failed at the same active-filter action despite the inline disclosure. Therefore that unproven UI repair and the legacy-host-wide V2 activation are withdrawn rather than weakening the native acceptance test. The existing pre-V2 application shell, Trace popup and legacy docking geometry from qualified main `7f1c841c` are restored; the baseline palette and its geometry-preservation tests live explicitly under `design_system::legacy_host`. The expanded icon catalog retains the previous 24-point hit-target minimum. The new public V2 token/component APIs, component showcase, shared engineering signal styles, Craft-next theme and component adapter and feature-enabled CI remain intact. This is a staged foundation, not a native production appearance migration. No existing product filter behavior, layout schema or X11 test is changed. The previous native X11 failure has not been proven fixed until exact-head CI succeeds. Follow-up shell and widget migration must apply V2 on the new Craft host, qualify the interactions, and retire the legacy-host projection instead of evolving it as a parallel design system. DEV-025 remains In Progress.

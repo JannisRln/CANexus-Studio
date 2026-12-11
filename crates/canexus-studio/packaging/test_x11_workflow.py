@@ -1480,6 +1480,14 @@ def verify_project_start(restart=False):
     absent("Start")
     absent("Trace")
     if restart:
+        enter("Search recent projects", "nonexistent-fixture-name")
+        find("No matching projects.", "label")
+        absent("Startup fixture")
+        enter("Search recent projects", "Startup fixture")
+        click("Pin", "button")
+        find("Unpin", "button")
+        click("Unpin", "button")
+        find("Pin", "button")
         click("Startup fixture")
         find("Engine | 2 widgets", "label")
         find("Trace", "page tab")
@@ -1493,7 +1501,7 @@ def verify_project_start(restart=False):
     click("New project", "toggle button")
     enter("Project name", "Startup fixture")
     click("Browse folders…")
-    enter("Browse folder", str(directory))
+    enter("Location", str(directory))
     click("Go")
     poll(lambda nodes: next((node for _, name, node in nodes
                              if name == "Use this folder"), None),
@@ -1508,7 +1516,7 @@ def verify_project_start(restart=False):
     assert manifest.is_file()
     assert sorted(p.name for p in directory.iterdir()) == ["canexus.toml", "firmware.c"]
 
-    click_at_screen_position("+ Page", "button")
+    click_at_screen_position("+", "button")
     enter("Page file name (required)", "engine")
     enter("Display title (optional)", "Engine")
     click("Create page")
