@@ -8,6 +8,10 @@ use std::{
     thread,
 };
 
+use canexus_studio::design_system::{
+    components::{self as ds, ButtonKind, StatusKind},
+    current_density,
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -537,22 +541,21 @@ impl FolderPicker {
         let mut navigate = None;
         let mut selected = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let label = ui.label("Location");
-                ui.add_enabled(
-                    self.job.is_none(),
-                    egui::TextEdit::singleline(&mut self.path.text)
-                        .desired_width(320.0)
-                        .char_limit(MAX_PATH_BYTES),
-                )
-                .labelled_by(label.id);
-                if ui
-                    .add_enabled(self.job.is_none(), egui::Button::new("Go"))
-                    .clicked()
-                {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(self.job.is_none(), |ui| {
+                    ds::text_field(
+                        ui,
+                        "Location",
+                        egui::TextEdit::singleline(&mut self.path.text)
+                            .desired_width(240.0)
+                            .char_limit(MAX_PATH_BYTES),
+                        false,
+                    );
+                });
+                if ds::button(ui, ButtonKind::Primary, "Go", self.job.is_none()).clicked() {
                     navigate = Some(PathBuf::from(self.path.value().trim()));
                 }
-                if ui.button("Cancel").clicked() {
+                if ds::button(ui, ButtonKind::Quiet, "Cancel", true).clicked() {
                     self.visible = false;
                 }
             });
@@ -561,16 +564,16 @@ impl FolderPicker {
                 ui.label("Reading folders…");
             }
             if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                ds::status(ui, StatusKind::Error, error);
             }
             if let Some(listing) = &self.listing {
                 ui.horizontal(|ui| {
                     if let Some(parent) = listing.directory.parent() {
-                        if ui.button("Up").clicked() {
+                        if ds::button(ui, ButtonKind::Secondary, "Up", true).clicked() {
                             navigate = Some(parent.to_path_buf());
                         }
                     }
-                    if ui.button("Use this folder").clicked() {
+                    if ds::button(ui, ButtonKind::Primary, "Use this folder", true).clicked() {
                         selected = Some(listing.directory.clone());
                     }
                 });
@@ -586,7 +589,7 @@ impl FolderPicker {
                             let label = child.file_name().unwrap_or_default().to_string_lossy();
                             if ui
                                 .add_sized(
-                                    [ui.available_width(), 24.0],
+                                    [ui.available_width(), current_density(ui.ctx()).metrics().control],
                                     egui::Button::new(label.as_ref()),
                                 )
                                 .clicked()

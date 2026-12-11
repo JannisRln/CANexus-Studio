@@ -6,6 +6,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+};
 use canexus_project::{
     DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
     WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
@@ -1132,16 +1136,20 @@ fn page_menu(
             copy: String::new(),
         });
     let mut action = None;
-    ui.menu_button("Rename", |ui| {
-        let label = ui.label("Display title");
-        ui.add(egui::TextEdit::singleline(&mut draft.title).char_limit(128))
-            .labelled_by(label.id);
-        if ui
-            .add_enabled(
-                !draft.title.trim().is_empty() && draft.title != page.name,
-                egui::Button::new("Rename display title"),
-            )
-            .clicked()
+    ds::menu(ui, "Rename", |ui| {
+        ds::text_field(
+            ui,
+            "Display title",
+            egui::TextEdit::singleline(&mut draft.title).char_limit(128),
+            false,
+        );
+        if ds::button(
+            ui,
+            ButtonKind::Primary,
+            "Rename display title",
+            !draft.title.trim().is_empty() && draft.title != page.name,
+        )
+        .clicked()
         {
             action = Some(PageAction::Workspace(WorkspaceCommand::RenamePage {
                 page: page.id.clone(),
@@ -1151,14 +1159,16 @@ fn page_menu(
         }
         ui.separator();
         ui.collapsing("Page file identity", |ui| {
-            let label = ui.label("Page file name");
-            ui.add(egui::TextEdit::singleline(&mut draft.file).char_limit(64))
-                .labelled_by(label.id);
             let valid = canexus_project::valid_page_name(&draft.file)
                 && model.pages().iter().all(|other| other.id != draft.file);
-            if ui
-                .add_enabled(valid, egui::Button::new("Rename page file"))
-                .clicked()
+            let invalid = draft.file != page.id && !valid;
+            ds::text_field(
+                ui,
+                "Page file name",
+                egui::TextEdit::singleline(&mut draft.file).char_limit(64),
+                invalid,
+            );
+            if ds::button(ui, ButtonKind::Primary, "Rename page file", valid).clicked()
             {
                 action = Some(PageAction::Workspace(WorkspaceCommand::RenamePageFile {
                     page: page.id.clone(),
@@ -1179,15 +1189,17 @@ fn page_menu(
             && model.pages().len() < MAX_WORKSPACE_PAGES
             && widget_count + page.widgets.len() <= MAX_WORKSPACE_WIDGETS,
         |ui| {
-            ui.menu_button("Duplicate page", |ui| {
-                let label = ui.label("New page file name (required)");
-                ui.add(egui::TextEdit::singleline(&mut draft.copy).char_limit(64))
-                    .labelled_by(label.id);
+            ds::menu(ui, "Duplicate page", |ui| {
                 let valid = canexus_project::valid_page_name(&draft.copy)
                     && model.pages().iter().all(|other| other.id != draft.copy);
-                if ui
-                    .add_enabled(valid, egui::Button::new("Create copy"))
-                    .clicked()
+                let invalid = !draft.copy.is_empty() && !valid;
+                ds::text_field(
+                    ui,
+                    "New page file name (required)",
+                    egui::TextEdit::singleline(&mut draft.copy).char_limit(64),
+                    invalid,
+                );
+                if ds::button(ui, ButtonKind::Primary, "Create copy", valid).clicked()
                 {
                     let ids = page
                         .widgets
@@ -1248,9 +1260,9 @@ fn page_menu(
     }
     ui.separator();
     ui.add_enabled_ui(model.pages().len() > 1, |ui| {
-        ui.menu_button("Delete page", |ui| {
+        ds::menu(ui, "Delete page", |ui| {
             ui.label(format!("Remove {} and its widgets?", page.name));
-            if ui.button("Confirm delete").clicked() {
+            if ds::button(ui, ButtonKind::Destructive, "Confirm delete", true).clicked() {
                 action = Some(PageAction::Workspace(WorkspaceCommand::RemovePage {
                     page: page.id.clone(),
                     discard_widgets: true,
@@ -1711,22 +1723,23 @@ impl ProjectPages {
 
     fn create_page_menu(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
         let mut command = None;
-        let menu = ui.menu_button("+", |ui| {
-            let name = ui.label("Page file name (required)");
-            ui.add(
+        let menu = ds::menu(ui, "+", |ui| {
+            ds::text_field(
+                ui,
+                "Page file name (required)",
                 egui::TextEdit::singleline(&mut self.new_page_name)
                     .char_limit(64)
                     .hint_text("engine-analysis"),
-            )
-            .labelled_by(name.id);
-            ui.label("Lowercase letters, digits, - and _. Starts with a letter.");
-            let title = ui.label("Display title (optional)");
-            ui.add(
+                false,
+            );
+            ds::text_field(
+                ui,
+                "Display title (optional)",
                 egui::TextEdit::singleline(&mut self.new_page_title)
                     .char_limit(128)
                     .hint_text("Engine analysis"),
-            )
-            .labelled_by(title.id);
+                false,
+            );
             let valid = canexus_project::valid_page_name(&self.new_page_name);
             let duplicate = self.has_pages()
                 && self
@@ -1735,14 +1748,21 @@ impl ProjectPages {
                     .iter()
                     .any(|page| page.id == self.new_page_name);
             if duplicate {
-                ui.label("This page file name already exists.");
+                ds::status(ui, StatusKind::Error, "This page file name already exists.");
+            } else if !valid && !self.new_page_name.is_empty() {
+                ds::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Use lowercase letters, digits, - and _. Start with a letter.",
+                );
             }
-            if ui
-                .add_enabled(
-                    valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
-                    egui::Button::new("Create page"),
-                )
-                .clicked()
+            if ds::button(
+                ui,
+                ButtonKind::Primary,
+                "Create page",
+                valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
+            )
+            .clicked()
             {
                 let id = self.new_page_name.clone();
                 let name = if self.new_page_title.trim().is_empty() {
@@ -1770,55 +1790,64 @@ impl ProjectPages {
         let mut window_action = None;
         // Page creation belongs to the page tab strip, including empty projects.
         // Widget management remains a separate row.
-        egui::ScrollArea::horizontal()
-            .id_salt("workspace-page-tabs")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for page in self.model.pages() {
-                        if !self.has_pages() || page.floating {
-                            continue;
-                        }
-                        ui.push_id(&page.id, |ui| {
-                            let active = page.id == self.model.active_page();
-                            let tab = ui.add(
-                                egui::Button::selectable(active, &page.name)
-                                    .sense(egui::Sense::click_and_drag()),
-                            );
-                            tab.clone().on_hover_text(format!(
-                                "Page: {}\nDrag to reorder; right-click for page actions",
-                                page.id
-                            ));
-                            if tab.clicked() && !active {
-                                command = Some(WorkspaceCommand::SelectPage {
-                                    page: page.id.clone(),
+        design_system::native_scope(ui, |ui| {
+            ds::chrome(ui, ChromeKind::PageStrip, |ui| {
+                let reserve = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+                let width = (ui.available_width() - reserve).max(0.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("workspace-page-tabs")
+                    .max_width(width)
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for page in self.model.pages() {
+                                if !self.has_pages() || page.floating {
+                                    continue;
+                                }
+                                ui.push_id(&page.id, |ui| {
+                                    let active = page.id == self.model.active_page();
+                                    let tab = ds::page_tab_with_sense(
+                                        ui,
+                                        active,
+                                        &page.name,
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    tab.clone().on_hover_text(format!(
+                                        "Page: {}\nDrag to reorder; right-click for page actions",
+                                        page.id
+                                    ));
+                                    if tab.clicked() && !active {
+                                        command = Some(WorkspaceCommand::SelectPage {
+                                            page: page.id.clone(),
+                                        });
+                                    }
+                                    if ui.is_enabled() {
+                                        tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
+                                        if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
+                                            window_action = drop_on_page(
+                                                &self.model,
+                                                &self.windows,
+                                                source.as_ref(),
+                                                &page.id,
+                                            );
+                                        }
+                                    }
+                                    ds::context_menu(&tab, |ui| {
+                                        if let Some(action) =
+                                            page_menu(ui, page, &self.model, &self.windows)
+                                        {
+                                            window_action = Some(action);
+                                        }
+                                    });
                                 });
                             }
-                            if ui.is_enabled() {
-                                tab.dnd_set_drag_payload(PageDrop::Page(page.id.clone()));
-                                if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
-                                    window_action = drop_on_page(
-                                        &self.model,
-                                        &self.windows,
-                                        source.as_ref(),
-                                        &page.id,
-                                    );
-                                }
-                            }
-                            tab.context_menu(|ui| {
-                                if let Some(action) =
-                                    page_menu(ui, page, &self.model, &self.windows)
-                                {
-                                    window_action = Some(action);
-                                }
-                            });
                         });
-                    }
-                    if let Some(new_page) = self.create_page_menu(ui) {
-                        command = Some(new_page);
-                    }
-                });
+                    });
+                if let Some(new_page) = self.create_page_menu(ui) {
+                    command = Some(new_page);
+                }
             });
+        });
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if self.has_root_pages() {
@@ -1942,11 +1971,13 @@ impl ProjectPages {
                     ui.label("No matching widgets.");
                 }
             });
-            ui.menu_button("Manage page", |ui| {
-                let page = active_page(&self.model);
-                if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
-                    window_action = Some(action);
-                }
+            design_system::native_scope(ui, |ui| {
+                ds::menu(ui, "Manage page", |ui| {
+                    let page = active_page(&self.model);
+                    if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
+                        window_action = Some(action);
+                    }
+                });
             });
             ui.add_enabled_ui(self.model.pages().len() > 1, |ui| {
                 ui.toggle_value(&mut self.widget_transfer_open, "Move widgets")
@@ -2150,48 +2181,56 @@ impl DetachedPage {
             .pages()
             .iter()
             .find(|page| page.id == self.window.active)?;
-        egui::ScrollArea::horizontal()
-            .id_salt(("native-page-tabs", self.window.id))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for id in &self.window.pages {
-                        let Some(tab_page) = model.pages().iter().find(|page| page.id == *id)
-                        else {
-                            continue;
-                        };
-                        ui.push_id(id, |ui| {
-                            let tab = ui.add(
-                                egui::Button::selectable(id == &page.id, &tab_page.name)
-                                    .sense(egui::Sense::click_and_drag()),
-                            );
-                            if tab.clicked() && id != &page.id {
-                                action = Some(PageAction::Window(WindowCommand::Select {
-                                    window: self.window.id,
-                                    page: id.clone(),
-                                }));
+        design_system::native_scope(ui, |ui| {
+            ds::chrome(ui, ChromeKind::PageStrip, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt(("native-page-tabs", self.window.id))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for id in &self.window.pages {
+                                let Some(tab_page) = model.pages().iter().find(|page| page.id == *id)
+                                else {
+                                    continue;
+                                };
+                                ui.push_id(id, |ui| {
+                                    let tab = ds::page_tab_with_sense(
+                                        ui,
+                                        id == &page.id,
+                                        &tab_page.name,
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    if tab.clicked() && id != &page.id {
+                                        action = Some(PageAction::Window(WindowCommand::Select {
+                                            window: self.window.id,
+                                            page: id.clone(),
+                                        }));
+                                    }
+                                    if ui.is_enabled() {
+                                        tab.dnd_set_drag_payload(PageDrop::Page(id.clone()));
+                                        if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
+                                            action = drop_on_page(model, windows, source.as_ref(), id);
+                                        }
+                                    }
+                                    ds::context_menu(&tab, |ui| {
+                                        if let Some(command) = page_menu(ui, tab_page, model, windows) {
+                                            action = Some(command);
+                                        }
+                                    });
+                                });
                             }
-                            if ui.is_enabled() {
-                                tab.dnd_set_drag_payload(PageDrop::Page(id.clone()));
-                                if let Some(source) = tab.dnd_release_payload::<PageDrop>() {
-                                    action = drop_on_page(model, windows, source.as_ref(), id);
-                                }
-                            }
-                            tab.context_menu(|ui| {
-                                if let Some(command) = page_menu(ui, tab_page, model, windows) {
-                                    action = Some(command);
-                                }
-                            });
                         });
-                    }
-                });
+                    });
             });
+        });
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Window {} | {}", self.window.id, page.name));
-            ui.menu_button("Manage page", |ui| {
-                if let Some(command) = page_menu(ui, page, model, windows) {
-                    action = Some(command);
-                }
+            design_system::native_scope(ui, |ui| {
+                ds::menu(ui, "Manage page", |ui| {
+                    if let Some(command) = page_menu(ui, page, model, windows) {
+                        action = Some(command);
+                    }
+                });
             });
             ui.menu_button("Add widget", |ui| {
                 let total = model

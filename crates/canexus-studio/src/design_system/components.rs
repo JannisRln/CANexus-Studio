@@ -206,10 +206,24 @@ pub fn toolbar_group<R>(
 
 /// Page tab presentation; page identity and lifecycle are host-owned.
 pub fn page_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    page_tab_with_sense(ui, selected, label, egui::Sense::click())
+}
+
+/// Shared page-tab styling with optional drag interaction owned by the host.
+pub fn page_tab_with_sense(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    sense: egui::Sense,
+) -> egui::Response {
     ui.scope(|ui| {
         let t = theme_for(ui.visuals());
         ui.visuals_mut().selection.bg_fill = t.surface_container_lowest;
-        ui.add(egui::Button::selectable(selected, label).corner_radius(Radius::Default.corner()))
+        ui.add(
+            egui::Button::selectable(selected, label)
+                .corner_radius(Radius::Default.corner())
+                .sense(sense),
+        )
     })
     .inner
 }
