@@ -3213,11 +3213,7 @@ impl App {
                     ToolbarIcon::OpenProject,
                     "Open project",
                 ),
-                (
-                    CommandId::SaveLayout,
-                    ToolbarIcon::Save,
-                    "Save Project",
-                ),
+                (CommandId::SaveLayout, ToolbarIcon::Save, "Save Project"),
             ],
             ToolbarGroup::Measurement => &[
                 (CommandId::StartCapture, ToolbarIcon::Start, "Start"),
