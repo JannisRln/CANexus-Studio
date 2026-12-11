@@ -23,6 +23,11 @@ use canexus_project::{
     RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveOutcome,
     DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, StatusKind},
+    Spacing, TypographyRole,
+};
 use eframe::egui;
 
 #[cfg(test)]
@@ -30,12 +35,19 @@ use canexus_project::load;
 
 use crate::channel_map_ui::ChannelMapUi;
 use crate::project_navigation::{self, Navigation};
-use crate::project_start::{self, FolderPicker, RecentProject, RecentProjects};
+use crate::project_start::{
+    self, FolderPicker, PathInput, RecentEdit, RecentProject, RecentProjects,
+};
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
 /// Metadata scans run off the UI thread, no more than once per interval.
 const RESOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+enum RecentAction {
+    Open(String),
+    Edit(String, RecentEdit),
+}
 
 /// A project load running on its own thread.
 type OpenedProject = (
@@ -205,12 +217,13 @@ impl ChannelHistory {
 
 /// State of the project control.
 pub struct ProjectUi {
-    path_text: String,
+    path_text: PathInput,
     creating: bool,
     new_name: String,
-    new_directory: String,
+    new_directory: PathInput,
     folder_picker: FolderPicker,
     recent: RecentProjects,
+    recent_query: String,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
     scripts: RefCell<crate::script_ui::ScriptUi>,
@@ -251,10 +264,10 @@ impl ProjectUi {
     #[must_use]
     pub fn with_store_path(store_path: Option<PathBuf>) -> Self {
         Self {
-            path_text: String::new(),
+            path_text: PathInput::default(),
             creating: false,
             new_name: String::new(),
-            new_directory: String::new(),
+            new_directory: PathInput::default(),
             folder_picker: FolderPicker::default(),
             recent: RecentProjects::new(
                 store_path
@@ -262,6 +275,7 @@ impl ProjectUi {
                     .and_then(Path::parent)
                     .map(|dir| dir.join("recent-projects.json")),
             ),
+            recent_query: String::new(),
             job: None,
             open: None,
             scripts: RefCell::new(crate::script_ui::ScriptUi::with_store(
@@ -705,7 +719,11 @@ impl ProjectUi {
     /// Starts opening `path` unless a load is already running.
     pub fn request_open(&mut self, path: &str) {
         let path = path.trim();
-        if self.workspace_busy() || self.channel_draft_dirty() || path.is_empty() {
+        if self.workspace_busy()
+            || self.channel_draft_dirty()
+            || self.recent.is_editing()
+            || path.is_empty()
+        {
             return;
         }
         self.error = None;
@@ -724,6 +742,7 @@ impl ProjectUi {
         if self.workspace_busy()
             || self.channel_draft_dirty()
             || self.navigation_busy()
+            || self.recent.is_editing()
             || directory.is_empty()
         {
             return;
@@ -750,7 +769,11 @@ impl ProjectUi {
     /// Explicitly reloads the currently opened project, not the text field.
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
-        if self.workspace_busy() || self.channel_draft_dirty() || self.navigation_busy() {
+        if self.workspace_busy()
+            || self.channel_draft_dirty()
+            || self.navigation_busy()
+            || self.recent.is_editing()
+        {
             return;
         }
         if let Some(project) = &self.open {
@@ -819,7 +842,7 @@ impl ProjectUi {
                         project.instance.project_file(),
                         &project.definition.name,
                     );
-                    self.path_text = project.instance.project_file().display().to_string();
+                    self.path_text.set_path(project.instance.project_file());
                     self.new_name.clear();
                     self.new_directory.clear();
                     self.show_new_project(false);
@@ -901,143 +924,262 @@ impl ProjectUi {
 
     /// Project-first start screen. Opening a project never starts measurement.
     pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(28.0);
-        ui.heading("Welcome to CANexus Studio");
-        ui.label("Create a project or open an existing project to begin.");
-        ui.add_space(12.0);
-        self.selection_controls(ui, !self.workspace_busy() && !self.navigation_busy());
-        ui.add_space(8.0);
-        self.status(ui, 0);
+        design_system::native_scope(ui, |ui| {
+            let tokens = design_system::theme_for(ui.visuals());
+            egui::Frame::new()
+                .fill(tokens.surface)
+                .inner_margin(egui::Margin::same(Spacing::PageMargin.points() as i8))
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    egui::ScrollArea::vertical()
+                        .id_salt("project-welcome")
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("CANexus Studio")
+                                    .font(TypographyRole::HeadlineMd.font())
+                                    .strong(),
+                            );
+                            ui.small(format!("Version {}", crate::build_identity::VERSION));
+                            ui.add_space(Spacing::Section.points());
+                            let can_change_project =
+                                !self.workspace_busy() && !self.navigation_busy();
+                            self.selection_controls(ui, can_change_project, true);
+                            ui.add_space(Spacing::GutterMd.points());
+                            self.status(ui, 0);
+                        });
+                });
+        });
     }
 
-    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
+    fn project_form(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let mut open = false;
+        let mut create = false;
+        ui.horizontal_wrapped(|ui| {
+            if ds::toggle_button(ui, self.creating, "New project", true).clicked() {
+                self.show_new_project(true);
+            }
+            if ds::toggle_button(ui, !self.creating, "Open project", true).clicked() {
+                self.show_new_project(false);
+            }
+        });
+        ui.add_space(Spacing::GutterMd.points());
+        if self.creating {
+            ds::text_field(
+                ui,
+                "Project name",
+                egui::TextEdit::singleline(&mut self.new_name)
+                    .char_limit(canexus_project::MAX_NAME_LEN)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("My ECU"),
+                false,
+            );
+            ds::text_field(
+                ui,
+                "Project folder",
+                egui::TextEdit::singleline(&mut self.new_directory.text)
+                    .char_limit(MAX_PATH_BYTES)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("path/to/project"),
+                false,
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ds::button(ui, ButtonKind::Secondary, "Browse folders…", true).clicked() {
+                    self.folder_picker.open(self.new_directory.value());
+                }
+                create = ds::button(
+                    ui,
+                    ButtonKind::Primary,
+                    "Create project",
+                    !self.new_name.trim().is_empty()
+                        && !self.new_directory.value().trim().is_empty(),
+                )
+                .clicked();
+            });
+        } else {
+            let edit = ds::text_field(
+                ui,
+                "Project file",
+                egui::TextEdit::singleline(&mut self.path_text.text)
+                    .char_limit(MAX_PATH_BYTES)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("path/to/canexus.toml or project folder"),
+                false,
+            );
+            let can_open = !self.path_text.value().trim().is_empty();
+            if can_open
+                && edit.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            {
+                open = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ds::button(ui, ButtonKind::Secondary, "Browse folders…", true).clicked() {
+                    self.folder_picker.open(self.path_text.value());
+                }
+                if ds::button(ui, ButtonKind::Primary, "Open project", can_open).clicked() {
+                    open = true;
+                }
+            });
+        }
+        if let Some(folder) = self.folder_picker.ui(ui) {
+            if self.creating {
+                self.new_directory.set_path(&folder);
+            } else {
+                self.path_text.set_path(&folder.join("canexus.toml"));
+            }
+        }
+        (open, create)
+    }
+
+    fn recent_controls(&mut self, ui: &mut egui::Ui) -> Option<RecentAction> {
+        ui.heading("Recent projects");
+        ds::text_field(
+            ui,
+            "Search recent projects",
+            egui::TextEdit::singleline(&mut self.recent_query)
+                .char_limit(128)
+                .desired_width(f32::INFINITY)
+                .hint_text("Name or folder"),
+            false,
+        );
+        let query = self.recent_query.trim().to_lowercase();
+        if self.recent.is_loading() {
+            ui.spinner();
+        } else if self.recent.entries.is_empty() {
+            ds::empty_state(ui, "No recent projects yet.");
+        }
+        let mut action = None;
+        egui::ScrollArea::vertical()
+            .id_salt("recent-projects")
+            .max_height(240.0)
+            .show(ui, |ui| {
+                let mut matches = 0;
+                let mut last_group = None;
+                for entry in &self.recent.entries {
+                    let shown = project_start::display_path(&entry.path);
+                    if !entry.name.to_lowercase().contains(&query)
+                        && !shown.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    matches += 1;
+                    if last_group != Some(entry.pinned) {
+                        ui.add_space(Spacing::GutterSm.points());
+                        ds::table_header(ui, if entry.pinned { "Pinned" } else { "Recent" });
+                        last_group = Some(entry.pinned);
+                    }
+                    ui.push_id(&entry.path, |ui| {
+                        let tokens = design_system::theme_for(ui.visuals());
+                        egui::Frame::new()
+                            .fill(tokens.surface_container_lowest)
+                            .stroke(egui::Stroke::new(
+                                design_system::chrome_metrics().separator,
+                                tokens.outline_variant,
+                            ))
+                            .corner_radius(design_system::Radius::Default.corner())
+                            .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                if ds::button(ui, ButtonKind::Quiet, &entry.name, true)
+                                    .on_hover_text(&shown)
+                                    .clicked()
+                                {
+                                    action = Some(RecentAction::Open(entry.path.clone()));
+                                }
+                                ui.small(shown);
+                                if entry.unavailable {
+                                    ds::status(
+                                        ui,
+                                        StatusKind::Warning,
+                                        "Unavailable (retry to open)",
+                                    );
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let enabled = !self.recent.is_loading();
+                                    let pin_label = if entry.pinned { "Unpin" } else { "Pin" };
+                                    if ds::button(ui, ButtonKind::Quiet, pin_label, enabled)
+                                        .on_hover_text("Keep frequently used projects at the top")
+                                        .clicked()
+                                    {
+                                        action = Some(RecentAction::Edit(
+                                            entry.path.clone(),
+                                            RecentEdit::Pin(!entry.pinned),
+                                        ));
+                                    }
+                                    if ds::button(
+                                        ui,
+                                        ButtonKind::Quiet,
+                                        "Remove from recent",
+                                        enabled,
+                                    )
+                                    .on_hover_text("Remove only the history entry")
+                                    .clicked()
+                                    {
+                                        action = Some(RecentAction::Edit(
+                                            entry.path.clone(),
+                                            RecentEdit::Remove,
+                                        ));
+                                    }
+                                });
+                            });
+                    });
+                }
+                if matches == 0 && !self.recent.entries.is_empty() {
+                    ds::empty_state(ui, "No matching projects.");
+                }
+            });
+        action
+    }
+
+    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool, welcome: bool) {
         let mut open = false;
         let mut create = false;
         let mut reload = false;
         let mut close = false;
         let mut recent = None;
+        let can_change_project = can_change_project && !self.recent.is_editing();
         ui.add_enabled_ui(can_change_project, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(!self.creating, "Open existing project")
-                    .clicked()
-                {
-                    self.show_new_project(false);
-                }
-                if ui.selectable_label(self.creating, "New project").clicked() {
-                    self.show_new_project(true);
-                }
-            });
-            if self.creating {
-                ui.label("Choose a new or existing folder. Only canexus.toml will be created.");
-                let name = ui.label("Project name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_name)
-                        .char_limit(canexus_project::MAX_NAME_LEN)
-                        .desired_width(300.0)
-                        .hint_text("My ECU"),
-                )
-                .labelled_by(name.id);
-                ui.horizontal_wrapped(|ui| {
-                    let label = ui.label("Project folder");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_directory)
-                            .char_limit(MAX_PATH_BYTES)
-                            .desired_width(300.0)
-                            .hint_text("path/to/project"),
-                    )
-                    .labelled_by(label.id);
-                    if ui.button("Browse folders…").clicked() {
-                        self.folder_picker.open(&self.new_directory);
-                    }
+            if welcome && ui.available_width() >= 760.0 {
+                ui.columns(2, |columns| {
+                    (open, create) = self.project_form(&mut columns[0]);
+                    recent = self.recent_controls(&mut columns[1]);
                 });
-                create = ui
-                    .add_enabled(
-                        !self.new_name.trim().is_empty() && !self.new_directory.trim().is_empty(),
-                        egui::Button::new("Create project"),
-                    )
-                    .clicked();
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    let label = ui.label("Project file");
-                    let edit = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.path_text)
-                                .char_limit(MAX_PATH_BYTES)
-                                .desired_width(300.0)
-                                .hint_text("path/to/canexus.toml or project folder"),
-                        )
-                        .labelled_by(label.id);
-                    let can_open = !self.path_text.trim().is_empty();
-                    if can_open
-                        && edit.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                    {
-                        open = true;
-                    }
-                    if ui.button("Browse folders…").clicked() {
-                        self.folder_picker.open(&self.path_text);
-                    }
-                    if ui
-                        .add_enabled(can_open, egui::Button::new("Open project"))
-                        .clicked()
-                    {
-                        open = true;
-                    }
-                });
-            }
-            if let Some(folder) = self.folder_picker.ui(ui) {
-                if self.creating {
-                    self.new_directory = folder.display().to_string();
-                } else {
-                    self.path_text = folder.join("canexus.toml").display().to_string();
+                (open, create) = self.project_form(ui);
+                if !self.creating {
+                    ui.add_space(Spacing::GutterXl.points());
+                    ui.separator();
+                    recent = self.recent_controls(ui);
                 }
-            }
-            if !self.creating {
-                ui.add_space(8.0);
-                ui.strong("Recent projects");
-                if self.recent.is_loading() {
-                    ui.spinner();
-                } else if self.recent.entries.is_empty() {
-                    ui.label("No recent projects yet.");
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("recent-projects")
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        for entry in &self.recent.entries {
-                            if ui.button(&entry.name).on_hover_text(&entry.path).clicked() {
-                                recent = Some(entry.path.clone());
-                            }
-                            ui.small(&entry.path);
-                        }
-                    });
             }
             if self.open.is_some() {
                 ui.horizontal(|ui| {
-                    reload = ui.button("Reload project").clicked();
-                    close = ui.button("Close project").clicked();
+                    reload =
+                        ds::button(ui, ButtonKind::Secondary, "Reload project", true).clicked();
+                    close = ds::button(ui, ButtonKind::Secondary, "Close project", true).clicked();
                 });
             }
         });
         if let Some(warning) = &self.recent.warning {
-            ui.colored_label(ui.visuals().warn_fg_color, warning);
+            ds::status(ui, StatusKind::Warning, warning);
         }
         if !can_change_project || !ui.is_enabled() {
             return;
         }
-        if close {
+        if let Some(RecentAction::Edit(path, edit)) = recent {
+            self.recent.edit(path, edit);
+        } else if close {
             self.request_close();
         } else if reload {
             self.request_reload();
         } else if create {
-            let directory = self.new_directory.clone();
+            let directory = self.new_directory.value().to_owned();
             let name = self.new_name.clone();
             self.request_create(&directory, &name);
-        } else if let Some(path) = recent {
+        } else if let Some(RecentAction::Open(path)) = recent {
             self.request_open(&path);
         } else if open {
-            let path = self.path_text.clone();
+            let path = self.path_text.value().to_owned();
             self.request_open(&path);
         }
     }
@@ -1062,7 +1204,9 @@ impl ProjectUi {
         if workspace_dirty {
             ui.label("Save or discard the project layout before opening, reloading or closing a project.");
         }
-        self.selection_controls(ui, can_change_project);
+        design_system::native_scope(ui, |ui| {
+            self.selection_controls(ui, can_change_project, false);
+        });
         if self.close_pending {
             return;
         }
@@ -1611,6 +1755,48 @@ mod tests {
     }
 
     #[test]
+    fn launcher_render_is_read_only_in_both_themes_and_densities() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("canexus.toml");
+        let original = "schema_version = 1\n[project]\nname = 'ECU'\n";
+        fs::write(&file, original).unwrap();
+        let mut project = ProjectUi::with_store_path(None);
+        project.recent.entries.push(RecentProject {
+            name: "ECU".into(),
+            path: file.to_str().unwrap().into(),
+            pinned: true,
+            unavailable: false,
+        });
+        let context = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [
+                design_system::Density::Compact,
+                design_system::Density::Comfortable,
+            ] {
+                design_system::configure_density(&context, density);
+                for width in [320.0, 740.0, 1280.0] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 420.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = context.run_ui(input, |ui| project.welcome(ui));
+                    output.textures_delta.clear();
+                    assert!(project.open_project().is_none());
+                    assert!(project.job.is_none());
+                    assert_eq!(project.recent.entries.len(), 1);
+                    assert!(project.recent.entries[0].pinned);
+                    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+                }
+            }
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn workspace_save_worker_updates_only_the_open_project_and_detects_conflicts() {
         use canexus_project::{WorkspaceDefinition, WorkspacePage};
 
@@ -2071,7 +2257,7 @@ mod tests {
 
         // A reload refers to the current project even if the input field
         // was edited; new resources become the baseline.
-        ui.path_text = "not-the-open-project.toml".into();
+        ui.path_text.text = "not-the-open-project.toml".into();
         ui.request_reload();
         let deadline = Instant::now() + Duration::from_secs(10);
         while ui.is_loading() || signals.is_loading() {
