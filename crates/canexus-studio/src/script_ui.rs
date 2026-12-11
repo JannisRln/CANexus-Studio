@@ -1236,28 +1236,33 @@ impl ScriptUi {
                                 }
                                 ui.end_row();
                                 for case in &report.cases {
-                                    ui.push_id(&case.name, |ui| {
-                                        let mut selected = row.cases.contains(&case.name);
-                                        if components::checkbox(ui, &mut selected, &case.name)
-                                            .changed()
-                                        {
-                                            if selected {
-                                                row.cases.insert(case.name.clone());
-                                            } else {
-                                                row.cases.remove(&case.name);
-                                            }
-                                        }
-                                        ui.monospace(case.line.to_string());
-                                        let (kind, label) = test_outcome_status(case.outcome);
-                                        components::status(ui, kind, label);
-                                        if matches!(case.outcome, TestOutcome::Pending | TestOutcome::NotRun) {
-                                            ui.monospace("—");
+                                    let mut selected = row.cases.contains(&case.name);
+                                    let changed = ui
+                                        .push_id(&case.name, |ui| {
+                                            components::checkbox(ui, &mut selected, &case.name)
+                                                .changed()
+                                        })
+                                        .inner;
+                                    if changed {
+                                        if selected {
+                                            row.cases.insert(case.name.clone());
                                         } else {
-                                            ui.monospace(format!("{} ms", case.duration_ms));
+                                            row.cases.remove(&case.name);
                                         }
-                                        ui.label(&case.detail);
-                                        ui.end_row();
-                                    });
+                                    }
+                                    ui.monospace(case.line.to_string());
+                                    let (kind, label) = test_outcome_status(case.outcome);
+                                    components::status(ui, kind, label);
+                                    if matches!(
+                                        case.outcome,
+                                        TestOutcome::Pending | TestOutcome::NotRun
+                                    ) {
+                                        ui.monospace("—");
+                                    } else {
+                                        ui.monospace(format!("{} ms", case.duration_ms));
+                                    }
+                                    ui.label(&case.detail);
+                                    ui.end_row();
                                 }
                             });
                         });
