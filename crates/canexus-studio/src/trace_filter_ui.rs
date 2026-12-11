@@ -16,6 +16,12 @@ use crate::{
 #[derive(Clone)]
 pub(crate) enum DragPayload {
     Add(Vec<Target>),
+    /// Explorer selection fenced to the project and source catalog revision.
+    Explorer {
+        targets: Vec<Target>,
+        generation: u64,
+        revision: u64,
+    },
     Move { owner: egui::Id, rules: Vec<u64> },
 }
 
@@ -95,6 +101,7 @@ pub(crate) struct SourceSelection {
     pub(crate) revision: u64,
     indices: BTreeSet<usize>,
     anchor: Option<usize>,
+    explorer_scope: Option<(u64, u64)>,
 }
 
 impl SourceSelection {
@@ -105,6 +112,16 @@ impl SourceSelection {
                 ..Self::default()
             };
         }
+    }
+
+    /// Binds Explorer drags to the current project and catalog lifetime.
+    pub(crate) fn scope_explorer(&mut self, generation: u64, revision: u64) {
+        self.explorer_scope = Some((generation, revision));
+    }
+
+    /// Resolves the local multi-selection without consulting shared UI state.
+    pub(crate) fn targets(&self, target: impl Fn(usize) -> Option<Target>) -> Vec<Target> {
+        self.indices.iter().filter_map(|row| target(*row)).collect()
     }
 
     pub(crate) fn contains(&self, index: usize) -> bool {
@@ -159,7 +176,17 @@ impl SourceSelection {
             } else {
                 target(index).into_iter().collect()
             };
-            source_payload(ui, response, targets);
+            if let Some((generation, revision)) = self.explorer_scope {
+                if !targets.is_empty() && targets.len() <= MAX_RULES {
+                    response.dnd_set_drag_payload(DragPayload::Explorer {
+                        targets,
+                        generation,
+                        revision,
+                    });
+                }
+            } else {
+                source_payload(ui, response, targets);
+            }
         }
     }
 }
@@ -340,7 +367,8 @@ pub(crate) fn show(
                 groups.remove_rules(&keys);
                 Ok(())
             }
-            Action::Drop(destination, DragPayload::Add(targets)) => {
+            Action::Drop(destination, DragPayload::Add(targets))
+            | Action::Drop(destination, DragPayload::Explorer { targets, .. }) => {
                 groups.add_targets(destination, &targets)
             }
             Action::Drop(
