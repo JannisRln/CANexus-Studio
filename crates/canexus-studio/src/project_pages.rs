@@ -841,7 +841,6 @@ fn empty_page(id: &str, name: &str) -> WorkspacePage {
     }
 }
 
-#[cfg(test)]
 fn widget(id: &str, kind: &str, title: &str) -> WidgetInstance {
     WidgetInstance {
         id: id.into(),
@@ -1415,7 +1414,6 @@ pub(crate) struct ProjectPages {
     graph: Graph,
     new_page_name: String,
     new_page_title: String,
-    catalog_query: String,
     selected_widget: String,
     widget_title: String,
     target_page: String,
@@ -1543,7 +1541,6 @@ impl ProjectPages {
                 graph: projection.graph,
                 new_page_name: String::new(),
                 new_page_title: String::new(),
-                catalog_query: String::new(),
                 selected_widget: String::new(),
                 widget_title: String::new(),
                 target_page: String::new(),
@@ -1815,10 +1812,60 @@ impl ProjectPages {
     }
 
     /// The caller commits the live dock arrangement before applying a command.
+    /// Check the same catalog capacity for a built-in root-window command.
+    pub(crate) fn builtin_widget_unavailable(&self, kind: &str) -> Option<&'static str> {
+        if !self.has_root_pages() {
+            return Some("Create or select a page in the main window first.");
+        }
+        let Some((_, label)) = CATALOG.iter().find(|(candidate, _)| *candidate == kind) else {
+            return Some("Widget is not registered.");
+        };
+        let page = active_page(&self.model);
+        let total: usize = self
+            .model
+            .pages()
+            .iter()
+            .map(|page| page.widgets.len())
+            .sum();
+        if total >= MAX_WORKSPACE_WIDGETS || !widget_room(&widget("", kind, label), page) {
+            return Some("Widget or workspace instance limit reached.");
+        }
+        None
+    }
+
+    /// Build the same page command used by the catalog, without a second insertion path.
+    pub(crate) fn builtin_widget_command(&self, kind: &str) -> Result<WorkspaceCommand, String> {
+        if let Some(reason) = self.builtin_widget_unavailable(kind) {
+            return Err(reason.into());
+        }
+        let (_, label) = CATALOG
+            .iter()
+            .find(|(candidate, _)| *candidate == kind)
+            .expect("catalog availability checked");
+        let total = self
+            .model
+            .pages()
+            .iter()
+            .map(|page| page.widgets.len())
+            .sum();
+        builtin_add_command(active_page(&self.model), total, kind, label)
+    }
+
+    /// Offer the shared widget catalog for the root window's active page.
+    pub(crate) fn widgets_menu(
+        &self,
+        ui: &mut egui::Ui,
+        native: &[NativeWidgetType],
+        busy: bool,
+    ) -> Option<PageAction> {
+        let page = self.has_root_pages().then(|| active_page(&self.model));
+        widgets_menu(ui, &self.model, page, native, busy).map(PageAction::Workspace)
+    }
+
     pub(crate) fn controls(
         &mut self,
         ui: &mut egui::Ui,
-        native: &[NativeWidgetType],
+        _native: &[NativeWidgetType],
     ) -> Option<PageAction> {
         let mut command = None;
         let mut window_action = None;
@@ -1921,95 +1968,6 @@ impl ProjectPages {
                 }
                 return;
             }
-            ui.menu_button("Add widget", |ui| {
-                let search_label = ui.label("Search widgets");
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.catalog_query)
-                            .char_limit(128)
-                            .hint_text("Name or protocol")
-                            .desired_width(160.0),
-                    )
-                    .labelled_by(search_label.id);
-                    if ui.button("Clear search").clicked() {
-                        self.catalog_query.clear();
-                    }
-                });
-                let total: usize = self
-                    .model
-                    .pages()
-                    .iter()
-                    .map(|page| page.widgets.len())
-                    .sum();
-                let mut matches = 0;
-                for &(kind, label) in CATALOG {
-                    if !catalog_matches(kind, label, &self.catalog_query) {
-                        continue;
-                    }
-                    matches += 1;
-                    let page = active_page(&self.model);
-                    let count = self
-                        .bindings
-                        .iter()
-                        .filter(|binding| binding.instance.kind == kind)
-                        .count();
-                    let available = match kind {
-                        "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.inspector"
-                        | "builtin.graphics"
-                        | "builtin.numeric"
-                        | "builtin.canopen.monitor"
-                        | "builtin.xcp.monitor"
-                        | "builtin.measurement_configuration"
-                        | "builtin.scripts" => true,
-                        _ => count == 0,
-                    };
-                    if ui
-                        .add_enabled(
-                            available && total < MAX_WORKSPACE_WIDGETS,
-                            egui::Button::new(label),
-                        )
-                        .on_disabled_hover_text("Widget or workspace instance limit reached.")
-                        .clicked()
-                    {
-                        let id = match fresh_id() {
-                            Ok(id) => id,
-                            Err(error) => {
-                                ui.label(error);
-                                return;
-                            }
-                        };
-                        command = Some(WorkspaceCommand::AddWidget {
-                            page: page.id.clone(),
-                            tabs: target_tabs(page),
-                            widget: WidgetInstance {
-                                id,
-                                kind: kind.into(),
-                                title: label.into(),
-                                configuration_version: 1,
-                                configuration: String::new(),
-                            },
-                        });
-                        self.catalog_query.clear();
-                        ui.close();
-                    }
-                }
-                let page = active_page(&self.model);
-                for widget in native {
-                    if !catalog_matches(&widget.binding.plugin, &widget.title, &self.catalog_query)
-                    {
-                        continue;
-                    }
-                    matches += 1;
-                    if let Some(add) = native_add_button(ui, widget, page, total) {
-                        command = Some(add);
-                        self.catalog_query.clear();
-                    }
-                }
-                if matches == 0 {
-                    ui.label("No matching widgets.");
-                }
-            });
             design_system::native_scope(ui, |ui| {
                 ds::menu(ui, "Manage page", |ui| {
                     let page = active_page(&self.model);
@@ -2163,19 +2121,135 @@ impl ProjectPages {
 }
 
 /// Both window types consume the same verified plugin descriptors.
+/// The same catalog and capacity checks apply to every originating page window.
+fn widgets_menu(
+    ui: &mut egui::Ui,
+    model: &WorkspaceDefinition,
+    page: Option<&WorkspacePage>,
+    native: &[NativeWidgetType],
+    busy: bool,
+) -> Option<WorkspaceCommand> {
+    let Some(page) = page else {
+        ds::button(ui, ButtonKind::Quiet, "Widgets", false)
+            .on_disabled_hover_text("Create or select a page in this window first.");
+        return None;
+    };
+    if busy {
+        ds::button(ui, ButtonKind::Quiet, "Widgets", false)
+            .on_disabled_hover_text("Wait for the project operation to finish.");
+        return None;
+    }
+    let mut command = None;
+    ds::menu(ui, "Widgets", |ui| {
+        ui.label(format!("Insert into {}", page.name));
+        ui.separator();
+        let query_id = ui.make_persistent_id("widget-catalog-query");
+        let mut query = ui
+            .ctx()
+            .data_mut(|data| data.get_temp::<String>(query_id))
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ds::text_field(
+                ui,
+                "Search widgets",
+                egui::TextEdit::singleline(&mut query)
+                    .char_limit(128)
+                    .hint_text("Name or protocol")
+                    .desired_width(160.0),
+                false,
+            );
+            if ds::button(ui, ButtonKind::Quiet, "Clear search", true).clicked() {
+                query.clear();
+            }
+        });
+        let total = model.pages().iter().map(|page| page.widgets.len()).sum();
+        let mut matches = 0;
+        for &(kind, label) in CATALOG {
+            if !catalog_matches(kind, label, &query) {
+                continue;
+            }
+            matches += 1;
+            let instance = widget("", kind, label);
+            if ds::button(
+                ui,
+                ButtonKind::Quiet,
+                label,
+                total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
+            )
+            .on_disabled_hover_text("Widget or workspace instance limit reached.")
+            .clicked()
+            {
+                match builtin_add_command(page, total, kind, label) {
+                    Ok(add) => {
+                        command = Some(add);
+                        query.clear();
+                        ui.close();
+                    }
+                    Err(error) => {
+                        ui.label(error);
+                    }
+                }
+            }
+        }
+        if native
+            .iter()
+            .any(|item| catalog_matches(&item.binding.plugin, &item.title, &query))
+        {
+            ui.separator();
+            ui.weak("Plugin widgets");
+        }
+        for item in native {
+            if !catalog_matches(&item.binding.plugin, &item.title, &query) {
+                continue;
+            }
+            matches += 1;
+            if let Some(add) = native_add_button(ui, item, page, total) {
+                command = Some(add);
+                query.clear();
+            }
+        }
+        if matches == 0 {
+            ds::empty_state(ui, "No matching widgets.");
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(query_id, query));
+    });
+    command
+}
+
+/// Build an instance command without changing the selected page or renderer state.
+fn builtin_add_command(
+    page: &WorkspacePage,
+    total: usize,
+    kind: &str,
+    label: &str,
+) -> Result<WorkspaceCommand, String> {
+    let mut instance = widget("", kind, label);
+    if total >= MAX_WORKSPACE_WIDGETS || !widget_room(&instance, page) {
+        return Err("Widget or workspace instance limit reached.".into());
+    }
+    instance.id = fresh_id()?;
+    Ok(WorkspaceCommand::AddWidget {
+        page: page.id.clone(),
+        tabs: target_tabs(page),
+        widget: instance,
+    })
+}
+
 fn native_add_button(
     ui: &mut egui::Ui,
     widget: &NativeWidgetType,
     page: &WorkspacePage,
     total: usize,
 ) -> Option<WorkspaceCommand> {
-    if !ui
-        .add_enabled(
-            total < MAX_WORKSPACE_WIDGETS,
-            egui::Button::new(&widget.title),
-        )
-        .on_hover_text(&widget.binding.plugin)
-        .clicked()
+    if !ds::button(
+        ui,
+        ButtonKind::Quiet,
+        &widget.title,
+        total < MAX_WORKSPACE_WIDGETS,
+    )
+    .on_hover_text(&widget.binding.plugin)
+    .on_disabled_hover_text("Workspace instance limit reached.")
+    .clicked()
     {
         return None;
     }
@@ -2208,12 +2282,27 @@ fn native_add_button(
 }
 
 impl DetachedPage {
+    /// Resolve the catalog target from this native window, not the root selection.
+    pub(crate) fn widgets_menu(
+        &self,
+        ui: &mut egui::Ui,
+        model: &WorkspaceDefinition,
+        native: &[NativeWidgetType],
+        busy: bool,
+    ) -> Option<PageAction> {
+        let page = model
+            .pages()
+            .iter()
+            .find(|page| page.id == self.window.active);
+        widgets_menu(ui, model, page, native, busy).map(PageAction::Workspace)
+    }
+
     pub(crate) fn controls(
         &mut self,
         ui: &mut egui::Ui,
         model: &WorkspaceDefinition,
         windows: &WindowPlacement,
-        native: &[NativeWidgetType],
+        _native: &[NativeWidgetType],
     ) -> Option<PageAction> {
         let mut action = None;
         let page = model
@@ -2290,48 +2379,6 @@ impl DetachedPage {
                         action = Some(command);
                     }
                 });
-            });
-            ui.menu_button("Add widget", |ui| {
-                let total = model
-                    .pages()
-                    .iter()
-                    .map(|page| page.widgets.len())
-                    .sum::<usize>();
-                for &(kind, label) in CATALOG {
-                    let instance = WidgetInstance {
-                        id: String::new(),
-                        kind: kind.into(),
-                        title: label.into(),
-                        configuration_version: 1,
-                        configuration: String::new(),
-                    };
-                    if ui
-                        .add_enabled(
-                            total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
-                            egui::Button::new(label),
-                        )
-                        .clicked()
-                    {
-                        match fresh_id() {
-                            Ok(id) => {
-                                action = Some(PageAction::Workspace(WorkspaceCommand::AddWidget {
-                                    page: page.id.clone(),
-                                    tabs: target_tabs(page),
-                                    widget: WidgetInstance { id, ..instance },
-                                }));
-                                ui.close();
-                            }
-                            Err(error) => {
-                                ui.label(error);
-                            }
-                        }
-                    }
-                }
-                for widget in native {
-                    if let Some(add) = native_add_button(ui, widget, page, total) {
-                        action = Some(PageAction::Workspace(add));
-                    }
-                }
             });
             ui.menu_button("Move widget", |ui| {
                 for widget in &page.widgets {
@@ -2674,6 +2721,39 @@ mod tests {
         assert!(restored.bindings.iter().all(|binding| {
             binding.is_measurement_configuration() && layout.contains(&binding.panel())
         }));
+    }
+
+    #[test]
+    fn global_catalog_commands_target_the_originating_page_and_select_new_widgets() {
+        let mut model = sample_project_workspace().unwrap();
+        let root = model.active_page().to_owned();
+        let page = model.pages().iter().find(|page| page.id != root).unwrap();
+        let target = page.id.clone();
+        let first = builtin_add_command(page, 0, "builtin.numeric", "Numeric Display").unwrap();
+        let WorkspaceCommand::AddWidget { widget, .. } = &first else {
+            panic!("expected add command");
+        };
+        let first_id = widget.id.clone();
+        model.apply(first).unwrap();
+        let page = model.pages().iter().find(|page| page.id == target).unwrap();
+        assert!(page.widgets.iter().any(|widget| widget.id == first_id));
+        let second = builtin_add_command(page, 0, "builtin.numeric", "Numeric Display").unwrap();
+        let WorkspaceCommand::AddWidget { widget, .. } = &second else {
+            panic!("expected add command");
+        };
+        assert_ne!(widget.id, first_id);
+        let second_id = widget.id.clone();
+        model.apply(second).unwrap();
+        let page = model.pages().iter().find(|page| page.id == target).unwrap();
+        assert!(page.widgets.iter().any(|widget| widget.id == second_id));
+        assert!(page.nodes.iter().any(|node| matches!(
+            node,
+            DockNode::Tabs { widgets, active, .. } if widgets.get(*active) == Some(&second_id)
+        )));
+        assert_eq!(model.active_page(), root);
+        assert!(
+            builtin_add_command(page, MAX_WORKSPACE_WIDGETS, "builtin.trace", "Trace").is_err()
+        );
     }
 
     #[test]
