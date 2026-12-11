@@ -1536,11 +1536,11 @@ def verify_project_start(restart=False):
     click("Trace", "page tab")
     click("Measurement Configuration", "page tab")
     find("Drive", "label")
-    click("Save measurement channels")
+    # The single Save Project operation publishes both the portable channel
+    # draft and the page. A separate layout save must not be required.
+    click("Save Project")
     find("Measurement channels saved in canexus.toml", "label")
     assert b"Drive" in manifest.read_bytes()
-
-    click("Save layout")
     poll(lambda _: True if page.is_file() else None, "page file not saved")
     saved_page = page.read_text(encoding="utf-8")
     assert "builtin.measurement_configuration" in saved_page, saved_page
