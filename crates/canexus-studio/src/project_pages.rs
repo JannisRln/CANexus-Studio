@@ -2142,23 +2142,33 @@ fn native_add_button(
 }
 
 impl DetachedPage {
+    /// Resolve the catalog target from this native window, not the root selection.
+    pub(crate) fn widgets_menu(
+        &self,
+        ui: &mut egui::Ui,
+        model: &WorkspaceDefinition,
+        native: &[NativeWidgetType],
+        busy: bool,
+    ) -> Option<PageAction> {
+        let page = model
+            .pages()
+            .iter()
+            .find(|page| page.id == self.window.active);
+        widgets_menu(ui, model, page, native, busy).map(PageAction::Workspace)
+    }
+
     pub(crate) fn controls(
         &mut self,
         ui: &mut egui::Ui,
         model: &WorkspaceDefinition,
         windows: &WindowPlacement,
-        native: &[NativeWidgetType],
+        _native: &[NativeWidgetType],
     ) -> Option<PageAction> {
         let mut action = None;
         let page = model
             .pages()
             .iter()
             .find(|page| page.id == self.window.active)?;
-        egui::MenuBar::new().ui(ui, |ui| {
-            if let Some(command) = widgets_menu(ui, model, Some(page), native, false) {
-                action = Some(PageAction::Workspace(command));
-            }
-        });
         egui::ScrollArea::horizontal()
             .id_salt(("native-page-tabs", self.window.id))
             .auto_shrink([false, true])
