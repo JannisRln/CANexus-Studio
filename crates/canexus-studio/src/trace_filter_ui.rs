@@ -16,7 +16,16 @@ use crate::{
 #[derive(Clone)]
 pub(crate) enum DragPayload {
     Add(Vec<Target>),
-    Move { owner: egui::Id, rules: Vec<u64> },
+    /// Explorer selection fenced to the project and source catalog revision.
+    Explorer {
+        targets: Vec<Target>,
+        generation: u64,
+        revision: u64,
+    },
+    Move {
+        owner: egui::Id,
+        rules: Vec<u64>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -69,11 +78,19 @@ fn stage_id() -> egui::Id {
 /// The last explicitly selected compatible source objects can also be added
 /// through a group's menu, without a pointer drag.
 pub(crate) fn stage(ui: &egui::Ui, targets: Vec<Target>) {
+    stage_payload(ui, DragPayload::Add(targets));
+}
+
+fn stage_payload(ui: &egui::Ui, payload: DragPayload) {
+    let count = match &payload {
+        DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => targets.len(),
+        DragPayload::Move { .. } => 0,
+    };
     ui.ctx().data_mut(|data| {
-        if targets.is_empty() || targets.len() > MAX_RULES {
-            data.remove::<Vec<Target>>(stage_id());
+        if count == 0 || count > MAX_RULES {
+            data.remove::<DragPayload>(stage_id());
         } else {
-            data.insert_temp(stage_id(), targets);
+            data.insert_temp(stage_id(), payload);
         }
     });
 }
@@ -95,6 +112,7 @@ pub(crate) struct SourceSelection {
     pub(crate) revision: u64,
     indices: BTreeSet<usize>,
     anchor: Option<usize>,
+    explorer_scope: Option<(u64, u64)>,
 }
 
 impl SourceSelection {
@@ -105,6 +123,24 @@ impl SourceSelection {
                 ..Self::default()
             };
         }
+    }
+
+    /// Binds Explorer drags to the current project and catalog lifetime.
+    pub(crate) fn scope_explorer(&mut self, generation: u64, revision: u64) {
+        if self.explorer_scope != Some((generation, revision)) {
+            self.indices.clear();
+            self.anchor = None;
+            self.explorer_scope = Some((generation, revision));
+        }
+    }
+
+    /// Resolves the local multi-selection without consulting shared UI state.
+    pub(crate) fn targets(&self, target: impl Fn(usize) -> Option<Target>) -> Vec<Target> {
+        self.indices.iter().filter_map(|row| target(*row)).collect()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.indices.is_empty()
     }
 
     pub(crate) fn contains(&self, index: usize) -> bool {
@@ -148,18 +184,31 @@ impl SourceSelection {
                 self.indices.insert(index);
                 self.anchor = Some(index);
             }
-            stage(
-                ui,
-                self.indices.iter().filter_map(|row| target(*row)).collect(),
-            );
+            stage_payload(ui, self.payload(self.targets(&target)));
         }
         if response.drag_started() {
-            let targets = if self.indices.contains(&index) {
+            let targets: Vec<Target> = if self.indices.contains(&index) {
                 self.indices.iter().filter_map(|row| target(*row)).collect()
             } else {
                 target(index).into_iter().collect()
             };
-            source_payload(ui, response, targets);
+            if !targets.is_empty() && targets.len() <= MAX_RULES {
+                let payload = self.payload(targets);
+                stage_payload(ui, payload.clone());
+                response.dnd_set_drag_payload(payload);
+            }
+        }
+    }
+
+    fn payload(&self, targets: Vec<Target>) -> DragPayload {
+        if let Some((generation, revision)) = self.explorer_scope {
+            DragPayload::Explorer {
+                targets,
+                generation,
+                revision,
+            }
+        } else {
+            DragPayload::Add(targets)
         }
     }
 }
@@ -184,6 +233,7 @@ pub(crate) fn show(
     state: &mut FilterUiState,
     groups: &mut FilterGroups,
     dbc: &[DbcSlot],
+    explorer_scope: (u64, u64),
 ) {
     let owner = egui::Id::unique(("trace-filter-groups", state.instance));
     let selection = &mut state.selection;
@@ -197,8 +247,7 @@ pub(crate) fn show(
     selection.selected.retain(|key| ordered.contains(key));
     let staged = ui
         .ctx()
-        .data(|data| data.get_temp::<Vec<Target>>(stage_id()))
-        .unwrap_or_default();
+        .data(|data| data.get_temp::<DragPayload>(stage_id()));
     let mut actions = Vec::new();
     let starter = groups.is_starter();
     let title = if starter {
@@ -264,8 +313,10 @@ pub(crate) fn show(
                                                 actions.push(Action::RemoveGroup(key));
                                                 ui.close();
                                             }
-                                            if ui.add_enabled(!staged.is_empty(), egui::Button::new("Add selected source objects")).clicked() {
-                                                actions.push(Action::Drop(key, DragPayload::Add(staged.clone())));
+                                            if ui.add_enabled(staged.is_some(), egui::Button::new("Add selected source objects")).clicked() {
+                                                if let Some(payload) = &staged {
+                                                    actions.push(Action::Drop(key, payload.clone()));
+                                                }
                                                 ui.close();
                                             }
                                             if ui.add_enabled(!selection.selected.is_empty(), egui::Button::new("Move selected rules here")).clicked() {
@@ -345,6 +396,19 @@ pub(crate) fn show(
             }
             Action::Drop(
                 destination,
+                DragPayload::Explorer {
+                    targets,
+                    generation,
+                    revision,
+                },
+            ) if (generation, revision) == explorer_scope => {
+                groups.add_targets(destination, &targets)
+            }
+            Action::Drop(_, DragPayload::Explorer { .. }) => {
+                Err("Selection is stale; select the source objects again")
+            }
+            Action::Drop(
+                destination,
                 DragPayload::Move {
                     owner: source,
                     rules,
@@ -353,5 +417,27 @@ pub(crate) fn show(
             Action::Drop(_, DragPayload::Move { .. }) => Err("Move rules within the same Trace"),
         };
         selection.notice = result.err().map(str::to_owned);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_scope_change_invalidates_local_selection() {
+        let mut a = SourceSelection::default();
+        let mut b = SourceSelection::default();
+        a.scope_explorer(1, 2);
+        b.scope_explorer(1, 2);
+        a.indices.insert(7);
+        b.indices.insert(8);
+        a.scope_explorer(1, 2);
+        assert!(a.contains(7));
+        a.scope_explorer(2, 2);
+        assert!(a.is_empty());
+        assert!(b.contains(8));
+        b.scope_explorer(1, 3);
+        assert!(b.is_empty());
     }
 }
