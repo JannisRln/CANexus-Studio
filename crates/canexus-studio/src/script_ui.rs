@@ -680,7 +680,7 @@ impl ScriptUi {
         self.pending_references = Some(references);
         self.saving_references = true;
         self.approved = false;
-        self.notice = "Saving script references…".into();
+        self.notice = "Unsaved script references — use Save Project or Discard Project Changes".into();
     }
 
     pub(crate) fn set_measurement_active(&mut self, active: bool) {
@@ -968,7 +968,7 @@ impl ScriptUi {
             }
         });
         if !can_edit {
-            ui.small("Stop scripts and measurement and finish project saves before changing source references.");
+            ui.small("Stop scripts and measurement, and save or discard any pending source edit before changing references.");
         }
         if self.rows.is_empty() {
             ui.label("No scripts configured. Add an existing project-relative Python file above.");
