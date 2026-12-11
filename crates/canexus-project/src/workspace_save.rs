@@ -338,10 +338,10 @@ impl WorkspaceEdit {
         } else {
             self.persist_edit(edited)?;
             files.push(ProjectFileOutcome {
-                relative_path: self
-                    .path
-                    .file_name()
-                    .map_or_else(|| "canexus.toml".into(), |name| name.to_string_lossy().into_owned()),
+                relative_path: self.path.file_name().map_or_else(
+                    || "canexus.toml".into(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
                 result: Ok(ProjectFileAction::Updated),
             });
             WorkspaceSaveOutcome::Updated
@@ -1116,7 +1116,10 @@ mod project_save_tests {
         assert_eq!(report.files.len(), 1);
         assert!(report.pages.is_err());
         let published = fs::read_to_string(&path).unwrap();
-        assert_eq!(parse_definition(&published).unwrap().0.channels, channels(500_000));
+        assert_eq!(
+            parse_definition(&published).unwrap().0.channels,
+            channels(500_000)
+        );
         let dirty = editor.dirty_state(&draft).unwrap();
         assert!(dirty.channels.is_empty());
         assert_eq!(dirty.pages, vec!["analysis"]);

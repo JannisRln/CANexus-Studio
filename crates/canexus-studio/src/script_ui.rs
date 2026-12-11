@@ -684,7 +684,8 @@ impl ScriptUi {
         self.pending_references = Some(references);
         self.saving_references = true;
         self.approved = false;
-        self.notice = "Unsaved script references — use Save Project or Discard Project Changes".into();
+        self.notice =
+            "Unsaved script references — use Save Project or Discard Project Changes".into();
     }
 
     pub(crate) fn set_measurement_active(&mut self, active: bool) {
@@ -932,9 +933,8 @@ impl ScriptUi {
             ui.label("Loading local script preferences…");
             return;
         }
-        let can_edit = project_edit_allowed
-            && !self.measurement_active
-            && !self.rows.iter().any(Row::busy);
+        let can_edit =
+            project_edit_allowed && !self.measurement_active && !self.rows.iter().any(Row::busy);
         let committed: Vec<_> = self.rows.iter().map(|row| row.expression.clone()).collect();
         let mut references = draft_references.map_or_else(|| committed.clone(), <[String]>::to_vec);
         let mut edited = false;
@@ -952,16 +952,20 @@ impl ScriptUi {
                     && expression.len() <= MAX_RESOURCE_LEN
                     && !references.iter().any(|reference| reference == expression)
                     && references.len() < MAX_RESOURCES_PER_KIND;
-                if ds::button(ui, ButtonKind::Primary, "Add reference", can_edit && valid)
-                    .clicked()
+                if ds::button(ui, ButtonKind::Primary, "Add reference", can_edit && valid).clicked()
                 {
                     references.push(expression.into());
                     self.new_reference.clear();
                     edited = true;
                 }
-                let selected = self.selected
+                let selected = self
+                    .selected
                     .and_then(|index| self.rows.get(index))
-                    .and_then(|row| references.iter().position(|reference| reference == &row.expression));
+                    .and_then(|row| {
+                        references
+                            .iter()
+                            .position(|reference| reference == &row.expression)
+                    });
                 if ds::button(
                     ui,
                     ButtonKind::Secondary,
@@ -978,11 +982,18 @@ impl ScriptUi {
                 }
             });
             if draft_references.is_some() || edited {
-                ds::status(ui, StatusKind::Warning, "Unsaved script references; execution uses only committed configuration.");
+                ds::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Unsaved script references; execution uses only committed configuration.",
+                );
                 ui.horizontal_wrapped(|ui| {
                     let id = ui.scope_id().with("staged-script-reference");
                     let mut selected = ui.data_mut(|data| data.get_temp::<String>(id));
-                    if selected.as_ref().is_none_or(|reference| !references.contains(reference)) {
+                    if selected
+                        .as_ref()
+                        .is_none_or(|reference| !references.contains(reference))
+                    {
                         selected = references.first().cloned();
                     }
                     let label = selected.clone().unwrap_or_else(|| "No references".into());

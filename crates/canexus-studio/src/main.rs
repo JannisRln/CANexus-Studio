@@ -3545,7 +3545,9 @@ impl App {
             }
             3 => self.workspace_exit_pending = false,
             _ => {
-                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if ctx
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
                     self.workspace_exit_pending = false;
                 }
             }
@@ -3558,29 +3560,38 @@ impl App {
         for (id, label) in [
             (
                 CommandId::SaveLayout,
-                if project_open { "Save Project" } else { "Save layout" },
+                if project_open {
+                    "Save Project"
+                } else {
+                    "Save layout"
+                },
             ),
             (
                 CommandId::RestoreLayout,
-                if project_open { "Discard Project Changes" } else { "Restore layout" },
+                if project_open {
+                    "Discard Project Changes"
+                } else {
+                    "Restore layout"
+                },
             ),
             (CommandId::ResetPanels, "Reset panels"),
         ] {
             let unavailable = self.command_availability(id);
             let available = unavailable.is_none();
-            let button = if project_open && matches!(id, CommandId::SaveLayout | CommandId::RestoreLayout) {
-                design_system::native_scope(ui, |ui| {
-                    design_system::components::button(
-                        ui,
-                        design_system::components::ButtonKind::Secondary,
-                        label,
-                        available,
-                    )
-                })
-                .inner
-            } else {
-                ui.add_enabled(available, egui::Button::new(label))
-            };
+            let button =
+                if project_open && matches!(id, CommandId::SaveLayout | CommandId::RestoreLayout) {
+                    design_system::native_scope(ui, |ui| {
+                        design_system::components::button(
+                            ui,
+                            design_system::components::ButtonKind::Secondary,
+                            label,
+                            available,
+                        )
+                    })
+                    .inner
+                } else {
+                    ui.add_enabled(available, egui::Button::new(label))
+                };
             if let Some(reason) = unavailable {
                 button.on_disabled_hover_text(reason);
             } else if button.clicked() {
@@ -4760,9 +4771,9 @@ impl eframe::App for App {
             return;
         }
         if !self.workspace_exit_pending
-            && ui.ctx().input_mut(|input| {
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)
-            })
+            && ui
+                .ctx()
+                .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
         {
             self.execute_command(CommandId::SaveLayout);
         }

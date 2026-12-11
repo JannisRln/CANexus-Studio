@@ -11,9 +11,8 @@ use toml_edit::{DocumentMut, Item};
 use crate::workspace::{clear_tab_selection, parse_page, valid_page_name, write_page_toml};
 use crate::{
     input, read_project_text, LoadError, ProjectFileAction, ProjectFileOutcome, ProjectInstance,
-    WorkspaceDefinition, WorkspacePage,
-    WorkspaceSaveError, WorkspaceSaveOutcome, MAX_PROJECT_FILE_BYTES, MAX_WORKSPACE_PAGES,
-    WORKSPACE_SCHEMA_VERSION,
+    WorkspaceDefinition, WorkspacePage, WorkspaceSaveError, WorkspaceSaveOutcome,
+    MAX_PROJECT_FILE_BYTES, MAX_WORKSPACE_PAGES, WORKSPACE_SCHEMA_VERSION,
 };
 
 const MAX_DIRECTORY_ENTRIES: usize = 1024;
@@ -351,7 +350,10 @@ impl PageStore {
             let result = publish_file(project, &path, previous, next.as_ref());
             files.push(ProjectFileOutcome {
                 relative_path: format!("canexus/pages/{id}.toml"),
-                result: result.as_ref().map(|()| action).map_err(ToString::to_string),
+                result: result
+                    .as_ref()
+                    .map(|()| action)
+                    .map_err(ToString::to_string),
             });
             if let Err(error) = result {
                 if published.is_empty() {
@@ -997,13 +999,18 @@ mod tests {
         let mut count = 0;
         let mut files = Vec::new();
         let error = store
-            .save_with(&project, Some(&draft), &mut files, |project, path, old, new| {
-                count += 1;
-                if count == 2 {
-                    return Err(io::Error::other("injected write failure").into());
-                }
-                publish(project, path, old, new)
-            })
+            .save_with(
+                &project,
+                Some(&draft),
+                &mut files,
+                |project, path, old, new| {
+                    count += 1;
+                    if count == 2 {
+                        return Err(io::Error::other("injected write failure").into());
+                    }
+                    publish(project, path, old, new)
+                },
+            )
             .unwrap_err();
         assert!(error.to_string().contains("partial page save"));
         assert_eq!(files.len(), 2);

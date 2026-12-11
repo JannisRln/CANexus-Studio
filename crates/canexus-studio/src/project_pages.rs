@@ -2748,14 +2748,18 @@ mod tests {
         assert_eq!(views.extras.len(), 1);
         assert!(layout.root.is_some());
         let saved = pages.model().clone();
-        assert!(pages.apply(WorkspaceCommand::RemovePage {
-            page: "workspace".into(),
-            discard_widgets: false,
-        }).is_err());
-        let (layout, views) = pages.apply(WorkspaceCommand::RemovePage {
-            page: "workspace".into(),
-            discard_widgets: true,
-        }).unwrap();
+        assert!(pages
+            .apply(WorkspaceCommand::RemovePage {
+                page: "workspace".into(),
+                discard_widgets: false,
+            })
+            .is_err());
+        let (layout, views) = pages
+            .apply(WorkspaceCommand::RemovePage {
+                page: "workspace".into(),
+                discard_widgets: true,
+            })
+            .unwrap();
         assert!(!pages.has_pages());
         assert!(pages.dirty(Some(&saved)));
         assert!(!pages.dirty(None));

@@ -21,8 +21,8 @@ use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
     LoadedProject, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport, ResolvedResource,
     ResourceChange, ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
-    WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE,
-    MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
+    WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
+    DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
     self,
@@ -505,7 +505,10 @@ impl ProjectUi {
 
     #[cfg(test)]
     fn request_channel_save(&mut self) -> Result<(), String> {
-        let model = self.open.as_ref().and_then(|project| project.definition.workspace.clone());
+        let model = self
+            .open
+            .as_ref()
+            .and_then(|project| project.definition.workspace.clone());
         self.request_project_save(model)
     }
 
@@ -529,7 +532,9 @@ impl ProjectUi {
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
         let draft = ProjectSaveDraft {
             workspace: self.retry_workspace.clone().unwrap_or(model),
-            channels: self.channel_draft_dirty().then(|| self.channel_draft.clone()),
+            channels: self
+                .channel_draft_dirty()
+                .then(|| self.channel_draft.clone()),
             scripts: self.script_draft.clone(),
         };
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -553,9 +558,7 @@ impl ProjectUi {
             // other resource revisions so the watcher still
             // reports external edits, and preserve page drafts.
             project.definition.resources.remove(&ResourceKind::Scripts);
-            if let Some(references) =
-                loaded.definition.resources.get(&ResourceKind::Scripts)
-            {
+            if let Some(references) = loaded.definition.resources.get(&ResourceKind::Scripts) {
                 project
                     .definition
                     .resources
@@ -589,10 +592,9 @@ impl ProjectUi {
             self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
             self.changes
                 .retain(|(kind, _), _| *kind != ResourceKind::Scripts);
-            self.scripts.get_mut().references_saved(
-                project,
-                "Script references saved in canexus.toml".into(),
-            );
+            self.scripts
+                .get_mut()
+                .references_saved(project, "Script references saved in canexus.toml".into());
         }
         self.script_draft = None;
     }
@@ -678,9 +680,7 @@ impl ProjectUi {
         self.start_navigation_save();
     }
 
-    pub(crate) fn take_workspace_merge(
-        &mut self,
-    ) -> Option<WorkspaceMerge> {
+    pub(crate) fn take_workspace_merge(&mut self) -> Option<WorkspaceMerge> {
         self.workspace_merge.take()
     }
 
@@ -706,14 +706,19 @@ impl ProjectUi {
                         self.channels.start_load(project);
                     }
                     self.channel_history = ChannelHistory::default();
-                    self.channel_message = Some("Measurement channels saved in canexus.toml".into());
+                    self.channel_message =
+                        Some("Measurement channels saved in canexus.toml".into());
                 }
                 if let Some(loaded) = report.script_project {
                     self.publish_saved_scripts(loaded);
                 }
                 self.publish_facts();
                 self.save_files = report.files;
-                let published = self.save_files.iter().filter(|file| file.result.is_ok()).count();
+                let published = self
+                    .save_files
+                    .iter()
+                    .filter(|file| file.result.is_ok())
+                    .count();
                 let message = match report.pages {
                     Ok(outcome) => {
                         self.save_recovery_required = false;
@@ -1565,10 +1570,13 @@ impl ProjectUi {
             }
             ui.horizontal_wrapped(|ui| {
                 if dirty {
-                    ds::status(ui, StatusKind::Info, "Use Save Project (Ctrl+S) to save all project changes.");
+                    ds::status(
+                        ui,
+                        StatusKind::Info,
+                        "Use Save Project (Ctrl+S) to save all project changes.",
+                    );
                 }
-                if ds::button(ui, ButtonKind::Secondary, "Discard channel changes", dirty)
-                    .clicked()
+                if ds::button(ui, ButtonKind::Secondary, "Discard channel changes", dirty).clicked()
                 {
                     self.channel_draft = saved;
                     self.channel_history = ChannelHistory::default();
@@ -2099,7 +2107,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
         assert!(ui.channel_draft_dirty());
         assert_eq!(ui.script_draft.as_deref().unwrap(), &["missing.py"]);
-        assert!(ui.workspace_message().unwrap().contains("Unable to save project"));
+        assert!(ui
+            .workspace_message()
+            .unwrap()
+            .contains("Unable to save project"));
         ui.discard_configuration_drafts();
         assert!(!ui.configuration_dirty());
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
