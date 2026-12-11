@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-025 Engineering widget V2 — active module migration (2026-12-11)
+
+- Merge preparation: previous exact-head workspace and native desktop checks passed for all three widget PRs; documentation CI passed. Main advanced through #377 to `885d39a3` before integration. Branches updated without changing their widget source blobs; refreshed CI required (#376 `148a9246`, #381 `c982f1b8`, #382 `cf9b38cc`). #379 is still blocked on the X11 native test. See the register for exact evidence; no merge or full acceptance claimed at this checkpoint.
+
+- Current baseline `81e10718735f26d3d8f561a10004fce4aa37e4bf`: #371 shared V2 native/Craft foundation and #370 launcher/UX requirements are integrated. [Migration register](DEV-025-widget-v2-migration.md) in #375 maps all 15 built-in kinds and the native plugin type to reference paths and ownership. Widget migration session owns [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) (Bus Statistics and Access & Audit), [#381](https://github.com/JannisRln/CANexus-Studio/pull/381) (Diagnostics), [#382](https://github.com/JannisRln/CANexus-Studio/pull/382) (Script Manager/Test Runner). These consume the shared component API; no new theme, runtime, persistence or docking host. Scope and actual CI checkpoint in the register. #373/374/377/379 retain selection/save/shell/Craft ownership; combined native acceptance is required. DEV-025 remains In Progress. All three module PRs remain draft pending exact-head checks and native qualification; no requirement promoted.
+
 ## DEV-012/025 Interactive Generator integration — requirements and handoff (not integrated)
 
 - Owner requested full IG workspace and TX integration on 2026-12-09. Branch `docs/DEV-012-interactive-generator-integration` records REQ-TX-021–028, ownership boundaries, lifecycle/stop semantics, persistence and acceptance gates; see [integration contract](DEV-012-interactive-generator-integration.md). No runtime change or test execution in this increment. DEV-012/025 remain In Progress.
