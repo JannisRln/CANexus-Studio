@@ -1,0 +1,503 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Live CAN Trace — CANexus Studio</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'signal-blue': '#3B82F6',
+        'signal-emerald': '#10B981',
+        'signal-amber': '#F59E0B',
+        'signal-magenta': '#EC4899',
+        'signal-violet': '#8B5CF6',
+        'signal-cyan': '#06B6D4',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#FFFFFF',
+        'light-secondary': '#475569',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E2E8F0',
+        'light-on-secondary-container': '#1E293B',
+        'light-tertiary': '#004E48',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#CCFBF1',
+        'light-on-tertiary-container': '#0F766E',
+        'light-error': '#BF0715',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FEE2E2',
+        'light-on-error-container': '#7F1D1D',
+        'light-success': '#006E2D',
+        'light-on-success': '#FFFFFF',
+        'light-success-container': '#DCFCE7',
+        'light-on-success-container': '#14532D',
+        'light-warning': '#904D00',
+        'light-on-warning': '#FFFFFF',
+        'light-warning-container': '#FEF3C7',
+        'light-on-warning-container': '#78350F',
+        'light-background': '#F1F3F6',
+        'light-on-background': '#16191D',
+        'light-surface': '#F4F5F7',
+        'light-surface-dim': '#E5E8EC',
+        'light-surface-bright': '#FFFFFF',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F8F9FA',
+        'light-surface-container': '#EBEDF0',
+        'light-surface-container-high': '#E2E5E9',
+        'light-surface-container-highest': '#D8DCE2',
+        'light-on-surface': '#16191D',
+        'light-surface-variant': '#E2E5E9',
+        'light-on-surface-variant': '#4B525E',
+        'light-outline': '#6B7280',
+        'light-outline-variant': '#D0D4DC',
+        'light-inverse-surface': '#1E2128',
+        'light-inverse-on-surface': '#F4F5F7',
+        'light-inverse-primary': '#91A7FF',
+        'dark-primary': '#91A7FF',
+        'dark-on-primary': '#001B5E',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#FFFFFF',
+        'dark-secondary': '#94A3B8',
+        'dark-on-secondary': '#0F172A',
+        'dark-secondary-container': '#2A303B',
+        'dark-on-secondary-container': '#CBD5E1',
+        'dark-tertiary': '#5EEAD4',
+        'dark-on-tertiary': '#002B27',
+        'dark-tertiary-container': '#115E59',
+        'dark-on-tertiary-container': '#CCFBF1',
+        'dark-error': '#FCA5A5',
+        'dark-on-error': '#450A0A',
+        'dark-error-container': '#7F1D1D',
+        'dark-on-error-container': '#FEE2E2',
+        'dark-success': '#6EE7B7',
+        'dark-on-success': '#022C22',
+        'dark-success-container': '#14532D',
+        'dark-on-success-container': '#DCFCE7',
+        'dark-warning': '#FCD34D',
+        'dark-on-warning': '#451A03',
+        'dark-warning-container': '#78350F',
+        'dark-on-warning-container': '#FEF3C7',
+        'dark-background': '#14161A',
+        'dark-on-background': '#E6E8EC',
+        'dark-surface': '#181A1F',
+        'dark-surface-dim': '#121418',
+        'dark-surface-bright': '#2A2E37',
+        'dark-surface-container-lowest': '#111317',
+        'dark-surface-container-low': '#1D2026',
+        'dark-surface-container': '#23272E',
+        'dark-surface-container-high': '#2A2E37',
+        'dark-surface-container-highest': '#323742',
+        'dark-on-surface': '#E6E8EC',
+        'dark-surface-variant': '#2A2E37',
+        'dark-on-surface-variant': '#9BA3B0',
+        'dark-outline': '#6C7483',
+        'dark-outline-variant': '#323742',
+        'dark-inverse-surface': '#E6E8EC',
+        'dark-inverse-on-surface': '#181A1F',
+        'dark-inverse-primary': '#1D4ED8',
+      },
+      borderRadius: {
+        'none': '0px',
+        'xs': '2px',
+        'sm': '3px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '8px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-2xs': '2px',
+        'gutter-xs': '4px',
+        'gutter-sm': '6px',
+        'gutter-md': '8px',
+        'gutter-lg': '12px',
+        'gutter-xl': '16px',
+        'section': '24px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Hubot Sans"', 'sans-serif'],
+        'headline': ['"Hubot Sans"', 'sans-serif'],
+        'title': ['"Commissioner"', 'sans-serif'],
+        'body': ['"Commissioner"', 'sans-serif'],
+        'label': ['"Commissioner"', 'sans-serif'],
+        'mono': ['"Chivo Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '600' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'title-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '80ms',
+        'surface-enter': '120ms',
+        'surface-exit': '80ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Chivo+Mono:wght@400;500;600&amp;family=Commissioner:wght@400;500;600&amp;family=Hubot+Sans:wght@500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-background dark:bg-dark-background text-light-on-surface dark:text-dark-on-surface font-body antialiased">
+
+  <div class="min-h-[1024px] flex flex-col border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface dark:bg-dark-surface" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- 1. Native Window Title Bar -->
+    <header class="h-8 px-gutter-md bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between select-none">
+      <div class="flex items-center gap-gutter-md">
+        <div class="w-4 h-4 rounded-xs bg-light-primary-container dark:bg-dark-primary-container flex items-center justify-center">
+          <span class="material-symbols-outlined text-[12px] text-light-on-primary-container dark:text-dark-on-primary-container" aria-hidden="true">hub</span>
+        </div>
+        <span class="font-label text-label-md text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-md">Powertrain_HIL_Bench/canexus.toml</span>
+        <span class="font-mono text-mono-md text-light-warning dark:text-dark-warning" title="Unsaved changes" data-design-text-token="mono-md">*</span>
+        <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">— CANexus Studio</span>
+        <span class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-2xs rounded-xs bg-light-success-container dark:bg-dark-success-container text-light-on-success-container dark:text-dark-on-success-container font-label text-label-sm" data-design-text-token="label-sm">
+          <span class="material-symbols-outlined text-[12px]" aria-hidden="true">sensors</span>
+          Measuring
+        </span>
+      </div>
+      <div class="flex items-center gap-gutter-xs">
+        <button type="button" aria-label="Minimize" class="w-7 h-6 flex items-center justify-center rounded-xs text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">remove</span></button>
+        <button type="button" aria-label="Maximize" class="w-7 h-6 flex items-center justify-center rounded-xs text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">crop_square</span></button>
+        <button type="button" aria-label="Close" class="w-7 h-6 flex items-center justify-center rounded-xs text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-error-container dark:hover:bg-dark-error-container hover:text-light-on-error-container dark:hover:text-dark-on-error-container"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">close</span></button>
+      </div>
+    </header>
+
+    <!-- 2. Global Menu Bar -->
+    <nav aria-label="Global menu bar" class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-gutter-xs">
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span data-design-text-token="label-md">File</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span data-design-text-token="label-md">Edit</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span data-design-text-token="label-md">View</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span data-design-text-token="label-md">Measurement</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span data-design-text-token="label-md">Widgets</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span data-design-text-token="label-md">Tools</span></button>
+      <button type="button" class="px-gutter-md h-6 rounded-xs font-label text-label-md text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span data-design-text-token="label-md">Help</span></button>
+    </nav>
+
+    <!-- 3. Compact Global Icon Toolbar -->
+    <div class="h-8 px-gutter-md bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+      <div class="flex items-center gap-gutter-xs">
+        <button type="button" title="New Project (Ctrl+N)" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">note_add</span></button>
+        <button type="button" title="Open Project (Ctrl+O)" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">folder_open</span></button>
+        <button type="button" title="Save Project (Ctrl+S)" class="h-6 px-gutter-sm rounded-sm flex items-center gap-gutter-xs text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high">
+          <span class="material-symbols-outlined text-[16px] text-light-primary dark:text-dark-primary" aria-hidden="true">save</span>
+          <span class="font-label text-label-sm" data-design-text-token="label-sm">Save*</span>
+        </button>
+
+        <div class="w-px h-4 bg-light-outline-variant dark:bg-dark-outline-variant mx-gutter-xs"></div>
+
+        <!-- Measurement Controls -->
+        <button type="button" class="h-6 px-gutter-md rounded-sm bg-light-success-container dark:bg-dark-success-container text-light-on-success-container dark:text-dark-on-success-container flex items-center gap-gutter-xs">
+          <span class="material-symbols-outlined text-[14px]" aria-hidden="true">play_arrow</span>
+          <span class="font-label text-label-sm" data-design-text-token="label-sm">Running</span>
+        </button>
+        <button type="button" title="Stop Measurement (Shift+F9)" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-error dark:text-dark-error hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">stop</span></button>
+        <button type="button" title="Pause Display" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">pause</span></button>
+        <button type="button" title="Manual Trigger" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">bolt</span></button>
+
+        <div class="w-px h-4 bg-light-outline-variant dark:bg-dark-outline-variant mx-gutter-xs"></div>
+
+        <button type="button" title="Hardware Configuration" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">developer_board</span></button>
+        <button type="button" title="Measurement Topology" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">account_tree</span></button>
+      </div>
+
+      <!-- Command Palette Trigger -->
+      <button type="button" class="h-6 px-gutter-md rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-gutter-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:border-light-outline dark:hover:border-dark-outline">
+        <span class="material-symbols-outlined text-[14px]" aria-hidden="true">search</span>
+        <span class="font-body text-body-sm" data-design-text-token="body-sm">Command Palette...</span>
+        <span class="font-mono text-mono-sm" data-design-text-token="mono-sm">Ctrl+K</span>
+      </button>
+    </div>
+
+    <!-- 4. Central Dockable Engineering Workspace -->
+    <main class="flex-1 grid grid-cols-1 lg:grid-cols-12 divide-x divide-light-outline-variant dark:divide-dark-outline-variant">
+
+      <!-- Left Dock: Signal Explorer -->
+      <section class="lg:col-span-3 flex flex-col bg-light-surface dark:bg-dark-surface">
+        <!-- Widget Title Bar -->
+        <div class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+          <div class="flex items-center gap-gutter-sm">
+            <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">schema</span>
+            <span class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">Signal Explorer</span>
+          </div>
+          <div class="flex items-center gap-gutter-2xs">
+            <button type="button" aria-label="Float widget" class="w-5 h-5 rounded-xs flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[13px]" aria-hidden="true">open_in_new</span></button>
+            <button type="button" aria-label="Close widget" class="w-5 h-5 rounded-xs flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[13px]" aria-hidden="true">close</span></button>
+          </div>
+        </div>
+        <!-- Widget Filter Toolbar -->
+        <div class="p-gutter-sm border-b border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low">
+          <input type="search" placeholder="Filter DBC / Signals..." class="w-full h-6 px-gutter-md rounded-xs bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-sm text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant dark:placeholder:text-dark-on-surface-variant">
+        </div>
+        <!-- DBC Tree -->
+        <div class="flex-1 p-gutter-sm flex flex-col gap-gutter-2xs font-body text-body-sm">
+          <div class="flex items-center gap-gutter-xs h-6 px-gutter-xs rounded-xs bg-light-surface-container-low dark:bg-dark-surface-container-low">
+            <span class="material-symbols-outlined text-[14px]" aria-hidden="true">expand_more</span>
+            <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">database</span>
+            <span class="font-medium" data-design-text-token="body-sm">Powertrain_v4.dbc</span>
+          </div>
+          <div class="pl-gutter-lg flex flex-col gap-gutter-2xs">
+            <div class="flex items-center justify-between h-6 px-gutter-xs rounded-xs hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+              <span class="flex items-center gap-gutter-xs"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">expand_more</span><span data-design-text-token="body-sm">ECM_01_Torque</span></span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">0x0C0</span>
+            </div>
+            <div class="pl-gutter-lg flex flex-col gap-gutter-2xs">
+              <div class="flex items-center justify-between h-6 px-gutter-xs rounded-xs hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+                <span class="flex items-center gap-gutter-xs"><span class="w-2 h-2 rounded-full bg-signal-blue"></span><span data-design-text-token="body-sm">EngineSpeed</span></span>
+                <span class="font-mono text-mono-sm tabular-nums text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">2450 rpm</span>
+              </div>
+              <div class="flex items-center justify-between h-6 px-gutter-xs rounded-xs hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+                <span class="flex items-center gap-gutter-xs"><span class="w-2 h-2 rounded-full bg-signal-emerald"></span><span data-design-text-token="body-sm">TorqueReq</span></span>
+                <span class="font-mono text-mono-sm tabular-nums text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">148.0 Nm</span>
+              </div>
+              <div class="flex items-center justify-between h-6 px-gutter-xs rounded-xs hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+                <span class="flex items-center gap-gutter-xs"><span class="w-2 h-2 rounded-full bg-signal-amber"></span><span data-design-text-token="body-sm">CoolantTemp</span></span>
+                <span class="font-mono text-mono-sm tabular-nums text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">88.4 °C</span>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between h-6 px-gutter-xs rounded-xs bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container">
+              <span class="flex items-center gap-gutter-xs"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">chevron_right</span><span class="font-medium" data-design-text-token="body-sm">CCVS1_VehicleSpeed</span></span>
+              <span class="font-mono text-mono-sm" data-design-text-token="mono-sm">0x18FEF100</span>
+            </div>
+            <div class="flex items-center justify-between h-6 px-gutter-xs rounded-xs hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+              <span class="flex items-center gap-gutter-xs"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">chevron_right</span><span data-design-text-token="body-sm">TCU_GearStatus</span></span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">0x18F00503</span>
+            </div>
+            <div class="flex items-center justify-between h-6 px-gutter-xs rounded-xs hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+              <span class="flex items-center gap-gutter-xs"><span class="material-symbols-outlined text-[14px]" aria-hidden="true">chevron_right</span><span data-design-text-token="body-sm">BMS_PackVoltage</span></span>
+              <span class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">0x214</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Center Main Pane: Live CAN Trace -->
+      <section class="lg:col-span-6 flex flex-col bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest">
+        <!-- Docked Widget Tabs + Actions -->
+        <div class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+          <div class="flex items-center gap-gutter-xs h-7">
+            <button type="button" class="h-7 px-gutter-md border-b-2 border-light-primary dark:border-dark-primary bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">Live CAN Trace</button>
+            <button type="button" class="h-7 px-gutter-md border-b-2 border-transparent font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface" data-design-text-token="label-sm">Error Frames (0)</button>
+          </div>
+          <div class="flex items-center gap-gutter-2xs">
+            <button type="button" aria-label="Maximize widget" class="w-5 h-5 rounded-xs flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[13px]" aria-hidden="true">open_in_full</span></button>
+            <button type="button" aria-label="Float widget" class="w-5 h-5 rounded-xs flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[13px]" aria-hidden="true">open_in_new</span></button>
+            <button type="button" aria-label="Close widget" class="w-5 h-5 rounded-xs flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[13px]" aria-hidden="true">close</span></button>
+          </div>
+        </div>
+
+        <!-- Widget-Specific Toolbar -->
+        <div class="h-7 px-gutter-md bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-gutter-md">
+          <div class="flex items-center gap-gutter-xs">
+            <button type="button" class="h-5 px-gutter-sm rounded-xs bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">Fixed</button>
+            <button type="button" class="h-5 px-gutter-sm rounded-xs hover:bg-light-surface-container dark:hover:bg-dark-surface-container font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Chrono</button>
+            <div class="w-px h-3.5 bg-light-outline-variant dark:bg-dark-outline-variant mx-gutter-2xs"></div>
+            <button type="button" class="h-5 px-gutter-sm rounded-xs hover:bg-light-surface-container dark:hover:bg-dark-surface-container font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Clear</button>
+            <button type="button" class="h-5 px-gutter-sm rounded-xs bg-light-secondary-container dark:bg-dark-secondary-container font-label text-label-sm text-light-on-secondary-container dark:text-dark-on-secondary-container" data-design-text-token="label-sm">Decode DBC</button>
+          </div>
+          <span class="font-mono text-mono-sm tabular-nums text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="mono-sm">18,420 frames · 1,240 fps</span>
+        </div>
+
+        <!-- Live Trace Data Table -->
+        <div class="flex-1 overflow-x-auto">
+          <table class="w-full border-collapse text-left">
+            <thead class="bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant">
+              <tr class="h-6">
+                <th scope="col" class="px-gutter-sm font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="label-sm">Time [s]</span></th>
+                <th scope="col" class="px-gutter-sm font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="label-sm">Ch</span></th>
+                <th scope="col" class="px-gutter-sm font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="label-sm">ID</span></th>
+                <th scope="col" class="px-gutter-sm font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="label-sm">Type</span></th>
+                <th scope="col" class="px-gutter-sm font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="label-sm">DLC</span></th>
+                <th scope="col" class="px-gutter-sm font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="label-sm">Name</span></th>
+                <th scope="col" class="px-gutter-sm font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant"><span data-design-text-token="label-sm">Data (Hex)</span></th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+              <!-- Expanded Row -->
+              <tr class="h-6 bg-light-surface-container-low dark:bg-dark-surface-container-low">
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">258.412004</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">CAN1</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">0x0C0</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm text-light-tertiary dark:text-dark-tertiary border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">FD BRS</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">8</span></td>
+                <td class="px-gutter-sm font-body text-body-sm font-medium border-r border-light-outline-variant dark:border-dark-outline-variant"><span class="material-symbols-outlined text-[12px] mr-gutter-2xs" aria-hidden="true">expand_more</span><span data-design-text-token="body-sm">ECM_01_Torque</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums"><span data-design-text-token="mono-sm">04 8A FF 00 12 3C 00 01</span></td>
+              </tr>
+              <!-- Inline Decoded Signals -->
+              <tr class="h-6 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest">
+                <td colspan="7" class="px-gutter-xl py-gutter-2xs font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant border-l-2 border-light-primary dark:border-dark-primary">
+                  <span data-design-text-token="mono-sm">├─ EngineSpeed: 2,450.5 rpm  |  TorqueReq: 148.0 Nm  |  CoolantTemp: 88.4 °C</span>
+                </td>
+              </tr>
+              <!-- Selected Row -->
+              <tr aria-selected="true" class="h-6 bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container">
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">258.414820</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">CAN2</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">0x18FEF100</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">Ext</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">8</span></td>
+                <td class="px-gutter-sm font-body text-body-sm font-medium border-r border-light-outline-variant dark:border-dark-outline-variant"><span class="material-symbols-outlined text-[12px] mr-gutter-2xs" aria-hidden="true">chevron_right</span><span data-design-text-token="body-sm">CCVS1_VehicleSpeed</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums"><span data-design-text-token="mono-sm">F3 1A 4B 00 00 FF FF C0</span></td>
+              </tr>
+              <tr class="h-6 hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">258.418112</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">CAN1</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">0x18F00503</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">Ext</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">8</span></td>
+                <td class="px-gutter-sm font-body text-body-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="body-sm">TCU_GearStatus</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums"><span data-design-text-token="mono-sm">04 00 32 7D 00 00 10 FF</span></td>
+              </tr>
+              <tr class="h-6 hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">258.420000</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">CAN1</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">0x214</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm text-light-tertiary dark:text-dark-tertiary border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">FD BRS</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">16</span></td>
+                <td class="px-gutter-sm font-body text-body-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="body-sm">BMS_PackVoltage</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums"><span data-design-text-token="mono-sm">18 A4 00 92 44 10 00 00 8E 12 00 00 00 00 01 4A</span></td>
+              </tr>
+              <tr class="h-6 hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low">
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">258.422540</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">CAN2</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">0x7E8</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">Std</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="mono-sm">8</span></td>
+                <td class="px-gutter-sm font-body text-body-sm border-r border-light-outline-variant dark:border-dark-outline-variant"><span data-design-text-token="body-sm">UDS_Resp_ECM</span></td>
+                <td class="px-gutter-sm font-mono text-mono-sm tabular-nums"><span data-design-text-token="mono-sm">06 62 F1 90 57 56 57 AA</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Right Dock: Property Inspector + Numeric Display -->
+      <section class="lg:col-span-3 flex flex-col divide-y divide-light-outline-variant dark:divide-dark-outline-variant bg-light-surface dark:bg-dark-surface">
+        <!-- Top Right: Property Inspector -->
+        <div class="flex flex-col">
+          <div class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+            <div class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">tune</span>
+              <span class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">Property Inspector</span>
+            </div>
+            <button type="button" aria-label="Close widget" class="w-5 h-5 rounded-xs flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[13px]" aria-hidden="true">close</span></button>
+          </div>
+          <div class="p-gutter-md flex flex-col gap-gutter-xs text-body-sm">
+            <div class="grid grid-cols-2 items-center h-6 border-b border-light-outline-variant dark:border-dark-outline-variant">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Message</span>
+              <span class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="mono-sm">CCVS1_VehicleSpeed</span>
+            </div>
+            <div class="grid grid-cols-2 items-center h-6 border-b border-light-outline-variant dark:border-dark-outline-variant">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">CAN ID</span>
+              <span class="font-mono text-mono-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="mono-sm">0x18FEF100 (Ext)</span>
+            </div>
+            <div class="grid grid-cols-2 items-center h-6 border-b border-light-outline-variant dark:border-dark-outline-variant">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Cycle Time</span>
+              <span class="font-mono text-mono-sm tabular-nums text-light-on-surface dark:text-dark-on-surface" data-design-text-token="mono-sm">100.0 ms (±0.2)</span>
+            </div>
+            <div class="grid grid-cols-2 items-center h-6 border-b border-light-outline-variant dark:border-dark-outline-variant">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Source ECU</span>
+              <span class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="body-sm">ABS_ESP_Node</span>
+            </div>
+            <div class="grid grid-cols-2 items-center h-6">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Database</span>
+              <span class="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="body-sm">Powertrain_v4.dbc</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Right: Numeric Display -->
+        <div class="flex-1 flex flex-col">
+          <div class="h-7 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between">
+            <div class="flex items-center gap-gutter-sm">
+              <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">speed</span>
+              <span class="font-label text-label-sm text-light-on-surface dark:text-dark-on-surface" data-design-text-token="label-sm">Numeric Display</span>
+            </div>
+            <button type="button" aria-label="Close widget" class="w-5 h-5 rounded-xs flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high"><span class="material-symbols-outlined text-[13px]" aria-hidden="true">close</span></button>
+          </div>
+          <div class="p-gutter-md flex flex-col gap-gutter-md">
+            <div class="p-gutter-md rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest flex items-center justify-between">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">EngineSpeed</span>
+              <span class="font-mono text-headline-md tabular-nums text-signal-blue" data-design-text-token="headline-md">2,450.5 <span class="text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">rpm</span></span>
+            </div>
+            <div class="p-gutter-md rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest flex items-center justify-between">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">VehicleSpeed</span>
+              <span class="font-mono text-headline-md tabular-nums text-signal-emerald" data-design-text-token="headline-md">74.2 <span class="text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">km/h</span></span>
+            </div>
+            <div class="p-gutter-md rounded-sm border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest flex items-center justify-between">
+              <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">CoolantTemp</span>
+              <span class="font-mono text-headline-md tabular-nums text-signal-amber" data-design-text-token="headline-md">88.4 <span class="text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">°C</span></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 5. Dedicated Page Tab Strip (Bottom of Workspace) -->
+    <div class="h-7 px-gutter-md bg-light-surface-container-high dark:bg-dark-surface-container-high border-t border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-gutter-xs">
+      <button type="button" class="inline-flex items-center gap-gutter-xs h-6 px-gutter-md rounded-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant">
+        <span class="material-symbols-outlined text-[14px] text-light-primary dark:text-dark-primary" aria-hidden="true">dashboard</span>
+        <span class="font-label text-label-sm" data-design-text-token="label-sm">1. Bus Analysis</span>
+      </button>
+      <button type="button" class="inline-flex items-center gap-gutter-xs h-6 px-gutter-md rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container">
+        <span class="material-symbols-outlined text-[14px]" aria-hidden="true">show_chart</span>
+        <span class="font-label text-label-sm" data-design-text-token="label-sm">2. Signal Plots</span>
+      </button>
+      <button type="button" class="inline-flex items-center gap-gutter-xs h-6 px-gutter-md rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container">
+        <span class="material-symbols-outlined text-[14px]" aria-hidden="true">account_tree</span>
+        <span class="font-label text-label-sm" data-design-text-token="label-sm">3. Measurement Setup</span>
+      </button>
+      <!-- Dedicated + Button for New Page -->
+      <button type="button" aria-label="New Page" title="Create New Page" class="w-6 h-6 rounded-sm flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">add</span>
+      </button>
+    </div>
+
+    <!-- 6. Compact Global Status Bar -->
+    <footer class="h-6 px-gutter-md bg-light-surface-container dark:bg-dark-surface-container border-t border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+      <div class="flex items-center gap-gutter-lg">
+        <span class="inline-flex items-center gap-gutter-xs text-light-success dark:text-dark-success" data-design-text-token="mono-sm">
+          <span class="material-symbols-outlined text-[12px]" aria-hidden="true">circle</span>
+          CAN1: VN1640A [500k/2M FD] 34.2%
+        </span>
+        <span data-design-text-token="mono-sm">CAN2: 18.6%</span>
+        <span data-design-text-token="mono-sm">Errors: 0</span>
+        <span data-design-text-token="mono-sm">Rec: Off</span>
+      </div>
+      <div class="flex items-center gap-gutter-lg">
+        <span class="tabular-nums text-light-on-surface dark:text-dark-on-surface" data-design-text-token="mono-sm">00:04:18.312</span>
+        <span data-design-text-token="mono-sm">Dark · Compact</span>
+      </div>
+    </footer>
+  </div>
+
+
+
+</body></html>

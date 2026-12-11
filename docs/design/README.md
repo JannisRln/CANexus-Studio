@@ -4,11 +4,43 @@
 
 Read [DESIGN.md](../../DESIGN.md) and [design-tokens.json](design-tokens.json) first. These are the shared visual implementation baseline for desktop contributors. Accepted requirements and ADRs override illustrative screen content. The native Rust/Craft component showcase is the executable reference to extend; no HTML frontend or remote assets are required in production.
 
-**Import status:** The revision 2 Markdown specification and token JSON are committed byte-for-byte. The remaining original source Markdown, 13 PNGs, 13 HTML screens and five component HTML files are not yet imported. Use the supplied revision 2 archive for those references until the asset import is completed. They are design renders, not native test evidence.
+**Import status:** Revision 2 specification, token JSON and all 32 original reference files are committed. Use the individual repository files linked below: original source Markdown, 13 PNGs, 13 screen HTML files and five component HTML files. The PNGs are design renders, not native test evidence.
 
-Expected asset directories: `reference-screens/`, `html-reference/`, `components/`; original source: `stitch-original.md`.
+Asset directories: [reference-screens](reference-screens/), [html-reference](html-reference/), [components](components/); [original source](stitch-original.md). The original Stitch folder names and file names are preserved within each category. Every extracted member passed ZIP size and CRC-32 verification.
 
 Native Windows/Linux, accessibility, high-DPI, theme/density and performance qualification remain pending. The suggested light plot palette overrides are not yet owner-approved.
+
+### Screen references
+
+Each row links directly to the imported PNG and its matching HTML source. Use the PNG for offline visual comparison; GitHub displays the HTML as source. Local browser rendering of the original HTML may require network access to third-party CDNs. These assets must not be loaded by the production Rust application.
+
+| Reference | Visual render | HTML source |
+|---|---|---|
+| Welcome & recent projects | [PNG](reference-screens/png_welcome_launcher/screen.png) | [HTML](html-reference/welcome_recent_projects/code.html) |
+| Empty project & workspace | [PNG](reference-screens/png_empty_workspace/screen.png) | [HTML](html-reference/empty_project_workspace_dark/code.html) |
+| Page context & global Widgets menus | [PNG](reference-screens/png_pages_widgets_menus/screen.png) | [HTML](html-reference/page_context_global_widgets_menus/code.html) |
+| Empty Trace | [PNG](reference-screens/png_empty_trace/screen.png) | [HTML](html-reference/empty_trace_dark/code.html) |
+| Live CAN Trace | [PNG](reference-screens/png_live_can_trace_dark/screen.png) | [HTML](html-reference/live_can_trace_workspace_dark/code.html) |
+| Graphics & signal plotting (Light) | [PNG](reference-screens/png_signal_graphics_light/screen.png) | [HTML](html-reference/graphics_signal_plotting_light/code.html) |
+| Measurement configuration topology | [PNG](reference-screens/png_measurement_topology/screen.png) | [HTML](html-reference/measurement_configuration_topology/code.html) |
+| Interactive Generator (CAN / CAN FD) | [PNG](reference-screens/png_interactive_generator/screen.png) | [HTML](html-reference/interactive_generator_can_can_fd/code.html) |
+| Python Script Manager & Test Runner | [PNG](reference-screens/png_python_test_runner/screen.png) | [HTML](html-reference/python_script_manager_test_runner/code.html) |
+| Diagnostics, recording & replay (Light) | [PNG](reference-screens/png_diagnostics_replay_light/screen.png) | [HTML](html-reference/diagnostics_recording_replay_light/code.html) |
+| Detached pages & floating widgets | [PNG](reference-screens/png_detached_floating_windows/screen.png) | [HTML](html-reference/detached_pages_floating_widgets/code.html) |
+| Application settings & plugin manager (Light) | [PNG](reference-screens/png_settings_plugins_light/screen.png) | [HTML](html-reference/application_settings_plugin_manager_light/code.html) |
+| Design system component showcase | [PNG](reference-screens/png_design_system_showcase/screen.png) | [HTML](html-reference/design_system_component_showcase/code.html) |
+
+### Component sticker sheets
+
+The original Stitch Markdown is preserved unchanged for provenance. Its `@components/...` aliases are export-time names, not repository paths. Use the following resolved paths instead. Component identifiers refer to the original illustrative HTML markers; native implementations must use shared Rust/Craft components.
+
+| Component | Original Stitch alias | Repository source | Component identifiers |
+|---|---|---|---|
+| Button | `@components/button.html` | [HTML](components/component_button/code.html) | `button-primary`, `button-icon`, `button-with-icon` |
+| Input field | `@components/input-field.html` | [HTML](components/component_input_field/code.html) | `input-field-text`, `input-field-icon` |
+| Table | `@components/table.html` | [HTML](components/component_table/code.html) | `table-standard`, `table-interactive`, `table-selectable` |
+| Tabs | `@components/tabs.html` | [HTML](components/component_tabs/code.html) | `tabs-horizontal`, `tabs-with-icon` |
+| Typography | `@components/typography.html` | [HTML](components/component_typography/code.html) | `typography-display`, `typography-body`, `typography-label` |
 
 ## Historical design concept (v0.1)
 

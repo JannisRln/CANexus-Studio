@@ -321,7 +321,7 @@ motion:
 
 ## Native component showcase and references
 
-The second Stitch export contains 13 HTML screen references, 13 PNG reference renders, and five component sticker sheets. They are indexed in [docs/design/README.md](docs/design/README.md). The native Cargo example is the executable component reference to extend. HTML screens use remote CDN assets and are illustrative, not production artifacts. PNGs are design renders at 1440 × 900 (detached windows: 1440 × 932), not captures of the native application or golden regression baselines.
+The second Stitch export contains 13 HTML screen references, 13 PNG reference renders, and five component sticker sheets. Use the [screen reference index](docs/design/README.md#screen-references) for matching PNG and HTML files and the [component sticker sheet index](docs/design/README.md#component-sticker-sheets) for resolved repository paths. The original Stitch export aliases are historical; use the repository index instead. The native Cargo example is the executable component reference to extend. HTML screens use remote CDN assets and are illustrative, not production artifacts. PNGs are design renders at 1440 × 900 (detached windows: 1440 × 932), not captures of the native application or golden regression baselines.
 
 The Design System owner maps tokens to existing shared Rust components and records any necessary deviations here. Other modules consume shared components instead of hard-coding theme values. Requirements REQ-UX-019–027 and ADR-012/013/014 govern behavior. Native Windows/Linux, keyboard/accessibility, high-DPI, both themes/densities, screenshot and measurement-performance qualification are pending.
 

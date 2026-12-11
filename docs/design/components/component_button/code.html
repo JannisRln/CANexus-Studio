@@ -1,0 +1,248 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Button — CANexus Studio</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'signal-blue': '#3B82F6',
+        'signal-emerald': '#10B981',
+        'signal-amber': '#F59E0B',
+        'signal-magenta': '#EC4899',
+        'signal-violet': '#8B5CF6',
+        'signal-cyan': '#06B6D4',
+        'light-primary': '#0037B0',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#1D4ED8',
+        'light-on-primary-container': '#FFFFFF',
+        'light-secondary': '#475569',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#E2E8F0',
+        'light-on-secondary-container': '#1E293B',
+        'light-tertiary': '#004E48',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#CCFBF1',
+        'light-on-tertiary-container': '#0F766E',
+        'light-error': '#BF0715',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FEE2E2',
+        'light-on-error-container': '#7F1D1D',
+        'light-success': '#006E2D',
+        'light-on-success': '#FFFFFF',
+        'light-success-container': '#DCFCE7',
+        'light-on-success-container': '#14532D',
+        'light-warning': '#904D00',
+        'light-on-warning': '#FFFFFF',
+        'light-warning-container': '#FEF3C7',
+        'light-on-warning-container': '#78350F',
+        'light-background': '#F1F3F6',
+        'light-on-background': '#16191D',
+        'light-surface': '#F4F5F7',
+        'light-surface-dim': '#E5E8EC',
+        'light-surface-bright': '#FFFFFF',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#F8F9FA',
+        'light-surface-container': '#EBEDF0',
+        'light-surface-container-high': '#E2E5E9',
+        'light-surface-container-highest': '#D8DCE2',
+        'light-on-surface': '#16191D',
+        'light-surface-variant': '#E2E5E9',
+        'light-on-surface-variant': '#4B525E',
+        'light-outline': '#6B7280',
+        'light-outline-variant': '#D0D4DC',
+        'light-inverse-surface': '#1E2128',
+        'light-inverse-on-surface': '#F4F5F7',
+        'light-inverse-primary': '#91A7FF',
+        'dark-primary': '#91A7FF',
+        'dark-on-primary': '#001B5E',
+        'dark-primary-container': '#1D4ED8',
+        'dark-on-primary-container': '#FFFFFF',
+        'dark-secondary': '#94A3B8',
+        'dark-on-secondary': '#0F172A',
+        'dark-secondary-container': '#2A303B',
+        'dark-on-secondary-container': '#CBD5E1',
+        'dark-tertiary': '#5EEAD4',
+        'dark-on-tertiary': '#002B27',
+        'dark-tertiary-container': '#115E59',
+        'dark-on-tertiary-container': '#CCFBF1',
+        'dark-error': '#FCA5A5',
+        'dark-on-error': '#450A0A',
+        'dark-error-container': '#7F1D1D',
+        'dark-on-error-container': '#FEE2E2',
+        'dark-success': '#6EE7B7',
+        'dark-on-success': '#022C22',
+        'dark-success-container': '#14532D',
+        'dark-on-success-container': '#DCFCE7',
+        'dark-warning': '#FCD34D',
+        'dark-on-warning': '#451A03',
+        'dark-warning-container': '#78350F',
+        'dark-on-warning-container': '#FEF3C7',
+        'dark-background': '#14161A',
+        'dark-on-background': '#E6E8EC',
+        'dark-surface': '#181A1F',
+        'dark-surface-dim': '#121418',
+        'dark-surface-bright': '#2A2E37',
+        'dark-surface-container-lowest': '#111317',
+        'dark-surface-container-low': '#1D2026',
+        'dark-surface-container': '#23272E',
+        'dark-surface-container-high': '#2A2E37',
+        'dark-surface-container-highest': '#323742',
+        'dark-on-surface': '#E6E8EC',
+        'dark-surface-variant': '#2A2E37',
+        'dark-on-surface-variant': '#9BA3B0',
+        'dark-outline': '#6C7483',
+        'dark-outline-variant': '#323742',
+        'dark-inverse-surface': '#E6E8EC',
+        'dark-inverse-on-surface': '#181A1F',
+        'dark-inverse-primary': '#1D4ED8',
+      },
+      borderRadius: {
+        'none': '0px',
+        'xs': '2px',
+        'sm': '3px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '8px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-2xs': '2px',
+        'gutter-xs': '4px',
+        'gutter-sm': '6px',
+        'gutter-md': '8px',
+        'gutter-lg': '12px',
+        'gutter-xl': '16px',
+        'section': '24px',
+        'page-margin': '16px',
+      },
+      fontFamily: {
+        'display': ['"Hubot Sans"', 'sans-serif'],
+        'headline': ['"Hubot Sans"', 'sans-serif'],
+        'title': ['"Commissioner"', 'sans-serif'],
+        'body': ['"Commissioner"', 'sans-serif'],
+        'label': ['"Commissioner"', 'sans-serif'],
+        'mono': ['"Chivo Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '600' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['20px', { lineHeight: '26px', letterSpacing: '-0.2px', fontWeight: '600' }],
+        'title-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.2px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-sm': ['11px', { lineHeight: '14px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '80ms',
+        'surface-enter': '120ms',
+        'surface-exit': '80ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Chivo+Mono:wght@400;500;600&amp;family=Commissioner:wght@400;500;600&amp;family=Hubot+Sans:wght@500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface font-body p-section max-w-5xl mx-auto">
+
+  <header class="mb-section border-b border-light-outline-variant dark:border-dark-outline-variant pb-gutter-lg">
+    <h1 class="font-headline text-headline-md mb-gutter-xs" data-design-text-token="headline-md">Button</h1>
+    <p class="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="body-md">
+      Compact native desktop action triggers for toolbars, dialogs, and engineering widgets. All buttons use 4px corner radius and 24px–28px compact heights.
+    </p>
+  </header>
+
+  <section class="mb-section">
+    <h2 class="font-title text-title-sm mb-gutter-xs" data-design-text-token="title-sm">primary</h2>
+    <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-gutter-lg" data-design-text-token="body-sm">
+      Use for the single highest-priority action in a dialog, welcome launcher, or measurement toolbar (e.g., Save Project, Start Measurement, Create Project).
+    </p>
+    <div class="flex flex-wrap items-end gap-gutter-xl">
+      <div class="flex flex-col items-start gap-gutter-xs">
+        <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Default</span>
+        <!-- COMPONENT: button-primary -->
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center gap-gutter-sm h-7 px-gutter-lg rounded bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container hover:bg-light-primary dark:hover:bg-dark-primary hover:text-light-on-primary dark:hover:text-dark-on-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary transition-colors duration-state-change">
+          <span class="font-label text-label-md" data-design-text-token="label-md">Save Project</span>
+        </button>
+      </div>
+
+      <div class="flex flex-col items-start gap-gutter-xs">
+        <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Secondary</span>
+        <!-- COMPONENT: button-secondary -->
+        <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center gap-gutter-sm h-7 px-gutter-lg rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary transition-colors duration-state-change">
+          <span class="font-label text-label-md" data-design-text-token="label-md">Open Project</span>
+        </button>
+      </div>
+
+      <div class="flex flex-col items-start gap-gutter-xs">
+        <span class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant" data-design-text-token="label-sm">Disabled</span>
+        <!-- COMPONENT: button-primary-disabled -->
+        <button data-component-id="button-primary-disabled" data-component-type="button" data-component-variant="primary" type="button" disabled class="inline-flex items-center justify-center gap-gutter-sm h-7 px-gutter-lg rounded bg-light-surface-container-high dark:bg-dark-surface-container-high text-light-on-surface-variant dark:text-dark-on-surface-variant opacity-50 cursor-not-allowed">
+          <span class="font-label text-label-md" data-design-text-token="label-md">Apply Changes</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <section class="mb-section">
+    <h2 class="font-title text-title-sm mb-gutter-xs" data-design-text-token="title-sm">icon</h2>
+    <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-gutter-lg" data-design-text-token="body-sm">
+      Use for compact global toolbar actions, widget title-bar controls (maximize, float, close), and table filter toggles.
+    </p>
+    <div class="flex flex-wrap items-center gap-gutter-lg">
+      <!-- COMPONENT: button-icon -->
+      <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Close widget" class="inline-flex items-center justify-center w-6 h-6 rounded-sm text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-high dark:hover:bg-dark-surface-container-high hover:text-light-on-surface dark:hover:text-dark-on-surface focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary transition-colors duration-state-change">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">close</span>
+      </button>
+
+      <!-- COMPONENT: button-icon-active -->
+      <button data-component-id="button-icon-active" data-component-type="button" data-component-variant="icon" type="button" aria-label="Filter trace" class="inline-flex items-center justify-center w-6 h-6 rounded-sm bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container border border-light-outline-variant dark:border-dark-outline-variant focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">filter_alt</span>
+      </button>
+    </div>
+  </section>
+
+  <section class="mb-section">
+    <h2 class="font-title text-title-sm mb-gutter-xs" data-design-text-token="title-sm">with-icon</h2>
+    <p class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mb-gutter-lg" data-design-text-token="body-sm">
+      Use for toolbar measurement controls (Start/Stop) and high-clarity secondary actions where an icon accelerates recognition.
+    </p>
+    <div class="flex flex-wrap items-center gap-gutter-lg">
+      <!-- COMPONENT: button-with-icon -->
+      <button data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-sm h-7 px-gutter-md rounded bg-light-success dark:bg-dark-success text-light-on-success dark:text-dark-on-success hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary transition-opacity duration-state-change">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">play_arrow</span>
+        <span class="font-label text-label-md" data-design-text-token="label-md">Start (F9)</span>
+      </button>
+
+      <!-- COMPONENT: button-destructive -->
+      <button data-component-id="button-destructive" data-component-type="button" data-component-variant="destructive" type="button" class="inline-flex items-center justify-center gap-gutter-sm h-7 px-gutter-md rounded bg-light-error-container dark:bg-dark-error-container text-light-on-error-container dark:text-dark-on-error-container border border-light-error dark:border-dark-error hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-error dark:focus-visible:ring-dark-error transition-opacity duration-state-change">
+        <span class="material-symbols-outlined text-[16px]" aria-hidden="true">stop</span>
+        <span class="font-label text-label-md" data-design-text-token="label-md">Stop</span>
+      </button>
+    </div>
+  </section>
+
+
+
+</body></html>
