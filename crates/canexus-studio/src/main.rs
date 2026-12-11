@@ -74,9 +74,7 @@ use canexus_core::{
 use canexus_studio::{design_system, toolbar_icons};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
-    docking::{
-        Action, DockContent, Layout, Node, Permissions, Placement, Target,
-    },
+    docking::{Action, DockContent, Layout, Node, Permissions, Placement, Target},
     layout::{SplitAxis, SplitSize},
 };
 use design_system::legacy_host::configure_theme;
@@ -4570,7 +4568,6 @@ impl App {
 }
 
 impl eframe::App for App {
-
     fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
         craft_next_host::before_input(ctx);
     }

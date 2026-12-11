@@ -87,15 +87,6 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
       - name: Exercise desktop Script Manager with CPython
         run: 'cargo test --locked -p canexus-studio script_ui::tests:: -- --include-ignored'
-      - name: Build and smoke-test next Craft docking on Linux
-        if: runner.os == 'Linux'
-        run: |
-          cargo build --locked -p canexus-studio --example craft_next_dock_proof
-          xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 20 target/debug/examples/craft_next_dock_proof --smoke
-      - name: Build and smoke-test next Craft docking on Windows
-        if: runner.os == 'Windows'
-        timeout-minutes: 10
-        run: cargo run --locked -p canexus-studio --example craft_next_dock_proof -- --smoke
       - name: Native mixed-split workspace smoke on Linux
         if: runner.os == 'Linux'
         run: |

@@ -77,7 +77,7 @@ jobs:
         if: steps.workspace.outputs.present == 'true'
         run: |
           cargo test --locked -p canexus-studio --lib design_system::craft_next::tests
-          cargo test --locked -p canexus-studio --example craft_next_dock_proof
+          cargo test --locked -p canexus-studio --example dock_proof
           cargo test --locked -p canexus-studio craft_next_host::
       - name: Build
         if: steps.workspace.outputs.present == 'true'

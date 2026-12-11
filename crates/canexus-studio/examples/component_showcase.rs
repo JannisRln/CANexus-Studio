@@ -5,9 +5,19 @@ use canexus_studio::{design_system, toolbar_icons};
 #[path = "../src/native_renderer.rs"]
 mod native_renderer;
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
-use craft_ui::docking::{DockArea, DockContent, Layout, Node};
+use craft_behavior::dock::{Layout, Node, Permissions, Workspace};
+use craft_host::target::ShellInfo;
+use craft_ui_next::{
+    contract::{Bind, BodyCx, PlainData, Tracked},
+    docking::{DockConfig, DockPanels, PanelSpec, PanelSpecs},
+    fonts::{I18nScripts, UiFonts},
+    patterns::dock::DockArea,
+    runtime::{env::RootEnv, frame::FrameInput, InstallSpec},
+    shell::embed,
+};
+use craft_window::system::SystemWindows;
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -18,8 +28,8 @@ enum SamplePanel {
 
 struct SamplePanels;
 
-impl DockContent<SamplePanel> for SamplePanels {
-    fn body(&mut self, ui: &mut egui::Ui, panel: &SamplePanel) {
+impl DockPanels<SamplePanel> for SamplePanels {
+    fn body(&mut self, panel: &SamplePanel, ui: &mut egui::Ui, _: &mut BodyCx<'_>) {
         match panel {
             SamplePanel::Trace => {
                 let metrics = design_system::current_density(ui.ctx()).metrics();
@@ -41,24 +51,39 @@ impl DockContent<SamplePanel> for SamplePanels {
             }
         }
     }
+}
 
-    fn logical_label(&self, panel: &SamplePanel) -> String {
-        match panel {
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SampleSpecs;
+
+impl PlainData for SampleSpecs {}
+
+fn sample_permissions(_: &SamplePanel) -> Permissions {
+    Permissions::ALL.closable(false).collapses(false)
+}
+
+impl PanelSpecs<SamplePanel> for SampleSpecs {
+    fn spec(&self, panel: &SamplePanel) -> PanelSpec {
+        PanelSpec::new(match panel {
             SamplePanel::Trace => "Trace",
             SamplePanel::Plugin => "Plugin widget — long title",
-        }
-        .into()
+        })
+        .host_body()
+    }
+
+    fn permissions(&self, panel: &SamplePanel) -> Permissions {
+        sample_permissions(panel)
     }
 }
 
-fn sample_dock_layout() -> Layout<SamplePanel> {
-    Layout {
-        root: Some(Node::Tabs {
-            panels: vec![SamplePanel::Trace, SamplePanel::Plugin],
-            active: 0,
-        }),
-        floating: Vec::new(),
-    }
+fn sample_dock_layout() -> Arc<Workspace<SamplePanel>> {
+    Arc::new(Workspace::new(Layout::new(
+        Some(Node::tabs(
+            vec![SamplePanel::Trace, SamplePanel::Plugin],
+            0,
+        )),
+        Vec::new(),
+    )))
 }
 
 const SMOKE_FRAME_LIMIT: usize = 120;
@@ -173,7 +198,8 @@ struct App {
     demo_dialog: bool,
     demo_drop: bool,
     demo_toggle: bool,
-    dock_layout: Layout<SamplePanel>,
+    dock_layout: Arc<Workspace<SamplePanel>>,
+    dock_specs: Tracked<SampleSpecs>,
     dock_error: Option<String>,
     threshold_draft: String,
     applied_threshold_mv: u16,
@@ -544,7 +570,22 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        embed::before_input(ctx, |_| {
+            FrameInput::new(design_system::craft_next::root_appearance(
+                RootEnv::new(),
+                self.theme,
+                design_system::current_density(ctx),
+            ))
+        });
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        embed::logic(ctx, || embed::CloseDecision::Close);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        embed::before_ui(ui.ctx(), frame);
         let evidence = self.show(ui);
         egui::Window::new("Craft dock and plugin chrome")
             .open(&mut self.dock_open)
@@ -553,15 +594,32 @@ impl eframe::App for App {
                 if let Some(error) = &self.dock_error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-                let style = design_system::dock_style(ui);
-                let output = DockArea::new(egui::Id::unique("showcase-dock"))
+                let config = DockConfig::default()
                     .native_windows(false)
-                    .show_content(ui, &self.dock_layout, &style, &mut SamplePanels);
-                if let Err(error) = self
-                    .dock_layout
-                    .apply_all(output.actions, |_| Default::default())
-                {
-                    self.dock_error = Some(format!("Dock action failed: {error:?}"));
+                    .new_dock_zones(false)
+                    .close_menu_items(false)
+                    .close_button(false);
+                let output = DockArea::new(
+                    "Showcase dock",
+                    Bind::given(Arc::clone(&self.dock_layout)),
+                    &self.dock_specs,
+                    &mut SamplePanels,
+                    config,
+                )
+                .show(ui);
+                let mut actions = output.actions;
+                actions.extend(output.requested);
+                if !actions.is_empty() {
+                    let mut candidate = (*self.dock_layout).clone();
+                    match candidate.apply_all(actions, false, sample_permissions) {
+                        Ok(_) => {
+                            self.dock_layout = Arc::new(candidate);
+                            self.dock_error = None;
+                        }
+                        Err(error) => {
+                            self.dock_error = Some(format!("Dock action failed: {error:?}"));
+                        }
+                    }
                 }
             });
         if self.demo_dialog {
@@ -616,6 +674,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             design_system::configure_theme(&creation.egui_ctx);
+            let spec = InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows));
+            embed::install(&creation.egui_ctx, spec, &UiFonts::new(&I18nScripts))?;
             Ok(Box::new(App {
                 theme: egui::ThemePreference::System,
                 state: DemoState::Active,
@@ -632,6 +692,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 demo_drop: false,
                 demo_toggle: false,
                 dock_layout: sample_dock_layout(),
+                dock_specs: Tracked::new(SampleSpecs),
                 dock_error: None,
                 threshold_draft: "2500".into(),
                 applied_threshold_mv: 2_500,

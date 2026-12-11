@@ -18,7 +18,7 @@ canexus-project = { path = "../canexus-project" }
 canexus-hardware = { path = "../canexus-hardware" }
 canexus-plugin-isotp = { path = "../canexus-plugin-isotp" }
 canexus-plugin-native = { path = "../canexus-plugin-native" }
-craft-ui = { git = "https://github.com/storytold/craft-libs.git", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a", default-features = false, features = ["native-windows"] }
+craft-ui = { git = "https://github.com/storytold/craft-libs.git", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a", default-features = false }
 craft-ui-next = { package = "craft-ui", git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false }
 craft-behavior = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false }
 craft-host = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false }

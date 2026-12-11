@@ -168,8 +168,10 @@ impl Host {
             let viewport = egui::ViewportId::from_hash_of((id, "floating-dock-root", window.id));
             let [_, _, width, height] = window.rect;
             let size = [width.round() as u32, height.round() as u32];
-            let title = crate::first_docked_panel(&window.root)
-                .map_or_else(|| "Engineering workspace".to_owned(), |panel| content.logical_label(&panel));
+            let title = crate::first_docked_panel(&window.root).map_or_else(
+                || "Engineering workspace".to_owned(),
+                |panel| content.logical_label(&panel),
+            );
             let mut builder = egui::ViewportBuilder::default()
                 .with_title(title.clone())
                 .with_inner_size([width, height])
@@ -240,7 +242,8 @@ impl Host {
                 };
                 (false, drawn, geometry)
             };
-            let result = if craft_ui_next::runtime::windows::WindowHost::of(&context).opens_windows() {
+            let native = craft_ui_next::runtime::windows::WindowHost::of(&context).opens_windows();
+            let result = if native {
                 context.try_show_viewport_immediate(viewport, builder, &mut draw)
             } else {
                 // Wayland and embedded hosts do not offer reliable desktop
@@ -249,13 +252,15 @@ impl Host {
                     .id(area)
                     .default_pos(egui::pos2(window.rect[0], window.rect[1]))
                     .default_size([width, height])
-                    .default_open(!window.minimized)
                     .show(&context, |ui| draw(ui, egui::ViewportClass::EmbeddedWindow))
                     .and_then(|response| response.inner)
             };
             let Some((dock, drawn, geometry)) = result else {
-                error =
-                    Some("Unable to create native workspace window; the layout is retained".into());
+                if native {
+                    error = Some(
+                        "Unable to create native workspace window; the layout is retained".into(),
+                    );
+                }
                 windows.push(window.clone());
                 continue;
             };
@@ -531,9 +536,7 @@ fn import(layout: &LegacyLayout<Panel>) -> Result<Workspace<Panel>, String> {
     let mut floating = Vec::with_capacity(layout.floating.len());
     for window in &layout.floating {
         let LegacyNode::Tabs { panels, active } = &window.root else {
-            return Err(
-                "Floating trees must be projected as independent workspaces".into(),
-            );
+            return Err("Floating trees must be projected as independent workspaces".into());
         };
         if window.native.is_some()
             || window.monitor.is_some()
@@ -704,7 +707,10 @@ mod tests {
 
     #[test]
     fn fixed_split_sizes_round_trip_from_saved_workspaces() {
-        for size in [LegacySize::FixedFirst(220.0), LegacySize::FixedSecond(180.0)] {
+        for size in [
+            LegacySize::FixedFirst(220.0),
+            LegacySize::FixedSecond(180.0),
+        ] {
             let layout = LegacyLayout {
                 root: Some(LegacyNode::Split {
                     axis: SplitAxis::Horizontal,
