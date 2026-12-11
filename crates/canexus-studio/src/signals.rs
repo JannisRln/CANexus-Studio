@@ -1065,12 +1065,17 @@ impl SignalWorkspace {
         let batch = self.project_graphics.as_ref().and_then(|graphics| {
             let panel = graphics.target?;
             ui.add_enabled(
-                !self.rows.is_empty(),
+                !selection.is_empty(),
                 egui::Button::new("Add selected signals to target"),
             )
             .on_hover_text("Select signal rows with Ctrl or Shift, then activate this button.")
             .clicked()
-            .then(|| (panel, selection.targets(|index| filter_target(rows, index, slots))))
+            .then(|| {
+                (
+                    panel,
+                    selection.targets(|index| filter_target(rows, index, slots)),
+                )
+            })
         });
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1293,7 +1298,10 @@ impl SignalWorkspace {
         ui: &mut egui::Ui,
         panel: Panel,
     ) -> Option<(u64, RawEventId)> {
-        let drop = ui.label("Drop selected Explorer signals here");
+        let drop = ui.add_sized(
+            [ui.available_width(), ui.spacing().interact_size.y],
+            egui::Label::new("Drop selected Explorer signals here"),
+        );
         if let Some(payload) = drop.dnd_hover_payload::<DragPayload>() {
             let message = match payload.as_ref() {
                 DragPayload::Explorer {
@@ -1322,11 +1330,13 @@ impl SignalWorkspace {
                 _ => Err("Drop DBC signals from the Signal Explorer."),
             };
             if let Some(view) = self.project_graphics.as_mut().and_then(|graphics| {
-                graphics.instances.iter_mut().find(|view| view.panel == panel)
+                graphics
+                    .instances
+                    .iter_mut()
+                    .find(|view| view.panel == panel)
             }) {
                 view.drop_notice = Some(
-                    result
-                        .map_or_else(str::to_owned, |()| "Signal bindings updated.".to_owned()),
+                    result.map_or_else(str::to_owned, |()| "Signal bindings updated.".to_owned()),
                 );
             }
         }
@@ -2182,7 +2192,10 @@ mod tests {
         let a = Panel::ProjectWidget(1);
         let b = Panel::ProjectWidget(2);
         workspace.install_project_graphics(
-            vec![(a, PlotPreferences::default()), (b, PlotPreferences::default())],
+            vec![
+                (a, PlotPreferences::default()),
+                (b, PlotPreferences::default()),
+            ],
             vec![(a, "A".into(), false), (b, "B".into(), true)],
             |_| true,
             false,
