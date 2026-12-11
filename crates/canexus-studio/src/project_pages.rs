@@ -156,6 +156,7 @@ enum View {
     Numeric(PlotPreferences),
     Canopen(CanopenPreferences),
     Stateless,
+    Inspector,
     MeasurementConfiguration,
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
@@ -179,6 +180,14 @@ impl Binding {
     }
     pub(crate) fn title(&self) -> &str {
         &self.instance.title
+    }
+
+    pub(crate) fn is_inspector(&self) -> bool {
+        matches!(self.view, View::Inspector)
+    }
+
+    pub(crate) fn is_trace(&self) -> bool {
+        matches!(self.view, View::Trace(_))
     }
 
     pub(crate) fn is_measurement_configuration(&self) -> bool {
@@ -289,7 +298,6 @@ fn static_kind(panel: Panel) -> Option<&'static str> {
 
 fn candidate(kind: &str, used: &HashSet<Panel>) -> Option<Panel> {
     [
-        Panel::Inspector,
         Panel::Diagnostics,
         Panel::Canopen,
         Panel::Signals,
@@ -341,6 +349,8 @@ fn read_view(
         "builtin.measurement_configuration" => {
             Err("Measurement Configuration does not accept instance settings".into())
         }
+        "builtin.inspector" if config.is_empty() => Ok(View::Inspector),
+        "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
         "builtin.numeric" => Ok(View::Numeric(decode_plot(config, directory)?)),
         "builtin.canopen" if slot.is_some() => {
@@ -401,7 +411,11 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
-        View::Scripts | View::Stateless | View::MeasurementConfiguration | View::Unavailable(_) => {
+        View::Scripts
+        | View::Stateless
+        | View::Inspector
+        | View::MeasurementConfiguration
+        | View::Unavailable(_) => {
             Ok(String::new())
         }
     }
@@ -458,6 +472,7 @@ fn projected_binding(
         View::Unavailable(_)
         | View::Monitor(_)
         | View::MeasurementConfiguration
+        | View::Inspector
         | View::Xcp(_)
         | View::Scripts
         | View::Native(_)
@@ -1009,7 +1024,8 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         .count();
     match widget.kind.as_str() {
         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-        "builtin.graphics"
+        "builtin.inspector"
+        | "builtin.graphics"
         | "builtin.numeric"
         | "builtin.canopen.monitor"
         | "builtin.xcp.monitor"
@@ -1579,7 +1595,11 @@ impl ProjectPages {
                 .any(|page| page.layout.contains(&panel))
     }
 
-    pub(crate) fn detached_trace_visible(&self, panel: Panel) -> bool {
+    pub(crate) fn detached_trace_visible(
+        &self,
+        panel: Panel,
+        inspectors: &HashMap<Panel, crate::property_inspector::InspectorState>,
+    ) -> bool {
         self.detached.iter().any(|page| {
             let visible = |target| {
                 page.maximized.map_or_else(
@@ -1587,7 +1607,16 @@ impl ProjectPages {
                     |maximized| maximized == target,
                 )
             };
-            visible(panel) || (page.inspector_source == panel && visible(Panel::Inspector))
+            visible(panel)
+                || (page.layout.contains(&panel)
+                    && page.bindings.iter().any(|binding| {
+                        binding.is_inspector()
+                            && visible(binding.panel)
+                            && inspectors.get(&binding.panel).map_or(
+                                page.inspector_source,
+                                |state| state.source(page.inspector_source),
+                            ) == panel
+                    }))
         })
     }
 
@@ -1926,7 +1955,8 @@ impl ProjectPages {
                         .count();
                     let available = match kind {
                         "builtin.trace" => count < MAX_TRACES_PER_PAGE,
-                        "builtin.graphics"
+                        "builtin.inspector"
+                        | "builtin.graphics"
                         | "builtin.numeric"
                         | "builtin.canopen.monitor"
                         | "builtin.xcp.monitor"
@@ -2416,7 +2446,25 @@ mod tests {
         let inspector = widget("inspector", "builtin.inspector", "Inspector");
         assert!(widget_room(&inspector, &target));
         target.widgets.push(inspector.clone());
-        assert!(!widget_room(&inspector, &target));
+        assert!(widget_room(&inspector, &target));
+    }
+
+    #[test]
+    fn inspector_instances_have_distinct_stable_widget_slots() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut slots = WidgetSlots::default();
+        let mut used = HashSet::new();
+        let first = widget("inspector-a", "builtin.inspector", "Inspector A");
+        let second = widget("inspector-b", "builtin.inspector", "Inspector B");
+        let a = projected_binding(first.clone(), &mut slots, &mut used, directory.path(), true)
+            .unwrap();
+        let b = projected_binding(second, &mut slots, &mut used, directory.path(), true).unwrap();
+        assert!(a.is_inspector() && b.is_inspector());
+        assert_ne!(a.panel(), b.panel());
+        let moved =
+            projected_binding(first, &mut slots, &mut HashSet::new(), directory.path(), true)
+                .unwrap();
+        assert_eq!(a.panel(), moved.panel());
     }
 
     #[test]
@@ -3096,6 +3144,12 @@ mod tests {
         )
         .unwrap();
         let before = pages.model().pages()[0].widgets.clone();
+        let inspector = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.is_inspector())
+            .unwrap()
+            .panel();
         let Node::Split { size, .. } = layout.root.as_mut().unwrap() else {
             panic!("split expected")
         };
@@ -3103,7 +3157,7 @@ mod tests {
         layout
             .apply_with_permissions(
                 craft_ui::docking::Action::Float {
-                    panel: Panel::Inspector,
+                    panel: inspector,
                     rect: [48.0, 64.0, 640.0, 420.0],
                 },
                 crate::panel_permissions,
@@ -3121,7 +3175,13 @@ mod tests {
         ));
         assert_eq!(page.floating_groups[0].width, 640);
         let restored = project(page, directory.path(), &mut WidgetSlots::default()).unwrap();
-        assert!(restored.layout.floating[0].contains(&Panel::Inspector));
+        let restored_inspector = restored
+            .bindings
+            .iter()
+            .find(|binding| binding.is_inspector())
+            .unwrap()
+            .panel();
+        assert!(restored.layout.floating[0].contains(&restored_inspector));
         assert!(restored.layout.floating[0].native.is_none());
     }
 }
