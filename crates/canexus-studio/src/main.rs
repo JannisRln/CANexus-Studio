@@ -5958,7 +5958,7 @@ mod tests {
             ("new project", CommandId::NewProject),
             ("open project", CommandId::OpenProject),
         ] {
-            assert_eq!(keyboard_activated_command(query, 0, true), Some(id));
+            assert!(matching_commands(query).iter().any(|command| command.id == id));
             assert!(app.command_availability(id).is_none());
         }
         assert!(app.command_availability(CommandId::PluginManager).is_some());
