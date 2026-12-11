@@ -33,6 +33,8 @@ use crate::{
 pub(crate) struct BusEventView {
     /// Whether bus events are shown (default: yes).
     pub(crate) show: bool,
+    /// Whether this view could not merge actual bus events on the last page.
+    time_merge_blocked: bool,
     /// Bus event selected for the Inspector, if any. Mutually exclusive with
     /// the frame selection of the same view.
     pub(crate) selected: Option<Observed<CanBusEvent>>,
@@ -42,6 +44,7 @@ impl Default for BusEventView {
     fn default() -> Self {
         Self {
             show: true,
+            time_merge_blocked: false,
             selected: None,
         }
     }
@@ -54,6 +57,21 @@ impl BusEventView {
             && mode == TraceMode::Chronological
             && matches!(controls.sort, Column::Sequence | Column::Time)
             && !controls.any_filter_active()
+    }
+
+    /// Keep a time-order diagnostic only when there are actual events to hide.
+    pub(crate) fn visible_events<'a>(
+        &mut self,
+        rows: &[TraceRow<'_>],
+        events: &'a [Observed<CanBusEvent>],
+        descending: bool,
+    ) -> &'a [Observed<CanBusEvent>] {
+        self.time_merge_blocked = !events.is_empty() && !mergeable(rows, events, descending);
+        if self.time_merge_blocked {
+            &[]
+        } else {
+            events
+        }
     }
 }
 
@@ -287,11 +305,17 @@ pub(crate) fn toolbar(
             "Bus events (error frames, controller state changes) are only shown in \
              Chronological mode: Fixed mode has one row per message.",
         )
+    } else if view.show && view.time_merge_blocked {
+        response.on_hover_text(
+            "Bus events cannot be shown on this page because the timestamps are out of order \
+             or use different clock domains. Frame rows remain visible.",
+        )
     } else {
         response.on_hover_text(
             "Show CAN error frames and controller state changes as rows of the \
-             Chronological Trace. They are hidden while a filter is active or when the \
-             rows are sorted by a column other than Sequence or Time. Not recorded yet.",
+             Chronological Trace. They are hidden while a filter is active, when the \
+             rows are sorted by a column other than Sequence or Time, or when the \
+             timestamps cannot be merged safely.",
         )
     };
     if comparison {
@@ -746,6 +770,22 @@ mod tests {
         assert!(!mergeable(&rows, &other, false));
         // No rows: nothing to disagree about.
         assert!(mergeable(&[], &events, false));
+    }
+
+    #[test]
+    fn time_merge_diagnostic_requires_actual_hidden_events_and_clears_on_recovery() {
+        let (frames, events) = fixture(&[10, 500, 20], &[15]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let mut view = BusEventView::default();
+        assert!(view.visible_events(&rows, &[], false).is_empty());
+        assert!(!view.time_merge_blocked);
+        assert!(view.visible_events(&rows, &events, false).is_empty());
+        assert!(view.time_merge_blocked);
+        assert!(!BusEventView::default().time_merge_blocked);
+        let (frames, _) = fixture(&[10, 20, 30], &[]);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        assert_eq!(view.visible_events(&rows, &events, false).len(), 1);
+        assert!(!view.time_merge_blocked);
     }
 
     #[test]
