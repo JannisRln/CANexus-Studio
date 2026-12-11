@@ -2421,60 +2421,94 @@ fn inspector(
     selected: Option<&Observed<CanFrame>>,
     view: &ViewContext<'_>,
 ) -> bool {
+    use canexus_studio::design_system::{
+        components::{self as ds, ButtonKind, StatusKind},
+        TypographyRole,
+    };
+
     let Some(event) = selected else {
         if has_selection {
-            ui.label("The selected row is unavailable in this Trace snapshot.");
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "The selected row is unavailable in this Trace snapshot.",
+            );
         } else {
-            ui.label(format!(
-                "No frame selected. Select a sequence in {trace_name} to inspect it."
-            ));
+            ds::empty_state(
+                ui,
+                &format!("No frame selected. Select a sequence in {trace_name} to inspect it."),
+            );
         }
-        return has_selection && ui.button("Clear selection").clicked();
+        return has_selection && ds::button(ui, ButtonKind::Quiet, "Clear selection", true).clicked();
     };
-    ui.heading(match view.base {
+    let id = match view.base {
         NumberBase::Hex => format!("0x{:X}", event.value.id().raw()),
         NumberBase::Dec => event.value.id().raw().to_string(),
-    });
+    };
+    ui.label(egui::RichText::new(id).font(TypographyRole::MonoMd.font()));
     if let Some(name) = view.message_name(event.channel, event.value.id()) {
         ui.label(format!("Message {name}"));
     }
+    ds::status(ui, StatusKind::Neutral, "Read only · observed frame");
     let (relative_ns, exact) = view.relative_ns(&event.timestamp);
-    ui.label(format!(
-        "Sequence {} · {}{} ms",
-        event.id.sequence,
-        if exact { "" } else { "~" },
-        relative_ns / 1_000_000
-    ));
-    ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
-    ui.label(format!(
-        "CAN {} · {:?} · {}",
-        u64::from(event.channel.get()) + 1,
-        event.direction,
-        format_name(event.value.flags().format)
-    ));
-    if let Some(note) = tx_timestamp_note(event) {
-        ui.label(note);
-    }
-    ui.label(if event.value.id().is_extended() {
-        "Extended identifier"
-    } else {
-        "Standard identifier"
+    ui.strong("Frame");
+    ds::property_grid(ui, "frame-properties", |ui| {
+        ui.label("Sequence");
+        ui.monospace(event.id.sequence.to_string());
+        ui.end_row();
+        ui.label("Time");
+        ui.monospace(format!(
+            "{}{} ms",
+            if exact { "" } else { "~" },
+            relative_ns / 1_000_000
+        ));
+        ui.end_row();
+        ui.label("Channel");
+        ui.monospace(format!("CAN {}", u64::from(event.channel.get()) + 1));
+        ui.end_row();
+        ui.label("Direction");
+        ui.label(format!("{:?}", event.direction));
+        ui.end_row();
+        ui.label("Format");
+        ui.label(format_name(event.value.flags().format));
+        ui.end_row();
+        ui.label("Identifier");
+        ui.label(if event.value.id().is_extended() {
+            "Extended identifier"
+        } else {
+            "Standard identifier"
+        });
+        ui.end_row();
+        ui.label("DLC");
+        ui.monospace(event.value.dlc().to_string());
+        ui.end_row();
+        ui.label("Payload length");
+        ui.monospace(format!("{} bytes", event.value.data_len()));
+        ui.end_row();
     });
-    ui.label(format!(
-        "DLC {} · {} payload bytes",
-        event.value.dlc(),
-        event.value.data_len()
-    ));
-    ui.label(format!(
-        "Remote: {} · Bit rate switch: {} · Error state: {}",
-        event.value.flags().remote,
-        event.value.flags().bit_rate_switch,
-        event.value.flags().error_state_indicator
-    ));
+    ui.strong("Payload");
     for line in event.value.data().chunks(8) {
         ui.monospace(view.data_cell(line));
     }
     trace_signals::inspector_section(ui, event, view.dbc);
+    ds::tree_branch(ui, "advanced-frame-properties", "Advanced properties", |ui| {
+        ds::property_grid(ui, "frame-flags", |ui| {
+            let flags = event.value.flags();
+            for (label, value) in [
+                ("Remote", flags.remote),
+                ("Bit rate switch", flags.bit_rate_switch),
+                ("Error state", flags.error_state_indicator),
+            ] {
+                ui.label(label);
+                ui.label(if value { "Yes" } else { "No" });
+                ui.end_row();
+            }
+        });
+        ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
+        if let Some(note) = tx_timestamp_note(event) {
+            ds::status(ui, StatusKind::Info, &note);
+        }
+    });
     false
 }
 
