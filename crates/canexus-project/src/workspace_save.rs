@@ -270,7 +270,11 @@ impl WorkspaceEdit {
         }
         let dirty = self.dirty_state(draft)?;
         let mut edited = self.original.clone();
-        if let Some(channels) = draft.channels.as_ref().filter(|_| !dirty.channels.is_empty()) {
+        if let Some(channels) = draft
+            .channels
+            .as_ref()
+            .filter(|_| !dirty.channels.is_empty())
+        {
             edited = Self::prepare_channels(&edited, channels)?;
         }
         if let Some(scripts) = draft.scripts.as_ref().filter(|_| dirty.scripts) {
@@ -930,7 +934,6 @@ mod script_reference_tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), externally_edited);
     }
 }
-
 
 #[cfg(test)]
 mod project_save_tests {
