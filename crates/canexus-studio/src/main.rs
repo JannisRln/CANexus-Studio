@@ -2139,7 +2139,9 @@ fn active_filter_actions(
         "Active filters: {}",
         active.len() + usize::from(signal)
     ));
-    let open_id = anchor.id.with(("active-filter-actions", mode == TraceMode::Fixed));
+    let open_id = anchor
+        .id
+        .with(("active-filter-actions", mode == TraceMode::Fixed));
     let mut open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
     if anchor.clicked() {
         open = !open;
