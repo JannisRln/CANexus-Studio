@@ -8,11 +8,11 @@ mod canopen_network;
 mod canopen_panel;
 mod capture;
 mod channel_map_ui;
+#[cfg(feature = "craft-next")]
+mod craft_next_host;
 mod dbc_library;
 mod demo_traffic;
 mod design_system;
-#[cfg(feature = "craft-next")]
-mod craft_next_host;
 mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;

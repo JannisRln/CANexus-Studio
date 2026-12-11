@@ -14,7 +14,9 @@ use craft_behavior::{
 };
 use craft_host::target::ShellInfo;
 use craft_ui::{
-    docking::{DockContent, Floating as LegacyFloating, Layout as LegacyLayout, Node as LegacyNode},
+    docking::{
+        DockContent, Floating as LegacyFloating, Layout as LegacyLayout, Node as LegacyNode,
+    },
     layout::{SplitAxis, SplitSize as LegacySize},
 };
 use craft_ui_next::{
@@ -49,7 +51,10 @@ impl PanelSpecs<Panel> for Specs {
             .labels
             .iter()
             .find(|(key, _)| key == panel)
-            .map_or_else(|| crate::panel_label(panel).to_owned(), |(_, label)| label.clone());
+            .map_or_else(
+                || crate::panel_label(panel).to_owned(),
+                |(_, label)| label.clone(),
+            );
         PanelSpec::new(label).host_body()
     }
 
@@ -208,7 +213,9 @@ fn import(layout: &LegacyLayout<Panel>) -> Result<Workspace<Panel>, String> {
     let mut floating = Vec::with_capacity(layout.floating.len());
     for window in &layout.floating {
         let LegacyNode::Tabs { panels, active } = &window.root else {
-            return Err("Next Craft preview retains legacy rendering for floating split trees".into());
+            return Err(
+                "Next Craft preview retains legacy rendering for floating split trees".into(),
+            );
         };
         if window.native.is_some()
             || window.monitor.is_some()
