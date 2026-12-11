@@ -1142,9 +1142,8 @@ fn create_page_menu(
             false,
         );
         let valid = canexus_project::valid_page_name(new_page_name);
-        let duplicate = model.is_some_and(|model| {
-            model.pages().iter().any(|page| page.id == *new_page_name)
-        });
+        let duplicate =
+            model.is_some_and(|model| model.pages().iter().any(|page| page.id == *new_page_name));
         let page_count = model.map_or(0, |model| model.pages().len());
         if duplicate {
             ds::status(ui, StatusKind::Error, "This page file name already exists.");
@@ -1851,12 +1850,9 @@ impl ProjectPages {
                         });
                     });
                 let model = (!self.unconfigured).then_some(&self.model);
-                if let Some((id, name)) = create_page_menu(
-                    ui,
-                    model,
-                    &mut self.new_page_name,
-                    &mut self.new_page_title,
-                ) {
+                if let Some((id, name)) =
+                    create_page_menu(ui, model, &mut self.new_page_name, &mut self.new_page_title)
+                {
                     command = Some(WorkspaceCommand::AddPage { id, name });
                 }
             });
