@@ -22,7 +22,10 @@ pub(crate) enum DragPayload {
         generation: u64,
         revision: u64,
     },
-    Move { owner: egui::Id, rules: Vec<u64> },
+    Move {
+        owner: egui::Id,
+        rules: Vec<u64>,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -116,12 +119,20 @@ impl SourceSelection {
 
     /// Binds Explorer drags to the current project and catalog lifetime.
     pub(crate) fn scope_explorer(&mut self, generation: u64, revision: u64) {
-        self.explorer_scope = Some((generation, revision));
+        if self.explorer_scope != Some((generation, revision)) {
+            self.indices.clear();
+            self.anchor = None;
+            self.explorer_scope = Some((generation, revision));
+        }
     }
 
     /// Resolves the local multi-selection without consulting shared UI state.
     pub(crate) fn targets(&self, target: impl Fn(usize) -> Option<Target>) -> Vec<Target> {
         self.indices.iter().filter_map(|row| target(*row)).collect()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.indices.is_empty()
     }
 
     pub(crate) fn contains(&self, index: usize) -> bool {
@@ -178,6 +189,7 @@ impl SourceSelection {
             };
             if let Some((generation, revision)) = self.explorer_scope {
                 if !targets.is_empty() && targets.len() <= MAX_RULES {
+                    stage(ui, targets.clone());
                     response.dnd_set_drag_payload(DragPayload::Explorer {
                         targets,
                         generation,
@@ -381,5 +393,27 @@ pub(crate) fn show(
             Action::Drop(_, DragPayload::Move { .. }) => Err("Move rules within the same Trace"),
         };
         selection.notice = result.err().map(str::to_owned);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_scope_change_invalidates_local_selection() {
+        let mut a = SourceSelection::default();
+        let mut b = SourceSelection::default();
+        a.scope_explorer(1, 2);
+        b.scope_explorer(1, 2);
+        a.indices.insert(7);
+        b.indices.insert(8);
+        a.scope_explorer(1, 2);
+        assert!(a.contains(7));
+        a.scope_explorer(2, 2);
+        assert!(a.is_empty());
+        assert!(b.contains(8));
+        b.scope_explorer(1, 3);
+        assert!(b.is_empty());
     }
 }
