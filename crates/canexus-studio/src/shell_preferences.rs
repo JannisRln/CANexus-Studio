@@ -103,11 +103,7 @@ impl Preferences {
     }
 
     /// Keep actions reachable in the overflow menu, even when hidden or too wide.
-    pub(crate) fn partition(
-        self,
-        available: f32,
-        widths: [f32; 3],
-    ) -> (Vec<Group>, Vec<Group>) {
+    pub(crate) fn partition(self, available: f32, widths: [f32; 3]) -> (Vec<Group>, Vec<Group>) {
         let mut visible = Vec::with_capacity(3);
         let mut overflow = Vec::with_capacity(3);
         let mut remaining = available.max(0.0);
@@ -146,7 +142,9 @@ impl Preferences {
 
     fn save(self, path: &Path) -> io::Result<()> {
         self.validate()?;
-        let directory = path.parent().ok_or_else(|| invalid("Missing state directory"))?;
+        let directory = path
+            .parent()
+            .ok_or_else(|| invalid("Missing state directory"))?;
         let resolved = crate::spill_ui::resolve_existing_prefix(directory);
         if !directory.is_absolute()
             || crate::spill_ui::enclosing_project(directory).is_some()
@@ -265,7 +263,10 @@ mod tests {
         assert_eq!(overflow, [Group::Measurement, Group::Project]);
         let (visible, overflow) = preferences.partition(0.0, [20.0, 20.0, 30.0]);
         assert!(visible.is_empty());
-        assert_eq!(overflow, [Group::Recording, Group::Measurement, Group::Project]);
+        assert_eq!(
+            overflow,
+            [Group::Recording, Group::Measurement, Group::Project]
+        );
     }
 
     #[test]

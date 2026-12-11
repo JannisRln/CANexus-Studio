@@ -3198,16 +3198,29 @@ impl App {
     ) {
         let actions: &[(CommandId, ToolbarIcon, &str)] = match group {
             ToolbarGroup::Project => &[
-                (CommandId::NewProject, ToolbarIcon::NewProject, "New project"),
-                (CommandId::OpenProject, ToolbarIcon::OpenProject, "Open project"),
-                (CommandId::SaveLayout, ToolbarIcon::Save, "Save project layout"),
+                (
+                    CommandId::NewProject,
+                    ToolbarIcon::NewProject,
+                    "New project",
+                ),
+                (
+                    CommandId::OpenProject,
+                    ToolbarIcon::OpenProject,
+                    "Open project",
+                ),
+                (
+                    CommandId::SaveLayout,
+                    ToolbarIcon::Save,
+                    "Save project layout",
+                ),
             ],
             ToolbarGroup::Measurement => &[
                 (CommandId::StartCapture, ToolbarIcon::Start, "Start"),
                 (CommandId::StopCapture, ToolbarIcon::Stop, "Stop"),
             ],
             ToolbarGroup::Recording => {
-                self.recording.capture_controls(ui, capture_running, recorder_budget);
+                self.recording
+                    .capture_controls(ui, capture_running, recorder_budget);
                 return;
             }
         };
@@ -3230,12 +3243,16 @@ impl App {
         let metrics = design_system::current_density(ui.ctx()).metrics();
         let gap = ui.spacing().item_spacing.x;
         let button = metrics.control + gap;
+        let color = ui.visuals().text_color();
         let text_width = ui.fonts_mut(|fonts| {
-            fonts.layout_no_wrap(
-                "Stop recording".into(),
-                design_system::TypographyRole::LabelMd.font(),
-                ui.visuals().text_color(),
-            ).size().x
+            fonts
+                .layout_no_wrap(
+                    "Stop recording".into(),
+                    design_system::TypographyRole::LabelMd.font(),
+                    color,
+                )
+                .size()
+                .x
         });
         let recording_width = text_width + 2.0 * ui.spacing().button_padding.x + 2.0 * gap;
         let widths = [3.0 * button + gap, 2.0 * button + gap, recording_width];
@@ -3244,7 +3261,13 @@ impl App {
         for group in visible {
             ui.push_id(group.index(), |ui| {
                 ds::toolbar_group(ui, |ui| {
-                    self.render_toolbar_group(ui, group, capture_running, recorder_budget.clone(), false);
+                    self.render_toolbar_group(
+                        ui,
+                        group,
+                        capture_running,
+                        recorder_budget.clone(),
+                        false,
+                    );
                 });
             });
             ui.separator();
@@ -3280,7 +3303,13 @@ impl App {
         ds::menu(ui, "More", |ui| {
             for group in overflow {
                 ui.strong(group.label());
-                self.render_toolbar_group(ui, group, capture_running, recorder_budget.clone(), true);
+                self.render_toolbar_group(
+                    ui,
+                    group,
+                    capture_running,
+                    recorder_budget.clone(),
+                    true,
+                );
                 ui.separator();
             }
             ds::menu(ui, "Toolbar groups", |ui| self.toolbar_settings(ui));
@@ -5316,7 +5345,10 @@ impl eframe::App for App {
         let native_widgets = self.plugins.widget_types();
         let menu_page_command = if self.project_first {
             design_system::native_scope(ui, |ui| {
-                ds::chrome(ui, ChromeKind::Menu, |ui| self.menu_bar(ui, &native_widgets)).inner
+                ds::chrome(ui, ChromeKind::Menu, |ui| {
+                    self.menu_bar(ui, &native_widgets)
+                })
+                .inner
             })
             .inner
         } else {
@@ -5458,6 +5490,9 @@ impl eframe::App for App {
         } else {
             page_command
         };
+        if self.project_first {
+            self.shell_preferences.tick(ui.ctx());
+        }
         let page_command = menu_page_command.or(page_command);
         let style = DockStyle::from_ui(ui);
         // Only a running, not yet stopping capture can transmit.
