@@ -2,6 +2,19 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Integrated module increment (2026-12-11)
+
+All four scoped PRs merged into main on owner direction following successful checks on the exact refreshed heads. The prior checkpoints below are historical.
+
+| PR | Tested head | Workspace CI | Native desktop CI | Merge commit |
+|---|---|---|---|---|
+| #376 | `148a9246` | [Passed](https://github.com/JannisRln/CANexus-Studio/actions/runs/48781625868) | [Passed](https://github.com/JannisRln/CANexus-Studio/actions/runs/48781625911) | `3b345c3b9811febe52fdc3d0bf8e9c622c324ca2` |
+| #381 | `c982f1b8` | [Passed](https://github.com/JannisRln/CANexus-Studio/actions/runs/48781664091) | [Passed](https://github.com/JannisRln/CANexus-Studio/actions/runs/48781664124) | `44896b6c0096f4dbe2905868909d1b7e3b2323dd` |
+| #382 | `cf9b38cc` | [Passed](https://github.com/JannisRln/CANexus-Studio/actions/runs/48781680461) | [Passed](https://github.com/JannisRln/CANexus-Studio/actions/runs/48781680321) | `1e6ea2b8a170de15525b91e3df66620a88595d77` |
+| #375 | `9af1bc63` | [Passed](https://github.com/JannisRln/CANexus-Studio/actions/runs/48781782080) | Documentation only | `4cdd6aaffe1fcffc1eb7424cba22f4d66d9a3469` |
+
+The exact tested shell base `885d39a3` also passed its four post-merge workflows. Before each successive squash merge, the target main, expected head and mergeability were rechecked; intervening changes were confined to the already verified disjoint renderer files. No reviewer objections were present. Main `4cdd6aaf` was verified to contain all four tested renderer blobs byte-for-byte. The combined-code revision `1e6ea2b8` has [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788478073), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477902) and [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477923) post-merge runs pending at this checkpoint; no successful combined result is claimed yet. #379 is excluded from integration due to the open X11 failure and separate ownership. Full DEV-025 and native Craft-next qualification remain open.
+
 ## Merge preparation checkpoint (2026-12-11)
 
 - Owner requested fix and merge if qualified. All four previous exact revisions passed their applicable CI: #375 `cf78dbfd` [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48767642028); #376 `5324e016` [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48766971375) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48766971440); #381 `8bf808ab` [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48767490413) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48767490409); #382 `6964f3c2` [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48767746792) and [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48767746808). Windows and Linux jobs succeeded. No unresolved reviews were reported.
