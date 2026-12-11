@@ -1553,6 +1553,35 @@ impl ProjectPages {
     }
 
     /// The caller commits the live dock arrangement before applying a command.
+    /// Check the same catalog capacity for a built-in root-window command.
+    pub(crate) fn builtin_widget_unavailable(&self, kind: &str) -> Option<&'static str> {
+        if !self.has_root_pages() {
+            return Some("Create or select a page in the main window first.");
+        }
+        let Some((_, label)) = CATALOG.iter().find(|(candidate, _)| *candidate == kind) else {
+            return Some("Widget is not registered.");
+        };
+        let page = active_page(&self.model);
+        let total: usize = self.model.pages().iter().map(|page| page.widgets.len()).sum();
+        if total >= MAX_WORKSPACE_WIDGETS || !widget_room(&widget("", kind, label), page) {
+            return Some("Widget or workspace instance limit reached.");
+        }
+        None
+    }
+
+    /// Build the same page command used by the catalog, without a second insertion path.
+    pub(crate) fn builtin_widget_command(&self, kind: &str) -> Result<WorkspaceCommand, String> {
+        if let Some(reason) = self.builtin_widget_unavailable(kind) {
+            return Err(reason.into());
+        }
+        let (_, label) = CATALOG
+            .iter()
+            .find(|(candidate, _)| *candidate == kind)
+            .expect("catalog availability checked");
+        let total = self.model.pages().iter().map(|page| page.widgets.len()).sum();
+        builtin_add_command(active_page(&self.model), total, kind, label)
+    }
+
     /// Offer the shared widget catalog for the root window's active page.
     pub(crate) fn widgets_menu(
         &self,
@@ -1982,6 +2011,8 @@ fn widgets_menu(
     }
     let mut command = None;
     ui.menu_button("Widgets", |ui| {
+        ui.label(format!("Insert into {}", page.name));
+        ui.separator();
         let query_id = ui.make_persistent_id("widget-catalog-query");
         let mut query = ui
             .ctx()
