@@ -696,7 +696,6 @@ impl ProjectUi {
     }
 
     /// Last open error. A failed open leaves the previous project in place.
-    #[cfg(test)]
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
