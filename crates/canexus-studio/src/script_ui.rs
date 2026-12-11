@@ -7,7 +7,7 @@ use canexus_core::{
     project_path::ProjectPathContext,
     script_engine::{
         service::ScriptService,
-        test_runner::{TestLimits, TestReport, TestSelection},
+        test_runner::{TestLimits, TestOutcome, TestReport, TestSelection},
         LaunchApproval, OutputStream, ScriptEngine, ScriptState, TestLaunch, MAX_SCRIPT_SESSIONS,
     },
     script_ipc::ScriptAccess,
@@ -16,6 +16,10 @@ use canexus_core::{
 };
 use canexus_project::{
     LoadedProject, ProjectInput, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN,
+};
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
 };
 use eframe::egui;
 use std::{
@@ -906,13 +910,18 @@ impl ScriptUi {
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, project_edit_allowed: bool) {
-        ui.heading("Script Manager");
-        ui.label(
-            "Enable selects scripts for explicit execution. Opening a project never runs code.",
+        design_system::native_scope(ui, |ui| self.show_contents(ui, project_edit_allowed));
+    }
+
+    fn show_contents(&mut self, ui: &mut egui::Ui, project_edit_allowed: bool) {
+        ui.label("Enable selects scripts for explicit execution; project open is passive.");
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "Trusted CPython is not an OS sandbox. No application TX, calibration or diagnostic write grants.",
         );
-        ui.small("Trusted CPython processes are not an OS sandbox. No application TX, calibration or diagnostic write grants are issued.");
         if self.context.is_none() {
-            ui.label("Open a project to manage its scripts.");
+            components::empty_state(ui, "Open a project to manage its scripts.");
             return;
         }
         if self
@@ -920,28 +929,28 @@ impl ScriptUi {
             .as_ref()
             .is_some_and(|(loading, _)| *loading)
         {
-            ui.label("Loading local script preferences…");
+            components::status(ui, StatusKind::Info, "Loading local script preferences…");
             return;
         }
         let can_edit = project_edit_allowed
             && !self.measurement_active
             && !self.saving_references
             && !self.rows.iter().any(Row::busy);
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Python source");
-            ui.add(
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            components::text_field(
+                ui,
+                "Python source",
                 egui::TextEdit::singleline(&mut self.new_reference)
                     .char_limit(MAX_RESOURCE_LEN)
                     .hint_text("scripts/my_test.py"),
-            )
-            .labelled_by(label.id);
+                false,
+            );
             let expression = self.new_reference.trim();
             let valid = !expression.is_empty()
                 && expression.len() <= MAX_RESOURCE_LEN
                 && !self.rows.iter().any(|row| row.expression == expression)
                 && self.rows.len() < MAX_RESOURCES_PER_KIND;
-            if ui
-                .add_enabled(can_edit && valid, egui::Button::new("Add reference"))
+            if components::button(ui, ButtonKind::Secondary, "Add reference", can_edit && valid)
                 .clicked()
             {
                 let mut references: Vec<_> =
@@ -949,13 +958,14 @@ impl ScriptUi {
                 references.push(expression.into());
                 self.queue_references(references);
             }
-            if ui
-                .add_enabled(
-                    can_edit && !self.saving_references && self.selected.is_some(),
-                    egui::Button::new("Remove selected reference"),
-                )
-                .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
-                .clicked()
+            if components::button(
+                ui,
+                ButtonKind::Destructive,
+                "Remove selected reference",
+                can_edit && !self.saving_references && self.selected.is_some(),
+            )
+            .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
+            .clicked()
             {
                 let references = self
                     .rows
@@ -971,40 +981,41 @@ impl ScriptUi {
             ui.small("Stop scripts and measurement and finish project saves before changing source references.");
         }
         if self.rows.is_empty() {
-            ui.label("No scripts configured. Add an existing project-relative Python file above.");
+            components::empty_state(ui, "No scripts configured. Add an existing Python file.");
             if !self.notice.is_empty() {
                 ui.label(&self.notice);
             }
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("CPython executable");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.interpreter)
-                        .char_limit(4096)
-                        .hint_text("Absolute path to python / python.exe"),
-                )
-                .labelled_by(label.id)
-                .changed()
+        components::toolbar_group(ui, |ui| {
+            if components::text_field(
+                ui,
+                "CPython executable",
+                egui::TextEdit::singleline(&mut self.interpreter)
+                    .char_limit(4096)
+                    .hint_text("Absolute path to python / python.exe"),
+                false,
+            )
+            .changed()
             {
                 self.approved = false;
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("External editor executable");
-            ui.add(
+        components::toolbar_group(ui, |ui| {
+            components::text_field(
+                ui,
+                "External editor executable",
                 egui::TextEdit::singleline(&mut self.editor)
                     .char_limit(4096)
                     .hint_text("Absolute path to Code / VS Code"),
-            )
-            .labelled_by(label.id);
+                false,
+            );
         });
         let previous_mode = self.use_live;
         ui.horizontal_wrapped(|ui| {
-            ui.radio_value(&mut self.use_live, false, "Offline SDK / tests");
+            components::radio(ui, &mut self.use_live, false, "Offline SDK / tests");
             ui.add_enabled_ui(self.live.is_some(), |ui| {
-                ui.radio_value(&mut self.use_live, true, "Live virtual CAN (read-only)");
+                components::radio(ui, &mut self.use_live, true, "Live virtual CAN (read-only)");
             });
         });
         if previous_mode != self.use_live {
@@ -1017,22 +1028,21 @@ impl ScriptUi {
         }
         let enabled = self.rows.iter().filter(|row| row.enabled).count();
         let busy = self.rows.iter().filter(|row| row.busy()).count();
-        ui.horizontal_wrapped(|ui| {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             ui.strong(format!("{enabled} enabled · {busy} active"));
-            if ui.button("Enable all").clicked() {
+            if components::button(ui, ButtonKind::Secondary, "Enable all", true).clicked() {
                 self.approved = false;
                 for row in &mut self.rows {
                     row.enable(true);
                 }
             }
-            if ui.button("Disable all").clicked() {
+            if components::button(ui, ButtonKind::Secondary, "Disable all", true).clicked() {
                 self.approved = false;
                 for row in &mut self.rows {
                     row.enable(false);
                 }
             }
-            if ui
-                .add_enabled(busy != 0, egui::Button::new("Stop all scripts"))
+            if components::button(ui, ButtonKind::Destructive, "Stop all scripts", busy != 0)
                 .clicked()
             {
                 self.stop_all();
@@ -1041,12 +1051,13 @@ impl ScriptUi {
         let current = self.current_preferences();
         let prefs_dirty = self.saved_preferences.as_ref() != Some(&current);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    self.preferences_dir.is_some() && self.preference_job.is_none() && prefs_dirty,
-                    egui::Button::new("Save local script preferences"),
-                )
-                .clicked()
+            if components::button(
+                ui,
+                ButtonKind::Secondary,
+                "Save local script preferences",
+                self.preferences_dir.is_some() && self.preference_job.is_none() && prefs_dirty,
+            )
+            .clicked()
             {
                 if let Err(error) = self.request_preferences(PreferenceAction::Save(current)) {
                     self.notice = error;
@@ -1060,7 +1071,8 @@ impl ScriptUi {
                 "Local selection saved"
             });
         });
-        ui.checkbox(
+        components::checkbox(
+            ui,
             &mut self.approved,
             "I trust the Python code launched by the next action",
         );
@@ -1068,12 +1080,13 @@ impl ScriptUi {
             && !self.saving_references
             && PathBuf::from(self.interpreter.trim()).is_absolute()
             && (!self.use_live || self.live.is_some());
-        if ui
-            .add_enabled(
-                can_launch && enabled > 0,
-                egui::Button::new("Run enabled scripts"),
-            )
-            .clicked()
+        if components::button(
+            ui,
+            ButtonKind::Primary,
+            "Run enabled scripts",
+            can_launch && enabled > 0,
+        )
+        .clicked()
         {
             let indices: Vec<_> = self
                 .rows
@@ -1099,10 +1112,13 @@ impl ScriptUi {
             );
         }
         ui.separator();
-        ui.add(
+        components::text_field(
+            ui,
+            "Filter scripts",
             egui::TextEdit::singleline(&mut self.filter)
                 .char_limit(256)
                 .hint_text("Filter scripts…"),
+            false,
         );
         let filter = self.filter.to_lowercase();
         egui::ScrollArea::vertical()
@@ -1126,20 +1142,28 @@ impl ScriptUi {
                                 row.enable(enabled);
                                 self.approved = false;
                             }
-                            if ui
-                                .selectable_label(self.selected == Some(index), &row.expression)
-                                .clicked()
+                            if components::toggle_button(
+                                ui,
+                                self.selected == Some(index),
+                                &row.expression,
+                                true,
+                            )
+                            .clicked()
                             {
                                 self.selected = Some(index);
                                 self.approved = false;
                             }
                             let status = row.run.as_ref().and_then(Ticket::snapshot);
                             if !row.runnable() {
-                                ui.label("Invalid path");
+                                components::status(ui, StatusKind::Error, "Invalid path");
                             } else if let Some(status) = status {
-                                ui.label(&status.state);
+                                components::status(ui, StatusKind::Neutral, &status.state);
                             } else {
-                                ui.label(if row.enabled { "Ready" } else { "Disabled" });
+                                components::status(
+                                    ui,
+                                    StatusKind::Neutral,
+                                    if row.enabled { "Enabled" } else { "Disabled" },
+                                );
                             }
                         });
                     });
@@ -1160,38 +1184,31 @@ impl ScriptUi {
             if let Some(input) = &row.input {
                 ui.small(input.path().display().to_string());
             }
-            ui.horizontal_wrapped(|ui| {
+            components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
                 let ready = can_launch && row.enabled && !busy;
-                if ui
-                    .add_enabled(ready, egui::Button::new("Run script"))
-                    .clicked()
+                if components::button(ui, ButtonKind::Primary, "Run script", ready).clicked()
                 {
                     launch = Some(None);
                 }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Discover tests"))
-                    .clicked()
+                if components::button(ui, ButtonKind::Secondary, "Discover tests", ready).clicked()
                 {
                     launch = Some(Some(TestSelection::Discover));
                 }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Run all tests"))
-                    .clicked()
+                if components::button(ui, ButtonKind::Secondary, "Run all tests", ready).clicked()
                 {
                     launch = Some(Some(TestSelection::All));
                 }
-                if ui
-                    .add_enabled(busy, egui::Button::new("Stop script"))
-                    .clicked()
+                if components::button(ui, ButtonKind::Destructive, "Stop script", busy).clicked()
                 {
                     row.stop();
                 }
-                if ui
-                    .add_enabled(
-                        row.runnable() && !busy && self.editor_notice.is_none(),
-                        egui::Button::new("Open in editor"),
-                    )
-                    .clicked()
+                if components::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Open in editor",
+                    row.runnable() && !busy && self.editor_notice.is_none(),
+                )
+                .clicked()
                 {
                     edit = true;
                 }
@@ -1209,37 +1226,40 @@ impl ScriptUi {
                     if !report.diagnostic.is_empty() {
                         ui.label(&report.diagnostic);
                     }
-                    egui::ScrollArea::vertical()
+                    egui::ScrollArea::both()
                         .id_salt("script-test-cases")
                         .max_height(220.0)
                         .show(ui, |ui| {
-                            for case in &report.cases {
-                                ui.push_id(&case.name, |ui| {
-                                    let mut selected = row.cases.contains(&case.name);
-                                    if ui
-                                        .checkbox(
-                                            &mut selected,
-                                            format!(
-                                                "{} · line {} · {:?} · {} ms",
-                                                case.name,
-                                                case.line,
-                                                case.outcome,
-                                                case.duration_ms
-                                            ),
-                                        )
-                                        .changed()
-                                    {
-                                        if selected {
-                                            row.cases.insert(case.name.clone());
-                                        } else {
-                                            row.cases.remove(&case.name);
+                            components::table(ui, "script-test-results", true, |ui| {
+                                for header in ["Test case", "Line", "Result", "Duration", "Detail"] {
+                                    components::table_header(ui, header);
+                                }
+                                ui.end_row();
+                                for case in &report.cases {
+                                    ui.push_id(&case.name, |ui| {
+                                        let mut selected = row.cases.contains(&case.name);
+                                        if components::checkbox(ui, &mut selected, &case.name)
+                                            .changed()
+                                        {
+                                            if selected {
+                                                row.cases.insert(case.name.clone());
+                                            } else {
+                                                row.cases.remove(&case.name);
+                                            }
                                         }
-                                    }
-                                    if !case.detail.is_empty() {
-                                        ui.small(&case.detail);
-                                    }
-                                });
-                            }
+                                        ui.monospace(case.line.to_string());
+                                        let (kind, label) = test_outcome_status(case.outcome);
+                                        components::status(ui, kind, label);
+                                        if matches!(case.outcome, TestOutcome::Pending | TestOutcome::NotRun) {
+                                            ui.monospace("—");
+                                        } else {
+                                            ui.monospace(format!("{} ms", case.duration_ms));
+                                        }
+                                        ui.label(&case.detail);
+                                        ui.end_row();
+                                    });
+                                }
+                            });
                         });
                     ui.horizontal_wrapped(|ui| {
                         let names: Vec<_> = report
@@ -1248,22 +1268,23 @@ impl ScriptUi {
                             .filter(|case| row.cases.contains(&case.name))
                             .map(|case| case.name.clone())
                             .collect();
-                        if ui
-                            .add_enabled(
-                                can_launch && row.enabled && !busy && !names.is_empty(),
-                                egui::Button::new("Run selected tests"),
-                            )
-                            .clicked()
+                        if components::button(
+                            ui,
+                            ButtonKind::Primary,
+                            "Run selected tests",
+                            can_launch && row.enabled && !busy && !names.is_empty(),
+                        )
+                        .clicked()
                         {
                             launch = Some(Some(TestSelection::Only(names)));
                         }
-                        if ui.button("Copy JSON report").clicked() {
+                        if components::button(ui, ButtonKind::Secondary, "Copy JSON report", true).clicked() {
                             if let Ok(json) = report.json() {
                                 ui.ctx().copy_text(json);
                             }
                         }
                         if let Some(xml) = report.junit_xml() {
-                            if ui.button("Copy JUnit XML").clicked() {
+                            if components::button(ui, ButtonKind::Secondary, "Copy JUnit XML", true).clicked() {
                                 ui.ctx().copy_text(xml);
                             }
                         }
@@ -1273,18 +1294,30 @@ impl ScriptUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong("Output (bounded tail)");
                     if view.read_failed.iter().any(|failed| *failed) {
-                        ui.label("Output reader failed; output may be incomplete");
+                        components::status(
+                            ui,
+                            StatusKind::Warning,
+                            "Output reader failed; output may be incomplete",
+                        );
                     }
-                    ui.small(format!(
-                        "{} bytes dropped · {} bytes trimmed",
-                        view.dropped
-                            .iter()
-                            .fold(0u64, |sum, value| sum.saturating_add(*value)),
-                        view.evicted
-                            .iter()
-                            .fold(0u64, |sum, value| sum.saturating_add(*value))
-                    ));
-                    if ui.button("Copy output").clicked() {
+                    let dropped = view
+                        .dropped
+                        .iter()
+                        .fold(0u64, |sum, value| sum.saturating_add(*value));
+                    let trimmed = view
+                        .evicted
+                        .iter()
+                        .fold(0u64, |sum, value| sum.saturating_add(*value));
+                    components::status(
+                        ui,
+                        if dropped != 0 {
+                            StatusKind::Warning
+                        } else {
+                            StatusKind::Neutral
+                        },
+                        &format!("{dropped} bytes dropped · {trimmed} bytes trimmed"),
+                    );
+                    if components::button(ui, ButtonKind::Secondary, "Copy output", true).clicked() {
                         ui.ctx().copy_text(format!(
                             "{}\n{}",
                             String::from_utf8_lossy(&view.stdout),
@@ -1325,6 +1358,21 @@ impl ScriptUi {
     }
 }
 
+/// Maps actual runner outcomes without inferring success from a pending case.
+fn test_outcome_status(outcome: TestOutcome) -> (StatusKind, &'static str) {
+    match outcome {
+        TestOutcome::Pending => (StatusKind::Neutral, "Pending"),
+        TestOutcome::Running => (StatusKind::Info, "Running"),
+        TestOutcome::Passed => (StatusKind::Success, "Passed"),
+        TestOutcome::Failed => (StatusKind::Error, "Failed"),
+        TestOutcome::Skipped => (StatusKind::Neutral, "Skipped"),
+        TestOutcome::Error => (StatusKind::Error, "Error"),
+        TestOutcome::TimedOut => (StatusKind::Error, "Timed out"),
+        TestOutcome::Cancelled => (StatusKind::Warning, "Cancelled"),
+        TestOutcome::NotRun => (StatusKind::Neutral, "Not run"),
+    }
+}
+
 impl Drop for ScriptUi {
     fn drop(&mut self) {
         self.project_open.store(false, Ordering::Release);
@@ -1335,6 +1383,82 @@ impl Drop for ScriptUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_outcomes_keep_distinct_labels_and_semantics() {
+        for (outcome, kind, label) in [
+            (TestOutcome::Pending, StatusKind::Neutral, "Pending"),
+            (TestOutcome::Running, StatusKind::Info, "Running"),
+            (TestOutcome::Passed, StatusKind::Success, "Passed"),
+            (TestOutcome::Failed, StatusKind::Error, "Failed"),
+            (TestOutcome::Skipped, StatusKind::Neutral, "Skipped"),
+            (TestOutcome::Error, StatusKind::Error, "Error"),
+            (TestOutcome::TimedOut, StatusKind::Error, "Timed out"),
+            (TestOutcome::Cancelled, StatusKind::Warning, "Cancelled"),
+            (TestOutcome::NotRun, StatusKind::Neutral, "Not run"),
+        ] {
+            assert_eq!(test_outcome_status(outcome), (kind, label));
+        }
+    }
+
+    #[test]
+    fn rendering_script_report_is_passive_in_all_profiles() {
+        use canexus_core::script_engine::test_runner::{TestCase, TestPhase};
+        use design_system::Density;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(
+            &file,
+            "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"tests.py\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("tests.py"), "def test_fixture(): pass\n").unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut panel = ScriptUi::default();
+        panel.set_project(Some(&project));
+        panel.rows[0].enable(true);
+        panel.rows[0].cases.insert("test_fixture".into());
+        let ticket = Ticket::new(false);
+        ticket.publish(&RunView {
+            state: "Finished".into(),
+            report: Some(TestReport {
+                file: "tests.py".into(),
+                discovery_only: false,
+                phase: TestPhase::Finished,
+                cases: vec![TestCase {
+                    name: "test_fixture".into(),
+                    line: 1,
+                    outcome: TestOutcome::Failed,
+                    duration_ms: 12,
+                    detail: "Fixture assertion".into(),
+                }],
+                diagnostic: String::new(),
+            }),
+            ..RunView::default()
+        });
+        panel.rows[0].run = Some(ticket.clone());
+        let ctx = egui::Context::default();
+        design_system::legacy_host::configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                design_system::configure_density(&ctx, density);
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let parent_fill = ui.visuals().panel_fill;
+                    panel.show(ui, true);
+                    assert_eq!(ui.visuals().panel_fill, parent_fill);
+                });
+                output.textures_delta.clear();
+                assert!(!panel.approved);
+                assert!(panel.worker.is_none());
+                assert!(panel.pending_references.is_none());
+                assert!(panel.rows[0].enabled);
+                assert!(panel.rows[0].cases.contains("test_fixture"));
+                assert!(!ticket.stopped());
+            }
+        }
+    }
 
     #[test]
     fn bounded_output_keeps_only_tail_and_counts_evictions() {
