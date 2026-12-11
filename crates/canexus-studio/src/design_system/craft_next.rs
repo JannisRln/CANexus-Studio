@@ -11,7 +11,7 @@ use craft_theme::{
 };
 use craft_ui_next::{
     buttons::{Button, ButtonOutput},
-    contract::Show,
+    contract::{Props, Show},
     runtime::env::RootEnv,
     style::UiTokens,
 };
@@ -223,7 +223,7 @@ pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -
         ButtonKind::Destructive => Variant::DANGER,
         ButtonKind::Quiet => Variant::GHOST,
     };
-    Button::new(label)
+    Button::new(label.to_owned())
         .variant(variant)
         .enabled(enabled)
         .show(ui)
