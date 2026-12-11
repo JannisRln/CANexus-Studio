@@ -41,3 +41,5 @@ The previous exact-head `af8de273` passed [workspace CI](https://github.com/Jann
 The old independent proof is replaced by the new Craft proof at the existing `dock_proof` example target. The shared component showcase now mounts the new DockArea through its installed runtime; the old crate's `native-windows` feature is disabled. Prior proof test coverage remains in the new example and the actual production native smoke. Legacy model/command and component types still link the old crate; removing that dependency is separate from removing the legacy renderer.
 
 Native automation now addresses Craft's actual `Float` menu item (upstream `DockCommandNames::Short`, access role `MENU_ITEM`) instead of the old `Float Panel` button. The underlying real OS pointer/automation action, separate window detection, layout persistence and redocking assertions remain required. Fixed the reported showcase rustfmt diff.
+
+Native observation now also replaces stale monitor metadata and updates parent-relative placement, preserving window identity and the full split tree. Added a regression test for a missing saved monitor and a different effective scale. Native CI remains required.

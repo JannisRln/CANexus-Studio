@@ -300,16 +300,25 @@ impl Host {
                     let size = [width.round() as u32, height.round() as u32];
                     let reachable =
                         native_monitors::page_position_reachable(position, size, monitors);
-                    if reachable {
-                        updated.native = Some([x, y, width, height]);
-                    } else if let Some([x, y]) =
-                        native_monitors::recover_page_position(size, monitors)
-                    {
-                        context.send_viewport_cmd_to(
-                            viewport,
-                            egui::ViewportCommand::OuterPosition(egui::pos2(x as f32, y as f32)),
+                    let position = if reachable {
+                        Some([x, y])
+                    } else {
+                        native_monitors::recover_page_position(size, monitors).map(|[x, y]| {
+                            context.send_viewport_cmd_to(
+                                viewport,
+                                egui::ViewportCommand::OuterPosition(egui::pos2(x as f32, y as f32)),
+                            );
+                            [x as f32, y as f32]
+                        })
+                    };
+                    if let Some([x, y]) = position {
+                        let parent = context.input(|input| input.viewport().inner_rect);
+                        record_native_geometry(
+                            &mut updated,
+                            [x, y, width, height],
+                            parent,
+                            monitors,
                         );
-                        updated.native = Some([x as f32, y as f32, width, height]);
                     }
                 }
             }
@@ -504,6 +513,33 @@ pub(crate) fn smoke_layout() -> LegacyLayout<Panel> {
     LegacyLayout {
         root: Some(tabs(Panel::Trace)),
         floating: vec![LegacyFloating::new(detached, [20.0, 30.0, 900.0, 650.0]).with_id(42)],
+    }
+}
+
+/// Record the current monitor, not the stale display from a loaded layout.
+/// A heterogeneous or missing topology is handled by the caller.
+fn record_native_geometry(
+    window: &mut LegacyFloating<Panel>,
+    native: [f32; 4],
+    parent: Option<egui::Rect>,
+    monitors: &[Monitor],
+) {
+    let [x, y, width, height] = native;
+    let center = egui::pos2(x + width * 0.5, y + height * 0.5);
+    let distance = |monitor: &Monitor| {
+        let [left, top, width, height] = monitor.rect;
+        egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height))
+            .distance_sq_to_pos(center)
+    };
+    window.native = Some(native);
+    window.monitor = monitors
+        .iter()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .cloned();
+    window.monitor_size = None;
+    if let Some(parent) = parent.filter(egui::Rect::is_finite) {
+        window.rect[0] = x - parent.left();
+        window.rect[1] = y - parent.top();
     }
 }
 
@@ -703,6 +739,42 @@ mod tests {
         assert!(docked.validate().is_ok());
         assert_eq!(docked.panels().len(), 5);
         assert_eq!(export(&import(&docked).unwrap()).unwrap(), docked);
+    }
+
+    #[test]
+    fn native_geometry_replaces_stale_monitor_metadata() {
+        let mut layout = smoke_layout();
+        let window = &mut layout.floating[0];
+        let stale = Monitor {
+            name: Some("removed-display".into()),
+            rect: [90_000.0, 0.0, 1920.0, 1080.0],
+            scale: 1.0,
+            work_area: None,
+        };
+        let current = Monitor {
+            name: Some("current-display".into()),
+            rect: [0.0, 0.0, 1280.0, 720.0],
+            scale: 1.5,
+            work_area: None,
+        };
+        window.monitor = Some(stale);
+        window.native = Some([90_080.0, 100.0, 480.0, 360.0]);
+        let root = window.root.clone();
+        let parent = egui::Rect::from_min_size(
+            egui::pos2(10.0, 20.0),
+            egui::vec2(1000.0, 680.0),
+        );
+        record_native_geometry(
+            window,
+            [100.0, 120.0, 480.0, 360.0],
+            Some(parent),
+            std::slice::from_ref(&current),
+        );
+        assert_eq!(window.monitor, Some(current));
+        assert_eq!(window.native, Some([100.0, 120.0, 480.0, 360.0]));
+        assert_eq!(&window.rect[..2], &[90.0, 100.0]);
+        assert_eq!(window.root, root);
+        assert_eq!(window.id, 42);
     }
 
     #[test]
