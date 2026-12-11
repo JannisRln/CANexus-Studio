@@ -17,6 +17,10 @@ use canexus_core::{
 use canexus_project::{
     LoadedProject, ProjectInput, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN,
 };
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, StatusKind},
+};
 use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -905,7 +909,12 @@ impl ScriptUi {
         Ok(())
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, project_edit_allowed: bool) {
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        project_edit_allowed: bool,
+        draft_references: Option<&[String]>,
+    ) {
         ui.heading("Script Manager");
         ui.label(
             "Enable selects scripts for explicit execution. Opening a project never runs code.",
@@ -925,50 +934,100 @@ impl ScriptUi {
         }
         let can_edit = project_edit_allowed
             && !self.measurement_active
-            && !self.saving_references
             && !self.rows.iter().any(Row::busy);
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Python source");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_reference)
-                    .char_limit(MAX_RESOURCE_LEN)
-                    .hint_text("scripts/my_test.py"),
-            )
-            .labelled_by(label.id);
-            let expression = self.new_reference.trim();
-            let valid = !expression.is_empty()
-                && expression.len() <= MAX_RESOURCE_LEN
-                && !self.rows.iter().any(|row| row.expression == expression)
-                && self.rows.len() < MAX_RESOURCES_PER_KIND;
-            if ui
-                .add_enabled(can_edit && valid, egui::Button::new("Add reference"))
-                .clicked()
-            {
-                let mut references: Vec<_> =
-                    self.rows.iter().map(|row| row.expression.clone()).collect();
-                references.push(expression.into());
-                self.queue_references(references);
-            }
-            if ui
-                .add_enabled(
-                    can_edit && !self.saving_references && self.selected.is_some(),
-                    egui::Button::new("Remove selected reference"),
+        let committed: Vec<_> = self.rows.iter().map(|row| row.expression.clone()).collect();
+        let mut references = draft_references.map_or_else(|| committed.clone(), <[String]>::to_vec);
+        let mut edited = false;
+        design_system::native_scope(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label("Python source");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_reference)
+                        .char_limit(MAX_RESOURCE_LEN)
+                        .hint_text("scripts/my_test.py"),
+                )
+                .labelled_by(label.id);
+                let expression = self.new_reference.trim();
+                let valid = !expression.is_empty()
+                    && expression.len() <= MAX_RESOURCE_LEN
+                    && !references.iter().any(|reference| reference == expression)
+                    && references.len() < MAX_RESOURCES_PER_KIND;
+                if ds::button(ui, ButtonKind::Primary, "Add reference", can_edit && valid)
+                    .clicked()
+                {
+                    references.push(expression.into());
+                    self.new_reference.clear();
+                    edited = true;
+                }
+                let selected = self.selected
+                    .and_then(|index| self.rows.get(index))
+                    .and_then(|row| references.iter().position(|reference| reference == &row.expression));
+                if ds::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Remove selected reference",
+                    can_edit && selected.is_some(),
                 )
                 .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
                 .clicked()
-            {
-                let references = self
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| Some(*index) != self.selected)
-                    .map(|(_, row)| row.expression.clone())
-                    .collect();
-                self.queue_references(references);
+                {
+                    if let Some(index) = selected {
+                        references.remove(index);
+                        edited = true;
+                    }
+                }
+            });
+            if draft_references.is_some() || edited {
+                ds::status(ui, StatusKind::Warning, "Unsaved script references; execution uses only committed configuration.");
+                ui.horizontal_wrapped(|ui| {
+                    let id = ui.scope_id().with("staged-script-reference");
+                    let mut selected = ui.data_mut(|data| data.get_temp::<String>(id));
+                    if selected.as_ref().is_none_or(|reference| !references.contains(reference)) {
+                        selected = references.first().cloned();
+                    }
+                    let label = selected.clone().unwrap_or_else(|| "No references".into());
+                    ds::combo(ui, id, "Draft reference", &label, |ui| {
+                        for reference in &references {
+                            ui.selectable_value(&mut selected, Some(reference.clone()), reference);
+                        }
+                    });
+                    if ds::button(
+                        ui,
+                        ButtonKind::Secondary,
+                        "Remove draft reference",
+                        can_edit && selected.is_some(),
+                    )
+                    .clicked()
+                    {
+                        if let Some(reference) = selected.take() {
+                            references.retain(|candidate| candidate != &reference);
+                            edited = true;
+                        }
+                    }
+                    if let Some(reference) = selected {
+                        ui.data_mut(|data| data.insert_temp(id, reference));
+                    } else {
+                        ui.data_mut(|data| data.remove::<String>(id));
+                    }
+                    if ds::button(
+                        ui,
+                        ButtonKind::Secondary,
+                        "Discard script reference edits",
+                        can_edit,
+                    )
+                    .clicked()
+                    {
+                        references.clone_from(&committed);
+                        edited = true;
+                    }
+                });
             }
         });
+        if edited {
+            self.queue_references(references);
+        }
         if !can_edit {
-            ui.small("Stop scripts and measurement, and save or discard any pending source edit before changing references.");
+            ui.small("Stop scripts and measurement, and finish project saves before changing source references.");
         }
         if self.rows.is_empty() {
             ui.label("No scripts configured. Add an existing project-relative Python file above.");

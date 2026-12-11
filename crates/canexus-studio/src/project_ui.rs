@@ -384,8 +384,10 @@ impl ProjectUi {
 
     /// Renders a view of the shared manager; closing it never stops scripts.
     pub(crate) fn show_scripts(&self, ui: &mut egui::Ui) {
-        let edit_allowed = !self.workspace_busy() && self.script_draft.is_none();
-        self.scripts.borrow_mut().show(ui, edit_allowed);
+        let edit_allowed = !self.workspace_busy();
+        self.scripts
+            .borrow_mut()
+            .show(ui, edit_allowed, self.script_draft.as_deref());
     }
 
     /// True only while the project resource watcher has not reported a change.
@@ -421,7 +423,19 @@ impl ProjectUi {
     /// Stages a script reference edit without writing the project.
     fn stage_script_references(&mut self) {
         if let Some(references) = self.scripts.get_mut().take_reference_edit() {
-            self.script_draft = Some(references);
+            let committed = self
+                .open
+                .as_ref()
+                .and_then(|project| project.definition.resources.get(&ResourceKind::Scripts))
+                .map_or(&[][..], Vec::as_slice);
+            if references == committed {
+                self.script_draft = None;
+                self.scripts
+                    .get_mut()
+                    .reference_edit_failed("No unsaved script references".into());
+            } else {
+                self.script_draft = Some(references);
+            }
         }
     }
 

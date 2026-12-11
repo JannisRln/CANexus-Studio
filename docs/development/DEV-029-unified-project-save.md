@@ -41,9 +41,10 @@ plugin format or measurement-fragment schema is invented.
 
 - `ProjectUi` replaces its independent workspace, channel and script-save
   workers with one portable-project worker. Configuration edits stage in
-  memory; script reference editing stages one add/remove operation before
-  Save Project or Discard Project Changes. Script execution remains based
-  on committed references and existing authorization/runtime boundaries.
+  memory; the Script Manager supports editing multiple staged references
+  and discarding the script draft independently. Script execution remains
+  gated while references are dirty, with committed authorization/runtime
+  boundaries preserved.
 - The existing checked `CommandId::SaveLayout` is retained internally for
   standalone layout fixtures; File > Save Project, Ctrl+S, toolbar and
   project command palette route to the same project-save operation. There
@@ -92,7 +93,7 @@ Windows/Linux Rustfmt, Clippy, locked builds/tests and native desktop checks.
 - Unified portable Undo/Redo across workspace, channels and scripts (existing
   bounded channel history remains; no runtime/engineering action is undone).
 - Per-widget dirty detail, native title indicator, finer phase progress,
-  multi-edit script staging, modal project-switch intent and independent
+  modal project-switch intent and independent
   root-manifest field merge.
 - Additional Git-worktree, process-interruption/recovery, multi-file injected
   fault, plugin/provider persistence and native theme/density/DPI/accessibility
