@@ -101,15 +101,15 @@ pub(crate) fn show(
                         ui.label("Final totals are retained; rates are zero after Stop.");
                     }
                     ui.label("\u{2014} = unavailable");
-                    statistics_details(ui);
+                    let _ = statistics_details(ui);
                 });
         },
     );
 }
 
 /// Explanatory material is optional; the health strip and all counters remain
-/// outside this disclosure.
-fn statistics_details(ui: &mut egui::Ui) {
+/// outside this disclosure. Returns whether the detail body was rendered.
+fn statistics_details(ui: &mut egui::Ui) -> bool {
     ui.collapsing("Statistics details", |ui| {
         ui.label(
             "Virtual and imported sources have no controller; a load estimate requires known bit rates.",
@@ -119,7 +119,9 @@ fn statistics_details(ui: &mut egui::Ui) {
              (nominal bit stuffing); lost frames are not included.",
         );
         ui.label("TX counts are echoes.");
-    });
+    })
+    .body_returned
+    .is_some()
 }
 
 fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
@@ -239,6 +241,21 @@ fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statistics_methodology_is_collapsed_on_first_render() {
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = context.run_ui(input, |ui| {
+            assert!(!statistics_details(ui));
+        });
+    }
 
     #[test]
     fn layout_switches_at_logical_width_boundary() {
