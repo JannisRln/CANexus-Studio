@@ -50,8 +50,14 @@ pub fn toolbar_icon(
     selected: Option<bool>,
     enabled: bool,
 ) -> egui::Response {
-    let size = ui.spacing().interact_size.y;
-    let icon_scale = ui.spacing().icon_width / 16.0;
+    // The legacy host retains its qualified 24-point minimum. Both Stitch
+    // density profiles already meet it; only their icon size varies.
+    let size = ui.spacing().interact_size.y.max(24.0);
+    let icon_scale = if ui.spacing().interact_size.y >= 24.0 {
+        ui.spacing().icon_width / 16.0
+    } else {
+        1.0
+    };
     let button = match selected {
         Some(selected) => egui::Button::selectable(selected, ""),
         None => egui::Button::new(""),

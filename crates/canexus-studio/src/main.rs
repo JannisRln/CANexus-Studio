@@ -73,10 +73,12 @@ use canexus_core::{
 use canexus_studio::{design_system, toolbar_icons};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
-    docking::{Action, DockArea, DockContent, Layout, Node, Permissions, Placement, Target},
+    docking::{
+        Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions, Placement, Target,
+    },
     layout::{SplitAxis, SplitSize},
 };
-use design_system::configure_theme;
+use design_system::legacy_host::configure_theme;
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
@@ -1364,7 +1366,7 @@ impl Panels<'_> {
                 {
                     controls.clear_filters();
                 }
-                active_filter_actions(ui, controls, mode);
+                active_filter_menu(ui, controls, mode);
                 // Last in the row and only with a DBC (or a saved filter), so
                 // the default cell order, Tab counts and accessible names stay
                 // as they were. The scope keeps later auto-ids stable whether
@@ -2126,62 +2128,27 @@ fn active_filter_columns(
         .collect()
 }
 
-/// Inline disclosure keeps filter actions in the dock panel's accessibility
-/// tree, including when the editor is hosted in a scrolling side pane.
-fn active_filter_actions(
-    ui: &mut egui::Ui,
-    controls: &mut ModeControls,
-    mode: TraceMode,
-) -> egui::Response {
+fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
     let active = active_filter_columns(controls, mode);
     let signal = controls.signal_filter_active();
-    let anchor = ui.button(format!(
-        "Active filters: {}",
-        active.len() + usize::from(signal)
-    ));
-    let open_id = anchor
-        .id
-        .with(("active-filter-actions", mode == TraceMode::Fixed));
-    let mut open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
-    if anchor.clicked() {
-        open = !open;
-    }
-    if open
-        && !egui::Popup::is_any_open(ui.ctx())
-        && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        open = false;
-        anchor.request_focus();
-    }
-    // Reserve a stable scope for the optional action widgets, so subsequent
-    // filter fields do not change identity when the disclosure opens.
-    let cleared = ui
-        .scope(|ui| {
-            if !open {
-                return false;
-            }
+    ui.menu_button(
+        format!("Active filters: {}", active.len() + usize::from(signal)),
+        |ui| {
             if active.is_empty() && !signal {
                 ui.label("No active view filters");
             }
             if signal && ui.button("Clear Signal filter").clicked() {
                 controls.signal.clear();
-                return true;
+                ui.close();
             }
             for &&(column, label, _) in &active {
                 if ui.button(format!("Clear {label} filter")).clicked() {
                     controls.clear_column_filter(column);
-                    return true;
+                    ui.close();
                 }
             }
-            false
-        })
-        .inner;
-    if cleared {
-        open = false;
-        anchor.request_focus();
-    }
-    ui.data_mut(|data| data.insert_temp(open_id, open));
-    anchor
+        },
+    );
 }
 
 fn column_filter_menu(
@@ -4914,11 +4881,6 @@ impl eframe::App for App {
                             ui.close();
                         }
                     }
-                    ui.separator();
-                    ui.label("Density");
-                    if design_system::density_choices(ui) {
-                        ui.close();
-                    }
                 },
             );
             ui.ctx().set_theme(theme);
@@ -4987,11 +4949,7 @@ impl eframe::App for App {
             };
             match state {
                 "Capturing" => {
-                    design_system::components::status(
-                        ui,
-                        design_system::components::StatusKind::Success,
-                        state,
-                    );
+                    ui.colored_label(design_system::legacy_host::success_color(ui.visuals()), state);
                 }
                 "Stopping" => {
                     ui.colored_label(ui.visuals().warn_fg_color, state);
@@ -5092,7 +5050,7 @@ impl eframe::App for App {
             ui.label(error);
         }
         ui.separator();
-        let style = design_system::dock_style(ui);
+        let style = DockStyle::from_ui(ui);
         // Only a running, not yet stopping capture can transmit.
         let tx = self
             .capture
@@ -5326,7 +5284,7 @@ impl eframe::App for App {
                             ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
                             Vec::new()
                         } else {
-                            let style = design_system::dock_style(ui);
+                            let style = DockStyle::from_ui(ui);
                             DockArea::new(area)
                                 .native_windows(false)
                                 .show_content(ui, &window.layout, &style, &mut panels)
@@ -7116,68 +7074,6 @@ mod tests {
                 assert_eq!(visuals.dark_mode, theme == egui::Theme::Dark);
             });
         }
-    }
-
-    #[test]
-    fn active_filter_actions_open_inline_without_changing_filters() {
-        let context = egui::Context::default();
-        configure_theme(&context);
-        let mut controls = ModeControls::default();
-        controls.id = "123".to_owned();
-        controls.channel = "1".to_owned();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 400.0));
-        let raw_input = |events| egui::RawInput {
-            screen_rect: Some(screen),
-            events,
-            ..Default::default()
-        };
-        let mut anchor = None;
-        let mode = TraceMode::Fixed;
-        run_ui_frame(&context, raw_input(Vec::new()), |ui| {
-            anchor = Some(active_filter_actions(ui, &mut controls, mode));
-        });
-        let anchor = anchor.expect("active filter button");
-        let open_id = anchor.id.with(("active-filter-actions", true));
-        let pointer = anchor.rect.center();
-        for pressed in [true, false] {
-            run_ui_frame(
-                &context,
-                raw_input(vec![
-                    egui::Event::PointerMoved(pointer),
-                    egui::Event::PointerButton {
-                        pos: pointer,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]),
-                |ui| {
-                    active_filter_actions(ui, &mut controls, mode);
-                },
-            );
-        }
-        assert!(context.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false)));
-        assert!(!egui::Popup::is_any_open(&context));
-        assert_eq!(controls.id, "123");
-        assert_eq!(controls.channel, "1");
-
-        run_ui_frame(
-            &context,
-            raw_input(vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }]),
-            |ui| {
-                active_filter_actions(ui, &mut controls, mode);
-            },
-        );
-        assert!(!context.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false)));
-        assert_eq!(context.memory(|memory| memory.focused()), Some(anchor.id));
-        assert_eq!(controls.id, "123");
-        assert_eq!(controls.channel, "1");
     }
 
     #[test]
