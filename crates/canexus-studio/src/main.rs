@@ -2573,12 +2573,12 @@ const COMMANDS: &[Command] = &[
     Command {
         id: CommandId::SaveLayout,
         label: "Save workspace layout",
-        keywords: "workspace layout save",
+        keywords: "workspace layout save project Ctrl+S",
     },
     Command {
         id: CommandId::RestoreLayout,
         label: "Restore workspace layout",
-        keywords: "workspace layout restore",
+        keywords: "workspace layout restore discard project changes",
     },
     Command {
         id: CommandId::ResetPanels,
@@ -3483,7 +3483,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        use design_system::components::{self as ds, ButtonKind, StatusKind};
+        use design_system::components::{self as ds, ButtonKind};
         let action = ds::dialog(
             ctx,
             egui::Id::unique("project-layout-close-guard"),
@@ -3492,7 +3492,7 @@ impl App {
                 design_system::native_scope(ui, |ui| {
                     ui.label("Save the project before closing, or explicitly discard unsaved changes. Previously published files are not rolled back.");
                     if let Some(message) = self.project.workspace_message() {
-                        ds::status(ui, StatusKind::Info, message);
+                        ds::status(ui, self.project.workspace_message_kind(), message);
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ds::button(
@@ -3589,7 +3589,7 @@ impl App {
             ui.label(message);
         }
         if let Some(message) = self.project.workspace_message() {
-            ui.label(message);
+            design_system::components::status(ui, self.project.workspace_message_kind(), message);
         }
     }
 
@@ -4191,10 +4191,19 @@ impl App {
                     .show(ui, |ui| {
                         for (index, item) in entries.iter().enumerate() {
                             let reason = self.command_availability(item.id);
-                            let text = if let Some(reason) = reason {
-                                format!("{} — unavailable: {reason}", item.label)
+                            let label = if self.project.open_project().is_some() {
+                                match item.id {
+                                    CommandId::SaveLayout => "Save Project",
+                                    CommandId::RestoreLayout => "Discard Project Changes",
+                                    _ => item.label,
+                                }
                             } else {
-                                item.label.to_owned()
+                                item.label
+                            };
+                            let text = if let Some(reason) = reason {
+                                format!("{label} — unavailable: {reason}")
+                            } else {
+                                label.to_owned()
                             };
                             let response = ui
                                 .add_enabled(
