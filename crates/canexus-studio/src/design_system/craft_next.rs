@@ -18,10 +18,8 @@ use craft_ui_next::{
 use eframe::egui;
 use serde_json::{json, Map, Value};
 
-use super::{
-    chrome_metrics, theme_tokens, Density, Radius, Spacing, ThemeTokens, TypographyRole,
-};
 use super::components::ButtonKind;
+use super::{chrome_metrics, theme_tokens, Density, Radius, Spacing, ThemeTokens, TypographyRole};
 
 /// The actual upstream component families for new Craft-hosted UI.
 pub use craft_ui_next::{
@@ -225,7 +223,10 @@ pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -
         ButtonKind::Destructive => Variant::DANGER,
         ButtonKind::Quiet => Variant::GHOST,
     };
-    Button::new(label).variant(variant).enabled(enabled).show(ui)
+    Button::new(label)
+        .variant(variant)
+        .enabled(enabled)
+        .show(ui)
 }
 
 #[cfg(test)]
@@ -240,10 +241,7 @@ mod tests {
             for density in [Density::Compact, Density::Comfortable] {
                 let m = density.metrics();
                 let resolved = resolved_tokens(theme, density);
-                assert_eq!(
-                    resolved.color.surface.panel,
-                    Rgba(t.surface.to_array())
-                );
+                assert_eq!(resolved.color.surface.panel, Rgba(t.surface.to_array()));
                 assert_eq!(
                     resolved.color.surface.sunken,
                     Rgba(t.surface_container_lowest.to_array())
