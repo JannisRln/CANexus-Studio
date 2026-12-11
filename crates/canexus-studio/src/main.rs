@@ -2430,6 +2430,8 @@ struct App {
     layout: Layout<Panel>,
     #[cfg(feature = "craft-next")]
     next_dock: Option<craft_next_host::Host>,
+    #[cfg(feature = "craft-next")]
+    next_dock_smoke: Option<Instant>,
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
@@ -2886,6 +2888,8 @@ impl App {
             },
             #[cfg(feature = "craft-next")]
             next_dock: None,
+            #[cfg(feature = "craft-next")]
+            next_dock_smoke: None,
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
@@ -5250,9 +5254,15 @@ impl eframe::App for App {
             }
             {
                 #[cfg(feature = "craft-next")]
-                if project_page.is_some() && docked_only.is_none() {
+                if docked_only.is_none() {
                     if let Some(host) = &mut self.next_dock {
-                        match host.show(ui, dock_id, rendered_layout, &mut panels, &monitor_update.monitors) {
+                        match host.show(
+                            ui,
+                            dock_id,
+                            rendered_layout,
+                            &mut panels,
+                            &monitor_update.monitors,
+                        ) {
                             Ok(drawn) => {
                                 next_layout = drawn.replacement;
                                 if let Some(error) = drawn.error {
@@ -5539,6 +5549,15 @@ impl eframe::App for App {
                 self.smoke_stopped = true;
             }
             if self.smoke_stopped && self.capture.is_none() {
+                #[cfg(feature = "craft-next")]
+                if let Some(started) = self.next_dock_smoke {
+                    if !self.next_dock.as_ref().is_some_and(craft_next_host::Host::native_split_rendered) {
+                        assert!(started.elapsed() < Duration::from_secs(15), "Native mixed-split workspace did not render");
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        return;
+                    }
+                    println!("Rendered three visible widget bodies in a native mixed-split workspace.");
+                }
                 assert!(snapshot
                     .rows
                     .iter()
@@ -5705,8 +5724,12 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     #[cfg(feature = "craft-next")]
-    let next_docking = args.iter().any(|arg| arg == "--craft-next-docking");
+    let next_dock_smoke = args.iter().any(|arg| arg == "--craft-next-window-smoke");
+    #[cfg(feature = "craft-next")]
+    let next_docking = next_dock_smoke || args.iter().any(|arg| arg == "--craft-next-docking");
     let smoke = args.iter().any(|arg| arg == "--smoke");
+    #[cfg(feature = "craft-next")]
+    let smoke = smoke || next_dock_smoke;
     let preview_light = args.iter().any(|arg| arg == "--preview-light");
     // Explicit standalone fixtures keep the native rendering qualification
     // independent of project configuration. Normal launches are project-first.
@@ -5752,6 +5775,10 @@ fn main() -> eframe::Result {
                 let mut app = app;
                 if next_docking {
                     app.next_dock = Some(craft_next_host::Host::install(&creation.egui_ctx)?);
+                    if next_dock_smoke {
+                        app.layout = craft_next_host::smoke_layout();
+                        app.next_dock_smoke = Some(Instant::now());
+                    }
                 }
                 app
             };

@@ -15,7 +15,8 @@ use craft_behavior::{
 use craft_host::target::ShellInfo;
 use craft_ui::{
     docking::{
-        DockContent, Floating as LegacyFloating, Layout as LegacyLayout, Monitor, Node as LegacyNode,
+        DockContent, Floating as LegacyFloating, Layout as LegacyLayout, Monitor,
+        Node as LegacyNode,
     },
     layout::{SplitAxis, SplitSize as LegacySize},
 };
@@ -64,11 +65,14 @@ impl PanelSpecs<Panel> for Specs {
     }
 }
 
-struct Bodies<'a, C>(&'a mut C);
+struct Bodies<'a, C>(&'a mut C, HashSet<Panel>);
 
 impl<C: DockContent<Panel>> DockPanels<Panel> for Bodies<'_, C> {
     fn body(&mut self, panel: &Panel, ui: &mut egui::Ui, _: &mut BodyCx<'_>) {
         self.0.body(ui, panel);
+        if ui.is_rect_visible(ui.min_rect()) {
+            self.1.insert(*panel);
+        }
     }
 }
 
@@ -81,6 +85,7 @@ struct Cached {
 pub(crate) struct Drawn {
     pub(crate) replacement: Option<LegacyLayout<Panel>>,
     pub(crate) error: Option<String>,
+    visible: usize,
 }
 
 #[derive(Default)]
@@ -88,6 +93,7 @@ pub(crate) struct Host {
     cache: HashMap<egui::Id, Cached>,
     seen: HashSet<egui::Id>,
     next_window: u64,
+    native_split_rendered: bool,
 }
 
 impl Host {
@@ -101,6 +107,10 @@ impl Host {
         self.cache.retain(|id, _| self.seen.contains(id));
         self.seen.clear();
         embed::before_ui(ctx, frame);
+    }
+
+    pub(crate) fn native_split_rendered(&self) -> bool {
+        self.native_split_rendered
     }
 
     /// Each floating group is a real workspace root, not a Craft floating column.
@@ -124,7 +134,9 @@ impl Host {
         for window in &layout.floating {
             import(&window_layout(window))?;
             if window.minimized {
-                return Err("Next Craft preview does not yet support saved minimized windows".into());
+                return Err(
+                    "Next Craft preview does not yet support saved minimized windows".into(),
+                );
             }
         }
         let floor = layout
@@ -136,6 +148,7 @@ impl Host {
         self.next_window = self.next_window.max(floor.saturating_add(1));
         let mut candidate = layout.clone();
         let drawn = self.show_area(ui, id, &root, content)?;
+        let visible = drawn.visible;
         let mut error = drawn.error;
         let mut additions = Vec::new();
         if let Some(replacement) = drawn.replacement {
@@ -167,37 +180,60 @@ impl Host {
                 }
             }
             let local = window_layout(window);
-            let result = context.show_viewport_immediate(viewport, builder, |ui, class| {
+            let result = context.try_show_viewport_immediate(viewport, builder, |ui, class| {
                 let close = ui.input(|input| input.viewport().close_requested());
                 if close {
                     // The page owns this tree. Closing a window docks its tree;
                     // it must never destroy the widget instances.
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
                 let dock = close || ui.button("Dock workspace").clicked();
                 if dock {
-                    return (true, Ok(Drawn { replacement: None, error: None }), None);
+                    return (
+                        true,
+                        Ok(Drawn {
+                            replacement: None,
+                            error: None,
+                            visible: 0,
+                        }),
+                        None,
+                    );
                 }
                 let drawn = self.show_area(ui, area, &local, content);
+                if class != egui::ViewportClass::EmbeddedWindow
+                    && drawn.as_ref().is_ok_and(|drawn| drawn.visible >= 3 && drawn.error.is_none())
+                    && has_axis(&window.root, SplitAxis::Horizontal)
+                    && has_axis(&window.root, SplitAxis::Vertical)
+                {
+                    self.native_split_rendered = true;
+                }
                 let geometry = if class == egui::ViewportClass::EmbeddedWindow {
                     None
                 } else {
                     ui.input(|input| {
                         let info = input.viewport();
-                        info.inner_rect.zip(info.outer_rect).and_then(|(inner, outer)| {
-                            if !inner.is_finite() || !outer.is_finite()
-                                || !(64.0..=16_384.0).contains(&inner.width())
-                                || !(64.0..=16_384.0).contains(&inner.height())
-                            {
-                                return None;
-                            }
-                            Some([outer.left(), outer.top(), inner.width(), inner.height()])
-                        })
+                        info.inner_rect
+                            .zip(info.outer_rect)
+                            .and_then(|(inner, outer)| {
+                                if !inner.is_finite()
+                                    || !outer.is_finite()
+                                    || !(64.0..=16_384.0).contains(&inner.width())
+                                    || !(64.0..=16_384.0).contains(&inner.height())
+                                {
+                                    return None;
+                                }
+                                Some([outer.left(), outer.top(), inner.width(), inner.height()])
+                            })
                     })
                 };
                 (false, drawn, geometry)
             });
-            let (dock, drawn, geometry) = result;
+            let Some((dock, drawn, geometry)) = result else {
+                error = Some("Unable to create native workspace window; the layout is retained".into());
+                windows.push(window.clone());
+                continue;
+            };
             if dock {
                 redock.push(window.clone());
                 continue;
@@ -261,11 +297,13 @@ impl Host {
             return Ok(Drawn {
                 replacement: None,
                 error: Some(format!("Workspace transaction refused: {problem}")),
+                visible,
             });
         }
         Ok(Drawn {
             replacement: (candidate != *layout).then_some(candidate),
             error,
+            visible,
         })
     }
 
@@ -304,7 +342,7 @@ impl Host {
             .new_dock_zones(false)
             .close_menu_items(false)
             .close_button(false);
-        let mut bodies = Bodies(content);
+        let mut bodies = Bodies(content, HashSet::new());
         let output = ui
             .push_id(id, |ui| {
                 DockArea::new(
@@ -317,10 +355,12 @@ impl Host {
                 .show(ui)
             })
             .inner;
+        let visible = bodies.1.len();
         if output.error.is_some() {
             return Ok(Drawn {
                 replacement: None,
                 error: Some("Next Craft rejected the dock geometry".into()),
+                visible,
             });
         }
         let mut actions = output.actions;
@@ -329,6 +369,7 @@ impl Host {
             return Ok(Drawn {
                 replacement: None,
                 error: None,
+                visible,
             });
         }
         let mut candidate = (*cache.workspace).clone();
@@ -343,11 +384,13 @@ impl Host {
                 Ok(Drawn {
                     replacement: Some(replacement),
                     error: None,
+                    visible,
                 })
             }
             Err(error) => Ok(Drawn {
                 replacement: None,
                 error: Some(format!("Next Craft layout edit refused: {error}")),
+                visible,
             }),
         }
     }
@@ -356,7 +399,11 @@ impl Host {
 pub(crate) fn before_input(ctx: &egui::Context) {
     let preference = ctx.options(|options| options.theme_preference);
     embed::before_input(ctx, |_| {
-        FrameInput::new(root_appearance(RootEnv::new(), preference, Density::default()))
+        FrameInput::new(root_appearance(
+            RootEnv::new(),
+            preference,
+            Density::default(),
+        ))
     });
 }
 
@@ -371,6 +418,38 @@ pub(crate) fn close_guard(ctx: &egui::Context, allow: bool) -> bool {
         }
     });
     pending
+}
+
+fn has_axis(node: &LegacyNode<Panel>, wanted: SplitAxis) -> bool {
+    match node {
+        LegacyNode::Split { axis, first, second, .. } => {
+            *axis == wanted || has_axis(first, wanted) || has_axis(second, wanted)
+        }
+        _ => false,
+    }
+}
+
+/// Synthetic mixed-split window for native CI; no project writes or physical hardware.
+pub(crate) fn smoke_layout() -> LegacyLayout<Panel> {
+    let tabs = |panel| LegacyNode::Tabs {
+        panels: vec![panel],
+        active: 0,
+    };
+    let detached = LegacyNode::Split {
+        axis: SplitAxis::Horizontal,
+        size: LegacySize::Ratio(0.6),
+        first: Box::new(tabs(Panel::Plot)),
+        second: Box::new(LegacyNode::Split {
+            axis: SplitAxis::Vertical,
+            size: LegacySize::Ratio(0.5),
+            first: Box::new(tabs(Panel::Inspector)),
+            second: Box::new(tabs(Panel::Signals)),
+        }),
+    };
+    LegacyLayout {
+        root: Some(tabs(Panel::Trace)),
+        floating: vec![LegacyFloating::new(detached, [20.0, 30.0, 900.0, 650.0]).with_id(42)],
+    }
 }
 
 fn window_layout(window: &LegacyFloating<Panel>) -> LegacyLayout<Panel> {
@@ -566,6 +645,29 @@ mod tests {
         assert!(docked.validate().is_ok());
         assert_eq!(docked.panels().len(), 5);
         assert_eq!(export(&import(&docked).unwrap()).unwrap(), docked);
+    }
+
+    #[test]
+    fn resize_nested_split_in_independent_workspace() {
+        let layout = smoke_layout();
+        let local = window_layout(&layout.floating[0]);
+        let mut workspace = import(&local).unwrap();
+        workspace
+            .apply(
+                Action::resize_split(vec![true], SplitSize::Ratio(0.7)),
+                false,
+                permissions,
+            )
+            .unwrap();
+        let updated = export(&workspace).unwrap();
+        assert_ne!(updated, local);
+        let root = updated.root.as_ref().unwrap();
+        assert!(has_axis(root, SplitAxis::Horizontal));
+        assert!(has_axis(root, SplitAxis::Vertical));
+        assert_eq!(updated.panels().len(), 3);
+        assert!(updated.contains(&Panel::Plot));
+        assert!(updated.contains(&Panel::Inspector));
+        assert!(updated.contains(&Panel::Signals));
     }
 
     #[test]

@@ -96,6 +96,15 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 10
         run: cargo run --locked -p canexus-studio --features craft-next --example craft_next_dock_proof -- --smoke
+      - name: Native mixed-split workspace smoke on Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p canexus-studio --features craft-next --bin canexus-studio
+          xvfb-run -a env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET LIBGL_ALWAYS_SOFTWARE=1 timeout 30 target/debug/canexus-studio --craft-next-window-smoke
+      - name: Native mixed-split workspace smoke on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: cargo run --locked -p canexus-studio --features craft-next --bin canexus-studio -- --craft-next-window-smoke
       - name: Build the Linux release
         if: runner.os == 'Linux'
         run: cargo build --locked -p canexus-studio --release --bins --examples
