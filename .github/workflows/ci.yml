@@ -76,8 +76,9 @@ jobs:
       - name: Test and lint the next Craft docking adapter
         if: steps.workspace.outputs.present == 'true'
         run: |
-          cargo clippy --locked -p canexus-studio --features craft-next --example craft_next_dock_proof -- -D warnings
+          cargo clippy --locked -p canexus-studio --features craft-next --all-targets -- -D warnings
           cargo test --locked -p canexus-studio --features craft-next --example craft_next_dock_proof
+          cargo test --locked -p canexus-studio --features craft-next craft_next_host::tests::
       - name: Build
         if: steps.workspace.outputs.present == 'true'
         run: cargo build --locked --workspace --all-targets

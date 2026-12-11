@@ -17,6 +17,8 @@ mod extra_trace;
 mod hardware_source;
 mod import;
 mod inspector_diff;
+#[cfg(feature = "craft-next")]
+mod craft_next_host;
 mod native_monitors;
 mod native_renderer;
 mod offline_source;
@@ -2427,6 +2429,8 @@ struct PendingPlotJump {
 
 struct App {
     layout: Layout<Panel>,
+    #[cfg(feature = "craft-next")]
+    next_dock: Option<craft_next_host::Host>,
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
@@ -2881,6 +2885,8 @@ impl App {
             } else {
                 layout
             },
+            #[cfg(feature = "craft-next")]
+            next_dock: None,
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
@@ -4566,12 +4572,38 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(feature = "craft-next")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        if self.next_dock.is_some() {
+            craft_next_host::before_input(ctx);
+        }
+    }
+
+    #[cfg(feature = "craft-next")]
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.next_dock.is_some() {
+            let allow_close = self.project.open_project().is_none()
+                || self.workspace_allow_close
+                || (!self.project_workspace_dirty()
+                    && !self.project.workspace_busy()
+                    && !self.project.navigation_busy());
+            if craft_next_host::close_guard(ctx, allow_close) {
+                self.workspace_exit_pending = true;
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         // eframe's default clear is translucent black, including in Light mode.
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(feature = "craft-next")]
+        if let Some(host) = &mut self.next_dock {
+            host.begin_pass(ui.ctx(), frame);
+        }
         if !self.about_open && (!self.project_first || self.project.open_project().is_some()) {
             self.command_palette(ui.ctx());
         }
@@ -5197,7 +5229,9 @@ impl eframe::App for App {
                 }
             };
         }
-        let actions = {
+        #[cfg(feature = "craft-next")]
+        let mut next_layout = None;
+        let actions = (|| {
             let mut panels = make_panels!(
                 self.project_pages
                     .as_mut()
@@ -5212,6 +5246,21 @@ impl eframe::App for App {
                 ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
                 Vec::new()
             } else {
+                #[cfg(feature = "craft-next")]
+                if project_page.is_some() && docked_only.is_none() {
+                    if let Some(host) = &mut self.next_dock {
+                        match host.show(ui, dock_id, rendered_layout, &mut panels) {
+                            Ok(drawn) => {
+                                next_layout = drawn.replacement;
+                                if let Some(error) = drawn.error {
+                                    self.layout_message = Some(error);
+                                }
+                                return Vec::new();
+                            }
+                            Err(error) => self.layout_message = Some(error),
+                        }
+                    }
+                }
                 // Project widgets stay inside their Page. Standalone docking
                 // retains Craft's platform default, including Wayland fallback.
                 let area = DockArea::new(dock_id).monitors(monitor_update.monitors.clone());
@@ -5223,7 +5272,7 @@ impl eframe::App for App {
                 area.show_content(ui, rendered_layout, &style, &mut panels)
                     .actions
             }
-        };
+        })();
         let mut detached_commands = Vec::new();
         let mut detached_changed = false;
         let mut geometries = Vec::new();
@@ -5253,6 +5302,8 @@ impl eframe::App for App {
                         builder = builder.with_position([position[0] as f32, position[1] as f32]);
                     }
                 }
+                #[cfg(feature = "craft-next")]
+                let mut next_detached_layout = None;
                 let (command, chrome, actions, geometry) = context.show_viewport_immediate(
                     viewport,
                     builder,
@@ -5281,16 +5332,31 @@ impl eframe::App for App {
                             &mut window.inspector_source,
                             &mut window.canopen
                         );
-                        let actions = if let Some(panel) = maximized {
+                        let actions = (|| {
+                            if let Some(panel) = maximized {
                             ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
                             Vec::new()
-                        } else {
-                            let style = DockStyle::from_ui(ui);
-                            DockArea::new(area)
-                                .native_windows(false)
-                                .show_content(ui, &window.layout, &style, &mut panels)
-                                .actions
-                        };
+                            } else {
+                                #[cfg(feature = "craft-next")]
+                                if let Some(host) = &mut self.next_dock {
+                                    match host.show(ui, area, &window.layout, &mut panels) {
+                                        Ok(drawn) => {
+                                            next_detached_layout = drawn.replacement;
+                                            if let Some(error) = drawn.error {
+                                                self.layout_message = Some(error);
+                                            }
+                                            return Vec::new();
+                                        }
+                                        Err(error) => self.layout_message = Some(error),
+                                    }
+                                }
+                                let style = DockStyle::from_ui(ui);
+                                DockArea::new(area)
+                                    .native_windows(false)
+                                    .show_content(ui, &window.layout, &style, &mut panels)
+                                    .actions
+                            }
+                        })();
                         let geometry = if class == egui::ViewportClass::EmbeddedWindow {
                             None
                         } else {
@@ -5336,6 +5402,11 @@ impl eframe::App for App {
                         ));
                     }
                 }
+                #[cfg(feature = "craft-next")]
+                if let Some(layout) = next_detached_layout {
+                    window.layout = layout;
+                    detached_changed = true;
+                }
                 detached_changed |= !actions.is_empty();
                 if let Err(error) = window.layout.apply_all(actions, panel_permissions) {
                     self.error = Some(format!("{error:?}"));
@@ -5368,6 +5439,13 @@ impl eframe::App for App {
         // act on an old definition.
         self.send.publish_jobs(tx_after.as_ref());
         let dock_changed = !actions.is_empty();
+        #[cfg(feature = "craft-next")]
+        let dock_changed = if let Some(layout) = next_layout {
+            self.layout = layout;
+            true
+        } else {
+            dock_changed
+        };
         if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
             self.error = Some(format!("{error:?}"));
         } else if dock_changed || detached_changed {
@@ -5622,6 +5700,8 @@ fn main() -> eframe::Result {
         println!("{}", build_identity::json());
         return Ok(());
     }
+    #[cfg(feature = "craft-next")]
+    let next_docking = args.iter().any(|arg| arg == "--craft-next-docking");
     let smoke = args.iter().any(|arg| arg == "--smoke");
     let preview_light = args.iter().any(|arg| arg == "--preview-light");
     // Explicit standalone fixtures keep the native rendering qualification
@@ -5662,11 +5742,16 @@ fn main() -> eframe::Result {
                 });
             }
             let project_first = !smoke && preview_mode.is_none() && !demo_workspace;
-            Ok(Box::new(App::new_with_project_mode(
-                smoke,
-                preview_mode,
-                project_first,
-            )))
+            let app = App::new_with_project_mode(smoke, preview_mode, project_first);
+            #[cfg(feature = "craft-next")]
+            let app = {
+                let mut app = app;
+                if next_docking {
+                    app.next_dock = Some(craft_next_host::Host::install(&creation.egui_ctx)?);
+                }
+                app
+            };
+            Ok(Box::new(app))
         }),
     )
 }

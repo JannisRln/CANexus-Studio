@@ -11,6 +11,10 @@ The prerequisite #378 was merged at `7f1c841c61b5747a6c07b16e27fb194a7a1a83d7`. 
 - `craft_next_dock_proof`: actual next Craft DockArea with host bodies, runtime install and frame hooks. Actions are applied to a candidate copy and committed to an in-memory page only if the portable projection validates. No physical bus, project writes or production renderer changes.
 - Adapter unit tests and opt-in Clippy/locked build plus X11/Windows smoke steps. The lockfile's desktop dependency list references three already resolved packages; no checksums or external versions changed. CI must verify the locked graph.
 
+## Production-host preview
+
+`cargo run --locked -p canexus-studio --features craft-next -- --craft-next-docking` opts into the actual next Craft DockArea for compatible project pages, including detached page windows. The real engineering widget bodies are reused through the old DockContent trait; the existing catalog and project save transaction remain authoritative. Per-area Arc workspaces and tracked labels persist across passes. Incompatible legacy shapes render through the existing dock with an explicit diagnostic; a new action without a lossless legacy projection is refused. Standalone native windows remain legacy. The preview does not qualify the new Craft chrome against Design V2, or change the default production renderer.
+
 ## Outstanding cutover gates
 
 - Current portable schema permits arbitrary floating split trees, while the new Craft window is a single vertical column. Multi-group floats, fixed split sizes, dock-column/accordion nodes, minimized/iconic states need a lossless mapping or an accepted schema decision. The initial adapter explicitly rejects unsupported states rather than flattening or losing widgets.
