@@ -72,7 +72,9 @@ mod tests {
     use canexus_core::{
         can::{CanFrameFlags, CanId},
         event::{ChannelId, EventDirection},
-        time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
         SourceId,
     };
 
@@ -134,7 +136,10 @@ mod tests {
         assert_eq!(first.source(Panel::ComparisonTrace), Panel::Trace);
         assert_eq!(second.source(Panel::Trace), Panel::ComparisonTrace);
         second.select_source(None);
-        assert_eq!(second.source(Panel::ComparisonTrace), Panel::ComparisonTrace);
+        assert_eq!(
+            second.source(Panel::ComparisonTrace),
+            Panel::ComparisonTrace
+        );
         assert!(first.pin.is_some());
         first.select_source(Some(Panel::ComparisonTrace));
         assert!(first.pin.is_none());

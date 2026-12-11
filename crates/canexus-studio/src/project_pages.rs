@@ -415,9 +415,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         | View::Stateless
         | View::Inspector
         | View::MeasurementConfiguration
-        | View::Unavailable(_) => {
-            Ok(String::new())
-        }
+        | View::Unavailable(_) => Ok(String::new()),
     }
 }
 
@@ -1612,10 +1610,12 @@ impl ProjectPages {
                     && page.bindings.iter().any(|binding| {
                         binding.is_inspector()
                             && visible(binding.panel)
-                            && inspectors.get(&binding.panel).map_or(
-                                page.inspector_source,
-                                |state| state.source(page.inspector_source),
-                            ) == panel
+                            && inspectors
+                                .get(&binding.panel)
+                                .map_or(page.inspector_source, |state| {
+                                    state.source(page.inspector_source)
+                                })
+                                == panel
                     }))
         })
     }
@@ -2461,9 +2461,14 @@ mod tests {
         let b = projected_binding(second, &mut slots, &mut used, directory.path(), true).unwrap();
         assert!(a.is_inspector() && b.is_inspector());
         assert_ne!(a.panel(), b.panel());
-        let moved =
-            projected_binding(first, &mut slots, &mut HashSet::new(), directory.path(), true)
-                .unwrap();
+        let moved = projected_binding(
+            first,
+            &mut slots,
+            &mut HashSet::new(),
+            directory.path(),
+            true,
+        )
+        .unwrap();
         assert_eq!(a.panel(), moved.panel());
     }
 

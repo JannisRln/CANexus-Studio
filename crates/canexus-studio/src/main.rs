@@ -887,7 +887,10 @@ impl Panels<'_> {
                 inspector(ui, name, true, Some(event), &view);
             } else {
                 ds::status(ui, StatusKind::Warning, "Pinned frame unavailable");
-                ds::empty_state(ui, "The exact observation is outside this snapshot or session.");
+                ds::empty_state(
+                    ui,
+                    "The exact observation is outside this snapshot or session.",
+                );
             }
             return;
         }
@@ -902,13 +905,8 @@ impl Panels<'_> {
                     state.pin = Some(FramePin::new(source, snapshot, &event));
                 }
             }
-            let clear_selection = inspector(
-                ui,
-                name,
-                trace.selected.is_some(),
-                selected.as_ref(),
-                &view,
-            );
+            let clear_selection =
+                inspector(ui, name, trace.selected.is_some(), selected.as_ref(), &view);
             if clear_selection {
                 trace.selected = None;
             }
@@ -2443,7 +2441,8 @@ fn inspector(
                 &format!("No frame selected. Select a sequence in {trace_name} to inspect it."),
             );
         }
-        return has_selection && ds::button(ui, ButtonKind::Quiet, "Clear selection", true).clicked();
+        return has_selection
+            && ds::button(ui, ButtonKind::Quiet, "Clear selection", true).clicked();
     };
     let id = match view.base {
         NumberBase::Hex => format!("0x{:X}", event.value.id().raw()),
@@ -2495,24 +2494,29 @@ fn inspector(
         ui.monospace(view.data_cell(line));
     }
     trace_signals::inspector_section(ui, event, view.dbc);
-    ds::tree_branch(ui, "advanced-frame-properties", "Advanced properties", |ui| {
-        ds::property_grid(ui, "frame-flags", |ui| {
-            let flags = event.value.flags();
-            for (label, value) in [
-                ("Remote", flags.remote),
-                ("Bit rate switch", flags.bit_rate_switch),
-                ("Error state", flags.error_state_indicator),
-            ] {
-                ui.label(label);
-                ui.label(if value { "Yes" } else { "No" });
-                ui.end_row();
+    ds::tree_branch(
+        ui,
+        "advanced-frame-properties",
+        "Advanced properties",
+        |ui| {
+            ds::property_grid(ui, "frame-flags", |ui| {
+                let flags = event.value.flags();
+                for (label, value) in [
+                    ("Remote", flags.remote),
+                    ("Bit rate switch", flags.bit_rate_switch),
+                    ("Error state", flags.error_state_indicator),
+                ] {
+                    ui.label(label);
+                    ui.label(if value { "Yes" } else { "No" });
+                    ui.end_row();
+                }
+            });
+            ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
+            if let Some(note) = tx_timestamp_note(event) {
+                ds::status(ui, StatusKind::Info, &note);
             }
-        });
-        ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
-        if let Some(note) = tx_timestamp_note(event) {
-            ds::status(ui, StatusKind::Info, &note);
-        }
-    });
+        },
+    );
     false
 }
 
@@ -4869,10 +4873,13 @@ impl eframe::App for App {
                         pages.bindings.iter().any(|binding| {
                             binding.is_inspector()
                                 && visible(binding.panel())
-                                && self.inspector_states.get(&binding.panel()).map_or(
-                                    self.inspector_source,
-                                    |state| state.source(self.inspector_source),
-                                ) == *panel
+                                && self
+                                    .inspector_states
+                                    .get(&binding.panel())
+                                    .map_or(self.inspector_source, |state| {
+                                        state.source(self.inspector_source)
+                                    })
+                                    == *panel
                         })
                     })))
                 || pages.is_some_and(|pages| {

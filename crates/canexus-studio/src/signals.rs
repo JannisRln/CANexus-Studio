@@ -1310,7 +1310,11 @@ impl SignalWorkspace {
         let payload = design_system::native_scope(ui, |ui| {
             let (zone, payload) = ds::drop_zone::<DragPayload, _>(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ds::status(ui, StatusKind::Neutral, "Drop selected Explorer signals here");
+                ds::status(
+                    ui,
+                    StatusKind::Neutral,
+                    "Drop selected Explorer signals here",
+                );
             });
             if let Some(hovered) = zone.response.dnd_hover_payload::<DragPayload>() {
                 let result = match hovered.as_ref() {
