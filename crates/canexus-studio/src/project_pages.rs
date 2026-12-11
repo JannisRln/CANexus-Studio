@@ -1323,19 +1323,15 @@ fn page_menu(
         ui.close();
     }
     ui.separator();
-    ui.add_enabled_ui(model.pages().len() > 1, |ui| {
-        ds::menu(ui, "Delete page", |ui| {
-            ui.label(format!("Remove {} and its widgets?", page.name));
-            if ds::button(ui, ButtonKind::Destructive, "Confirm delete", true).clicked() {
-                action = Some(PageAction::Workspace(WorkspaceCommand::RemovePage {
-                    page: page.id.clone(),
-                    discard_widgets: true,
-                }));
-                ui.close();
-            }
-        })
-        .response
-        .on_disabled_hover_text("The last page cannot be removed by the current save service");
+    ds::menu(ui, "Delete page", |ui| {
+        ui.label(format!("Remove {} and its widgets?", page.name));
+        if ds::button(ui, ButtonKind::Destructive, "Confirm delete", true).clicked() {
+            action = Some(PageAction::Workspace(WorkspaceCommand::RemovePage {
+                page: page.id.clone(),
+                discard_widgets: true,
+            }));
+            ui.close();
+        }
     });
     if action.is_some() {
         ui.ctx()
@@ -1712,6 +1708,27 @@ impl ProjectPages {
         &mut self,
         command: WorkspaceCommand,
     ) -> Result<(Layout<Panel>, Views), String> {
+        // The portable absence of pages is represented by None; keep the
+        // synthetic empty host model private and never persist its sentinel ID.
+        if !self.unconfigured && self.model.pages().len() == 1 {
+            if let WorkspaceCommand::RemovePage {
+                page,
+                discard_widgets,
+            } = &command
+            {
+                let last = &self.model.pages()[0];
+                if &last.id == page {
+                    if !discard_widgets && !last.widgets.is_empty() {
+                        return Err("Nonempty page requires explicit removal confirmation".into());
+                    }
+                    return self.install_model(
+                        unconfigured_workspace()?,
+                        WindowPlacement::default(),
+                        true,
+                    );
+                }
+            }
+        }
         let mut windows = self.windows.clone();
         if let WorkspaceCommand::RenamePageFile { page, new_id } = &command {
             windows.rename_page(page, new_id);
@@ -2729,6 +2746,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(views.extras.len(), 1);
+        assert!(layout.root.is_some());
+        let saved = pages.model().clone();
+        assert!(pages.apply(WorkspaceCommand::RemovePage {
+            page: "workspace".into(),
+            discard_widgets: false,
+        }).is_err());
+        let (layout, views) = pages.apply(WorkspaceCommand::RemovePage {
+            page: "workspace".into(),
+            discard_widgets: true,
+        }).unwrap();
+        assert!(!pages.has_pages());
+        assert!(pages.dirty(Some(&saved)));
+        assert!(!pages.dirty(None));
+        assert!(layout.root.is_none());
+        assert!(views.extras.is_empty());
+        let (layout, _) = pages.restore_saved(Some(saved)).unwrap();
+        assert!(pages.has_pages());
         assert!(layout.root.is_some());
         let (layout, _) = pages.restore_saved(None).unwrap();
         assert!(!pages.has_pages());
