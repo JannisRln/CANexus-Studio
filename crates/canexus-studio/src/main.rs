@@ -75,7 +75,7 @@ use canexus_core::{
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{
-        Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions, Placement, Target,
+        Action, DockArea, DockContent, Layout, Node, Permissions, Placement, Target,
     },
     layout::{SplitAxis, SplitSize},
 };
@@ -5056,7 +5056,7 @@ impl eframe::App for App {
             ui.label(error);
         }
         ui.separator();
-        let style = DockStyle::from_ui(ui);
+        let style = design_system::dock_style(ui);
         // Only a running, not yet stopping capture can transmit.
         let tx = self
             .capture
@@ -5290,7 +5290,7 @@ impl eframe::App for App {
                             ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
                             Vec::new()
                         } else {
-                            let style = DockStyle::from_ui(ui);
+                            let style = design_system::dock_style(ui);
                             DockArea::new(area)
                                 .native_windows(false)
                                 .show_content(ui, &window.layout, &style, &mut panels)

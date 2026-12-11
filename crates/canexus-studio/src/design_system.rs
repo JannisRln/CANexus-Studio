@@ -284,19 +284,31 @@ pub(crate) fn configure_density(ctx: &egui::Context, density: Density) {
     }
 }
 
-/// Shared native density selector for production and the component showcase.
-pub(crate) fn density_choices(ui: &mut egui::Ui) -> bool {
-    let height = ui
-        .ctx()
-        .style_of(egui::Theme::Light)
-        .spacing
-        .interact_size
-        .y;
-    let previous = if height == Density::Comfortable.metrics().control {
+/// Returns the density configured on the shared theme styles.
+pub(crate) fn current_density(ctx: &egui::Context) -> Density {
+    let height = ctx.style_of(egui::Theme::Light).spacing.interact_size.y;
+    if height == Density::Comfortable.metrics().control {
         Density::Comfortable
     } else {
         Density::Compact
-    };
+    }
+}
+
+/// Maps shared visual roles and density onto the existing Craft docking chrome.
+pub(crate) fn dock_style(ui: &egui::Ui) -> craft_ui::docking::DockStyle {
+    let profile = current_density(ui.ctx()).metrics();
+    let mut style = craft_ui::docking::DockStyle::from_ui(ui);
+    style.tab_height = profile.widget_title;
+    style.title_height = profile.widget_title;
+    style.icon_size = profile.icon;
+    style.tab_background = ui.visuals().faint_bg_color;
+    style.active_background = ui.visuals().selection.bg_fill;
+    style
+}
+
+/// Shared native density selector for production and the component showcase.
+pub(crate) fn density_choices(ui: &mut egui::Ui) -> bool {
+    let previous = current_density(ui.ctx());
     let mut density = previous;
     ui.selectable_value(&mut density, Density::Compact, "Compact");
     ui.selectable_value(&mut density, Density::Comfortable, "Comfortable");

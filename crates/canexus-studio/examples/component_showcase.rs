@@ -11,7 +11,59 @@ mod native_renderer;
 
 use std::{cell::Cell, rc::Rc};
 
+use craft_ui::docking::{DockArea, DockContent, Layout, Node};
 use eframe::egui;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SamplePanel {
+    Trace,
+    Plugin,
+}
+
+struct SamplePanels;
+
+impl DockContent<SamplePanel> for SamplePanels {
+    fn body(&mut self, ui: &mut egui::Ui, panel: &SamplePanel) {
+        match panel {
+            SamplePanel::Trace => {
+                let metrics = design_system::current_density(ui.ctx()).metrics();
+                egui::Grid::new("dock-sample-trace")
+                    .min_row_height(metrics.table_row)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("CAN ID");
+                        ui.strong("Payload");
+                        ui.end_row();
+                        ui.monospace("0x18FEF100");
+                        ui.monospace("04 8A FF 00 12 3C 00 01");
+                        ui.end_row();
+                    });
+            }
+            SamplePanel::Plugin => {
+                ui.label("Synthetic plugin widget content");
+                ui.weak("No plugin is loaded or executed by this fixture.");
+            }
+        }
+    }
+
+    fn logical_label(&self, panel: &SamplePanel) -> String {
+        match panel {
+            SamplePanel::Trace => "Trace",
+            SamplePanel::Plugin => "Plugin widget — long title",
+        }
+        .into()
+    }
+}
+
+fn sample_dock_layout() -> Layout<SamplePanel> {
+    Layout {
+        root: Some(Node::Tabs {
+            panels: vec![SamplePanel::Trace, SamplePanel::Plugin],
+            active: 0,
+        }),
+        floating: Vec::new(),
+    }
+}
 
 const SMOKE_FRAME_LIMIT: usize = 120;
 
@@ -120,6 +172,9 @@ struct App {
     sample_rate: u16,
     notice: Option<&'static str>,
     preview_light_correction: bool,
+    dock_open: bool,
+    dock_layout: Layout<SamplePanel>,
+    dock_error: Option<String>,
     threshold_draft: String,
     applied_threshold_mv: u16,
     threshold_error: Option<String>,
@@ -290,6 +345,11 @@ impl App {
         use toolbar_icons::{toolbar_icon, ToolbarIcon};
 
         ui.heading("Engineering controls");
+        if ui.button("Open Craft docking showcase").clicked() {
+            self.dock_open = true;
+            self.dock_layout = sample_dock_layout();
+            self.dock_error = None;
+        }
         ui.horizontal_wrapped(|ui| {
             for (icon, label, enabled) in [
                 (ToolbarIcon::Older, "Older", true),
@@ -388,6 +448,24 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let evidence = self.show(ui);
+        egui::Window::new("Craft dock and plugin chrome")
+            .open(&mut self.dock_open)
+            .default_size([560.0, 280.0])
+            .show(ui.ctx(), |ui| {
+                if let Some(error) = &self.dock_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                let style = design_system::dock_style(ui);
+                let output = DockArea::new(egui::Id::new("showcase-dock"))
+                    .native_windows(false)
+                    .show_content(ui, &self.dock_layout, &style, &mut SamplePanels);
+                if let Err(error) = self
+                    .dock_layout
+                    .apply_all(output.actions, |_| Default::default())
+                {
+                    self.dock_error = Some(format!("Dock action failed: {error:?}"));
+                }
+            });
         if let Some(shared) = &self.smoke_evidence {
             shared.set(evidence);
             self.smoke_frames = self.smoke_frames.saturating_add(1);
@@ -436,6 +514,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sample_rate: 100,
                 notice: None,
                 preview_light_correction: false,
+                dock_open: false,
+                dock_layout: sample_dock_layout(),
+                dock_error: None,
                 threshold_draft: "2500".into(),
                 applied_threshold_mv: 2_500,
                 threshold_error: None,
