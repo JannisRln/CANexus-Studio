@@ -32,7 +32,7 @@ use eframe::egui;
 #[derive(Clone, Debug, Default, PartialEq, craft_ui::contract::PlainData)]
 struct Specs;
 
-fn permissions(_: &String) -> Permissions {
+fn permissions() -> Permissions {
     Permissions::ALL.closable(false).collapses(false)
 }
 
@@ -41,8 +41,8 @@ impl PanelSpecs<String> for Specs {
         PanelSpec::new(panel.clone()).host_body()
     }
 
-    fn permissions(&self, panel: &String) -> Permissions {
-        permissions(panel)
+    fn permissions(&self, _: &String) -> Permissions {
+        permissions()
     }
 }
 
@@ -52,7 +52,7 @@ struct Panels<'a> {
 
 impl DockPanels<String> for Panels<'_> {
     fn body(&mut self, panel: &String, ui: &mut egui::Ui, _: &mut BodyCx<'_>) {
-        ui.heading(panel);
+        let heading = ui.heading(panel);
         if panel == "Trace" {
             egui::Grid::new("trace-fixture").show(ui, |ui| {
                 ui.label("Time");
@@ -82,7 +82,9 @@ impl DockPanels<String> for Panels<'_> {
             let stroke = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
             ui.painter().add(egui::Shape::line(points, stroke));
         }
-        self.seen.insert(panel.clone());
+        if ui.is_rect_visible(heading.rect) {
+            self.seen.insert(panel.clone());
+        }
     }
 }
 
@@ -132,7 +134,7 @@ impl eframe::App for App {
         if !actions.is_empty() {
             let mut candidate = (*self.workspace).clone();
             let result = candidate
-                .apply_all(actions, false, permissions)
+                .apply_all(actions, false, |_| permissions())
                 .map_err(|error| error.to_string())
                 .and_then(|_| craft_next_layout::export_page(&self.page, &candidate));
             match result {

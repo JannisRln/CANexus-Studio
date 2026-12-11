@@ -4,9 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use canexus_project::{
-    DockAxis, DockNode, FloatingGroup, WorkspaceDefinition, WorkspacePage,
-};
+use canexus_project::{DockAxis, DockNode, FloatingGroup, WorkspaceDefinition, WorkspacePage};
 use craft_behavior::{
     dock::{Floating, Layout, Node, SplitSize, Workspace},
     Axis,
@@ -217,6 +215,7 @@ impl<'a> NodeBuilder<'a> {
 mod tests {
     use super::*;
     use canexus_project::WidgetInstance;
+    use craft_behavior::dock::{Action, DockPlacement, Permissions};
 
     fn page() -> WorkspacePage {
         WorkspacePage {
@@ -271,6 +270,56 @@ mod tests {
         let page = page();
         let workspace = import_page(&page).unwrap();
         assert_eq!(export_page(&page, &workspace).unwrap(), page);
+    }
+
+    #[test]
+    fn docking_action_preserves_widget_payloads_and_exactly_once_placement() {
+        let page = page();
+        let mut workspace = import_page(&page).unwrap();
+        workspace
+            .apply(
+                Action::move_beside("plot".into(), "trace".into(), DockPlacement::tab(None)),
+                false,
+                |_| Permissions::ALL,
+            )
+            .unwrap();
+        let updated = export_page(&page, &workspace).unwrap();
+        assert_eq!(updated.widgets, page.widgets);
+        assert_eq!(updated.floating_groups, page.floating_groups);
+        assert!(updated.nodes.iter().any(|node| {
+            matches!(node, DockNode::Tabs { widgets, .. } if widgets == &["trace", "plot"])
+        }));
+        let reloaded = import_page(&updated).unwrap();
+        assert_eq!(export_page(&updated, &reloaded).unwrap(), updated);
+    }
+
+    #[test]
+    fn float_and_redock_keep_widget_identity_and_configuration() {
+        let page = page();
+        let mut workspace = import_page(&page).unwrap();
+        workspace
+            .apply(
+                Action::float(
+                    "trace".into(),
+                    egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(400.0, 300.0)),
+                ),
+                false,
+                |_| Permissions::ALL,
+            )
+            .unwrap();
+        let detached = export_page(&page, &workspace).unwrap();
+        assert_eq!(detached.floating_groups.len(), 2);
+        assert_eq!(detached.widgets, page.widgets);
+        workspace
+            .apply(
+                Action::move_beside("trace".into(), "plot".into(), DockPlacement::tab(None)),
+                false,
+                |_| Permissions::ALL,
+            )
+            .unwrap();
+        let redocked = export_page(&detached, &workspace).unwrap();
+        assert_eq!(redocked.floating_groups.len(), 1);
+        assert_eq!(redocked.widgets, page.widgets);
     }
 
     #[test]

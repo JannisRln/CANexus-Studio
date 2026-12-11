@@ -18,4 +18,4 @@ The prerequisite #378 was merged at `7f1c841c61b5747a6c07b16e27fb194a7a1a83d7`. 
 - Implement monitor listing, DPI/placement policy, cross-page/window drags, keyboard commands and full native lifecycle; verify Windows/X11/Wayland and mixed DPI, accessibility and performance.
 - Remove old Craft source and feature bridge only after equivalence and exact-head CI; keep the project/trace/measurement and plugin contracts intact.
 
-No local Cargo or rustfmt is available; network checkout is blocked. CI evidence is pending. This increment is not a full production migration, and does not change requirement status.
+No local Cargo or rustfmt is available; network checkout is blocked. Initial [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48725766983) passed both project-state jobs, but both Rust jobs failed formatting on a multiline import. The import has been corrected from the exact Linux rustfmt diff; the revised head requires a fresh check. Added action-level float/redock and tab-move regression tests; results pending. This increment is not a full production migration, and does not change requirement status.
