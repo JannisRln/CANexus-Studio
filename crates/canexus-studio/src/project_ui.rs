@@ -225,6 +225,7 @@ pub struct ProjectUi {
     workspace_merge: Option<WorkspaceMerge>,
     save_requested: bool,
     workspace_merge_pending: bool,
+    save_recovery_required: bool,
     navigation_dir: Option<PathBuf>,
     navigation: Option<Navigation>,
     navigation_save: Option<mpsc::Receiver<Result<(), String>>>,
@@ -282,6 +283,7 @@ impl ProjectUi {
             workspace_merge: None,
             save_requested: false,
             workspace_merge_pending: false,
+            save_recovery_required: false,
             navigation_dir: store_path
                 .as_deref()
                 .and_then(Path::parent)
@@ -404,7 +406,8 @@ impl ProjectUi {
 
     /// Whether a portable configuration draft other than the workspace is dirty.
     pub(crate) fn configuration_dirty(&self) -> bool {
-        self.channel_draft_dirty()
+        self.save_recovery_required
+            || self.channel_draft_dirty()
             || self.script_draft.is_some()
             || self.scripts.borrow().pending_reference_edit()
     }
@@ -432,6 +435,29 @@ impl ProjectUi {
                 .get_mut()
                 .reference_edit_failed("Unsaved script references discarded".into());
         }
+    }
+
+    /// A failed page publication may have advanced the on-disk baseline.
+    pub(crate) fn save_recovery_required(&self) -> bool {
+        self.save_recovery_required
+    }
+
+    /// Discards an interrupted draft by loading the actual disk state on a worker.
+    /// The currently displayed project remains intact until the load succeeds.
+    pub(crate) fn request_discard_reload(&mut self) -> Result<(), String> {
+        self.stage_script_references();
+        if self.workspace_busy() || self.channels.is_busy() || self.navigation_busy() {
+            return Err("A project operation is already in progress".into());
+        }
+        let project = self.open.as_ref().ok_or("No project is open")?;
+        self.error = None;
+        self.job = Some(ProjectJob::start_path(
+            project.instance.project_file().to_path_buf(),
+            self.navigation_dir.clone(),
+            self.recent.store.clone(),
+            None,
+        ));
+        Ok(())
     }
 
     /// Save intent from a widget; the shell captures the complete live workspace.
@@ -655,6 +681,7 @@ impl ProjectUi {
                 self.publish_facts();
                 let message = match report.pages {
                     Ok(outcome) => {
+                        self.save_recovery_required = false;
                         let saved = editor.workspace().cloned();
                         if let Some(project) = &mut self.open {
                             project.definition.workspace.clone_from(&saved);
@@ -676,10 +703,13 @@ impl ProjectUi {
                             "Project saved".into()
                         }
                     }
-                    Err(error) => format!(
-                        "Project save incomplete (manifest: {:?}): {error}. Retry the same page draft.",
-                        report.manifest
-                    ),
+                    Err(error) => {
+                        self.save_recovery_required = true;
+                        format!(
+                            "Project save incomplete (manifest: {:?}): {error}. Retry the same page draft.",
+                            report.manifest
+                        )
+                    }
                 };
                 self.workspace_edit = Some(editor);
                 message
@@ -688,7 +718,10 @@ impl ProjectUi {
                 self.workspace_edit = Some(editor);
                 format!("Unable to save project: {error}")
             }
-            None => "Project save worker stopped unexpectedly; reload before retrying".into(),
+            None => {
+                self.save_recovery_required = true;
+                "Project save worker stopped unexpectedly; reload before retrying".into()
+            }
         });
     }
 
@@ -799,6 +832,7 @@ impl ProjectUi {
             self.workspace_message = None;
             self.workspace_merge = None;
             self.workspace_merge_pending = false;
+            self.save_recovery_required = false;
             self.navigation = None;
             self.channel_draft.clear();
             self.channel_history = ChannelHistory::default();
@@ -837,6 +871,7 @@ impl ProjectUi {
                     self.navigation = navigation;
                     self.workspace_merge = None;
                     self.workspace_merge_pending = false;
+                    self.save_recovery_required = false;
                     self.channel_draft = project.definition.channels.clone();
                     self.channel_history = ChannelHistory::default();
                     self.new_channel_name.clear();
@@ -1227,8 +1262,9 @@ impl ProjectUi {
         if locked {
             ui.label("Stop measurement and recording, and close replay before editing.");
         }
-        let selected = self.channel_overview(ui);
-        ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
+        design_system::native_scope(ui, |ui| {
+            let selected = self.channel_overview(ui);
+            ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
             self.measurement_channels(ui, selected.as_deref());
             let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
             if let Some(project) = &self.open {
@@ -1241,6 +1277,7 @@ impl ProjectUi {
                         });
                     });
             }
+            });
         });
     }
 
@@ -1260,11 +1297,15 @@ impl ProjectUi {
             selected = None;
         }
         ui.heading("Measurement configuration");
-        ui.label(if self.channel_draft_dirty() {
-            "Edited configuration · not saved"
+        if self.channel_draft_dirty() {
+            ds::status(ui, StatusKind::Warning, "Edited configuration · not saved");
         } else {
-            "Saved configuration · not an active runtime snapshot"
-        });
+            ds::status(
+                ui,
+                StatusKind::Neutral,
+                "Saved configuration · not an active runtime snapshot",
+            );
+        }
         ui.label("Logical channels and saved local assignments");
         if ui
             .selectable_label(selected.is_none(), "All channels")
