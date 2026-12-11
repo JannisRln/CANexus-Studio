@@ -2547,6 +2547,9 @@ enum CommandId {
     FloatPanel(Panel),
     DockPanel(Panel),
     OpenSetup(SetupSection),
+    NewProject,
+    OpenProject,
+    PluginManager,
     About,
     ShowBusStatistics,
     ShowAccessAudit,
@@ -2737,6 +2740,21 @@ const COMMANDS: &[Command] = &[
         id: CommandId::OpenSetup(SetupSection::History),
         label: "Disk history setup",
         keywords: "temporary cache storage quota",
+    },
+    Command {
+        id: CommandId::NewProject,
+        label: "New project",
+        keywords: "create project manifest",
+    },
+    Command {
+        id: CommandId::OpenProject,
+        label: "Open project",
+        keywords: "load switch project manifest",
+    },
+    Command {
+        id: CommandId::PluginManager,
+        label: "Plugin manager",
+        keywords: "plugins extensions capabilities",
     },
     Command {
         id: CommandId::About,
@@ -2984,31 +3002,32 @@ impl App {
         if let Some(reason) = unavailable {
             response.on_disabled_hover_text(reason);
         } else if response.clicked() {
+            if id == CommandId::About && self.palette_open {
+                self.close_command_palette(ui.ctx());
+            }
             self.execute_command(id);
             ui.close();
         }
     }
 
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+    /// Route the global catalog through the same page transaction as dock actions.
+    fn menu_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        native: &[plugin_ui::NativeWidgetType],
+    ) -> Option<project_pages::PageAction> {
+        let mut page_action = None;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if self.project_first {
-                    if ui.button("New project…").clicked() {
-                        self.project.show_new_project(true);
-                        self.set_setup_section(Some(SetupSection::Project));
-                        ui.close();
-                    }
-                    if ui.button("Open project…").clicked() {
-                        self.project.show_new_project(false);
-                        self.set_setup_section(Some(SetupSection::Project));
-                        ui.close();
-                    }
-                    if ui.button("Close project…").clicked() {
-                        self.project.show_new_project(false);
-                        self.set_setup_section(Some(SetupSection::Project));
-                        ui.close();
-                    }
-                    self.menu_command(ui, CommandId::SaveLayout, "Save project");
+                    self.menu_command(ui, CommandId::NewProject, "New project…");
+                    self.menu_command(ui, CommandId::OpenProject, "Open project…");
+                    self.menu_command(
+                        ui,
+                        CommandId::OpenSetup(SetupSection::Project),
+                        "Project setup / close…",
+                    );
+                    self.menu_command(ui, CommandId::SaveLayout, "Save project layout");
                     ui.separator();
                 } else {
                     self.menu_command(
@@ -3023,53 +3042,143 @@ impl App {
                     "Open recording setup",
                 );
             });
+            ui.add_enabled(false, egui::Button::new("Edit"))
+                .on_disabled_hover_text("Editing commands are provided by the focused widget.");
+            ui.menu_button("View", |ui| {
+                if !self.project_first {
+                    self.menu_command(ui, CommandId::SaveLayout, "Save workspace layout");
+                }
+                self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
+                self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
+                self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
+                if !self.project_first {
+                    ui.separator();
+                    self.menu_command(ui, CommandId::ShowBusStatistics, "Show Bus Statistics");
+                    self.menu_command(ui, CommandId::ShowAccessAudit, "Show Access & Audit");
+                    if self.project.open_project().is_none()
+                        && ui.button("Manage workspace panels").clicked()
+                    {
+                        self.workspace_panels_open = !self.workspace_panels_open;
+                        ui.close();
+                    }
+                }
+                if self.project_first {
+                    ui.separator();
+                    self.theme_menu(ui);
+                }
+            });
             ui.menu_button("Measurement", |ui| {
                 self.menu_command(ui, CommandId::StartCapture, "Start capture");
                 self.menu_command(ui, CommandId::StopCapture, "Stop capture");
+                self.menu_command(ui, CommandId::StopAllTransmit, "Stop all transmission");
                 self.menu_command(
                     ui,
                     CommandId::OpenSetup(SetupSection::Device),
                     "Configure device",
                 );
-            });
-            ui.menu_button("View", |ui| {
-                self.menu_command(ui, CommandId::SaveLayout, "Save workspace layout");
-                self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
-                self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
-                self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
-                ui.separator();
-                self.menu_command(ui, CommandId::ShowBusStatistics, "Show Bus Statistics");
-                self.menu_command(ui, CommandId::ShowAccessAudit, "Show Access & Audit");
-                ui.separator();
-                if self.project.open_project().is_none()
-                    && ui.button("Manage workspace panels").clicked()
-                {
-                    self.workspace_panels_open = !self.workspace_panels_open;
-                    ui.close();
+                if self.project_first {
+                    ui.separator();
+                    self.source_control(ui);
                 }
             });
-            ui.menu_button("Setup", |ui| {
+            if let Some(pages) = &self.project_pages {
+                page_action = pages.widgets_menu(ui, native, self.project.workspace_busy());
+            } else {
+                ui.add_enabled(false, egui::Button::new("Widgets"))
+                    .on_disabled_hover_text("Create or select a project page first.");
+            }
+            let tools = ui.menu_button("Tools", |ui| {
                 for section in SetupSection::ALL {
                     self.menu_command(ui, CommandId::OpenSetup(section), section.action());
                 }
-                if ui.button("Plugin manager").clicked() {
-                    self.plugins.open();
-                    ui.close();
-                }
+                self.menu_command(ui, CommandId::PluginManager, "Plugin manager");
             });
-            ui.separator();
-            let about = ui.button("About");
-            if std::mem::take(&mut self.about_restore_focus) {
-                about.request_focus();
+            if self.project_first && self.setup_restore_focus.take().is_some() {
+                tools.response.request_focus();
             }
-            if about.clicked() {
-                if self.palette_open {
-                    self.close_command_palette(ui.ctx());
+            let help = ui.menu_button("Help", |ui| {
+                self.menu_command(ui, CommandId::About, "About CANexus Studio");
+            });
+            if self.project_first {
+                if std::mem::take(&mut self.about_restore_focus) {
+                    help.response.request_focus();
                 }
-                self.execute_command(CommandId::About);
+            } else {
+                // Preserve the explicit standalone fixture's accessible control.
+                ui.separator();
+                let about = ui.button("About");
+                if std::mem::take(&mut self.about_restore_focus) {
+                    about.request_focus();
+                }
+                if about.clicked() {
+                    if self.palette_open {
+                        self.close_command_palette(ui.ctx());
+                    }
+                    self.execute_command(CommandId::About);
+                }
             }
         });
         ui.separator();
+        page_action
+    }
+
+    /// The frame source is an explicit next-measurement configuration choice.
+    fn source_control(&mut self, ui: &mut egui::Ui) {
+        let selectable = self.capture.is_none();
+        let before = self.source_choice;
+        ui.add_enabled_ui(selectable, |ui| {
+            egui::ComboBox::from_id_salt("capture-source")
+                .selected_text(match self.source_choice {
+                    SourceChoice::Virtual => "Virtual CAN / CAN FD (demo)",
+                    SourceChoice::Vector => "Vector (XL)",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.source_choice,
+                        SourceChoice::Virtual,
+                        "Virtual CAN / CAN FD (demo)",
+                    );
+                    ui.selectable_value(
+                        &mut self.source_choice,
+                        SourceChoice::Vector,
+                        "Vector (XL)",
+                    );
+                })
+                .response
+                .on_hover_text("Frame source of the next capture");
+        });
+        if before != self.source_choice {
+            self.hardware.clear_project_modes();
+            if self.source_choice == SourceChoice::Vector {
+                self.set_setup_section(Some(SetupSection::Device));
+                if self.hardware.is_idle() {
+                    self.hardware.start_discovery();
+                }
+            }
+        }
+    }
+
+    fn theme_menu(&self, ui: &mut egui::Ui) {
+        let mut theme = ui.options(|options| options.theme_preference);
+        ui.menu_button(
+            match theme {
+                egui::ThemePreference::System => "Theme: System",
+                egui::ThemePreference::Dark => "Theme: Dark",
+                egui::ThemePreference::Light => "Theme: Light",
+            },
+            |ui| {
+                for (value, label) in [
+                    (egui::ThemePreference::System, "System theme"),
+                    (egui::ThemePreference::Dark, "Dark theme"),
+                    (egui::ThemePreference::Light, "Light theme"),
+                ] {
+                    if ui.selectable_value(&mut theme, value, label).clicked() {
+                        ui.close();
+                    }
+                }
+            },
+        );
+        ui.ctx().set_theme(theme);
     }
 
     fn about_dialog(&mut self, ctx: &egui::Context) {
@@ -3792,10 +3901,23 @@ impl App {
             && self.project.open_project().is_none()
             && !matches!(
                 id,
-                CommandId::About | CommandId::OpenSetup(SetupSection::Project)
+                CommandId::About
+                    | CommandId::NewProject
+                    | CommandId::OpenProject
+                    | CommandId::OpenSetup(SetupSection::Project)
             )
         {
             return Some("Create or open a project first.");
+        }
+        if matches!(id, CommandId::NewProject | CommandId::OpenProject)
+            && !self.project_first
+        {
+            return Some("Project switching is unavailable in standalone preview mode.");
+        }
+        if matches!(id, CommandId::NewProject | CommandId::OpenProject)
+            && self.project.workspace_busy()
+        {
+            return Some("Wait for the project operation to finish.");
         }
         if self.project_first && id == CommandId::StartCapture && self.project.workspace_busy() {
             return Some("Wait for the project operation to finish.");
@@ -3889,6 +4011,11 @@ impl App {
                 self.about_focus_pending = true;
             }
             CommandId::OpenSetup(section) => self.set_setup_section(Some(section)),
+            CommandId::NewProject | CommandId::OpenProject => {
+                self.project.show_new_project(id == CommandId::NewProject);
+                self.set_setup_section(Some(SetupSection::Project));
+            }
+            CommandId::PluginManager => self.plugins.open(),
             CommandId::StartCapture => self.start(),
             CommandId::StopCapture => {
                 if let Some(capture) = &mut self.capture {
@@ -4790,44 +4917,22 @@ impl eframe::App for App {
             .as_ref()
             .ok()
             .map(ResourceManager::recorder_budget);
-        self.menu_bar(ui);
+        let native_widgets = self.plugins.widget_types();
+        let menu_page_command = self.menu_bar(ui, &native_widgets);
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Measurement");
-            ui.separator();
-            let selectable = self.capture.is_none();
-            let before = self.source_choice;
-            ui.add_enabled_ui(selectable, |ui| {
-                egui::ComboBox::from_id_salt("capture-source")
-                    .selected_text(match self.source_choice {
-                        SourceChoice::Virtual => "Virtual CAN / CAN FD (demo)",
-                        SourceChoice::Vector => "Vector (XL)",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.source_choice,
-                            SourceChoice::Virtual,
-                            "Virtual CAN / CAN FD (demo)",
-                        );
-                        ui.selectable_value(
-                            &mut self.source_choice,
-                            SourceChoice::Vector,
-                            "Vector (XL)",
-                        );
-                    })
-                    .response
-                    .on_hover_text("Frame source of the next capture");
-            });
-            if before != self.source_choice {
-                self.hardware.clear_project_modes();
-                if self.source_choice == SourceChoice::Vector {
-                    self.set_setup_section(Some(SetupSection::Device));
+            if !self.project_first {
+                ui.strong("Measurement");
+                ui.separator();
+                self.source_control(ui);
+            } else {
+                let reason = self.command_availability(CommandId::SaveLayout);
+                let save = ui.add_enabled(reason.is_none(), egui::Button::new("Save project layout"));
+                if let Some(reason) = reason {
+                    save.on_disabled_hover_text(reason);
+                } else if save.clicked() {
+                    self.execute_command(CommandId::SaveLayout);
                 }
-            }
-            if before != self.source_choice
-                && self.source_choice == SourceChoice::Vector
-                && self.hardware.is_idle()
-            {
-                self.hardware.start_discovery();
+                ui.separator();
             }
             let start_reason = self.command_availability(CommandId::StartCapture);
             let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
@@ -4864,63 +4969,48 @@ impl eframe::App for App {
                     );
                 }
             }
-            ui.separator();
-            let mut theme = ui.options(|options| options.theme_preference);
-            ui.menu_button(
-                match theme {
-                    egui::ThemePreference::System => "Theme: System",
-                    egui::ThemePreference::Dark => "Theme: Dark",
-                    egui::ThemePreference::Light => "Theme: Light",
-                },
-                |ui| {
-                    for (value, label) in [
-                        (egui::ThemePreference::System, "System theme"),
-                        (egui::ThemePreference::Dark, "Dark theme"),
-                        (egui::ThemePreference::Light, "Light theme"),
-                    ] {
-                        if ui.selectable_value(&mut theme, value, label).clicked() {
-                            ui.close();
-                        }
-                    }
-                },
-            );
-            ui.ctx().set_theme(theme);
+            if !self.project_first {
+                ui.separator();
+                self.theme_menu(ui);
+            }
         });
         ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Workspace");
-            self.layout_controls(ui);
-            if ui.button("Plugins").clicked() {
-                self.plugins.open();
-            }
-            ui.separator();
-            ui.strong("Setup");
-            let restore_focus = self.setup_restore_focus.take();
-            for section in SetupSection::ALL {
-                let response = ui
-                    .button(section.action())
-                    .on_hover_text("Open or close this configuration tab");
-                if restore_focus == Some(section) {
-                    response.request_focus();
+        if !self.project_first {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Workspace");
+                self.layout_controls(ui);
+                if ui.button("Plugins").clicked() {
+                    self.execute_command(CommandId::PluginManager);
                 }
-                if response.clicked() {
-                    let target = (self.setup_section != Some(section)).then_some(section);
-                    self.set_setup_section(target);
+                ui.separator();
+                ui.strong("Setup");
+                let restore_focus = self.setup_restore_focus.take();
+                for section in SetupSection::ALL {
+                    let response = ui
+                        .button(section.action())
+                        .on_hover_text("Open or close this configuration tab");
+                    if restore_focus == Some(section) {
+                        response.request_focus();
+                    }
+                    if response.clicked() {
+                        let target = (self.setup_section != Some(section)).then_some(section);
+                        self.set_setup_section(target);
+                    }
                 }
-            }
-        });
+            });
+        }
         if let Some(pages) = &self.project_pages {
             if !self.project.workspace_busy() {
                 self.plugins.prune_docked(pages.model());
             }
         }
-        let native_widgets = self.plugins.widget_types();
         let page_command = self.project_pages.as_mut().and_then(|pages| {
             ui.add_enabled_ui(!self.project.workspace_busy(), |ui| {
                 pages.controls(ui, &native_widgets)
             })
             .inner
         });
+        let page_command = menu_page_command.or(page_command);
         if self.workspace_panels_open && self.project.open_project().is_none() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -5046,6 +5136,14 @@ impl eframe::App for App {
             }
             self.project.status(ui, self.signals.project_dbc_count());
             self.spill.status(ui, self.recording.directory());
+            if self.project_first {
+                if let Some(message) = &self.layout_message {
+                    ui.label(message);
+                }
+                if let Some(message) = self.project.workspace_message() {
+                    ui.label(message);
+                }
+            }
         });
         if let Some(error) = self.error.as_ref().or(snapshot.error.as_ref()) {
             ui.label(error);
@@ -5851,6 +5949,25 @@ mod tests {
         ids.sort_by_key(|id| format!("{id:?}"));
         ids.dedup();
         assert_eq!(ids.len(), COMMANDS.len());
+    }
+
+    #[test]
+    fn shell_project_commands_share_palette_availability() {
+        let mut app = App::new_with_project_mode(false, None, true);
+        for (query, id) in [
+            ("new project", CommandId::NewProject),
+            ("open project", CommandId::OpenProject),
+        ] {
+            assert_eq!(keyboard_activated_command(query, 0, true), Some(id));
+            assert!(app.command_availability(id).is_none());
+        }
+        assert!(app.command_availability(CommandId::PluginManager).is_some());
+        app.execute_command(CommandId::NewProject);
+        assert_eq!(app.setup_section, Some(SetupSection::Project));
+        assert!(app.capture.is_none());
+        assert!(App::new(false, None)
+            .command_availability(CommandId::NewProject)
+            .is_some());
     }
 
     #[test]
