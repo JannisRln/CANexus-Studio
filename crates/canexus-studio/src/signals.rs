@@ -23,6 +23,10 @@ use canexus_core::{
     event::{Observed, RawEventId},
 };
 use canexus_project::RevisionedInput;
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, StatusKind},
+};
 use eframe::egui;
 
 use crate::{
@@ -294,7 +298,7 @@ struct GraphicsInstance {
     bindings: Vec<SignalBinding>,
     resolved: HashSet<SignalKey>,
     unresolved: Vec<SignalBinding>,
-    drop_notice: Option<String>,
+    drop_notice: Option<(StatusKind, String)>,
 }
 
 impl GraphicsInstance {
@@ -1064,12 +1068,17 @@ impl SignalWorkspace {
         selection.scope_explorer(self.project_generation, self.revision);
         let batch = self.project_graphics.as_ref().and_then(|graphics| {
             let panel = graphics.target?;
-            ui.add_enabled(
-                !selection.is_empty(),
-                egui::Button::new("Add selected signals to target"),
-            )
-            .on_hover_text("Select signal rows with Ctrl or Shift, then activate this button.")
-            .clicked()
+            design_system::native_scope(ui, |ui| {
+                ds::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Add selected signals to target",
+                    !selection.is_empty(),
+                )
+                .on_hover_text("Select signal rows with Ctrl or Shift, then activate this button.")
+                .clicked()
+            })
+            .inner
             .then(|| {
                 (
                     panel,
@@ -1298,30 +1307,38 @@ impl SignalWorkspace {
         ui: &mut egui::Ui,
         panel: Panel,
     ) -> Option<(u64, RawEventId)> {
-        let drop = ui.add_sized(
-            [ui.available_width(), ui.spacing().interact_size.y],
-            egui::Label::new("Drop selected Explorer signals here"),
-        );
-        if let Some(payload) = drop.dnd_hover_payload::<DragPayload>() {
-            let message = match payload.as_ref() {
-                DragPayload::Explorer {
-                    targets,
-                    generation,
-                    revision,
-                } if *generation == self.project_generation && *revision == self.revision => self
-                    .project_graphics
-                    .as_ref()
-                    .and_then(|graphics| {
-                        graphics
-                            .drop_bindings(panel, targets, self.library.slots())
-                            .err()
-                    })
-                    .unwrap_or("Release to add signal bindings"),
-                _ => "Incompatible or stale selection",
-            };
-            ui.label(message);
-        }
-        if let Some(payload) = drop.dnd_release_payload::<DragPayload>() {
+        let payload = design_system::native_scope(ui, |ui| {
+            let (zone, payload) = ds::drop_zone::<DragPayload, _>(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ds::status(ui, StatusKind::Neutral, "Drop selected Explorer signals here");
+            });
+            if let Some(hovered) = zone.response.dnd_hover_payload::<DragPayload>() {
+                let result = match hovered.as_ref() {
+                    DragPayload::Explorer {
+                        targets,
+                        generation,
+                        revision,
+                    } if *generation == self.project_generation && *revision == self.revision => {
+                        self.project_graphics
+                            .as_ref()
+                            .ok_or("Project measurement widgets are unavailable.")
+                            .and_then(|graphics| {
+                                graphics
+                                    .drop_bindings(panel, targets, self.library.slots())
+                                    .map(|_| ())
+                            })
+                    }
+                    _ => Err("Incompatible or stale selection"),
+                };
+                match result {
+                    Ok(()) => ds::status(ui, StatusKind::Success, "Release to add signal bindings"),
+                    Err(error) => ds::status(ui, StatusKind::Error, error),
+                };
+            }
+            payload
+        })
+        .inner;
+        if let Some(payload) = payload {
             let result = match payload.as_ref() {
                 DragPayload::Explorer {
                     targets,
@@ -1336,9 +1353,10 @@ impl SignalWorkspace {
                     .iter_mut()
                     .find(|view| view.panel == panel)
             }) {
-                view.drop_notice = Some(
-                    result.map_or_else(str::to_owned, |()| "Signal bindings updated.".to_owned()),
-                );
+                view.drop_notice = Some(match result {
+                    Ok(()) => (StatusKind::Success, "Signal bindings updated.".to_owned()),
+                    Err(error) => (StatusKind::Error, error.to_owned()),
+                });
             }
         }
         let graphics = self.project_graphics.as_mut()?;
@@ -1350,8 +1368,8 @@ impl SignalWorkspace {
             .instances
             .iter_mut()
             .find(|view| view.panel == panel)?;
-        if let Some(notice) = &view.drop_notice {
-            ui.label(notice);
+        if let Some((kind, notice)) = &view.drop_notice {
+            design_system::native_scope(ui, |ui| ds::status(ui, *kind, notice));
         }
         if !view.unresolved.is_empty() {
             egui::CollapsingHeader::new("Unresolved signal bindings").default_open(true).show(ui, |ui| {
