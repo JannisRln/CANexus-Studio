@@ -814,10 +814,15 @@ impl PlotState {
         for entry in &frame.legend {
             ui.horizontal(|ui| {
                 let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                ui.painter().rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
+                ui.painter()
+                    .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
                 ui.label(&entry.title);
                 if ui.visuals().dark_mode && entry.color >= 6 {
-                    ui.weak(if entry.color < 12 { "(circle markers)" } else { "(square markers)" });
+                    ui.weak(if entry.color < 12 {
+                        "(circle markers)"
+                    } else {
+                        "(square markers)"
+                    });
                 }
                 ui.monospace(&entry.readout)
                     .on_hover_text(format!("{} samples retained", entry.samples));

@@ -28,7 +28,7 @@ struct ThemeTokens {
 
 impl ThemeTokens {
     fn read(value: &Value) -> Self {
-        let c = |key| color(&value[key]);
+        let c = |key: &str| color(&value[key]);
         Self {
             panel: c("surface"),
             window: c("surface-container-highest"),
@@ -61,8 +61,8 @@ pub(crate) struct DensityMetrics {
 
 impl DensityMetrics {
     fn read(value: &Value) -> Self {
-        let n = |key| number(&value[key]);
-        Self {
+        let n = |key: &str| number(&value[key]);
+        let metrics = Self {
             table_row: n("table_row"),
             widget_title: n("widget_title"),
             global_toolbar: n("global_toolbar"),
@@ -73,7 +73,10 @@ impl DensityMetrics {
                 number(&value["pane_padding"][0]),
                 number(&value["pane_padding"][1]),
             ],
-        }
+        };
+        assert!(metrics.table_row < metrics.widget_toolbar);
+        assert!(metrics.widget_title <= metrics.global_toolbar);
+        metrics
     }
 }
 
@@ -145,7 +148,7 @@ fn tokens() -> &'static NativeTokens {
         let source: Value = serde_json::from_str(SOURCE).expect("valid embedded design tokens");
         let colors = &source["colors"];
         let typography = &source["typography"];
-        let font = |key| points(&typography[key]["fontSize"]);
+        let font = |key: &str| points(&typography[key]["fontSize"]);
         let signal_keys = [
             "signal-blue",
             "signal-emerald",
@@ -251,9 +254,15 @@ fn apply_density(style: &mut egui::Style, density: Density) {
     // Keep existing bundled fonts until the candidate families are qualified.
     for (role, font) in [
         (egui::TextStyle::Body, egui::FontId::proportional(t.body)),
-        (egui::TextStyle::Button, egui::FontId::proportional(t.button)),
+        (
+            egui::TextStyle::Button,
+            egui::FontId::proportional(t.button),
+        ),
         (egui::TextStyle::Small, egui::FontId::proportional(t.small)),
-        (egui::TextStyle::Heading, egui::FontId::proportional(t.heading)),
+        (
+            egui::TextStyle::Heading,
+            egui::FontId::proportional(t.heading),
+        ),
         (egui::TextStyle::Monospace, egui::FontId::monospace(t.mono)),
     ] {
         style.text_styles.insert(role, font);
@@ -277,7 +286,12 @@ pub(crate) fn configure_density(ctx: &egui::Context, density: Density) {
 
 /// Shared native density selector for production and the component showcase.
 pub(crate) fn density_choices(ui: &mut egui::Ui) -> bool {
-    let height = ui.ctx().style_of(egui::Theme::Light).spacing.interact_size.y;
+    let height = ui
+        .ctx()
+        .style_of(egui::Theme::Light)
+        .spacing
+        .interact_size
+        .y;
     let previous = if height == Density::Comfortable.metrics().control {
         Density::Comfortable
     } else {
@@ -338,7 +352,10 @@ mod tests {
             assert_eq!(v.extreme_bg_color, color(&c["surface-container-lowest"]));
             assert_eq!(v.text_edit_bg_color, Some(v.extreme_bg_color));
             assert_eq!(v.faint_bg_color, color(&c["surface-container"]));
-            assert_eq!(v.widgets.hovered.bg_fill, color(&c["surface-container-high"]));
+            assert_eq!(
+                v.widgets.hovered.bg_fill,
+                color(&c["surface-container-high"])
+            );
             assert_eq!(v.widgets.active.bg_fill, v.window_fill);
             assert_eq!(v.selection.stroke.color, color(&c["primary"]));
             assert_eq!(v.override_text_color, Some(color(&c["on-surface"])));
@@ -378,7 +395,12 @@ mod tests {
             for background in [v.widgets.active.bg_fill, v.panel_fill] {
                 assert!(contrast(v.widgets.active.bg_stroke.color, background) >= 3.0);
             }
-            assert!(contrast(v.widgets.inactive.bg_stroke.color, v.widgets.inactive.bg_fill) >= 3.0);
+            assert!(
+                contrast(
+                    v.widgets.inactive.bg_stroke.color,
+                    v.widgets.inactive.bg_fill
+                ) >= 3.0
+            );
         }
     }
 
@@ -398,7 +420,10 @@ mod tests {
                 assert_eq!(style.spacing.icon_width, metrics.icon);
                 assert_eq!(style.visuals.dark_mode, theme == egui::Theme::Dark);
             }
-            assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::System);
+            assert_eq!(
+                ctx.options(|o| o.theme_preference),
+                egui::ThemePreference::System
+            );
         }
     }
 
