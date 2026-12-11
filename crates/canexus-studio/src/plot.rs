@@ -1077,7 +1077,8 @@ fn paint(
                 }
                 _ => {
                     use crate::design_system::SignalMarker;
-                    let marker = crate::design_system::signal_style_for(trace.color, visuals).marker;
+                    let marker =
+                        crate::design_system::signal_style_for(trace.color, visuals).marker;
                     if marker != SignalMarker::None {
                         // Bound markers per segment instead of drawing one per sample.
                         let stride = points.len().div_ceil(12).max(1);

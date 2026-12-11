@@ -453,8 +453,15 @@ impl App {
             if controls::page_tab(ui, self.example_page == 1, "Signal Plots").clicked() {
                 self.example_page = 1;
             }
-            if toolbar_icon(ui, ToolbarIcon::Add, "Add Page", "Example page creation", None, true)
-                .clicked()
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::Add,
+                "Add Page",
+                "Example page creation",
+                None,
+                true,
+            )
+            .clicked()
             {
                 self.notice = Some("Add Page");
             }
@@ -482,7 +489,9 @@ impl App {
                 self.demo_toggle = !self.demo_toggle;
             }
             controls::menu(ui, "Actions", |ui| {
-                if controls::button(ui, controls::ButtonKind::Secondary, "Open dialog", true).clicked() {
+                if controls::button(ui, controls::ButtonKind::Secondary, "Open dialog", true)
+                    .clicked()
+                {
                     self.demo_dialog = true;
                     ui.close();
                 }
@@ -492,7 +501,11 @@ impl App {
             ui.label("Drag synthetic signal");
         });
         let (_, dropped) = controls::drop_zone::<u32, _>(ui, |ui| {
-            ui.label(if self.demo_drop { "Signal received" } else { "Drop signal here" });
+            ui.label(if self.demo_drop {
+                "Signal received"
+            } else {
+                "Drop signal here"
+            });
         });
         if dropped.is_some() {
             self.demo_drop = true;
@@ -509,7 +522,10 @@ impl App {
         );
         ui.painter().rect_filled(rect, 0.0, canvas);
         for slot in 0..6 {
-            let color = design_system::reference_signal_color(slot, self.preview_light_correction && !ui.visuals().dark_mode);
+            let color = design_system::reference_signal_color(
+                slot,
+                self.preview_light_correction && !ui.visuals().dark_mode,
+            );
             let y = rect.top() + 8.0 + slot as f32 * 15.0;
             let x = rect.left() + 48.0;
             ui.painter().text(

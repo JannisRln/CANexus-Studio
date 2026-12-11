@@ -915,7 +915,7 @@ mod tests {
             let metrics = density.metrics();
             for theme in [egui::Theme::Light, egui::Theme::Dark] {
                 ctx.set_theme(theme);
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     assert!(!density_choices(ui));
                     let style = dock_style(ui);
                     assert_eq!(style.tab_height, metrics.widget_title);
@@ -925,6 +925,7 @@ mod tests {
                     assert_eq!(style.active_background, ui.visuals().selection.bg_fill);
                     assert_eq!(style.accent, ui.visuals().selection.stroke.color);
                 });
+                output.textures_delta.clear();
             }
         }
     }

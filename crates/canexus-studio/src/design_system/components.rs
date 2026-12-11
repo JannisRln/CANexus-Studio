@@ -398,7 +398,7 @@ mod tests {
                 configure_density(&ctx, density);
                 for scale in [1.0, 1.5, 2.0] {
                     ctx.set_pixels_per_point(scale);
-                    let _ =
+                    let mut output =
                         ctx.run_ui(egui::RawInput::default(), |ui| {
                             chrome(ui, ChromeKind::GlobalToolbar, |ui| {
                                 assert!(button(ui, ButtonKind::Primary, "Apply", true).enabled());
@@ -430,6 +430,7 @@ mod tests {
                             empty_state(ui, "No widgets");
                             assert!(table_row_content_height(ui) > 0.0);
                         });
+                    output.textures_delta.clear();
                 }
             }
         }
