@@ -3936,6 +3936,20 @@ impl App {
         }
         if self.project.open_project().is_some() {
             match id {
+                CommandId::ShowBusStatistics | CommandId::ShowAccessAudit => {
+                    if self.project.workspace_busy() {
+                        return Some("Wait for the project operation to finish.");
+                    }
+                    let Some(pages) = &self.project_pages else {
+                        return Some("The project workspace cannot be displayed safely.");
+                    };
+                    let kind = if id == CommandId::ShowBusStatistics {
+                        "builtin.bus_statistics"
+                    } else {
+                        "builtin.access_audit"
+                    };
+                    return pages.builtin_widget_unavailable(kind);
+                }
                 CommandId::SaveLayout | CommandId::RestoreLayout => {
                     if self.project_pages.is_none() {
                         return Some("The project workspace cannot be displayed safely.");
@@ -4003,6 +4017,25 @@ impl App {
 
     fn execute_command(&mut self, id: CommandId) {
         if self.command_availability(id).is_some() {
+            return;
+        }
+        if self.project.open_project().is_some()
+            && matches!(id, CommandId::ShowBusStatistics | CommandId::ShowAccessAudit)
+        {
+            let kind = if id == CommandId::ShowBusStatistics {
+                "builtin.bus_statistics"
+            } else {
+                "builtin.access_audit"
+            };
+            let command = self
+                .project_pages
+                .as_ref()
+                .expect("workspace availability checked")
+                .builtin_widget_command(kind);
+            match command {
+                Ok(command) => self.apply_page_command(command),
+                Err(error) => self.layout_message = Some(error),
+            }
             return;
         }
         match id {
