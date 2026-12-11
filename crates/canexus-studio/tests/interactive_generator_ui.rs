@@ -1,7 +1,6 @@
 //! Standalone renderer regression target, independent of the workspace shell.
 
-#[path = "../src/design_system.rs"]
-mod design_system;
+use canexus_studio::design_system;
 #[path = "../src/interactive_generator_ui.rs"]
 pub mod interactive_generator_ui;
 
