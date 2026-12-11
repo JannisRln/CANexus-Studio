@@ -8,6 +8,8 @@ use eframe::egui::{self, Color32};
 use serde_json::Value;
 
 pub mod components;
+#[cfg(feature = "craft-next")]
+pub mod craft_next;
 
 const SOURCE: &str = include_str!("../../../docs/design/design-tokens.json");
 
