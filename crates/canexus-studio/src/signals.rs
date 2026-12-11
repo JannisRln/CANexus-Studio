@@ -1308,14 +1308,15 @@ impl SignalWorkspace {
                     targets,
                     generation,
                     revision,
-                } if *generation == self.project_generation && *revision == self.revision => {
-                    self.project_graphics
-                        .as_ref()
-                        .and_then(|graphics| {
-                            graphics.drop_bindings(panel, targets, self.library.slots()).err()
-                        })
-                        .unwrap_or("Release to add signal bindings")
-                }
+                } if *generation == self.project_generation && *revision == self.revision => self
+                    .project_graphics
+                    .as_ref()
+                    .and_then(|graphics| {
+                        graphics
+                            .drop_bindings(panel, targets, self.library.slots())
+                            .err()
+                    })
+                    .unwrap_or("Release to add signal bindings"),
                 _ => "Incompatible or stale selection",
             };
             ui.label(message);
