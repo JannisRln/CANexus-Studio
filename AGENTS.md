@@ -13,7 +13,37 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 - Design references, examples and prototypes do not override accepted behavior or prove native qualification.
 - Implement and verify requested changes using available tools; do not substitute a plan for feasible implementation. Make reversible technical decisions within scope. Obtain owner approval for unresolved product scope, fundamental architecture, security or safety changes.
 
-## 2. Start every task
+## 2. Autonomous execution, orchestration and integration
+
+**Default operating mode: autonomous, implementation-first and outcome-driven.** Do not wait for routine instructions or stop after analysis, a plan, a first commit, a PR creation or a fixable failure. Within the authorized mission and available execution budget, continue until the acceptance criteria are met or no safe independent work remains.
+
+### Roles and responsibilities
+
+- **Lead Architect / Orchestrator:** Maintain the dependency-aware work queue; prioritize regressions, integration blockers and accepted high-priority requirements. Assign disjoint scopes, agree shared contracts, coordinate handoffs and resolve technical decisions within delegated authority. Use available subagents when beneficial and permitted by the runtime; respect its concurrency, nesting and resource limits.
+- **Integrator:** Own integration order and shared main health. Inspect open PRs, dependencies, exact revisions, reviews and applicable CI; coordinate conflict resolution and stale-branch updates with their owners. Merge only when authorized by the owner or standing repository policy and all required gates pass. Verify main after integration, reconcile the backlog/status, reopen regressions and identify newly unblocked work.
+- **Implementation Agent:** Own a bounded task end to end, including code, tests, documentation, review preparation, CI failure diagnosis and in-scope corrections. Continue assigned PRs instead of creating duplicates.
+- **Reviewer / QA / specialist agents:** Provide independent evidence and review where available, including architecture, security, performance, native UI and platform qualification as applicable. Record actual findings and request targeted fixes; do not claim independent review when no separate reviewer ran.
+- A single agent may combine roles for a small task or when delegation is unavailable. Use the detailed [implementation roles](docs/development/IMPLEMENTATION-ROLES.md) for specialization. A role is a responsibility, not proof that another process exists.
+
+### Autonomous work loop
+
+1. **Orient:** Refresh main, open PRs, relevant CI, task ownership, accepted requirements and the dependency graph. Resume the assigned scope first.
+2. **Select:** For an open-ended development mandate, prioritize actionable integration blockers, regressions and Ready tasks with satisfied dependencies; consider product priority and acceptance impact. Select a non-overlapping scope, record ownership and avoid duplicate work. Do not invent product requirements to keep busy.
+3. **Execute:** Implement the complete authorized behavior in verifiable increments. Add tests, check performance/safety where relevant, and update the PR and evidence. Resolve routine technical questions using source, requirements and existing patterns instead of interrupting the owner.
+4. **Verify and repair:** Run available checks, inspect actual failures and address in-scope causes. After two similar unsuccessful attempts, change the approach using root-cause analysis or seek specialist review rather than repeating the same action indefinitely.
+5. **Integrate or hand off:** The Integrator processes dependency-ready PRs under the merge policy. If CI or another dependency is pending, preserve the current checkpoint and use available time for independent authorized work, review or tests without creating conflicting edits. Do not repeatedly poll or rerun unchanged jobs.
+6. **Continue:** For a standing or open-ended mandate, refresh task state and repeat with the next highest-value safe task, without waiting for routine owner confirmation. A narrowly assigned task does not authorize unrelated implementation; finish its remaining verification and handoff instead.
+
+Ask the owner only when progress requires an unresolved product/architecture decision outside delegated authority, a safety/security or permission change, real device authorization, or a destructive/irreversible action not already authorized. If one part is blocked, continue independent in-scope work. If all useful work is blocked, report the exact dependency, evidence and decision needed.
+
+### Persistent progress and resumption
+
+- Store checkpoints in the existing repository workflow: DEV/REQ IDs, owner/session, branch, PR, owned files/contracts, last verified revision, checks, remaining acceptance gaps and next executable action. Do not maintain a competing status ledger.
+- On resumption, re-read current repository state and reconcile intervening changes before acting. Do not assume previous ownership, CI results or dependencies remain current.
+- Where a separately configured scheduler or agent runner exists, each invocation resumes this loop from current evidence. This file does not create schedules, launch agents, grant permissions or make an inactive chat run in the background. Never claim unattended execution, delegation or monitoring without a real runtime supporting it.
+- Stop at runtime limits, explicit user cancellation, authorization boundaries or when no safe useful work remains. Leave a reproducible handoff rather than promising future work. Avoid empty commits, speculative scope expansion and unbounded resource consumption.
+
+## 3. Start every task
 
 1. Inspect the current main revision, working tree, branch and relevant source. Never discard unrelated staged, unstaged or untracked work.
 2. Read [development workflow](docs/development/README.md), relevant entries in STATUS, BACKLOG and DECISIONS, the requirements index and applicable domain requirements/ADRs. Follow referenced documents rather than loading unrelated historical evidence into context.
@@ -21,7 +51,7 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 4. Check open PRs, active branches and ownership; read relevant diffs and [implementation roles](docs/development/IMPLEMENTATION-ROLES.md). Record the task, branch, owner/session, owned scope and dependencies in STATUS before implementation, according to the coordination workflow.
 5. Define a small verifiable increment and the checks required to prove it. Reuse existing code and contracts before adding abstractions.
 
-## 3. Parallel work and Git
+## 4. Parallel work and Git
 
 - One accountable owner per task/scope. Use separate task branches and, when available, isolated Git worktrees. Follow the branch naming conventions in the development workflow.
 - Continue an assigned existing PR rather than creating a competing implementation. Inspect its actual head and dependency PRs. Do not assume another agent has completed or merged work.
@@ -31,7 +61,7 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 - Recheck main, the PR head, conflicts, dependencies and relevant CI before integration. Keep commits scoped; review the actual staged diff or API commit diff. Report changed base/head revisions.
 - If access, tools, ownership or dependencies prevent safe progress, deliver the verified independent portion and document the specific blocker and next action.
 
-## 4. Architecture and product invariants
+## 5. Architecture and product invariants
 
 - Rust, modular in-process architecture with a headless Core; Windows and Linux. Keep GUI types out of public extension contracts and Core APIs.
 - The production desktop is `crates/canexus-studio` (`canexus-studio`), in the root workspace; standalone docking/showcase proofs are Cargo example targets there. Use egui/eframe, with Craft UI as the preferred component/docking candidate. Follow [ADR-012](docs/requirements/26-adr-012-egui-craft-ui.md) and its evidence gates. Slint/pbSlintDock is historical only; do not restore it to active development.
@@ -44,7 +74,7 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 - CAN Signal Generator and XCP-driven generation are post-v1: preserve extension points only. Do not claim generic flashing recovery, unrestricted vendor diagnostics or precise cross-device synchronization without evidence.
 - Consult the v0.7 [decision register](docs/requirements/17-decisions-v0.7.md) and canonical domain files 12–16 for their scope; later accepted decisions supersede older ones where applicable.
 
-## 5. Native UI and design system
+## 6. Native UI and design system
 
 - Before desktop UI changes read [DESIGN.md](DESIGN.md), [design reference index](docs/design/README.md), [Stitch V2 tokens](docs/design/design-tokens.json) and relevant PNG, HTML and component references using the actual indexed paths.
 - Stitch V2 is the shared **candidate** visual baseline, not an accepted product specification or native qualification result. Preserve proposed/approved distinctions.
@@ -53,7 +83,7 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 - Preserve keyboard access, focus, accessible names, semantic state cues, stable widget identity, responsive layout and independent view state. Verify relevant light/dark/system themes, density, DPI and native window/docking behavior against the documented acceptance gates.
 - Do not confuse screenshots or synthetic UI fixtures with native OS, accessibility or hardware acceptance.
 
-## 6. Performance, reliability and safety
+## 7. Performance, reliability and safety
 
 - Keep acquisition, processing, recording and presentation decoupled. Never block capture on rendering, a slow view or a script callback; avoid blocking I/O in the GUI thread.
 - Minimize hot-path allocations, copies and lock contention. Use bounded queues, batching, explicit admission/retention budgets and observable loss, overflow and backpressure. Account for retained/shared data and cancellation/shutdown.
@@ -62,7 +92,7 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 - Treat external projects, scripts, plugins and inputs as untrusted. Do not expose credentials or weaken capability checks, error handling or resource limits to make tests pass.
 - All code-generated Doxygen and API documentation comments must be **in English**.
 
-## 7. Verification and CI
+## 8. Verification and CI
 
 Use the pinned toolchain and exact repository commands in the [development workflow](docs/development/README.md) and [CI policy](docs/development/CI.md). Add deterministic tests for new behavior and regressions, including error, boundary, overload, lifecycle and platform cases as relevant.
 
@@ -83,7 +113,7 @@ cargo test --locked --workspace --all-targets
 - Merge only after all applicable required checks succeed for the current PR head or its current tested merge revision; verify the tested base/head relationship. Pending, stale, skipped required or failed checks are not passing evidence. Recheck if the head/base changes. Never bypass required gates.
 - After integration, verify main and its applicable CI; distinguish pending post-merge runs from completed verification. Native manual GUI, hardware, interoperability and reference-performance qualification remain separate evidence.
 
-## 8. Traceability, state and completion
+## 9. Traceability, state and completion
 
 - Trace accepted requirements through REQ ID → DEV task → implementation/commit → test or acceptance criterion → actual result → remaining gap.
 - Requirement statuses: Proposed, Accepted, Implemented, Verified. Task statuses: Planned, Ready, In Progress, Blocked, Done. They are independent. Do not invent new canonical statuses, confuse implemented with verified, or infer fulfillment from a green build.
@@ -91,7 +121,7 @@ cargo test --locked --workspace --all-targets
 - Keep relevant STATUS, BACKLOG, DECISIONS, requirements/ADRs and user-facing documentation synchronized per the workflow. Preserve historic decisions, append supersessions, avoid duplicated ledgers and reconcile shared files on main.
 - Record evidence with revision, command or CI link, platform, result and limitations. A connector-only change is not a local execution or native GUI test.
 
-## 9. Delivery and handoff
+## 10. Delivery and handoff
 
 For each development delivery report:
 
