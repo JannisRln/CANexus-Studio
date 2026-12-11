@@ -72,8 +72,7 @@ impl DiagnosticsPanel {
             self.controller.set_allow_state_changing(state);
         }
         let mut raw = self.controller.allow_raw();
-        if components::checkbox(ui, &mut raw, "Allow unmodelled raw services").changed()
-        {
+        if components::checkbox(ui, &mut raw, "Allow unmodelled raw services").changed() {
             self.controller.set_allow_raw(raw);
         }
         components::tree_branch(ui, "diag-ecu-data", "Virtual ECU data", |ui| {
@@ -94,8 +93,7 @@ impl DiagnosticsPanel {
             for dtc in self.controller.dtcs() {
                 ui.monospace(format!("DTC {:06X} status 0x{:02X}", dtc.code, dtc.status));
             }
-            if components::button(ui, ButtonKind::Destructive, "Reset virtual ECU", true).clicked()
-            {
+            if components::button(ui, ButtonKind::Destructive, "Reset virtual ECU", true).clicked() {
                 self.controller.reset_ecu();
             }
         });
@@ -276,9 +274,9 @@ impl DiagnosticsPanel {
                             show_outcome(ui, &entry.outcome);
                             ui.monospace(format!("{} ms", entry.elapsed.as_millis()));
                         });
-                        ui.monospace(format!("TX  {}", hex(&entry.request_bytes)));
+                        ui.monospace(format!("TX  {}", history_preview(&entry.request_bytes)));
                         if !entry.response_bytes.is_empty() {
-                            ui.monospace(format!("RX  {}", hex(&entry.response_bytes)));
+                            ui.monospace(format!("RX  {}", history_preview(&entry.response_bytes)));
                         }
                         if entry.pending_count != 0 {
                             ui.label(format!("{} pending responses", entry.pending_count));
@@ -305,6 +303,18 @@ impl DiagnosticsPanel {
         ui.separator();
         detail_view(ui, entry);
     }
+}
+
+/// Keep the history rendering cost bounded; the selected detail retains full bytes.
+fn history_preview(bytes: &[u8]) -> String {
+    const PREVIEW_BYTES: usize = 32;
+    let shown = bytes.len().min(PREVIEW_BYTES);
+    let mut preview = hex(&bytes[..shown]);
+    if shown < bytes.len() {
+        use std::fmt::Write as _;
+        let _ = write!(preview, " … (+{} bytes)", bytes.len() - shown);
+    }
+    preview
 }
 
 fn hex_field(ui: &mut egui::Ui, name: &str, value: &mut String, limit: Option<usize>) {
@@ -431,6 +441,20 @@ mod tests {
         assert_eq!(panel.selected, Some(number));
         assert!(!panel.controller.allow_state_changing());
         assert!(!panel.controller.allow_raw());
+    }
+
+    #[test]
+    fn history_preview_preserves_short_payloads_and_discloses_truncation() {
+        assert_eq!(history_preview(&[]), "");
+        assert_eq!(
+            history_preview(&[0x22, 0xF1, 0x90]),
+            hex(&[0x22, 0xF1, 0x90])
+        );
+        let payload = vec![0xA5; 64];
+        assert_eq!(
+            history_preview(&payload),
+            format!("{} … (+32 bytes)", hex(&payload[..32]))
+        );
     }
 
     #[test]
