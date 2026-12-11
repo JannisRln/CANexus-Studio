@@ -2101,17 +2101,17 @@ fn widgets_menu(
     busy: bool,
 ) -> Option<WorkspaceCommand> {
     let Some(page) = page else {
-        ui.add_enabled(false, egui::Button::new("Widgets"))
+        ds::button(ui, ButtonKind::Quiet, "Widgets", false)
             .on_disabled_hover_text("Create or select a page in this window first.");
         return None;
     };
     if busy {
-        ui.add_enabled(false, egui::Button::new("Widgets"))
+        ds::button(ui, ButtonKind::Quiet, "Widgets", false)
             .on_disabled_hover_text("Wait for the project operation to finish.");
         return None;
     }
     let mut command = None;
-    ui.menu_button("Widgets", |ui| {
+    ds::menu(ui, "Widgets", |ui| {
         ui.label(format!("Insert into {}", page.name));
         ui.separator();
         let query_id = ui.make_persistent_id("widget-catalog-query");
@@ -2119,16 +2119,17 @@ fn widgets_menu(
             .ctx()
             .data_mut(|data| data.get_temp::<String>(query_id))
             .unwrap_or_default();
-        let search_label = ui.label("Search widgets");
         ui.horizontal(|ui| {
-            ui.add(
+            ds::text_field(
+                ui,
+                "Search widgets",
                 egui::TextEdit::singleline(&mut query)
                     .char_limit(128)
                     .hint_text("Name or protocol")
                     .desired_width(160.0),
-            )
-            .labelled_by(search_label.id);
-            if ui.button("Clear search").clicked() {
+                false,
+            );
+            if ds::button(ui, ButtonKind::Quiet, "Clear search", true).clicked() {
                 query.clear();
             }
         });
@@ -2140,13 +2141,14 @@ fn widgets_menu(
             }
             matches += 1;
             let instance = widget("", kind, label);
-            if ui
-                .add_enabled(
-                    total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
-                    egui::Button::new(label),
-                )
-                .on_disabled_hover_text("Widget or workspace instance limit reached.")
-                .clicked()
+            if ds::button(
+                ui,
+                ButtonKind::Quiet,
+                label,
+                total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
+            )
+            .on_disabled_hover_text("Widget or workspace instance limit reached.")
+            .clicked()
             {
                 match builtin_add_command(page, total, kind, label) {
                     Ok(add) => {
@@ -2160,6 +2162,13 @@ fn widgets_menu(
                 }
             }
         }
+        if native
+            .iter()
+            .any(|item| catalog_matches(&item.binding.plugin, &item.title, &query))
+        {
+            ui.separator();
+            ui.weak("Plugin widgets");
+        }
         for item in native {
             if !catalog_matches(&item.binding.plugin, &item.title, &query) {
                 continue;
@@ -2171,7 +2180,7 @@ fn widgets_menu(
             }
         }
         if matches == 0 {
-            ui.label("No matching widgets.");
+            ds::empty_state(ui, "No matching widgets.");
         }
         ui.ctx().data_mut(|data| data.insert_temp(query_id, query));
     });
@@ -2203,13 +2212,15 @@ fn native_add_button(
     page: &WorkspacePage,
     total: usize,
 ) -> Option<WorkspaceCommand> {
-    if !ui
-        .add_enabled(
-            total < MAX_WORKSPACE_WIDGETS,
-            egui::Button::new(&widget.title),
-        )
-        .on_hover_text(&widget.binding.plugin)
-        .clicked()
+    if !ds::button(
+        ui,
+        ButtonKind::Quiet,
+        &widget.title,
+        total < MAX_WORKSPACE_WIDGETS,
+    )
+    .on_hover_text(&widget.binding.plugin)
+    .on_disabled_hover_text("Workspace instance limit reached.")
+    .clicked()
     {
         return None;
     }
