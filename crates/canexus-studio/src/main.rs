@@ -25,6 +25,7 @@ mod project_navigation;
 mod project_pages;
 mod project_start;
 mod project_ui;
+mod property_inspector;
 mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
@@ -523,6 +524,7 @@ struct Panels<'a> {
     primary: &'a mut Trace,
     comparison: &'a mut Trace,
     inspector_source: &'a mut Panel,
+    inspector_states: &'a mut HashMap<Panel, property_inspector::InspectorState>,
     column_presets: &'a mut Vec<workspace_layout::ColumnPreset>,
     preset_name: &'a mut String,
     preset_message: &'a mut Option<String>,
@@ -694,6 +696,12 @@ impl DockContent<Panel> for Panels<'_> {
                             ui.ctx().request_repaint();
                         }
                     });
+                } else if self.project_bindings.as_deref().is_some_and(|bindings| {
+                    bindings
+                        .iter()
+                        .any(|binding| binding.panel() == *panel && binding.is_inspector())
+                }) {
+                    self.show_inspector(ui, *panel);
                 } else if let Some(binding) =
                     self.project_bindings.as_deref_mut().and_then(|bindings| {
                         bindings
@@ -725,74 +733,7 @@ impl DockContent<Panel> for Panels<'_> {
                     ui.label("Widget instance unavailable");
                 }
             }
-            Panel::Inspector => {
-                if self.project_bindings.is_some()
-                    && !self.extra_traces.contains_key(self.inspector_source)
-                {
-                    ui.label("Add a Trace to this page to inspect raw frames.");
-                    return;
-                }
-                let (trace, name, snapshot) =
-                    if let Some(extra) = self.extra_traces.get_mut(self.inspector_source) {
-                        let (trace, snapshot, _) = extra.parts();
-                        let name = self
-                            .project_bindings
-                            .as_deref()
-                            .and_then(|bindings| {
-                                bindings
-                                    .iter()
-                                    .find(|binding| binding.panel() == *self.inspector_source)
-                            })
-                            .map_or("Trace", project_pages::Binding::title);
-                        (trace, name, snapshot)
-                    } else if *self.inspector_source == Panel::ComparisonTrace {
-                        (
-                            &mut *self.comparison,
-                            "Comparison Trace",
-                            self.comparison_snapshot,
-                        )
-                    } else {
-                        (&mut *self.primary, "Trace", self.snapshot)
-                    };
-                let view = ViewContext {
-                    origins: Some(&snapshot.time_origins),
-                    dbc: self.signals.dbc_library().slots(),
-                    base: trace.controls.display.base,
-                    zone: trace_format::Zone::for_view(trace.controls.display.utc),
-                    ..ViewContext::default()
-                };
-                if let Some(event) = trace.bus_events.selected {
-                    if trace_bus_events::inspector(ui, &event, &view) {
-                        trace.bus_events.selected = None;
-                    }
-                } else {
-                    let clear_selection = inspector(
-                        ui,
-                        name,
-                        trace.selected.is_some(),
-                        trace.inspected_frame(snapshot),
-                        &view,
-                    );
-                    if clear_selection {
-                        trace.selected = None;
-                    }
-                    if let Some(event) = trace.inspected_frame(snapshot).copied() {
-                        let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
-                        trace.bookmarks.borrow_mut().action_button(
-                            ui,
-                            *self.inspector_source,
-                            &event,
-                            rel,
-                        );
-                        inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
-                        if ui.button("Show exact frame in Plot").clicked() {
-                            self.signals.focus_frame(&event);
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                }
-                ui.label(format!("Following {}", name));
-            }
+            Panel::Inspector => self.show_inspector(ui, *panel),
         }
     }
 
@@ -863,6 +804,127 @@ fn filters_toggle_label(open: bool, active: usize) -> String {
 }
 
 impl Panels<'_> {
+    /// Render the same Inspector for standalone and portable widget instances.
+    fn show_inspector(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        canexus_studio::design_system::native_scope(ui, |ui| {
+            ui.push_id(panel, |ui| self.inspector_body(ui, panel));
+        });
+    }
+
+    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
+        use property_inspector::FramePin;
+
+        let choices: Vec<_> = self.project_bindings.as_deref().map_or_else(
+            || {
+                vec![
+                    (Panel::Trace, "Trace"),
+                    (Panel::ComparisonTrace, "Comparison Trace"),
+                ]
+            },
+            |bindings| {
+                bindings
+                    .iter()
+                    .filter(|binding| binding.is_trace())
+                    .map(|binding| (binding.panel(), binding.title()))
+                    .collect()
+            },
+        );
+        let followed = *self.inspector_source;
+        let state = self.inspector_states.entry(panel).or_default();
+        ds::chrome(ui, ds::ChromeKind::WidgetToolbar, |ui| {
+            let selected = state.local_source.map_or("Follow selection", |source| {
+                choices
+                    .iter()
+                    .find(|(candidate, _)| *candidate == source)
+                    .map_or("Unavailable source", |(_, name)| *name)
+            });
+            let mut local = state.local_source;
+            ds::combo(ui, "inspector-source", "Source", selected, |ui| {
+                ui.selectable_value(&mut local, None, "Follow selection");
+                for (source, name) in &choices {
+                    ui.selectable_value(&mut local, Some(*source), *name);
+                }
+            });
+            state.select_source(local);
+            if state.pin.is_some()
+                && ds::button(ui, ButtonKind::Quiet, "Unpin frame", true).clicked()
+            {
+                state.pin = None;
+            }
+        });
+        let source = state.source(followed);
+        let Some((_, name)) = choices.iter().find(|(candidate, _)| *candidate == source) else {
+            ds::status(ui, StatusKind::Warning, "Inspector source unavailable");
+            ds::empty_state(ui, "Choose an available Trace on this page.");
+            return;
+        };
+        let (trace, snapshot) = if let Some(extra) = self.extra_traces.get_mut(&source) {
+            let (trace, snapshot, _) = extra.parts();
+            (trace, snapshot)
+        } else if self.project_bindings.is_some() {
+            ds::status(ui, StatusKind::Warning, "Trace view unavailable");
+            return;
+        } else if source == Panel::ComparisonTrace {
+            (&mut *self.comparison, self.comparison_snapshot)
+        } else {
+            (&mut *self.primary, self.snapshot)
+        };
+        let view = ViewContext {
+            origins: Some(&snapshot.time_origins),
+            dbc: self.signals.dbc_library().slots(),
+            base: trace.controls.display.base,
+            zone: trace_format::Zone::for_view(trace.controls.display.utc),
+            ..ViewContext::default()
+        };
+        if let Some(pin) = state.pin {
+            ds::status(ui, StatusKind::Info, "Pinned frame · read only");
+            if let Some(event) = pin.resolve(source, snapshot) {
+                inspector(ui, name, true, Some(event), &view);
+            } else {
+                ds::status(ui, StatusKind::Warning, "Pinned frame unavailable");
+                ds::empty_state(ui, "The exact observation is outside this snapshot or session.");
+            }
+            return;
+        }
+        if let Some(event) = trace.bus_events.selected {
+            if trace_bus_events::inspector(ui, &event, &view) {
+                trace.bus_events.selected = None;
+            }
+        } else {
+            let selected = trace.inspected_frame(snapshot).copied();
+            if ds::button(ui, ButtonKind::Secondary, "Pin frame", selected.is_some()).clicked() {
+                if let Some(event) = selected {
+                    state.pin = Some(FramePin::new(source, snapshot, &event));
+                }
+            }
+            let clear_selection = inspector(
+                ui,
+                name,
+                trace.selected.is_some(),
+                selected.as_ref(),
+                &view,
+            );
+            if clear_selection {
+                trace.selected = None;
+            }
+            if let Some(event) = trace.inspected_frame(snapshot).copied() {
+                let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
+                trace
+                    .bookmarks
+                    .borrow_mut()
+                    .action_button(ui, source, &event, rel);
+                inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
+                if ds::button(ui, ButtonKind::Secondary, "Show exact frame in Plot", true).clicked()
+                {
+                    self.signals.focus_frame(&event);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        ds::status(ui, StatusKind::Neutral, &format!("Following {name}"));
+    }
+
     /// Paging actions have stable geometry, independent of changing status text.
     fn page_controls(
         ui: &mut egui::Ui,
@@ -2437,6 +2499,7 @@ struct App {
     extra_traces: HashMap<Panel, extra_trace::ExtraTrace>,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
+    inspector_states: HashMap<Panel, property_inspector::InspectorState>,
     pending_plot_jump: Option<PendingPlotJump>,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     canopen: canopen_panel::CanopenPanel,
@@ -2898,6 +2961,7 @@ impl App {
             },
             extra_traces: HashMap::new(),
             inspector_source: Panel::Trace,
+            inspector_states: HashMap::new(),
             pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             canopen: canopen_panel::CanopenPanel::default(),
@@ -3149,9 +3213,15 @@ impl App {
         views.comparison.restore(&mut self.comparison_trace, true);
         if !preserve_runtime {
             self.extra_traces.clear();
+            self.inspector_states.clear();
             self.inspector_source = Panel::Trace;
         }
         let pages = self.project_pages.as_ref();
+        self.inspector_states.retain(|panel, _| {
+            pages.map_or(*panel == Panel::Inspector, |pages| {
+                pages.contains_dynamic_panel(*panel)
+            })
+        });
         self.extra_traces.retain(|panel, trace| {
             let exists = pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel));
             if exists
@@ -3304,6 +3374,13 @@ impl App {
             let index = match panel {
                 Panel::Trace => 0,
                 Panel::ComparisonTrace => 1,
+                Panel::Inspector => {
+                    return pages
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.is_inspector())
+                        .map_or(panel, project_pages::Binding::panel);
+                }
                 Panel::Plot => {
                     return pages
                         .graphics_panels()
@@ -4542,6 +4619,9 @@ impl App {
             trace.reset();
         }
         self.pending_plot_jump = None;
+        for state in self.inspector_states.values_mut() {
+            state.pin = None;
+        }
         self.trace.selected = None;
         self.comparison_trace.selected = None;
         self.trace.diff_reference = None;
@@ -4747,8 +4827,19 @@ impl eframe::App for App {
         for (panel, trace) in &mut self.extra_traces {
             if (self.layout.contains(panel)
                 && (visible(*panel)
-                    || (*panel == self.inspector_source && visible(Panel::Inspector))))
-                || pages.is_some_and(|pages| pages.detached_trace_visible(*panel))
+                    || pages.is_some_and(|pages| {
+                        pages.bindings.iter().any(|binding| {
+                            binding.is_inspector()
+                                && visible(binding.panel())
+                                && self.inspector_states.get(&binding.panel()).map_or(
+                                    self.inspector_source,
+                                    |state| state.source(self.inspector_source),
+                                ) == *panel
+                        })
+                    })))
+                || pages.is_some_and(|pages| {
+                    pages.detached_trace_visible(*panel, &self.inspector_states)
+                })
                 || (pages.is_some_and(|pages| pages.contains_visible_panel(&self.layout, *panel))
                     && self
                         .pending_plot_jump
@@ -5174,6 +5265,7 @@ impl eframe::App for App {
                     primary: &mut self.trace,
                     comparison: &mut self.comparison_trace,
                     inspector_source: $inspector,
+                    inspector_states: &mut self.inspector_states,
                     column_presets: &mut self.column_presets,
                     preset_name: &mut self.preset_name,
                     preset_message: &mut self.preset_message,
