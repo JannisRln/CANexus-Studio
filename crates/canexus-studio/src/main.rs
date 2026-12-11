@@ -3181,6 +3181,184 @@ impl App {
         ui.ctx().set_theme(theme);
     }
 
+    /// Keep critical acquisition loss and diagnostic access outside the scrolling detail strip.
+    fn shell_diagnostics(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let error = self.error.as_deref().or(snapshot.error.as_deref());
+        let project_error = self.project.error();
+        let spill_error = self.spill_pager.error();
+        let resource_error = self.resource_manager.as_ref().err();
+        let has_error = error.is_some()
+            || project_error.is_some()
+            || spill_error.is_some()
+            || resource_error.is_some();
+        let mut label = egui::RichText::new("Diagnostics");
+        if has_error {
+            label = egui::RichText::new("Diagnostics: error").color(ui.visuals().error_fg_color);
+        }
+        ui.menu_button(label, |ui| {
+            ui.label("Current application diagnostics");
+            if let Some(error) = self.error.as_deref() {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if let Some(error) = snapshot.error.as_deref() {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if let Some(error) = project_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if let Some(error) = spill_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if let Some(error) = resource_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if let Some(message) = &self.layout_message {
+                ui.label(message);
+            }
+            if let Some(message) = self.project.workspace_message() {
+                ui.label(message);
+            }
+            if self.source_choice == SourceChoice::Vector && self.capture.is_none() {
+                if let Err(reason) = self.hardware_request() {
+                    ui.colored_label(ui.visuals().warn_fg_color, reason);
+                }
+            }
+            if let Some(pressure) = snapshot.pressure {
+                capture_pressure_status(ui, pressure);
+            }
+            if let Some(spill) = &snapshot.spill {
+                ui.label(spill_ui::health_text(&spill.stats()));
+            }
+            if snapshot.waiting_for_release {
+                ui.label("Waiting for previous capture memory release");
+            }
+        });
+        acquisition_loss_status(ui, snapshot);
+    }
+
+    /// Render the existing runtime snapshot and service state without wrapping the dock area.
+    fn measurement_status(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        // Measurement counters must not wrap and move every docked panel.
+        stable_status_strip(ui, "measurement-status", |ui| {
+            let state = match &self.capture {
+                Some(capture) if capture.is_stopping() => "Stopping",
+                Some(_) => "Capturing",
+                None => "Stopped",
+            };
+            match state {
+                "Capturing" => {
+                    ui.colored_label(design_system::success_color(ui.visuals()), state);
+                }
+                "Stopping" => {
+                    ui.colored_label(ui.visuals().warn_fg_color, state);
+                }
+                _ => {
+                    ui.strong(state);
+                }
+            }
+            if snapshot.waiting_for_release {
+                ui.label("Waiting for previous capture memory release");
+            }
+            if let Some(cap) = capture::retention_test_cap_label() {
+                // A stray test variable must never silently shrink retention.
+                ui.label(cap);
+            }
+            let counters = format!(
+                "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
+                snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
+            );
+            let counter_response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
+                ui.colored_label(ui.visuals().warn_fg_color, counters)
+            } else {
+                ui.label(counters)
+            };
+            counter_response.on_hover_text(
+                "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
+            );
+            self.recording.status(ui);
+            if self.frozen[0].is_some() {
+                ui.label("View frozen");
+            }
+            if self.frozen[1].is_some() {
+                ui.label("Comparison view frozen");
+            }
+            // Hardware status shares the non-wrapping measurement line.
+            for status in self
+                .capture
+                .as_ref()
+                .map(Capture::hardware_statuses)
+                .unwrap_or_default()
+            {
+                let line = status.line();
+                if status.health.tx_armed {
+                    ui.colored_label(ui.visuals().warn_fg_color, line);
+                } else {
+                    ui.label(line);
+                }
+            }
+            match &self.resource_manager {
+                Ok(manager) => {
+                    let usage = manager.usage();
+                    ui.label(format!(
+                        "Managed RAM {:.1}/{:.1} MiB",
+                        usage.live_bytes() as f64 / (1024.0 * 1024.0),
+                        manager.profile().total_bytes() as f64 / (1024.0 * 1024.0),
+                    ))
+                    .on_hover_text("Set CANEXUS_RAM_MIB before launching to override the profile.");
+                }
+                Err(error) => {
+                    ui.label(error);
+                }
+            }
+            let (held, peak) =
+                snapshot
+                    .query
+                    .iter()
+                    .flatten()
+                    .fold((0, 0), |(held, peak), query| {
+                        (
+                            held + query.state.memory_bytes,
+                            peak + query.state.peak_bytes,
+                        )
+                    });
+            if held > 0 {
+                const MIB: f64 = 1024.0 * 1024.0;
+                ui.label(format!(
+                    "Search index {:.1} MiB (scan peak {:.1})",
+                    held as f64 / MIB,
+                    peak as f64 / MIB
+                ))
+                .on_hover_text(
+                    "Whole-history Trace search results of both views. Held outside the managed RAM budget.",
+                );
+            }
+            if let Some(pressure) = snapshot.pressure {
+                capture_pressure_status(ui, pressure);
+            }
+            if let Some(spill) = &snapshot.spill {
+                ui.label(spill_ui::health_text(&spill.stats()));
+            }
+            if let Some(error) = self.spill_pager.error() {
+                ui.label(error);
+            }
+            self.project.status(ui, self.signals.project_dbc_count());
+            self.spill.status(ui, self.recording.directory());
+            if self.project_first {
+                if let Some(message) = &self.layout_message {
+                    ui.label(message);
+                }
+                if let Some(message) = self.project.workspace_message() {
+                    ui.label(message);
+                }
+            }
+        });
+        if !self.project_first {
+            if let Some(error) = self.error.as_ref().or(snapshot.error.as_ref()) {
+                ui.label(error);
+            }
+        }
+    }
+
     fn about_dialog(&mut self, ctx: &egui::Context) {
         if !self.about_open {
             return;
@@ -5037,13 +5215,15 @@ impl eframe::App for App {
                 self.plugins.prune_docked(pages.model());
             }
         }
-        let page_command = self.project_pages.as_mut().and_then(|pages| {
-            ui.add_enabled_ui(!self.project.workspace_busy(), |ui| {
-                pages.controls(ui, &native_widgets)
+        let page_command = if self.project_first {
+            None
+        } else {
+            let busy = self.project.workspace_busy();
+            self.project_pages.as_mut().and_then(|pages| {
+                ui.add_enabled_ui(!busy, |ui| pages.controls(ui, &native_widgets))
+                    .inner
             })
-            .inner
-        });
-        let page_command = menu_page_command.or(page_command);
+        };
         if self.workspace_panels_open && self.project.open_project().is_none() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -5064,124 +5244,32 @@ impl eframe::App for App {
         if let Some(change) = self.recording.replay_bar(ui) {
             self.apply_view_change(change);
         }
-        // Measurement counters must not wrap and move every docked panel.
-        stable_status_strip(ui, "measurement-status", |ui| {
-            let state = match &self.capture {
-                Some(capture) if capture.is_stopping() => "Stopping",
-                Some(_) => "Capturing",
-                None => "Stopped",
-            };
-            match state {
-                "Capturing" => {
-                    ui.colored_label(design_system::success_color(ui.visuals()), state);
-                }
-                "Stopping" => {
-                    ui.colored_label(ui.visuals().warn_fg_color, state);
-                }
-                _ => {
-                    ui.strong(state);
-                }
-            }
-            if snapshot.waiting_for_release {
-                ui.label("Waiting for previous capture memory release");
-            }
-            if let Some(cap) = capture::retention_test_cap_label() {
-                // A stray test variable must never silently shrink retention.
-                ui.label(cap);
-            }
-            let counters = format!(
-                "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
-                snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
-            );
-            let counter_response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
-                ui.colored_label(ui.visuals().warn_fg_color, counters)
-            } else {
-                ui.label(counters)
-            };
-            counter_response.on_hover_text(
-                "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
-            );
-            self.recording.status(ui);
-            if self.frozen[0].is_some() {
-                ui.label("View frozen");
-            }
-            if self.frozen[1].is_some() {
-                ui.label("Comparison view frozen");
-            }
-            // Hardware status shares the non-wrapping measurement line.
-            for status in self
-                .capture
-                .as_ref()
-                .map(Capture::hardware_statuses)
-                .unwrap_or_default()
-            {
-                let line = status.line();
-                if status.health.tx_armed {
-                    ui.colored_label(ui.visuals().warn_fg_color, line);
-                } else {
-                    ui.label(line);
-                }
-            }
-            match &self.resource_manager {
-                Ok(manager) => {
-                    let usage = manager.usage();
-                    ui.label(format!(
-                        "Managed RAM {:.1}/{:.1} MiB",
-                        usage.live_bytes() as f64 / (1024.0 * 1024.0),
-                        manager.profile().total_bytes() as f64 / (1024.0 * 1024.0),
-                    ))
-                    .on_hover_text("Set CANEXUS_RAM_MIB before launching to override the profile.");
-                }
-                Err(error) => {
-                    ui.label(error);
-                }
-            }
-            let (held, peak) =
-                snapshot
-                    .query
-                    .iter()
-                    .flatten()
-                    .fold((0, 0), |(held, peak), query| {
-                        (
-                            held + query.state.memory_bytes,
-                            peak + query.state.peak_bytes,
-                        )
-                    });
-            if held > 0 {
-                const MIB: f64 = 1024.0 * 1024.0;
-                ui.label(format!(
-                    "Search index {:.1} MiB (scan peak {:.1})",
-                    held as f64 / MIB,
-                    peak as f64 / MIB
-                ))
-                .on_hover_text(
-                    "Whole-history Trace search results of both views. Held outside the managed RAM budget.",
-                );
-            }
-            if let Some(pressure) = snapshot.pressure {
-                capture_pressure_status(ui, pressure);
-            }
-            if let Some(spill) = &snapshot.spill {
-                ui.label(spill_ui::health_text(&spill.stats()));
-            }
-            if let Some(error) = self.spill_pager.error() {
-                ui.label(error);
-            }
-            self.project.status(ui, self.signals.project_dbc_count());
-            self.spill.status(ui, self.recording.directory());
-            if self.project_first {
-                if let Some(message) = &self.layout_message {
-                    ui.label(message);
-                }
-                if let Some(message) = self.project.workspace_message() {
-                    ui.label(message);
-                }
-            }
-        });
-        if let Some(error) = self.error.as_ref().or(snapshot.error.as_ref()) {
-            ui.label(error);
+        if self.project_first {
+            egui::Panel::bottom("application-status").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    self.shell_diagnostics(ui, &snapshot);
+                    ui.separator();
+                    self.measurement_status(ui, &snapshot);
+                });
+            });
+        } else {
+            self.measurement_status(ui, &snapshot);
+            ui.separator();
         }
-        ui.separator();
+        let page_command = if self.project_first {
+            let busy = self.project.workspace_busy();
+            self.project_pages.as_mut().and_then(|pages| {
+                egui::Panel::bottom("application-pages")
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(!busy, |ui| pages.controls(ui, &native_widgets))
+                            .inner
+                    })
+                    .inner
+            })
+        } else {
+            page_command
+        };
+        let page_command = menu_page_command.or(page_command);
         let style = DockStyle::from_ui(ui);
         // Only a running, not yet stopping capture can transmit.
         let tx = self
@@ -5401,7 +5489,28 @@ impl eframe::App for App {
                         if class == egui::ViewportClass::EmbeddedWindow {
                             ui.label("Native windows are unavailable on this backend; using an embedded window.");
                         }
-                        let command = ui.add_enabled_ui(!busy, |ui| window.controls(ui, &model, &placement, &native_widgets)).inner;
+                        let menu_command = egui::MenuBar::new().ui(ui, |ui| {
+                            window.widgets_menu(ui, &model, &native_widgets, busy)
+                        }).inner;
+                        egui::Panel::bottom("detached-status").show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                acquisition_loss_status(ui, &snapshot);
+                                ui.separator();
+                                let state = match &self.capture {
+                                    Some(capture) if capture.is_stopping() => "Stopping",
+                                    Some(_) => "Capturing",
+                                    None => "Stopped",
+                                };
+                                ui.label(state);
+                                if snapshot.error.is_some() {
+                                    ui.colored_label(ui.visuals().error_fg_color, "Capture error");
+                                }
+                            });
+                        });
+                        let command = egui::Panel::bottom("detached-pages").show(ui, |ui| {
+                            ui.add_enabled_ui(!busy, |ui| window.controls(ui, &model, &placement, &native_widgets)).inner
+                        }).inner;
+                        let command = menu_command.or(command);
                         let mut chrome = None;
                         let maximized = window.maximized.filter(|panel| window.layout.contains(panel));
                         let mut panels = make_panels!(
@@ -5601,6 +5710,20 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+/// Distinguish acquisition losses from ordinary history eviction.
+fn acquisition_loss_status(ui: &mut egui::Ui, snapshot: &Snapshot) {
+    let label = format!(
+        "RAM rejected: {} / Queue lost: {}",
+        snapshot.rejected, snapshot.receiver_loss
+    );
+    let response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
+        ui.colored_label(ui.visuals().warn_fg_color, label)
+    } else {
+        ui.label(label)
+    };
+    response.on_hover_text("Acquisition loss counters; Trace retention eviction is separate.");
 }
 
 fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
