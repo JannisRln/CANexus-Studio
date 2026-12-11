@@ -1509,6 +1509,8 @@ def verify_project_start(restart=False):
     click("Use this folder")
     click("Create project")
     find("No project pages yet", "label")
+    assert not find("Widgets", "button").get_state_set().contains(
+        Atspi.StateType.ENABLED), "widget catalog enabled without an active page"
     absent("Add widget")
     absent("Trace")
     assert manifest.is_file()
@@ -1520,11 +1522,11 @@ def verify_project_start(restart=False):
     click("Create page")
     find("Engine | 0 widgets", "label")
     absent("Trace")
-    click_at_screen_position("Add widget", "button")
+    click_at_screen_position("Widgets", "button")
     click("Trace")
     find("Engine | 1 widgets", "label")
     find("Trace", "page tab")
-    click_at_screen_position("Add widget", "button")
+    click_at_screen_position("Widgets", "button")
     click("Measurement Configuration")
     find("Engine | 2 widgets", "label")
     click("Measurement Configuration", "page tab")
