@@ -100,6 +100,9 @@ impl ProjectDirtyState {
 pub struct ProjectSaveReport {
     /// Outcome of the combined channel and script manifest edit.
     pub manifest: WorkspaceSaveOutcome,
+    /// Prepared resource metadata for submitted script references, if any.
+    /// Available even if subsequent page publication fails.
+    pub script_project: Option<LoadedProject>,
     /// Outcome of the page publication, including conflicts or partial writes.
     pub pages: Result<WorkspaceSaveOutcome, WorkspaceSaveError>,
 }
@@ -277,9 +280,21 @@ impl WorkspaceEdit {
         {
             edited = Self::prepare_channels(&edited, channels)?;
         }
-        if let Some(scripts) = draft.scripts.as_ref().filter(|_| dirty.scripts) {
-            (edited, _) = self.prepare_scripts(&edited, scripts)?;
-        }
+        let script_project = if let Some(scripts) = &draft.scripts {
+            if dirty.scripts {
+                let (next, loaded) = self.prepare_scripts(&edited, scripts)?;
+                edited = next;
+                Some(loaded)
+            } else {
+                Some(load_str_with_pages(
+                    &self.path,
+                    &edited,
+                    self.workspace.clone(),
+                )?)
+            }
+        } else {
+            None
+        };
         self.pages
             .preflight_locked(&self.path, draft.workspace.as_ref())?;
         let manifest = if edited == self.original {
@@ -289,7 +304,11 @@ impl WorkspaceEdit {
             WorkspaceSaveOutcome::Updated
         };
         let pages = self.save_workspace_locked(draft.workspace.as_ref());
-        Ok(ProjectSaveReport { manifest, pages })
+        Ok(ProjectSaveReport {
+            manifest,
+            script_project,
+            pages,
+        })
     }
 
     /// Saves independently discovered pages; never rewrites the manifest.
