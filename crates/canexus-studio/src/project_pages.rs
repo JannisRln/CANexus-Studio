@@ -1108,6 +1108,169 @@ fn window_menu(ui: &mut egui::Ui, page: &str, windows: &WindowPlacement) -> Opti
     command
 }
 
+/// Menu drafts are local to the individual page and popup, never shared across tabs.
+#[derive(Clone)]
+struct PageMenuDraft {
+    title: String,
+    file: String,
+    copy: String,
+}
+
+fn page_menu(
+    ui: &mut egui::Ui,
+    page: &WorkspacePage,
+    model: &WorkspaceDefinition,
+    windows: &WindowPlacement,
+) -> Option<PageAction> {
+    let draft_id = ui.make_persistent_id(("page-menu-draft", &page.id));
+    let mut draft = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<PageMenuDraft>(draft_id))
+        .unwrap_or_else(|| PageMenuDraft {
+            title: page.name.clone(),
+            file: page.id.clone(),
+            copy: String::new(),
+        });
+    let mut action = None;
+    ui.menu_button("Rename", |ui| {
+        let label = ui.label("Display title");
+        ui.add(egui::TextEdit::singleline(&mut draft.title).char_limit(128))
+            .labelled_by(label.id);
+        if ui
+            .add_enabled(
+                !draft.title.trim().is_empty() && draft.title != page.name,
+                egui::Button::new("Rename display title"),
+            )
+            .clicked()
+        {
+            action = Some(PageAction::Workspace(WorkspaceCommand::RenamePage {
+                page: page.id.clone(),
+                name: draft.title.trim().to_owned(),
+            }));
+            ui.close();
+        }
+        ui.separator();
+        ui.collapsing("Page file identity", |ui| {
+            let label = ui.label("Page file name");
+            ui.add(egui::TextEdit::singleline(&mut draft.file).char_limit(64))
+                .labelled_by(label.id);
+            let valid = canexus_project::valid_page_name(&draft.file)
+                && model.pages().iter().all(|other| other.id != draft.file);
+            if ui
+                .add_enabled(valid, egui::Button::new("Rename page file"))
+                .clicked()
+            {
+                action = Some(PageAction::Workspace(WorkspaceCommand::RenamePageFile {
+                    page: page.id.clone(),
+                    new_id: draft.file.clone(),
+                }));
+                ui.close();
+            }
+        });
+    });
+    let supported = page.widgets.iter().all(|widget| {
+        widget.configuration_version == 1
+            && (widget.kind == NATIVE_WIDGET_KIND
+                || CATALOG.iter().any(|(kind, _)| *kind == widget.kind))
+    });
+    let widget_count: usize = model.pages().iter().map(|page| page.widgets.len()).sum();
+    ui.add_enabled_ui(
+        supported
+            && model.pages().len() < MAX_WORKSPACE_PAGES
+            && widget_count + page.widgets.len() <= MAX_WORKSPACE_WIDGETS,
+        |ui| {
+            ui.menu_button("Duplicate page", |ui| {
+                let label = ui.label("New page file name (required)");
+                ui.add(egui::TextEdit::singleline(&mut draft.copy).char_limit(64))
+                    .labelled_by(label.id);
+                let valid = canexus_project::valid_page_name(&draft.copy)
+                    && model.pages().iter().all(|other| other.id != draft.copy);
+                if ui
+                    .add_enabled(valid, egui::Button::new("Create copy"))
+                    .clicked()
+                {
+                    let ids = page
+                        .widgets
+                        .iter()
+                        .map(|widget| fresh_id().map(|id| (widget.id.clone(), id)))
+                        .collect::<Result<Vec<_>, _>>();
+                    match ids {
+                        Ok(widget_ids) => {
+                            action = Some(PageAction::Workspace(WorkspaceCommand::DuplicatePage {
+                                page: page.id.clone(),
+                                id: draft.copy.clone(),
+                                name: draft.copy.clone(),
+                                widget_ids,
+                            }));
+                            ui.close();
+                        }
+                        Err(error) => {
+                            ui.label(error);
+                        }
+                    }
+                }
+            })
+            .response
+            .on_disabled_hover_text("Unsupported widget provider or workspace limit reached");
+        },
+    );
+    ui.separator();
+    if let Some(command) = window_menu(ui, &page.id, windows) {
+        action = Some(PageAction::Window(command));
+    }
+    let index = model
+        .pages()
+        .iter()
+        .position(|other| other.id == page.id)
+        .expect("page in model");
+    if ui
+        .add_enabled(index > 0, egui::Button::new("Move page left"))
+        .clicked()
+    {
+        action = Some(PageAction::Workspace(WorkspaceCommand::ReorderPage {
+            page: page.id.clone(),
+            index: index - 1,
+        }));
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            index + 1 < model.pages().len(),
+            egui::Button::new("Move page right"),
+        )
+        .clicked()
+    {
+        action = Some(PageAction::Workspace(WorkspaceCommand::ReorderPage {
+            page: page.id.clone(),
+            index: index + 1,
+        }));
+        ui.close();
+    }
+    ui.separator();
+    ui.add_enabled_ui(model.pages().len() > 1, |ui| {
+        ui.menu_button("Delete page", |ui| {
+            ui.label(format!("Remove {} and its widgets?", page.name));
+            if ui.button("Confirm delete").clicked() {
+                action = Some(PageAction::Workspace(WorkspaceCommand::RemovePage {
+                    page: page.id.clone(),
+                    discard_widgets: true,
+                }));
+                ui.close();
+            }
+        })
+        .response
+        .on_disabled_hover_text("The last page cannot be removed by the current save service");
+    });
+    if action.is_some() {
+        ui.ctx()
+            .data_mut(|data| data.remove::<PageMenuDraft>(draft_id));
+    } else {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(draft_id, draft));
+    }
+    action
+}
+
 /// Presentation-only requests emitted by widget chrome.
 pub(crate) enum WidgetChromeAction {
     ToggleMaximize(Panel),
@@ -1161,15 +1324,12 @@ pub(crate) struct ProjectPages {
     pub(crate) bindings: Vec<Binding>,
     slots: WidgetSlots,
     graph: Graph,
-    name_input: String,
-    file_name_input: String,
     new_page_name: String,
     new_page_title: String,
     catalog_query: String,
     selected_widget: String,
     widget_title: String,
     target_page: String,
-    remove_confirmed: bool,
     widget_transfer_open: bool,
     maximized: Option<Panel>,
     windows: WindowPlacement,
@@ -1284,8 +1444,6 @@ impl ProjectPages {
         let projection = root_projection(&model, &directory, &mut slots)?;
         let detached = build_detached(&model, &windows, &directory, &mut slots, &mut Vec::new())?;
         let views = combined_views(projection.views, &detached);
-        let name_input = active_page(&model).name.clone();
-        let file_name_input = active_page(&model).id.clone();
         Ok((
             Self {
                 model,
@@ -1294,15 +1452,12 @@ impl ProjectPages {
                 bindings: projection.bindings,
                 slots,
                 graph: projection.graph,
-                name_input,
-                file_name_input,
                 new_page_name: String::new(),
                 new_page_title: String::new(),
                 catalog_query: String::new(),
                 selected_widget: String::new(),
                 widget_title: String::new(),
                 target_page: String::new(),
-                remove_confirmed: false,
                 widget_transfer_open: false,
                 maximized: None,
                 windows,
@@ -1482,6 +1637,10 @@ impl ProjectPages {
         &mut self,
         command: WorkspaceCommand,
     ) -> Result<(Layout<Panel>, Views), String> {
+        let mut windows = self.windows.clone();
+        if let WorkspaceCommand::RenamePageFile { page, new_id } = &command {
+            windows.rename_page(page, new_id);
+        }
         let model = if self.unconfigured {
             let WorkspaceCommand::AddPage { id, name } = command else {
                 return Err("Create a project page first".into());
@@ -1493,7 +1652,7 @@ impl ProjectPages {
             model.apply(command).map_err(|error| error.to_string())?;
             model
         };
-        self.install_model(model, self.windows.clone(), false)
+        self.install_model(model, windows, false)
     }
 
     pub(crate) fn apply_window(
@@ -1535,10 +1694,6 @@ impl ProjectPages {
         self.unconfigured = unconfigured;
         self.bindings = projection.bindings;
         self.graph = projection.graph;
-        self.name_input.clone_from(&active_page(&self.model).name);
-        self.file_name_input
-            .clone_from(&active_page(&self.model).id);
-        self.remove_confirmed = false;
         self.widget_title.clear();
         Ok((projection.layout, views))
     }
@@ -1583,9 +1738,6 @@ impl ProjectPages {
             if duplicate {
                 ui.label("This page file name already exists.");
             }
-            if valid && !duplicate {
-                ui.label(format!("canexus/pages/{}.toml", self.new_page_name));
-            }
             if ui
                 .add_enabled(
                     valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
@@ -1624,7 +1776,7 @@ impl ProjectPages {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (index, page) in self.model.pages().iter().enumerate() {
+                    for page in self.model.pages() {
                         if !self.has_pages() || page.floating {
                             continue;
                         }
@@ -1655,32 +1807,10 @@ impl ProjectPages {
                                 }
                             }
                             tab.context_menu(|ui| {
-                                if let Some(action) = window_menu(ui, &page.id, &self.windows) {
-                                    window_action = Some(PageAction::Window(action));
-                                }
-                                ui.separator();
-                                if ui
-                                    .add_enabled(index > 0, egui::Button::new("Move page left"))
-                                    .clicked()
+                                if let Some(action) =
+                                    page_menu(ui, page, &self.model, &self.windows)
                                 {
-                                    command = Some(WorkspaceCommand::ReorderPage {
-                                        page: page.id.clone(),
-                                        index: index - 1,
-                                    });
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        index + 1 < self.model.pages().len(),
-                                        egui::Button::new("Move page right"),
-                                    )
-                                    .clicked()
-                                {
-                                    command = Some(WorkspaceCommand::ReorderPage {
-                                        page: page.id.clone(),
-                                        index: index + 1,
-                                    });
-                                    ui.close();
+                                    window_action = Some(action);
                                 }
                             });
                         });
@@ -1815,94 +1945,8 @@ impl ProjectPages {
             });
             ui.menu_button("Manage page", |ui| {
                 let page = active_page(&self.model);
-                if let Some(action) = window_menu(ui, &page.id, &self.windows) {
-                    window_action = Some(PageAction::Window(action));
-                }
-                ui.separator();
-                ui.label(format!("File: canexus/pages/{}.toml", page.id));
-                let file_label = ui.label("Page file name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.file_name_input)
-                        .char_limit(64)
-                        .hint_text("engine-analysis"),
-                )
-                .labelled_by(file_label.id);
-                let valid = canexus_project::valid_page_name(&self.file_name_input);
-                let duplicate = self
-                    .model
-                    .pages()
-                    .iter()
-                    .any(|other| other.id != page.id && other.id == self.file_name_input);
-                if ui
-                    .add_enabled(
-                        valid && !duplicate && self.file_name_input != page.id,
-                        egui::Button::new("Rename page file"),
-                    )
-                    .clicked()
-                {
-                    command = Some(WorkspaceCommand::RenamePageFile {
-                        page: page.id.clone(),
-                        new_id: self.file_name_input.clone(),
-                    });
-                    ui.close();
-                }
-                let name_label = ui.label("Display title");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.name_input)
-                        .char_limit(128)
-                        .hint_text("Page name"),
-                )
-                .labelled_by(name_label.id);
-                if ui.button("Rename display title").clicked() {
-                    command = Some(WorkspaceCommand::RenamePage {
-                        page: page.id.clone(),
-                        name: self.name_input.clone(),
-                    });
-                    ui.close();
-                }
-                let index = self
-                    .model
-                    .pages()
-                    .iter()
-                    .position(|p| p.id == page.id)
-                    .expect("active page");
-                if ui
-                    .add_enabled(index > 0, egui::Button::new("Move page left"))
-                    .clicked()
-                {
-                    command = Some(WorkspaceCommand::ReorderPage {
-                        page: page.id.clone(),
-                        index: index - 1,
-                    });
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        index + 1 < self.model.pages().len(),
-                        egui::Button::new("Move page right"),
-                    )
-                    .clicked()
-                {
-                    command = Some(WorkspaceCommand::ReorderPage {
-                        page: page.id.clone(),
-                        index: index + 1,
-                    });
-                    ui.close();
-                }
-                ui.checkbox(&mut self.remove_confirmed, "Remove page and its widgets");
-                if ui
-                    .add_enabled(
-                        self.model.pages().len() > 1
-                            && (page.widgets.is_empty() || self.remove_confirmed),
-                        egui::Button::new("Delete page"),
-                    )
-                    .clicked()
-                {
-                    command = Some(WorkspaceCommand::RemovePage {
-                        page: page.id.clone(),
-                        discard_widgets: self.remove_confirmed,
-                    });
-                    ui.close();
+                if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
+                    window_action = Some(action);
                 }
             });
             ui.add_enabled_ui(self.model.pages().len() > 1, |ui| {
@@ -2135,40 +2179,8 @@ impl DetachedPage {
                                 }
                             }
                             tab.context_menu(|ui| {
-                                if let Some(command) = window_menu(ui, id, windows) {
-                                    action = Some(PageAction::Window(command));
-                                }
-                                let index = model
-                                    .pages()
-                                    .iter()
-                                    .position(|page| page.id == *id)
-                                    .unwrap();
-                                if ui
-                                    .add_enabled(index > 0, egui::Button::new("Move page left"))
-                                    .clicked()
-                                {
-                                    action = Some(PageAction::Workspace(
-                                        WorkspaceCommand::ReorderPage {
-                                            page: id.clone(),
-                                            index: index - 1,
-                                        },
-                                    ));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        index + 1 < model.pages().len(),
-                                        egui::Button::new("Move page right"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(PageAction::Workspace(
-                                        WorkspaceCommand::ReorderPage {
-                                            page: id.clone(),
-                                            index: index + 1,
-                                        },
-                                    ));
-                                    ui.close();
+                                if let Some(command) = page_menu(ui, tab_page, model, windows) {
+                                    action = Some(command);
                                 }
                             });
                         });
@@ -2178,48 +2190,8 @@ impl DetachedPage {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Window {} | {}", self.window.id, page.name));
             ui.menu_button("Manage page", |ui| {
-                if let Some(command) = window_menu(ui, &page.id, windows) {
-                    action = Some(PageAction::Window(command));
-                }
-                ui.separator();
-                let title_id = egui::Id::unique(("detached-page-title", &page.id));
-                let mut title = ui
-                    .ctx()
-                    .data_mut(|data| data.get_temp::<String>(title_id))
-                    .unwrap_or_else(|| page.name.clone());
-                let label = ui.label("Display title");
-                ui.text_edit_singleline(&mut title).labelled_by(label.id);
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(title_id, title.clone()));
-                if ui.button("Rename display title").clicked() {
-                    action = Some(PageAction::Workspace(WorkspaceCommand::RenamePage {
-                        page: page.id.clone(),
-                        name: title,
-                    }));
-                    ui.ctx().data_mut(|data| data.remove::<String>(title_id));
-                    ui.close();
-                }
-                let confirm_id = egui::Id::unique(("detached-page-delete", &page.id));
-                let mut confirmed = ui
-                    .ctx()
-                    .data_mut(|data| data.get_temp::<bool>(confirm_id))
-                    .unwrap_or(false);
-                ui.checkbox(&mut confirmed, "Remove page and its widgets");
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(confirm_id, confirmed));
-                if ui
-                    .add_enabled(
-                        model.pages().len() > 1 && (page.widgets.is_empty() || confirmed),
-                        egui::Button::new("Delete page"),
-                    )
-                    .clicked()
-                {
-                    action = Some(PageAction::Workspace(WorkspaceCommand::RemovePage {
-                        page: page.id.clone(),
-                        discard_widgets: confirmed,
-                    }));
-                    ui.ctx().data_mut(|data| data.remove::<bool>(confirm_id));
-                    ui.close();
+                if let Some(command) = page_menu(ui, page, model, windows) {
+                    action = Some(command);
                 }
             });
             ui.menu_button("Add widget", |ui| {

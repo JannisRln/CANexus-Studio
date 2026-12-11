@@ -378,3 +378,51 @@ fn failed_widget_transactions_leave_workspace_unchanged() {
         .is_err());
     assert_eq!(workspace, before);
 }
+
+#[test]
+fn duplicate_page_remaps_every_widget_and_is_transactional() {
+    use canexus_project::WorkspaceCommand;
+
+    let source = page();
+    let mut model = WorkspaceDefinition::new(source.id.clone(), vec![source.clone()]).unwrap();
+    let mapping: Vec<_> = source
+        .widgets
+        .iter()
+        .map(|widget| (widget.id.clone(), format!("copy-{}", widget.id)))
+        .collect();
+    let duplicate = |ids| WorkspaceCommand::DuplicatePage {
+        page: source.id.clone(),
+        id: "analysis-copy".into(),
+        name: "Analysis copy".into(),
+        widget_ids: ids,
+    };
+    assert!(model.apply(duplicate(Vec::new())).is_err());
+    assert_eq!(model.pages(), std::slice::from_ref(&source));
+    let mut colliding = mapping.clone();
+    colliding[0].1 = source.widgets[0].id.clone();
+    assert!(model.apply(duplicate(colliding)).is_err());
+    assert_eq!(model.pages(), std::slice::from_ref(&source));
+    model.apply(duplicate(mapping.clone())).unwrap();
+    assert_eq!(model.active_page(), "analysis-copy");
+    assert_eq!(model.pages()[0], source);
+    let copy = &model.pages()[1];
+    assert_eq!(copy.root, source.root);
+    assert_eq!(copy.floating_groups, source.floating_groups);
+    assert!(!copy.floating);
+    for (original, copied) in source.widgets.iter().zip(&copy.widgets) {
+        assert_eq!(copied.id, format!("copy-{}", original.id));
+        assert_eq!(copied.configuration, original.configuration);
+    }
+    for node in &copy.nodes {
+        if let DockNode::Tabs {
+            widgets, active, ..
+        } = node
+        {
+            assert_eq!(*active, 0);
+            assert!(widgets.iter().all(|id| id.starts_with("copy-")));
+        }
+    }
+    let before = model.clone();
+    assert!(model.apply(duplicate(mapping)).is_err());
+    assert_eq!(model, before);
+}

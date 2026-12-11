@@ -55,6 +55,20 @@ impl WindowPlacement {
             .map(|window| window.id)
     }
 
+    /// Retains local window membership when a validated page file is renamed.
+    pub(crate) fn rename_page(&mut self, old: &str, new: &str) {
+        for window in &mut self.groups {
+            for page in &mut window.pages {
+                if page == old {
+                    *page = new.to_owned();
+                }
+            }
+            if window.active == old {
+                window.active = new.to_owned();
+            }
+        }
+    }
+
     pub(crate) fn root_has_pages(model: &WorkspaceDefinition) -> bool {
         model.pages().iter().any(|page| !page.floating)
     }
@@ -327,6 +341,45 @@ mod tests {
         windows.apply(&mut model, WindowCommand::Close(id)).unwrap();
         assert!(windows.groups().is_empty());
         assert_eq!(model, original);
+    }
+
+    #[test]
+    fn detached_page_file_rename_preserves_window_and_selection() {
+        let mut model = model();
+        let mut windows = WindowPlacement::default();
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::Move {
+                    page: "a".into(),
+                    target: WindowTarget::New,
+                    onto: None,
+                },
+            )
+            .unwrap();
+        let id = windows.groups()[0].id;
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::Move {
+                    page: "b".into(),
+                    target: WindowTarget::Existing(id),
+                    onto: None,
+                },
+            )
+            .unwrap();
+        model
+            .apply(WorkspaceCommand::RenamePageFile {
+                page: "b".into(),
+                new_id: "renamed".into(),
+            })
+            .unwrap();
+        windows.rename_page("b", "renamed");
+        windows.reconcile(&mut model).unwrap();
+        assert_eq!(windows.groups().len(), 1);
+        assert_eq!(windows.groups()[0].id, id);
+        assert_eq!(windows.groups()[0].pages, ["a", "renamed"]);
+        assert_eq!(windows.groups()[0].active, "renamed");
     }
 
     #[test]
