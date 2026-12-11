@@ -161,8 +161,7 @@ impl AccessPanel {
                 .as_ref()
                 .and_then(|trace| trace.as_ref().ok())
                 .and_then(|trace| trace.next_after);
-            if components::button(ui, ButtonKind::Secondary, "Next page", next.is_some())
-                .clicked()
+            if components::button(ui, ButtonKind::Secondary, "Next page", next.is_some()).clicked()
             {
                 link.request(ServiceRequest::Trace(panel_query(next)));
             }
