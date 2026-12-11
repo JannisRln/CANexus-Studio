@@ -38,6 +38,7 @@ mod sequence_host;
 mod sequence_model;
 mod sequence_panel;
 mod service_link;
+mod shell_preferences;
 mod signal_store;
 mod signals;
 mod spill_pages;
@@ -84,6 +85,7 @@ use design_system::{
 };
 use eframe::egui;
 use native_renderer::configure_renderer;
+use shell_preferences::Group as ToolbarGroup;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -2432,6 +2434,7 @@ struct App {
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
+    shell_preferences: shell_preferences::ShellPreferences,
     column_presets: Vec<workspace_layout::ColumnPreset>,
     preset_name: String,
     preset_message: Option<String>,
@@ -2892,6 +2895,10 @@ impl App {
                 None,
             ),
         };
+        let shell_path = project_first
+            .then(|| layout_path.as_deref().and_then(Path::parent))
+            .flatten()
+            .map(|directory| directory.join("shell-preferences.json"));
         let mut app = Self {
             layout: if project_first {
                 Layout {
@@ -2904,6 +2911,7 @@ impl App {
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
+            shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
             column_presets,
             preset_name: String::new(),
             preset_message: None,
@@ -3073,9 +3081,11 @@ impl App {
                     self.theme_menu(ui);
                     ds::menu(ui, "Density", |ui| {
                         if design_system::density_choices(ui) {
+                            self.shell_preferences.remember_appearance(ui.ctx());
                             ui.close();
                         }
                     });
+                    ds::menu(ui, "Toolbars", |ui| self.toolbar_settings(ui));
                 }
             });
             ui.menu_button("Measurement", |ui| {
@@ -3152,28 +3162,93 @@ impl App {
         }
     }
 
-    /// Keep project, measurement and recording actions in distinct native groups.
+    /// Edit only local visibility and ordering, never project or measurement state.
+    fn toolbar_settings(&mut self, ui: &mut egui::Ui) {
+        let groups = &mut self.shell_preferences.value.groups;
+        let mut move_group = None;
+        for (index, item) in groups.iter_mut().enumerate() {
+            ui.push_id(item.group.index(), |ui| {
+                ui.horizontal(|ui| {
+                    ds::checkbox(ui, &mut item.visible, item.group.label());
+                    if ds::button(ui, ButtonKind::Quiet, "Earlier", index > 0).clicked() {
+                        move_group = Some((index, index - 1));
+                    }
+                    if ds::button(ui, ButtonKind::Quiet, "Later", index < 2).clicked() {
+                        move_group = Some((index, index + 1));
+                    }
+                });
+            });
+        }
+        if let Some((from, to)) = move_group {
+            groups.swap(from, to);
+        }
+        if ds::button(ui, ButtonKind::Quiet, "Reset toolbar groups", true).clicked() {
+            *groups = shell_preferences::Preferences::default().groups;
+        }
+    }
+
+    /// The overflow and the visible toolbar share the same command paths.
+    fn render_toolbar_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        group: ToolbarGroup,
+        capture_running: bool,
+        recorder_budget: Option<canexus_core::ingest::BatchBudget>,
+        overflow: bool,
+    ) {
+        let actions: &[(CommandId, ToolbarIcon, &str)] = match group {
+            ToolbarGroup::Project => &[
+                (CommandId::NewProject, ToolbarIcon::NewProject, "New project"),
+                (CommandId::OpenProject, ToolbarIcon::OpenProject, "Open project"),
+                (CommandId::SaveLayout, ToolbarIcon::Save, "Save project layout"),
+            ],
+            ToolbarGroup::Measurement => &[
+                (CommandId::StartCapture, ToolbarIcon::Start, "Start"),
+                (CommandId::StopCapture, ToolbarIcon::Stop, "Stop"),
+            ],
+            ToolbarGroup::Recording => {
+                self.recording.capture_controls(ui, capture_running, recorder_budget);
+                return;
+            }
+        };
+        for &(id, icon, label) in actions {
+            if overflow {
+                self.menu_command(ui, id, label);
+            } else {
+                self.toolbar_command(ui, id, icon, label);
+            }
+        }
+    }
+
+    /// Group whole actions and reserve room for the palette and overflow at narrow widths.
     fn project_toolbar(
         &mut self,
         ui: &mut egui::Ui,
         capture_running: bool,
         recorder_budget: Option<canexus_core::ingest::BatchBudget>,
     ) {
-        ds::toolbar_group(ui, |ui| {
-            self.toolbar_command(ui, CommandId::NewProject, ToolbarIcon::NewProject, "New project");
-            self.toolbar_command(ui, CommandId::OpenProject, ToolbarIcon::OpenProject, "Open project");
-            self.toolbar_command(ui, CommandId::SaveLayout, ToolbarIcon::Save, "Save project layout");
+        let metrics = design_system::current_density(ui.ctx()).metrics();
+        let gap = ui.spacing().item_spacing.x;
+        let button = metrics.control + gap;
+        let text_width = ui.fonts_mut(|fonts| {
+            fonts.layout_no_wrap(
+                "Stop recording".into(),
+                design_system::TypographyRole::LabelMd.font(),
+                ui.visuals().text_color(),
+            ).size().x
         });
-        ui.separator();
-        ds::toolbar_group(ui, |ui| {
-            self.toolbar_command(ui, CommandId::StartCapture, ToolbarIcon::Start, "Start");
-            self.toolbar_command(ui, CommandId::StopCapture, ToolbarIcon::Stop, "Stop");
-        });
-        ui.separator();
-        ds::toolbar_group(ui, |ui| {
-            self.recording.capture_controls(ui, capture_running, recorder_budget);
-        });
-        ui.separator();
+        let recording_width = text_width + 2.0 * ui.spacing().button_padding.x + 2.0 * gap;
+        let widths = [3.0 * button + gap, 2.0 * button + gap, recording_width];
+        let available = ui.available_width() - 3.0 * button;
+        let (visible, overflow) = self.shell_preferences.value.partition(available, widths);
+        for group in visible {
+            ui.push_id(group.index(), |ui| {
+                ds::toolbar_group(ui, |ui| {
+                    self.render_toolbar_group(ui, group, capture_running, recorder_budget.clone(), false);
+                });
+            });
+            ui.separator();
+        }
         let restore_focus = std::mem::take(&mut self.dock_focus_pending);
         if restore_focus {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -3202,6 +3277,14 @@ impl App {
                 );
             }
         }
+        ds::menu(ui, "More", |ui| {
+            for group in overflow {
+                ui.strong(group.label());
+                self.render_toolbar_group(ui, group, capture_running, recorder_budget.clone(), true);
+                ui.separator();
+            }
+            ds::menu(ui, "Toolbar groups", |ui| self.toolbar_settings(ui));
+        });
     }
 
     /// The frame source is an explicit next-measurement configuration choice.
@@ -3240,7 +3323,7 @@ impl App {
         }
     }
 
-    fn theme_menu(&self, ui: &mut egui::Ui) {
+    fn theme_menu(&mut self, ui: &mut egui::Ui) {
         let mut theme = ui.options(|options| options.theme_preference);
         ui.menu_button(
             match theme {
@@ -3261,6 +3344,9 @@ impl App {
             },
         );
         ui.ctx().set_theme(theme);
+        if self.project_first {
+            self.shell_preferences.remember_appearance(ui.ctx());
+        }
     }
 
     /// Keep critical acquisition loss and diagnostic access outside the scrolling detail strip.
@@ -3269,10 +3355,12 @@ impl App {
         let project_error = self.project.error();
         let spill_error = self.spill_pager.error();
         let resource_error = self.resource_manager.as_ref().err();
+        let shell_error = self.shell_preferences.error();
         let has_error = error.is_some()
             || project_error.is_some()
             || spill_error.is_some()
-            || resource_error.is_some();
+            || resource_error.is_some()
+            || shell_error.is_some();
         let label = if has_error {
             "Diagnostics: error"
         } else {
@@ -3293,7 +3381,10 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             if let Some(error) = resource_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                ds::status(ui, StatusKind::Error, error);
+            }
+            if let Some(error) = shell_error {
+                ds::status(ui, StatusKind::Error, error);
             }
             if let Some(message) = &self.layout_message {
                 ui.label(message);
@@ -5001,6 +5092,9 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.project_first {
+            self.shell_preferences.tick(ui.ctx());
+        }
         if !self.about_open && (!self.project_first || self.project.open_project().is_some()) {
             self.command_palette(ui.ctx());
         }
@@ -5235,52 +5329,48 @@ impl eframe::App for App {
                 });
             });
         } else {
-        ui.horizontal_wrapped(|ui| {
-            if !self.project_first {
+            ui.horizontal_wrapped(|ui| {
                 ui.strong("Measurement");
                 ui.separator();
                 self.source_control(ui);
-            }
-            let start_reason = self.command_availability(CommandId::StartCapture);
-            let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
-            if let Some(reason) = start_reason {
-                start.on_disabled_hover_text(reason);
-            } else if start.clicked() {
-                self.execute_command(CommandId::StartCapture);
-            }
-            let stop_reason = self.command_availability(CommandId::StopCapture);
-            let stop = ui.add_enabled(stop_reason.is_none(), egui::Button::new("Stop"));
-            if let Some(reason) = stop_reason {
-                stop.on_disabled_hover_text(reason);
-            } else if stop.clicked() {
-                self.execute_command(CommandId::StopCapture);
-            }
-            self.recording
-                .capture_controls(ui, capture_running, recorder_budget.clone());
-            // The originating tab or Dock button may have disappeared. Return
-            // keyboard focus to a stable root control after a successful redock.
-            let restore_focus = std::mem::take(&mut self.dock_focus_pending);
-            if restore_focus {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            let (_, commands_clicked) = commands_toolbar_button(ui, restore_focus);
-            if let Some(button_id) = commands_clicked {
-                if self.palette_open {
-                    self.close_command_palette(ui.ctx());
-                } else {
-                    request_command_palette(
-                        &mut self.palette_open,
-                        &mut self.palette_focus_pending,
-                        &mut self.palette_return_focus,
-                        Some(button_id),
-                    );
+                let start_reason = self.command_availability(CommandId::StartCapture);
+                let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
+                if let Some(reason) = start_reason {
+                    start.on_disabled_hover_text(reason);
+                } else if start.clicked() {
+                    self.execute_command(CommandId::StartCapture);
                 }
-            }
-            if !self.project_first {
+                let stop_reason = self.command_availability(CommandId::StopCapture);
+                let stop = ui.add_enabled(stop_reason.is_none(), egui::Button::new("Stop"));
+                if let Some(reason) = stop_reason {
+                    stop.on_disabled_hover_text(reason);
+                } else if stop.clicked() {
+                    self.execute_command(CommandId::StopCapture);
+                }
+                self.recording
+                    .capture_controls(ui, capture_running, recorder_budget.clone());
+                // The originating tab or Dock button may have disappeared. Return
+                // keyboard focus to a stable root control after a successful redock.
+                let restore_focus = std::mem::take(&mut self.dock_focus_pending);
+                if restore_focus {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                let (_, commands_clicked) = commands_toolbar_button(ui, restore_focus);
+                if let Some(button_id) = commands_clicked {
+                    if self.palette_open {
+                        self.close_command_palette(ui.ctx());
+                    } else {
+                        request_command_palette(
+                            &mut self.palette_open,
+                            &mut self.palette_focus_pending,
+                            &mut self.palette_return_focus,
+                            Some(button_id),
+                        );
+                    }
+                }
                 ui.separator();
                 self.theme_menu(ui);
-            }
-        });
+            });
         }
         ui.separator();
         if !self.project_first {
@@ -6022,11 +6112,11 @@ fn main() -> eframe::Result {
                 });
             }
             let project_first = !smoke && preview_mode.is_none() && !demo_workspace;
-            Ok(Box::new(App::new_with_project_mode(
-                smoke,
-                preview_mode,
-                project_first,
-            )))
+            let app = App::new_with_project_mode(smoke, preview_mode, project_first);
+            if project_first {
+                app.shell_preferences.apply_appearance(&creation.egui_ctx);
+            }
+            Ok(Box::new(app))
         }),
     )
 }
