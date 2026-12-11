@@ -440,6 +440,30 @@ mod tests {
     }
 
     #[test]
+    fn shared_density_selector_and_craft_chrome_match_the_profile() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        for density in [Density::Compact, Density::Comfortable] {
+            configure_density(&ctx, density);
+            assert_eq!(current_density(&ctx), density);
+            let metrics = density.metrics();
+            for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                ctx.set_theme(theme);
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    assert!(!density_choices(ui));
+                    let style = dock_style(ui);
+                    assert_eq!(style.tab_height, metrics.widget_title);
+                    assert_eq!(style.title_height, metrics.widget_title);
+                    assert_eq!(style.icon_size, metrics.icon);
+                    assert_eq!(style.tab_background, ui.visuals().faint_bg_color);
+                    assert_eq!(style.active_background, ui.visuals().selection.bg_fill);
+                    assert_eq!(style.accent, ui.visuals().selection.stroke.color);
+                });
+            }
+        }
+    }
+
+    #[test]
     fn original_and_proposed_signal_colors_are_distinct() {
         let light = visuals(egui::Theme::Light).extreme_bg_color;
         let dark = visuals(egui::Theme::Dark).extreme_bg_color;
