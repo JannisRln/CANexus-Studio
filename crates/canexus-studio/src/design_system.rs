@@ -617,6 +617,26 @@ fn apply_density(style: &mut egui::Style, density: Density) {
     }
 }
 
+/// Applies the canonical native appearance to a migrated UI subtree.
+/// The qualified legacy host, other viewports and global styles remain unchanged.
+pub fn native_scope<R>(
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let theme = if ui.visuals().dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    let density = current_density(ui.ctx());
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.visuals = visuals(theme);
+        apply_density(style, density);
+        contents(ui)
+    })
+}
+
 /// Installs both theme styles without overriding the OS/theme preference.
 pub fn configure_theme(ctx: &egui::Context) {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -929,6 +949,31 @@ mod tests {
                     assert_eq!(style.accent, ui.visuals().selection.stroke.color);
                 });
                 output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn migrated_native_scope_does_not_change_legacy_host_style() {
+        let ctx = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            legacy_host::configure_theme(&ctx);
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&ctx, density);
+                let before = ctx.style_of(theme);
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let parent_fill = ui.visuals().panel_fill;
+                    native_scope(ui, |ui| {
+                        assert_eq!(ui.visuals().panel_fill, theme_tokens(theme).surface);
+                        assert_eq!(ui.spacing().interact_size.y, density.metrics().control);
+                        assert_eq!(ui.spacing().icon_width, density.metrics().icon);
+                    });
+                    assert_eq!(ui.visuals().panel_fill, parent_fill);
+                });
+                output.textures_delta.clear();
+                assert_eq!(ctx.style_of(theme).visuals, before.visuals);
+                assert_eq!(ctx.style_of(theme).spacing, before.spacing);
             }
         }
     }
