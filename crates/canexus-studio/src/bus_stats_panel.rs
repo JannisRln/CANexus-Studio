@@ -100,17 +100,26 @@ pub(crate) fn show(
                     if !stats.live && !stats.channels.is_empty() {
                         ui.label("Final totals are retained; rates are zero after Stop.");
                     }
-                    ui.label(
-                        "\u{2014} means unavailable, not zero. Virtual and imported sources have no \
-                         controller; a load estimate requires known bit rates.",
-                    );
-                    ui.label(
-                        "Bus load is an estimate from delivered frames at the configured bit rate \
-                         (nominal bit stuffing); lost frames are not included. TX counts are echoes.",
-                    );
+                    ui.label("\u{2014} = unavailable");
+                    statistics_details(ui);
                 });
         },
     );
+}
+
+/// Explanatory material is optional; the health strip and all counters remain
+/// outside this disclosure.
+fn statistics_details(ui: &mut egui::Ui) {
+    ui.collapsing("Statistics details", |ui| {
+        ui.label(
+            "Virtual and imported sources have no controller; a load estimate requires known bit rates.",
+        );
+        ui.label(
+            "Bus load is estimated from delivered frames at the configured bit rate \
+             (nominal bit stuffing); lost frames are not included.",
+        );
+        ui.label("TX counts are echoes.");
+    });
 }
 
 fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
