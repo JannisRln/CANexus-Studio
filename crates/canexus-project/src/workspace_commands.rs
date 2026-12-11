@@ -110,7 +110,9 @@ impl WorkspaceDefinition {
                 let count = widget_ids.len();
                 let ids: std::collections::BTreeMap<_, _> = widget_ids.into_iter().collect();
                 if count != ids.len() || ids.len() != copy.widgets.len() {
-                    return Err(invalid("page duplication requires a complete widget ID mapping"));
+                    return Err(invalid(
+                        "page duplication requires a complete widget ID mapping",
+                    ));
                 }
                 for widget in &mut copy.widgets {
                     widget.id = ids

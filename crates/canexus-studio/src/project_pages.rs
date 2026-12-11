@@ -1265,8 +1265,7 @@ fn page_menu(
         ui.ctx()
             .data_mut(|data| data.remove::<PageMenuDraft>(draft_id));
     } else {
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(draft_id, draft));
+        ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
     }
     action
 }
