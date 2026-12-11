@@ -18,6 +18,25 @@ pub enum ToolbarIcon {
     Apply,
     Save,
     ClearFilter,
+    NewProject,
+    OpenProject,
+    Start,
+    Stop,
+    Search,
+    Add,
+    Close,
+    Detach,
+    Dock,
+    Settings,
+    More,
+    Warning,
+    Error,
+    Success,
+    Info,
+    Plot,
+    Tree,
+    Properties,
+    Plugin,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -41,7 +60,11 @@ pub fn toolbar_icon(
     let response = ui.add_enabled(enabled, button);
     response.clone().accessible_name(name.to_owned());
     let center = response.rect.center();
-    let stroke = egui::Stroke::new(1.5, ui.style().interact(&response).fg_stroke.color);
+    let mut color = ui.style().interact(&response).fg_stroke.color;
+    if !enabled && ui.is_enabled() {
+        color = color.gamma_multiply(ui.visuals().disabled_alpha);
+    }
+    let stroke = egui::Stroke::new(1.5, color);
     let painter = ui.painter();
     let point = |(x, y): (f32, f32)| center + egui::vec2(x, y) * icon_scale;
     let line = |points: &[(f32, f32)]| {
@@ -117,6 +140,97 @@ pub fn toolbar_icon(
             ]);
             line(&[(-4.0, -7.0), (-4.0, -2.0), (3.0, -2.0), (3.0, -7.0)]);
             line(&[(-4.0, 7.0), (-4.0, 2.0), (4.0, 2.0), (4.0, 7.0)]);
+        }
+        ToolbarIcon::NewProject => {
+            line(&[
+                (-5.0, -7.0), (2.0, -7.0), (5.0, -4.0), (5.0, 7.0),
+                (-5.0, 7.0), (-5.0, -7.0),
+            ]);
+            line(&[(-3.0, 1.0), (3.0, 1.0)]);
+            line(&[(0.0, -2.0), (0.0, 4.0)]);
+        }
+        ToolbarIcon::OpenProject => {
+            line(&[
+                (-7.0, 5.0), (-7.0, -6.0), (-1.0, -6.0), (1.0, -3.0),
+                (7.0, -3.0), (7.0, 5.0), (-7.0, 5.0),
+            ]);
+            line(&[(-7.0, 5.0), (-4.0, -1.0), (7.0, -1.0)]);
+        }
+        ToolbarIcon::Start => line(&[(-4.0, -6.0), (6.0, 0.0), (-4.0, 6.0), (-4.0, -6.0)]),
+        ToolbarIcon::Stop => line(&[
+            (-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0), (-5.0, -5.0),
+        ]),
+        ToolbarIcon::Search => {
+            painter.circle_stroke(point((-2.0, -2.0)), 4.5 * icon_scale, stroke);
+            line(&[(1.0, 1.0), (6.0, 6.0)]);
+        }
+        ToolbarIcon::Add => {
+            line(&[(-6.0, 0.0), (6.0, 0.0)]);
+            line(&[(0.0, -6.0), (0.0, 6.0)]);
+        }
+        ToolbarIcon::Close => {
+            line(&[(-5.0, -5.0), (5.0, 5.0)]);
+            line(&[(5.0, -5.0), (-5.0, 5.0)]);
+        }
+        ToolbarIcon::Detach => {
+            line(&[(-1.0, -6.0), (-6.0, -6.0), (-6.0, 6.0), (6.0, 6.0), (6.0, 1.0)]);
+            line(&[(-1.0, 1.0), (6.0, -6.0)]);
+            line(&[(1.0, -6.0), (6.0, -6.0), (6.0, -1.0)]);
+        }
+        ToolbarIcon::Dock => {
+            line(&[(-7.0, -6.0), (7.0, -6.0), (7.0, 6.0), (-7.0, 6.0), (-7.0, -6.0)]);
+            line(&[(-1.0, -6.0), (-1.0, 6.0)]);
+            line(&[(5.0, 0.0), (1.0, 0.0), (3.0, -2.0)]);
+            line(&[(1.0, 0.0), (3.0, 2.0)]);
+        }
+        ToolbarIcon::Settings | ToolbarIcon::Properties => {
+            for (y, x) in [(-5.0, -2.0), (0.0, 3.0), (5.0, -3.0)] {
+                line(&[(-6.0, y), (6.0, y)]);
+                painter.circle_filled(point((x, y)), 2.0 * icon_scale, stroke.color);
+            }
+        }
+        ToolbarIcon::More => {
+            for x in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(point((x, 0.0)), 1.2 * icon_scale, stroke.color);
+            }
+        }
+        ToolbarIcon::Warning => {
+            line(&[(0.0, -7.0), (7.0, 6.0), (-7.0, 6.0), (0.0, -7.0)]);
+            line(&[(0.0, -2.0), (0.0, 1.0)]);
+            painter.circle_filled(point((0.0, 3.5)), icon_scale, stroke.color);
+        }
+        ToolbarIcon::Error | ToolbarIcon::Success | ToolbarIcon::Info => {
+            painter.circle_stroke(center, 6.5 * icon_scale, stroke);
+            match icon {
+                ToolbarIcon::Success => line(&[(-3.5, 0.0), (-1.0, 2.5), (3.5, -2.5)]),
+                ToolbarIcon::Error => {
+                    line(&[(0.0, -3.0), (0.0, 1.0)]);
+                    painter.circle_filled(point((0.0, 3.5)), icon_scale, stroke.color);
+                }
+                _ => {
+                    painter.circle_filled(point((0.0, -3.0)), icon_scale, stroke.color);
+                    line(&[(0.0, -0.5), (0.0, 3.5)]);
+                }
+            }
+        }
+        ToolbarIcon::Plot => {
+            line(&[(-7.0, 5.0), (-7.0, -6.0)]);
+            line(&[(-7.0, 5.0), (7.0, 5.0)]);
+            line(&[(-5.0, 2.0), (-2.0, -2.0), (1.0, 1.0), (6.0, -5.0)]);
+        }
+        ToolbarIcon::Tree => {
+            line(&[(-5.0, -6.0), (-5.0, 6.0), (4.0, 6.0)]);
+            line(&[(-5.0, 0.0), (4.0, 0.0)]);
+            for y in [0.0, 6.0] {
+                painter.circle_filled(point((5.0, y)), 1.5 * icon_scale, stroke.color);
+            }
+        }
+        ToolbarIcon::Plugin => {
+            line(&[
+                (-5.0, -5.0), (-1.0, -5.0), (-1.0, -7.0), (3.0, -7.0),
+                (3.0, -5.0), (5.0, -5.0), (5.0, -1.0), (7.0, -1.0),
+                (7.0, 3.0), (5.0, 3.0), (5.0, 6.0), (-5.0, 6.0), (-5.0, -5.0),
+            ]);
         }
         ToolbarIcon::ClearFilter => {
             line(&[

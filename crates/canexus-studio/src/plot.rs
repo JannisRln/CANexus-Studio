@@ -697,26 +697,15 @@ pub fn build_frame(
 /// of the contrast-corrected V2 candidate; dark uses the V2 reference hues.
 #[must_use]
 pub fn palette(slot: usize, dark: bool) -> Color32 {
-    if dark {
-        return crate::design_system::reference_signal_color(slot, false);
-    }
-    const BASE: [(u8, u8, u8); 8] = [
-        (0, 114, 178),
-        (230, 159, 0),
-        (0, 158, 115),
-        (204, 121, 167),
-        (86, 180, 233),
-        (213, 94, 0),
-        (240, 228, 66),
-        (160, 160, 160),
-    ];
-    let (r, g, b) = BASE[slot % 8];
-    if slot % 16 < 8 {
-        Color32::from_rgb(r, g, b)
-    } else {
-        let lift = |c: u8| c + ((255 - u16::from(c)) * 2 / 5) as u8;
-        Color32::from_rgb(lift(r), lift(g), lift(b))
-    }
+    crate::design_system::signal_style(
+        slot,
+        if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        },
+    )
+    .color
 }
 
 /// Rounds `raw` up to 1, 2 or 5 times a power of ten.
@@ -817,12 +806,10 @@ impl PlotState {
                 ui.painter()
                     .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
                 ui.label(&entry.title);
-                if ui.visuals().dark_mode && entry.color >= 6 {
-                    ui.weak(if entry.color < 12 {
-                        "(circle markers)"
-                    } else {
-                        "(square markers)"
-                    });
+                let marker =
+                    crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
+                if !marker.label().is_empty() {
+                    ui.weak(marker.label());
                 }
                 ui.monospace(&entry.readout)
                     .on_hover_text(format!("{} samples retained", entry.samples));
@@ -1089,11 +1076,13 @@ fn paint(
                     clipped.circle_filled(points[0], 2.5, color);
                 }
                 _ => {
-                    if visuals.dark_mode && trace.color >= 6 {
+                    use crate::design_system::SignalMarker;
+                    let marker = crate::design_system::signal_style_for(trace.color, visuals).marker;
+                    if marker != SignalMarker::None {
                         // Bound markers per segment instead of drawing one per sample.
                         let stride = points.len().div_ceil(12).max(1);
                         for point in points.iter().step_by(stride) {
-                            if trace.color < 12 {
+                            if marker == SignalMarker::Circle {
                                 clipped.circle_stroke(*point, 3.0, Stroke::new(1.5, color));
                             } else {
                                 clipped.rect_stroke(

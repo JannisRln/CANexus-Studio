@@ -169,6 +169,10 @@ struct App {
     notice: Option<&'static str>,
     preview_light_correction: bool,
     dock_open: bool,
+    example_page: usize,
+    demo_dialog: bool,
+    demo_drop: bool,
+    demo_toggle: bool,
     dock_layout: Layout<SamplePanel>,
     dock_error: Option<String>,
     threshold_draft: String,
@@ -369,6 +373,25 @@ impl App {
                 (ToolbarIcon::Apply, "Apply", true),
                 (ToolbarIcon::Save, "Save", true),
                 (ToolbarIcon::ClearFilter, "Clear filters", true),
+                (ToolbarIcon::NewProject, "New Project", true),
+                (ToolbarIcon::OpenProject, "Open Project", true),
+                (ToolbarIcon::Start, "Start", true),
+                (ToolbarIcon::Stop, "Stop", false),
+                (ToolbarIcon::Search, "Search", true),
+                (ToolbarIcon::Add, "Add", true),
+                (ToolbarIcon::Close, "Close", true),
+                (ToolbarIcon::Detach, "Detach", true),
+                (ToolbarIcon::Dock, "Dock", true),
+                (ToolbarIcon::Settings, "Settings", true),
+                (ToolbarIcon::More, "More", true),
+                (ToolbarIcon::Warning, "Warning", true),
+                (ToolbarIcon::Error, "Error", true),
+                (ToolbarIcon::Success, "Success", true),
+                (ToolbarIcon::Info, "Info", true),
+                (ToolbarIcon::Plot, "Plot", true),
+                (ToolbarIcon::Tree, "Tree", true),
+                (ToolbarIcon::Properties, "Properties", true),
+                (ToolbarIcon::Plugin, "Plugin", true),
             ] {
                 let selected = match icon {
                     ToolbarIcon::Filter => Some(false),
@@ -424,10 +447,17 @@ impl App {
             ui.monospace("ECM_01_Torque.EngineSpeed");
         });
         controls::chrome(ui, controls::ChromeKind::PageStrip, |ui| {
-            controls::page_tab(ui, true, "Bus Analysis");
-            controls::page_tab(ui, false, "Signal Plots");
-            controls::button(ui, controls::ButtonKind::Quiet, "+", true)
-                .on_hover_text("Example page creation");
+            if controls::page_tab(ui, self.example_page == 0, "Bus Analysis").clicked() {
+                self.example_page = 0;
+            }
+            if controls::page_tab(ui, self.example_page == 1, "Signal Plots").clicked() {
+                self.example_page = 1;
+            }
+            if toolbar_icon(ui, ToolbarIcon::Add, "Add Page", "Example page creation", None, true)
+                .clicked()
+            {
+                self.notice = Some("Add Page");
+            }
         });
         controls::notification(ui, controls::StatusKind::Info, "Reference fixture", |ui| {
             ui.label("Synthetic data; no measurement or plugin runtime is started.");
@@ -447,6 +477,26 @@ impl App {
         controls::tree_branch(ui, "shared-tree", "Powertrain.dbc", |ui| {
             ui.label("ECM_01_Torque");
         });
+        controls::chrome(ui, controls::ChromeKind::WidgetToolbar, |ui| {
+            if controls::toggle_button(ui, self.demo_toggle, "Fixed", true).clicked() {
+                self.demo_toggle = !self.demo_toggle;
+            }
+            controls::menu(ui, "Actions", |ui| {
+                if controls::button(ui, controls::ButtonKind::Secondary, "Open dialog", true).clicked() {
+                    self.demo_dialog = true;
+                    ui.close();
+                }
+            });
+        });
+        controls::drag_source(ui, egui::Id::unique("showcase-drag"), 42_u32, |ui| {
+            ui.label("Drag synthetic signal");
+        });
+        let (_, dropped) = controls::drop_zone::<u32, _>(ui, |ui| {
+            ui.label(if self.demo_drop { "Signal received" } else { "Drop signal here" });
+        });
+        if dropped.is_some() {
+            self.demo_drop = true;
+        }
         ui.heading("Signal palette reference");
         ui.checkbox(
             &mut self.preview_light_correction,
@@ -459,14 +509,14 @@ impl App {
         );
         ui.painter().rect_filled(rect, 0.0, canvas);
         for slot in 0..6 {
-            let color = design_system::reference_signal_color(slot, self.preview_light_correction);
+            let color = design_system::reference_signal_color(slot, self.preview_light_correction && !ui.visuals().dark_mode);
             let y = rect.top() + 8.0 + slot as f32 * 15.0;
             let x = rect.left() + 48.0;
             ui.painter().text(
                 egui::pos2(rect.left() + 4.0, y),
                 egui::Align2::LEFT_CENTER,
                 format!("Ch{}", slot + 1),
-                egui::FontId::monospace(11.0),
+                design_system::TypographyRole::MonoSm.font(),
                 ui.visuals().text_color(),
             );
             ui.painter().line_segment(
@@ -498,6 +548,20 @@ impl eframe::App for App {
                     self.dock_error = Some(format!("Dock action failed: {error:?}"));
                 }
             });
+        if self.demo_dialog {
+            let response = design_system::components::dialog(
+                ui.ctx(),
+                egui::Id::unique("showcase-modal"),
+                "Synthetic property dialog",
+                |ui| {
+                    ui.label("No project data is modified.");
+                    ui.button("Close").clicked()
+                },
+            );
+            if response.inner || response.should_close() {
+                self.demo_dialog = false;
+            }
+        }
         if let Some(shared) = &self.smoke_evidence {
             shared.set(evidence);
             self.smoke_frames = self.smoke_frames.saturating_add(1);
@@ -547,6 +611,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 notice: None,
                 preview_light_correction: false,
                 dock_open: false,
+                example_page: 0,
+                demo_dialog: false,
+                demo_drop: false,
+                demo_toggle: false,
                 dock_layout: sample_dock_layout(),
                 dock_error: None,
                 threshold_draft: "2500".into(),

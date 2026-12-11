@@ -245,5 +245,23 @@
     "status_bar": 24,
     "splitter_hit": 4,
     "separator": 1
-  }
+  },
+  "native_light_signal_fallback": [
+    "#0072B2",
+    "#E69F00",
+    "#009E73",
+    "#CC79A7",
+    "#56B4E9",
+    "#D55E00",
+    "#F0E442",
+    "#A0A0A0",
+    "#66AAD0",
+    "#F0C566",
+    "#66C4AB",
+    "#E0AECA",
+    "#99D2F1",
+    "#E59E66",
+    "#F6EE8D",
+    "#C6C6C6"
+  ]
 }

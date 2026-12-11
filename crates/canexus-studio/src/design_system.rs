@@ -333,6 +333,7 @@ struct NativeTokens {
     application_chrome: ChromeMetrics,
     signal: [Color32; 6],
     proposed_light_signal: [Color32; 6],
+    legacy_light_signal: [Color32; 16],
 }
 
 fn color(value: &Value) -> Color32 {
@@ -442,6 +443,9 @@ fn tokens() -> &'static NativeTokens {
             },
             signal,
             proposed_light_signal,
+            legacy_light_signal: std::array::from_fn(|i| {
+                color(&source["native_light_signal_fallback"][i])
+            }),
         }
     })
 }
@@ -471,6 +475,63 @@ pub fn reference_signal_color(slot: usize, preview_light_correction: bool) -> Co
         &tokens().signal
     };
     palette[slot % palette.len()]
+}
+
+/// Non-color encoding for repeated reference signal hues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SignalMarker {
+    None,
+    Circle,
+    Square,
+}
+
+impl SignalMarker {
+    /// A visible legend description for the non-color encoding.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Circle => "(circle markers)",
+            Self::Square => "(square markers)",
+        }
+    }
+}
+
+/// Theme-resolved production signal presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SignalStyle {
+    pub color: Color32,
+    pub marker: SignalMarker,
+}
+
+/// Resolves the shared production signal palette. Light retains the explicit
+/// transitional legacy palette until the proposed V2 corrections are approved.
+pub fn signal_style(slot: usize, theme: egui::Theme) -> SignalStyle {
+    match theme {
+        egui::Theme::Dark => SignalStyle {
+            color: reference_signal_color(slot, false),
+            marker: match (slot / 6) % 3 {
+                0 => SignalMarker::None,
+                1 => SignalMarker::Circle,
+                _ => SignalMarker::Square,
+            },
+        },
+        egui::Theme::Light => SignalStyle {
+            color: tokens().legacy_light_signal[slot % 16],
+            marker: SignalMarker::None,
+        },
+    }
+}
+
+/// Resolves a signal style using the active native theme.
+pub fn signal_style_for(slot: usize, visuals: &egui::Visuals) -> SignalStyle {
+    signal_style(
+        slot,
+        if visuals.dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        },
+    )
 }
 
 fn visuals(theme: egui::Theme) -> egui::Visuals {
@@ -865,6 +926,37 @@ mod tests {
                     assert_eq!(style.accent, ui.visuals().selection.stroke.color);
                 });
             }
+        }
+    }
+
+    #[test]
+    fn production_signal_styles_remain_distinct_within_the_selection_limit() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let styles: std::collections::HashSet<_> =
+                (0..16).map(|slot| signal_style(slot, theme)).collect();
+            assert_eq!(styles.len(), 16);
+        }
+    }
+
+    #[test]
+    fn semantic_container_pairs_meet_text_contrast() {
+        use components::StatusKind;
+
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let v = visuals(theme);
+            for status in [
+                StatusKind::Neutral,
+                StatusKind::Info,
+                StatusKind::Success,
+                StatusKind::Warning,
+                StatusKind::Error,
+            ] {
+                let (background, foreground) = status.container(&v);
+                assert!(contrast(foreground, background) >= 4.5);
+            }
+            let t = theme_tokens(theme);
+            assert!(contrast(t.on_primary, t.primary) >= 4.5);
+            assert!(contrast(t.on_error, t.error) >= 4.5);
         }
     }
 
