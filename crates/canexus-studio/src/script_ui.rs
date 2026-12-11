@@ -684,7 +684,8 @@ impl ScriptUi {
         self.pending_references = Some(references);
         self.saving_references = true;
         self.approved = false;
-        self.notice = "Saving script references…".into();
+        self.notice =
+            "Unsaved script references — use Save Project or Discard Project Changes".into();
     }
 
     pub(crate) fn set_measurement_active(&mut self, active: bool) {
@@ -909,11 +910,23 @@ impl ScriptUi {
         Ok(())
     }
 
-    pub(crate) fn show(&mut self, ui: &mut egui::Ui, project_edit_allowed: bool) {
-        design_system::native_scope(ui, |ui| self.show_contents(ui, project_edit_allowed));
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        project_edit_allowed: bool,
+        draft_references: Option<&[String]>,
+    ) {
+        design_system::native_scope(ui, |ui| {
+            self.show_contents(ui, project_edit_allowed, draft_references);
+        });
     }
 
-    fn show_contents(&mut self, ui: &mut egui::Ui, project_edit_allowed: bool) {
+    fn show_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        project_edit_allowed: bool,
+        draft_references: Option<&[String]>,
+    ) {
         ui.label("Enable selects scripts for explicit execution; project open is passive.");
         components::status(
             ui,
@@ -932,10 +945,11 @@ impl ScriptUi {
             components::status(ui, StatusKind::Info, "Loading local script preferences…");
             return;
         }
-        let can_edit = project_edit_allowed
-            && !self.measurement_active
-            && !self.saving_references
-            && !self.rows.iter().any(Row::busy);
+        let can_edit =
+            project_edit_allowed && !self.measurement_active && !self.rows.iter().any(Row::busy);
+        let committed: Vec<_> = self.rows.iter().map(|row| row.expression.clone()).collect();
+        let mut references = draft_references.map_or_else(|| committed.clone(), <[String]>::to_vec);
+        let mut edited = false;
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             components::text_field(
                 ui,
@@ -948,8 +962,8 @@ impl ScriptUi {
             let expression = self.new_reference.trim();
             let valid = !expression.is_empty()
                 && expression.len() <= MAX_RESOURCE_LEN
-                && !self.rows.iter().any(|row| row.expression == expression)
-                && self.rows.len() < MAX_RESOURCES_PER_KIND;
+                && !references.iter().any(|reference| reference == expression)
+                && references.len() < MAX_RESOURCES_PER_KIND;
             if components::button(
                 ui,
                 ButtonKind::Secondary,
@@ -958,30 +972,88 @@ impl ScriptUi {
             )
             .clicked()
             {
-                let mut references: Vec<_> =
-                    self.rows.iter().map(|row| row.expression.clone()).collect();
                 references.push(expression.into());
-                self.queue_references(references);
+                self.new_reference.clear();
+                edited = true;
             }
+            let selected = self
+                .selected
+                .and_then(|index| self.rows.get(index))
+                .and_then(|row| {
+                    references
+                        .iter()
+                        .position(|reference| reference == &row.expression)
+                });
             if components::button(
                 ui,
                 ButtonKind::Destructive,
                 "Remove selected reference",
-                can_edit && !self.saving_references && self.selected.is_some(),
+                can_edit && selected.is_some(),
             )
             .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
             .clicked()
             {
-                let references = self
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| Some(*index) != self.selected)
-                    .map(|(_, row)| row.expression.clone())
-                    .collect();
-                self.queue_references(references);
+                if let Some(index) = selected {
+                    references.remove(index);
+                    edited = true;
+                }
             }
         });
+        if draft_references.is_some() || edited {
+            components::status(
+                ui,
+                StatusKind::Warning,
+                "Unsaved script references; execution uses only committed configuration.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                let id = ui.scope_id().with("staged-script-reference");
+                let mut selected = ui.data_mut(|data| data.get_temp::<String>(id));
+                if selected
+                    .as_ref()
+                    .is_none_or(|reference| !references.contains(reference))
+                {
+                    selected = references.first().cloned();
+                }
+                let label = selected.clone().unwrap_or_else(|| "No references".into());
+                components::combo(ui, id, "Draft reference", &label, |ui| {
+                    for reference in &references {
+                        ui.selectable_value(&mut selected, Some(reference.clone()), reference);
+                    }
+                });
+                if components::button(
+                    ui,
+                    ButtonKind::Destructive,
+                    "Remove draft reference",
+                    can_edit && selected.is_some(),
+                )
+                .clicked()
+                {
+                    if let Some(reference) = selected.take() {
+                        references.retain(|candidate| candidate != &reference);
+                        edited = true;
+                    }
+                }
+                if let Some(reference) = selected {
+                    ui.data_mut(|data| data.insert_temp(id, reference));
+                } else {
+                    ui.data_mut(|data| data.remove::<String>(id));
+                }
+                if components::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Discard script reference edits",
+                    can_edit,
+                )
+                .clicked()
+                {
+                    references.clone_from(&committed);
+                    edited = true;
+                }
+            });
+        }
+        if edited {
+            self.queue_references(references);
+        }
         if !can_edit {
             ui.small("Stop scripts and measurement and finish project saves before changing source references.");
         }
@@ -1459,7 +1531,7 @@ mod tests {
                 design_system::configure_density(&ctx, density);
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let parent_fill = ui.visuals().panel_fill;
-                    panel.show(ui, true);
+                    panel.show(ui, true, None);
                     assert_eq!(ui.visuals().panel_fill, parent_fill);
                 });
                 output.textures_delta.clear();

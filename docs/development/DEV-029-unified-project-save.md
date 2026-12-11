@@ -1,0 +1,105 @@
+# DEV-029 / DEV-025 — Unified project save
+
+Status: In Progress, core and desktop increment, not yet integrated or qualified.
+PR: #374. Branch: feat/DEV-029-unified-project-save.
+Current integrated base: 81e10718735f26d3d8f561a10004fce4aa37e4bf
+(merged #370 launcher/page navigation; #371 native V2 and #378 Craft foundation).
+
+## Scope and contract
+
+ADR-013 and ADR-014 are authoritative. Reuse `WorkspaceEdit`, the existing
+format-preserving manifest editors and `PageStore`; no new storage layout.
+User-local mapping/navigation stores remain outside this operation. No new
+plugin format or measurement-fragment schema is invented.
+
+- One `ProjectSaveDraft` contains a complete workspace and optional logical
+  channel and Python-reference edits. `saved_draft` returns the retained
+  baseline; `dirty_state` reports changed page and channel identities,
+  page order and the script-reference list. Active page/tab selection is
+  excluded.
+- `save_project` is a synchronous headless worker API, not a GUI-thread
+  operation. Reuses one cooperating lock across root and page edits, prepares
+  both changed manifest sections and preflights page changes before publishing.
+  Root writes precede deterministic page publication. No global atomicity.
+- `ProjectSaveReport.files` lists actual per-file publication attempts
+  (Created/Updated/Removed or error) in publication order. No-op and external
+  refresh entries are not reported as writes. An outer error occurs before
+  page publication; a page error may follow completed manifest/page writes.
+  Prepared script metadata is returned even if later page publication fails.
+- Retain the mutated editor and submitted page draft on every result.
+  Successful root edits update their baselines; partial page retries reuse the
+  original submitted snapshot without overwriting newer in-memory GUI edits.
+  Disconnected workers and root conflicts require explicit reload before retry.
+- `discard_draft` reloads the current disk baseline; failed reload preserves
+  the editor. It cannot undo files published in an earlier partial save.
+- Root-manifest conflicts are conservatively refused by exact byte comparison;
+  existing page three-way merge and partial-retry behavior are reused.
+  Unknown fields that cannot be safely patched remain a refusal rather than
+  data loss. No-op does not create project directories.
+
+## Desktop / shared design-system integration
+
+- `ProjectUi` replaces its independent workspace, channel and script-save
+  workers with one portable-project worker. Configuration edits stage in
+  memory; the Script Manager supports editing multiple staged references
+  and discarding the script draft independently. Script execution remains
+  gated while references are dirty, with committed authorization/runtime
+  boundaries preserved.
+- The existing checked `CommandId::SaveLayout` is retained internally for
+  standalone layout fixtures; File > Save Project, Ctrl+S, toolbar and
+  project command palette route to the same project-save operation. There
+  is no separate regular project Save Layout or Save Measurement Channels
+  action. Standalone layout presets remain independent.
+- Root-only saves and last-page removal use `None` for the portable graph;
+  the private empty host sentinel is never persisted. Nonempty page removal
+  requires existing explicit confirmation.
+- The close guard includes configuration drafts and interrupted saves, with
+  Save/Discard/Cancel. Project switching is blocked until save/discard; cancel
+  leaves the project open. Discard after partial/conflicted publication reloads
+  the disk on a worker; no blind rollback of already published files.
+- Running measurement/replay blocks dirty configuration saves; layout-only
+  saves preserve the existing runtime. The X11 startup workflow checks one
+  save for both channels and pages, then Ctrl+S no-op during capture.
+- V2 native adapters are used for save/discard buttons, modal dialog, scoped
+  measurement configuration and semantic status/error feedback. The existing
+  legacy docking host remains in place. Do not mount Craft-next components
+  before the actual RootEnv/runtime from #379 is installed; no independent
+  token palette, icons, density or docking library is introduced.
+- #377 (application shell) and #379 (Craft host) have overlapping shell files.
+  Coordination comments posted; merge/reconcile the precise save/close
+  command changes before either branch is integrated. Native title/dirty
+  indicator and full Craft-next production migration remain shell/host work.
+
+## Traceability and evidence
+
+| Requirement | This increment | Evidence |
+| --- | --- | --- |
+| REQ-PROJ-011 / ADR-013 | Portable pages, final-page deletion, no local selection changes | Existing PageStore tests and final-page regressions; new execution pending |
+| REQ-GIT-003/004 | Scoped TOML patchers, one manifest publication, no-op | Root-only and combined-save regressions |
+| REQ-GIT-005/006 | Existing page validation/merge; manifest conflict refusal | Invalid participant, page conflict, external root tests |
+| REQ-GIT-007 | Shared cooperating lock; per-file outcomes; retry and reload | Combined injected failure and existing partial-page failure regressions |
+| REQ-GIT-008/009 | Existing worktree isolation and local state separation retained | Existing regressions; combined worktree and native qualification pending |
+| REQ-UX-023 (accepted via #370) | Single checked desktop save, dirty configuration, close guard | New desktop worker regressions and amended X11 workflow; pending execution |
+
+Previous exact PR head `827bb3d4` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48717977508)
+and [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/48717977496).
+These are evidence for the earlier core increment only, not for current
+desktop integration or the new file-outcome API. Later intermediate runs
+were superseded by branch updates. The current head requires fresh
+Windows/Linux Rustfmt, Clippy, locked builds/tests and native desktop checks.
+
+## Remaining acceptance gaps
+
+- Unified portable Undo/Redo across workspace, channels and scripts (existing
+  bounded channel history remains; no runtime/engineering action is undone).
+- Per-widget dirty detail, native title indicator, finer phase progress,
+  modal project-switch intent and independent
+  root-manifest field merge.
+- Additional Git-worktree, process-interruption/recovery, multi-file injected
+  fault, plugin/provider persistence and native theme/density/DPI/accessibility
+  qualification. Plugin-specific schemas need their authoritative owners.
+- Native actual Craft-next host integration and reconciliation with #377/#379.
+
+No requirement status changes. No local Git checkout, Rust toolchain or
+network access from the execution container. No local test or native screenshot
+claim. Do not merge until required exact-revision CI and integration review succeed.

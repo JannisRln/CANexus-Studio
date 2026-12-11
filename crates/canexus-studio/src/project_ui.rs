@@ -19,8 +19,9 @@ use std::{
 
 use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    LoadedProject, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch,
-    RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveOutcome,
+    LoadedProject, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport, ResolvedResource,
+    ResourceChange, ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
+    WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
     DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
@@ -166,20 +167,11 @@ impl ResourceScanJob {
 
 type WorkspaceSaveResult = (
     WorkspaceEdit,
-    WorkspaceDefinition,
-    Result<WorkspaceSaveOutcome, String>,
+    ProjectSaveDraft,
+    Result<ProjectSaveReport, WorkspaceSaveError>,
 );
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
-type ChannelSaveResult = (
-    WorkspaceEdit,
-    ChannelDefinitions,
-    Result<WorkspaceSaveOutcome, String>,
-);
-
-type ScriptSaveResult = (
-    WorkspaceEdit,
-    Result<(WorkspaceSaveOutcome, LoadedProject), String>,
-);
+type WorkspaceMerge = (Option<WorkspaceDefinition>, Option<WorkspaceDefinition>);
 
 /// Bounded shared history of edits to the portable channel draft.
 #[derive(Default)]
@@ -227,12 +219,17 @@ pub struct ProjectUi {
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
     scripts: RefCell<crate::script_ui::ScriptUi>,
-    script_save: Option<mpsc::Receiver<ScriptSaveResult>>,
+    script_draft: Option<Vec<String>>,
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
-    workspace_merge: Option<(WorkspaceDefinition, WorkspaceDefinition)>,
+    save_status: StatusKind,
+    workspace_merge: Option<WorkspaceMerge>,
+    retry_workspace: Option<Option<WorkspaceDefinition>>,
+    save_files: Vec<ProjectFileOutcome>,
     workspace_merge_pending: bool,
+    save_recovery_required: bool,
+    save_reload_required: bool,
     navigation_dir: Option<PathBuf>,
     navigation: Option<Navigation>,
     navigation_save: Option<mpsc::Receiver<Result<(), String>>>,
@@ -240,7 +237,6 @@ pub struct ProjectUi {
     channel_draft: ChannelDefinitions,
     channel_history: ChannelHistory,
     new_channel_name: String,
-    channel_save: Option<mpsc::Receiver<ChannelSaveResult>>,
     channel_message: Option<String>,
     close_pending: bool,
     error: Option<String>,
@@ -284,12 +280,17 @@ impl ProjectUi {
                     .and_then(Path::parent)
                     .map(|dir| dir.join("script-preferences")),
             )),
-            script_save: None,
+            script_draft: None,
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
+            save_status: StatusKind::Neutral,
             workspace_merge: None,
+            retry_workspace: None,
+            save_files: Vec::new(),
             workspace_merge_pending: false,
+            save_recovery_required: false,
+            save_reload_required: false,
             navigation_dir: store_path
                 .as_deref()
                 .and_then(Path::parent)
@@ -300,7 +301,6 @@ impl ProjectUi {
             channel_draft: BTreeMap::new(),
             channel_history: ChannelHistory::default(),
             new_channel_name: String::new(),
-            channel_save: None,
             channel_message: None,
             close_pending: false,
             error: None,
@@ -322,8 +322,6 @@ impl ProjectUi {
             || self.job.is_some()
             || self.workspace_save.is_some()
             || self.navigation_busy()
-            || self.channel_save.is_some()
-            || self.script_save.is_some()
             || self.scripts.borrow().pending_reference_edit()
             || self.channels.is_busy()
             || self.scan_job.is_some()
@@ -348,7 +346,7 @@ impl ProjectUi {
         let Some(project) = &self.open else {
             return Ok(None);
         };
-        if self.channel_save.is_some() || self.channel_draft_dirty() {
+        if self.workspace_save.is_some() || self.channel_draft_dirty() {
             return Err("Save or discard measurement channel changes before starting".into());
         }
         if self.channels.is_busy() {
@@ -386,8 +384,10 @@ impl ProjectUi {
 
     /// Renders a view of the shared manager; closing it never stops scripts.
     pub(crate) fn show_scripts(&self, ui: &mut egui::Ui) {
-        let edit_allowed = !self.workspace_busy() && !self.channel_draft_dirty();
-        self.scripts.borrow_mut().show(ui, edit_allowed);
+        let edit_allowed = !self.workspace_busy();
+        self.scripts
+            .borrow_mut()
+            .show(ui, edit_allowed, self.script_draft.as_deref());
     }
 
     /// True only while the project resource watcher has not reported a change.
@@ -401,8 +401,6 @@ impl ProjectUi {
 
     pub(crate) fn workspace_busy(&self) -> bool {
         self.workspace_save.is_some()
-            || self.channel_save.is_some()
-            || self.script_save.is_some()
             || self.scripts.borrow().pending_reference_edit()
             || self.job.is_some()
             || self.close_pending
@@ -414,185 +412,205 @@ impl ProjectUi {
             .is_some_and(|project| self.channel_draft != project.definition.channels)
     }
 
-    fn request_channel_save(&mut self) -> Result<(), String> {
-        if self.workspace_busy() || self.channels.is_busy() {
-            return Err("A project or mapping operation is already in progress".into());
-        }
-        validate_channel_definitions(&self.channel_draft)?;
-        let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
-        let channels = self.channel_draft.clone();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("project-channel-save".into())
-            .spawn(move || {
-                let result = editor
-                    .save_channels(&channels)
-                    .map_err(|error| error.to_string());
-                let _ = sender.send((editor, channels, result));
-            })
-            .map_err(|error| error.to_string())?;
-        self.channel_save = Some(receiver);
-        self.channel_message = Some("Saving measurement channels…".into());
-        Ok(())
+    /// Whether a portable configuration draft other than the workspace is dirty.
+    pub(crate) fn configuration_dirty(&self) -> bool {
+        self.save_recovery_required
+            || self.channel_draft_dirty()
+            || self.script_draft.is_some()
+            || self.scripts.borrow().pending_reference_edit()
     }
 
-    fn poll_channel_save(&mut self) {
-        let Some(receiver) = &self.channel_save else {
-            return;
-        };
-        let result = match receiver.try_recv() {
-            Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => None,
-        };
-        self.channel_save = None;
-        self.channel_message = Some(match result {
-            Some((editor, channels, Ok(outcome))) => {
-                if let Some(project) = &mut self.open {
-                    project.definition.channels = channels;
-                    self.channels.start_load(project);
-                }
-                self.workspace_edit = Some(editor);
-                self.channel_history = ChannelHistory::default();
-                self.publish_facts();
-                match outcome {
-                    WorkspaceSaveOutcome::Unchanged => "Measurement channels unchanged".into(),
-                    WorkspaceSaveOutcome::Updated => {
-                        "Measurement channels saved in canexus.toml".into()
-                    }
-                }
+    /// Stages a script reference edit without writing the project.
+    fn stage_script_references(&mut self) {
+        if let Some(references) = self.scripts.get_mut().take_reference_edit() {
+            let committed = self
+                .open
+                .as_ref()
+                .and_then(|project| project.definition.resources.get(&ResourceKind::Scripts))
+                .map_or(&[][..], Vec::as_slice);
+            if references == committed {
+                self.script_draft = None;
+                self.scripts
+                    .get_mut()
+                    .reference_edit_failed("No unsaved script references".into());
+            } else {
+                self.script_draft = Some(references);
             }
-            Some((_, _, Err(error))) => format!("Unable to save measurement channels: {error}"),
-            None => "Measurement channel save worker stopped unexpectedly".into(),
-        });
+        }
     }
 
-    fn request_script_save(&mut self, references: Vec<String>) -> Result<(), String> {
-        if self.workspace_busy() || self.channel_draft_dirty() {
+    /// Discards configuration drafts that have not been published.
+    pub(crate) fn discard_configuration_drafts(&mut self) {
+        self.stage_script_references();
+        if self.workspace_busy() {
+            return;
+        }
+        if let Some(project) = &self.open {
+            self.channel_draft.clone_from(&project.definition.channels);
+        }
+        self.channel_history = ChannelHistory::default();
+        self.channel_message = None;
+        self.workspace_message = None;
+        self.save_status = StatusKind::Neutral;
+        self.save_files.clear();
+        if self.script_draft.take().is_some() {
+            self.scripts
+                .get_mut()
+                .reference_edit_failed("Unsaved script references discarded".into());
+        }
+    }
+
+    /// A failed page publication may have advanced the on-disk baseline.
+    pub(crate) fn save_recovery_required(&self) -> bool {
+        self.save_recovery_required
+    }
+
+    /// Discards an interrupted draft by loading the actual disk state on a worker.
+    /// The currently displayed project remains intact until the load succeeds.
+    pub(crate) fn request_discard_reload(&mut self) -> Result<(), String> {
+        self.stage_script_references();
+        if self.workspace_busy() || self.channels.is_busy() || self.navigation_busy() {
             return Err("A project operation is already in progress".into());
         }
-        let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("project-script-save".into())
-            .spawn(move || {
-                let result = editor
-                    .save_scripts(&references)
-                    .map_err(|error| error.to_string());
-                let _ = sender.send((editor, result));
-            })
-            .map_err(|error| error.to_string())?;
-        self.script_save = Some(receiver);
+        let project = self.open.as_ref().ok_or("No project is open")?;
+        self.error = None;
+        self.job = Some(ProjectJob::start_path(
+            project.instance.project_file().to_path_buf(),
+            self.navigation_dir.clone(),
+            self.recent.store.clone(),
+            None,
+        ));
         Ok(())
     }
 
-    fn poll_script_save(&mut self) {
-        if let Some(receiver) = &self.script_save {
-            let result = match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => None,
-            };
-            self.script_save = None;
-            match result {
-                Some((editor, Ok((outcome, loaded)))) => {
-                    if let Some(project) = &mut self.open {
-                        // Only the script resource list changed. Preserve
-                        // other resource revisions so the watcher still
-                        // reports external edits, and preserve page drafts.
-                        project.definition.resources.remove(&ResourceKind::Scripts);
-                        if let Some(references) =
-                            loaded.definition.resources.get(&ResourceKind::Scripts)
-                        {
-                            project
-                                .definition
-                                .resources
-                                .insert(ResourceKind::Scripts, references.clone());
-                        }
-                        project
-                            .resources
-                            .retain(|resource| resource.kind != ResourceKind::Scripts);
-                        project.resources.extend(
-                            loaded
-                                .resources
-                                .into_iter()
-                                .filter(|resource| resource.kind == ResourceKind::Scripts),
-                        );
-                        project
-                            .resources
-                            .sort_by_key(|resource| (resource.kind, resource.index));
-                        let script_diagnostic = |diagnostic: &Diagnostic| {
-                            diagnostic.key_path == "resources.scripts"
-                                || diagnostic.key_path.starts_with("resources.scripts[")
-                                || diagnostic.key_path.starts_with("resources.scripts.")
-                        };
-                        project
-                            .diagnostics
-                            .retain(|diagnostic| !script_diagnostic(diagnostic));
-                        project
-                            .diagnostics
-                            .extend(loaded.diagnostics.into_iter().filter(script_diagnostic));
-                        self.watch_generation += 1;
-                        self.watch = Some(Arc::new(ResourceWatch::new(project)));
-                        self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
-                        self.changes
-                            .retain(|(kind, _), _| *kind != ResourceKind::Scripts);
-                        self.scripts.get_mut().references_saved(
-                            project,
-                            match outcome {
-                                WorkspaceSaveOutcome::Unchanged => {
-                                    "Script references unchanged".into()
-                                }
-                                WorkspaceSaveOutcome::Updated => {
-                                    "Script references saved in canexus.toml".into()
-                                }
-                            },
-                        );
-                    }
-                    self.workspace_edit = Some(editor);
-                    self.publish_facts();
-                }
-                Some((_, Err(error))) => self.scripts.get_mut().reference_edit_failed(error),
-                None => self
-                    .scripts
-                    .get_mut()
-                    .reference_edit_failed("Save worker stopped unexpectedly".into()),
-            }
+    /// Validates availability before dispatching the common save command.
+    pub(crate) fn save_unavailable(&self) -> Option<String> {
+        if self.open.is_none() {
+            return Some("No project is open".into());
         }
-        if let Some(references) = self.scripts.get_mut().take_reference_edit() {
-            if let Err(error) = self.request_script_save(references) {
-                self.scripts.get_mut().reference_edit_failed(error);
-            }
+        if self.workspace_busy() || self.channels.is_busy() {
+            return Some("A project or mapping operation is already in progress".into());
         }
+        if self.save_reload_required {
+            return Some("Reload the saved project before retrying".into());
+        }
+        if self.workspace_merge_pending {
+            return Some("Restore the saved merged layout before saving another draft".into());
+        }
+        if self.channel_draft_dirty() {
+            return validate_channel_definitions(&self.channel_draft).err();
+        }
+        None
     }
 
-    /// Saves the current project's workspace on a worker using the original bytes.
+    #[cfg(test)]
+    fn request_channel_save(&mut self) -> Result<(), String> {
+        let model = self
+            .open
+            .as_ref()
+            .and_then(|project| project.definition.workspace.clone());
+        self.request_project_save(model)
+    }
+
+    #[cfg(test)]
     pub(crate) fn request_workspace_save(
         &mut self,
         model: WorkspaceDefinition,
     ) -> Result<(), String> {
-        if self.workspace_busy() {
-            return Err("A project operation is already in progress".into());
-        }
-        if self.workspace_merge_pending {
-            return Err("Restore the saved merged layout before saving another draft".into());
+        self.request_project_save(Some(model))
+    }
+
+    /// Saves the complete portable draft on one worker, including root-only projects.
+    pub(crate) fn request_project_save(
+        &mut self,
+        model: Option<WorkspaceDefinition>,
+    ) -> Result<(), String> {
+        self.stage_script_references();
+        if let Some(reason) = self.save_unavailable() {
+            return Err(reason);
         }
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
+        let draft = ProjectSaveDraft {
+            workspace: self.retry_workspace.clone().unwrap_or(model),
+            channels: self
+                .channel_draft_dirty()
+                .then(|| self.channel_draft.clone()),
+            scripts: self.script_draft.clone(),
+        };
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
-            .name("project-workspace-save".into())
+            .name("project-save".into())
             .spawn(move || {
-                let result = editor.save(Some(&model)).map_err(|error| error.to_string());
-                let _ = sender.send((editor, model, result));
+                let result = editor.save_project(&draft);
+                let _ = sender.send((editor, draft, result));
             })
             .map_err(|error| error.to_string())?;
         self.workspace_save = Some(receiver);
-        self.workspace_message = Some("Saving project layout…".into());
+        self.workspace_message = Some("Saving project…".into());
+        self.save_status = StatusKind::Info;
+        self.save_files.clear();
         Ok(())
+    }
+
+    fn publish_saved_scripts(&mut self, loaded: LoadedProject) {
+        if let Some(project) = &mut self.open {
+            // Only the script resource list changed. Preserve
+            // other resource revisions so the watcher still
+            // reports external edits, and preserve page drafts.
+            project.definition.resources.remove(&ResourceKind::Scripts);
+            if let Some(references) = loaded.definition.resources.get(&ResourceKind::Scripts) {
+                project
+                    .definition
+                    .resources
+                    .insert(ResourceKind::Scripts, references.clone());
+            }
+            project
+                .resources
+                .retain(|resource| resource.kind != ResourceKind::Scripts);
+            project.resources.extend(
+                loaded
+                    .resources
+                    .into_iter()
+                    .filter(|resource| resource.kind == ResourceKind::Scripts),
+            );
+            project
+                .resources
+                .sort_by_key(|resource| (resource.kind, resource.index));
+            let script_diagnostic = |diagnostic: &Diagnostic| {
+                diagnostic.key_path == "resources.scripts"
+                    || diagnostic.key_path.starts_with("resources.scripts[")
+                    || diagnostic.key_path.starts_with("resources.scripts.")
+            };
+            project
+                .diagnostics
+                .retain(|diagnostic| !script_diagnostic(diagnostic));
+            project
+                .diagnostics
+                .extend(loaded.diagnostics.into_iter().filter(script_diagnostic));
+            self.watch_generation += 1;
+            self.watch = Some(Arc::new(ResourceWatch::new(project)));
+            self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
+            self.changes
+                .retain(|(kind, _), _| *kind != ResourceKind::Scripts);
+            self.scripts
+                .get_mut()
+                .references_saved(project, "Script references saved in canexus.toml".into());
+        }
+        self.script_draft = None;
     }
 
     pub(crate) fn workspace_message(&self) -> Option<&str> {
         self.workspace_message.as_deref()
+    }
+
+    /// The semantic status of the project save feedback.
+    pub(crate) fn workspace_message_kind(&self) -> StatusKind {
+        self.save_status
+    }
+
+    /// The latest save's actual file publication attempts.
+    pub(crate) fn workspace_file_results(&self) -> &[ProjectFileOutcome] {
+        &self.save_files
     }
 
     pub(crate) fn navigation(&self) -> Option<&Navigation> {
@@ -662,9 +680,7 @@ impl ProjectUi {
         self.start_navigation_save();
     }
 
-    pub(crate) fn take_workspace_merge(
-        &mut self,
-    ) -> Option<(WorkspaceDefinition, WorkspaceDefinition)> {
+    pub(crate) fn take_workspace_merge(&mut self) -> Option<WorkspaceMerge> {
         self.workspace_merge.take()
     }
 
@@ -683,29 +699,81 @@ impl ProjectUi {
         };
         self.workspace_save = None;
         self.workspace_message = Some(match result {
-            Some((editor, submitted, Ok(outcome))) => {
-                if let Some(project) = &mut self.open {
-                    project.definition.workspace = editor.workspace().cloned();
-                }
-                if let Some(saved) = editor.workspace() {
-                    if !saved.same_portable_layout(&submitted) {
-                        self.workspace_merge = Some((submitted, saved.clone()));
-                        self.workspace_merge_pending = true;
+            Some((editor, submitted, Ok(report))) => {
+                if let Some(channels) = submitted.channels {
+                    if let Some(project) = &mut self.open {
+                        project.definition.channels = channels;
+                        self.channels.start_load(project);
                     }
+                    self.channel_history = ChannelHistory::default();
+                    self.channel_message =
+                        Some("Measurement channels saved in canexus.toml".into());
                 }
+                if let Some(loaded) = report.script_project {
+                    self.publish_saved_scripts(loaded);
+                }
+                self.publish_facts();
+                self.save_files = report.files;
+                let published = self
+                    .save_files
+                    .iter()
+                    .filter(|file| file.result.is_ok())
+                    .count();
+                let message = match report.pages {
+                    Ok(outcome) => {
+                        self.save_recovery_required = false;
+                        self.save_reload_required = false;
+                        self.save_status = StatusKind::Success;
+                        self.retry_workspace = None;
+                        let saved = editor.workspace().cloned();
+                        if let Some(project) = &mut self.open {
+                            project.definition.workspace.clone_from(&saved);
+                        }
+                        let same = match (&submitted.workspace, &saved) {
+                            (Some(a), Some(b)) => a.same_portable_layout(b),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same {
+                            self.workspace_merge = Some((submitted.workspace, saved));
+                            self.workspace_merge_pending = true;
+                        }
+                        if outcome == WorkspaceSaveOutcome::Unchanged
+                            && report.manifest == WorkspaceSaveOutcome::Unchanged
+                        {
+                            "Project unchanged".into()
+                        } else {
+                            "Project saved".into()
+                        }
+                    }
+                    Err(error) => {
+                        self.save_recovery_required = true;
+                        self.save_status = StatusKind::Warning;
+                        self.retry_workspace = Some(submitted.workspace);
+                        format!(
+                            "Project save incomplete ({published} file(s) published, manifest: {:?}): {error}. Retry the same page draft.",
+                            report.manifest
+                        )
+                    }
+                };
                 self.workspace_edit = Some(editor);
-                match outcome {
-                    WorkspaceSaveOutcome::Unchanged => "Project layout unchanged".into(),
-                    WorkspaceSaveOutcome::Updated => "Project layout saved in canexus/pages".into(),
-                }
+                message
             }
             Some((editor, _, Err(error))) => {
-                // A failed multi-file save may have published a prefix.
-                // Keep its exact baseline and the user's current GUI draft.
+                if matches!(&error, WorkspaceSaveError::Conflict) {
+                    self.save_recovery_required = true;
+                    self.save_reload_required = true;
+                }
+                self.save_status = StatusKind::Error;
                 self.workspace_edit = Some(editor);
-                format!("Unable to save project layout: {error}")
+                format!("Unable to save project: {error}")
             }
-            None => "Project layout save worker stopped unexpectedly".into(),
+            None => {
+                self.save_recovery_required = true;
+                self.save_reload_required = true;
+                self.save_status = StatusKind::Error;
+                "Project save worker stopped unexpectedly; reload before retrying".into()
+            }
         });
     }
 
@@ -719,7 +787,7 @@ impl ProjectUi {
     pub fn request_open(&mut self, path: &str) {
         let path = path.trim();
         if self.workspace_busy()
-            || self.channel_draft_dirty()
+            || self.configuration_dirty()
             || self.recent.is_editing()
             || path.is_empty()
         {
@@ -739,7 +807,7 @@ impl ProjectUi {
     pub(crate) fn request_create(&mut self, directory: &str, name: &str) {
         let directory = directory.trim();
         if self.workspace_busy()
-            || self.channel_draft_dirty()
+            || self.configuration_dirty()
             || self.navigation_busy()
             || self.recent.is_editing()
             || directory.is_empty()
@@ -769,7 +837,7 @@ impl ProjectUi {
     /// A failed reload leaves the existing project and revision warnings intact.
     pub fn request_reload(&mut self) {
         if self.workspace_busy()
-            || self.channel_draft_dirty()
+            || self.configuration_dirty()
             || self.navigation_busy()
             || self.recent.is_editing()
         {
@@ -790,7 +858,7 @@ impl ProjectUi {
     fn request_close(&mut self) {
         if !self.workspace_busy()
             && !self.channels.is_busy()
-            && !self.channel_draft_dirty()
+            && !self.configuration_dirty()
             && !self.navigation_busy()
         {
             self.close_pending = true;
@@ -803,17 +871,22 @@ impl ProjectUi {
         self.recent.poll();
         self.folder_picker.poll();
         self.poll_workspace_save();
-        self.poll_channel_save();
-        self.poll_script_save();
+        self.stage_script_references();
         self.poll_navigation_save();
         if self.close_pending {
             self.close_pending = false;
             self.scripts.get_mut().set_project(None);
             self.open = None;
             self.workspace_edit = None;
+            self.script_draft = None;
+            self.retry_workspace = None;
+            self.save_files.clear();
             self.workspace_message = None;
             self.workspace_merge = None;
             self.workspace_merge_pending = false;
+            self.save_recovery_required = false;
+            self.save_reload_required = false;
+            self.save_status = StatusKind::Neutral;
             self.navigation = None;
             self.channel_draft.clear();
             self.channel_history = ChannelHistory::default();
@@ -846,10 +919,16 @@ impl ProjectUi {
                     self.new_directory.clear();
                     self.show_new_project(false);
                     self.workspace_edit = Some(editor);
+                    self.script_draft = None;
+                    self.retry_workspace = None;
+                    self.save_files.clear();
                     self.workspace_message = warning;
                     self.navigation = navigation;
                     self.workspace_merge = None;
                     self.workspace_merge_pending = false;
+                    self.save_recovery_required = false;
+                    self.save_reload_required = false;
+                    self.save_status = StatusKind::Neutral;
                     self.channel_draft = project.definition.channels.clone();
                     self.channel_history = ChannelHistory::default();
                     self.new_channel_name.clear();
@@ -1194,14 +1273,14 @@ impl ProjectUi {
     ) {
         let can_change_project = !workspace_dirty
             && !self.workspace_busy()
-            && !self.channel_draft_dirty()
+            && !self.configuration_dirty()
             && !self.navigation_busy()
             && !self.channels.is_busy();
         if self.channel_draft_dirty() {
             ui.label("Save or discard the measurement channel changes before switching projects.");
         }
         if workspace_dirty {
-            ui.label("Save or discard the project layout before opening, reloading or closing a project.");
+            ui.label("Save or discard the project changes before opening, reloading or closing a project.");
         }
         design_system::native_scope(ui, |ui| {
             self.selection_controls(ui, can_change_project, false);
@@ -1240,20 +1319,22 @@ impl ProjectUi {
         if locked {
             ui.label("Stop measurement and recording, and close replay before editing.");
         }
-        let selected = self.channel_overview(ui);
-        ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
-            self.measurement_channels(ui, selected.as_deref());
-            let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
-            if let Some(project) = &self.open {
-                egui::CollapsingHeader::new("Channel mappings")
-                    .id_salt("project-channel-map")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(mapping_enabled, |ui| {
-                            self.channels.ui(ui, project, devices);
+        design_system::native_scope(ui, |ui| {
+            let selected = self.channel_overview(ui);
+            ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
+                self.measurement_channels(ui, selected.as_deref());
+                let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
+                if let Some(project) = &self.open {
+                    egui::CollapsingHeader::new("Channel mappings")
+                        .id_salt("project-channel-map")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(mapping_enabled, |ui| {
+                                self.channels.ui(ui, project, devices);
+                            });
                         });
-                    });
-            }
+                }
+            });
         });
     }
 
@@ -1273,11 +1354,15 @@ impl ProjectUi {
             selected = None;
         }
         ui.heading("Measurement configuration");
-        ui.label(if self.channel_draft_dirty() {
-            "Edited configuration · not saved"
+        if self.channel_draft_dirty() {
+            ds::status(ui, StatusKind::Warning, "Edited configuration · not saved");
         } else {
-            "Saved configuration · not an active runtime snapshot"
-        });
+            ds::status(
+                ui,
+                StatusKind::Neutral,
+                "Saved configuration · not an active runtime snapshot",
+            );
+        }
         ui.label("Logical channels and saved local assignments");
         if ui
             .selectable_label(selected.is_none(), "All channels")
@@ -1483,20 +1568,14 @@ impl ProjectUi {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        dirty && validation.is_ok(),
-                        egui::Button::new("Save measurement channels"),
-                    )
-                    .clicked()
-                {
-                    if let Err(error) = self.request_channel_save() {
-                        self.channel_message = Some(error);
-                    }
+                if dirty {
+                    ds::status(
+                        ui,
+                        StatusKind::Info,
+                        "Use Save Project (Ctrl+S) to save all project changes.",
+                    );
                 }
-                if ui
-                    .add_enabled(dirty, egui::Button::new("Discard channel changes"))
-                    .clicked()
+                if ds::button(ui, ButtonKind::Secondary, "Discard channel changes", dirty).clicked()
                 {
                     self.channel_draft = saved;
                     self.channel_history = ChannelHistory::default();
@@ -1505,7 +1584,7 @@ impl ProjectUi {
             });
         });
         if let Some(message) = &self.channel_message {
-            ui.label(message);
+            ds::status(ui, StatusKind::Info, message);
         }
     }
 
@@ -1952,10 +2031,88 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(project.channel_draft, draft);
             assert!(project.channel_draft_dirty());
-            assert!(project.channel_save.is_none());
+            assert!(project.workspace_save.is_none());
             assert!(project.hardware_setup().is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn one_worker_saves_root_only_channels_and_script_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        fs::write(dir.path().join("test.py"), "raise RuntimeError()").unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        let before = fs::read_to_string(&file).unwrap();
+        ui.channel_draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        ui.script_draft = Some(vec!["test.py".into()]);
+        assert!(ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        ui.request_close();
+        assert!(!ui.close_pending);
+        ui.request_project_save(None).unwrap();
+        assert!(ui.request_project_save(None).is_err());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            assert!(ui.poll().is_none());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let saved = ui.open_project().unwrap();
+        assert!(saved.definition.workspace.is_none());
+        assert_eq!(saved.definition.channels["Drive"].bitrate, 250_000);
+        assert_eq!(
+            saved.definition.resources[&ResourceKind::Scripts],
+            vec!["test.py"]
+        );
+        assert!(!ui.configuration_dirty());
+        assert_eq!(ui.workspace_message(), Some("Project saved"));
+        assert!(!dir.path().join("canexus").exists());
+    }
+
+    #[test]
+    fn invalid_script_draft_preserves_all_unsaved_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let mut ui = ProjectUi::with_store_path(None);
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        let before = fs::read_to_string(&file).unwrap();
+        ui.channel_draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        ui.script_draft = Some(vec!["missing.py".into()]);
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            assert!(ui.poll().is_none());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        assert!(ui.channel_draft_dirty());
+        assert_eq!(ui.script_draft.as_deref().unwrap(), &["missing.py"]);
+        assert!(ui
+            .workspace_message()
+            .unwrap()
+            .contains("Unable to save project"));
+        ui.discard_configuration_drafts();
+        assert!(!ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
     }
 
     #[test]
@@ -1976,7 +2133,7 @@ mod tests {
             },
         );
         assert!(ui.request_channel_save().is_err());
-        assert!(ui.channel_save.is_none());
+        assert!(ui.workspace_save.is_none());
         assert!(ui.channel_draft_dirty());
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
     }

@@ -63,7 +63,10 @@ pub use workspace::{
 };
 
 pub use workspace_commands::WorkspaceCommand;
-pub use workspace_save::{WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome};
+pub use workspace_save::{
+    ProjectDirtyState, ProjectFileAction, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
+    WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
+};
 
 /// Largest accepted project file in bytes (1 MiB).
 pub const MAX_PROJECT_FILE_BYTES: u64 = 1_048_576;

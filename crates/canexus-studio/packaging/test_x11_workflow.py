@@ -1538,11 +1538,11 @@ def verify_project_start(restart=False):
     click("Trace", "page tab")
     click("Measurement Configuration", "page tab")
     find("Drive", "label")
-    click("Save measurement channels")
+    # The single Save Project operation publishes both the portable channel
+    # draft and the page. A separate layout save must not be required.
+    click("Save Project")
     find("Measurement channels saved in canexus.toml", "label")
     assert b"Drive" in manifest.read_bytes()
-
-    click("Save project layout")
     poll(lambda _: True if page.is_file() else None, "page file not saved")
     saved_page = page.read_text(encoding="utf-8")
     assert "builtin.measurement_configuration" in saved_page, saved_page
@@ -1552,6 +1552,13 @@ def verify_project_start(restart=False):
     find("Stop measurement and recording, and close replay before editing.", "label")
     assert not find("New logical channel", "entry").get_state_set().contains(
         Atspi.StateType.ENABLED), "measurement configuration remained editable during capture"
+    saved_manifest = manifest.read_bytes()
+    saved_page_bytes = page.read_bytes()
+    subprocess.run(["xdotool", "key", "ctrl+s"], check=True, timeout=5)
+    find("Project unchanged", "label")
+    find("Capturing", "label")
+    assert manifest.read_bytes() == saved_manifest
+    assert page.read_bytes() == saved_page_bytes
     click("Stop")
     find("Stopped", "label")
     poll(lambda nodes: True if any(
