@@ -10,7 +10,6 @@ mod capture;
 mod channel_map_ui;
 mod dbc_library;
 mod demo_traffic;
-mod design_system;
 mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
@@ -43,7 +42,6 @@ mod signal_store;
 mod signals;
 mod spill_pages;
 mod spill_ui;
-mod toolbar_icons;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_controls;
@@ -72,6 +70,7 @@ use canexus_core::{
     ingest::ResourceManager,
     trace_history::SequenceAnchor,
 };
+use canexus_studio::{design_system, toolbar_icons};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{
@@ -79,7 +78,7 @@ use craft_ui::{
     },
     layout::{SplitAxis, SplitSize},
 };
-use design_system::configure_theme;
+use design_system::legacy_host::configure_theme;
 use eframe::egui;
 use native_renderer::configure_renderer;
 use std::{
@@ -4950,7 +4949,10 @@ impl eframe::App for App {
             };
             match state {
                 "Capturing" => {
-                    ui.colored_label(design_system::success_color(ui.visuals()), state);
+                    ui.colored_label(
+                        design_system::legacy_host::success_color(ui.visuals()),
+                        state,
+                    );
                 }
                 "Stopping" => {
                     ui.colored_label(ui.visuals().warn_fg_color, state);

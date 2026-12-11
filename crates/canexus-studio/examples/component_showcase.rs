@@ -1,14 +1,65 @@
 //! Standalone interactive component showcase with deterministic synthetic values.
 
-#[path = "../src/design_system.rs"]
-mod design_system;
+use canexus_studio::{design_system, toolbar_icons};
 
 #[path = "../src/native_renderer.rs"]
 mod native_renderer;
 
 use std::{cell::Cell, rc::Rc};
 
+use craft_ui::docking::{DockArea, DockContent, Layout, Node};
 use eframe::egui;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SamplePanel {
+    Trace,
+    Plugin,
+}
+
+struct SamplePanels;
+
+impl DockContent<SamplePanel> for SamplePanels {
+    fn body(&mut self, ui: &mut egui::Ui, panel: &SamplePanel) {
+        match panel {
+            SamplePanel::Trace => {
+                let metrics = design_system::current_density(ui.ctx()).metrics();
+                egui::Grid::new("dock-sample-trace")
+                    .min_row_height(metrics.table_row)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("CAN ID");
+                        ui.strong("Payload");
+                        ui.end_row();
+                        ui.monospace("0x18FEF100");
+                        ui.monospace("04 8A FF 00 12 3C 00 01");
+                        ui.end_row();
+                    });
+            }
+            SamplePanel::Plugin => {
+                ui.label("Synthetic plugin widget content");
+                ui.weak("No plugin is loaded or executed by this fixture.");
+            }
+        }
+    }
+
+    fn logical_label(&self, panel: &SamplePanel) -> String {
+        match panel {
+            SamplePanel::Trace => "Trace",
+            SamplePanel::Plugin => "Plugin widget — long title",
+        }
+        .into()
+    }
+}
+
+fn sample_dock_layout() -> Layout<SamplePanel> {
+    Layout {
+        root: Some(Node::Tabs {
+            panels: vec![SamplePanel::Trace, SamplePanel::Plugin],
+            active: 0,
+        }),
+        floating: Vec::new(),
+    }
+}
 
 const SMOKE_FRAME_LIMIT: usize = 120;
 
@@ -111,6 +162,19 @@ struct App {
     theme: egui::ThemePreference,
     state: DemoState,
     selected_sample: Option<usize>,
+    filter: String,
+    brs: bool,
+    fd: bool,
+    sample_rate: u16,
+    notice: Option<&'static str>,
+    preview_light_correction: bool,
+    dock_open: bool,
+    example_page: usize,
+    demo_dialog: bool,
+    demo_drop: bool,
+    demo_toggle: bool,
+    dock_layout: Layout<SamplePanel>,
+    dock_error: Option<String>,
     threshold_draft: String,
     applied_threshold_mv: u16,
     threshold_error: Option<String>,
@@ -153,6 +217,10 @@ impl App {
                     });
                     evidence.controls = ui.is_rect_visible(toolbar.response.rect);
                     context.set_theme(self.theme);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Density");
+                        design_system::density_choices(ui);
+                    });
 
                     ui.add_space(8.0);
                     let status = egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -265,15 +333,251 @@ impl App {
                             });
                         evidence.inspector = columns[1].is_rect_visible(inspector.response.rect);
                     });
+
+                    ui.separator();
+                    self.component_samples(ui);
                 });
         });
         evidence
+    }
+
+    fn component_samples(&mut self, ui: &mut egui::Ui) {
+        use design_system::components as controls;
+        use toolbar_icons::{toolbar_icon, ToolbarIcon};
+
+        ui.heading("Engineering controls");
+        if controls::button(
+            ui,
+            controls::ButtonKind::Secondary,
+            "Open Craft docking showcase",
+            true,
+        )
+        .clicked()
+        {
+            self.dock_open = true;
+            self.dock_layout = sample_dock_layout();
+            self.dock_error = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (icon, label, enabled) in [
+                (ToolbarIcon::Older, "Older", true),
+                (ToolbarIcon::Newer, "Newer", true),
+                (ToolbarIcon::Refresh, "Refresh", true),
+                (ToolbarIcon::Live, "Live", true),
+                (ToolbarIcon::Freeze, "Freeze", true),
+                (ToolbarIcon::Resume, "Resume", true),
+                (ToolbarIcon::Filter, "Filters", true),
+                (ToolbarIcon::ActiveFilter, "Active filters", true),
+                (ToolbarIcon::Columns, "Columns", true),
+                (ToolbarIcon::Export, "Export", false),
+                (ToolbarIcon::Apply, "Apply", true),
+                (ToolbarIcon::Save, "Save", true),
+                (ToolbarIcon::ClearFilter, "Clear filters", true),
+                (ToolbarIcon::NewProject, "New Project", true),
+                (ToolbarIcon::OpenProject, "Open Project", true),
+                (ToolbarIcon::Start, "Start", true),
+                (ToolbarIcon::Stop, "Stop", false),
+                (ToolbarIcon::Search, "Search", true),
+                (ToolbarIcon::Add, "Add", true),
+                (ToolbarIcon::Close, "Close", true),
+                (ToolbarIcon::Detach, "Detach", true),
+                (ToolbarIcon::Dock, "Dock", true),
+                (ToolbarIcon::Settings, "Settings", true),
+                (ToolbarIcon::More, "More", true),
+                (ToolbarIcon::Warning, "Warning", true),
+                (ToolbarIcon::Error, "Error", true),
+                (ToolbarIcon::Success, "Success", true),
+                (ToolbarIcon::Info, "Info", true),
+                (ToolbarIcon::Plot, "Plot", true),
+                (ToolbarIcon::Tree, "Tree", true),
+                (ToolbarIcon::Properties, "Properties", true),
+                (ToolbarIcon::Plugin, "Plugin", true),
+            ] {
+                let selected = match icon {
+                    ToolbarIcon::Filter => Some(false),
+                    ToolbarIcon::ActiveFilter => Some(true),
+                    _ => None,
+                };
+                if toolbar_icon(ui, icon, label, label, selected, enabled).clicked() {
+                    self.notice = Some(label);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            controls::search_field(
+                ui,
+                "showcase-search",
+                "Search samples",
+                &mut self.filter,
+                "CAN ID or signal",
+            );
+            controls::checkbox(ui, &mut self.brs, "BRS");
+            controls::radio(ui, &mut self.fd, false, "Classical CAN");
+            controls::radio(ui, &mut self.fd, true, "CAN FD");
+            controls::numeric_field(
+                ui,
+                "Sample rate",
+                egui::DragValue::new(&mut self.sample_rate)
+                    .range(1..=1000)
+                    .suffix(" Hz"),
+            );
+            ui.add_enabled(false, egui::Button::new("Unavailable action"))
+                .on_disabled_hover_text("Synthetic disabled control");
+        });
+        if let Some(notice) = self.notice {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    design_system::success_color(ui.visuals()),
+                    format!("Demo action: {notice}"),
+                );
+                if ui.button("Dismiss").clicked() {
+                    self.notice = None;
+                }
+            });
+        }
+        let response = ui.monospace("0x18FEF100  FD BRS  8  04 8A FF 00 12 3C 00 01");
+        response.context_menu(|ui| {
+            if ui.button("Copy payload").clicked() {
+                ui.ctx().copy_text("04 8A FF 00 12 3C 00 01".to_owned());
+                ui.close();
+            }
+        });
+        ui.collapsing("Signal Explorer — long engineering label", |ui| {
+            ui.label("Powertrain_v4.dbc");
+            ui.monospace("ECM_01_Torque.EngineSpeed");
+        });
+        controls::chrome(ui, controls::ChromeKind::PageStrip, |ui| {
+            if controls::page_tab(ui, self.example_page == 0, "Bus Analysis").clicked() {
+                self.example_page = 0;
+            }
+            if controls::page_tab(ui, self.example_page == 1, "Signal Plots").clicked() {
+                self.example_page = 1;
+            }
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::Add,
+                "Add Page",
+                "Example page creation",
+                None,
+                true,
+            )
+            .clicked()
+            {
+                self.notice = Some("Add Page");
+            }
+        });
+        controls::notification(ui, controls::StatusKind::Info, "Reference fixture", |ui| {
+            ui.label("Synthetic data; no measurement or plugin runtime is started.");
+        });
+        controls::widget_title(ui, "Property Inspector", |ui| {
+            controls::button(ui, controls::ButtonKind::Primary, "Apply", true);
+            controls::button(ui, controls::ButtonKind::Destructive, "Remove", false);
+        });
+        controls::property_grid(ui, "shared-properties", |ui| {
+            controls::table_header(ui, "Property");
+            controls::table_header(ui, "Value");
+            ui.end_row();
+            ui.label("CAN ID");
+            ui.monospace("0x18FEF100");
+            ui.end_row();
+        });
+        controls::tree_branch(ui, "shared-tree", "Powertrain.dbc", |ui| {
+            ui.label("ECM_01_Torque");
+        });
+        controls::chrome(ui, controls::ChromeKind::WidgetToolbar, |ui| {
+            if controls::toggle_button(ui, self.demo_toggle, "Fixed", true).clicked() {
+                self.demo_toggle = !self.demo_toggle;
+            }
+            controls::menu(ui, "Actions", |ui| {
+                if controls::button(ui, controls::ButtonKind::Secondary, "Open dialog", true)
+                    .clicked()
+                {
+                    self.demo_dialog = true;
+                    ui.close();
+                }
+            });
+        });
+        controls::drag_source(ui, egui::Id::unique("showcase-drag"), 42_u32, |ui| {
+            ui.label("Drag synthetic signal");
+        });
+        let (_, dropped) = controls::drop_zone::<u32, _>(ui, |ui| {
+            ui.label(if self.demo_drop {
+                "Signal received"
+            } else {
+                "Drop signal here"
+            });
+        });
+        if dropped.is_some() {
+            self.demo_drop = true;
+        }
+        ui.heading("Signal palette reference");
+        ui.checkbox(
+            &mut self.preview_light_correction,
+            "Preview proposed light signal corrections (not approved)",
+        );
+        let canvas = ui.visuals().extreme_bg_color;
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), 96.0),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect_filled(rect, 0.0, canvas);
+        for slot in 0..6 {
+            let color = design_system::reference_signal_color(
+                slot,
+                self.preview_light_correction && !ui.visuals().dark_mode,
+            );
+            let y = rect.top() + 8.0 + slot as f32 * 15.0;
+            let x = rect.left() + 48.0;
+            ui.painter().text(
+                egui::pos2(rect.left() + 4.0, y),
+                egui::Align2::LEFT_CENTER,
+                format!("Ch{}", slot + 1),
+                design_system::TypographyRole::MonoSm.font(),
+                ui.visuals().text_color(),
+            );
+            ui.painter().line_segment(
+                [egui::pos2(x, y), egui::pos2(rect.right().max(x), y)],
+                egui::Stroke::new(2.0, color),
+            );
+        }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let evidence = self.show(ui);
+        egui::Window::new("Craft dock and plugin chrome")
+            .open(&mut self.dock_open)
+            .default_size([560.0, 280.0])
+            .show(ui.ctx(), |ui| {
+                if let Some(error) = &self.dock_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                let style = design_system::dock_style(ui);
+                let output = DockArea::new(egui::Id::unique("showcase-dock"))
+                    .native_windows(false)
+                    .show_content(ui, &self.dock_layout, &style, &mut SamplePanels);
+                if let Err(error) = self
+                    .dock_layout
+                    .apply_all(output.actions, |_| Default::default())
+                {
+                    self.dock_error = Some(format!("Dock action failed: {error:?}"));
+                }
+            });
+        if self.demo_dialog {
+            let response = design_system::components::dialog(
+                ui.ctx(),
+                egui::Id::unique("showcase-modal"),
+                "Synthetic property dialog",
+                |ui| {
+                    ui.label("No project data is modified.");
+                    ui.button("Close").clicked()
+                },
+            );
+            if response.inner || response.should_close() {
+                self.demo_dialog = false;
+            }
+        }
         if let Some(shared) = &self.smoke_evidence {
             shared.set(evidence);
             self.smoke_frames = self.smoke_frames.saturating_add(1);
@@ -316,6 +620,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 theme: egui::ThemePreference::System,
                 state: DemoState::Active,
                 selected_sample: Some(0),
+                filter: String::new(),
+                brs: true,
+                fd: true,
+                sample_rate: 100,
+                notice: None,
+                preview_light_correction: false,
+                dock_open: false,
+                example_page: 0,
+                demo_dialog: false,
+                demo_drop: false,
+                demo_toggle: false,
+                dock_layout: sample_dock_layout(),
+                dock_error: None,
                 threshold_draft: "2500".into(),
                 applied_threshold_mv: 2_500,
                 threshold_error: None,

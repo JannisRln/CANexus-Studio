@@ -91,6 +91,8 @@ The owner delegates routine integration of authorized development work to agents
 - Implement natively in Rust/egui/eframe/Craft; HTML/CSS and remote assets are reference material only, never production UI dependencies. Extend the native component showcase.
 - Reuse shared theme tokens, density, typography, icons, controls, tables, dialogs and interaction contracts. Coordinate missing shared components with their owner rather than creating parallel design systems.
 - Preserve keyboard access, focus, accessible names, semantic state cues, stable widget identity, responsive layout and independent view state. Verify relevant light/dark/system themes, density, DPI and native window/docking behavior against the documented acceptance gates.
+- Native theme values are projected from the embedded V2 JSON through `design_system.rs`; use logical points, not OS-scaled pixels. Record deviations and evidence in the [V2 integration register](docs/development/DEV-025-design-reference-v2.md). Proposed signal corrections remain proposals.
+- Prefer the staged Craft component families and `design_system::craft_next` theme bridge for new Craft-hosted UI. Do not mount Craft-next components without its installed runtime; retain the legacy docking bridge until DEV-024 native parity. The legacy docking host temporarily uses `design_system::legacy_host` to preserve qualified pre-V2 geometry; the V2 showcase and new Craft host use canonical V2 APIs. Do not extend the compatibility palette or re-enable global V2 styling in the old host before native parity.
 - Do not confuse screenshots or synthetic UI fixtures with native OS, accessibility or hardware acceptance.
 
 ## 7. Performance, reliability and safety
