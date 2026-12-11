@@ -36,6 +36,12 @@ pub(crate) enum WindowCommand {
         target: WindowTarget,
         onto: Option<String>,
     },
+    /// Create an explicitly named empty page in an existing native window.
+    CreatePage {
+        window: u64,
+        id: String,
+        name: String,
+    },
     Select {
         window: u64,
         page: String,
@@ -227,6 +233,31 @@ impl WindowPlacement {
                         .map_err(|error| error.to_string())?;
                 }
             }
+            WindowCommand::CreatePage { window, id, name } => {
+                let group = next
+                    .groups
+                    .iter_mut()
+                    .find(|group| group.id == window)
+                    .ok_or("Unknown destination window")?;
+                let root_active = draft.active_page().to_owned();
+                draft
+                    .apply(WorkspaceCommand::AddPage {
+                        id: id.clone(),
+                        name,
+                    })
+                    .map_err(|error| error.to_string())?;
+                let (_, mut pages) = draft.clone().into_parts();
+                let page = pages
+                    .iter_mut()
+                    .find(|page| page.id == id)
+                    .ok_or("New page is missing")?;
+                page.floating = true;
+                draft = draft
+                    .replace_layout(root_active, pages)
+                    .map_err(|error| error.to_string())?;
+                group.pages.push(id.clone());
+                group.active = id;
+            }
             WindowCommand::Select { window, page } => {
                 let group = next
                     .groups
@@ -341,6 +372,62 @@ mod tests {
         windows.apply(&mut model, WindowCommand::Close(id)).unwrap();
         assert!(windows.groups().is_empty());
         assert_eq!(model, original);
+    }
+
+    #[test]
+    fn create_in_detached_window_is_atomic_and_preserves_root_selection() {
+        let mut model = model();
+        let mut windows = WindowPlacement::default();
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::Move {
+                    page: "b".into(),
+                    target: WindowTarget::New,
+                    onto: None,
+                },
+            )
+            .unwrap();
+        let id = windows.groups()[0].id;
+        let before = model.clone();
+        let placement = windows.clone();
+        for (window, page) in [(999, "new-page"), (id, "a"), (id, "bad/name")] {
+            assert!(windows
+                .apply(
+                    &mut model,
+                    WindowCommand::CreatePage {
+                        window,
+                        id: page.into(),
+                        name: "New page".into(),
+                    },
+                )
+                .is_err());
+            assert_eq!(model, before);
+            assert_eq!(windows, placement);
+        }
+        windows
+            .apply(
+                &mut model,
+                WindowCommand::CreatePage {
+                    window: id,
+                    id: "new-page".into(),
+                    name: "New page".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(model.active_page(), before.active_page());
+        assert_eq!(windows.groups()[0].active, "new-page");
+        assert_eq!(windows.groups()[0].pages, ["b", "new-page"]);
+        let page = model.pages().last().unwrap();
+        assert_eq!(page.id, "new-page");
+        assert!(page.floating);
+        assert!(page.widgets.is_empty());
+        assert!(page.nodes.is_empty());
+        assert!(page.root.is_none());
+        windows.apply(&mut model, WindowCommand::Close(id)).unwrap();
+        assert_eq!(model.active_page(), "new-page");
+        assert!(windows.groups().is_empty());
+        assert!(model.pages().iter().all(|page| !page.floating));
     }
 
     #[test]

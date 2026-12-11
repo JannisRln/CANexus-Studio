@@ -631,6 +631,8 @@ pub(crate) struct DetachedPage {
     pub(crate) maximized: Option<Panel>,
     pub(crate) initial_size: Option<[u32; 2]>,
     pub(crate) initial_position: Option<[i32; 2]>,
+    new_page_name: String,
+    new_page_title: String,
     graph: Graph,
     views: Views,
 }
@@ -698,6 +700,8 @@ fn build_detached(
                 .unwrap_or_else(|| DetachedPage {
                     initial_size: window.size,
                     initial_position: window.position,
+                    new_page_name: String::new(),
+                    new_page_title: String::new(),
                     window: window.clone(),
                     layout: Layout {
                         root: None,
@@ -1109,6 +1113,69 @@ fn window_menu(ui: &mut egui::Ui, page: &str, windows: &WindowPlacement) -> Opti
             ui.close();
         }
     }
+    command
+}
+
+/// Shared page creation form. The originating host owns the transaction.
+fn create_page_menu(
+    ui: &mut egui::Ui,
+    model: Option<&WorkspaceDefinition>,
+    new_page_name: &mut String,
+    new_page_title: &mut String,
+) -> Option<(String, String)> {
+    let mut command = None;
+    let menu = ds::menu(ui, "+", |ui| {
+        ds::text_field(
+            ui,
+            "Page file name (required)",
+            egui::TextEdit::singleline(&mut *new_page_name)
+                .char_limit(64)
+                .hint_text("engine-analysis"),
+            false,
+        );
+        ds::text_field(
+            ui,
+            "Display title (optional)",
+            egui::TextEdit::singleline(&mut *new_page_title)
+                .char_limit(128)
+                .hint_text("Engine analysis"),
+            false,
+        );
+        let valid = canexus_project::valid_page_name(new_page_name);
+        let duplicate = model.is_some_and(|model| {
+            model.pages().iter().any(|page| page.id == *new_page_name)
+        });
+        let page_count = model.map_or(0, |model| model.pages().len());
+        if duplicate {
+            ds::status(ui, StatusKind::Error, "This page file name already exists.");
+        } else if !valid && !new_page_name.is_empty() {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Use lowercase letters, digits, - and _. Start with a letter.",
+            );
+        }
+        if ds::button(
+            ui,
+            ButtonKind::Primary,
+            "Create page",
+            valid && !duplicate && page_count < MAX_WORKSPACE_PAGES,
+        )
+        .clicked()
+        {
+            let id = new_page_name.to_owned();
+            let name = if new_page_title.trim().is_empty() {
+                id.clone()
+            } else {
+                new_page_title.trim().to_owned()
+            };
+            command = Some((id, name));
+            new_page_name.clear();
+            new_page_title.clear();
+            ui.close();
+        }
+    });
+    menu.response.on_hover_text("Create page");
     command
 }
 
@@ -1719,65 +1786,6 @@ impl ProjectPages {
         self.install_model(model, self.windows.clone(), unconfigured)
     }
 
-    fn create_page_menu(&mut self, ui: &mut egui::Ui) -> Option<WorkspaceCommand> {
-        let mut command = None;
-        let menu = ds::menu(ui, "+", |ui| {
-            ds::text_field(
-                ui,
-                "Page file name (required)",
-                egui::TextEdit::singleline(&mut self.new_page_name)
-                    .char_limit(64)
-                    .hint_text("engine-analysis"),
-                false,
-            );
-            ds::text_field(
-                ui,
-                "Display title (optional)",
-                egui::TextEdit::singleline(&mut self.new_page_title)
-                    .char_limit(128)
-                    .hint_text("Engine analysis"),
-                false,
-            );
-            let valid = canexus_project::valid_page_name(&self.new_page_name);
-            let duplicate = self.has_pages()
-                && self
-                    .model
-                    .pages()
-                    .iter()
-                    .any(|page| page.id == self.new_page_name);
-            if duplicate {
-                ds::status(ui, StatusKind::Error, "This page file name already exists.");
-            } else if !valid && !self.new_page_name.is_empty() {
-                ds::status(
-                    ui,
-                    StatusKind::Warning,
-                    "Use lowercase letters, digits, - and _. Start with a letter.",
-                );
-            }
-            if ds::button(
-                ui,
-                ButtonKind::Primary,
-                "Create page",
-                valid && !duplicate && self.model.pages().len() < MAX_WORKSPACE_PAGES,
-            )
-            .clicked()
-            {
-                let id = self.new_page_name.clone();
-                let name = if self.new_page_title.trim().is_empty() {
-                    id.clone()
-                } else {
-                    self.new_page_title.trim().to_owned()
-                };
-                command = Some(WorkspaceCommand::AddPage { id, name });
-                self.new_page_name.clear();
-                self.new_page_title.clear();
-                ui.close();
-            }
-        });
-        menu.response.on_hover_text("Create page");
-        command
-    }
-
     /// The caller commits the live dock arrangement before applying a command.
     pub(crate) fn controls(
         &mut self,
@@ -1842,8 +1850,14 @@ impl ProjectPages {
                             }
                         });
                     });
-                if let Some(new_page) = self.create_page_menu(ui) {
-                    command = Some(new_page);
+                let model = (!self.unconfigured).then_some(&self.model);
+                if let Some((id, name)) = create_page_menu(
+                    ui,
+                    model,
+                    &mut self.new_page_name,
+                    &mut self.new_page_title,
+                ) {
+                    command = Some(WorkspaceCommand::AddPage { id, name });
                 }
             });
         });
@@ -2182,9 +2196,12 @@ impl DetachedPage {
             .find(|page| page.id == self.window.active)?;
         design_system::native_scope(ui, |ui| {
             ds::chrome(ui, ChromeKind::PageStrip, |ui| {
+                let reserve = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
+                let width = (ui.available_width() - reserve).max(0.0);
                 egui::ScrollArea::horizontal()
                     .id_salt(("native-page-tabs", self.window.id))
-                    .auto_shrink([false, true])
+                    .max_width(width)
+                    .auto_shrink([true, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             for id in &self.window.pages {
@@ -2225,6 +2242,18 @@ impl DetachedPage {
                             }
                         });
                     });
+                if let Some((id, name)) = create_page_menu(
+                    ui,
+                    Some(model),
+                    &mut self.new_page_name,
+                    &mut self.new_page_title,
+                ) {
+                    action = Some(PageAction::Window(WindowCommand::CreatePage {
+                        window: self.window.id,
+                        id,
+                        name,
+                    }));
+                }
             });
         });
         ui.horizontal_wrapped(|ui| {
