@@ -32,6 +32,8 @@ use crate::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
         SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
     },
+    trace_filter_groups::{Target, MAX_RULES},
+    trace_filter_ui::DragPayload,
     Panel,
 };
 
@@ -292,6 +294,7 @@ struct GraphicsInstance {
     bindings: Vec<SignalBinding>,
     resolved: HashSet<SignalKey>,
     unresolved: Vec<SignalBinding>,
+    drop_notice: Option<String>,
 }
 
 impl GraphicsInstance {
@@ -305,6 +308,7 @@ impl GraphicsInstance {
             bindings: preferences.bindings,
             resolved: HashSet::new(),
             unresolved: Vec::new(),
+            drop_notice: None,
         }
     }
 
@@ -339,6 +343,63 @@ impl ProjectGraphics {
         {
             self.navigation_target = None;
         }
+    }
+
+    /// Validate the complete batch before changing one destination's bindings.
+    fn drop_bindings(
+        &self,
+        panel: Panel,
+        targets: &[Target],
+        slots: &[DbcSlot],
+    ) -> Result<Vec<SignalBinding>, &'static str> {
+        if targets.is_empty() || targets.len() > MAX_RULES {
+            return Err("Invalid selection size.");
+        }
+        let view = self
+            .instances
+            .iter()
+            .find(|view| view.panel == panel)
+            .filter(|_| self.active.iter().any(|(id, _, _)| *id == panel))
+            .ok_or("Destination widget is no longer available.")?;
+        let mut bindings = view.bindings.clone();
+        let mut keys: HashSet<_> = self
+            .instances
+            .iter()
+            .flat_map(|view| &view.bindings)
+            .filter_map(|binding| resolve_binding(slots, binding).map(|meta| meta.key))
+            .collect();
+        for target in targets {
+            let dbc = target.dbc.as_ref().ok_or("Select DBC signals only.")?;
+            let signal = dbc.signal.as_ref().ok_or("Select DBC signals only.")?;
+            if target.channel != dbc.scope {
+                return Err("The signal channel scope cannot be represented by this widget.");
+            }
+            let binding = SignalBinding {
+                path: dbc.path.clone(),
+                channel: dbc.scope,
+                message: target.id,
+                extended: target.extended,
+                signal: signal.clone(),
+            };
+            let meta = resolve_binding(slots, &binding)
+                .ok_or("Signal resource is missing or ambiguous.")?;
+            let message_matches = slots
+                .iter()
+                .find(|slot| slot.entry.id.get() == meta.key.dbc)
+                .and_then(|slot| slot.entry.message(meta.key.message))
+                .is_some_and(|message| message.message.name == dbc.message);
+            if !message_matches {
+                return Err("The selected DBC message has changed.");
+            }
+            keys.insert(meta.key);
+            if !bindings.contains(&binding) {
+                bindings.push(binding);
+            }
+            if bindings.len() > MAX_SELECTED || keys.len() > MAX_SELECTED {
+                return Err("Signal binding or shared decoder limit reached.");
+            }
+        }
+        Ok(bindings)
     }
 
     /// Reconcile the union once, not once per paint. Shared selections retain
@@ -1000,6 +1061,17 @@ impl SignalWorkspace {
             .data(|data| data.get_temp::<crate::trace_filter_ui::SourceSelection>(selection_id))
             .unwrap_or_default();
         selection.reset_if_changed(revision);
+        selection.scope_explorer(self.project_generation, self.revision);
+        let batch = self.project_graphics.as_ref().and_then(|graphics| {
+            let panel = graphics.target?;
+            ui.add_enabled(
+                !self.rows.is_empty(),
+                egui::Button::new("Add selected signals to target"),
+            )
+            .on_hover_text("Select signal rows with Ctrl or Shift, then activate this button.")
+            .clicked()
+            .then(|| (panel, selection.targets(|index| filter_target(rows, index, slots))))
+        });
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
@@ -1024,6 +1096,12 @@ impl SignalWorkspace {
             ui.weak(format!(
                 "Showing the first {MAX_ROWS} rows; refine the search."
             ));
+        }
+        if let Some((panel, targets)) = batch {
+            self.message = self
+                .add_graphics_targets(panel, &targets, self.project_generation, self.revision)
+                .err()
+                .map(str::to_owned);
         }
         self.apply(actions);
     }
@@ -1181,11 +1259,77 @@ impl SignalWorkspace {
             .is_some_and(|graphics| graphics.instances.iter().any(|view| view.panel == panel))
     }
 
+    /// Applies a configuration-only drop to the explicit destination.
+    fn add_graphics_targets(
+        &mut self,
+        panel: Panel,
+        targets: &[Target],
+        generation: u64,
+        revision: u64,
+    ) -> Result<(), &'static str> {
+        if generation != self.project_generation || revision != self.revision {
+            return Err("Selection is stale; select the signals again.");
+        }
+        let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
+        let graphics = self
+            .project_graphics
+            .as_mut()
+            .ok_or("Project measurement widgets are unavailable.")?;
+        let bindings = graphics.drop_bindings(panel, targets, self.library.slots())?;
+        let view = graphics
+            .instances
+            .iter_mut()
+            .find(|view| view.panel == panel)
+            .ok_or("Destination widget is no longer available.")?;
+        if view.bindings != bindings {
+            view.bindings = bindings;
+            graphics.reconcile(self.library.slots(), Some(hub));
+        }
+        Ok(())
+    }
+
     pub(crate) fn show_project_graphics(
         &mut self,
         ui: &mut egui::Ui,
         panel: Panel,
     ) -> Option<(u64, RawEventId)> {
+        let drop = ui.label("Drop selected Explorer signals here");
+        if let Some(payload) = drop.dnd_hover_payload::<DragPayload>() {
+            let message = match payload.as_ref() {
+                DragPayload::Explorer {
+                    targets,
+                    generation,
+                    revision,
+                } if *generation == self.project_generation && *revision == self.revision => {
+                    self.project_graphics
+                        .as_ref()
+                        .and_then(|graphics| {
+                            graphics.drop_bindings(panel, targets, self.library.slots()).err()
+                        })
+                        .unwrap_or("Release to add signal bindings")
+                }
+                _ => "Incompatible or stale selection",
+            };
+            ui.label(message);
+        }
+        if let Some(payload) = drop.dnd_release_payload::<DragPayload>() {
+            let result = match payload.as_ref() {
+                DragPayload::Explorer {
+                    targets,
+                    generation,
+                    revision,
+                } => self.add_graphics_targets(panel, targets, *generation, *revision),
+                _ => Err("Drop DBC signals from the Signal Explorer."),
+            };
+            if let Some(view) = self.project_graphics.as_mut().and_then(|graphics| {
+                graphics.instances.iter_mut().find(|view| view.panel == panel)
+            }) {
+                view.drop_notice = Some(
+                    result
+                        .map_or_else(str::to_owned, |()| "Signal bindings updated.".to_owned()),
+                );
+            }
+        }
         let graphics = self.project_graphics.as_mut()?;
         let numeric = graphics
             .active
@@ -1195,6 +1339,9 @@ impl SignalWorkspace {
             .instances
             .iter_mut()
             .find(|view| view.panel == panel)?;
+        if let Some(notice) = &view.drop_notice {
+            ui.label(notice);
+        }
         if !view.unresolved.is_empty() {
             egui::CollapsingHeader::new("Unresolved signal bindings").default_open(true).show(ui, |ui| {
                 ui.label("Resource missing or ambiguous, or the shared decoder budget is exhausted. Bindings are retained until explicitly removed.");
@@ -1597,7 +1744,7 @@ fn row_ui(
                         .sense(egui::Sense::click_and_drag()),
                 )
                 .on_hover_text(format!(
-                    "Defined in {source}; Ctrl/Shift to select, drag to a Trace filter"
+                    "Defined in {source}; Ctrl/Shift to select, drag to Graphics, Numeric Display or a Trace filter"
                 ));
             selection.respond(ui, &response, index, |index| {
                 filter_target(rows, index, slots)
@@ -2026,6 +2173,59 @@ mod tests {
         );
         workspace.update_project_graphics(Vec::new(), |_| false);
         assert_eq!(workspace.selected_count(), 0);
+    }
+
+    #[test]
+    fn explorer_drop_is_atomic_and_scoped_to_the_destination() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        workspace.install_project_graphics(
+            vec![(a, PlotPreferences::default()), (b, PlotPreferences::default())],
+            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            |_| true,
+            false,
+        );
+        let targets = {
+            let slot = &workspace.library.slots()[0];
+            let message = &slot.entry.messages[0];
+            message
+                .message
+                .signals
+                .iter()
+                .take(2)
+                .map(|signal| {
+                    Target::from_dbc(slot, message.can_id, Some(&signal.name), None).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(targets.len(), 2);
+        let generation = workspace.project_generation;
+        let revision = workspace.revision;
+        workspace
+            .add_graphics_targets(b, &targets, generation, revision)
+            .unwrap();
+        let preferences = workspace.project_graphics_preferences();
+        assert!(preferences[0].1.bindings.is_empty());
+        assert_eq!(preferences[1].1.bindings.len(), 2);
+        workspace
+            .add_graphics_targets(b, &targets, generation, revision)
+            .unwrap();
+        assert_eq!(workspace.project_graphics_preferences(), preferences);
+
+        let mut invalid = targets.clone();
+        invalid[1].dbc.as_mut().unwrap().signal = Some("missing signal".into());
+        assert!(workspace
+            .add_graphics_targets(a, &invalid, generation, revision)
+            .is_err());
+        assert!(workspace
+            .add_graphics_targets(a, &targets, generation + 1, revision)
+            .is_err());
+        assert!(workspace
+            .add_graphics_targets(a, &targets, generation, revision + 1)
+            .is_err());
+        assert_eq!(workspace.project_graphics_preferences(), preferences);
     }
 
     #[test]
