@@ -3007,7 +3007,7 @@ impl App {
                         self.set_setup_section(Some(SetupSection::Project));
                         ui.close();
                     }
-                    self.menu_command(ui, CommandId::SaveLayout, "Save project");
+                    self.menu_command(ui, CommandId::SaveLayout, "Save Project");
                     ui.separator();
                 } else {
                     self.menu_command(
@@ -3032,8 +3032,10 @@ impl App {
                 );
             });
             ui.menu_button("View", |ui| {
-                self.menu_command(ui, CommandId::SaveLayout, "Save workspace layout");
-                self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
+                if self.project.open_project().is_none() {
+                    self.menu_command(ui, CommandId::SaveLayout, "Save workspace layout");
+                    self.menu_command(ui, CommandId::RestoreLayout, "Restore workspace layout");
+                }
                 self.menu_command(ui, CommandId::ResetPanels, "Reset workspace panels");
                 self.menu_command(ui, CommandId::DockFloatingPanels, "Dock floating panels");
                 ui.separator();
@@ -3366,29 +3368,44 @@ impl App {
             .project
             .open_project()
             .and_then(|project| project.definition.workspace.as_ref());
-        self.project_pages
-            .as_ref()
-            .is_some_and(|pages| pages.dirty(saved))
+        self.project.configuration_dirty()
+            || self
+                .project_pages
+                .as_ref()
+                .is_some_and(|pages| pages.dirty(saved))
     }
 
     fn save_project_workspace(&mut self) {
+        if let Some(reason) = self.command_availability(CommandId::SaveLayout) {
+            self.layout_message = Some(reason.into());
+            return;
+        }
         let result = self.sync_project_page().and_then(|()| {
-            let model = self
+            let pages = self
                 .project_pages
                 .as_ref()
-                .filter(|pages| pages.has_pages())
-                .ok_or("Create a project page before saving the workspace")?
-                .model()
-                .clone();
-            self.project.request_workspace_save(model)
+                .ok_or("Project workspace unavailable")?;
+            let model = pages.has_pages().then(|| pages.model().clone());
+            self.project.request_project_save(model)
         });
-        self.layout_message = Some(match result {
-            Ok(()) => "Project layout save requested".into(),
-            Err(error) => format!("Unable to save project layout: {error}"),
-        });
+        self.layout_message = match result {
+            Ok(()) => None,
+            Err(error) => Some(format!("Unable to save project: {error}")),
+        };
     }
 
     fn restore_project_workspace(&mut self) {
+        if self.project.save_recovery_required() {
+            if self.capture.is_some() || self.recording.is_active() || self.recording.is_offline_open() {
+                self.layout_message = Some("Stop measurement and close replay before reloading the saved project".into());
+            } else {
+                self.layout_message = Some(match self.project.request_discard_reload() {
+                    Ok(()) => "Reloading saved project after incomplete save…".into(),
+                    Err(error) => error,
+                });
+            }
+            return;
+        }
         let saved = self
             .project
             .open_project()
@@ -3400,7 +3417,8 @@ impl App {
             Ok((layout, views)) => {
                 self.install_workspace_page(layout, views, false);
                 self.project.acknowledge_workspace_merge();
-                "Saved project layout restored; unsaved layout changes discarded".into()
+                self.project.discard_configuration_drafts();
+                "Unsaved project changes discarded".into()
             }
             Err(error) => format!("Unable to restore project layout: {error}"),
         });
@@ -3465,37 +3483,85 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        egui::Window::new("Unsaved project layout")
-            .id(egui::Id::unique("project-layout-close-guard"))
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.label("Save the project layout before closing, or explicitly discard the unsaved changes.");
-                if let Some(message) = self.project.workspace_message() {
-                    ui.label(message);
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Save layout and close")).clicked() {
-                    self.save_project_workspace();
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Discard and close")).clicked() {
-                    self.workspace_allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if ui.button("Cancel").clicked() {
+        use design_system::components::{self as ds, ButtonKind, StatusKind};
+        let action = ds::dialog(
+            ctx,
+            egui::Id::unique("project-layout-close-guard"),
+            "Unsaved project changes",
+            |ui| {
+                design_system::native_scope(ui, |ui| {
+                    ui.label("Save the project before closing, or explicitly discard unsaved changes. Previously published files are not rolled back.");
+                    if let Some(message) = self.project.workspace_message() {
+                        ds::status(ui, StatusKind::Info, message);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ds::button(
+                            ui,
+                            ButtonKind::Primary,
+                            "Save Project and close",
+                            !busy && self.command_availability(CommandId::SaveLayout).is_none(),
+                        )
+                        .clicked()
+                        {
+                            1
+                        } else if ds::button(
+                            ui,
+                            ButtonKind::Destructive,
+                            "Discard and close",
+                            !busy,
+                        )
+                        .clicked()
+                        {
+                            2
+                        } else if ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
+                            3
+                        } else {
+                            0
+                        }
+                    })
+                    .inner
+                })
+                .inner
+            },
+        )
+        .inner;
+        match action {
+            1 => self.save_project_workspace(),
+            2 => {
+                self.workspace_allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            3 => self.workspace_exit_pending = false,
+            _ => {
+                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     self.workspace_exit_pending = false;
                 }
-            });
+            }
+        }
     }
 
     fn layout_controls(&mut self, ui: &mut egui::Ui) {
         let floating = !self.layout.floating.is_empty();
+        let project_open = self.project.open_project().is_some();
         for (id, label) in [
-            (CommandId::SaveLayout, "Save layout"),
-            (CommandId::RestoreLayout, "Restore layout"),
+            (CommandId::SaveLayout, if project_open { "Save Project" } else { "Save layout" }),
+            (CommandId::RestoreLayout, if project_open { "Discard Project Changes" } else { "Restore layout" }),
             (CommandId::ResetPanels, "Reset panels"),
         ] {
             let unavailable = self.command_availability(id);
             let available = unavailable.is_none();
-            let button = ui.add_enabled(available, egui::Button::new(label));
+            let button = if project_open && id == CommandId::SaveLayout {
+                design_system::native_scope(ui, |ui| {
+                    design_system::components::button(
+                        ui,
+                        design_system::components::ButtonKind::Secondary,
+                        label,
+                        available,
+                    )
+                }).inner
+            } else {
+                ui.add_enabled(available, egui::Button::new(label))
+            };
             if let Some(reason) = unavailable {
                 button.on_disabled_hover_text(reason);
             } else if button.clicked() {
@@ -3636,13 +3702,13 @@ impl App {
                                 ui.horizontal_wrapped(|ui| {
                                     let busy = self.project.workspace_busy();
                                     if ui
-                                        .add_enabled(!busy, egui::Button::new("Save project"))
+                                        .add_enabled(!busy, egui::Button::new("Save Project"))
                                         .clicked()
                                     {
                                         self.save_project_workspace();
                                     }
                                     if ui
-                                        .add_enabled(!busy, egui::Button::new("Discard unsaved layout"))
+                                        .add_enabled(!busy, egui::Button::new("Discard Project Changes"))
                                         .clicked()
                                     {
                                         self.restore_project_workspace();
@@ -3802,7 +3868,7 @@ impl App {
         if self.project_first
             && matches!(
                 id,
-                CommandId::SaveLayout | CommandId::ShowBusStatistics | CommandId::ShowAccessAudit
+                CommandId::ShowBusStatistics | CommandId::ShowAccessAudit
             )
             && self
                 .project_pages
@@ -3819,6 +3885,18 @@ impl App {
                     }
                     if self.project.workspace_busy() {
                         return Some("A project operation is already in progress.");
+                    }
+                    if id == CommandId::SaveLayout {
+                        if self.project.save_unavailable().is_some() {
+                            return Some("Resolve the project save validation or conflict first.");
+                        }
+                        if self.project.configuration_dirty()
+                            && (self.capture.is_some()
+                                || self.recording.is_active()
+                                || self.recording.is_offline_open())
+                        {
+                            return Some("Stop measurement and close replay before saving configuration changes.");
+                        }
                     }
                     return None;
                 }
@@ -4637,15 +4715,25 @@ impl eframe::App for App {
             }
             return;
         }
+        if self.project.take_save_request() {
+            self.execute_command(CommandId::SaveLayout);
+        }
+        if !self.workspace_exit_pending
+            && ui.ctx().input_mut(|input| {
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::S)
+            })
+        {
+            self.execute_command(CommandId::SaveLayout);
+        }
         if let Some((submitted, saved)) = self.project.take_workspace_merge() {
             if self.sync_project_page().is_ok()
                 && self
                     .project_pages
                     .as_ref()
-                    .is_some_and(|pages| pages.model().same_portable_layout(&submitted))
+                    .is_some_and(|pages| !pages.dirty(submitted.as_ref()))
             {
                 if let Some(pages) = &mut self.project_pages {
-                    match pages.restore_saved(Some(saved)) {
+                    match pages.restore_saved(saved) {
                         Ok((layout, views)) => {
                             self.install_workspace_page(layout, views, true);
                             self.project.acknowledge_workspace_merge();
