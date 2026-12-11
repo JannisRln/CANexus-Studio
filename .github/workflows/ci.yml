@@ -70,6 +70,12 @@ jobs:
       - name: Clippy
         if: steps.workspace.outputs.present == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check opt-in Craft framework transition
+        if: steps.workspace.outputs.present == 'true'
+        run: cargo check --locked -p canexus-studio --all-targets --features craft-next
+      - name: Test Stitch V2 mapping through Craft-next
+        if: steps.workspace.outputs.present == 'true'
+        run: cargo test --locked -p canexus-studio --lib --features craft-next design_system::craft_next::tests
       - name: Build
         if: steps.workspace.outputs.present == 'true'
         run: cargo build --locked --workspace --all-targets

@@ -47,6 +47,8 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 
 | DEV-DEC-027 | 2026-12-08 | Accepted (owner direction) | No separate user-visible TX activation. Measurement Start establishes ordinary trusted application TX readiness for successfully opened transmit-capable virtual and physical endpoints; no extra per-session physical confirmation or global Arm TX action. Readiness alone never sends. Preserve session/endpoint/client checks, explicit job intent, read-only channels, Stop all, fault revocation, protected operation-specific approvals and external-client permission boundaries. See [REQ-TX-020](../requirements/10-transmission-trigger-replay.md). | Supersedes DEV-DEC-016 manual arming defaults and only corresponding arming clauses of DEV-DEC-021. Internal authorization stays mandatory. Coordinate DEV-012/010/017 and protocol paths; no implementation or verification claim. |
 
+| DEV-DEC-028 | 2026-12-11 | Accepted (owner direction) | AI agents should work autonomously within their authorized mission and actively integrate completed in-scope PRs into main without an additional routine owner approval, subject to ownership, required reviews, branch protection, exact-revision CI and acceptance gates. Verify main after merge and continue independent Ready work for open-ended mandates. See [AGENTS.md](../../AGENTS.md) and [development workflow](README.md). | The owner explicitly requested autonomous continued work and actual integration, not only merge preparation. No product requirement, safety authorization or quality gate is changed. |
+
 ## Pending
 
 - Precise v1 release feature matrix.
