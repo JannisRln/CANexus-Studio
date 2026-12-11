@@ -820,7 +820,6 @@ fn empty_page(id: &str, name: &str) -> WorkspacePage {
     }
 }
 
-#[cfg(test)]
 fn widget(id: &str, kind: &str, title: &str) -> WidgetInstance {
     WidgetInstance {
         id: id.into(),
@@ -2568,11 +2567,7 @@ mod tests {
     fn global_catalog_commands_target_the_originating_page_and_select_new_widgets() {
         let mut model = sample_project_workspace().unwrap();
         let root = model.active_page().to_owned();
-        let page = model
-            .pages()
-            .iter()
-            .find(|page| page.id != root)
-            .unwrap();
+        let page = model.pages().iter().find(|page| page.id != root).unwrap();
         let target = page.id.clone();
         let first = builtin_add_command(page, 0, "builtin.numeric", "Numeric Display").unwrap();
         let WorkspaceCommand::AddWidget { widget, .. } = &first else {
@@ -2591,14 +2586,12 @@ mod tests {
         model.apply(second).unwrap();
         let page = model.pages().iter().find(|page| page.id == target).unwrap();
         assert!(page.widgets.iter().any(|widget| widget.id == second_id));
+        assert!(page.nodes.iter().any(|node| matches!(
+            node,
+            DockNode::Tabs { widgets, active, .. } if widgets.get(*active) == Some(&second_id)
+        )));
         assert_eq!(model.active_page(), root);
-        assert!(builtin_add_command(
-            page,
-            MAX_WORKSPACE_WIDGETS,
-            "builtin.trace",
-            "Trace",
-        )
-        .is_err());
+        assert!(builtin_add_command(page, MAX_WORKSPACE_WIDGETS, "builtin.trace", "Trace").is_err());
     }
 
     #[test]
