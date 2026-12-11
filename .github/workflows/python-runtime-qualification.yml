@@ -1,0 +1,34 @@
+name: Python runtime qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/benchmark_python_runtime.py'
+      - 'tests/test_python_runtime_qualification.py'
+      - 'crates/canexus-core/src/script_engine/**'
+      - 'crates/canexus-core/src/script_engine.rs'
+      - '.github/workflows/python-runtime-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  runtime-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.12', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test without acceleration dependencies
+        run: python -B -m unittest discover -s tests -p test_python_runtime_qualification.py -v
+      - name: Record fresh-process and worker-local benchmark smoke data
+        run: python -B -c "import subprocess,sys; from pathlib import Path; p=subprocess.run([sys.executable,'-I','-B','scripts/benchmark_python_runtime.py','--python','baseline='+sys.executable,'--repeats','10','--workers','2'],check=True,capture_output=True); Path('runtime-smoke.json').write_bytes(p.stdout)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-smoke-${{ matrix.os }}-${{ matrix.python }}
+          path: runtime-smoke.json
