@@ -807,7 +807,11 @@ impl Panels<'_> {
     /// Render the same Inspector for standalone and portable widget instances.
     fn show_inspector(&mut self, ui: &mut egui::Ui, panel: Panel) {
         canexus_studio::design_system::native_scope(ui, |ui| {
-            ui.push_id(panel, |ui| self.inspector_body(ui, panel));
+            ui.push_id(panel, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.inspector_body(ui, panel));
+            });
         });
     }
 
@@ -6556,6 +6560,108 @@ mod tests {
         app.inspector_source = Panel::ComparisonTrace;
         app.refresh_project_trace_source();
         assert_eq!(app.inspector_source, Panel::ComparisonTrace);
+    }
+
+    #[test]
+    fn inspector_state_survives_move_but_not_duplicate_removal_or_project_replacement() {
+        use canexus_project::WorkspaceCommand;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (pages, layout, views) = project_pages::ProjectPages::open(
+            Some(project_pages::sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let original = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.is_inspector())
+            .unwrap()
+            .panel();
+        let source = views.extras[0].0;
+        let mut app = App::new(false, None);
+        app.project_pages = Some(pages);
+        app.install_workspace_page(layout, views, false);
+        let snapshot = captured_fixture();
+        let state = app.inspector_states.entry(original).or_default();
+        state.select_source(Some(source));
+        state.pin = Some(property_inspector::FramePin::new(
+            source,
+            &snapshot,
+            &snapshot.rows[0],
+        ));
+        app.apply_page_command(WorkspaceCommand::AddPage {
+            id: "target".into(),
+            name: "Target".into(),
+        });
+        app.apply_page_command(WorkspaceCommand::MoveWidget {
+            widget: "inspector-1".into(),
+            page: "target".into(),
+            tabs: "root".into(),
+        });
+        assert!(app.layout.contains(&original));
+        assert_eq!(app.inspector_states[&original].source(Panel::Trace), source);
+        assert!(app.inspector_states[&original].pin.is_some());
+        app.apply_page_command(WorkspaceCommand::DuplicateWidget {
+            widget: "inspector-1".into(),
+            new_id: "inspector-copy".into(),
+            title: "Copy".into(),
+            page: "target".into(),
+            tabs: "root".into(),
+        });
+        let copy = app
+            .project_pages
+            .as_ref()
+            .unwrap()
+            .bindings
+            .iter()
+            .find(|binding| binding.is_inspector() && binding.panel() != original)
+            .unwrap()
+            .panel();
+        assert!(!app.inspector_states.contains_key(&copy));
+        app.apply_page_command(WorkspaceCommand::RemoveWidget {
+            widget: "inspector-1".into(),
+        });
+        assert!(!app.inspector_states.contains_key(&original));
+        assert!(app.layout.contains(&copy));
+        app.inspector_states.entry(copy).or_default().select_source(Some(source));
+        app.install_workspace_page(app.layout.clone(), app.current_workspace_views(), false);
+        assert!(app.inspector_states.is_empty());
+    }
+
+    #[test]
+    fn frame_property_grid_renders_in_both_themes_densities_and_scales() {
+        use canexus_studio::design_system::{configure_density, native_scope, Density};
+
+        let snapshot = captured_fixture();
+        let context = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&context, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    context.set_pixels_per_point(scale);
+                    run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                        native_scope(ui, |ui| {
+                            assert!(!inspector(
+                                ui,
+                                "Trace",
+                                true,
+                                Some(&snapshot.rows[0]),
+                                &ViewContext::default(),
+                            ));
+                            assert!(!inspector(
+                                ui,
+                                "Trace",
+                                false,
+                                None,
+                                &ViewContext::default(),
+                            ));
+                        });
+                    });
+                }
+            }
+        }
     }
 
     #[test]
