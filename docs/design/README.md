@@ -4,9 +4,9 @@
 
 Read [DESIGN.md](../../DESIGN.md) and [design-tokens.json](design-tokens.json) first. These are the shared visual implementation baseline for desktop contributors. Accepted requirements and ADRs override illustrative screen content. The native Rust/Craft component showcase is the executable reference to extend; no HTML frontend or remote assets are required in production.
 
-**Import status:** The revision 2 Markdown specification and token JSON are committed byte-for-byte. The remaining original source Markdown, 13 PNGs, 13 HTML screens and five component HTML files are not yet imported. Use the supplied revision 2 archive for those references until the asset import is completed. They are design renders, not native test evidence.
+**Import status:** Revision 2 specification and token JSON are committed. The original source Markdown, 13 PNGs, 13 screen HTML files and five component HTML files have been extracted byte-for-byte from the owner-uploaded [ZIP archive](../../stitch_canexus_studio_design_system%202.zip) (source commit `a411697`). They are design renders, not native test evidence.
 
-Expected asset directories: `reference-screens/`, `html-reference/`, `components/`; original source: `stitch-original.md`.
+Asset directories: [reference-screens](reference-screens/), [html-reference](html-reference/), [components](components/); [original source](stitch-original.md). The original Stitch folder names and file names are preserved within each category. Every extracted member passed ZIP size and CRC-32 verification.
 
 Native Windows/Linux, accessibility, high-DPI, theme/density and performance qualification remain pending. The suggested light plot palette overrides are not yet owner-approved.
 
