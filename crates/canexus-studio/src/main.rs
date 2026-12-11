@@ -11,14 +11,14 @@ mod channel_map_ui;
 mod dbc_library;
 mod demo_traffic;
 mod design_system;
+#[cfg(feature = "craft-next")]
+mod craft_next_host;
 mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
 mod hardware_source;
 mod import;
 mod inspector_diff;
-#[cfg(feature = "craft-next")]
-mod craft_next_host;
 mod native_monitors;
 mod native_renderer;
 mod offline_source;
@@ -5231,7 +5231,7 @@ impl eframe::App for App {
         }
         #[cfg(feature = "craft-next")]
         let mut next_layout = None;
-        let actions = (|| {
+        let actions = 'render_root: {
             let mut panels = make_panels!(
                 self.project_pages
                     .as_mut()
@@ -5244,8 +5244,9 @@ impl eframe::App for App {
             );
             if let Some(panel) = maximized_panel {
                 ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
-                Vec::new()
-            } else {
+                break 'render_root Vec::new();
+            }
+            {
                 #[cfg(feature = "craft-next")]
                 if project_page.is_some() && docked_only.is_none() {
                     if let Some(host) = &mut self.next_dock {
@@ -5255,7 +5256,7 @@ impl eframe::App for App {
                                 if let Some(error) = drawn.error {
                                     self.layout_message = Some(error);
                                 }
-                                return Vec::new();
+                                break 'render_root Vec::new();
                             }
                             Err(error) => self.layout_message = Some(error),
                         }
@@ -5272,7 +5273,7 @@ impl eframe::App for App {
                 area.show_content(ui, rendered_layout, &style, &mut panels)
                     .actions
             }
-        })();
+        };
         let mut detached_commands = Vec::new();
         let mut detached_changed = false;
         let mut geometries = Vec::new();
@@ -5332,11 +5333,12 @@ impl eframe::App for App {
                             &mut window.inspector_source,
                             &mut window.canopen
                         );
-                        let actions = (|| {
+                        let actions = 'render_detached: {
                             if let Some(panel) = maximized {
                             ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
-                            Vec::new()
-                            } else {
+                            break 'render_detached Vec::new();
+                            }
+                            {
                                 #[cfg(feature = "craft-next")]
                                 if let Some(host) = &mut self.next_dock {
                                     match host.show(ui, area, &window.layout, &mut panels) {
@@ -5345,7 +5347,7 @@ impl eframe::App for App {
                                             if let Some(error) = drawn.error {
                                                 self.layout_message = Some(error);
                                             }
-                                            return Vec::new();
+                                            break 'render_detached Vec::new();
                                         }
                                         Err(error) => self.layout_message = Some(error),
                                     }
@@ -5356,7 +5358,7 @@ impl eframe::App for App {
                                     .show_content(ui, &window.layout, &style, &mut panels)
                                     .actions
                             }
-                        })();
+                        };
                         let geometry = if class == egui::ViewportClass::EmbeddedWindow {
                             None
                         } else {
