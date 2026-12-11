@@ -15,7 +15,7 @@ use craft_behavior::{
 use craft_host::target::ShellInfo;
 use craft_ui::{
     docking::{
-        DockContent, Floating as LegacyFloating, Layout as LegacyLayout, Node as LegacyNode,
+        DockContent, Floating as LegacyFloating, Layout as LegacyLayout, Monitor, Node as LegacyNode,
     },
     layout::{SplitAxis, SplitSize as LegacySize},
 };
@@ -30,7 +30,8 @@ use craft_ui_next::{
 use craft_window::system::SystemWindows;
 use eframe::egui;
 
-use crate::Panel;
+use crate::{native_monitors, Panel};
+use canexus_studio::design_system::{craft_next::root_appearance, Density};
 
 #[derive(Clone, Debug, PartialEq)]
 struct Specs {
@@ -86,6 +87,7 @@ pub(crate) struct Drawn {
 pub(crate) struct Host {
     cache: HashMap<egui::Id, Cached>,
     seen: HashSet<egui::Id>,
+    next_window: u64,
 }
 
 impl Host {
@@ -101,7 +103,173 @@ impl Host {
         embed::before_ui(ctx, frame);
     }
 
+    /// Each floating group is a real workspace root, not a Craft floating column.
+    /// The portable graph and widget registry still belong to the owning page.
     pub(crate) fn show<C: DockContent<Panel>>(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        layout: &LegacyLayout<Panel>,
+        content: &mut C,
+        monitors: &[Monitor],
+    ) -> Result<Drawn, String> {
+        // Preflight every tree before painting anything. Falling back after
+        // rendering a widget would run its body twice in one pass.
+        layout.validate().map_err(|error| error.to_string())?;
+        let root = LegacyLayout {
+            root: layout.root.clone(),
+            floating: Vec::new(),
+        };
+        import(&root)?;
+        for window in &layout.floating {
+            import(&window_layout(window))?;
+            if window.minimized {
+                return Err("Next Craft preview does not yet support saved minimized windows".into());
+            }
+        }
+        let floor = layout
+            .floating
+            .iter()
+            .map(|window| window.id)
+            .max()
+            .unwrap_or(0);
+        self.next_window = self.next_window.max(floor.saturating_add(1));
+        let mut candidate = layout.clone();
+        let drawn = self.show_area(ui, id, &root, content)?;
+        let mut error = drawn.error;
+        let mut additions = Vec::new();
+        if let Some(replacement) = drawn.replacement {
+            candidate.root = replacement.root;
+            additions.extend(replacement.floating);
+        }
+        let context = ui.ctx().clone();
+        let mut windows = Vec::with_capacity(layout.floating.len());
+        let mut redock = Vec::new();
+        for window in &layout.floating {
+            let area = id.with(("floating-dock-root", window.id));
+            let viewport = egui::ViewportId::from_hash_of((id, "floating-dock-root", window.id));
+            let [_, _, width, height] = window.rect;
+            let size = [width.round() as u32, height.round() as u32];
+            let mut builder = egui::ViewportBuilder::default()
+                .with_title("CANexus Studio | Engineering workspace")
+                .with_inner_size([width, height])
+                .with_min_inner_size([160.0, 100.0]);
+            if let Some([x, y, _, _]) = window.native {
+                let position = [x.round() as i32, y.round() as i32];
+                let reachable = native_monitors::page_position_reachable(position, size, monitors);
+                let position = if reachable {
+                    Some(position)
+                } else {
+                    native_monitors::recover_page_position(size, monitors)
+                };
+                if let Some([x, y]) = position {
+                    builder = builder.with_position([x as f32, y as f32]);
+                }
+            }
+            let local = window_layout(window);
+            let result = context.show_viewport_immediate(viewport, builder, |ui, class| {
+                let close = ui.input(|input| input.viewport().close_requested());
+                if close {
+                    // The page owns this tree. Closing a window docks its tree;
+                    // it must never destroy the widget instances.
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                let dock = close || ui.button("Dock workspace").clicked();
+                if dock {
+                    return (true, Ok(Drawn { replacement: None, error: None }), None);
+                }
+                let drawn = self.show_area(ui, area, &local, content);
+                let geometry = if class == egui::ViewportClass::EmbeddedWindow {
+                    None
+                } else {
+                    ui.input(|input| {
+                        let info = input.viewport();
+                        info.inner_rect.zip(info.outer_rect).and_then(|(inner, outer)| {
+                            if !inner.is_finite() || !outer.is_finite()
+                                || !(64.0..=16_384.0).contains(&inner.width())
+                                || !(64.0..=16_384.0).contains(&inner.height())
+                            {
+                                return None;
+                            }
+                            Some([outer.left(), outer.top(), inner.width(), inner.height()])
+                        })
+                    })
+                };
+                (false, drawn, geometry)
+            });
+            let (dock, drawn, geometry) = result;
+            if dock {
+                redock.push(window.clone());
+                continue;
+            }
+            let mut updated = window.clone();
+            match drawn {
+                Ok(drawn) => {
+                    if drawn.error.is_some() {
+                        error = drawn.error;
+                    }
+                    if let Some(replacement) = drawn.replacement {
+                        additions.extend(replacement.floating);
+                        let Some(root) = replacement.root else {
+                            // The last group floated into a new workspace.
+                            continue;
+                        };
+                        updated.root = root;
+                    }
+                }
+                Err(problem) => error = Some(problem),
+            }
+            if let Some([x, y, width, height]) = geometry {
+                updated.rect[2] = width.round();
+                updated.rect[3] = height.round();
+                // Only retain coordinates in a comparable monitor space.
+                if !monitors.is_empty() {
+                    let position = [x.round() as i32, y.round() as i32];
+                    let size = [width.round() as u32, height.round() as u32];
+                    let reachable =
+                        native_monitors::page_position_reachable(position, size, monitors);
+                    if reachable {
+                        updated.native = Some([x, y, width, height]);
+                    } else if let Some([x, y]) =
+                        native_monitors::recover_page_position(size, monitors)
+                    {
+                        context.send_viewport_cmd_to(
+                            viewport,
+                            egui::ViewportCommand::OuterPosition(egui::pos2(x as f32, y as f32)),
+                        );
+                        updated.native = Some([x as f32, y as f32, width, height]);
+                    }
+                }
+            }
+            windows.push(updated);
+        }
+        for window in redock {
+            candidate.root = join_roots(candidate.root.take(), window.root);
+        }
+        for window in additions {
+            let id = self.next_window;
+            self.next_window = self
+                .next_window
+                .checked_add(1)
+                .ok_or("Floating workspace identity exhausted")?;
+            windows.push(window.with_id(id));
+        }
+        candidate.floating = windows;
+        if let Err(problem) = candidate.validate() {
+            // Keep the entire old forest on error; never publish only one
+            // side of a move between workspaces.
+            return Ok(Drawn {
+                replacement: None,
+                error: Some(format!("Workspace transaction refused: {problem}")),
+            });
+        }
+        Ok(Drawn {
+            replacement: (candidate != *layout).then_some(candidate),
+            error,
+        })
+    }
+
+    fn show_area<C: DockContent<Panel>>(
         &mut self,
         ui: &mut egui::Ui,
         id: egui::Id,
@@ -186,12 +354,10 @@ impl Host {
 }
 
 pub(crate) fn before_input(ctx: &egui::Context) {
-    let mode = if ctx.style().visuals.dark_mode {
-        craft_theme::ModeChoice::Dark
-    } else {
-        craft_theme::ModeChoice::Light
-    };
-    embed::before_input(ctx, |_| FrameInput::new(RootEnv::default().mode(mode)));
+    let preference = ctx.options(|options| options.theme_preference);
+    embed::before_input(ctx, |_| {
+        FrameInput::new(root_appearance(RootEnv::new(), preference, Density::default()))
+    });
 }
 
 pub(crate) fn close_guard(ctx: &egui::Context, allow: bool) -> bool {
@@ -205,6 +371,29 @@ pub(crate) fn close_guard(ctx: &egui::Context, allow: bool) -> bool {
         }
     });
     pending
+}
+
+fn window_layout(window: &LegacyFloating<Panel>) -> LegacyLayout<Panel> {
+    LegacyLayout {
+        root: Some(window.root.clone()),
+        floating: Vec::new(),
+    }
+}
+
+/// Redocking preserves both complete subtrees and their active tabs.
+fn join_roots(
+    root: Option<LegacyNode<Panel>>,
+    incoming: LegacyNode<Panel>,
+) -> Option<LegacyNode<Panel>> {
+    Some(match root {
+        Some(root) => LegacyNode::Split {
+            axis: SplitAxis::Horizontal,
+            size: LegacySize::Ratio(0.5),
+            first: Box::new(root),
+            second: Box::new(incoming),
+        },
+        None => incoming,
+    })
 }
 
 fn import(layout: &LegacyLayout<Panel>) -> Result<Workspace<Panel>, String> {
@@ -333,6 +522,50 @@ mod tests {
     fn production_layout_round_trips() {
         let layout = crate::default_layout();
         assert_eq!(export(&import(&layout).unwrap()).unwrap(), layout);
+    }
+
+    #[test]
+    fn floating_workspace_keeps_mixed_split_tree_and_identity() {
+        let tree = LegacyNode::Split {
+            axis: SplitAxis::Horizontal,
+            size: LegacySize::Ratio(0.6),
+            first: Box::new(LegacyNode::Tabs {
+                panels: vec![Panel::Trace],
+                active: 0,
+            }),
+            second: Box::new(LegacyNode::Split {
+                axis: SplitAxis::Vertical,
+                size: LegacySize::Ratio(0.4),
+                first: Box::new(LegacyNode::Tabs {
+                    panels: vec![Panel::Plot],
+                    active: 0,
+                }),
+                second: Box::new(LegacyNode::Tabs {
+                    panels: vec![Panel::Inspector, Panel::Signals],
+                    active: 1,
+                }),
+            }),
+        };
+        let window = LegacyFloating::new(tree.clone(), [20.0, 30.0, 800.0, 600.0]).with_id(42);
+        let projected = window_layout(&window);
+        let restored = export(&import(&projected).unwrap()).unwrap();
+        assert_eq!(restored.root, Some(tree.clone()));
+        assert_eq!(window.id, 42);
+        assert!(restored.floating.is_empty());
+        assert_eq!(join_roots(None, tree.clone()), Some(tree.clone()));
+        let docked = LegacyLayout {
+            root: join_roots(
+                Some(LegacyNode::Tabs {
+                    panels: vec![Panel::Canopen],
+                    active: 0,
+                }),
+                tree,
+            ),
+            floating: Vec::new(),
+        };
+        assert!(docked.validate().is_ok());
+        assert_eq!(docked.panels().len(), 5);
+        assert_eq!(export(&import(&docked).unwrap()).unwrap(), docked);
     }
 
     #[test]

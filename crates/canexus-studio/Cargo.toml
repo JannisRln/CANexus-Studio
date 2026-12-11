@@ -21,7 +21,7 @@ craft-ui = { git = "https://github.com/storytold/craft-libs.git", rev = "249a41b
 craft-ui-next = { package = "craft-ui", git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
 craft-behavior = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
 craft-host = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
-craft-theme = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
+craft-theme = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", optional = true }
 craft-window = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
