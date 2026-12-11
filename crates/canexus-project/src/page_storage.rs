@@ -211,6 +211,7 @@ impl PageStore {
     /// Scoped save with a three-way comparison against the opened file bytes.
     /// A partial publication advances only the successfully written baseline
     /// entries, so the caller can keep its draft and retry without rollback.
+    #[cfg(test)]
     pub(crate) fn save(
         &mut self,
         project: &Path,
@@ -219,11 +220,12 @@ impl PageStore {
         self.save_with(project, desired, publish)
     }
 
+    #[cfg(test)]
     fn save_with(
         &mut self,
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
-        mut publish_file: impl FnMut(
+        publish_file: impl FnMut(
             &Path,
             &Path,
             Option<&PageFile>,
@@ -231,7 +233,35 @@ impl PageStore {
         ) -> Result<(), WorkspaceSaveError>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         let _lock = writer_lock(project)?;
+        self.save_with_locked(project, desired, publish_file)
+    }
+
+    /// Validates the complete proposed page graph without publishing files.
+    /// The caller must hold the cooperating project writer lock.
+    pub(crate) fn preflight_locked(
+        &self,
+        project: &Path,
+        desired: Option<&WorkspaceDefinition>,
+    ) -> Result<(), WorkspaceSaveError> {
         let current = Self::read_files(project)?;
+        self.candidate(&current, desired)?;
+        Ok(())
+    }
+
+    /// Publishes page edits while the caller holds the project writer lock.
+    pub(crate) fn save_locked(
+        &mut self,
+        project: &Path,
+        desired: Option<&WorkspaceDefinition>,
+    ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
+        self.save_with_locked(project, desired, publish)
+    }
+
+    fn candidate(
+        &self,
+        current: &Self,
+        desired: Option<&WorkspaceDefinition>,
+    ) -> Result<Self, WorkspaceSaveError> {
         let mut candidate = if let Some(pending) = &self.pending {
             let same = match (&pending.submitted, desired) {
                 (Some(a), Some(b)) => a.same_portable_layout(b),
@@ -253,9 +283,25 @@ impl PageStore {
         };
         if current.files != self.files {
             current.validate()?;
-            candidate = merge_stores(self, &candidate, &current)?;
+            candidate = merge_stores(self, &candidate, current)?;
             candidate.validate()?;
         }
+        Ok(candidate)
+    }
+
+    fn save_with_locked(
+        &mut self,
+        project: &Path,
+        desired: Option<&WorkspaceDefinition>,
+        mut publish_file: impl FnMut(
+            &Path,
+            &Path,
+            Option<&PageFile>,
+            Option<&PageFile>,
+        ) -> Result<(), WorkspaceSaveError>,
+    ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
+        let current = Self::read_files(project)?;
+        let candidate = self.candidate(&current, desired)?;
         // Do not advance the baseline on conflict; the caller retains its draft.
         if candidate.files == current.files {
             *self = current;
@@ -413,7 +459,7 @@ impl PageStore {
 /// Releases the OS lock explicitly before closing its handle. On Unix, a
 /// concurrent fork can temporarily retain the open file description even
 /// when the original descriptor is closed (including with close-on-exec).
-struct WriterLock(File);
+pub(crate) struct WriterLock(File);
 
 impl Drop for WriterLock {
     fn drop(&mut self) {
@@ -425,7 +471,7 @@ impl Drop for WriterLock {
 /// A cooperating writer lock is outside the checkout. Canonicalizing the
 /// project parent gives independent worktrees independent locks. The file is
 /// intentionally retained: deleting a locked inode would break exclusion.
-fn writer_lock(project: &Path) -> Result<WriterLock, WorkspaceSaveError> {
+pub(crate) fn writer_lock(project: &Path) -> Result<WriterLock, WorkspaceSaveError> {
     let root = fs::canonicalize(
         project
             .parent()
@@ -478,7 +524,7 @@ fn writer_lock(project: &Path) -> Result<WriterLock, WorkspaceSaveError> {
         .truncate(false)
         .open(path)?;
     file.try_lock().map_err(|error| {
-        WorkspaceSaveError::Edit(format!("another page writer is active: {error:?}"))
+        WorkspaceSaveError::Edit(format!("another project writer is active: {error:?}"))
     })?;
     Ok(WriterLock(file))
 }
