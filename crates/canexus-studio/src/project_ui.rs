@@ -1980,6 +1980,81 @@ mod tests {
     }
 
     #[test]
+    fn one_worker_saves_root_only_channels_and_script_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        fs::write(dir.path().join("test.py"), "raise RuntimeError()").unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        let before = fs::read_to_string(&file).unwrap();
+        ui.channel_draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        ui.script_draft = Some(vec!["test.py".into()]);
+        assert!(ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        ui.request_close();
+        assert!(!ui.close_pending);
+        ui.request_project_save(None).unwrap();
+        assert!(ui.request_project_save(None).is_err());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            assert!(ui.poll().is_none());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let saved = ui.open_project().unwrap();
+        assert!(saved.definition.workspace.is_none());
+        assert_eq!(saved.definition.channels["Drive"].bitrate, 250_000);
+        assert_eq!(
+            saved.definition.resources[&ResourceKind::Scripts],
+            vec!["test.py"]
+        );
+        assert!(!ui.configuration_dirty());
+        assert_eq!(ui.workspace_message(), Some("Project saved"));
+        assert!(!dir.path().join("canexus").exists());
+    }
+
+    #[test]
+    fn invalid_script_draft_preserves_all_unsaved_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let mut ui = ProjectUi::with_store_path(None);
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        let before = fs::read_to_string(&file).unwrap();
+        ui.channel_draft.insert(
+            "Drive".into(),
+            ChannelDefinition {
+                kind: ChannelKind::Can,
+                bitrate: 250_000,
+                data_bitrate: None,
+            },
+        );
+        ui.script_draft = Some(vec!["missing.py".into()]);
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            assert!(ui.poll().is_none());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        assert!(ui.channel_draft_dirty());
+        assert_eq!(ui.script_draft.as_deref().unwrap(), &["missing.py"]);
+        assert!(ui.workspace_message().unwrap().contains("Unable to save project"));
+        ui.discard_configuration_drafts();
+        assert!(!ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
     fn invalid_channel_draft_is_rejected_before_starting_save_worker() {
         let dir = tempfile::tempdir().unwrap();
         let local = tempfile::tempdir().unwrap();
