@@ -4,6 +4,10 @@
 //! [`crate::diagnostics`] module; this file only draws it.
 
 use canexus_core::uds::{DidAccess, ResetType, SessionType};
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
+};
 use eframe::egui;
 
 use crate::diagnostics::{
@@ -33,6 +37,10 @@ pub(crate) struct DiagnosticsPanel {
 impl DiagnosticsPanel {
     /// Draws the panel. Sending a request is bounded virtual-time work.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
+        design_system::native_scope(ui, |ui| self.show_contents(ui));
+    }
+
+    fn show_contents(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_salt("diagnostics-scroll")
             .auto_shrink([false, false])
@@ -47,60 +55,61 @@ impl DiagnosticsPanel {
     }
 
     fn target(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Virtual ECU");
         let addressing = self.controller.addressing();
-        ui.label(format!(
-            "Virtual ECU over virtual ISO-TP: request 0x{:03X}, response 0x{:03X}, session {:?}",
-            addressing.request_id,
-            addressing.response_id,
-            self.controller.ecu_session()
-        ));
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            components::status(ui, StatusKind::Info, "Virtual ECU / ISO-TP");
+            ui.monospace(format!(
+                "TX 0x{:03X} · RX 0x{:03X}",
+                addressing.request_id, addressing.response_id
+            ));
+            ui.label(format!("Session: {:?}", self.controller.ecu_session()));
+        });
         let mut state = self.controller.allow_state_changing();
-        if ui
-            .checkbox(&mut state, "Allow state-changing requests")
+        if components::checkbox(ui, &mut state, "Allow state-changing requests")
             .on_hover_text("Sessions other than default, ECUReset, WriteDataByIdentifier, ClearDTC")
             .changed()
         {
             self.controller.set_allow_state_changing(state);
         }
         let mut raw = self.controller.allow_raw();
-        if ui
-            .checkbox(&mut raw, "Allow unmodelled raw services")
-            .changed()
-        {
+        if components::checkbox(ui, &mut raw, "Allow unmodelled raw services").changed() {
             self.controller.set_allow_raw(raw);
         }
-        egui::CollapsingHeader::new("Virtual ECU data")
-            .id_salt("diag-ecu-data")
-            .show(ui, |ui| {
-                for did in self.controller.dids() {
-                    let access = match did.access {
-                        DidAccess::ReadOnly => "read-only",
-                        DidAccess::Writable {
-                            extended_only: true,
-                        } => "writable (extended session)",
-                        DidAccess::Writable { .. } => "writable",
-                    };
-                    ui.monospace(format!(
-                        "DID 0x{:04X} [{access}] {}",
-                        did.did,
-                        hex(&did.data)
-                    ));
-                }
-                for dtc in self.controller.dtcs() {
-                    ui.monospace(format!("DTC {:06X} status 0x{:02X}", dtc.code, dtc.status));
-                }
-                if ui.button("Reset virtual ECU").clicked() {
-                    self.controller.reset_ecu();
-                }
-            });
+        components::tree_branch(ui, "diag-ecu-data", "Virtual ECU data", |ui| {
+            for did in self.controller.dids() {
+                let access = match did.access {
+                    DidAccess::ReadOnly => "read-only",
+                    DidAccess::Writable {
+                        extended_only: true,
+                    } => "writable (extended session)",
+                    DidAccess::Writable { .. } => "writable",
+                };
+                ui.monospace(format!(
+                    "DID 0x{:04X} [{access}] {}",
+                    did.did,
+                    hex(&did.data)
+                ));
+            }
+            for dtc in self.controller.dtcs() {
+                ui.monospace(format!("DTC {:06X} status 0x{:02X}", dtc.code, dtc.status));
+            }
+            if components::button(ui, ButtonKind::Destructive, "Reset virtual ECU", true).clicked()
+            {
+                self.controller.reset_ecu();
+            }
+        });
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Request");
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.mode, Mode::Form, "Service form");
-            ui.selectable_value(&mut self.mode, Mode::Raw, "Raw hex");
+        components::toolbar_group(ui, |ui| {
+            if components::toggle_button(ui, self.mode == Mode::Form, "Service form", true)
+                .clicked()
+            {
+                self.mode = Mode::Form;
+            }
+            if components::toggle_button(ui, self.mode == Mode::Raw, "Raw hex", true).clicked() {
+                self.mode = Mode::Raw;
+            }
         });
         // The preview is computed from the same request model that is sent.
         let preview = match self.mode {
@@ -109,13 +118,14 @@ impl DiagnosticsPanel {
                 self.form.build()
             }
             Mode::Raw => {
-                let label = ui.label("Request bytes (hex)");
-                ui.add(
+                components::text_field(
+                    ui,
+                    "Request bytes (hex)",
                     egui::TextEdit::singleline(&mut self.raw)
                         .hint_text("e.g. 22 F1 90")
                         .desired_width(f32::INFINITY),
-                )
-                .labelled_by(label.id);
+                    false,
+                );
                 parse_hex_bytes(&self.raw).and_then(|b| request_from_bytes(&b))
             }
         };
@@ -130,16 +140,14 @@ impl DiagnosticsPanel {
                 ui.monospace(format!("Request: {}", hex(bytes)));
             }
             Err(message) => {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("Invalid input: {message}"),
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    &format!("Invalid input: {message}"),
                 );
             }
         }
-        if ui
-            .add_enabled(bytes.is_ok(), egui::Button::new("Send"))
-            .clicked()
-        {
+        if components::button(ui, ButtonKind::Primary, "Send Request", bytes.is_ok()).clicked() {
             let result = match self.mode {
                 Mode::Form => self.controller.submit_form(&self.form),
                 Mode::Raw => self.controller.submit_raw(&self.raw),
@@ -156,21 +164,22 @@ impl DiagnosticsPanel {
             }
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            components::status(ui, StatusKind::Error, error);
         }
     }
 
     fn form_fields(&mut self, ui: &mut egui::Ui) {
-        let service_label = ui.label("Service");
-        egui::ComboBox::from_id_salt("diagnostics-service")
-            .selected_text(self.form.service.label())
-            .show_ui(ui, |ui| {
+        components::combo(
+            ui,
+            "diagnostics-service",
+            "Service",
+            self.form.service.label(),
+            |ui| {
                 for service in Service::ALL {
                     ui.selectable_value(&mut self.form.service, service, service.label());
                 }
-            })
-            .response
-            .labelled_by(service_label.id);
+            },
+        );
         match self.form.service {
             Service::SessionControl => {
                 ui.horizontal_wrapped(|ui| {
@@ -224,20 +233,28 @@ impl DiagnosticsPanel {
             self.form.service,
             Service::SessionControl | Service::EcuReset | Service::TesterPresent
         ) {
-            ui.checkbox(&mut self.form.suppress, "Suppress positive response");
+            components::checkbox(ui, &mut self.form.suppress, "Suppress positive response");
         }
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             ui.strong(format!("History ({})", self.controller.history().len()));
-            if ui.button("Clear").clicked() {
+            if components::button(
+                ui,
+                ButtonKind::Quiet,
+                "Clear",
+                !self.controller.history().is_empty(),
+            )
+            .on_hover_text("Clear request history")
+            .clicked()
+            {
                 self.controller.clear_history();
                 self.selected = None;
             }
         });
         if self.controller.history().is_empty() {
-            ui.label("No requests yet. Select a service and send a virtual request.");
+            components::empty_state(ui, "No diagnostic requests.");
             return;
         }
         // Keep the selected response reachable even with a full history.
@@ -248,22 +265,27 @@ impl DiagnosticsPanel {
                 for entry in self.controller.history().iter().rev() {
                     ui.push_id(entry.number, |ui| {
                         let selected = self.selected == Some(entry.number);
-                        if ui
-                            .selectable_label(
+                        components::toolbar_group(ui, |ui| {
+                            if components::toggle_button(
+                                ui,
                                 selected,
-                                format!("#{} {}", entry.number, entry.service),
+                                &format!("#{} {}", entry.number, entry.service),
+                                true,
                             )
                             .clicked()
-                        {
-                            self.selected = Some(entry.number);
+                            {
+                                self.selected = Some(entry.number);
+                            }
+                            show_outcome(ui, &entry.outcome);
+                            ui.monospace(format!("{} ms", entry.elapsed.as_millis()));
+                        });
+                        ui.monospace(format!("TX  {}", history_preview(&entry.request_bytes)));
+                        if !entry.response_bytes.is_empty() {
+                            ui.monospace(format!("RX  {}", history_preview(&entry.response_bytes)));
                         }
-                        show_outcome(ui, &entry.outcome);
-                        ui.monospace(hex(&entry.request_bytes));
-                        ui.label(format!(
-                            "{} ms | {} pending responses",
-                            entry.elapsed.as_millis(),
-                            entry.pending_count
-                        ));
+                        if entry.pending_count != 0 {
+                            ui.label(format!("{} pending responses", entry.pending_count));
+                        }
                         ui.separator();
                     });
                 }
@@ -288,13 +310,24 @@ impl DiagnosticsPanel {
     }
 }
 
+/// Keep the history rendering cost bounded; the selected detail retains full bytes.
+fn history_preview(bytes: &[u8]) -> String {
+    const PREVIEW_BYTES: usize = 32;
+    let shown = bytes.len().min(PREVIEW_BYTES);
+    let mut preview = hex(&bytes[..shown]);
+    if shown < bytes.len() {
+        use std::fmt::Write as _;
+        let _ = write!(preview, " … (+{} bytes)", bytes.len() - shown);
+    }
+    preview
+}
+
 fn hex_field(ui: &mut egui::Ui, name: &str, value: &mut String, limit: Option<usize>) {
-    let label = ui.label(name);
     let mut edit = egui::TextEdit::singleline(value).desired_width(f32::INFINITY);
     if let Some(limit) = limit {
         edit = edit.char_limit(limit);
     }
-    ui.add(edit).labelled_by(label.id);
+    components::text_field(ui, name, edit, false);
 }
 
 fn outcome_text(outcome: &Outcome) -> String {
@@ -308,14 +341,15 @@ fn outcome_text(outcome: &Outcome) -> String {
 }
 
 fn show_outcome(ui: &mut egui::Ui, outcome: &Outcome) {
-    let color = match outcome {
-        Outcome::Positive(_) | Outcome::Suppressed => {
-            crate::design_system::success_color(ui.visuals())
-        }
-        Outcome::Blocked(_) => ui.visuals().warn_fg_color,
-        Outcome::Negative { .. } | Outcome::Failed(_) => ui.visuals().error_fg_color,
-    };
-    ui.colored_label(color, outcome_text(outcome));
+    components::status(ui, outcome_status(outcome), &outcome_text(outcome));
+}
+
+fn outcome_status(outcome: &Outcome) -> StatusKind {
+    match outcome {
+        Outcome::Positive(_) | Outcome::Suppressed => StatusKind::Success,
+        Outcome::Blocked(_) => StatusKind::Warning,
+        Outcome::Negative { .. } | Outcome::Failed(_) => StatusKind::Error,
+    }
 }
 
 fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry) {
@@ -334,11 +368,19 @@ fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry) {
         entry.p2_star.as_millis(),
         entry.pending_count
     ));
-    ui.label(format!(
-        "Transport frames: {} shown, {} omitted",
-        entry.frames.len(),
-        entry.frames_dropped
-    ));
+    components::status(
+        ui,
+        if entry.frames_dropped != 0 {
+            StatusKind::Warning
+        } else {
+            StatusKind::Neutral
+        },
+        &format!(
+            "Transport frames: {} shown, {} omitted",
+            entry.frames.len(),
+            entry.frames_dropped
+        ),
+    );
     egui::ScrollArea::vertical()
         .id_salt("diag-frames")
         .max_height(220.0)
@@ -361,6 +403,81 @@ fn detail_view(ui: &mut egui::Ui, entry: &HistoryEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_rendering_preserves_request_and_authorization_state() {
+        use design_system::Density;
+
+        let ctx = egui::Context::default();
+        design_system::legacy_host::configure_theme(&ctx);
+        let mut panel = DiagnosticsPanel::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                design_system::configure_density(&ctx, density);
+                for mode in [Mode::Form, Mode::Raw] {
+                    panel.mode = mode;
+                    for width in [320.0, 1280.0] {
+                        let input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 900.0),
+                            )),
+                            ..Default::default()
+                        };
+                        let mut output = ctx.run_ui(input, |ui| {
+                            let parent_fill = ui.visuals().panel_fill;
+                            panel.show(ui);
+                            assert_eq!(ui.visuals().panel_fill, parent_fill);
+                        });
+                        output.textures_delta.clear();
+                        assert!(panel.controller.history().is_empty());
+                        assert!(!panel.controller.allow_state_changing());
+                        assert!(!panel.controller.allow_raw());
+                    }
+                }
+            }
+        }
+        let number = panel.controller.submit_form(&panel.form).unwrap();
+        panel.selected = Some(number);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| panel.show(ui));
+        output.textures_delta.clear();
+        assert_eq!(panel.controller.history().len(), 1);
+        assert_eq!(panel.selected, Some(number));
+        assert!(!panel.controller.allow_state_changing());
+        assert!(!panel.controller.allow_raw());
+    }
+
+    #[test]
+    fn history_preview_preserves_short_payloads_and_discloses_truncation() {
+        assert_eq!(history_preview(&[]), "");
+        assert_eq!(
+            history_preview(&[0x22, 0xF1, 0x90]),
+            hex(&[0x22, 0xF1, 0x90])
+        );
+        let payload = vec![0xA5; 64];
+        assert_eq!(
+            history_preview(&payload),
+            format!("{} … (+32 bytes)", hex(&payload[..32]))
+        );
+    }
+
+    #[test]
+    fn outcomes_use_shared_semantic_roles() {
+        assert_eq!(
+            outcome_status(&Outcome::Positive("done".into())),
+            StatusKind::Success
+        );
+        assert_eq!(outcome_status(&Outcome::Suppressed), StatusKind::Success);
+        assert_eq!(
+            outcome_status(&Outcome::Blocked("denied".into())),
+            StatusKind::Warning
+        );
+        assert_eq!(
+            outcome_status(&Outcome::Failed("timeout".into())),
+            StatusKind::Error
+        );
+    }
 
     #[test]
     fn outcome_labels_explain_state_without_relying_on_color() {
