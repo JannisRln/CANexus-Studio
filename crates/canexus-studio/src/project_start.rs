@@ -237,11 +237,7 @@ fn write_recent(store: &Path, entries: &[RecentProject]) -> io::Result<()> {
     Ok(())
 }
 
-fn edit_recent_store(
-    store: &Path,
-    path: &str,
-    edit: RecentEdit,
-) -> io::Result<Vec<RecentProject>> {
+fn edit_recent_store(store: &Path, path: &str, edit: RecentEdit) -> io::Result<Vec<RecentProject>> {
     let mut entries = read_recent(store)?;
     let dir = store
         .parent()
@@ -700,7 +696,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let pinned = root.path().join("pinned.toml");
         let mut entries = vec![recent_entry(&pinned, "Pinned").unwrap()];
-        edit_recent(&mut entries, pinned.to_str().unwrap(), RecentEdit::Pin(true));
+        edit_recent(
+            &mut entries,
+            pinned.to_str().unwrap(),
+            RecentEdit::Pin(true),
+        );
         for index in 0..MAX_RECENT + 2 {
             let path = root.path().join(format!("{index}.toml"));
             promote(&mut entries, recent_entry(&path, "Recent").unwrap());

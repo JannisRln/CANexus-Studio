@@ -30,7 +30,9 @@ use canexus_project::load;
 
 use crate::channel_map_ui::ChannelMapUi;
 use crate::project_navigation::{self, Navigation};
-use crate::project_start::{self, FolderPicker, PathInput, RecentEdit, RecentProject, RecentProjects};
+use crate::project_start::{
+    self, FolderPicker, PathInput, RecentEdit, RecentProject, RecentProjects,
+};
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
