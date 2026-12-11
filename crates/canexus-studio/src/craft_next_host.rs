@@ -242,7 +242,8 @@ impl Host {
                 };
                 (false, drawn, geometry)
             };
-            let native = craft_ui_next::runtime::windows::WindowHost::of(&context).opens_windows();
+            let host = craft_ui_next::runtime::windows::WindowHost::of(&context);
+            let native = host.opens_windows() && host.positions_reported();
             let result = if native {
                 context.try_show_viewport_immediate(viewport, builder, &mut draw)
             } else {
@@ -306,7 +307,9 @@ impl Host {
                         native_monitors::recover_page_position(size, monitors).map(|[x, y]| {
                             context.send_viewport_cmd_to(
                                 viewport,
-                                egui::ViewportCommand::OuterPosition(egui::pos2(x as f32, y as f32)),
+                                egui::ViewportCommand::OuterPosition(egui::pos2(
+                                    x as f32, y as f32,
+                                )),
                             );
                             [x as f32, y as f32]
                         })
@@ -760,10 +763,7 @@ mod tests {
         window.monitor = Some(stale);
         window.native = Some([90_080.0, 100.0, 480.0, 360.0]);
         let root = window.root.clone();
-        let parent = egui::Rect::from_min_size(
-            egui::pos2(10.0, 20.0),
-            egui::vec2(1000.0, 680.0),
-        );
+        let parent = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1000.0, 680.0));
         record_native_geometry(
             window,
             [100.0, 120.0, 480.0, 360.0],

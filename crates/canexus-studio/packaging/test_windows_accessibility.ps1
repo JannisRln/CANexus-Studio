@@ -611,7 +611,10 @@ function Invoke-FloatingPanelsOnlyAcceptance {
     Invoke-WindowElement -Element $dock -Name 'Dock floating panels'
     Wait-ForTopLevelWindowClosed -Process $Process -Handle $floating -TimeoutSeconds $TimeoutSeconds
 
-    $inspector = Wait-ForWindowElement -Window $mainWindow -Name 'Inspector' -TimeoutSeconds $TimeoutSeconds
+    # The new DockArea exposes both a named group and its actionable tab.
+    # Select the actual tab, not the non-interactive group with the same name.
+    $inspector = Wait-ForWindowElement -Window $mainWindow -Name 'Inspector' `
+        -ControlType ([System.Windows.Automation.ControlType]::TabItem) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $inspector -Name 'Inspector'
     [void] (Wait-ForWindowElement -Window $mainWindow -Name 'Following Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)

@@ -12,6 +12,14 @@ pub enum WorkspaceCommand {
         id: String,
         name: String,
     },
+    /// Duplicates portable layout and settings, remapping every dock widget reference.
+    DuplicatePage {
+        page: String,
+        id: String,
+        name: String,
+        /// Old and fresh widget IDs supplied by the caller.
+        widget_ids: Vec<(String, String)>,
+    },
     RenamePage {
         page: String,
         name: String,
@@ -87,6 +95,52 @@ impl WorkspaceDefinition {
                     nodes: Vec::new(),
                     floating_groups: Vec::new(),
                 });
+            }
+            WorkspaceCommand::DuplicatePage {
+                page,
+                id,
+                name,
+                widget_ids,
+            } => {
+                if !crate::valid_page_name(&id) || pages.iter().any(|page| page.id == id) {
+                    return Err(invalid("invalid or duplicate page file name"));
+                }
+                let index = page_index(&pages, &page)?;
+                let mut copy = pages[index].clone();
+                let count = widget_ids.len();
+                let ids: std::collections::BTreeMap<_, _> = widget_ids.into_iter().collect();
+                if count != ids.len() || ids.len() != copy.widgets.len() {
+                    return Err(invalid(
+                        "page duplication requires a complete widget ID mapping",
+                    ));
+                }
+                for widget in &mut copy.widgets {
+                    widget.id = ids
+                        .get(&widget.id)
+                        .ok_or_else(|| invalid("missing widget ID mapping"))?
+                        .clone();
+                }
+                for node in &mut copy.nodes {
+                    if let DockNode::Tabs {
+                        widgets, active, ..
+                    } = node
+                    {
+                        for widget in widgets {
+                            *widget = ids
+                                .get(widget)
+                                .ok_or_else(|| invalid("missing dock widget ID mapping"))?
+                                .clone();
+                        }
+                        *active = 0;
+                    }
+                }
+                copy.id.clone_from(&id);
+                copy.name = name;
+                // Opening a copy in a separate native page window is a separate action.
+                copy.floating = false;
+                active.clone_from(&id);
+                renames.remove(&id);
+                pages.insert(index + 1, copy);
             }
             WorkspaceCommand::RenamePage { page, name } => {
                 find_page(&mut pages, &page)?.name = name;
