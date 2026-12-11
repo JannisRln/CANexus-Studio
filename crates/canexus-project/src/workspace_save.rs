@@ -91,6 +91,26 @@ impl ProjectDirtyState {
     }
 }
 
+/// Operation completed for one portable project file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectFileAction {
+    /// A new file was published without replacing an existing file.
+    Created,
+    /// An existing file was replaced.
+    Updated,
+    /// An existing file was removed.
+    Removed,
+}
+
+/// Actual publication attempt for a portable project file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectFileOutcome {
+    /// Project-relative display path; no checkout-specific absolute path.
+    pub relative_path: String,
+    /// Completed operation or the failure message for this attempt.
+    pub result: Result<ProjectFileAction, String>,
+}
+
 /// Publication results for the manifest and the independently stored pages.
 ///
 /// A page failure does not roll back an already published manifest. Retain
@@ -100,6 +120,9 @@ impl ProjectDirtyState {
 pub struct ProjectSaveReport {
     /// Outcome of the combined channel and script manifest edit.
     pub manifest: WorkspaceSaveOutcome,
+    /// Actual changed-file publication attempts, in publication order.
+    /// No-op files and externally refreshed files are not included.
+    pub files: Vec<ProjectFileOutcome>,
     /// Prepared resource metadata for submitted script references, if any.
     /// Available even if subsequent page publication fails.
     pub script_project: Option<LoadedProject>,
@@ -267,6 +290,18 @@ impl WorkspaceEdit {
         &mut self,
         draft: &ProjectSaveDraft,
     ) -> Result<ProjectSaveReport, WorkspaceSaveError> {
+        self.save_project_with(draft, Self::save_workspace_locked)
+    }
+
+    fn save_project_with(
+        &mut self,
+        draft: &ProjectSaveDraft,
+        save_pages: impl FnOnce(
+            &mut Self,
+            Option<&WorkspaceDefinition>,
+            &mut Vec<ProjectFileOutcome>,
+        ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError>,
+    ) -> Result<ProjectSaveReport, WorkspaceSaveError> {
         let _lock = writer_lock(&self.path)?;
         if read_project_text(&self.path)? != self.original {
             return Err(WorkspaceSaveError::Conflict);
@@ -297,15 +332,24 @@ impl WorkspaceEdit {
         };
         self.pages
             .preflight_locked(&self.path, draft.workspace.as_ref())?;
+        let mut files = Vec::new();
         let manifest = if edited == self.original {
             WorkspaceSaveOutcome::Unchanged
         } else {
             self.persist_edit(edited)?;
+            files.push(ProjectFileOutcome {
+                relative_path: self
+                    .path
+                    .file_name()
+                    .map_or_else(|| "canexus.toml".into(), |name| name.to_string_lossy().into_owned()),
+                result: Ok(ProjectFileAction::Updated),
+            });
             WorkspaceSaveOutcome::Updated
         };
-        let pages = self.save_workspace_locked(draft.workspace.as_ref());
+        let pages = save_pages(self, draft.workspace.as_ref(), &mut files);
         Ok(ProjectSaveReport {
             manifest,
+            files,
             script_project,
             pages,
         })
@@ -317,17 +361,18 @@ impl WorkspaceEdit {
         workspace: Option<&WorkspaceDefinition>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         let _lock = writer_lock(&self.path)?;
-        self.save_workspace_locked(workspace)
+        self.save_workspace_locked(workspace, &mut Vec::new())
     }
 
     fn save_workspace_locked(
         &mut self,
         workspace: Option<&WorkspaceDefinition>,
+        files: &mut Vec<ProjectFileOutcome>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         if read_project_text(&self.path)? != self.original {
             return Err(WorkspaceSaveError::Conflict);
         }
-        let outcome = self.pages.save_locked(&self.path, workspace)?;
+        let outcome = self.pages.save_locked(&self.path, workspace, files)?;
         self.workspace = self.pages.model()?;
         if let (Some(saved), Some(draft)) = (&mut self.workspace, workspace) {
             let (mut active, mut pages) = saved.clone().into_parts();
@@ -1002,6 +1047,7 @@ mod project_save_tests {
         assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
         let report = editor.save_project(&draft).unwrap();
         assert_eq!(report.manifest, WorkspaceSaveOutcome::Unchanged);
+        assert!(report.files.is_empty());
         assert_eq!(report.pages.unwrap(), WorkspaceSaveOutcome::Unchanged);
         assert_eq!(fs::read_to_string(&path).unwrap(), ROOT);
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -1027,6 +1073,11 @@ mod project_save_tests {
 
         let report = editor.save_project(&draft).unwrap();
         assert_eq!(report.manifest, WorkspaceSaveOutcome::Updated);
+        assert_eq!(report.files.len(), 2);
+        assert_eq!(report.files[0].relative_path, "canexus.toml");
+        assert_eq!(report.files[0].result, Ok(ProjectFileAction::Updated));
+        assert_eq!(report.files[1].relative_path, "canexus/pages/analysis.toml");
+        assert_eq!(report.files[1].result, Ok(ProjectFileAction::Created));
         assert_eq!(report.pages.unwrap(), WorkspaceSaveOutcome::Updated);
         let updated = fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# keep the project comment"));
@@ -1043,6 +1094,60 @@ mod project_save_tests {
         assert_eq!(fs::read(&page_path).unwrap(), page_bytes);
         let reloaded = WorkspaceEdit::open(&path).unwrap();
         assert!(!reloaded.dirty_state(&draft).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn manifest_publication_survives_page_failure_and_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let draft = ProjectSaveDraft {
+            workspace: Some(page("Analysis")),
+            channels: Some(channels(500_000)),
+            scripts: None,
+        };
+        let report = editor
+            .save_project_with(&draft, |_, _, _| {
+                Err(io::Error::other("injected page failure").into())
+            })
+            .unwrap();
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Updated);
+        assert_eq!(report.files.len(), 1);
+        assert!(report.pages.is_err());
+        let published = fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_definition(&published).unwrap().0.channels, channels(500_000));
+        let dirty = editor.dirty_state(&draft).unwrap();
+        assert!(dirty.channels.is_empty());
+        assert_eq!(dirty.pages, vec!["analysis"]);
+        let report = editor.save_project(&draft).unwrap();
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].result, Ok(ProjectFileAction::Created));
+        assert!(report.is_complete());
+        assert_eq!(fs::read_to_string(&path).unwrap(), published);
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn deleting_final_page_preserves_the_root_manifest() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        editor.save(Some(&page("Analysis"))).unwrap();
+        let draft = ProjectSaveDraft {
+            workspace: None,
+            channels: None,
+            scripts: None,
+        };
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].result, Ok(ProjectFileAction::Removed));
+        assert_eq!(fs::read_to_string(&path).unwrap(), ROOT);
+        assert!(WorkspaceEdit::open(&path).unwrap().workspace().is_none());
     }
 
     #[test]

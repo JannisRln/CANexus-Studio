@@ -64,8 +64,8 @@ pub use workspace::{
 
 pub use workspace_commands::WorkspaceCommand;
 pub use workspace_save::{
-    ProjectDirtyState, ProjectSaveDraft, ProjectSaveReport, WorkspaceEdit, WorkspaceSaveError,
-    WorkspaceSaveOutcome,
+    ProjectDirtyState, ProjectFileAction, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
+    WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
 };
 
 /// Largest accepted project file in bytes (1 MiB).

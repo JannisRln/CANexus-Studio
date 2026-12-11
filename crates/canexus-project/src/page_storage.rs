@@ -10,7 +10,8 @@ use toml_edit::{DocumentMut, Item};
 
 use crate::workspace::{clear_tab_selection, parse_page, valid_page_name, write_page_toml};
 use crate::{
-    input, read_project_text, LoadError, ProjectInstance, WorkspaceDefinition, WorkspacePage,
+    input, read_project_text, LoadError, ProjectFileAction, ProjectFileOutcome, ProjectInstance,
+    WorkspaceDefinition, WorkspacePage,
     WorkspaceSaveError, WorkspaceSaveOutcome, MAX_PROJECT_FILE_BYTES, MAX_WORKSPACE_PAGES,
     WORKSPACE_SCHEMA_VERSION,
 };
@@ -217,7 +218,7 @@ impl PageStore {
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
-        self.save_with(project, desired, publish)
+        self.save_with(project, desired, &mut Vec::new(), publish)
     }
 
     #[cfg(test)]
@@ -225,6 +226,7 @@ impl PageStore {
         &mut self,
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
+        files: &mut Vec<ProjectFileOutcome>,
         publish_file: impl FnMut(
             &Path,
             &Path,
@@ -233,7 +235,7 @@ impl PageStore {
         ) -> Result<(), WorkspaceSaveError>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         let _lock = writer_lock(project)?;
-        self.save_with_locked(project, desired, publish_file)
+        self.save_with_locked(project, desired, files, publish_file)
     }
 
     /// Validates the complete proposed page graph without publishing files.
@@ -253,8 +255,9 @@ impl PageStore {
         &mut self,
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
+        files: &mut Vec<ProjectFileOutcome>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
-        self.save_with_locked(project, desired, publish)
+        self.save_with_locked(project, desired, files, publish)
     }
 
     fn candidate(
@@ -293,6 +296,7 @@ impl PageStore {
         &mut self,
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
+        files: &mut Vec<ProjectFileOutcome>,
         mut publish_file: impl FnMut(
             &Path,
             &Path,
@@ -337,7 +341,18 @@ impl PageStore {
                 continue;
             }
             let path = dir.join(format!("{id}.toml"));
+            let action = if next.is_none() {
+                ProjectFileAction::Removed
+            } else if previous.is_none() {
+                ProjectFileAction::Created
+            } else {
+                ProjectFileAction::Updated
+            };
             let result = publish_file(project, &path, previous, next.as_ref());
+            files.push(ProjectFileOutcome {
+                relative_path: format!("canexus/pages/{id}.toml"),
+                result: result.as_ref().map(|()| action).map_err(ToString::to_string),
+            });
             if let Err(error) = result {
                 if published.is_empty() {
                     return Err(error);
@@ -980,8 +995,9 @@ mod tests {
         )
         .unwrap();
         let mut count = 0;
+        let mut files = Vec::new();
         let error = store
-            .save_with(&project, Some(&draft), |project, path, old, new| {
+            .save_with(&project, Some(&draft), &mut files, |project, path, old, new| {
                 count += 1;
                 if count == 2 {
                     return Err(io::Error::other("injected write failure").into());
@@ -990,6 +1006,11 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.to_string().contains("partial page save"));
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].relative_path, "canexus/pages/analysis.toml");
+        assert_eq!(files[0].result, Ok(ProjectFileAction::Updated));
+        assert_eq!(files[1].relative_path, "canexus/pages/diagnostics.toml");
+        assert!(files[1].result.is_err());
         assert_eq!(store.files, PageStore::read_files(&project).unwrap().files);
         assert!(store.pending.is_some());
         assert!(store.save(&project, Some(&original)).is_err());

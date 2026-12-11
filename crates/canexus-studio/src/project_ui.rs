@@ -694,6 +694,7 @@ impl ProjectUi {
                     self.publish_saved_scripts(loaded);
                 }
                 self.publish_facts();
+                let published = report.files.iter().filter(|file| file.result.is_ok()).count();
                 let message = match report.pages {
                     Ok(outcome) => {
                         self.save_recovery_required = false;
@@ -724,7 +725,7 @@ impl ProjectUi {
                         self.save_recovery_required = true;
                         self.save_status = StatusKind::Warning;
                         format!(
-                            "Project save incomplete (manifest: {:?}): {error}. Retry the same page draft.",
+                            "Project save incomplete ({published} file(s) published, manifest: {:?}): {error}. Retry the same page draft.",
                             report.manifest
                         )
                     }
