@@ -628,7 +628,11 @@ impl ChannelMapUi {
                     (StateLabel::Stale, StatusKind::Warning, "stale"),
                 ] {
                     let count = self.rows.iter().filter(|row| row.label == label).count();
-                    let kind = if count == 0 { StatusKind::Neutral } else { kind };
+                    let kind = if count == 0 {
+                        StatusKind::Neutral
+                    } else {
+                        kind
+                    };
                     components::status(ui, kind, &format!("{count} {name}"));
                 }
             });
@@ -664,7 +668,9 @@ impl ChannelMapUi {
         } else {
             components::status(ui, StatusKind::Neutral, "Assignment resolution unavailable");
         }
-        ui.label("A valid plan does not establish hardware availability, reservation or TX readiness.");
+        ui.label(
+            "A valid plan does not establish hardware availability, reservation or TX readiness.",
+        );
         egui::CollapsingHeader::new("Discovered Vector channels")
             .id_salt("vector-discovery-snapshot")
             .show(ui, |ui| {
@@ -693,7 +699,12 @@ fn topology_selector(row: Option<&DisplayRow>) -> Option<&DeviceSelector> {
 
 /// Native, read-only view of saved configuration associations. Its zoom and
 /// scroll state belong to the widget UI, not the shared project or mapping store.
-fn saved_topology(ui: &mut egui::Ui, project: &LoadedProject, rows: &[DisplayRow], generation: u64) {
+fn saved_topology(
+    ui: &mut egui::Ui,
+    project: &LoadedProject,
+    rows: &[DisplayRow],
+    generation: u64,
+) {
     ui.label("Configured associations only; not live data flow.");
     let id = ui.scope_id().with(("saved-topology-zoom", generation));
     let mut zoom = ui.data_mut(|data| data.get_temp::<f32>(id));
@@ -715,7 +726,9 @@ fn saved_topology(ui: &mut egui::Ui, project: &LoadedProject, rows: &[DisplayRow
         };
     });
     ui.data_mut(|data| match zoom {
-        Some(value) => data.insert_temp(id, value),
+        Some(value) => {
+            data.insert_temp(id, value);
+        }
         None => {
             data.remove::<f32>(id);
         }
@@ -760,11 +773,7 @@ fn saved_topology(ui: &mut egui::Ui, project: &LoadedProject, rows: &[DisplayRow
                             StatusKind::Warning
                         },
                     ),
-                    None => (
-                        "Assignment unavailable",
-                        String::new(),
-                        StatusKind::Warning,
-                    ),
+                    None => ("Assignment unavailable", String::new(), StatusKind::Warning),
                 },
             };
             let mut channel = format!("{} · {} bit/s", definition.kind.key(), definition.bitrate);
@@ -816,7 +825,11 @@ fn topology_node(
         .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
         .show(ui, |ui| {
             ui.set_width(width);
-            ui.label(egui::RichText::new(title).font(title_font).color(foreground));
+            ui.label(
+                egui::RichText::new(title)
+                    .font(title_font)
+                    .color(foreground),
+            );
             if !detail.is_empty() {
                 ui.label(egui::RichText::new(detail).font(body_font));
             }
@@ -1049,10 +1062,7 @@ data_bitrate = 2000000
                             let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
                             ui.data_mut(|data| data.insert_temp(id, 1.25f32));
                             saved_topology(ui, &project, &rows, 1);
-                            assert_eq!(
-                                ui.data_mut(|data| data.get_temp::<f32>(id)),
-                                Some(1.25)
-                            );
+                            assert_eq!(ui.data_mut(|data| data.get_temp::<f32>(id)), Some(1.25));
                         });
                         ui.push_id("second-topology", |ui| {
                             let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
