@@ -440,7 +440,7 @@ impl GeneratorPanel {
                         });
                     }
                 }
-                if ui.add_enabled(link.is_some() && running, egui::Button::new("Stop row")).clicked() {
+                if ui.add_enabled(link.is_some(), egui::Button::new("Stop row")).clicked() {
                     command = Some(TxCommand::Stop(row.id));
                 }
             });
