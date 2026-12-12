@@ -32,7 +32,7 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
-    plot::{format_value, PlotPreferences, PlotState, SignalBinding},
+    plot::{format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay},
     signal_store::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
         SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
@@ -300,6 +300,8 @@ struct GraphicsInstance {
     unresolved: Vec<SignalBinding>,
     drop_notice: Option<(StatusKind, String)>,
     numeric_precision: Option<usize>,
+    display: HashMap<SignalBinding, SignalDisplay>,
+    resolved_bindings: HashMap<SignalKey, SignalBinding>,
 }
 
 impl GraphicsInstance {
@@ -307,6 +309,14 @@ impl GraphicsInstance {
         let mut plot = PlotState::default();
         plot.restore_preferences(&preferences);
         plot.set_selection(HashSet::new());
+        let display = preferences
+            .binding_display
+            .iter()
+            .filter_map(|entry| {
+                let binding = preferences.bindings.get(entry.binding_index)?;
+                Some((binding.clone(), entry.settings))
+            })
+            .collect();
         Self {
             panel,
             plot,
@@ -315,6 +325,8 @@ impl GraphicsInstance {
             unresolved: Vec::new(),
             drop_notice: None,
             numeric_precision: preferences.numeric_precision,
+            display,
+            resolved_bindings: HashMap::new(),
         }
     }
 
@@ -322,7 +334,31 @@ impl GraphicsInstance {
         let mut preferences = self.plot.preferences();
         preferences.bindings.clone_from(&self.bindings);
         preferences.numeric_precision = self.numeric_precision;
+        preferences.binding_display = self
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(binding_index, binding)| {
+                let settings = self.display.get(binding).copied()?;
+                Some(BindingDisplay {
+                    binding_index,
+                    settings,
+                })
+            })
+            .collect();
         preferences
+    }
+
+    /// Records changes made by the renderer using its already-resolved binding map.
+    fn update_display(&mut self) {
+        for (key, binding) in &self.resolved_bindings {
+            let settings = self.plot.display_settings(key);
+            if settings == SignalDisplay::default() {
+                self.display.remove(binding);
+            } else if self.display.get(binding) != Some(&settings) {
+                self.display.insert(binding.clone(), settings);
+            }
+        }
     }
 }
 
@@ -417,10 +453,14 @@ impl ProjectGraphics {
         for view in &mut self.instances {
             view.resolved.clear();
             view.unresolved.clear();
+            view.resolved_bindings.clear();
+            view.display.retain(|binding, _| view.bindings.contains(binding));
             for binding in &view.bindings {
                 if let Some(meta) = resolve_binding(slots, binding) {
                     if keys.contains(&meta.key) || keys.len() < MAX_SELECTED {
                         view.resolved.insert(meta.key.clone());
+                        view.resolved_bindings
+                            .insert(meta.key.clone(), binding.clone());
                         if keys.insert(meta.key.clone()) {
                             wanted.push(meta);
                         }
@@ -430,6 +470,10 @@ impl ProjectGraphics {
                 view.unresolved.push(binding.clone());
             }
             view.plot.set_selection(view.resolved.clone());
+            for (key, binding) in &view.resolved_bindings {
+                let settings = view.display.get(binding).copied().unwrap_or_default();
+                view.plot.set_display_settings(key, settings);
+            }
         }
         if let Some(hub) = hub {
             hub.with_state(|state| {
@@ -1415,6 +1459,7 @@ impl SignalWorkspace {
             )
         } else {
             let removed = view.plot.show(ui, hub);
+            view.update_display();
             (removed, view.plot.take_inspection(hub))
         };
         let mut changed = view
@@ -2267,6 +2312,57 @@ mod tests {
         assert_eq!(numeric_value(1.0, Some(usize::MAX)), "1.000000000");
         assert_eq!(numeric_value(f64::NAN, Some(2)), "invalid");
         assert_eq!(numeric_value(f64::INFINITY, None), "invalid");
+    }
+
+    #[test]
+    fn graphics_display_settings_restore_by_binding_and_remain_instance_local() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let saved = workspace.plot_preferences();
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        let active = vec![(a, "A".into(), false), (b, "B".into(), false)];
+        workspace.install_project_graphics(
+            vec![(a, saved.clone()), (b, saved)],
+            active.clone(),
+            |_| true,
+            false,
+        );
+        let graphics = workspace.project_graphics.as_mut().unwrap();
+        let key = graphics.instances[0].resolved.iter().next().unwrap().clone();
+        let settings = SignalDisplay {
+            hidden: true,
+            y_range: Some((-5.0, 100.0)),
+        };
+        graphics.instances[0].plot.set_display_settings(&key, settings);
+        graphics.instances[0].update_display();
+        assert_eq!(
+            graphics.instances[1].plot.display_settings(&key),
+            SignalDisplay::default()
+        );
+        let preferences = workspace.project_graphics_preferences();
+        assert_eq!(preferences[0].1.binding_display.len(), 1);
+        assert!(preferences[0].1.valid());
+        assert!(preferences[1].1.binding_display.is_empty());
+        let serialized = serde_json::to_string(&preferences[0].1).unwrap();
+        let restored: PlotPreferences = serde_json::from_str(&serialized).unwrap();
+        let mut invalid = restored.clone();
+        invalid.binding_display[0].binding_index = invalid.bindings.len();
+        assert!(!invalid.valid());
+        workspace.install_project_graphics(
+            vec![(a, restored), (b, preferences[1].1.clone())],
+            active,
+            |_| true,
+            false,
+        );
+        let graphics = workspace.project_graphics.as_ref().unwrap();
+        let key = graphics.instances[0].resolved.iter().next().unwrap();
+        assert_eq!(graphics.instances[0].plot.display_settings(key), settings);
+        assert_eq!(
+            graphics.instances[1].plot.display_settings(key),
+            SignalDisplay::default()
+        );
     }
 
     #[test]

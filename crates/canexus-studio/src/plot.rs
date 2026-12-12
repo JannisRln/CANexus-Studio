@@ -224,7 +224,32 @@ impl SignalBinding {
     }
 }
 
-/// Machine-local plot preferences, independent of the current data epoch.
+/// Display settings for one stable binding, independent of decoded data.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignalDisplay {
+    #[serde(default)]
+    pub(crate) hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) y_range: Option<(f64, f64)>,
+}
+
+impl SignalDisplay {
+    fn valid(self) -> bool {
+        self.y_range.is_none_or(|(lo, hi)| valid_y_range(lo, hi))
+    }
+}
+
+/// Associates display settings with an entry in the serialized binding list.
+/// The index is meaningful only within the containing preference object.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BindingDisplay {
+    pub(crate) binding_index: usize,
+    pub(crate) settings: SignalDisplay,
+}
+
+/// Plot preferences, independent of the current data epoch.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlotPreferences {
@@ -236,6 +261,8 @@ pub(crate) struct PlotPreferences {
     pub(crate) numeric_precision: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bindings: Vec<SignalBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) binding_display: Vec<BindingDisplay>,
 }
 
 impl Default for PlotPreferences {
@@ -246,6 +273,7 @@ impl Default for PlotPreferences {
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
             numeric_precision: None,
             bindings: Vec::new(),
+            binding_display: Vec::new(),
         }
     }
 }
@@ -256,6 +284,17 @@ impl PlotPreferences {
             && self.numeric_precision.is_none_or(|digits| digits <= 9)
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
             && self.bindings.iter().all(SignalBinding::valid)
+            && self.binding_display.len() <= self.bindings.len()
+            && self.binding_display.iter().all(|entry| {
+                entry.binding_index < self.bindings.len() && entry.settings.valid()
+            })
+            && self
+                .binding_display
+                .iter()
+                .map(|entry| entry.binding_index)
+                .collect::<HashSet<_>>()
+                .len()
+                == self.binding_display.len()
             && self
                 .bindings
                 .iter()
@@ -323,6 +362,28 @@ impl PlotState {
         self.selection = Some(keys);
     }
 
+    /// Returns only display configuration, never samples or cursor state.
+    pub(crate) fn display_settings(&self, key: &SignalKey) -> SignalDisplay {
+        SignalDisplay {
+            hidden: self.hidden.contains(key),
+            y_range: self.manual_y.get(key).copied(),
+        }
+    }
+
+    /// Applies a stable binding's settings after resolving its current decoder key.
+    pub(crate) fn set_display_settings(&mut self, key: &SignalKey, settings: SignalDisplay) {
+        if settings.hidden {
+            self.hidden.insert(key.clone());
+        } else {
+            self.hidden.remove(key);
+        }
+        if let Some((lo, hi)) = settings.y_range.filter(|&(lo, hi)| valid_y_range(lo, hi)) {
+            self.manual_y.insert(key.clone(), (lo, hi));
+        } else {
+            self.manual_y.remove(key);
+        }
+    }
+
     fn includes(&self, key: &SignalKey) -> bool {
         self.selection
             .as_ref()
@@ -354,6 +415,7 @@ impl PlotState {
             follow_window: self.follow_window,
             numeric_precision: None,
             bindings: Vec::new(),
+            binding_display: Vec::new(),
         }
     }
 
@@ -1677,6 +1739,7 @@ mod tests {
             follow_window: 12.5,
             numeric_precision: None,
             bindings: Vec::new(),
+            binding_display: Vec::new(),
         };
         let mut plot = PlotState::default();
         plot.restore_preferences(&preferences);
