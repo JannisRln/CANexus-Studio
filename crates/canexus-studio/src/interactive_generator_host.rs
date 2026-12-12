@@ -251,10 +251,7 @@ impl MeasurementIdentities {
                         };
                     }
                 }
-                if now < pending.deadline {
-                    return CommandProgress::Waiting(serial);
-                }
-                CommandUncertainty::TimedOut
+                return CommandProgress::Waiting(serial);
             }
         };
         self.pending = None;
