@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Shared page chrome visual polish (2026-12-12)
+
+- In progress; owner/session: visual polish implementation; branch `fix/DEV-025-page-chrome-polish`; base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Own only shared PageStrip/page-tab styling and regression tests in `crates/canexus-studio/src/design_system/components.rs`, plus scoped evidence in the V2 registers. Open #387/#390/#391/#392 changed-file lists inspected; no overlap with this Rust file. Do not edit their renderer or shared host routes. Coordinate shared component scope with #388 and #387.
+- REQ-UX-019/021/027: source/reference comparison only until native captures exist. Local checkout DNS and Cargo unavailable; native before/after, full matrix and exact-head CI pending. No task or requirement promoted.
+
 ## DEV-012/025 — Package H TX widget migration (2026-12-12)
 
 **Qualification checkpoint:** Exact head `6ae543e5` passed all Windows/Linux [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49020377136) (formatting, Clippy, build, tests and project state) and [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49020377139). Main advanced to `89b0c703` with #386 (Graphics/Numeric/Signal Explorer); this merge preserves both workstreams' evidence. New exact-head CI is required. The green checks qualify this increment only; the production IG workspace dispatch, acknowledged lifecycle and portable sequence/trigger integration remain open.
