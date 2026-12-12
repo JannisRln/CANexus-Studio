@@ -422,6 +422,8 @@ impl PlotState {
 
     pub(crate) fn restore_preferences(&mut self, preferences: &PlotPreferences) {
         self.reset_session();
+        self.hidden.clear();
+        self.manual_y.clear();
         self.lanes = preferences.lanes;
         self.follow = preferences.follow;
         self.follow_window = preferences.follow_window;

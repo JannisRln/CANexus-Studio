@@ -528,6 +528,7 @@ pub struct SignalWorkspace {
     revision: u64,
     plot: PlotState,
     pending_bindings: Vec<SignalBinding>,
+    pending_display: HashMap<SignalBinding, SignalDisplay>,
     project_graphics: Option<ProjectGraphics>,
 }
 
@@ -568,6 +569,7 @@ impl SignalWorkspace {
             revision: 0,
             plot: PlotState::default(),
             pending_bindings: Vec::new(),
+            pending_display: HashMap::new(),
             project_graphics: None,
         }
     }
@@ -637,12 +639,16 @@ impl SignalWorkspace {
                             old.contains(&slot.entry.id.get())
                                 && slot.entry.id.get() == meta.key.dbc
                         })?;
-                        binding_for(slot, &meta.key)
+                        let binding = binding_for(slot, &meta.key)?;
+                        Some((binding, self.plot.display_settings(&meta.key)))
                     })
                     .collect::<Vec<_>>()
             });
-            for binding in bindings {
+            for (binding, settings) in bindings {
                 if !self.pending_bindings.contains(&binding) {
+                    if settings != SignalDisplay::default() {
+                        self.pending_display.insert(binding.clone(), settings);
+                    }
                     self.pending_bindings.push(binding);
                 }
             }
@@ -786,14 +792,21 @@ impl SignalWorkspace {
     fn resolve_pending_bindings(&mut self) {
         let Some(hub) = &self.hub else { return };
         let slots = self.library.slots();
+        let plot = &mut self.plot;
+        let display = &mut self.pending_display;
         self.pending_bindings.retain(|binding| {
             let Some(meta) = resolve_binding(slots, binding) else {
                 return true;
             };
-            matches!(
+            let key = meta.key.clone();
+            if matches!(
                 hub.with_state(|state| state.select(meta)),
                 Err(SelectError::LimitReached)
-            )
+            ) {
+                return true;
+            }
+            plot.set_display_settings(&key, display.remove(binding).unwrap_or_default());
+            false
         });
     }
 
@@ -821,6 +834,7 @@ impl SignalWorkspace {
                 }
                 if ui.button("Forget unresolved bindings").clicked() {
                     self.pending_bindings.clear();
+                    self.pending_display.clear();
                 }
             });
     }
@@ -850,6 +864,8 @@ impl SignalWorkspace {
                         graphics.reconcile(self.library.slots(), self.hub.as_ref());
                     } else if let Some(hub) = &self.hub {
                         hub.with_state(|state| state.deselect(&key));
+                        self.plot
+                            .set_display_settings(&key, SignalDisplay::default());
                     }
                 }
                 Action::SetEnabled(id, enabled) => {
@@ -1494,37 +1510,49 @@ impl SignalWorkspace {
     /// Returns machine-local preferences including unresolved bindings.
     pub(crate) fn plot_preferences(&self) -> PlotPreferences {
         let mut preferences = self.plot.preferences();
+        let mut seen = HashSet::new();
+        // Keep display settings indexed against the deduplicated portable list.
+        let mut push = |binding: SignalBinding, settings: SignalDisplay| {
+            if seen.insert(binding.clone()) {
+                let binding_index = preferences.bindings.len();
+                preferences.bindings.push(binding);
+                if settings != SignalDisplay::default() {
+                    preferences.binding_display.push(BindingDisplay {
+                        binding_index,
+                        settings,
+                    });
+                }
+            }
+        };
         if let Some(hub) = self
             .hub
             .as_ref()
             .filter(|_| self.project_graphics.is_none())
         {
-            preferences.bindings = hub.with_state(|state| {
-                state
-                    .selection()
-                    .iter()
-                    .filter_map(|meta| {
-                        let slot = self
-                            .library
-                            .slots()
-                            .iter()
-                            .find(|slot| slot.entry.id.get() == meta.key.dbc)?;
-                        binding_for(slot, &meta.key)
-                    })
-                    .collect()
+            hub.with_state(|state| {
+                for meta in state.selection() {
+                    let slot = self
+                        .library
+                        .slots()
+                        .iter()
+                        .find(|slot| slot.entry.id.get() == meta.key.dbc);
+                    if let Some(binding) = slot.and_then(|slot| binding_for(slot, &meta.key)) {
+                        push(binding, self.plot.display_settings(&meta.key));
+                    }
+                }
             });
         }
+        // Duplicate imports may share an identity. Persist it once; restoration
+        // refuses an ambiguous match rather than choosing an arbitrary slot.
         for binding in &self.pending_bindings {
-            if !preferences.bindings.contains(binding) {
-                preferences.bindings.push(binding.clone());
-            }
+            push(
+                binding.clone(),
+                self.pending_display
+                    .get(binding)
+                    .copied()
+                    .unwrap_or_default(),
+            );
         }
-        // Duplicate imports may share an identity. Persist that identity once;
-        // restoration refuses an ambiguous match rather than choosing a slot.
-        let mut seen = HashSet::new();
-        preferences
-            .bindings
-            .retain(|binding| seen.insert(binding.clone()));
         preferences
     }
 
@@ -1542,6 +1570,14 @@ impl SignalWorkspace {
                 }
             });
         }
+        self.pending_display = preferences
+            .binding_display
+            .iter()
+            .filter_map(|entry| {
+                let binding = preferences.bindings.get(entry.binding_index)?;
+                Some((binding.clone(), entry.settings))
+            })
+            .collect();
         self.pending_bindings = preferences.bindings;
         self.resolve_pending_bindings();
     }
@@ -2510,11 +2546,84 @@ mod tests {
     }
 
     #[test]
+    fn measurement_widgets_render_without_mutating_preferences_across_view_profiles() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        workspace.select_by_name("DriveMode");
+        let saved = workspace.plot_preferences();
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        let mut numeric = saved.clone();
+        numeric.numeric_precision = Some(3);
+        workspace.install_project_graphics(
+            vec![(a, saved), (b, numeric)],
+            vec![(a, "Graphics".into(), false), (b, "Numeric".into(), true)],
+            |_| true,
+            false,
+        );
+        workspace.inject_virtual_frames(100);
+        let before = workspace.project_graphics_preferences();
+        let ctx = egui::Context::default();
+        design_system::configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for density in [
+                design_system::Density::Compact,
+                design_system::Density::Comfortable,
+            ] {
+                design_system::configure_density(&ctx, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    ctx.set_pixels_per_point(scale);
+                    for width in [320.0, 960.0] {
+                        for panel in [None, Some(a), Some(b)] {
+                            let input = egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(width, 600.0),
+                                )),
+                                ..Default::default()
+                            };
+                            let mut output = ctx.run_ui(input, |ui| {
+                                ui.push_id(panel, |ui| {
+                                    if let Some(panel) = panel {
+                                        assert!(workspace
+                                            .show_project_graphics(ui, panel)
+                                            .is_none());
+                                    } else {
+                                        workspace.show_explorer(ui);
+                                    }
+                                });
+                            });
+                            assert!(!output.shapes.is_empty());
+                            output.textures_delta.clear();
+                        }
+                        assert_eq!(workspace.project_graphics_preferences(), before);
+                        assert_eq!(workspace.selected_count(), 2);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn saved_binding_restores_after_import_id_changes_and_missing_resources() {
         let mut original = SignalWorkspace::new();
         original.load_demo_blocking();
         original.select_by_name("Throttle");
+        let key = original
+            .hub
+            .as_ref()
+            .unwrap()
+            .with_state(|state| state.selection()[0].key.clone());
+        let settings = SignalDisplay {
+            hidden: true,
+            y_range: Some((-1.0, 101.0)),
+        };
+        original.plot.set_display_settings(&key, settings);
         let saved = original.plot_preferences();
+        assert_eq!(saved.binding_display.len(), 1);
+        assert!(saved.valid());
         assert_eq!(saved.bindings.len(), 1);
         let mut restored = SignalWorkspace::new();
         restored.restore_plot_preferences(saved.clone());
@@ -2526,7 +2635,14 @@ mod tests {
         restored.load_demo_blocking();
         assert_eq!(restored.selected_count(), 1);
         assert!(restored.pending_bindings.is_empty());
+        assert!(restored.pending_display.is_empty());
         assert_eq!(restored.plot_preferences(), saved);
+        let key = restored
+            .hub
+            .as_ref()
+            .unwrap()
+            .with_state(|state| state.selection()[0].key.clone());
+        assert_eq!(restored.plot.display_settings(&key), settings);
     }
 
     #[test]
