@@ -290,8 +290,10 @@ impl SendPanel {
         if index >= self.rows.len() {
             return;
         }
-        // Keep the row until its Stop is queued, so no job is orphaned.
+        // Invalidate trigger lookups before queuing Stop. Keep the row if
+        // the command was refused; a full queue requests the safety barrier.
         if let Some(link) = link {
+            self.mark_rows_edited(Some(link));
             let id = self.rows[index].id;
             if !self.send(link, TxCommand::Stop(id)) {
                 return;
@@ -316,14 +318,16 @@ impl SendPanel {
         );
     }
 
-    /// Replaces rows and sequences by the content of `path`. Refused while
-    /// any job or sequence runs (use Stop all first). Never starts anything
-    /// and never changes arming. Bad entries are skipped and reported; if
-    /// nothing valid remains the current list is kept. Status is the published
-    /// snapshot (at most ~20 ms old): a Start queued within that window is not
-    /// yet visible and is not detected; such a job keeps running by its row
-    /// id and the user can Stop all.
+    /// Replaces rows and sequences only outside a measurement. A published
+    /// idle snapshot cannot prove that the worker has no queued start.
+    /// Loading never starts anything or changes authorization. Bad entries
+    /// are skipped and reported; if nothing valid remains the list is kept.
     pub fn load_list(&mut self, path: &Path, link: Option<&TxLink>) {
+        if link.is_some() {
+            self.message =
+                Some("Load refused: stop the measurement before replacing the list.".into());
+            return;
+        }
         if !self.status.active.is_empty() || self.sequences.any_active() {
             self.message = Some(
                 "Load refused: jobs or sequences are running. Press Stop all first.".to_owned(),
@@ -362,8 +366,14 @@ impl SendPanel {
     }
 
     fn send(&mut self, link: &TxLink, command: TxCommand) -> bool {
+        let stopping = matches!(&command, TxCommand::Stop(_));
         match link.send(command) {
             Ok(()) => true,
+            Err(TxSendError::QueueFull) if stopping => {
+                link.request_stop_all();
+                self.message = Some("Command queue full; Stop all requested".into());
+                false
+            }
             Err(TxSendError::QueueFull) => {
                 self.message = Some("Command queue is full; try again".into());
                 false
@@ -526,6 +536,9 @@ impl SendPanel {
                     });
                     if self.rows[index] != before {
                         self.mark_rows_edited(link);
+                        if before.enabled && !self.rows[index].enabled {
+                            action = Some((index, RowAction::Stop));
+                        }
                     }
                 }
                 if let Some((index, action)) = action {
@@ -617,13 +630,12 @@ impl SendPanel {
                             });
                         });
                         let status = self.status.rows.get(&row.id);
-                        let running = status.is_some_and(|s| s.state == RowState::Running);
                         ui.push_id((row.id, "stop"), |ui| {
                             if components::button(
                                 ui,
                                 ButtonKind::Destructive,
                                 "Stop",
-                                running && link.is_some(),
+                                link.is_some(),
                             )
                             .accessible_name(format!("Stop message {}", row.name))
                             .clicked()
@@ -788,8 +800,9 @@ impl SendPanel {
                 self.save_list(&path);
             }
             if ui
-                .add_enabled(has_path, egui::Button::new("Load list"))
-                .on_hover_text("Replace rows and sequences from the file (refused while jobs run)")
+                .add_enabled(has_path && link.is_none(), egui::Button::new("Load list"))
+                .on_hover_text("Replace rows and sequences outside a measurement")
+                .on_disabled_hover_text("Stop the measurement before loading a send list")
                 .accessible_name("Load send list from file")
                 .clicked()
             {
@@ -986,7 +999,8 @@ impl SendPanel {
                         RowAction::Start
                     });
                 }
-                if components::button(ui, ButtonKind::Destructive, "Stop", running).clicked() {
+                if components::button(ui, ButtonKind::Destructive, "Stop", link.is_some()).clicked()
+                {
                     action = Some(RowAction::Stop);
                 }
                 if components::button(ui, ButtonKind::Secondary, "Duplicate", true).clicked() {
@@ -1384,8 +1398,9 @@ mod tests {
         }
         assert_eq!(
             panel.message.as_deref(),
-            Some("Command queue is full; try again")
+            Some("Command queue full; Stop all requested")
         );
+        assert_eq!(link.pending_safety() & 1, 1);
         // A full queue never orphans a job: the row stays until Stop is queued.
         let before = panel.rows.len();
         panel.delete(0, Some(&link));
@@ -1594,7 +1609,6 @@ mod tests {
     fn list_files_round_trip_through_the_panel_and_never_restore_arming() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("list.toml");
-        let (link, _receiver) = TxLink::detached();
         let mut panel = SendPanel::new();
         panel.rows[0].name = "First".into();
         panel.add_frame();
@@ -1613,7 +1627,7 @@ mod tests {
         assert!(panel.message.as_deref().unwrap().starts_with("Saved 2 row"));
 
         let mut fresh = SendPanel::new();
-        fresh.load_list(&path, Some(&link));
+        fresh.load_list(&path, None);
         assert!(!fresh.is_armed());
         assert_eq!(fresh.rows.len(), 2);
         assert_eq!(fresh.rows[1].name, "Second");
@@ -1624,8 +1638,33 @@ mod tests {
                 fresh.rows[1].id
             )))
         );
-        // Loading queued nothing besides the edit generation bump.
+        // Loading outside the measurement leaves the panel idle.
         assert!(fresh.status.active.is_empty());
+    }
+
+    #[test]
+    fn load_is_refused_even_before_a_queued_start_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.toml");
+        let (link, receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.save_list(&path);
+        panel.rows[0].name = "Edited".into();
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
+        assert!(panel.start_row(0, Some(&link)));
+        assert!(panel.status.active.is_empty());
+        let before = panel.rows.clone();
+        panel.load_list(&path, Some(&link));
+        assert_eq!(panel.rows, before);
+        assert!(panel
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("stop the measurement"));
+        assert!(matches!(queued(&receiver)[..], [TxCommand::Start { .. }]));
     }
 
     #[test]

@@ -208,18 +208,17 @@ impl SequencePanel {
         };
         if let Err(TxSendError::QueueFull) = link.send(TxCommand::SeqStop(sequence.id)) {
             link.request_stop_all();
-            self.message = Some("Command queue was full; stopped all transmission".into());
+            self.message = Some("Command queue full; Stop all requested".into());
         }
     }
 
-    /// Deletes a sequence, stopping it first when it may be running.
+    /// Deletes a sequence after requesting cancellation even if its queued
+    /// start has not yet appeared in the published status.
     pub fn delete(&mut self, index: usize, link: Option<&TxLink>) {
-        let Some(sequence) = self.sequences.get(index) else {
+        if index >= self.sequences.len() {
             return;
-        };
-        if self.is_active(sequence.id) {
-            self.stop(index, link);
         }
+        self.stop(index, link);
         self.sequences.remove(index);
     }
 
@@ -313,7 +312,6 @@ impl SequencePanel {
         let id = self.sequences[index].id;
         let blocker = self.start_blocker(index, rows, armed, link);
         let channels = link.map_or_else(|| VIRTUAL_CHANNELS.to_vec(), |l| l.target().channels());
-        let active = self.is_active(id);
         let status = self.status.get(&id).cloned();
         let validation = self.sequences[index].validate(rows);
         let mut action = None;
@@ -342,7 +340,7 @@ impl SequencePanel {
                     ui,
                     ButtonKind::Destructive,
                     "Stop",
-                    active && link.is_some(),
+                    link.is_some(),
                 )
                 .on_hover_text("Cancel this sequence now");
                 let stop = stop.accessible_name(format!("Stop sequence {name}"));
@@ -810,7 +808,27 @@ mod tests {
         while link.send(TxCommand::StopAll).is_ok() {}
         panel.stop(0, Some(&link));
         assert_eq!(link.pending_safety() & 1, 1);
-        assert!(panel.message.as_deref().unwrap().contains("stopped all"));
+        assert!(panel
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Stop all requested"));
+    }
+
+    #[test]
+    fn deleting_before_start_status_arrives_still_requests_stop() {
+        let (link, receiver) = TxLink::detached();
+        let mut panel = valid_panel();
+        let id = panel.sequences[0].id;
+        assert!(panel.start(0, &rows(), true, Some(&link)));
+        assert!(!panel.is_active(id));
+        panel.delete(0, Some(&link));
+        assert!(panel.sequences.is_empty());
+        assert!(matches!(
+            queued(&receiver)[..],
+            [TxCommand::SeqStart { id: started, .. }, TxCommand::SeqStop(stopped)]
+                if started == id && stopped == id
+        ));
     }
 
     #[test]
