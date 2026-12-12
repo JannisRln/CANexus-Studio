@@ -11,7 +11,6 @@
 //! (REQ-SIG-008): the path is kept for display and linking.
 
 use std::{
-    collections::HashSet,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -20,15 +19,12 @@ use std::{
 };
 
 use canexus_core::{
-    can::{CanFrame, CanFrameFlags, CanId},
+    can::CanId,
     dbc::{
-        import::{
-            import_dbc, DbcDiagnostic, DbcImportError, DbcMessage, MAX_DBC_TEXT_BYTES, MAX_MESSAGES,
-        },
+        import::{import_dbc, DbcDiagnostic, DbcImportError, DbcMessage, MAX_DBC_TEXT_BYTES},
         DbcCatalog, DbcChannel, DbcSource, DbcSourceId,
     },
-    event::{ChannelId, EventDirection, Observed, RawEventId},
-    time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+    event::ChannelId,
     SourceId,
 };
 
@@ -185,6 +181,9 @@ impl DbcLibrary {
         if self.slots.len() >= MAX_DBC_FILES {
             return Err(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
         }
+        if self.position(entry.id).is_some() {
+            return Err(format!("Duplicate DBC source identity {}", entry.id.get()));
+        }
         self.slots.push(DbcSlot {
             entry: Arc::new(entry),
             scope,
@@ -277,45 +276,18 @@ pub fn import_text(
     lossy_text: bool,
 ) -> Result<DbcEntry, String> {
     let import = import_dbc(id, true, text).map_err(describe_import_error)?;
-    let ids = scan_message_ids(text);
-    // The core catalog exposes no enumeration, so every declared identifier is
-    // resolved through a probe interpretation of a payload-free frame.
-    let probe_channel = DbcChannel {
-        source: SourceId::new(0),
-        channel: ChannelId::new(0),
-    };
     let diagnostics = import.diagnostics;
     let diagnostics_truncated = import.diagnostics_truncated;
-    let catalog =
-        DbcCatalog::new(probe_channel, vec![import.source]).map_err(|e| format!("{e:?}"))?;
-    let timestamp = EventTimestamp::new(
-        0,
-        ClockDomainId::new(0),
-        TimestampResolution::new(1, 1).ok_or("invalid probe resolution")?,
-        TimestampOrigin::Synthetic,
-        TimestampQuality::Uncorrelated,
-    );
-    let mut messages = Vec::new();
-    for can_id in ids {
-        let frame = CanFrame::new(can_id, CanFrameFlags::CLASSIC, 0, &[])
-            .map_err(|error| format!("probe frame: {error:?}"))?;
-        let observed = Observed {
-            id: RawEventId {
-                source: probe_channel.source,
-                sequence: 0,
-            },
-            channel: probe_channel.channel,
-            timestamp,
-            direction: EventDirection::Rx,
-            value: frame,
-        };
-        if let Some(found) = catalog.default_interpretation(&observed) {
-            messages.push(DbcMessageRef {
-                can_id,
-                message: Arc::new(found.definition.clone()),
-            });
-        }
-    }
+    // The parser owns declaration recognition and limits. Transfer only the
+    // definitions it actually imported, without rescanning or probe frames.
+    let mut messages: Vec<_> = import
+        .source
+        .into_messages()
+        .map(|(can_id, message)| DbcMessageRef {
+            can_id,
+            message: Arc::new(message),
+        })
+        .collect();
     messages.sort_by_key(|message| sort_key(message.can_id));
     Ok(DbcEntry {
         id,
@@ -339,40 +311,6 @@ pub fn set_key(slots: &[DbcSlot]) -> Vec<(u64, bool, ChannelScope)> {
         .iter()
         .map(|slot| (slot.entry.generation, slot.enabled, slot.scope))
         .collect()
-}
-
-/// Collects the identifiers declared by `BO_` lines (bounded, deduplicated).
-///
-/// Mirrors the core's identifier rule: bit 31 marks an extended identifier.
-/// Identifiers the core rejected are filtered later by the probe.
-#[must_use]
-pub fn scan_message_ids(text: &str) -> Vec<CanId> {
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next() != Some("BO_") {
-            continue;
-        }
-        let Some(encoded) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
-            continue;
-        };
-        let raw = encoded & 0x7fff_ffff;
-        let id = if encoded & 0x8000_0000 != 0 {
-            CanId::extended(raw)
-        } else {
-            u16::try_from(raw).ok().and_then(CanId::standard)
-        };
-        if let Some(id) = id {
-            if seen.insert(id) {
-                ids.push(id);
-                if ids.len() >= MAX_MESSAGES {
-                    break;
-                }
-            }
-        }
-    }
-    ids
 }
 
 fn describe_import_error(error: DbcImportError) -> String {
@@ -499,6 +437,15 @@ impl DbcLoadJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canexus_core::{
+        can::{CanFrame, CanFrameFlags},
+        dbc::import::MAX_MESSAGES,
+        event::{EventDirection, Observed, RawEventId},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+    };
+    use std::fmt::Write as _;
 
     fn entry(id: u64, text: &str) -> DbcEntry {
         import_text(DbcSourceId::new(id), format!("dbc{id}"), None, text, false).unwrap()
@@ -518,12 +465,39 @@ mod tests {
     }
 
     #[test]
-    fn scan_handles_extended_bit_garbage_and_duplicates() {
-        let ids = scan_message_ids("BO_ 291 A: 2 X\nBO_ 291 B: 2 X\nBO_ x C: 1 X\nBO_ 2147483649 D: 1 X\nBO_ 99999 E: 1 X\n");
+    fn comment_declarations_cannot_exhaust_the_message_limit() {
+        let mut text = String::from("CM_ \"ignored\n");
+        for id in 0..MAX_MESSAGES {
+            writeln!(text, "BO_ {} Fake: 1 X", 0x8000_0000usize + id).unwrap();
+        }
+        text.push_str("\";\nBO_ 291 Real: 1 X\n");
+        let imported = entry(1, &text);
+        assert!(imported.diagnostics.is_empty());
+        assert_eq!(imported.messages.len(), 1);
         assert_eq!(
-            ids,
-            vec![CanId::standard(291).unwrap(), CanId::extended(1).unwrap()]
+            imported
+                .message(CanId::standard(291).unwrap())
+                .unwrap()
+                .message
+                .name,
+            "Real"
         );
+    }
+
+    #[test]
+    fn duplicate_library_identity_is_rejected_without_replacing_the_import() {
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(entry(id.get(), DEMO_DBC), ChannelScope::All)
+            .unwrap();
+        let generation = library.slots()[0].entry.generation;
+        assert!(library
+            .add(entry(id.get(), DEMO_DBC), ChannelScope::Channel(0))
+            .is_err());
+        assert_eq!(library.slots().len(), 1);
+        assert_eq!(library.slots()[0].entry.generation, generation);
+        assert_eq!(library.slots()[0].scope, ChannelScope::All);
     }
 
     #[test]
