@@ -43,7 +43,7 @@ use canexus_hardware::{
     worker::{Fault, Health, Phase, TxFault, TxHandle, TxReport},
     Adapter, BusState, Device, Error, OpenMode, Timing, VECTOR_DLL_ENV, VECTOR_DLL_NAME,
 };
-use canexus_project::{ChannelKind, LoadedProject};
+use canexus_project::{ChannelDefinition, ChannelKind, DeviceSelector, LoadedProject};
 use eframe::egui;
 
 use crate::channel_map_ui::{DisplayRow, StateLabel};
@@ -1148,9 +1148,77 @@ pub fn build_channels(
     Ok(channels)
 }
 
+/// Resolves one canonical Vector selector against the supplied discovery snapshot.
+/// This does not open, reserve or authorize the endpoint.
+pub(crate) fn resolve_vector_mapping<'a>(
+    name: &str,
+    mapping: &DeviceSelector,
+    discovered: &'a [ChannelRow],
+) -> Result<&'a ChannelRow, String> {
+    if mapping.backend() != "vector" {
+        return Err(format!("{name}: backend is not Vector"));
+    }
+    let hardware_channel = mapping
+        .channel()
+        .ok_or_else(|| format!("{name}: specify the Vector controller channel number"))?;
+    let serial = mapping
+        .device()
+        .parse::<u32>()
+        .ok()
+        .filter(|value| value.to_string() == mapping.device())
+        .ok_or_else(|| format!("{name}: specify a decimal Vector device serial"))?;
+    let controller = hardware_channel
+        .strip_prefix("controller:")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| format!("controller:{value}") == hardware_channel)
+        .ok_or_else(|| format!("{name}: select and save a Vector controller:<number> mapping"))?;
+    // XL channelIndex is global and can change when devices are connected.
+    // Match the physical hwChannel (controller) within the serial instead.
+    let mut matches = discovered
+        .iter()
+        .filter(|row| row.device.device_id == serial && row.device.controller == controller);
+    let row = matches
+        .next()
+        .ok_or_else(|| format!("{name}: mapped Vector channel is not discovered"))?;
+    if matches.next().is_some() {
+        return Err(format!("{name}: mapped Vector channel is ambiguous"));
+    }
+    Ok(row)
+}
+
+/// Computes the same capability-checked timing as the next project capture.
+/// Values are a plan, not hardware readback.
+pub(crate) fn vector_channel_timing(
+    name: &str,
+    definition: &ChannelDefinition,
+    row: &ChannelRow,
+) -> Result<Timing, String> {
+    let fd = definition.kind == ChannelKind::CanFd;
+    if fd && !row.device.supports_fd() {
+        return Err(format!("{name}: mapped hardware is not CAN FD capable"));
+    }
+    let data = if fd {
+        definition
+            .data_bitrate
+            .ok_or_else(|| format!("{name}: CAN FD requires an explicit data_bitrate"))?
+    } else {
+        0
+    };
+    BitrateSettings {
+        nominal: definition.bitrate,
+        data,
+        fd,
+        ..BitrateSettings::default()
+    }
+    .timing()
+    .map_err(|error| format!("{name}: {error}"))
+}
+
 /// Builds the complete project capture plan from saved mappings and discovery.
 /// No device is opened or selected by default; all declared channels must resolve.
-fn project_channels(
+/// This pure validation can also be used for configuration-only UI feedback.
+/// A valid plan does not imply that hardware is reserved, open or authorized.
+pub(crate) fn project_channels(
     project: &LoadedProject,
     mappings: &[DisplayRow],
     discovered: &[ChannelRow],
@@ -1178,36 +1246,7 @@ fn project_channels(
             .filter(|row| row.label == StateLabel::Mapped)
             .and_then(|row| row.selector.as_ref())
             .ok_or_else(|| format!("{name}: save an unambiguous channel mapping first"))?;
-        if mapping.backend() != "vector" {
-            return Err(format!("{name}: backend is not Vector"));
-        }
-        let hardware_channel = mapping
-            .channel()
-            .ok_or_else(|| format!("{name}: specify the Vector controller channel number"))?;
-        let serial = mapping
-            .device()
-            .parse::<u32>()
-            .ok()
-            .filter(|value| value.to_string() == mapping.device())
-            .ok_or_else(|| format!("{name}: specify a decimal Vector device serial"))?;
-        let controller = hardware_channel
-            .strip_prefix("controller:")
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|value| format!("controller:{value}") == hardware_channel)
-            .ok_or_else(|| {
-                format!("{name}: select and save a Vector controller:<number> mapping")
-            })?;
-        // XL channelIndex is global and can change when devices are connected.
-        // Match the physical hwChannel (controller) within the serial instead.
-        let mut matches = discovered
-            .iter()
-            .filter(|row| row.device.device_id == serial && row.device.controller == controller);
-        let row = matches
-            .next()
-            .ok_or_else(|| format!("{name}: mapped Vector channel is not discovered"))?;
-        if matches.next().is_some() {
-            return Err(format!("{name}: mapped Vector channel is ambiguous"));
-        }
+        let row = resolve_vector_mapping(name, mapping, discovered)?;
         if channels
             .iter()
             .any(|channel| channel.device.channel == row.device.channel)
@@ -1216,25 +1255,7 @@ fn project_channels(
                 "{name}: mapped hardware channel is already assigned"
             ));
         }
-        let fd = definition.kind == ChannelKind::CanFd;
-        if fd && !row.device.supports_fd() {
-            return Err(format!("{name}: mapped hardware is not CAN FD capable"));
-        }
-        let data = if fd {
-            definition
-                .data_bitrate
-                .ok_or_else(|| format!("{name}: CAN FD requires an explicit data_bitrate"))?
-        } else {
-            0
-        };
-        let timing = BitrateSettings {
-            nominal: definition.bitrate,
-            data,
-            fd,
-            ..BitrateSettings::default()
-        }
-        .timing()
-        .map_err(|error| format!("{name}: {error}"))?;
+        let timing = vector_channel_timing(name, definition, row)?;
         channels.push(ChannelRequest {
             device: row.device,
             timing,
