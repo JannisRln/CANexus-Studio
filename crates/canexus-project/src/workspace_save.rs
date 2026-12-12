@@ -1305,20 +1305,33 @@ mod project_save_tests {
         fs::create_dir(&first).unwrap();
         let first_path = first.join("canexus.toml");
         let second_path = second.join("canexus.toml");
-        fs::write(&first_path, ROOT).unwrap();
+        let root = format!("{ROOT}\n[resources]\ndbc = ['network.dbc']\n");
+        fs::write(&first_path, &root).unwrap();
+        fs::write(first.join("network.dbc"), "first DBC").unwrap();
         git(&first, &["init", "-q", "-b", "fixture"]);
         git(&first, &["config", "core.autocrlf", "false"]);
         git(&first, &["config", "user.name", "CANexus Test"]);
         git(&first, &["config", "user.email", "fixture@example.invalid"]);
         git(&first, &["config", "commit.gpgsign", "false"]);
-        git(&first, &["add", "canexus.toml"]);
+        git(&first, &["add", "canexus.toml", "network.dbc"]);
         git(&first, &["commit", "--no-verify", "-qm", "fixture"]);
         git(
             &first,
             &["worktree", "add", "-qb", "other", second.to_str().unwrap()],
         );
-        let mut a = WorkspaceEdit::open(&first_path).unwrap();
-        let mut b = WorkspaceEdit::open(&second_path).unwrap();
+        fs::write(second.join("network.dbc"), "second DBC").unwrap();
+        git(&second, &["add", "network.dbc"]);
+        git(&second, &["commit", "--no-verify", "-qm", "second resource"]);
+        let (project_a, mut a) = WorkspaceEdit::open_project(&first_path).unwrap();
+        let (project_b, mut b) = WorkspaceEdit::open_project(&second_path).unwrap();
+        for (project, expected) in [(project_a, "first DBC"), (project_b, "second DBC")] {
+            use std::io::Read;
+
+            let input = project.instance.input("network.dbc").unwrap();
+            let mut actual = String::new();
+            input.open().unwrap().read_to_string(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
         let mut draft_a = a.saved_draft().unwrap();
         let mut draft_b = b.saved_draft().unwrap();
         draft_a.workspace = Some(page("First"));
@@ -1327,7 +1340,7 @@ mod project_save_tests {
         draft_b.channels = Some(channels(250_000));
 
         assert!(a.save_project(&draft_a).unwrap().is_complete());
-        assert_eq!(fs::read_to_string(&second_path).unwrap(), ROOT);
+        assert_eq!(fs::read_to_string(&second_path).unwrap(), root);
         assert!(git(&second, &["status", "--porcelain"]).is_empty());
         assert!(!second.join("canexus").exists());
         let first_root = fs::read(&first_path).unwrap();
