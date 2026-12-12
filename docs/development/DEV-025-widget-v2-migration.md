@@ -4,13 +4,23 @@ Status: active implementation and native qualification pending; **not a complete
 
 ## Package D implementation checkpoint (2026-12-12)
 
-Branch `feat/DEV-025-package-d-v2`, based on `72e8e733` (#371 and #373 integrated). Scope: `plot.rs`, `signals.rs`; no decoder, shared palette, selection, project schema or host changes. Coordination notices posted to #374 and #379; both are still draft, with successful inspected head workflows, and neither changed the two renderer files. Native combined-host/save acceptance remains dependent on their integration.
+Draft PR [#386](https://github.com/JannisRln/CANexus-Studio/pull/386), branch `feat/DEV-025-package-d-v2`. Initial base `72e8e733` includes #371 and #373. Current branch incorporates `268b8015` (#379 merged); the independent renderer files and main changes were disjoint. #374 remains draft. Coordination notices posted to #374 and #379. Scope: `plot.rs`, `signals.rs`; no competing decoder, palette, selection, project container schema or host implementation. Numeric precision is an additive optional field in the existing widget configuration.
 
 - Graphics: scoped shared V2 toolbar, plot tokens and mono typography, separate physical lane scales or explicitly independent overlay scales, per-binding visibility and finite manual Y limits, Fit Y, real bus/DBC identity, no-data bindings, retained cursor/statistics behavior. Decimation tracks contiguous valid runs so invalid samples cannot be bridged even inside one column; at most eight output points per column including gap markers. Hidden bindings remain subscribed without copying their visible plot samples.
-- Numeric Display: shared scoped chrome and tonal readouts, physical values, source/database and channel, raw values, age, sample inspection, independent runtime precision (auto or 0–9 decimals), explicit invalid/non-finite/stale/no-data state. Existing unresolved binding recovery retained.
+- Numeric Display: shared scoped chrome and tonal readouts, physical values, source/database and channel, raw values, age, sample inspection, independent serialized precision (auto or 0–9 decimals; missing field defaults to automatic), explicit invalid/non-finite/stale/no-data state. Existing unresolved binding recovery retained.
 - Explorer: scoped shared controls, search toolbar, density-based virtual row content height, horizontal scrolling, contextual add/remove actions and existing typed selection/drop and keyboard alternative. Existing bounded incremental search and source model remain unchanged.
 
-New tests cover gap preservation, finite Y scale validation, precision bounds, and precision independence alongside existing decoder, replay, binding and instance tests. Manual Y limits, visibility and numeric precision are transient instance settings in this increment, not new portable schema fields. Full native before/after screenshots, all DPI/theme/density combinations, detached pages, combined unified Save Project, screen-reader interaction, cross-module object availability and measured throughput/frame time are not qualified. The existing bounded visible sample snapshots are still copied; no measured performance improvement is claimed. No Rust toolchain or native display available locally; workspace/native CI required. No task or requirement status promoted.
+New tests cover gap preservation, finite Y scale validation and painter coordinates, precision bounds, backward-compatible precision serialization and precision independence alongside existing decoder, replay, binding and instance tests. Manual Y limits and visibility remain transient; Numeric precision is serialized via `PlotPreferences`. Full native before/after screenshots, all DPI/theme/density combinations, detached pages, combined unified Save Project, screen-reader interaction, cross-module object availability and measured throughput/frame time are not qualified. The existing bounded visible sample snapshots are still copied; no measured performance improvement is claimed. No Rust toolchain or native display available locally; workspace/native CI required. No task or requirement status promoted.
+
+Initial [CI run 48987435562](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987435562): both project-state jobs passed; Linux rustfmt failed before Clippy/build/tests, Windows Rust job cancelled. Applied the exact rustfmt diff in `cd8a4c1`. Subsequent source changes need exact-head CI. Native before/after visual evidence and timing results are not available.
+
+Opt-in deterministic release benchmark (1,000,000 samples, invalid samples every 97th sample, 640/1280/2560 columns, 20 iterations each):
+
+```sh
+cargo test --locked -p canexus-studio --bin canexus-studio --release benchmark_decimation_high_rate -- --ignored --nocapture
+```
+
+The fixture checks the output bound and reports elapsed milliseconds. Run the same workload on both revisions/hardware and record configuration, sample counts and results; this is a decimation microbenchmark, not a GUI frame-time or decoder-throughput qualification.
 
 ## Integrated module increment (2026-12-11)
 

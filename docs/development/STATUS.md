@@ -2,7 +2,7 @@
 
 ## DEV-025 package D — Graphics, Numeric Display, Signal Explorer (2026-12-12)
 
-- Active branch `feat/DEV-025-package-d-v2`, package D implementation session; base `72e8e733` includes #371 and #373. Owned renderer files: `crates/canexus-studio/src/plot.rs` and `signals.rs`; preserve shared decoder and selection contracts. #374 and #379 remain draft, with successful inspected head workflows; no overlap in their changed file lists with these two renderers. Native host and portable save qualification depend on their integration. No requirement promoted.
+- Active branch `feat/DEV-025-package-d-v2`, package D implementation session; base `72e8e733` includes #371 and #373. Owned renderer files: `crates/canexus-studio/src/plot.rs` and `signals.rs`; preserve shared decoder and selection contracts. Draft PR #386 implements the renderer increment. #379 merged into main at `268b8015` and was incorporated into the package D branch without overlapping changes; #374 remains draft. Numeric precision is serialized by the existing widget preferences, manual scale/visibility are transient. Initial CI project-state jobs passed, Linux rustfmt failed and Windows Rust job was cancelled; reported formatting diff was applied, and exact-head CI/native/benchmark evidence is still required. No requirement promoted.
 
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
