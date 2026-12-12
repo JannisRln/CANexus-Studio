@@ -2,7 +2,7 @@
 
 ## DEV-025 package A — Trace V2 tools (2026-12-12)
 
-- Active branch `feat/DEV-025-trace-v2-tools`, Trace migration session; owned scope: `trace_tools.rs` and package A evidence. Base `72e8e733`; #373 integrated, #374 and #379 remain draft and both own shared `main.rs` paths. Do not edit their shared host or persistence contracts without reconciliation. Independent tools migration first; full native Trace V2, combined-host and persistence acceptance remain open. No requirement or task promoted.
+- Active branch `feat/DEV-025-trace-v2-tools`, Trace migration session; owned scope: `trace_tools.rs`, `trace_filter_ui.rs`, `trace_bus_events.rs` and package A evidence. Base `72e8e733`; #373 integrated, #374 and #379 remain draft and both own shared `main.rs` paths. Do not edit their shared host or persistence contracts without reconciliation. Independent tools migration first; full native Trace V2, combined-host and persistence acceptance remain open. No requirement or task promoted.
 
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
