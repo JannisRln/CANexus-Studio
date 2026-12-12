@@ -1078,8 +1078,12 @@ impl AppService {
         if let (Some(TxEndpoint::Virtual(_)), Scope::Session(session)) =
             (permission.active_endpoint(), scope)
         {
-            // Synthetic Ethernet is a capture-only fixture, not a TX backend.
-            if !matches!(self.sessions.get(&session), Some(StartedProvider::Can(_))) {
+            // A physical CAN session must use its exact opened endpoints;
+            // it cannot acquire virtual endpoint permissions. Synthetic
+            // Ethernet is a capture-only fixture, not a TX backend.
+            if self.physical_sessions.contains_key(&session)
+                || !matches!(self.sessions.get(&session), Some(StartedProvider::Can(_)))
+            {
                 return Err(ErrorKind::InvalidScope.into());
             }
         }
@@ -1271,6 +1275,10 @@ impl AppService {
         self.disarm_session(handle);
         self.operations
             .cancel_matching(|op| op.scope == Scope::Session(handle));
+        // Finished read operations also lose their session-scoped grants.
+        // Keep terminal status for diagnostics, but never retain the payload.
+        self.operations
+            .clear_results(|op| op.scope == Scope::Session(handle));
         for client in self.clients.values_mut() {
             client
                 .grants
