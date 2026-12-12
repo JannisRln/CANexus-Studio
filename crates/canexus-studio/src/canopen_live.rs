@@ -15,6 +15,9 @@ use canexus_plugin_canopen::{
     },
     monitor::{default_pdo, history, transfer, LatestError, PdoActivity},
 };
+use canexus_studio::design_system::{
+    self, components::{self, ButtonKind, StatusKind},
+};
 use eframe::egui;
 use std::{
     sync::{Arc, Mutex, PoisonError},
@@ -544,10 +547,12 @@ impl MonitorFilter {
     }
 
     fn show(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Node filter (0 = all)");
-            ui.add(egui::DragValue::new(&mut self.node).range(0..=127))
-                .labelled_by(label.id);
+        components::toolbar_group(ui, |ui| {
+            components::numeric_field(
+                ui,
+                "Node filter (0 = all)",
+                egui::DragValue::new(&mut self.node).range(0..=127),
+            );
             ui.label("Presence:");
             for (value, label) in [
                 (PresenceFilter::All, "All"),
@@ -558,8 +563,8 @@ impl MonitorFilter {
             ] {
                 ui.selectable_value(&mut self.presence, value, label);
             }
-            ui.checkbox(&mut self.descending, "Descending node ID");
-            if ui.button("Reset monitor filters").clicked() {
+            components::checkbox(ui, &mut self.descending, "Descending node ID");
+            if components::button(ui, ButtonKind::Quiet, "Reset monitor filters", true).clicked() {
                 *self = Self::default();
             }
         });
@@ -575,126 +580,196 @@ pub(crate) fn show_selectable(
     snapshot: &Snapshot,
     active: bool,
     timeout_ms: &mut u32,
+    selection: Option<&mut crate::canopen_panel::nmt_toolbar::Selection>,
+) {
+    design_system::native_scope(ui, |ui| {
+        show_contents(ui, snapshot, active, timeout_ms, selection);
+    });
+}
+
+fn show_contents(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    active: bool,
+    timeout_ms: &mut u32,
     mut selection: Option<&mut crate::canopen_panel::nmt_toolbar::Selection>,
 ) {
-    ui.heading("Live CANopen");
-    ui.label("Passive monitoring — no automatic CANopen transmission.");
-    ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity or PDO mapping.");
-    ui.label("SDO correlation describes matching observed frames only, never authorization, readback or persistence. Default expedited/segmented transfers, 256-byte bound; disabled after capture uncertainty.");
-    ui.label("PDO counts: T = TPDO, R = RPDO, numbered 1–4. RX and local TX are separate; PDO activity does not establish heartbeat presence.");
     let running = active && !snapshot.finished;
-    ui.label(if running {
-        "Capture active"
-    } else {
-        "Capture stopped — historical observations"
+    components::toolbar_group(ui, |ui| {
+        components::status(ui, StatusKind::Info, "Passive CANopen");
+        components::status(
+            ui,
+            StatusKind::Neutral,
+            if running { "Capture active" } else { "Capture stopped — historical observations" },
+        );
+        components::numeric_field(
+            ui,
+            "Heartbeat timeout (ms)",
+            egui::DragValue::new(timeout_ms).range(100..=10_000),
+        );
     });
-    ui.horizontal(|ui| {
-        let label = ui.label("Heartbeat timeout (ms)");
-        ui.add(egui::DragValue::new(timeout_ms).range(100..=10_000))
-            .labelled_by(label.id);
+    if snapshot.capture_loss > 0 {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            &format!("Capture loss: {}; all node presence is uncertain.", snapshot.capture_loss),
+        );
+    }
+    components::tree_branch(ui, "monitor-evidence", "Observation limits", |ui| {
+        ui.label("Passive monitoring — no automatic CANopen transmission.");
+        ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity or PDO mapping.");
+        ui.label("SDO correlation describes matching observed frames only, never authorization, readback or persistence. Default expedited/segmented transfers, 256-byte bound; disabled after capture uncertainty.");
+        ui.label("PDO counts: T = TPDO, R = RPDO, numbered 1–4. RX and local TX are separate; PDO activity does not establish heartbeat presence.");
     });
     if diagnostic_history::show_tabs(ui, snapshot) {
         return;
     }
     let timeout = Duration::from_millis(u64::from(*timeout_ms));
-    // Scope transient filter state to the actual widget's UI identity.
     let filter_id = ui.make_persistent_id("canopen-monitor-filters");
     let mut filter = ui.ctx().data_mut(|data| {
-        data.get_temp::<MonitorFilter>(filter_id)
-            .unwrap_or_default()
+        data.get_temp::<MonitorFilter>(filter_id).unwrap_or_default()
     });
     filter.show(ui);
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(filter_id, filter));
+    ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter));
     if snapshot.channels.is_empty() {
-        ui.label("Start a Vector hardware capture to monitor its selected logical channels.");
+        components::empty_state(ui, "Start a Vector hardware capture to monitor its selected logical channels.");
         return;
     }
-    if snapshot.capture_loss > 0 {
-        ui.colored_label(
-            ui.visuals().error_fg_color,
-            format!(
-                "Capture loss reported ({}); all node presence is uncertain.",
-                snapshot.capture_loss
-            ),
-        );
-    }
-    egui::ScrollArea::both().id_salt("canopen-live-channels").auto_shrink([false, false]).show(ui, |ui| {
+    let matching = matching_nodes(snapshot, filter, timeout);
+    components::tree_branch(ui, "canopen-channel-details", "Channel health / selection", |ui| {
         for channel in snapshot.channels.iter() {
             ui.push_id(channel.channel.get(), |ui| {
                 let label = format!("CAN {} — {}", channel.channel.get() + 1, channel.label);
                 if let Some(selection) = selection.as_deref_mut() {
-                    if ui.selectable_label(selection.channel == Some(channel.channel) && selection.node.is_none(), label).clicked() {
+                    if components::toggle_button(ui, selection.channel == Some(channel.channel) && selection.node.is_none(), &label, true).clicked() {
                         selection.select_channel(channel.channel);
                     }
                 } else {
-                    ui.heading(label);
+                    ui.strong(label);
                 }
-                ui.label(format!("Controller {:?}; bus error frames {}; overflow reports {}; rejected frames {}; malformed/discontinuous {}",
-                    channel.bus_state, channel.bus_error_frames, channel.overflow_reports, channel.rejected_frames, channel.malformed));
-                if channel.faulted { ui.colored_label(ui.visuals().error_fg_color, "Bus-off or capture fault observed; node presence is uncertain."); }
-                if channel.rows.is_empty() {
-                    ui.label("No CANopen heartbeat, EMCY, default SDO or PDO activity observed.");
-                    return;
+                ui.label(format!("Controller {:?}; bus error frames {}; overflow reports {}; rejected frames {}; malformed/discontinuous {}", channel.bus_state, channel.bus_error_frames, channel.overflow_reports, channel.rejected_frames, channel.malformed));
+                if channel.faulted {
+                    components::status(ui, StatusKind::Error, "Bus-off or capture fault observed; node presence is uncertain.");
+                } else if channel.uncertain() {
+                    components::status(ui, StatusKind::Warning, "Channel uncertain — observations may be incomplete.");
                 }
-                let matching = channel.rows.iter().filter(|row| filter.matches(row.node, presence(snapshot, channel, row, timeout))).count();
-                ui.label(format!("{matching} / {} nodes", channel.rows.len()));
-                egui::Grid::new("live-node-rows").striped(true).show(ui, |ui| {
-                    for label in ["Node candidate", "Observed heartbeat", "Presence", "Latest NMT request", "SDO requests / responses", "Latest SDO frame", "SDO transfer", "PDO RX", "PDO TX", "Last PDO", "Last EMCY"] {
-                        ui.strong(label);
-                    }
-                    ui.end_row();
-                    for index in 0..channel.rows.len() {
-                        let index = if filter.descending { channel.rows.len() - 1 - index } else { index };
-                        let row = &channel.rows[index];
-                        if !filter.matches(row.node, presence(snapshot, channel, row, timeout)) {
-                            continue;
-                        }
-                        let label = format!("Node {}", row.node.get());
-                        if let Some(selection) = selection.as_deref_mut() {
-                            if ui.selectable_label(selection.channel == Some(channel.channel) && selection.node == Some(row.node), label).clicked() {
-                                selection.toggle_node(channel.channel, row.node);
-                            }
-                        } else {
-                            ui.label(label);
-                        }
-                        let heartbeat = row.report.and_then(|report| report.heartbeat);
-                        ui.label(heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{:?}", report.value)));
-                        let presence = presence(snapshot, channel, row, timeout);
-                        let text = match presence {
-                            Presence::Unknown => "Unknown".into(),
-                            Presence::Uncertain => "Uncertain".into(),
-                            Presence::Fresh { age } => format!("{} ms since delivery", age.as_millis()),
-                            Presence::TimedOut { age } => format!("Timeout ({} ms)", age.as_millis()),
-                        };
-                        if running {
-                            ui.label(text);
-                        } else {
-                            ui.label(format!("At stop: {text}"));
-                        }
-                        ui.label(row.command.map_or_else(|| "None observed".into(), |command| format!("{command:?}")));
-                        ui.label(format!("{} / {}", row.sdo_requests, row.sdo_responses));
-                        ui.label(row.sdo_last.map_or_else(|| "None observed".into(), sdo_text));
-                        ui.label(row.transfer.text());
-                        ui.label(pdo_counts(row.pdo.rx()));
-                        ui.label(pdo_counts(row.pdo.tx()));
-                        if let Some(last) = row.pdo.last() {
-                            ui.label(format!("0x{:03X} {:?} · seq {} · {:02X?}", last.event.value.id().raw(), last.event.direction, last.event.id.sequence, last.event.value.data()));
-                        } else {
-                            ui.label("None observed");
-                        }
-                        if let Some(report) = row.report.and_then(|report| report.emergency) {
-                            ui.label(format!("0x{:04X} / reg 0x{:02X} / seq {} / mfr {:02X?}", report.value.code, report.value.register, report.event.sequence, report.value.manufacturer));
-                        } else {
-                            ui.label("None observed");
-                        }
-                        ui.end_row();
-                    }
-                });
             });
-            ui.separator();
         }
     });
+    if snapshot.channels.iter().any(|channel| channel.faulted) {
+        components::status(ui, StatusKind::Error, "Bus-off or capture fault observed. See channel health.");
+    } else if snapshot.channels.iter().any(|channel| channel.uncertain()) {
+        components::status(ui, StatusKind::Warning, "Channel uncertainty observed. See channel health.");
+    }
+    let total: usize = snapshot.channels.iter().map(|channel| channel.rows.len()).sum();
+    ui.label(format!("{} / {total} node candidates · grouped by channel", matching.len()));
+    if matching.is_empty() {
+        components::empty_state(ui, "No matching observed node candidates.");
+        return;
+    }
+    let height = components::table_row_content_height(ui);
+    egui::ScrollArea::horizontal()
+        .id_salt("canopen-node-columns")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (width, heading) in MONITOR_COLUMNS {
+                    monitor_cell(ui, width, height, heading.to_owned(), StatusKind::Neutral);
+                }
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("canopen-node-rows")
+                .auto_shrink([false, false])
+                .show_rows(ui, height, matching.len(), |ui, visible| {
+                    for &(channel, row) in &matching[visible] {
+                        ui.push_id((channel.channel.get(), row.node.get()), |ui| {
+                            ui.horizontal(|ui| {
+                                let label = format!("CAN {} / Node {}", channel.channel.get() + 1, row.node.get());
+                                if let Some(selection) = selection.as_deref_mut() {
+                                    let selected = selection.channel == Some(channel.channel) && selection.node == Some(row.node);
+                                    if ui.add_sized([MONITOR_COLUMNS[0].0, height], egui::Button::selectable(selected, label)).clicked() {
+                                        selection.toggle_node(channel.channel, row.node);
+                                    }
+                                } else {
+                                    monitor_cell(ui, MONITOR_COLUMNS[0].0, height, label, StatusKind::Neutral);
+                                }
+                                let heartbeat = row.report.and_then(|report| report.heartbeat);
+                                let state = heartbeat.map_or_else(|| "Not observed".into(), |report| format!("{:?} · {} ms", report.value, report.observed_at.as_millis()));
+                                let (kind, text) = match presence(snapshot, channel, row, timeout) {
+                                    Presence::Unknown => (StatusKind::Neutral, "Unknown".into()),
+                                    Presence::Uncertain => (StatusKind::Warning, "Uncertain".into()),
+                                    Presence::Fresh { age } => (StatusKind::Success, format!("Fresh ({} ms)", age.as_millis())),
+                                    Presence::TimedOut { age } => (StatusKind::Error, format!("Timeout ({} ms)", age.as_millis())),
+                                };
+                                let text = if running { text } else { format!("At stop: {text}") };
+                                let values = [
+                                    (StatusKind::Neutral, state),
+                                    (kind, text),
+                                    (StatusKind::Neutral, row.command.map_or_else(|| "None observed".into(), |command| format!("{command:?}"))),
+                                    (StatusKind::Neutral, format!("{} / {}", row.sdo_requests, row.sdo_responses)),
+                                    (StatusKind::Neutral, row.sdo_last.map_or_else(|| "None observed".into(), sdo_text)),
+                                    (StatusKind::Neutral, row.transfer.text()),
+                                    (StatusKind::Neutral, pdo_counts(row.pdo.rx())),
+                                    (StatusKind::Neutral, pdo_counts(row.pdo.tx())),
+                                    (StatusKind::Neutral, row.pdo.last().map_or_else(|| "None observed".into(), |last| format!("0x{:03X} {:?} · seq {} · {:02X?}", last.event.value.id().raw(), last.event.direction, last.event.id.sequence, last.event.value.data()))),
+                                    (StatusKind::Neutral, row.report.and_then(|report| report.emergency).map_or_else(|| "None observed".into(), |report| format!("0x{:04X} / reg 0x{:02X} / seq {} / mfr {:02X?}", report.value.code, report.value.register, report.event.sequence, report.value.manufacturer))),
+                                ];
+                                for ((width, _), (kind, value)) in MONITOR_COLUMNS.iter().skip(1).zip(values) {
+                                    monitor_cell(ui, *width, height, value, kind);
+                                }
+                            });
+                        });
+                    }
+                });
+        });
+}
+
+/// Fixed logical widths keep virtual rows aligned without measuring hidden cells.
+const MONITOR_COLUMNS: [(f32, &str); 11] = [
+    (148.0, "Channel / node"),
+    (180.0, "Heartbeat / delivery ms"),
+    (160.0, "Presence / age"),
+    (152.0, "Latest NMT request"),
+    (136.0, "SDO req / resp"),
+    (280.0, "Latest SDO frame"),
+    (248.0, "SDO transfer"),
+    (184.0, "PDO RX"),
+    (184.0, "PDO TX"),
+    (300.0, "Last PDO"),
+    (300.0, "Last EMCY"),
+];
+
+fn monitor_cell(ui: &mut egui::Ui, width: f32, height: f32, text: String, kind: StatusKind) {
+    let color = if kind == StatusKind::Neutral {
+        ui.visuals().text_color()
+    } else {
+        kind.foreground(ui.visuals())
+    };
+    ui.add_sized(
+        [width, height],
+        egui::Label::new(egui::RichText::new(&text).color(color))
+            .wrap_mode(egui::TextWrapMode::Truncate),
+    )
+    .on_hover_text(text);
+}
+
+/// Select observed candidates only; ordering and filter state are view-local.
+fn matching_nodes(
+    snapshot: &Snapshot,
+    filter: MonitorFilter,
+    timeout: Duration,
+) -> Vec<(&ChannelSnapshot, &Row)> {
+    let mut matching = Vec::new();
+    for channel in snapshot.channels.iter() {
+        let start = matching.len();
+        matching.extend(channel.rows.iter().filter_map(|row| {
+            filter.matches(row.node, presence(snapshot, channel, row, timeout)).then_some((channel, row))
+        }));
+        if filter.descending {
+            matching[start..].reverse();
+        }
+    }
+    matching
 }
 
 #[cfg(test)]
