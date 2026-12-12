@@ -8,6 +8,7 @@ mod canopen_network;
 mod canopen_panel;
 mod capture;
 mod channel_map_ui;
+mod craft_next_host;
 mod dbc_library;
 mod demo_traffic;
 mod diagnostics;
@@ -25,6 +26,7 @@ mod project_navigation;
 mod project_pages;
 mod project_start;
 mod project_ui;
+mod property_inspector;
 mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
@@ -74,9 +76,7 @@ use canexus_core::{
 use canexus_studio::{design_system, toolbar_icons};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
-    docking::{
-        Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions, Placement, Target,
-    },
+    docking::{Action, DockContent, Layout, Node, Permissions, Placement, Target},
     layout::{SplitAxis, SplitSize},
 };
 use design_system::{
@@ -528,6 +528,7 @@ struct Panels<'a> {
     primary: &'a mut Trace,
     comparison: &'a mut Trace,
     inspector_source: &'a mut Panel,
+    inspector_states: &'a mut HashMap<Panel, property_inspector::InspectorState>,
     column_presets: &'a mut Vec<workspace_layout::ColumnPreset>,
     preset_name: &'a mut String,
     preset_message: &'a mut Option<String>,
@@ -560,6 +561,7 @@ struct PresetUi<'a> {
     other_selected_preset: &'a mut String,
     /// DBC slots in priority order, for the Name column (looked up per visible row).
     dbc: &'a [dbc_library::DbcSlot],
+    explorer_scope: (u64, u64),
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -597,6 +599,7 @@ impl DockContent<Panel> for Panels<'_> {
                     message: self.preset_message,
                     other_selected_preset,
                     dbc: self.signals.dbc_library().slots(),
+                    explorer_scope: self.signals.selection_scope(),
                 };
                 if *panel == Panel::ComparisonTrace {
                     ui.scope_builder(
@@ -680,6 +683,7 @@ impl DockContent<Panel> for Panels<'_> {
                         message: self.preset_message,
                         other_selected_preset: &mut self.primary.selected_preset,
                         dbc: self.signals.dbc_library().slots(),
+                        explorer_scope: self.signals.selection_scope(),
                     };
                     ui.push_id(*panel, |ui| {
                         Self::trace(
@@ -699,6 +703,12 @@ impl DockContent<Panel> for Panels<'_> {
                             ui.ctx().request_repaint();
                         }
                     });
+                } else if self.project_bindings.as_deref().is_some_and(|bindings| {
+                    bindings
+                        .iter()
+                        .any(|binding| binding.panel() == *panel && binding.is_inspector())
+                }) {
+                    self.show_inspector(ui, *panel);
                 } else if let Some(binding) =
                     self.project_bindings.as_deref_mut().and_then(|bindings| {
                         bindings
@@ -730,74 +740,7 @@ impl DockContent<Panel> for Panels<'_> {
                     ui.label("Widget instance unavailable");
                 }
             }
-            Panel::Inspector => {
-                if self.project_bindings.is_some()
-                    && !self.extra_traces.contains_key(self.inspector_source)
-                {
-                    ui.label("Add a Trace to this page to inspect raw frames.");
-                    return;
-                }
-                let (trace, name, snapshot) =
-                    if let Some(extra) = self.extra_traces.get_mut(self.inspector_source) {
-                        let (trace, snapshot, _) = extra.parts();
-                        let name = self
-                            .project_bindings
-                            .as_deref()
-                            .and_then(|bindings| {
-                                bindings
-                                    .iter()
-                                    .find(|binding| binding.panel() == *self.inspector_source)
-                            })
-                            .map_or("Trace", project_pages::Binding::title);
-                        (trace, name, snapshot)
-                    } else if *self.inspector_source == Panel::ComparisonTrace {
-                        (
-                            &mut *self.comparison,
-                            "Comparison Trace",
-                            self.comparison_snapshot,
-                        )
-                    } else {
-                        (&mut *self.primary, "Trace", self.snapshot)
-                    };
-                let view = ViewContext {
-                    origins: Some(&snapshot.time_origins),
-                    dbc: self.signals.dbc_library().slots(),
-                    base: trace.controls.display.base,
-                    zone: trace_format::Zone::for_view(trace.controls.display.utc),
-                    ..ViewContext::default()
-                };
-                if let Some(event) = trace.bus_events.selected {
-                    if trace_bus_events::inspector(ui, &event, &view) {
-                        trace.bus_events.selected = None;
-                    }
-                } else {
-                    let clear_selection = inspector(
-                        ui,
-                        name,
-                        trace.selected.is_some(),
-                        trace.inspected_frame(snapshot),
-                        &view,
-                    );
-                    if clear_selection {
-                        trace.selected = None;
-                    }
-                    if let Some(event) = trace.inspected_frame(snapshot).copied() {
-                        let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
-                        trace.bookmarks.borrow_mut().action_button(
-                            ui,
-                            *self.inspector_source,
-                            &event,
-                            rel,
-                        );
-                        inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
-                        if ui.button("Show exact frame in Plot").clicked() {
-                            self.signals.focus_frame(&event);
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                }
-                ui.label(format!("Following {}", name));
-            }
+            Panel::Inspector => self.show_inspector(ui, *panel),
         }
     }
 
@@ -868,6 +811,129 @@ fn filters_toggle_label(open: bool, active: usize) -> String {
 }
 
 impl Panels<'_> {
+    /// Render the same Inspector for standalone and portable widget instances.
+    fn show_inspector(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        canexus_studio::design_system::native_scope(ui, |ui| {
+            ui.push_id(panel, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.inspector_body(ui, panel));
+            });
+        });
+    }
+
+    fn inspector_body(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
+        use property_inspector::FramePin;
+
+        let choices: Vec<_> = self.project_bindings.as_deref().map_or_else(
+            || {
+                vec![
+                    (Panel::Trace, "Trace"),
+                    (Panel::ComparisonTrace, "Comparison Trace"),
+                ]
+            },
+            |bindings| {
+                bindings
+                    .iter()
+                    .filter(|binding| binding.is_trace())
+                    .map(|binding| (binding.panel(), binding.title()))
+                    .collect()
+            },
+        );
+        let followed = *self.inspector_source;
+        let state = self.inspector_states.entry(panel).or_default();
+        ds::chrome(ui, ds::ChromeKind::WidgetToolbar, |ui| {
+            let selected = state.local_source.map_or("Follow selection", |source| {
+                choices
+                    .iter()
+                    .find(|(candidate, _)| *candidate == source)
+                    .map_or("Unavailable source", |(_, name)| *name)
+            });
+            let mut local = state.local_source;
+            ds::combo(ui, "inspector-source", "Source", selected, |ui| {
+                ui.selectable_value(&mut local, None, "Follow selection");
+                for (source, name) in &choices {
+                    ui.selectable_value(&mut local, Some(*source), *name);
+                }
+            });
+            state.select_source(local);
+            if state.pin.is_some()
+                && ds::button(ui, ButtonKind::Quiet, "Unpin frame", true).clicked()
+            {
+                state.pin = None;
+            }
+        });
+        let source = state.source(followed);
+        let Some((_, name)) = choices.iter().find(|(candidate, _)| *candidate == source) else {
+            ds::status(ui, StatusKind::Warning, "Inspector source unavailable");
+            ds::empty_state(ui, "Choose an available Trace on this page.");
+            return;
+        };
+        let (trace, snapshot) = if let Some(extra) = self.extra_traces.get_mut(&source) {
+            let (trace, snapshot, _) = extra.parts();
+            (trace, snapshot)
+        } else if self.project_bindings.is_some() {
+            ds::status(ui, StatusKind::Warning, "Trace view unavailable");
+            return;
+        } else if source == Panel::ComparisonTrace {
+            (&mut *self.comparison, self.comparison_snapshot)
+        } else {
+            (&mut *self.primary, self.snapshot)
+        };
+        let view = ViewContext {
+            origins: Some(&snapshot.time_origins),
+            dbc: self.signals.dbc_library().slots(),
+            base: trace.controls.display.base,
+            zone: trace_format::Zone::for_view(trace.controls.display.utc),
+            ..ViewContext::default()
+        };
+        if let Some(pin) = state.pin {
+            ds::status(ui, StatusKind::Info, "Pinned frame · read only");
+            if let Some(event) = pin.resolve(source, snapshot) {
+                inspector(ui, name, true, Some(event), &view);
+            } else {
+                ds::status(ui, StatusKind::Warning, "Pinned frame unavailable");
+                ds::empty_state(
+                    ui,
+                    "The exact observation is outside this snapshot or session.",
+                );
+            }
+            return;
+        }
+        if let Some(event) = trace.bus_events.selected {
+            if trace_bus_events::inspector(ui, &event, &view) {
+                trace.bus_events.selected = None;
+            }
+        } else {
+            let selected = trace.inspected_frame(snapshot).copied();
+            if ds::button(ui, ButtonKind::Secondary, "Pin frame", selected.is_some()).clicked() {
+                if let Some(event) = selected {
+                    state.pin = Some(FramePin::new(source, snapshot, &event));
+                }
+            }
+            let clear_selection =
+                inspector(ui, name, trace.selected.is_some(), selected.as_ref(), &view);
+            if clear_selection {
+                trace.selected = None;
+            }
+            if let Some(event) = trace.inspected_frame(snapshot).copied() {
+                let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
+                trace
+                    .bookmarks
+                    .borrow_mut()
+                    .action_button(ui, source, &event, rel);
+                inspector_diff::show(ui, &mut trace.diff_reference, &event, view.dbc);
+                if ds::button(ui, ButtonKind::Secondary, "Show exact frame in Plot", true).clicked()
+                {
+                    self.signals.focus_frame(&event);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        ds::status(ui, StatusKind::Neutral, &format!("Following {name}"));
+    }
+
     /// Paging actions have stable geometry, independent of changing status text.
     fn page_controls(
         ui: &mut egui::Ui,
@@ -1403,7 +1469,13 @@ impl Panels<'_> {
                 });
             });
             let mut groups = trace.controls.get(mode).groups.clone();
-            trace_filter_ui::show(ui, &mut trace.filter_ui, &mut groups, dbc);
+            trace_filter_ui::show(
+                ui,
+                &mut trace.filter_ui,
+                &mut groups,
+                dbc,
+                preset_ui.explorer_scope,
+            );
             if groups != trace.controls.get(mode).groups {
                 trace.controls.set_groups(groups);
                 ui.ctx().request_repaint();
@@ -2364,60 +2436,101 @@ fn inspector(
     selected: Option<&Observed<CanFrame>>,
     view: &ViewContext<'_>,
 ) -> bool {
+    use canexus_studio::design_system::{
+        components::{self as ds, ButtonKind, StatusKind},
+        TypographyRole,
+    };
+
     let Some(event) = selected else {
         if has_selection {
-            ui.label("The selected row is unavailable in this Trace snapshot.");
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "The selected row is unavailable in this Trace snapshot.",
+            );
         } else {
-            ui.label(format!(
-                "No frame selected. Select a sequence in {trace_name} to inspect it."
-            ));
+            ds::empty_state(
+                ui,
+                &format!("No frame selected. Select a sequence in {trace_name} to inspect it."),
+            );
         }
-        return has_selection && ui.button("Clear selection").clicked();
+        return has_selection
+            && ds::button(ui, ButtonKind::Quiet, "Clear selection", true).clicked();
     };
-    ui.heading(match view.base {
+    let id = match view.base {
         NumberBase::Hex => format!("0x{:X}", event.value.id().raw()),
         NumberBase::Dec => event.value.id().raw().to_string(),
-    });
+    };
+    ui.label(egui::RichText::new(id).font(TypographyRole::MonoMd.font()));
     if let Some(name) = view.message_name(event.channel, event.value.id()) {
         ui.label(format!("Message {name}"));
     }
+    ds::status(ui, StatusKind::Neutral, "Read only · observed frame");
     let (relative_ns, exact) = view.relative_ns(&event.timestamp);
-    ui.label(format!(
-        "Sequence {} · {}{} ms",
-        event.id.sequence,
-        if exact { "" } else { "~" },
-        relative_ns / 1_000_000
-    ));
-    ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
-    ui.label(format!(
-        "CAN {} · {:?} · {}",
-        u64::from(event.channel.get()) + 1,
-        event.direction,
-        format_name(event.value.flags().format)
-    ));
-    if let Some(note) = tx_timestamp_note(event) {
-        ui.label(note);
-    }
-    ui.label(if event.value.id().is_extended() {
-        "Extended identifier"
-    } else {
-        "Standard identifier"
+    ui.strong("Frame");
+    ds::property_grid(ui, "frame-properties", |ui| {
+        // Keep the observation and its time together in one native label,
+        // including for assistive technology following Trace selection.
+        ui.label("Observation");
+        ui.monospace(format!(
+            "Sequence {} · {}{} ms",
+            event.id.sequence,
+            if exact { "" } else { "~" },
+            relative_ns / 1_000_000
+        ));
+        ui.end_row();
+        ui.label("Channel");
+        ui.monospace(format!("CAN {}", u64::from(event.channel.get()) + 1));
+        ui.end_row();
+        ui.label("Direction");
+        ui.label(format!("{:?}", event.direction));
+        ui.end_row();
+        ui.label("Format");
+        ui.label(format_name(event.value.flags().format));
+        ui.end_row();
+        ui.label("Identifier");
+        ui.label(if event.value.id().is_extended() {
+            "Extended identifier"
+        } else {
+            "Standard identifier"
+        });
+        ui.end_row();
+        ui.label("Length");
+        ui.monospace(format!(
+            "DLC {} · {} payload bytes",
+            event.value.dlc(),
+            event.value.data_len()
+        ));
+        ui.end_row();
     });
-    ui.label(format!(
-        "DLC {} · {} payload bytes",
-        event.value.dlc(),
-        event.value.data_len()
-    ));
-    ui.label(format!(
-        "Remote: {} · Bit rate switch: {} · Error state: {}",
-        event.value.flags().remote,
-        event.value.flags().bit_rate_switch,
-        event.value.flags().error_state_indicator
-    ));
+    ui.strong("Payload");
     for line in event.value.data().chunks(8) {
         ui.monospace(view.data_cell(line));
     }
     trace_signals::inspector_section(ui, event, view.dbc);
+    ds::tree_branch(
+        ui,
+        "advanced-frame-properties",
+        "Advanced properties",
+        |ui| {
+            ds::property_grid(ui, "frame-flags", |ui| {
+                let flags = event.value.flags();
+                for (label, value) in [
+                    ("Remote", flags.remote),
+                    ("Bit rate switch", flags.bit_rate_switch),
+                    ("Error state", flags.error_state_indicator),
+                ] {
+                    ui.label(label);
+                    ui.label(if value { "Yes" } else { "No" });
+                    ui.end_row();
+                }
+            });
+            ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
+            if let Some(note) = tx_timestamp_note(event) {
+                ds::status(ui, StatusKind::Info, &note);
+            }
+        },
+    );
     false
 }
 
@@ -2431,6 +2544,8 @@ struct PendingPlotJump {
 
 struct App {
     layout: Layout<Panel>,
+    next_dock: craft_next_host::Host,
+    next_dock_smoke: Option<Instant>,
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
@@ -2443,6 +2558,7 @@ struct App {
     extra_traces: HashMap<Panel, extra_trace::ExtraTrace>,
     // Inspector follows the trace most recently selected from; hiding either pane retains its state.
     inspector_source: Panel,
+    inspector_states: HashMap<Panel, property_inspector::InspectorState>,
     pending_plot_jump: Option<PendingPlotJump>,
     diagnostics: diagnostics_panel::DiagnosticsPanel,
     canopen: canopen_panel::CanopenPanel,
@@ -2908,6 +3024,8 @@ impl App {
             } else {
                 layout
             },
+            next_dock: craft_next_host::Host::default(),
+            next_dock_smoke: None,
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
@@ -2927,6 +3045,7 @@ impl App {
             },
             extra_traces: HashMap::new(),
             inspector_source: Panel::Trace,
+            inspector_states: HashMap::new(),
             pending_plot_jump: None,
             diagnostics: diagnostics_panel::DiagnosticsPanel::default(),
             canopen: canopen_panel::CanopenPanel::default(),
@@ -3648,9 +3767,15 @@ impl App {
         views.comparison.restore(&mut self.comparison_trace, true);
         if !preserve_runtime {
             self.extra_traces.clear();
+            self.inspector_states.clear();
             self.inspector_source = Panel::Trace;
         }
         let pages = self.project_pages.as_ref();
+        self.inspector_states.retain(|panel, _| {
+            pages.map_or(*panel == Panel::Inspector, |pages| {
+                pages.contains_dynamic_panel(*panel)
+            })
+        });
         self.extra_traces.retain(|panel, trace| {
             let exists = pages.is_some_and(|pages| pages.contains_dynamic_panel(*panel));
             if exists
@@ -3803,6 +3928,13 @@ impl App {
             let index = match panel {
                 Panel::Trace => 0,
                 Panel::ComparisonTrace => 1,
+                Panel::Inspector => {
+                    return pages
+                        .bindings
+                        .iter()
+                        .find(|binding| binding.is_inspector())
+                        .map_or(panel, project_pages::Binding::panel);
+                }
                 Panel::Plot => {
                     return pages
                         .graphics_panels()
@@ -5224,6 +5356,9 @@ impl App {
             trace.reset();
         }
         self.pending_plot_jump = None;
+        for state in self.inspector_states.values_mut() {
+            state.pin = None;
+        }
         self.trace.selected = None;
         self.comparison_trace.selected = None;
         self.trace.diff_reference = None;
@@ -5247,12 +5382,29 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        craft_next_host::before_input(ctx);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let allow_close = self.project.open_project().is_none()
+            || self.workspace_allow_close
+            || (!self.project_workspace_dirty()
+                && !self.project.workspace_busy()
+                && !self.project.navigation_busy());
+        if craft_next_host::close_guard(ctx, allow_close) {
+            self.workspace_exit_pending = true;
+            ctx.request_repaint();
+        }
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         // eframe's default clear is translucent black, including in Light mode.
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.next_dock.begin_pass(ui.ctx(), frame);
         if self.project_first {
             self.shell_preferences.tick(ui.ctx());
         }
@@ -5439,8 +5591,22 @@ impl eframe::App for App {
         for (panel, trace) in &mut self.extra_traces {
             if (self.layout.contains(panel)
                 && (visible(*panel)
-                    || (*panel == self.inspector_source && visible(Panel::Inspector))))
-                || pages.is_some_and(|pages| pages.detached_trace_visible(*panel))
+                    || pages.is_some_and(|pages| {
+                        pages.bindings.iter().any(|binding| {
+                            binding.is_inspector()
+                                && visible(binding.panel())
+                                && self
+                                    .inspector_states
+                                    .get(&binding.panel())
+                                    .map_or(self.inspector_source, |state| {
+                                        state.source(self.inspector_source)
+                                    })
+                                    == *panel
+                        })
+                    })))
+                || pages.is_some_and(|pages| {
+                    pages.detached_trace_visible(*panel, &self.inspector_states)
+                })
                 || (pages.is_some_and(|pages| pages.contains_visible_panel(&self.layout, *panel))
                     && self
                         .pending_plot_jump
@@ -5633,7 +5799,6 @@ impl eframe::App for App {
             self.shell_preferences.tick(ui.ctx());
         }
         let page_command = menu_page_command.or(page_command);
-        let style = DockStyle::from_ui(ui);
         // Only a running, not yet stopping capture can transmit.
         let tx = self
             .capture
@@ -5712,13 +5877,6 @@ impl eframe::App for App {
                 monitor_update.recovered
             ));
         }
-        // Do not open saved native windows against a stale or missing monitor
-        // list while the first asynchronous topology probe is outstanding.
-        let docked_only = monitor_update.waiting.then(|| Layout {
-            root: self.layout.root.clone(),
-            floating: Vec::new(),
-        });
-        let rendered_layout = docked_only.as_ref().unwrap_or(&self.layout);
         let dock_id = self.project_pages.as_ref().map_or_else(
             || egui::Id::unique("analysis-workspace"),
             project_pages::ProjectPages::dock_id,
@@ -5754,6 +5912,7 @@ impl eframe::App for App {
                     primary: &mut self.trace,
                     comparison: &mut self.comparison_trace,
                     inspector_source: $inspector,
+                    inspector_states: &mut self.inspector_states,
                     column_presets: &mut self.column_presets,
                     preset_name: &mut self.preset_name,
                     preset_message: &mut self.preset_message,
@@ -5779,7 +5938,8 @@ impl eframe::App for App {
                 }
             };
         }
-        let actions = {
+
+        let next_layout = {
             let mut panels = make_panels!(
                 self.project_pages
                     .as_mut()
@@ -5792,18 +5952,28 @@ impl eframe::App for App {
             );
             if let Some(panel) = maximized_panel {
                 ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
-                Vec::new()
+                None
             } else {
-                // Project widgets stay inside their Page. Standalone docking
-                // retains Craft's platform default, including Wayland fallback.
-                let area = DockArea::new(dock_id).monitors(monitor_update.monitors.clone());
-                let area = if project_page.is_some() {
-                    area.native_windows(false)
-                } else {
-                    area
-                };
-                area.show_content(ui, rendered_layout, &style, &mut panels)
-                    .actions
+                match self.next_dock.show(
+                    ui,
+                    dock_id,
+                    &self.layout,
+                    &mut panels,
+                    &monitor_update.monitors,
+                    monitor_update.waiting,
+                ) {
+                    Ok(drawn) => {
+                        if let Some(error) = drawn.error {
+                            self.layout_message = Some(error);
+                        }
+                        drawn.replacement
+                    }
+                    Err(error) => {
+                        ui.label(&error);
+                        self.layout_message = Some(error);
+                        None
+                    }
+                }
             }
         };
         let mut detached_commands = Vec::new();
@@ -5835,7 +6005,8 @@ impl eframe::App for App {
                         builder = builder.with_position([position[0] as f32, position[1] as f32]);
                     }
                 }
-                let (command, chrome, actions, geometry) = context.show_viewport_immediate(
+                let mut next_detached_layout = None;
+                let (command, chrome, geometry) = context.show_viewport_immediate(
                     viewport,
                     builder,
                     |ui, class| {
@@ -5845,7 +6016,7 @@ impl eframe::App for App {
                             } else {
                                 return (
                                     Some(project_pages::PageAction::Window(project_pages::WindowCommand::Close(window_id))),
-                                    None, Vec::new(), None,
+                                    None, None,
                                 );
                             }
                         }
@@ -5890,16 +6061,25 @@ impl eframe::App for App {
                             &mut window.inspector_source,
                             &mut window.canopen
                         );
-                        let actions = if let Some(panel) = maximized {
+                        if let Some(panel) = maximized {
                             ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
-                            Vec::new()
                         } else {
-                            let style = DockStyle::from_ui(ui);
-                            DockArea::new(area)
-                                .native_windows(false)
-                                .show_content(ui, &window.layout, &style, &mut panels)
-                                .actions
-                        };
+                            match self.next_dock.show(
+                                ui, area, &window.layout, &mut panels, &monitor_update.monitors,
+                                monitor_update.waiting,
+                            ) {
+                                Ok(drawn) => {
+                                    next_detached_layout = drawn.replacement;
+                                    if let Some(error) = drawn.error {
+                                        self.layout_message = Some(error);
+                                    }
+                                }
+                                Err(error) => {
+                                    ui.label(&error);
+                                    self.layout_message = Some(error);
+                                }
+                            }
+                        }
                         let geometry = if class == egui::ViewportClass::EmbeddedWindow {
                             None
                         } else {
@@ -5914,7 +6094,7 @@ impl eframe::App for App {
                                 })
                             })
                         };
-                        (command, chrome, actions, geometry)
+                        (command, chrome, geometry)
                     },
                 );
                 if let Some((size, position)) = geometry {
@@ -5945,9 +6125,9 @@ impl eframe::App for App {
                         ));
                     }
                 }
-                detached_changed |= !actions.is_empty();
-                if let Err(error) = window.layout.apply_all(actions, panel_permissions) {
-                    self.error = Some(format!("{error:?}"));
+                if let Some(layout) = next_detached_layout {
+                    window.layout = layout;
+                    detached_changed = true;
                 }
                 if let Some(command) = command {
                     detached_commands.push(command);
@@ -5976,10 +6156,13 @@ impl eframe::App for App {
         // Register Send row edits made in this pass before the worker can
         // act on an old definition.
         self.send.publish_jobs(tx_after.as_ref());
-        let dock_changed = !actions.is_empty();
-        if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
-            self.error = Some(format!("{error:?}"));
-        } else if dock_changed || detached_changed {
+        let dock_changed = if let Some(layout) = next_layout {
+            self.layout = layout;
+            true
+        } else {
+            false
+        };
+        if dock_changed || detached_changed {
             if let Err(error) = self.sync_project_page() {
                 self.layout_message = Some(format!("Unable to validate project layout: {error}"));
             }
@@ -6066,6 +6249,19 @@ impl eframe::App for App {
                 self.smoke_stopped = true;
             }
             if self.smoke_stopped && self.capture.is_none() {
+                if let Some(started) = self.next_dock_smoke {
+                    if !self.next_dock.native_split_rendered() {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(15),
+                            "Native mixed-split workspace did not render"
+                        );
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        return;
+                    }
+                    println!(
+                        "Rendered three visible widget bodies in a native mixed-split workspace."
+                    );
+                }
                 assert!(snapshot
                     .rows
                     .iter()
@@ -6246,7 +6442,10 @@ fn main() -> eframe::Result {
         println!("{}", build_identity::json());
         return Ok(());
     }
+    let next_dock_smoke = args.iter().any(|arg| arg == "--craft-next-window-smoke");
+
     let smoke = args.iter().any(|arg| arg == "--smoke");
+    let smoke = smoke || next_dock_smoke;
     let preview_light = args.iter().any(|arg| arg == "--preview-light");
     // Explicit standalone fixtures keep the native rendering qualification
     // independent of project configuration. Normal launches are project-first.
@@ -6286,9 +6485,14 @@ fn main() -> eframe::Result {
                 });
             }
             let project_first = !smoke && preview_mode.is_none() && !demo_workspace;
-            let app = App::new_with_project_mode(smoke, preview_mode, project_first);
+            let mut app = App::new_with_project_mode(smoke, preview_mode, project_first);
             if project_first {
                 app.shell_preferences.apply_appearance(&creation.egui_ctx);
+            }
+            app.next_dock = craft_next_host::Host::install(&creation.egui_ctx)?;
+            if next_dock_smoke {
+                app.layout = craft_next_host::smoke_layout();
+                app.next_dock_smoke = Some(Instant::now());
             }
             Ok(Box::new(app))
         }),
@@ -7073,6 +7277,111 @@ mod tests {
         app.inspector_source = Panel::ComparisonTrace;
         app.refresh_project_trace_source();
         assert_eq!(app.inspector_source, Panel::ComparisonTrace);
+    }
+
+    #[test]
+    fn inspector_state_survives_move_but_not_duplicate_removal_or_project_replacement() {
+        use canexus_project::WorkspaceCommand;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (pages, layout, views) = project_pages::ProjectPages::open(
+            Some(project_pages::sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let original = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.is_inspector())
+            .unwrap()
+            .panel();
+        let source = views.extras[0].0;
+        let mut app = App::new(false, None);
+        app.project_pages = Some(pages);
+        app.install_workspace_page(layout, views, false);
+        let snapshot = captured_fixture();
+        let state = app.inspector_states.entry(original).or_default();
+        state.select_source(Some(source));
+        state.pin = Some(property_inspector::FramePin::new(
+            source,
+            &snapshot,
+            &snapshot.rows[0],
+        ));
+        app.apply_page_command(WorkspaceCommand::AddPage {
+            id: "target".into(),
+            name: "Target".into(),
+        });
+        app.apply_page_command(WorkspaceCommand::MoveWidget {
+            widget: "inspector-1".into(),
+            page: "target".into(),
+            tabs: "root".into(),
+        });
+        assert!(app.layout.contains(&original));
+        assert_eq!(app.inspector_states[&original].source(Panel::Trace), source);
+        assert!(app.inspector_states[&original].pin.is_some());
+        app.apply_page_command(WorkspaceCommand::DuplicateWidget {
+            widget: "inspector-1".into(),
+            new_id: "inspector-copy".into(),
+            title: "Copy".into(),
+            page: "target".into(),
+            tabs: "root".into(),
+        });
+        let copy = app
+            .project_pages
+            .as_ref()
+            .unwrap()
+            .bindings
+            .iter()
+            .find(|binding| binding.is_inspector() && binding.panel() != original)
+            .unwrap()
+            .panel();
+        assert!(!app.inspector_states.contains_key(&copy));
+        app.apply_page_command(WorkspaceCommand::RemoveWidget {
+            widget: "inspector-1".into(),
+        });
+        assert!(!app.inspector_states.contains_key(&original));
+        assert!(app.layout.contains(&copy));
+        app.inspector_states
+            .entry(copy)
+            .or_default()
+            .select_source(Some(source));
+        app.install_workspace_page(app.layout.clone(), app.current_workspace_views(), false);
+        assert!(app.inspector_states.is_empty());
+    }
+
+    #[test]
+    fn frame_property_grid_renders_in_both_themes_densities_and_scales() {
+        use canexus_studio::design_system::{configure_density, native_scope, Density};
+
+        let snapshot = captured_fixture();
+        let context = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&context, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    context.set_pixels_per_point(scale);
+                    run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                        native_scope(ui, |ui| {
+                            assert!(!inspector(
+                                ui,
+                                "Trace",
+                                true,
+                                Some(&snapshot.rows[0]),
+                                &ViewContext::default(),
+                            ));
+                            assert!(!inspector(
+                                ui,
+                                "Trace",
+                                false,
+                                None,
+                                &ViewContext::default(),
+                            ));
+                        });
+                    });
+                }
+            }
+        }
     }
 
     #[test]
