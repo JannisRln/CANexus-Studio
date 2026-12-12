@@ -2,6 +2,19 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Package H — implementation checkpoint (2026-12-12)
+
+Draft [#384](https://github.com/JannisRln/CANexus-Studio/pull/384), branch `feat/DEV-025-tx-widget-v2`, baseline `268b8015`: native V2 Send, Sequence and Trigger renderer increment; standalone IG renderer now consumes shared native scope, density, spacing and semantic components. #379 is integrated; #374 still owns overlapping workspace/project routes. No second scheduler or project store introduced. The desktop continues to route `builtin.send` to the single legacy SendPanel; standalone IG host binding, portable sequence/trigger references and multi-instance lifecycle are not qualified.
+
+| Surface | Implementation | Evidence / remaining gate |
+|---|---|---|
+| Send | Compact message summary, stable row identity, selected detail editor, explicit row stop, draft payload vs. job state, copy name/ID/payload | Selection regression added; native visual and runtime qualification pending |
+| Sequence | Existing editor and explicit actions use shared components; scheduled count distinguished from transmission | Existing execution/persistence semantics unchanged; portable widget references pending |
+| Trigger | Shared toolbar, activation/error status and command backlog | Existing bounded command channel retained; instance-scoped references pending |
+| Standalone IG | Shared V2 density, spacing, table header and semantic controls; explicit intents retained | Existing standalone test extended to Compact/Comfortable, Light/Dark, 1/1.5/2 scales and narrow/wide docks; not a native screenshot or OS theme test |
+
+Initial [workspace run](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987281479) failed formatting on Windows/Linux. [Workspace run on `50269410`](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987679066) failed Windows formatting; exact diffs applied. Fresh exact-head qualification required. No local Cargo, physical TX, native before/after screenshots or performance measurements performed. DEV-012/025 and all unmet acceptance gates remain open.
+
 ## Integrated module increment (2026-12-11)
 
 All four scoped PRs merged into main on owner direction following successful checks on the exact refreshed heads. The prior checkpoints below are historical.

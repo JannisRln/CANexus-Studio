@@ -9,11 +9,21 @@ use interactive_generator_ui::{Channel, Draft, GeneratorUi, Message, Status, Vie
 
 #[test]
 fn narrow_and_wide_docks_render_without_implicit_transmission() {
+    for density in [
+        design_system::Density::Compact,
+        design_system::Density::Comfortable,
+    ] {
+        assert_inert_rendering(density);
+    }
+}
+
+fn assert_inert_rendering(density: design_system::Density) {
     for width in [340.0, 1440.0] {
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             for scale in [1.0, 1.5, 2.0] {
                 let context = egui::Context::default();
                 design_system::configure_theme(&context);
+                design_system::configure_density(&context, density);
                 context.set_theme(theme);
                 context.set_pixels_per_point(scale);
                 let mut first = GeneratorUi::default();

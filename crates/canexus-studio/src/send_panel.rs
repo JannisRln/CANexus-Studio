@@ -576,8 +576,16 @@ impl SendPanel {
             .show(ui, |ui| {
                 components::table(ui, "messages", true, |ui| {
                     for header in [
-                        "Name", "Stop", "Enabled", "Channel", "ID", "Format", "Cycle", "DLC",
-                        "Draft payload", "Job status",
+                        "Name",
+                        "Stop",
+                        "Enabled",
+                        "Channel",
+                        "ID",
+                        "Format",
+                        "Cycle",
+                        "DLC",
+                        "Draft payload",
+                        "Job status",
                     ] {
                         components::table_header(ui, header);
                     }

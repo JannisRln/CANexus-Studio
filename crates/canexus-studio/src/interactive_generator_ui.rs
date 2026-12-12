@@ -748,18 +748,28 @@ impl GeneratorUi {
                 ui.set_min_width(COLUMN_WIDTH + 14.0 * cell_gap());
                 ui.spacing_mut().item_spacing.x = cell_gap();
                 ui.horizontal(|ui| {
-                    cell(ui, "select", SELECT, |ui| components::table_header(ui, "Sel"));
+                    cell(ui, "select", SELECT, |ui| {
+                        components::table_header(ui, "Sel")
+                    });
                     cell(ui, "expand", EXPAND, |ui| components::table_header(ui, "+"));
                     self.header(ui, Sort::Name, "Name", NAME);
-                    cell(ui, "actions", COMMAND, |ui| components::table_header(ui, "TX actions"));
-                    cell(ui, "status", STATUS, |ui| components::table_header(ui, "Status / TX"));
+                    cell(ui, "actions", COMMAND, |ui| {
+                        components::table_header(ui, "TX actions")
+                    });
+                    cell(ui, "status", STATUS, |ui| {
+                        components::table_header(ui, "Status / TX")
+                    });
                     self.header(ui, Sort::Group, "Group", GROUP);
                     cell(ui, "use", USE, |ui| components::table_header(ui, "Use"));
                     self.header(ui, Sort::Channel, "Channel", CHANNEL);
                     self.header(ui, Sort::Id, "CAN ID", CAN_ID);
-                    cell(ui, "flags", FLAGS, |ui| components::table_header(ui, "Frame / flags"));
+                    cell(ui, "flags", FLAGS, |ui| {
+                        components::table_header(ui, "Frame / flags")
+                    });
                     cell(ui, "dlc", DLC, |ui| components::table_header(ui, "DLC"));
-                    cell(ui, "payload", PAYLOAD, |ui| components::table_header(ui, "Payload (hex)"));
+                    cell(ui, "payload", PAYLOAD, |ui| {
+                        components::table_header(ui, "Payload (hex)")
+                    });
                     self.header(ui, Sort::Cycle, "Cycle ms", CYCLE);
                     cell(ui, "mode", MODE, |ui| components::table_header(ui, "Mode"));
                 });

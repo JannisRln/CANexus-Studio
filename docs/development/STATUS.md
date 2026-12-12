@@ -3,6 +3,7 @@
 ## DEV-012/025 — Package H TX widget migration (2026-12-12)
 
 - In progress; owner/session: Package H implementation agent, branch `feat/DEV-025-tx-widget-v2`, base `268b8015a06758eaa706afeea3e1212664a76c9b`. Owns the reachable Send, Sequence and Trigger renderers; no shared scheduler, project store or workspace routing changes in this increment. #374 owns overlapping main/project routing; #379 is integrated. Independent IG renderer is not connected to the desktop host. Native qualification and REQ-TX-021–028 integration remain open.
+- Draft [#384](https://github.com/JannisRln/CANexus-Studio/pull/384): shared V2 Send/Sequence/Trigger components, stable legacy row selection, direct stop, draft/job distinction, read-only clipboard context actions, trigger backlog and standalone IG design-system migration. Extended renderer regression over both density modes. Workspace CI on `14abcf7a` failed formatting on Windows/Linux; corrected in `83081828`. Windows formatting on `50269410` failed again; applied exact formatter diff in the next revision. No successful Rust build/test or native acceptance is claimed. See the [migration register](DEV-025-widget-v2-migration.md) and [integration contract](DEV-012-interactive-generator-integration.md).
 
 
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
