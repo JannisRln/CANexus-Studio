@@ -166,3 +166,7 @@ existing `WorkspaceEdit::save_project` contract and native Craft host.
   coverage only. Native validation explicitly opted in per CI.md. No local
   Rust toolchain or checkout (DNS failure reconfirmed); fresh exact-head
   workspace, script and native desktop evidence required. No status promoted.
+
+## CI repair checkpoint
+
+Exact head `72abcfe4` passed both project-state jobs and the script-engine workflow ([49029357926](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029357926)). Both workspace Rust jobs stopped at two formatting differences ([49029358600](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029358600)); fixed exactly in `353bd353`. Native desktop ([49029357867](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029357867)) passed Linux; Windows was cancelled. No full Rust or native qualification claim. Main `377048b5` contains a disjoint DEV-025 documentation update; reconcile without overwriting it. Fresh exact-head checks remain required.
