@@ -7,7 +7,10 @@ use std::{any::Any, sync::Arc};
 
 use eframe::egui;
 
-use super::{chrome_metrics, current_density, theme_for, Radius, Spacing, TypographyRole};
+use super::{
+    chrome_metrics, control_outline_for, current_density, theme_for, Radius, Spacing,
+    TypographyRole,
+};
 
 /// Standard action prominence; destructive actions still require host policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,42 +24,45 @@ pub enum ButtonKind {
 /// Renders a native button with shared state styling and keyboard semantics.
 pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -> egui::Response {
     ui.scope(|ui| {
-        let t = theme_for(ui.visuals());
-        let v = ui.visuals_mut();
-        match kind {
-            ButtonKind::Primary | ButtonKind::Destructive => {
-                let (fill, text, active_fill, active_text) = match kind {
-                    ButtonKind::Primary => (
-                        t.primary_container,
-                        t.on_primary_container,
-                        t.primary,
-                        t.on_primary,
-                    ),
-                    _ => (t.error_container, t.on_error_container, t.error, t.on_error),
-                };
-                v.override_text_color = None;
-                v.widgets.inactive.bg_fill = fill;
-                v.widgets.inactive.weak_bg_fill = fill;
-                v.widgets.inactive.fg_stroke.color = text;
-                v.widgets.inactive.bg_stroke.color = t.primary;
-                v.widgets.hovered.bg_fill = active_fill;
-                v.widgets.hovered.weak_bg_fill = active_fill;
-                v.widgets.hovered.fg_stroke.color = active_text;
-                v.widgets.hovered.bg_stroke.color = active_text;
-                v.widgets.active.bg_fill = active_fill;
-                v.widgets.active.weak_bg_fill = active_fill;
-                v.widgets.active.fg_stroke.color = active_text;
-                v.widgets.active.bg_stroke.color = active_text;
-            }
-            ButtonKind::Quiet => {
-                v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-            }
-            ButtonKind::Secondary => {}
-        }
+        style_button(ui.visuals_mut(), kind);
         ui.add_enabled(enabled, egui::Button::new(label))
     })
     .inner
+}
+
+fn style_button(v: &mut egui::Visuals, kind: ButtonKind) {
+    let t = theme_for(v);
+    match kind {
+        ButtonKind::Primary | ButtonKind::Destructive => {
+            let (fill, text, active_fill, active_text) = match kind {
+                ButtonKind::Primary => (
+                    t.primary_container,
+                    t.on_primary_container,
+                    t.primary,
+                    t.on_primary,
+                ),
+                _ => (t.error_container, t.on_error_container, t.error, t.on_error),
+            };
+            v.override_text_color = None;
+            v.widgets.inactive.bg_fill = fill;
+            v.widgets.inactive.weak_bg_fill = fill;
+            v.widgets.inactive.fg_stroke.color = text;
+            v.widgets.inactive.bg_stroke.color = active_fill;
+            v.widgets.hovered.bg_fill = active_fill;
+            v.widgets.hovered.weak_bg_fill = active_fill;
+            v.widgets.hovered.fg_stroke.color = active_text;
+            v.widgets.hovered.bg_stroke.color = active_text;
+            v.widgets.active.bg_fill = active_fill;
+            v.widgets.active.weak_bg_fill = active_fill;
+            v.widgets.active.fg_stroke.color = active_text;
+            v.widgets.active.bg_stroke.color = active_text;
+        }
+        ButtonKind::Quiet => {
+            v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+            v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        }
+        ButtonKind::Secondary => {}
+    }
 }
 
 /// Native selectable action; the caller owns the selected value.
@@ -83,6 +89,7 @@ pub fn text_field(
             let v = ui.visuals_mut();
             v.widgets.inactive.bg_stroke.color = error;
             v.widgets.hovered.bg_stroke.color = error;
+            v.widgets.active.bg_stroke.color = error;
         }
         ui.add(edit).labelled_by(label.id)
     })
@@ -391,7 +398,7 @@ pub fn drop_zone<P: Any + Send + Sync, R>(
     let t = theme_for(ui.visuals());
     let frame = egui::Frame::new()
         .fill(t.surface)
-        .stroke(egui::Stroke::new(1.0, t.outline))
+        .stroke(egui::Stroke::new(1.0, control_outline_for(ui.visuals())))
         .corner_radius(Radius::Default.corner())
         .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8));
     ui.dnd_drop_zone(frame, contents)
@@ -401,6 +408,37 @@ pub fn drop_zone<P: Any + Send + Sync, R>(
 mod tests {
     use super::*;
     use crate::design_system::{configure_density, configure_theme, Density};
+
+    #[test]
+    fn prominent_buttons_keep_semantic_edges_and_focus_width() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let style = ctx.style_of(theme);
+            let tokens = theme_for(&style.visuals);
+            for (kind, edge, fill, text) in [
+                (
+                    ButtonKind::Primary,
+                    tokens.primary,
+                    tokens.primary_container,
+                    tokens.on_primary_container,
+                ),
+                (
+                    ButtonKind::Destructive,
+                    tokens.error,
+                    tokens.error_container,
+                    tokens.on_error_container,
+                ),
+            ] {
+                let mut v = style.visuals.clone();
+                style_button(&mut v, kind);
+                assert_eq!(v.widgets.inactive.bg_stroke.color, edge);
+                assert_eq!(v.widgets.inactive.bg_fill, fill);
+                assert_eq!(v.widgets.inactive.fg_stroke.color, text);
+                assert!(v.widgets.active.bg_stroke.width > v.widgets.hovered.bg_stroke.width);
+            }
+        }
+    }
 
     #[test]
     fn shared_components_render_in_each_theme_and_density() {

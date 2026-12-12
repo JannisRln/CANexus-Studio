@@ -17,12 +17,21 @@ use std::{
 };
 
 use canexus_project::{
-    ChannelState, DeviceSelector, LoadedProject, LocalChannelMap, MapError, ProjectKey,
-    ResolvedChannel,
+    ChannelDefinition, ChannelState, DeviceSelector, LoadedProject, LocalChannelMap, MapError,
+    ProjectKey, ResolvedChannel,
 };
 use eframe::egui;
 
-use crate::hardware_source::ChannelRow;
+use crate::{
+    design_system::{
+        self,
+        components::{self, ButtonKind, StatusKind},
+        Radius, Spacing, TypographyRole,
+    },
+    hardware_source::{
+        project_channels, resolve_vector_mapping, vector_channel_timing, ChannelRequest, ChannelRow,
+    },
+};
 
 /// Backends offered in the combo box (identifiers accepted by `channel_map`).
 pub(crate) const KNOWN_BACKENDS: [&str; 4] = ["virtual", "socketcan", "pcan", "vector"];
@@ -131,6 +140,52 @@ pub(crate) fn display_rows(rows: &[ResolvedChannel]) -> Vec<DisplayRow> {
         .collect()
 }
 
+/// Evidence about the saved Vector capture plan, not about an active session.
+#[derive(Debug)]
+enum VectorPlanEvidence {
+    NoChannels,
+    OtherBackend,
+    Validated(Vec<ChannelRequest>),
+    Invalid(String),
+}
+
+/// Uses the capture path's own validator without opening or reserving hardware.
+fn vector_plan_evidence(
+    project: &LoadedProject,
+    rows: &[DisplayRow],
+    devices: &[ChannelRow],
+) -> VectorPlanEvidence {
+    if project.definition.channels.is_empty() {
+        return VectorPlanEvidence::NoChannels;
+    }
+    if rows.iter().any(|row| {
+        row.declared
+            && row.label == StateLabel::Mapped
+            && row
+                .selector
+                .as_ref()
+                .is_some_and(|selector| selector.backend() != "vector")
+    }) {
+        return VectorPlanEvidence::OtherBackend;
+    }
+    match project_channels(project, rows, devices) {
+        Ok(plan) => VectorPlanEvidence::Validated(plan),
+        Err(error) => VectorPlanEvidence::Invalid(error),
+    }
+}
+
+/// Checks an individual saved endpoint even if a different channel blocks the full plan.
+fn vector_mapping_evidence<'a>(
+    name: &str,
+    definition: &ChannelDefinition,
+    selector: &DeviceSelector,
+    devices: &'a [ChannelRow],
+) -> Result<&'a ChannelRow, String> {
+    let endpoint = resolve_vector_mapping(name, selector, devices)?;
+    vector_channel_timing(name, definition, endpoint)?;
+    Ok(endpoint)
+}
+
 /// User-facing text for a store error. Failed loads and saves never modify the
 /// file, which the text says explicitly where it matters.
 pub(crate) fn error_text(error: &MapError, path: &Path) -> String {
@@ -219,6 +274,16 @@ impl Draft {
                 ..Self::default()
             },
         }
+    }
+
+    /// Whether this draft differs from its last saved local selector.
+    fn is_dirty(&self, saved: Option<&DeviceSelector>) -> bool {
+        *self != Self::from_selector(saved)
+    }
+
+    /// Resets only the editable text; no store operation is submitted.
+    fn discard(&mut self, saved: Option<&DeviceSelector>) {
+        *self = Self::from_selector(saved);
     }
 
     /// Populates only the editable draft from a concrete discovered endpoint.
@@ -461,6 +526,10 @@ impl ChannelMapUi {
         project: &LoadedProject,
         devices: &[ChannelRow],
     ) {
+        design_system::native_scope(ui, |ui| self.mapping_ui(ui, project, devices));
+    }
+
+    fn mapping_ui(&mut self, ui: &mut egui::Ui, project: &LoadedProject, devices: &[ChannelRow]) {
         ui.strong("Local channel mappings");
         ui.label(SAFETY_HINT);
         match &self.store_path {
@@ -481,13 +550,15 @@ impl ChannelMapUi {
             });
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Error: {error}"));
+            components::status(ui, StatusKind::Error, &format!("Error: {error}"));
         }
         if self.rows.is_empty() && !self.is_busy() && self.error.is_none() {
             ui.label("The project declares no logical channels.");
         }
         let busy = self.is_busy();
+        self.mapping_summary(ui, project, devices);
         let editable = self.loaded && !busy;
+        let resolved = editable && self.error.is_none();
         let mut save = None;
         let mut remove = None;
         for row in &self.rows {
@@ -498,62 +569,113 @@ impl ChannelMapUi {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(&row.name);
-                    let color = match row.label {
-                        StateLabel::Mapped => crate::design_system::success_color(ui.visuals()),
-                        StateLabel::Unmapped | StateLabel::Stale => ui.visuals().warn_fg_color,
-                        StateLabel::Ambiguous => ui.visuals().error_fg_color,
+                    let kind = match row.label {
+                        StateLabel::Mapped => StatusKind::Neutral,
+                        StateLabel::Unmapped | StateLabel::Stale => StatusKind::Warning,
+                        StateLabel::Ambiguous => StatusKind::Error,
                     };
-                    ui.colored_label(color, row.label.text());
+                    components::status(ui, kind, row.label.text());
                 });
                 ui.label(&row.detail);
                 if row.declared {
-                    let requires_fd =
-                        project
-                            .definition
-                            .channels
-                            .get(&row.name)
-                            .is_some_and(|definition| {
-                                definition.kind == canexus_project::ChannelKind::CanFd
-                            });
+                    let definition = project.definition.channels.get(&row.name);
+                    let requires_fd = definition.is_some_and(|definition| {
+                        definition.kind == canexus_project::ChannelKind::CanFd
+                    });
+                    match (resolved, definition, topology_selector(Some(row))) {
+                        (true, Some(definition), Some(selector))
+                            if selector.backend() == "vector" =>
+                        {
+                            match vector_mapping_evidence(&row.name, definition, selector, devices)
+                            {
+                                Ok(endpoint) => {
+                                    components::status(
+                                        ui,
+                                        StatusKind::Info,
+                                        &format!("Matches last discovery: {}", endpoint.label()),
+                                    );
+                                }
+                                Err(error) => {
+                                    components::status(ui, StatusKind::Warning, &error);
+                                }
+                            }
+                        }
+                        (true, Some(_), Some(_)) => {
+                            components::status(
+                                ui,
+                                StatusKind::Neutral,
+                                "Backend capability not evaluated by Vector discovery",
+                            );
+                        }
+                        _ => {}
+                    }
                     ui.add_enabled_ui(editable, |ui| {
                         ui.add_enabled_ui(!devices.is_empty(), |ui| {
                             vector_picker(ui, &row.name, draft, devices, requires_fd);
                         });
                         ui.horizontal_wrapped(|ui| {
                             backend_combo(ui, &row.name, &mut draft.backend);
-                            let device_label = ui.label("Device id");
-                            ui.add(
+                            components::text_field(
+                                ui,
+                                "Device id",
                                 egui::TextEdit::singleline(&mut draft.device)
                                     .desired_width(110.0)
                                     .hint_text("device id"),
-                            )
-                            .labelled_by(device_label.id);
-                            let channel_label = ui.label("Channel (optional)");
-                            ui.add(
+                                false,
+                            );
+                            components::text_field(
+                                ui,
+                                "Channel (optional)",
                                 egui::TextEdit::singleline(&mut draft.channel)
                                     .desired_width(80.0)
                                     .hint_text("channel"),
-                            )
-                            .labelled_by(channel_label.id);
+                                false,
+                            );
                         });
                     });
                 }
+                let dirty = row.declared && draft.is_dirty(row.selector.as_ref());
+                let validation = dirty.then(|| draft.selector());
+                if dirty {
+                    components::status(ui, StatusKind::Info, "Unsaved local mapping");
+                }
+                if let Some(Err(error)) = &validation {
+                    components::status(ui, StatusKind::Error, &error.to_string());
+                }
+                let valid = validation.as_ref().is_some_and(Result::is_ok);
                 ui.horizontal_wrapped(|ui| {
                     if row.declared
-                        && ui
-                            .add_enabled(editable, egui::Button::new("Save mapping"))
-                            .on_hover_text(format!("Save the mapping of {}", row.name))
-                            .clicked()
+                        && components::button(
+                            ui,
+                            ButtonKind::Primary,
+                            "Save mapping",
+                            editable && valid,
+                        )
+                        .on_hover_text(format!("Save the mapping of {}", row.name))
+                        .clicked()
                     {
                         save = Some(row.name.clone());
                     }
-                    if ui
-                        .add_enabled(
-                            editable && row.selector.is_some(),
-                            egui::Button::new("Remove mapping"),
+                    if row.declared
+                        && components::button(
+                            ui,
+                            ButtonKind::Secondary,
+                            "Discard mapping draft",
+                            editable && dirty,
                         )
-                        .on_hover_text(format!("Remove the mapping of {}", row.name))
+                        .on_hover_text("Restore the saved selector without writing to disk")
                         .clicked()
+                    {
+                        draft.discard(row.selector.as_ref());
+                    }
+                    if components::button(
+                        ui,
+                        ButtonKind::Secondary,
+                        "Remove mapping",
+                        editable && row.selector.is_some(),
+                    )
+                    .on_hover_text(format!("Remove the mapping of {}", row.name))
+                    .clicked()
                     {
                         remove = Some(row.name.clone());
                     }
@@ -567,6 +689,297 @@ impl ChannelMapUi {
             self.remove_mapping(&name);
         }
     }
+
+    /// Summarizes saved assignments and the last discovery snapshot only.
+    fn mapping_summary(&self, ui: &mut egui::Ui, project: &LoadedProject, devices: &[ChannelRow]) {
+        let resolved = self.loaded && !self.is_busy() && self.error.is_none();
+        if resolved {
+            ui.horizontal_wrapped(|ui| {
+                for (label, kind, name) in [
+                    (StateLabel::Mapped, StatusKind::Neutral, "mapped"),
+                    (StateLabel::Unmapped, StatusKind::Warning, "unmapped"),
+                    (StateLabel::Ambiguous, StatusKind::Error, "ambiguous"),
+                    (StateLabel::Stale, StatusKind::Warning, "stale"),
+                ] {
+                    let count = self.rows.iter().filter(|row| row.label == label).count();
+                    let kind = if count == 0 {
+                        StatusKind::Neutral
+                    } else {
+                        kind
+                    };
+                    components::status(ui, kind, &format!("{count} {name}"));
+                }
+            });
+        }
+        ui.label(format!(
+            "Last supplied Vector discovery: {} channel(s)",
+            devices.len()
+        ));
+        ui.strong("Vector capture plan (saved configuration)");
+        if resolved {
+            match vector_plan_evidence(project, &self.rows, devices) {
+                VectorPlanEvidence::NoChannels => {
+                    components::status(ui, StatusKind::Neutral, "No logical channels");
+                }
+                VectorPlanEvidence::OtherBackend => {
+                    components::status(
+                        ui,
+                        StatusKind::Neutral,
+                        "Not evaluated: non-Vector mapping",
+                    );
+                }
+                VectorPlanEvidence::Validated(plan) => {
+                    components::status(
+                        ui,
+                        StatusKind::Success,
+                        &format!("Validated {} channel(s) against last discovery", plan.len()),
+                    );
+                    egui::CollapsingHeader::new("Validated Vector bit timing")
+                        .id_salt("vector-plan-timing")
+                        .show(ui, |ui| {
+                            ui.label("Computed capture-plan values, not hardware readback.");
+                            for (name, channel) in project.definition.channels.keys().zip(&plan) {
+                                show_vector_timing(ui, name, channel);
+                            }
+                        });
+                }
+                VectorPlanEvidence::Invalid(error) => {
+                    components::status(ui, StatusKind::Warning, &error);
+                }
+            }
+        } else {
+            components::status(ui, StatusKind::Neutral, "Assignment resolution unavailable");
+        }
+        ui.label(
+            "A valid plan does not establish hardware availability, reservation or TX readiness.",
+        );
+        egui::CollapsingHeader::new("Discovered Vector channels")
+            .id_salt("vector-discovery-snapshot")
+            .show(ui, |ui| {
+                ui.label("Last supplied snapshot; not current reservation or connection state.");
+                for device in devices.iter().take(64) {
+                    ui.label(device.label());
+                }
+                if devices.len() > 64 {
+                    ui.label(format!("{} additional channels", devices.len() - 64));
+                }
+            });
+        egui::CollapsingHeader::new("Saved assignment topology")
+            .id_salt("saved-assignment-topology")
+            .show(ui, |ui| {
+                let rows = if resolved { self.rows.as_slice() } else { &[] };
+                saved_topology(ui, project, rows, self.generation);
+            });
+    }
+}
+
+/// Displays the actual timing generated by the existing Vector capture planner.
+fn show_vector_timing(ui: &mut egui::Ui, name: &str, channel: &ChannelRequest) {
+    let timing = &channel.timing;
+    ui.push_id(name, |ui| {
+        ui.strong(name);
+        ui.label(channel.device_label());
+        ui.monospace(format!("Nominal: {} bit/s", timing.nominal_bitrate));
+        if timing.data_bitrate == 0 {
+            ui.label("Classic CAN: driver selects sample point and segments");
+        } else {
+            ui.monospace(format!(
+                "Data: {} bit/s · clock: {} Hz",
+                timing.data_bitrate, timing.clock_hz
+            ));
+            ui.monospace(format!(
+                "Nominal: BRP {} · TSEG1 {} · TSEG2 {} · SJW {}",
+                timing.nominal_brp, timing.nominal_tseg1, timing.nominal_tseg2, timing.nominal_sjw
+            ));
+            ui.monospace(format!(
+                "Data: BRP {} · TSEG1 {} · TSEG2 {} · SJW {}",
+                timing.data_brp, timing.data_tseg1, timing.data_tseg2, timing.data_sjw
+            ));
+        }
+    });
+}
+
+/// A configured association exists only for an unambiguous declared mapping.
+fn topology_selector(row: Option<&DisplayRow>) -> Option<&DeviceSelector> {
+    row.filter(|row| row.declared && row.label == StateLabel::Mapped)
+        .and_then(|row| row.selector.as_ref())
+}
+
+/// Native, read-only view of saved configuration associations. Its zoom and
+/// scroll state belong to the widget UI, not the shared project or mapping store.
+fn saved_topology(
+    ui: &mut egui::Ui,
+    project: &LoadedProject,
+    rows: &[DisplayRow],
+    generation: u64,
+) {
+    ui.label("Configured associations only; not live data flow.");
+    let id = ui.scope_id().with(("saved-topology-zoom", generation));
+    let mut zoom = ui.data_mut(|data| data.get_temp::<f32>(id));
+    let mut fit = false;
+    ui.horizontal_wrapped(|ui| {
+        if components::button(ui, ButtonKind::Secondary, "Zoom out", true).clicked() {
+            zoom = Some((zoom.unwrap_or(1.0) / 1.25).max(0.75));
+        }
+        if components::button(ui, ButtonKind::Secondary, "Zoom in", true).clicked() {
+            zoom = Some((zoom.unwrap_or(1.0) * 1.25).min(2.0));
+        }
+        if components::button(ui, ButtonKind::Secondary, "Fit", true).clicked() {
+            zoom = None;
+            fit = true;
+        }
+        match zoom {
+            Some(value) => ui.label(format!("{:.0}%", value * 100.0)),
+            None => ui.label("Fit width"),
+        };
+    });
+    ui.data_mut(|data| match zoom {
+        Some(value) => {
+            data.insert_temp(id, value);
+        }
+        None => {
+            data.remove::<f32>(id);
+        }
+    });
+    let metrics = design_system::current_density(ui.ctx()).metrics();
+    let spacing = Spacing::GutterMd.points();
+    let base_width = metrics.control * 9.0;
+    let available = ui.available_width();
+    let connector_width = metrics.control * 4.0;
+    let stacked = zoom.is_none() && available < base_width * 2.0 + connector_width + spacing * 6.0;
+    let scale = zoom.unwrap_or(1.0);
+    let node_width = if stacked {
+        (available - spacing * 4.0).max(metrics.control)
+    } else {
+        base_width * scale
+    };
+    let mut scroll = egui::ScrollArea::both()
+        .id_salt(("saved-topology-scroll", generation))
+        .max_height(metrics.table_row * 14.0);
+    if fit {
+        scroll = scroll.scroll_offset(egui::Vec2::ZERO);
+    }
+    scroll.show(ui, |ui| {
+        if project.definition.channels.is_empty() {
+            ui.label("No logical channels");
+        }
+        for (name, definition) in &project.definition.channels {
+            let row = rows.iter().find(|row| row.name == *name);
+            let selector = topology_selector(row);
+            let (title, detail, status) = match selector {
+                Some(selector) => (
+                    if selector.backend() == "virtual" {
+                        "Saved virtual mapping"
+                    } else {
+                        "Saved endpoint"
+                    },
+                    selector_text(selector),
+                    StatusKind::Neutral,
+                ),
+                None => match row {
+                    Some(row) => (
+                        row.label.text(),
+                        row.detail.clone(),
+                        if row.label == StateLabel::Ambiguous {
+                            StatusKind::Error
+                        } else {
+                            StatusKind::Warning
+                        },
+                    ),
+                    None => ("Assignment unavailable", String::new(), StatusKind::Warning),
+                },
+            };
+            let mut channel = format!("{} · {} bit/s", definition.kind.key(), definition.bitrate);
+            if let Some(data) = definition.data_bitrate {
+                channel.push_str(&format!(" · data {data} bit/s"));
+            }
+            ui.push_id(name, |ui| {
+                let contents = |ui: &mut egui::Ui| {
+                    topology_node(ui, node_width, scale, title, &detail, status);
+                    topology_connection(ui, selector.is_some(), stacked, connector_width);
+                    topology_node(ui, node_width, scale, name, &channel, StatusKind::Neutral);
+                };
+                if stacked {
+                    ui.vertical(contents);
+                } else {
+                    ui.horizontal(contents);
+                }
+                ui.add_space(spacing);
+            });
+        }
+    });
+}
+
+/// Renders only a resolved configuration association, not a live flow arrow.
+/// The accompanying native label carries the same meaning for keyboard and AT.
+fn topology_connection(ui: &mut egui::Ui, resolved: bool, stacked: bool, width: f32) {
+    if !resolved {
+        components::status(ui, StatusKind::Warning, "No resolved assignment");
+        return;
+    }
+    let theme = design_system::theme_for(ui.visuals());
+    let stroke = egui::Stroke::new(design_system::chrome_metrics().separator, theme.outline);
+    let extent = Spacing::GutterLg.points();
+    let line = |ui: &mut egui::Ui| {
+        let size = if stacked {
+            egui::vec2(extent, extent)
+        } else {
+            egui::vec2(width, extent)
+        };
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let points = if stacked {
+            [rect.center_top(), rect.center_bottom()]
+        } else {
+            [rect.left_center(), rect.right_center()]
+        };
+        ui.painter().line_segment(points, stroke);
+    };
+    if stacked {
+        ui.horizontal(|ui| {
+            line(ui);
+            ui.label("Assigned to");
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.label("Assigned to");
+            line(ui);
+        });
+    }
+}
+
+fn topology_node(
+    ui: &mut egui::Ui,
+    width: f32,
+    scale: f32,
+    title: &str,
+    detail: &str,
+    status: StatusKind,
+) {
+    let theme = design_system::theme_for(ui.visuals());
+    let mut title_font = TypographyRole::TitleSm.font();
+    title_font.size *= scale;
+    let mut body_font = TypographyRole::BodySm.font();
+    body_font.size *= scale;
+    let foreground = status.foreground(ui.visuals());
+    egui::Frame::new()
+        .fill(theme.surface_container_low)
+        .stroke(egui::Stroke::new(
+            design_system::chrome_metrics().separator,
+            theme.outline_variant,
+        ))
+        .corner_radius(Radius::Default.corner())
+        .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.label(
+                egui::RichText::new(title)
+                    .font(title_font)
+                    .color(foreground),
+            );
+            if !detail.is_empty() {
+                ui.label(egui::RichText::new(detail).font(body_font));
+            }
+        });
 }
 
 /// Checks the same identity and capability conditions used by capture.
@@ -685,6 +1098,197 @@ mod tests {
     }
 
     #[test]
+    fn saved_vector_plan_uses_capture_validation_and_never_treats_virtual_as_vector() {
+        let project = canexus_project::load_str(
+            &std::env::temp_dir().join("canexus.toml"),
+            r#"schema_version = 1
+[project]
+name = "Bench"
+[channels.Drive]
+type = "can"
+bitrate = 250000
+[channels.Power]
+type = "canfd"
+bitrate = 500000
+data_bitrate = 2000000
+"#,
+        )
+        .unwrap();
+        let mapped = |name: &str, backend: &str, device: &str, controller: &str| DisplayRow {
+            name: name.into(),
+            label: StateLabel::Mapped,
+            detail: String::new(),
+            selector: Some(DeviceSelector::new(backend, device, Some(controller)).unwrap()),
+            declared: true,
+        };
+        let row = |channel, capabilities| ChannelRow {
+            device: canexus_hardware::Device {
+                device_id: 4711,
+                channel,
+                controller: channel,
+                capabilities,
+            },
+        };
+        let mappings = [
+            mapped("Drive", "vector", "4711", "controller:0"),
+            mapped("Power", "vector", "4711", "controller:1"),
+        ];
+        let discovered = [row(0, 0), row(1, 1)];
+        let VectorPlanEvidence::Validated(plan) =
+            vector_plan_evidence(&project, &mappings, &discovered)
+        else {
+            panic!("expected a validated Vector plan");
+        };
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].timing.nominal_bitrate, 250_000);
+        assert_eq!(plan[0].timing.data_bitrate, 0);
+        assert_eq!(plan[1].timing.nominal_bitrate, 500_000);
+        assert_eq!(plan[1].timing.data_bitrate, 2_000_000);
+        assert_eq!(plan[1].timing.clock_hz, 80_000_000);
+        assert!(plan[1].timing.nominal_tseg1 > 0);
+        assert!(plan[1].timing.data_tseg1 > 0);
+        assert!(plan.iter().all(|channel| !channel.transmit()));
+        for devices in [
+            vec![],
+            vec![row(0, 0), row(1, 0)],
+            vec![row(0, 0), row(1, 1), row(1, 1)],
+        ] {
+            assert!(matches!(
+                vector_plan_evidence(&project, &mappings, &devices),
+                VectorPlanEvidence::Invalid(_)
+            ));
+        }
+        let drive = &project.definition.channels["Drive"];
+        let power = &project.definition.channels["Power"];
+        let incompatible = [row(0, 0), row(1, 0)];
+        assert!(vector_mapping_evidence(
+            "Drive",
+            drive,
+            mappings[0].selector.as_ref().unwrap(),
+            &incompatible,
+        )
+        .is_ok());
+        let error = vector_mapping_evidence(
+            "Power",
+            power,
+            mappings[1].selector.as_ref().unwrap(),
+            &incompatible,
+        )
+        .unwrap_err();
+        assert!(error.contains("not CAN FD capable"));
+
+        let mut missing = mappings.clone();
+        missing[1].label = StateLabel::Unmapped;
+        missing[1].selector = None;
+        assert!(matches!(
+            vector_plan_evidence(&project, &missing, &discovered),
+            VectorPlanEvidence::Invalid(_)
+        ));
+        missing[1].label = StateLabel::Ambiguous;
+        assert!(matches!(
+            vector_plan_evidence(&project, &missing, &discovered),
+            VectorPlanEvidence::Invalid(_)
+        ));
+        let virtual_mappings = [
+            mapped("Drive", "virtual", "v0", "0"),
+            mapped("Power", "virtual", "v1", "1"),
+        ];
+        assert!(matches!(
+            vector_plan_evidence(&project, &virtual_mappings, &[]),
+            VectorPlanEvidence::OtherBackend
+        ));
+    }
+
+    #[test]
+    fn discard_mapping_draft_restores_saved_selector_without_store_write() {
+        let saved = DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap();
+        let mut draft = Draft::from_selector(Some(&saved));
+        assert!(!draft.is_dirty(Some(&saved)));
+        draft.device.clear();
+        assert!(draft.is_dirty(Some(&saved)));
+        assert!(draft.selector().is_err());
+        draft.discard(Some(&saved));
+        assert!(!draft.is_dirty(Some(&saved)));
+        assert_eq!(draft.selector().unwrap(), saved);
+
+        draft.discard(None);
+        assert!(!draft.is_dirty(None));
+    }
+
+    #[test]
+    fn topology_view_state_is_independent_and_rendering_does_not_save() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let manifest = pdir.path().join("canexus.toml");
+        let before = fs::read(&manifest).unwrap();
+        let store = sdir.path().join(STORE_FILE);
+        let mut mapping = ChannelMapUi::new(Some(store.clone()));
+        mapping.start_load(&project);
+        settle(&mut mapping);
+        let rows = mapping.rows().to_vec();
+        let graph_rows = display_rows(&[
+            ResolvedChannel {
+                name: "CAN1".into(),
+                state: ChannelState::Mapped(DeviceSelector::new("virtual", "v0", None).unwrap()),
+            },
+            ResolvedChannel {
+                name: "CAN2".into(),
+                state: ChannelState::Unmapped,
+            },
+        ]);
+        assert!(topology_selector(Some(&graph_rows[0])).is_some());
+        assert!(topology_selector(Some(&graph_rows[1])).is_none());
+        let context = egui::Context::default();
+        design_system::configure_theme(&context);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [
+                design_system::Density::Compact,
+                design_system::Density::Comfortable,
+            ] {
+                design_system::configure_density(&context, density);
+                for (width, scale) in [(320.0, 1.0), (800.0, 1.5), (1100.0, 2.0)] {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(scale);
+                    let mut output = context.run_ui(input, |ui| {
+                        ui.push_id("first-topology", |ui| {
+                            let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
+                            ui.data_mut(|data| data.insert_temp(id, 1.25f32));
+                            saved_topology(ui, &project, &graph_rows, 1);
+                            assert_eq!(ui.data_mut(|data| data.get_temp::<f32>(id)), Some(1.25));
+                        });
+                        ui.push_id("second-topology", |ui| {
+                            let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
+                            saved_topology(ui, &project, &graph_rows, 1);
+                            assert_eq!(ui.data_mut(|data| data.get_temp::<f32>(id)), None);
+                        });
+                        ui.push_id("locked-mapping", |ui| {
+                            ui.add_enabled_ui(false, |ui| {
+                                mapping.ui(ui, &project, &[]);
+                            });
+                        });
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(mapping.rows(), rows.as_slice());
+                    assert!(!mapping.is_busy());
+                    assert!(!store.exists());
+                    assert_eq!(fs::read(&manifest).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn store_path_is_in_state_dir_and_not_in_a_project() {
         let dir = crate::workspace_layout::state_dir();
         let path = default_store_path();
@@ -734,6 +1338,11 @@ mod tests {
         assert!(!out[2].detail.contains("overlaps with: C"));
         assert!(!out[3].declared && out[3].selector.is_some());
         assert!(out[1].selector.is_none());
+        assert_eq!(topology_selector(Some(&out[0])), out[0].selector.as_ref());
+        for row in &out[1..] {
+            assert!(topology_selector(Some(row)).is_none());
+        }
+        assert!(topology_selector(None).is_none());
     }
 
     #[test]
