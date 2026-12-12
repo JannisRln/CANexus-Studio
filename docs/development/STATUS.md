@@ -2,7 +2,7 @@
 
 ## DEV-022 — Native recovery and evidence continuation (2026-12-12)
 
-- In Progress; owner/session: DEV-022 native recovery qualification; branch `test/DEV-022-native-recovery-evidence`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Own X11 monitor-recovery acceptance and associated evidence only, not shared `main.rs`, Craft dependency graph (#396), widget chrome or project storage (#400). Mandatory renderer #379 and unified Save Project #374 are integrated. Local checkout fails DNS; Rust and product binary unavailable. No native acceptance claimed.
+- In Progress; owner/session: DEV-022 native recovery qualification; branch `test/DEV-022-native-recovery-evidence`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Own X11 monitor-recovery acceptance, associated evidence and bounded monitor selection in `native_monitors.rs` (no overlap in #396/#398/#399/#400 changed-file lists), not shared `main.rs`, Craft dependency graph (#396), widget chrome or project storage (#400). Mandatory renderer #379 and unified Save Project #374 are integrated. Local checkout fails DNS; Rust and product binary unavailable. No native acceptance claimed.
 
 
 
