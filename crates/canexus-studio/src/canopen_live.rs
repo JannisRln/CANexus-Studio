@@ -16,7 +16,8 @@ use canexus_plugin_canopen::{
     monitor::{default_pdo, history, transfer, LatestError, PdoActivity},
 };
 use canexus_studio::design_system::{
-    self, components::{self, ButtonKind, StatusKind},
+    self,
+    components::{self, ButtonKind, StatusKind},
 };
 use eframe::egui;
 use std::{
@@ -667,7 +668,7 @@ fn show_contents(
         components::empty_state(ui, "No matching observed node candidates.");
         return;
     }
-    let height = components::table_row_content_height(ui);
+    let height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
     egui::ScrollArea::horizontal()
         .id_salt("canopen-node-columns")
         .auto_shrink([false, false])
@@ -708,7 +709,7 @@ fn show_contents(
                                     (StatusKind::Neutral, row.command.map_or_else(|| "None observed".into(), |command| format!("{command:?}"))),
                                     (StatusKind::Neutral, format!("{} / {}", row.sdo_requests, row.sdo_responses)),
                                     (StatusKind::Neutral, row.sdo_last.map_or_else(|| "None observed".into(), sdo_text)),
-                                    (StatusKind::Neutral, row.transfer.text()),
+                                    (StatusKind::Neutral, row.transfer.text().to_string()),
                                     (StatusKind::Neutral, pdo_counts(row.pdo.rx())),
                                     (StatusKind::Neutral, pdo_counts(row.pdo.tx())),
                                     (StatusKind::Neutral, row.pdo.last().map_or_else(|| "None observed".into(), |last| format!("0x{:03X} {:?} · seq {} · {:02X?}", last.event.value.id().raw(), last.event.direction, last.event.id.sequence, last.event.value.data()))),
@@ -886,6 +887,47 @@ mod tests {
         assert!(!filter.matches(other, Presence::Uncertain));
         assert!(!filter.matches(node, Presence::Unknown));
         assert!(MonitorFilter::default().matches(other, Presence::Unknown));
+    }
+
+    #[test]
+    fn virtual_rows_keep_exact_channel_identity_and_filter_before_reversing() {
+        let output = Mutex::new(Snapshot::default());
+        let mut collector = Collector::new(
+            SOURCE,
+            vec![
+                (ChannelId::new(0), "A".into()),
+                (ChannelId::new(1), "B".into()),
+            ],
+            &output,
+        );
+        collector.observe(
+            &[
+                event(0, 0, 0x703, &[127]),
+                event(1, 1, 0x703, &[5]),
+                event(0, 2, 0x604, &[0; 8]),
+            ],
+            ms(10),
+        );
+        collector.tick(ms(20), 0);
+        let snapshot = output.lock().unwrap().clone();
+        let filter = MonitorFilter {
+            descending: true,
+            ..MonitorFilter::default()
+        };
+        let matching = matching_nodes(&snapshot, filter, ms(100));
+        let keys: Vec<_> = matching
+            .iter()
+            .map(|(channel, row)| (channel.channel.get(), row.node.get()))
+            .collect();
+        assert_eq!(keys, vec![(0, 4), (0, 3), (1, 3)]);
+        let filter = MonitorFilter {
+            presence: PresenceFilter::Unknown,
+            ..filter
+        };
+        let matching = matching_nodes(&snapshot, filter, ms(100));
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].0.channel, ChannelId::new(0));
+        assert_eq!(matching[0].1.node.get(), 4);
     }
 
     #[test]
