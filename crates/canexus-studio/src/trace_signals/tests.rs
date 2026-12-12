@@ -280,6 +280,26 @@ fn only_visible_lines_are_produced() {
 }
 
 #[test]
+fn inline_signal_focus_is_exact_and_clears_on_session_reset() {
+    let dbc = slots(ChannelScope::All, true);
+    let first = event(256, 0, &[0; 8]);
+    let focus = SignalFocus::new(&first, &dbc, "Temp").unwrap();
+    assert!(focus.resolves(&first, &dbc));
+    assert!(focus.target.is_signal());
+    let mut later = first;
+    later.id.sequence += 1;
+    assert!(!focus.resolves(&later, &dbc));
+    assert!(!focus.resolves(&first, &[]));
+
+    let mut expansion = Expansion {
+        focused_signal: Some(focus),
+        ..Expansion::default()
+    };
+    expansion.clear();
+    assert!(expansion.focused_signal.is_none());
+}
+
+#[test]
 fn visible_item_blocks_partition_a_large_virtual_trace_without_losing_children() {
     let layout = LineLayout::new(vec![
         Block {

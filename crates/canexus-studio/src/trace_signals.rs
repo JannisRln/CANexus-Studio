@@ -22,7 +22,7 @@ use canexus_core::{
         import::DbcMessage,
         signal::{DbcDecodeError, DbcRawValue, DbcSignalRaw},
     },
-    event::{ChannelId, Observed},
+    event::{ChannelId, Observed, RawEventId},
     SourceId,
 };
 
@@ -259,6 +259,33 @@ pub(crate) fn child_lines(signals: &FrameSignals) -> Vec<String> {
 pub(crate) struct Expansion {
     order: VecDeque<FrameKey>,
     counts: HashMap<FrameKey, usize>,
+    focused_signal: Option<SignalFocus>,
+}
+
+/// Exact observation and typed DBC target selected by an inline signal click.
+#[derive(Debug)]
+struct SignalFocus {
+    observation: RawEventId,
+    revision: u64,
+    target: crate::trace_filter_groups::Target,
+}
+
+impl SignalFocus {
+    fn new(
+        event: &Observed<CanFrame>,
+        slots: &[DbcSlot],
+        name: &str,
+    ) -> Option<Self> {
+        Some(Self {
+            observation: event.id,
+            revision: source_revision(event, slots),
+            target: signal_target(event, slots, name)?,
+        })
+    }
+
+    fn resolves(&self, event: &Observed<CanFrame>, slots: &[DbcSlot]) -> bool {
+        self.observation == event.id && self.revision == source_revision(event, slots)
+    }
 }
 
 impl Expansion {
@@ -295,6 +322,33 @@ impl Expansion {
     pub(crate) fn clear(&mut self) {
         self.order.clear();
         self.counts.clear();
+        self.clear_signal_focus();
+    }
+
+    /// Explicit frame selection leaves the signal-specific detail view.
+    pub(crate) fn clear_signal_focus(&mut self) {
+        self.focused_signal = None;
+    }
+
+    /// Reports the selected signal only for its exact observation and DBC revision.
+    pub(crate) fn show_signal_focus(
+        &self,
+        ui: &mut egui::Ui,
+        event: &Observed<CanFrame>,
+        slots: &[DbcSlot],
+    ) {
+        use canexus_studio::design_system::components::{self, StatusKind};
+
+        if let Some(focus) = &self.focused_signal {
+            if focus.resolves(event, slots) {
+                if let Some(name) = focus.target.dbc.as_ref().and_then(|dbc| dbc.signal.as_deref()) {
+                    components::status(ui, StatusKind::Info, &format!("Selected signal: {name}"))
+                        .on_hover_text(focus.target.label());
+                }
+            } else {
+                components::status(ui, StatusKind::Warning, "Selected signal is no longer available for this observation");
+            }
+        }
     }
 
     /// Child lines reserved for `key`: the measured count or `estimate`.
@@ -504,9 +558,15 @@ pub(crate) fn disclosure(
     response.clicked()
 }
 
+/// Result of rendering the visible decoded children of one frame.
+#[derive(Default)]
+pub(crate) struct ChildResponse {
+    pub(crate) layout_changed: bool,
+    pub(crate) signal_selected: bool,
+}
+
 /// Draws the visible child lines belonging to one merged item. The frame
-/// is decoded only when at least one of its child lines is visible. Returns
-/// whether the reserved line count changed, so the caller repaints.
+/// is decoded only when at least one of its child lines is visible.
 pub(crate) fn draw_children(
     ui: &mut egui::Ui,
     lines: &[Line],
@@ -514,7 +574,8 @@ pub(crate) fn draw_children(
     key: FrameKey,
     slots: &[DbcSlot],
     expansion: &mut Expansion,
-) -> bool {
+) -> ChildResponse {
+    let mut result = ChildResponse::default();
     let mut visible = lines
         .iter()
         .filter_map(|line| match *line {
@@ -523,7 +584,7 @@ pub(crate) fn draw_children(
         })
         .peekable();
     if visible.peek().is_none() {
-        return false;
+        return result;
     }
     let decoded = decode_frame(slots, event, MAX_CHILD_LINES + 1);
     let text = child_lines(&decoded);
@@ -542,7 +603,7 @@ pub(crate) fn draw_children(
         .unwrap_or_default();
     let revision = source_revision(event, slots);
     let target = |index: usize| signal_target(event, slots, entries.get(index)?.name.as_str());
-    let changed = expansion.record_count(&key, text.len());
+    result.layout_changed = expansion.record_count(&key, text.len());
     let height = line_height(ui);
     for index in visible {
         let id = ui.make_persistent_id(("signal-child", key, index));
@@ -568,6 +629,12 @@ pub(crate) fn draw_children(
                     selection.reset_if_changed(revision);
                     selection.respond(ui, &response, index, target);
                 }
+                if response.clicked() {
+                    if let Some(focus) = SignalFocus::new(event, slots, &entries[index].name) {
+                        expansion.focused_signal = Some(focus);
+                        result.signal_selected = true;
+                    }
+                }
             } else {
                 ui.add_sized(
                     [width, height],
@@ -578,7 +645,7 @@ pub(crate) fn draw_children(
     }
     ui.ctx()
         .data_mut(|data| data.insert_temp(selection_id, selection));
-    changed
+    result
 }
 
 fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {

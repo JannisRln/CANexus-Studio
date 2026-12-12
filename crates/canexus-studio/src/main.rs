@@ -383,6 +383,7 @@ impl Trace {
             return false;
         };
         self.selected = Some(*event);
+        self.expansion.clear_signal_focus();
         self.bus_events.selected = None;
         true
     }
@@ -916,8 +917,10 @@ impl Panels<'_> {
                 inspector(ui, name, trace.selected.is_some(), selected.as_ref(), &view);
             if clear_selection {
                 trace.selected = None;
+                trace.expansion.clear_signal_focus();
             }
             if let Some(event) = trace.inspected_frame(snapshot).copied() {
+                trace.expansion.show_signal_focus(ui, &event, view.dbc);
                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
                 trace
                     .bookmarks
@@ -1925,7 +1928,13 @@ impl Panels<'_> {
                         // Only child lines of this frame are on screen.
                         if let trace_bus_events::Item::Frame(row) = item {
                             let key = (row.event.id.source, row.first_sequence);
-                            if trace_signals::draw_children(ui, item_lines, row.event, key, dbc, &mut trace.expansion) {
+                            let child = trace_signals::draw_children(ui, item_lines, row.event, key, dbc, &mut trace.expansion);
+                            if child.signal_selected {
+                                trace.selected = Some(*row.event);
+                                trace.bus_events.selected = None;
+                                *inspector_source = *panel;
+                            }
+                            if child.layout_changed || child.signal_selected {
                                 ui.ctx().request_repaint();
                             }
                         }
@@ -1951,6 +1960,7 @@ impl Panels<'_> {
                                 );
                                 if trace_bus_events::draw_row(ui, bus, &row_columns, selected, &view) {
                                     trace.selected = None;
+                                    trace.expansion.clear_signal_focus();
                                     trace.bus_events.selected = Some(*bus);
                                     *inspector_source = *panel;
                                 }
@@ -2058,6 +2068,7 @@ impl Panels<'_> {
                                 response
                             };
                             if response.clicked() {
+                                trace.expansion.clear_signal_focus();
                                 trace.selected = Some(*event);
                                 trace.bus_events.selected = None;
                                 *inspector_source = *panel;
@@ -2105,6 +2116,7 @@ impl Panels<'_> {
                                     ui.close();
                                 }
                                 if ui.button("Select for Inspector").clicked() {
+                                    trace.expansion.clear_signal_focus();
                                     trace.selected = Some(*event);
                                     trace.bus_events.selected = None;
                                     *inspector_source = *panel;
@@ -2140,7 +2152,13 @@ impl Panels<'_> {
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
                     let key = (event.id.source, row.first_sequence);
-                    if trace_signals::draw_children(ui, item_lines, event, key, dbc, &mut trace.expansion) {
+                    let child = trace_signals::draw_children(ui, item_lines, event, key, dbc, &mut trace.expansion);
+                    if child.signal_selected {
+                        trace.selected = Some(*event);
+                        trace.bus_events.selected = None;
+                        *inspector_source = *panel;
+                    }
+                    if child.layout_changed || child.signal_selected {
                         ui.ctx().request_repaint();
                     }
                 }
