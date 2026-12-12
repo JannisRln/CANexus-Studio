@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-024 — framework dependency qualification (2026-12-12)
+
+- Owner/session: DEV-024 framework qualification agent; branch `test/DEV-024-framework-dependency-gates`; base `deb01b783bbacc5f816bb70cc73359b53486f523`. Owned scope: `tests/test_workspace_gui.py` and DEV-024 native validation/evidence documentation. No changes to widget renderers, portable layout, selection or DEV-022/025 shared runtime contracts. No open DEV-024 PR found at branch creation. Existing legacy Craft model/component compatibility remains required until its consumers are migrated and qualified.
+- Current increment: protect the pinned egui source family, bounded legacy Craft compatibility and headless dependency isolation with deterministic lockfile checks. Native launch, license/runtime inventory, focus/input and reference-performance qualification remain open. Local checkout failed DNS resolution and Cargo is unavailable; exact-head CI and display-backed acceptance required. DEV-024 remains In Progress.
+
 ## DEV-025 release integration reconciliation (2026-12-12, main `2f82ddfa`)
 
 - #393 documentation-only scope, branch `chore/DEV-025-release-integration-checkpoint`; reconciled against main `2f82ddfa3f7a751b6288d90195fc5513e2085ab0`. Preserve the merged package histories below and the original #393 checkpoint as historical evidence, not current PR state. No source, workflow, requirement status or acceptance gate changes.
