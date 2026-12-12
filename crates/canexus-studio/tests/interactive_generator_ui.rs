@@ -375,6 +375,63 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         }
     );
 
+    // The first observation may itself occur after the deadline, for
+    // example when the native host has stalled. A matching serial alone
+    // cannot establish when the worker produced its result.
+    let mut gate = MeasurementIdentities::new(generation);
+    gate.register("widget-a", &GeneratorConfig::default())
+        .unwrap();
+    let serial = gate
+        .submit(
+            &initial,
+            Duration::ZERO,
+            timeout,
+            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let mut late = initial.clone();
+    late.last_result = Some((serial, Ok(InteractiveOutcome::Stopped(0))));
+    assert_eq!(
+        gate.observe(Some(&late), timeout),
+        CommandProgress::Uncertain {
+            serial,
+            reason: CommandUncertainty::TimedOut,
+        }
+    );
+    assert!(gate
+        .submit(
+            &late,
+            timeout,
+            timeout,
+            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
+            |_| panic!("late acknowledgement must not reopen dispatch"),
+        )
+        .is_err());
+
+    let mut gate = MeasurementIdentities::new(generation);
+    gate.register("widget-a", &GeneratorConfig::default())
+        .unwrap();
+    let serial = gate
+        .submit(
+            &initial,
+            Duration::ZERO,
+            timeout,
+            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
+            |_| Ok(()),
+        )
+        .unwrap();
+    let mut ended = initial.clone();
+    ended.closed = true;
+    ended.last_result = Some((serial, Ok(InteractiveOutcome::Stopped(0))));
+    assert_eq!(
+        gate.observe(Some(&ended), Duration::ZERO),
+        CommandProgress::Uncertain {
+            serial,
+            reason: CommandUncertainty::SessionEnded,
+        }
+    );
+
     let mut gate = MeasurementIdentities::new(generation);
     gate.register("widget-a", &GeneratorConfig::default())
         .unwrap();
