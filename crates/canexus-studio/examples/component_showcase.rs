@@ -1,6 +1,9 @@
 //! Standalone interactive component showcase with deterministic synthetic values.
 
-use canexus_studio::{design_system, toolbar_icons};
+use canexus_studio::{
+    design_system::{self, Density, TypographyRole},
+    toolbar_icons,
+};
 
 #[path = "../src/native_renderer.rs"]
 mod native_renderer;
@@ -218,12 +221,32 @@ fn parse_threshold_mv(input: &str) -> Result<u16, &'static str> {
     Ok(value)
 }
 
+fn showcase_profile<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+) -> Result<(egui::ThemePreference, Density), String> {
+    let mut theme = egui::ThemePreference::System;
+    let mut density = Density::Compact;
+    for arg in args {
+        match arg {
+            "--smoke" => {}
+            "--theme=system" => theme = egui::ThemePreference::System,
+            "--theme=light" => theme = egui::ThemePreference::Light,
+            "--theme=dark" => theme = egui::ThemePreference::Dark,
+            "--density=compact" => density = Density::Compact,
+            "--density=comfortable" => density = Density::Comfortable,
+            _ => return Err(format!("Unknown showcase argument: {arg}")),
+        }
+    }
+    Ok((theme, density))
+}
+
 impl App {
     fn show(&mut self, ui: &mut egui::Ui) -> SmokeEvidence {
         use design_system::components as controls;
 
         let mut evidence = SmokeEvidence::default();
         let context = ui.ctx().clone();
+        let previous_theme = self.theme;
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -241,7 +264,9 @@ impl App {
                         ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, "Dark");
                     });
                     evidence.controls = ui.is_rect_visible(toolbar.response.rect);
-                    context.set_theme(self.theme);
+                    if self.theme != previous_theme {
+                        context.set_theme(self.theme);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Density");
                         design_system::density_choices(ui);
@@ -369,9 +394,109 @@ impl App {
 
                     ui.separator();
                     self.component_samples(ui);
+                    Self::token_reference(ui);
                 });
         });
         evidence
+    }
+
+    fn token_reference(ui: &mut egui::Ui) {
+        use design_system::components as controls;
+
+        controls::tree_branch(ui, "typography-reference", "Typography reference", |ui| {
+            ui.label("Candidate font names are reference metadata, not loaded fonts.");
+            for (role, sample) in [
+                (TypographyRole::DisplayLg, "CANexus Studio"),
+                (TypographyRole::DisplayLgMobile, "Workspace"),
+                (TypographyRole::HeadlineMd, "Measurement"),
+                (TypographyRole::TitleSm, "Property Inspector"),
+                (TypographyRole::BodyMd, "Battery voltage"),
+                (TypographyRole::BodySm, "Signal quality and age"),
+                (TypographyRole::LabelMd, "CAN ID"),
+                (TypographyRole::LabelSm, "Payload"),
+                (TypographyRole::MonoMd, "0x18FEF100  0123456789"),
+                (TypographyRole::MonoSm, "04 8A FF 00  12.640 V"),
+            ] {
+                let t = role.token();
+                ui.label(egui::RichText::new(sample).font(role.font()));
+                ui.weak(format!(
+                    "{role:?}: {} · {} pt · weight {} · line {} pt",
+                    t.family, t.size, t.weight, t.line_height
+                ));
+            }
+            ui.monospace("ÄÖÜ äöü ß ° µ μ Ω ± − × ÷ ≤ ≥ → ← ↔ ⇧ Δ €");
+        });
+        controls::tree_branch(ui, "color-reference", "Semantic color reference", |ui| {
+            let t = design_system::theme_for(ui.visuals());
+            controls::table(ui, "semantic-pairs", false, |ui| {
+                controls::table_header(ui, "Role");
+                controls::table_header(ui, "Color pair");
+                ui.end_row();
+                for (name, background, foreground) in [
+                    ("Background", t.background, t.on_background),
+                    ("Surface", t.surface, t.on_surface),
+                    ("Data canvas", t.surface_container_lowest, t.on_surface),
+                    ("Low surface", t.surface_container_low, t.on_surface),
+                    ("Chrome", t.surface_container, t.on_surface),
+                    ("High surface", t.surface_container_high, t.on_surface),
+                    ("Highest surface", t.surface_container_highest, t.on_surface),
+                    ("Dim surface", t.surface_dim, t.on_surface),
+                    ("Bright surface", t.surface_bright, t.on_surface),
+                    ("Variant", t.surface_variant, t.on_surface_variant),
+                    ("Primary", t.primary, t.on_primary),
+                    ("Primary container", t.primary_container, t.on_primary_container),
+                    ("Secondary", t.secondary, t.on_secondary),
+                    ("Secondary container", t.secondary_container, t.on_secondary_container),
+                    ("Tertiary", t.tertiary, t.on_tertiary),
+                    ("Tertiary container", t.tertiary_container, t.on_tertiary_container),
+                    ("Success", t.success, t.on_success),
+                    ("Success container", t.success_container, t.on_success_container),
+                    ("Warning", t.warning, t.on_warning),
+                    ("Warning container", t.warning_container, t.on_warning_container),
+                    ("Error", t.error, t.on_error),
+                    ("Error container", t.error_container, t.on_error_container),
+                    ("Inverse", t.inverse_surface, t.inverse_on_surface),
+                ] {
+                    ui.label(name);
+                    egui::Frame::new().fill(background).show(ui, |ui| {
+                        ui.colored_label(foreground, "Sample 0123");
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(t.outline, "Outline");
+                ui.colored_label(t.outline_variant, "Divider");
+                ui.colored_label(design_system::control_outline_for(ui.visuals()), "Control edge");
+                ui.colored_label(t.primary, "Focus");
+            });
+        });
+        controls::tree_branch(ui, "density-reference", "Density and scale", |ui| {
+            let compact = Density::Compact.metrics();
+            let comfortable = Density::Comfortable.metrics();
+            let active = design_system::current_density(ui.ctx());
+            ui.label(format!("Active profile: {active:?}"));
+            ui.label(format!("Effective scale: {:.2} px/pt", ui.ctx().pixels_per_point()));
+            controls::table(ui, "density-metrics", true, |ui| {
+                controls::table_header(ui, "Logical points");
+                controls::table_header(ui, "Compact");
+                controls::table_header(ui, "Comfortable");
+                ui.end_row();
+                for (name, c, f) in [
+                    ("Table row", compact.table_row, comfortable.table_row),
+                    ("Control", compact.control, comfortable.control),
+                    ("Icon", compact.icon, comfortable.icon),
+                    ("Widget title", compact.widget_title, comfortable.widget_title),
+                    ("Global toolbar", compact.global_toolbar, comfortable.global_toolbar),
+                    ("Widget toolbar", compact.widget_toolbar, comfortable.widget_toolbar),
+                ] {
+                    ui.label(name);
+                    ui.monospace(format!("{c}"));
+                    ui.monospace(format!("{f}"));
+                    ui.end_row();
+                }
+            });
+        });
     }
 
     fn component_samples(&mut self, ui: &mut egui::Ui) {
@@ -690,7 +815,9 @@ impl eframe::App for App {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let smoke = std::env::args().any(|arg| arg == "--smoke");
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let smoke = args.iter().any(|arg| arg == "--smoke");
+    let (theme, density) = showcase_profile(args.iter().map(String::as_str))?;
     let smoke_evidence = Rc::new(Cell::new(SmokeEvidence::default()));
     let smoke_timed_out = Rc::new(Cell::new(false));
     let app_smoke_evidence = smoke.then(|| Rc::clone(&smoke_evidence));
@@ -707,11 +834,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             design_system::configure_theme(&creation.egui_ctx);
+            design_system::configure_density(&creation.egui_ctx, density);
+            creation.egui_ctx.set_theme(theme);
             let shell = ShellInfo::current().backend(Backend::from_env());
             let spec = InstallSpec::new(shell, Arc::new(SystemWindows));
             embed::install(&creation.egui_ctx, spec, &UiFonts::new(&I18nScripts))?;
             Ok(Box::new(App {
-                theme: egui::ThemePreference::System,
+                theme,
                 state: DemoState::Active,
                 selected_sample: Some(0),
                 filter: String::new(),
@@ -756,6 +885,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn showcase_profile_defaults_and_explicit_profiles() {
+        assert_eq!(
+            showcase_profile(["--smoke"]),
+            Ok((egui::ThemePreference::System, Density::Compact))
+        );
+        assert_eq!(
+            showcase_profile(["--theme=light", "--density=comfortable"]),
+            Ok((egui::ThemePreference::Light, Density::Comfortable))
+        );
+        assert_eq!(
+            showcase_profile(["--density=compact", "--theme=dark", "--smoke"]),
+            Ok((egui::ThemePreference::Dark, Density::Compact))
+        );
+        assert!(showcase_profile(["--theme=invalid"]).is_err());
+        assert!(showcase_profile(["--density=invalid"]).is_err());
+    }
 
     #[test]
     fn threshold_is_numeric_and_within_the_declared_millivolt_range() {
