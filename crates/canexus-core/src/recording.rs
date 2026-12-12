@@ -149,6 +149,15 @@ impl<T> Shared<T> {
     }
 }
 
+/// Instantaneous occupancy of the bounded pending-batch queue.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct QueueOccupancy {
+    /// Batches waiting for the writer, excluding its in-flight batch.
+    pub queued_batches: usize,
+    /// Configured queue capacity, excluding the in-flight batch.
+    pub capacity_batches: usize,
+}
+
 /// Owns the sole submission endpoint for one recording.
 ///
 /// The queue holds at most `queue_batches` shared batches plus one in-flight
@@ -286,6 +295,19 @@ impl<T: Send + Sync + 'static> Recorder<T> {
     #[must_use]
     pub fn status(&self) -> RecordingStatus {
         self.shared.state.lock().expect("recorder state").status
+    }
+
+    /// Samples recorder status and pending-batch occupancy under the same lock.
+    #[must_use]
+    pub fn status_with_queue(&self) -> (RecordingStatus, QueueOccupancy) {
+        let state = self.shared.state.lock().expect("recorder state");
+        (
+            state.status,
+            QueueOccupancy {
+                queued_batches: state.queue.len(),
+                capacity_batches: self.queue_batches,
+            },
+        )
     }
 
     /// Fences input and requests asynchronous drain without waiting for I/O.
