@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Inspector signal identity increment (2026-12-12)
+
+- In Progress; owner/session: Inspector extension agent; branch `feat/DEV-025-inspector-signal-revision`, base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Owns `trace_signals.rs` and its tests only; exact DBC interpretation identity and read-only selected-signal properties. #384/#386 integrated; #387/#390/#391/#392 open; no overlapping Trace signal files in their inspected diffs. Shared main/project/plugin contracts remain with their existing owners. No requirement promotion; local checkout and Rust toolchain unavailable, exact-head workspace/native CI required.
+
+
 ## DEV-012/025 — Package H TX widget migration (2026-12-12)
 
 **Qualification checkpoint:** Exact head `6ae543e5` passed all Windows/Linux [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49020377136) (formatting, Clippy, build, tests and project state) and [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49020377139). Main advanced to `89b0c703` with #386 (Graphics/Numeric/Signal Explorer); this merge preserves both workstreams' evidence. New exact-head CI is required. The green checks qualify this increment only; the production IG workspace dispatch, acknowledged lifecycle and portable sequence/trigger integration remain open.
