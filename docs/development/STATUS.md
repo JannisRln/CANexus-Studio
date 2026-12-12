@@ -1,5 +1,17 @@
 # Implementation status
 
+
+## DEV-025 — Inspector signal identity increment (2026-12-12)
+
+- In Progress; owner/session: Inspector extension agent; branch `feat/DEV-025-inspector-signal-revision`, base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Owns `trace_signals.rs` and its tests only; exact DBC interpretation identity and read-only selected-signal properties. #384/#386 integrated; #390 subsequently integrated; #387/#391/#392 open; no overlapping Trace signal files in their inspected diffs. Shared main/project/plugin contracts remain with their existing owners. Exact DBC interpretation fence and read-only signal definition property grid implemented on the task branch; two deterministic regression cases added/extended. No requirement promotion; local checkout and Rust toolchain unavailable, tests not executed, exact-head workspace/native CI required. See [inspector continuation](DEV-025-inspector-selection-drops.md#scoped-signal-identity-continuation-2026-12-12).
+
+Main advanced to `afaa8445ea432ba2b8c29f5364b8acdb1d7abeb6` with #390 (recording/replay). Reconciled on the task branch without changing the scoped Rust blobs; exact combined CI remains required.
+
+**CI repair:** PR #394 head `179d38cf` passed Linux/Windows formatting and Clippy, Linux workspace build/tests and both project-state jobs. [Linux native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49023857355/job/150791606580) failed in Trace live keyboard navigation: Tab from Export skipped `Sequence ↑`; freeze and scroll-away checks passed. The preceding [main Linux job](https://github.com/JannisRln/CANexus-Studio/actions/runs/49023620871/job/150790852312) passed that phase. Unstable auto-allocated widget identities are a hypothesis, not a proven root cause. Scope the existing sortable headers by typed panel, mode and column using explicit egui scope IDs; preserve all keyboard, pointer, filter, drag and native acceptance assertions. Added `trace_header_identity_survives_sibling_and_column_changes` regression. Main `53c7c969` includes #387; preserve its plugin changes and docs. Exact new head CI required; no native success or merge claimed.
+
+**Integration checkpoint:** `3dd4422a` passed [Linux workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49025521750/job/150797028556) (formatting, Clippy, build, tests including the header identity regression) and both project-state jobs; Windows formatting and Clippy passed, Windows build/test and native desktop checks were still running at reconciliation. Main `deb01b78` incorporates CANopen #391, XCP #392 and release integration documentation. Reconciled shared documents with that base; scoped Rust blobs and acceptance tests unchanged. Exact combined-head gates remain required; no native success or merge claimed.
+
+
 ## DEV-025 release integration reconciliation (2026-12-12, main `2f82ddfa`)
 
 - #393 documentation-only scope, branch `chore/DEV-025-release-integration-checkpoint`; reconciled against main `2f82ddfa3f7a751b6288d90195fc5513e2085ab0`. Preserve the merged package histories below and the original #393 checkpoint as historical evidence, not current PR state. No source, workflow, requirement status or acceptance gate changes.
