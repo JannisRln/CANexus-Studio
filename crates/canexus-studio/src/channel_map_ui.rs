@@ -583,8 +583,11 @@ impl ChannelMapUi {
                         definition.kind == canexus_project::ChannelKind::CanFd
                     });
                     match (resolved, definition, topology_selector(Some(row))) {
-                        (true, Some(definition), Some(selector)) if selector.backend() == "vector" => {
-                            match vector_mapping_evidence(&row.name, definition, selector, devices) {
+                        (true, Some(definition), Some(selector))
+                            if selector.backend() == "vector" =>
+                        {
+                            match vector_mapping_evidence(&row.name, definition, selector, devices)
+                            {
                                 Ok(endpoint) => {
                                     components::status(
                                         ui,
@@ -843,8 +846,7 @@ fn saved_topology(
     let base_width = metrics.control * 9.0;
     let available = ui.available_width();
     let connector_width = metrics.control * 4.0;
-    let stacked =
-        zoom.is_none() && available < base_width * 2.0 + connector_width + spacing * 6.0;
+    let stacked = zoom.is_none() && available < base_width * 2.0 + connector_width + spacing * 6.0;
     let scale = zoom.unwrap_or(1.0);
     let node_width = if stacked {
         (available - spacing * 4.0).max(metrics.control)
@@ -1227,9 +1229,7 @@ data_bitrate = 2000000
         let graph_rows = display_rows(&[
             ResolvedChannel {
                 name: "CAN1".into(),
-                state: ChannelState::Mapped(
-                    DeviceSelector::new("virtual", "v0", None).unwrap(),
-                ),
+                state: ChannelState::Mapped(DeviceSelector::new("virtual", "v0", None).unwrap()),
             },
             ResolvedChannel {
                 name: "CAN2".into(),
