@@ -3,19 +3,23 @@
 //! The project owns portable definitions and the capture worker owns the
 //! runtime. This registry owns neither. It never schedules or transmits frames.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use canexus_core::{
+    can::{payload_len_from_dlc, CanFormat, CanFrameFlags, CanId},
     event::ChannelId,
     session::Generation,
     transmit::interactive::{
         GeneratorId, GroupId, InteractiveError, InteractiveOutcome, InteractiveSnapshot, MessageId,
-        MessageKey, MessageStatus, MAX_INTERACTIVE_MESSAGES,
+        MessageKey, MessageState, MessageStatus, MAX_INTERACTIVE_MESSAGES,
     },
 };
 use canexus_project::{
-    interactive_generator::GeneratorConfig, interactive_generator_binding::GeneratorBinding,
+    interactive_generator::{GeneratorConfig, MessageConfig, SendMode},
+    interactive_generator_binding::{GeneratorBinding, ResolvedDbc},
 };
+
+use crate::interactive_generator_ui::{DbcKey, Draft, Message, Mode, Signal, Status};
 
 struct WidgetIdentities {
     generator: GeneratorId,
@@ -157,5 +161,167 @@ impl MeasurementIdentities {
         }
         let (reported, result) = snapshot.last_result.as_ref()?;
         (*reported == serial).then_some(result)
+    }
+}
+
+fn micros(value: Duration) -> u64 {
+    u64::try_from(value.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Project actual scheduler evidence without treating host acceptance as TX.
+/// A pending flag must come from the caller's outstanding command tracking.
+#[must_use]
+pub fn project_status(runtime: Option<&MessageStatus>, pending: bool) -> Status {
+    let Some(runtime) = runtime else {
+        return Status {
+            pending,
+            ..Status::default()
+        };
+    };
+    let counters = &runtime.counters;
+    Status {
+        active: matches!(
+            runtime.state,
+            MessageState::Running | MessageState::AwaitingReports
+        ),
+        pending,
+        requested: counters.requested,
+        host_accepted: counters.host_accepted,
+        hardware_confirmed: counters.hardware_confirmed,
+        synthetic_confirmed: counters.synthetic_confirmed,
+        other_confirmed: counters.other_confirmed,
+        failed: counters.failed,
+        cancelled: counters.cancelled,
+        missed_slots: counters.missed_slots,
+        evidence_incomplete: counters.evidence_incomplete
+            || runtime.state == MessageState::EndedUnknown,
+        timestamp_quality: counters
+            .last_confirmation
+            .as_ref()
+            .map(|(_, origin)| format!("{origin:?}")),
+        error: counters
+            .last_failure
+            .as_ref()
+            .map(|failure| format!("{failure:?}")),
+        last_lateness_us: counters.last_lateness.map(micros),
+        max_lateness_us: micros(counters.max_lateness),
+        max_request_jitter_us: micros(counters.max_request_jitter),
+        label: match runtime.state {
+            MessageState::Idle => "Idle",
+            MessageState::Running => "Running",
+            MessageState::AwaitingReports => "Awaiting reports",
+            MessageState::Completed => "Completed",
+            MessageState::Stopped => "Stopped",
+            MessageState::EndedUnknown => "Ended; evidence incomplete",
+        }
+        .into(),
+        // The worker snapshot does not report effective payload or revision.
+        // Never substitute draft bytes for an acknowledged runtime payload.
+        ..Status::default()
+    }
+}
+
+/// Project one portable row for the native renderer. The caller must supply
+/// only a DBC resolution verified against the current resource revision and
+/// logical channel. Missing or mismatched bindings are visibly non-startable.
+/// This function neither edits the project nor constructs a TX command.
+#[must_use]
+pub fn project_message(
+    row: &MessageConfig,
+    runtime: Option<&MessageStatus>,
+    pending: bool,
+    resolved: Option<&ResolvedDbc>,
+) -> Message {
+    let mut problem = row.validate().err();
+    let mut payload = row.payload.clone();
+    let mut signals = Vec::new();
+    if let Some(reference) = &row.dbc {
+        let id = if row.extended {
+            CanId::extended(row.can_id)
+        } else {
+            u16::try_from(row.can_id).ok().and_then(CanId::standard)
+        };
+        let flags = if row.fd {
+            CanFrameFlags {
+                bit_rate_switch: row.brs,
+                ..CanFrameFlags::FD
+            }
+        } else {
+            CanFrameFlags::CLASSIC
+        };
+        if let (Some(id), Some(dbc)) = (id, resolved) {
+            if dbc.path != reference.path || dbc.id != id || dbc.message.name != reference.message
+            {
+                problem = Some("DBC message identity mismatch".into());
+            } else if problem.is_none() {
+                let values: Vec<_> = reference
+                    .signals
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), *value))
+                    .collect();
+                match dbc.message.encode_frame(id, flags, &values) {
+                    Ok(frame) => {
+                        payload = frame.data().to_vec();
+                        for signal in &dbc.message.signals {
+                            if let Some(value) = reference.signals.get(&signal.name) {
+                                signals.push(Signal {
+                                    name: signal.name.clone(),
+                                    value: *value,
+                                    unit: signal.unit.clone(),
+                                    editable: true,
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => problem = Some(format!("DBC encoding failed: {error:?}")),
+                }
+            }
+        } else {
+            problem = Some("Unresolved or stale DBC resource".into());
+        }
+    }
+    let format = if row.fd {
+        CanFormat::Fd
+    } else {
+        CanFormat::Classic
+    };
+    let dlc = (0..=15)
+        .find(|&dlc| payload_len_from_dlc(format, dlc).map(usize::from) == Some(payload.len()))
+        .unwrap_or(u8::MAX);
+    let payload = payload
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Message {
+        id: row.id.clone(),
+        draft: Draft {
+            name: row.name.clone(),
+            group: row.group.clone(),
+            enabled: row.enabled,
+            channel: row.channel.clone(),
+            can_id: format!("0x{:X}", row.can_id),
+            extended: row.extended,
+            fd: row.fd,
+            brs: row.brs,
+            dlc,
+            payload,
+            cycle_ms: row.period_ms,
+            mode: match row.mode {
+                SendMode::OneShot => Mode::OneShot,
+                SendMode::Cyclic => Mode::Cyclic,
+                SendMode::OnChange => Mode::OnChange,
+                SendMode::Waveform => Mode::Waveform,
+            },
+            dbc: row.dbc.as_ref().map(|reference| DbcKey {
+                path: reference.path.clone(),
+                message: reference.message.clone(),
+                can_id: row.can_id,
+                extended: row.extended,
+            }),
+        },
+        signals,
+        problem,
+        status: project_status(runtime, pending),
     }
 }

@@ -106,7 +106,7 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         SourceId,
     };
     use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
-    use canexus_studio::interactive_generator_host::MeasurementIdentities;
+    use canexus_studio::interactive_generator_host::{project_message, MeasurementIdentities};
     use interactive_generator_ui::Action;
 
     let mut host = AppService::new(
@@ -235,6 +235,17 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     assert!(identities
         .status(&snapshot, "missing-widget", "row-1")
         .is_none());
+    let projection = project_message(
+        &config.messages[0],
+        identities.status(&snapshot, "widget-b", "row-1"),
+        false,
+        None,
+    );
+    assert_eq!(projection.id, "row-1");
+    assert_eq!(projection.draft.dlc, 9);
+    assert_eq!(projection.draft.payload, ["2A"; 12].join(" "));
+    assert!(projection.status.active);
+    assert!(projection.status.effective_payload.is_none());
     assert!(identities.result(&snapshot, 1).is_none());
     assert!(matches!(
         identities.result(&snapshot, 2),
@@ -255,6 +266,9 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         signals: BTreeMap::new(),
     });
     assert!(first.start(&config, &selected, 6, |_| None).is_err());
+    let unresolved = project_message(&config.messages[0], None, false, None);
+    assert!(unresolved.problem.is_some());
+    assert!(unresolved.signals.is_empty());
     runtime
         .apply(
             &mut scheduler,
