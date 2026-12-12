@@ -648,8 +648,16 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             freshness: classify(state.effective_age(series), STALE_AFTER_S),
         });
     }
-    for meta in state.selection().iter().filter(|meta| plot.includes(&meta.key)) {
-        if state.series().iter().any(|series| series.meta.key == meta.key) {
+    for meta in state
+        .selection()
+        .iter()
+        .filter(|meta| plot.includes(&meta.key))
+    {
+        if state
+            .series()
+            .iter()
+            .any(|series| series.meta.key == meta.key)
+        {
             continue;
         }
         windows.push((meta.color, Vec::new()));
@@ -663,7 +671,10 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         legend.push(LegendEntry {
             key: meta.key.clone(),
             color: meta.color,
-            title: format!("{}.{} · DBC #{}", meta.message_name, meta.key.signal, meta.key.dbc),
+            title: format!(
+                "{}.{} · DBC #{}",
+                meta.message_name, meta.key.signal, meta.key.dbc
+            ),
             unit: meta.unit.clone(),
             readout: "no data".to_owned(),
             sample: None,
@@ -845,7 +856,10 @@ impl PlotState {
             capture(state, self, self.pinned_t.or(self.cursor_t))
         });
         let frame = captured.into_frame(width as usize);
-        ui.monospace(format!("Window: {} s", format_value(frame.view.1 - frame.view.0)));
+        ui.monospace(format!(
+            "Window: {} s",
+            format_value(frame.view.1 - frame.view.0)
+        ));
         if let Some(message) = &self.link_status {
             ui.label(message);
         }
@@ -1180,7 +1194,10 @@ fn paint(
         if state.lanes == LaneMode::Lanes {
             let middle = inner.center().y;
             painter.line_segment(
-                [Pos2::new(inner.left(), middle), Pos2::new(inner.right(), middle)],
+                [
+                    Pos2::new(inner.left(), middle),
+                    Pos2::new(inner.right(), middle),
+                ],
                 grid,
             );
             painter.text(

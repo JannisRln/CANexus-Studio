@@ -1152,9 +1152,14 @@ impl SignalWorkspace {
             {
                 load_file = true;
             }
-            if ds::button(ui, ButtonKind::Quiet, "Load demo DBC", self.load_job.is_none())
-                .on_hover_text("Fabricated DBC matching the virtual capture frames")
-                .clicked()
+            if ds::button(
+                ui,
+                ButtonKind::Quiet,
+                "Load demo DBC",
+                self.load_job.is_none(),
+            )
+            .on_hover_text("Fabricated DBC matching the virtual capture frames")
+            .clicked()
             {
                 load_demo = true;
             }
@@ -1627,8 +1632,12 @@ fn show_numeric(
                 *precision = Some(digits);
             }
         });
-        let (generation, rows) = hub
-            .with_state(|state| (state.data_generation(), numeric_rows(state, keys, *precision)));
+        let (generation, rows) = hub.with_state(|state| {
+            (
+                state.data_generation(),
+                numeric_rows(state, keys, *precision),
+            )
+        });
         let mut removed = Vec::new();
         let mut inspect = None;
         if rows.is_empty() {
@@ -1637,9 +1646,7 @@ fn show_numeric(
         let tokens = design_system::theme_for(ui.visuals());
         egui::ScrollArea::vertical().show(ui, |ui| {
             for row in rows {
-                let source = slots
-                    .iter()
-                    .find(|slot| slot.entry.id.get() == row.key.dbc);
+                let source = slots.iter().find(|slot| slot.entry.id.get() == row.key.dbc);
                 egui::Frame::new()
                     .fill(tokens.surface_container_lowest)
                     .stroke(egui::Stroke::new(1.0, tokens.outline_variant))
@@ -1687,7 +1694,8 @@ fn show_numeric(
                             }
                             if let Some((id, time)) = row.sample {
                                 ui.monospace(format!("sample {time:.6} s"));
-                                if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true).clicked()
+                                if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true)
+                                    .clicked()
                                 {
                                     inspect = Some((generation, id));
                                 }
@@ -1791,9 +1799,14 @@ fn row_ui(
                 rows.get(index + 1),
                 Some(Row::Signal(s, m, _)) if *s == slot_index && *m == message_index
             );
-            if ds::button(ui, ButtonKind::Quiet, if expanded { "−" } else { "+" }, true)
-                .on_hover_text("Expand or collapse")
-                .clicked()
+            if ds::button(
+                ui,
+                ButtonKind::Quiet,
+                if expanded { "−" } else { "+" },
+                true,
+            )
+            .on_hover_text("Expand or collapse")
+            .clicked()
             {
                 actions.push(Action::ToggleMessage(id, message_ref.can_id));
             }
