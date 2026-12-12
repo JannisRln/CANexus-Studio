@@ -337,6 +337,12 @@ impl RollingRecorder {
         self.recorder.status()
     }
 
+    /// Samples the writer's pending-batch queue and status without file I/O.
+    #[must_use]
+    pub fn status_with_queue(&self) -> (RecordingStatus, crate::recording::QueueOccupancy) {
+        self.recorder.status_with_queue()
+    }
+
     /// Output counters; sampled independently from input queue status.
     #[must_use]
     pub fn segment_status(&self) -> SegmentStatus {

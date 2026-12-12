@@ -17,7 +17,7 @@
 //! * Replay is virtual: frames only feed analysis views and are never transmitted.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::{self, File},
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
@@ -33,11 +33,11 @@ use tempfile::TempDir;
 
 use canexus_core::{
     can::CanFrame,
-    event::Observed,
+    event::{ChannelId, Observed},
     recording::{
         reader::{
             build_index, CancelToken, FileSource, IndexConfig, IndexError, PcapNgReader, ReadError,
-            ReaderLimits, RecordedFrame,
+            ReaderLimits, RecordedFrame, TableSnapshot,
         },
         replay::{FrameSource, ReplayEngine, ReplayError, ReplayState, Speed},
         segments::{
@@ -46,6 +46,7 @@ use canexus_core::{
     },
     trace_history::{PageError, SequenceAnchor},
     trace_query::HistoryProbe,
+    SourceId,
 };
 
 use crate::{
@@ -194,6 +195,83 @@ impl FrameSource for RecordingSource {
     }
 }
 
+/// At most this many source/channel pairs are counted for presentation.
+const MAX_DISPLAY_CHANNELS: usize = 4096;
+const MAX_DISPLAY_TABLES: usize = 1024;
+const MAX_DISPLAY_INTERFACES: usize = 65_536;
+const CHANNEL_PREVIEW: usize = 8;
+
+/// Bounded summary of source-qualified channels from the reader or import pass.
+pub(crate) struct SourceChannels {
+    pub(crate) count: usize,
+    pub(crate) capped: bool,
+    pub(crate) observed: bool,
+    pub(crate) preview: Vec<(SourceId, ChannelId)>,
+}
+
+impl SourceChannels {
+    /// Actual channel pairs observed during the bounded interchange scan.
+    pub(crate) fn observed(channels: &[(SourceId, ChannelId)]) -> Self {
+        Self {
+            count: channels.len(),
+            capped: false,
+            observed: true,
+            preview: channels.iter().copied().take(CHANNEL_PREVIEW).collect(),
+        }
+    }
+
+    /// Declared interfaces in retained index tables, not all observed traffic.
+    fn indexed<'a>(tables: impl IntoIterator<Item = &'a TableSnapshot>) -> Self {
+        let mut seen = HashSet::new();
+        let mut preview = Vec::new();
+        let mut capped = false;
+        let mut scanned = 0;
+        'tables: for (table_index, table) in tables.into_iter().enumerate() {
+            if table_index == MAX_DISPLAY_TABLES {
+                capped = true;
+                break;
+            }
+            for interface in table.interfaces() {
+                if scanned == MAX_DISPLAY_INTERFACES {
+                    capped = true;
+                    break 'tables;
+                }
+                scanned += 1;
+                let key = (interface.source, interface.channel);
+                if seen.contains(&key) {
+                    continue;
+                }
+                if seen.len() == MAX_DISPLAY_CHANNELS {
+                    capped = true;
+                    break 'tables;
+                }
+                seen.insert(key);
+                if preview.len() < CHANNEL_PREVIEW {
+                    preview.push(key);
+                }
+            }
+        }
+        Self {
+            count: seen.len(),
+            capped,
+            observed: false,
+            preview,
+        }
+    }
+}
+
+/// Read-only metadata assembled during the existing open/index operation.
+pub(crate) struct SourceMetadata {
+    pub(crate) path: PathBuf,
+    pub(crate) format: &'static str,
+    /// Original input data bytes, excluding directory companions.
+    pub(crate) data_bytes: u64,
+    pub(crate) data_files: u64,
+    pub(crate) index_points: usize,
+    pub(crate) ordered: bool,
+    pub(crate) channels: Option<SourceChannels>,
+}
+
 /// Result of a successful open: a source plus explicit completeness warnings.
 pub struct OpenedRecording {
     /// Ready-to-replay source.
@@ -202,6 +280,8 @@ pub struct OpenedRecording {
     pub frames: u64,
     /// Display name (file or directory name).
     pub label: String,
+    /// Source information from the existing indexing worker.
+    pub(crate) metadata: SourceMetadata,
     /// Incomplete, truncated or inconsistent recording conditions.
     pub warnings: Vec<String>,
 }
@@ -439,10 +519,20 @@ fn open_mdf4_set(
             "Native MDF4 run timestamps are not ordered".into(),
         ));
     }
+    let counts = index.completion_counts();
     Ok(OpenedRecording {
         frames: index.frames(),
         source: RecordingSource::Mdf4(Box::new(index.cursor(CancelToken::new()))),
         label,
+        metadata: SourceMetadata {
+            path: path.to_path_buf(),
+            format: "MDF4 recording set",
+            data_bytes: counts.bytes,
+            data_files: counts.segments,
+            index_points: index.point_count(),
+            ordered: index.ordered(),
+            channels: None,
+        },
         warnings: Vec::new(),
     })
 }
@@ -482,6 +572,15 @@ pub(crate) fn open_file(
         ));
     }
     let frames = index.frames;
+    let metadata = SourceMetadata {
+        path: path.to_path_buf(),
+        format: "PCAPNG",
+        data_bytes: len,
+        data_files: 1,
+        index_points: index.entries.len(),
+        ordered: index.ordered,
+        channels: Some(SourceChannels::indexed(&index.tables)),
+    };
     let reader = PcapNgReader::with_limits(
         BufReader::new(File::open(path).map_err(|error| io_error(path, &error))?),
         limits,
@@ -493,6 +592,7 @@ pub(crate) fn open_file(
         source: RecordingSource::File(source),
         frames,
         label,
+        metadata,
         warnings,
     })
 }
@@ -526,11 +626,23 @@ fn open_set(
         }
     }
     let frames = index.frames;
+    let metadata = SourceMetadata {
+        path: path.to_path_buf(),
+        format: "PCAPNG recording set",
+        data_bytes: total,
+        data_files: set.segments().len() as u64,
+        index_points: index.files.iter().map(|file| file.entries.len()).sum(),
+        ordered: index.ordered,
+        channels: Some(SourceChannels::indexed(
+            index.files.iter().flat_map(|file| &file.tables),
+        )),
+    };
     let reader = SegmentReader::new(&set, index, limits).map_err(|error| set_error(&error))?;
     Ok(OpenedRecording {
         source: RecordingSource::Set(reader),
         frames,
         label,
+        metadata,
         warnings,
     })
 }
@@ -601,6 +713,7 @@ pub struct OpenJob {
     cancel: CancelToken,
     progress: Arc<Progress>,
     result: Arc<Mutex<Option<Result<OpenedRecording, OpenError>>>>,
+    identity: Arc<Mutex<Option<crate::trace_bookmarks::RecordingKey>>>,
     /// Set by the worker after it has stored its outcome (see [`wait_finished`](Self::wait_finished)).
     finished: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -616,6 +729,8 @@ impl OpenJob {
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let result = Arc::new(Mutex::new(None));
+        let identity = Arc::new(Mutex::new(None));
+        let worker_identity = Arc::clone(&identity);
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let (worker_cancel, worker_progress, slot, done) = (
             cancel.clone(),
@@ -626,8 +741,18 @@ impl OpenJob {
         thread::Builder::new()
             .name("recording-index".into())
             .spawn(move || {
+                // Imported logs and directory sets retain session-local bookmarks.
+                // Keep path metadata and canonicalization off the GUI thread.
+                let key = if import::format_of(&path).is_none() && path.is_file() {
+                    crate::trace_bookmarks::RecordingKey::of(&path).ok()
+                } else {
+                    None
+                };
                 let outcome =
                     open_recording_in(&path, &temp_parent, &worker_cancel, &worker_progress);
+                if outcome.is_ok() {
+                    *lock(&worker_identity) = key;
+                }
                 *lock(&slot) = Some(outcome);
                 let (flag, signal) = &*done;
                 *lock(flag) = true;
@@ -637,8 +762,14 @@ impl OpenJob {
             cancel,
             progress,
             result,
+            identity,
             finished,
         })
+    }
+
+    /// Bookmark identity published before a successful open result.
+    pub(crate) fn identity(&self) -> Option<crate::trace_bookmarks::RecordingKey> {
+        lock(&self.identity).clone()
     }
 
     /// Requests cancellation; the result then becomes `OpenError::Cancelled`.
@@ -845,6 +976,22 @@ impl<S: FrameSource> OfflinePlayer<S> {
     pub fn pause(&mut self, now: Duration) {
         self.engine.pause(now);
         self.dirty = true;
+    }
+
+    /// Pauses playback and rewinds to the current range start in one worker action.
+    pub fn stop(&mut self, now: Duration) {
+        if matches!(
+            self.engine.state(),
+            ReplayState::Cancelled | ReplayState::Failed
+        ) {
+            return;
+        }
+        let start = self
+            .engine
+            .range()
+            .map_or(self.first_ns, |(start, _)| start);
+        self.pause(now);
+        self.seek(now, start.saturating_sub(self.first_ns));
     }
 
     /// Changes the playback speed without moving the position.
@@ -1062,6 +1209,7 @@ impl<S: FrameSource> Drop for OfflinePlayer<S> {
 enum Command {
     Play,
     Pause,
+    Stop,
     Speed(Speed),
     Seek(u64),
     Range(Option<(u64, u64)>),
@@ -1077,6 +1225,7 @@ pub struct OfflineSession {
     pages: Arc<Mutex<PageRequests>>,
     status: Arc<Mutex<PlayerStatus>>,
     label: String,
+    metadata: SourceMetadata,
     warnings: Vec<String>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -1098,6 +1247,7 @@ impl OfflineSession {
             source,
             frames,
             label,
+            metadata,
             warnings,
         } = opened;
         let wall_hint = source.wall_hint();
@@ -1129,6 +1279,7 @@ impl OfflineSession {
             pages,
             status,
             label,
+            metadata,
             warnings,
             worker: Some(worker),
         })
@@ -1155,6 +1306,16 @@ impl OfflineSession {
     #[must_use]
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Source metadata published at open time; no filesystem access.
+    pub(crate) fn metadata(&self) -> &SourceMetadata {
+        &self.metadata
+    }
+
+    /// Last error reported by the replay worker.
+    pub(crate) fn failure(&self) -> Option<String> {
+        lock(&self.output).error.clone()
     }
 
     /// Completeness warnings from opening.
@@ -1189,6 +1350,11 @@ impl OfflineSession {
     /// Pauses playback.
     pub fn pause(&self) {
         let _ = self.commands.send(Command::Pause);
+    }
+
+    /// Pauses and rewinds to the active range start without closing the source.
+    pub fn stop(&self) {
+        let _ = self.commands.send(Command::Stop);
     }
 
     /// Changes speed.
@@ -1276,6 +1442,7 @@ fn apply<S: FrameSource>(player: &mut OfflinePlayer<S>, command: Command, now: D
     match command {
         Command::Play => player.play(now),
         Command::Pause => player.pause(now),
+        Command::Stop => player.stop(now),
         Command::Speed(speed) => player.set_speed(now, speed),
         Command::Seek(relative_ns) => player.seek(now, relative_ns),
         Command::Range(range) => player.set_range(now, range),
@@ -1488,11 +1655,42 @@ mod tests {
     }
 
     #[test]
+    fn replay_stop_rewinds_the_active_range_and_invalidates_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 100, 4096);
+        let mut player = player(open(&set).unwrap());
+        let ms = Duration::from_millis;
+        player.set_range(ms(0), Some((10 * STEP_NS, 80 * STEP_NS)));
+        player.play(ms(0));
+        player.poll(ms(20));
+        assert!(player.window_len() > 0);
+        let previous_epoch = player.snapshot(PageRequests::default()).epoch;
+        apply(&mut player, Command::Stop, ms(20));
+        let status = player.status(ms(20));
+        assert_eq!(status.state, ReplayState::Paused);
+        assert_eq!(status.position_ns, 10 * STEP_NS);
+        assert_eq!(status.range_ns, Some((10 * STEP_NS, 80 * STEP_NS)));
+        assert_eq!(player.window_len(), 0);
+        assert_ne!(
+            player.snapshot(PageRequests::default()).epoch,
+            previous_epoch
+        );
+        player.poll(ms(100));
+        assert_eq!(player.window_len(), 0);
+        player.play(ms(100));
+        player.poll(ms(100));
+        assert_eq!(
+            player.snapshot(PageRequests::default()).rows[0].id.sequence,
+            10
+        );
+    }
+
+    #[test]
     fn job_to_session_path_plays_after_the_job_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let set = record(dir.path(), 30, 2048);
         for path in [set.clone(), first_segment(&set)] {
-            let job = OpenJob::start(path).unwrap();
+            let job = OpenJob::start(path.clone()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             let opened = loop {
                 if let Some(result) = job.take_result() {
@@ -1501,10 +1699,17 @@ mod tests {
                 assert!(Instant::now() < deadline, "index job timed out");
                 thread::sleep(Duration::from_millis(5));
             };
+            // Single native files have a bookmark identity; sets remain session-local.
+            assert_eq!(job.identity().is_some(), path != set);
             // The UI drops the job (which cancels its token) before replaying.
             drop(job);
+            assert_eq!(opened.metadata.path, path);
+            assert!(opened.metadata.index_points > 0);
+            assert!(opened.metadata.data_bytes > 0);
+            assert!(opened.metadata.channels.as_ref().unwrap().count > 0);
             let expected = opened.frames as usize;
             let session = OfflineSession::start(opened).unwrap();
+            assert_eq!(session.metadata().path, path);
             session.set_speed(Speed::Unbounded);
             session.play();
             while session.snapshot().rows.len() != expected {
