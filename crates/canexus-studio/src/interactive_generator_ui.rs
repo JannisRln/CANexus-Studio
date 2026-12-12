@@ -4,12 +4,12 @@
 
 use std::collections::BTreeSet;
 
-use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
 use crate::design_system::{
     self,
     components::{self, ButtonKind, ChromeKind, StatusKind},
     Spacing,
 };
+use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
 use eframe::egui;
 
 const MAX_ROWS: usize = 64; // Agent 4 portable configuration limit.

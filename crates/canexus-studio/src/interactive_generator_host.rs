@@ -254,8 +254,7 @@ pub fn project_message(
             CanFrameFlags::CLASSIC
         };
         if let (Some(id), Some(dbc)) = (id, resolved) {
-            if dbc.path != reference.path || dbc.id != id || dbc.message.name != reference.message
-            {
+            if dbc.path != reference.path || dbc.id != id || dbc.message.name != reference.message {
                 problem = Some("DBC message identity mismatch".into());
             } else if problem.is_none() {
                 let values: Vec<_> = reference

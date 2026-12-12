@@ -5,6 +5,8 @@ app=$1
 output=$2
 preview_mode=${3:---preview}
 theme=${4:-dark}
+# Do not leave an old sidecar behind if capture or validation fails.
+rm -f -- "${output%.png}.json"
 args=("$preview_mode")
 case "$theme" in
     light) args+=(--preview-light) ;;
@@ -59,4 +61,6 @@ if ! awk -v theme="$theme" -v bright="$bright_fraction" 'BEGIN {
     echo "Unexpected $theme shell brightness: $bright_fraction" >&2
     exit 1
 fi
+# Record provenance only after the actual native screenshot passed the existing checks.
+python3 "$(dirname "$0")/screenshot_evidence.py" -- "$app" "$output" "$preview_mode" "$theme"
 echo "Captured ${width}x${height} $theme PNG at $output (shell bright fraction $bright_fraction)"
