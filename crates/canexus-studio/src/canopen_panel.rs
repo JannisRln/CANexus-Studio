@@ -325,15 +325,11 @@ impl CanopenPanel {
                 self.show_live = false;
                 self.show_descriptions = false;
             }
-            if components::page_tab(ui, self.show_descriptions, "Device setup")
-                .clicked()
-            {
+            if components::page_tab(ui, self.show_descriptions, "Device setup").clicked() {
                 self.show_live = false;
                 self.show_descriptions = true;
             }
-            if components::page_tab(ui, self.show_live, "Live network")
-                .clicked()
-            {
+            if components::page_tab(ui, self.show_live, "Live network").clicked() {
                 self.show_descriptions = false;
                 self.show_live = true;
             }
@@ -383,7 +379,11 @@ impl CanopenPanel {
             self.descriptions.show(ui);
             return;
         }
-        components::status(ui, StatusKind::Info, "Virtual network only — no hardware transmission.");
+        components::status(
+            ui,
+            StatusKind::Info,
+            "Virtual network only — no hardware transmission.",
+        );
         if components::button(ui, ButtonKind::Secondary, "Reset virtual network", true).clicked() {
             let descriptions = std::mem::take(&mut self.descriptions);
             *self = Self::default();
