@@ -19,6 +19,7 @@ use canexus_core::{
     session::provider::StartedProvider,
     SourceId,
 };
+use canexus_studio::design_system::components::{self as ds, ButtonKind, ChromeKind, StatusKind};
 use eframe::egui;
 use std::{
     collections::BTreeMap,
@@ -466,48 +467,73 @@ impl Panel {
         } else {
             "No capture"
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(status);
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            let kind = if running {
+                StatusKind::Success
+            } else if self.job.is_some() {
+                StatusKind::Info
+            } else {
+                StatusKind::Neutral
+            };
+            ds::status(ui, kind, status);
             ui.label("Read-only · J1939-21 · selected route");
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.job.is_none(), |ui| {
-                ui.label("Source ID");
-                ui.add(
+                let source_invalid = self.source.parse::<u64>().is_err();
+                let channel_invalid = self.channel.parse::<u32>().is_err();
+                ds::text_field(
+                    ui,
+                    "Source ID",
                     egui::TextEdit::singleline(&mut self.source)
                         .char_limit(20)
                         .desired_width(90.0),
+                    source_invalid,
                 );
-                ui.label("Channel ID");
-                ui.add(
+                ds::text_field(
+                    ui,
+                    "Channel ID",
                     egui::TextEdit::singleline(&mut self.channel)
                         .char_limit(10)
                         .desired_width(60.0),
+                    channel_invalid,
                 );
-                if ui
-                    .add_enabled(live.is_some() && route_valid, egui::Button::new("Connect"))
-                    .on_hover_text("Subscribe to the selected CAN capture without transmitting")
-                    .clicked()
+                if ds::button(
+                    ui,
+                    ButtonKind::Primary,
+                    "Connect",
+                    live.is_some() && route_valid,
+                )
+                .on_hover_text("Subscribe to the selected CAN capture without transmitting")
+                .clicked()
                 {
                     if let Some(live) = live {
                         self.start(live);
                     }
                 }
             });
-            if ui
-                .add_enabled(
-                    self.job.is_some() && !self.retiring,
-                    egui::Button::new("Disconnect"),
-                )
-                .clicked()
+            if ds::button(
+                ui,
+                ButtonKind::Secondary,
+                "Disconnect",
+                self.job.is_some() && !self.retiring,
+            )
+            .clicked()
             {
                 self.retire();
             }
         });
         if !route_valid {
-            ui.label("Enter a decimal source ID and channel ID.");
+            ds::status(
+                ui,
+                StatusKind::Error,
+                "Enter a decimal source ID and channel ID.",
+            );
         } else if !capture_available && self.job.is_none() {
-            ui.label("Start a CAN measurement, then connect to its J1939 route.");
+            ds::empty_state(
+                ui,
+                "Start a CAN measurement, then connect to its J1939 route.",
+            );
         }
         ui.label(&self.notice);
         ui.separator();

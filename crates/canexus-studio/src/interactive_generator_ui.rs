@@ -4,14 +4,29 @@
 
 use std::collections::BTreeSet;
 
+use crate::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
+    Spacing,
+};
 use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
 use eframe::egui;
 
 const MAX_ROWS: usize = 64; // Agent 4 portable configuration limit.
 const MAX_GROUP_START: usize = 32; // Agent 1 atomic admission limit.
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024; // Agent 4 native codec limit.
-const HEIGHT: f32 = 24.0;
-const CELL_GAP: f32 = 2.0;
+/// Inline editors must retain their control height even when the shared
+/// observation-only table row is smaller.
+fn row_height(ui: &egui::Ui) -> f32 {
+    ui.spacing()
+        .interact_size
+        .y
+        .max(components::table_row_content_height(ui))
+}
+
+fn cell_gap() -> f32 {
+    Spacing::Gutter2xs.points()
+}
 
 /// A stable message key within the owning widget.
 pub type MessageId = String;
@@ -343,7 +358,7 @@ const DLC: f32 = 46.0;
 const PAYLOAD: f32 = 216.0;
 const CYCLE: f32 = 88.0;
 const MODE: f32 = 126.0;
-const WIDTH: f32 = SELECT
+const COLUMN_WIDTH: f32 = SELECT
     + EXPAND
     + NAME
     + COMMAND
@@ -356,8 +371,7 @@ const WIDTH: f32 = SELECT
     + DLC
     + PAYLOAD
     + CYCLE
-    + MODE
-    + 14.0 * CELL_GAP;
+    + MODE;
 
 fn cell<R>(
     ui: &mut egui::Ui,
@@ -365,7 +379,7 @@ fn cell<R>(
     width: f32,
     contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let height = ui.spacing().interact_size.y.max(HEIGHT);
+    let height = row_height(ui);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -374,7 +388,7 @@ fn cell<R>(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     child.set_clip_rect(ui.clip_rect().intersect(rect));
-    child.spacing_mut().item_spacing.x = CELL_GAP;
+    child.spacing_mut().item_spacing.x = cell_gap();
     contents(&mut child)
 }
 
@@ -511,7 +525,7 @@ impl GeneratorUi {
             } else {
                 label.to_owned()
             };
-            if ui.button(text).clicked() {
+            if components::button(ui, ButtonKind::Quiet, &text, true).clicked() {
                 if self.sort == sort {
                     self.descending = !self.descending;
                 } else {
@@ -531,8 +545,11 @@ impl GeneratorUi {
         view: View<'_>,
         mut signal_editor: impl FnMut(&mut egui::Ui, &Message, &Signal) -> Option<f64>,
     ) -> Vec<Action> {
-        ui.push_id(view.widget_key, |ui| {
-            self.render(ui, &view, &mut signal_editor)
+        design_system::native_scope(ui, |ui| {
+            ui.push_id(view.widget_key, |ui| {
+                self.render(ui, &view, &mut signal_editor)
+            })
+            .inner
         })
         .inner
     }
@@ -590,11 +607,8 @@ impl GeneratorUi {
         let can_delete = !selected.is_empty() && selected.iter().all(|row| removable(row));
         let can_duplicate = !selected.is_empty() && selected.len() <= capacity;
         let mut focus_ids = Vec::new();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(capacity > 0, egui::Button::new("+ Frame"))
-                .clicked()
-            {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            if components::button(ui, ButtonKind::Primary, "+ Frame", capacity > 0).clicked() {
                 actions.push(Action::AddManual);
             }
             ui.add_enabled_ui(capacity > 0, |ui| {
@@ -619,8 +633,7 @@ impl GeneratorUi {
                         }
                     });
             });
-            if ui
-                .add_enabled(can_start, egui::Button::new("Start selected"))
+            if components::button(ui, ButtonKind::Primary, "Start selected", can_start)
                 .on_disabled_hover_text(
                     "Select up to 32 enabled, valid, idle and TX-ready messages",
                 )
@@ -630,32 +643,26 @@ impl GeneratorUi {
                     enabled.iter().map(|row| row.id.clone()).collect(),
                 ));
             }
-            if ui
-                .add_enabled(!keys.is_empty(), egui::Button::new("Stop selected"))
-                .clicked()
+            if components::button(
+                ui,
+                ButtonKind::Destructive,
+                "Stop selected",
+                !keys.is_empty(),
+            )
+            .clicked()
             {
                 actions.push(Action::Stop(keys.clone()));
             }
-            if ui
-                .add_enabled(can_duplicate, egui::Button::new("Duplicate"))
-                .clicked()
-            {
+            if components::button(ui, ButtonKind::Secondary, "Duplicate", can_duplicate).clicked() {
                 actions.push(Action::Duplicate(keys.clone()));
             }
-            if ui
-                .add_enabled(can_delete, egui::Button::new("Delete"))
-                .clicked()
-            {
+            if components::button(ui, ButtonKind::Destructive, "Delete", can_delete).clicked() {
                 actions.push(Action::Delete(keys.clone()));
             }
-            if ui
-                .add_enabled(!keys.is_empty(), egui::Button::new("Copy"))
-                .clicked()
-            {
+            if components::button(ui, ButtonKind::Secondary, "Copy", !keys.is_empty()).clicked() {
                 actions.push(Action::Copy(keys.clone()));
             }
-            let paste = ui
-                .add_enabled(capacity > 0, egui::Button::new("Paste"))
+            let paste = components::button(ui, ButtonKind::Secondary, "Paste", capacity > 0)
                 .on_hover_text("Paste portable message definitions");
             if paste.clicked() {
                 paste.request_focus();
@@ -676,7 +683,7 @@ impl GeneratorUi {
         });
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(125.0, HEIGHT),
+                egui::vec2(125.0, row_height(ui)),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_width(125.0);
@@ -721,7 +728,7 @@ impl GeneratorUi {
             }
         });
         if let Some(notice) = &self.notice {
-            ui.colored_label(ui.visuals().warn_fg_color, notice);
+            components::status(ui, StatusKind::Warning, notice);
         }
         focus_ids
     }
@@ -738,23 +745,33 @@ impl GeneratorUi {
         egui::ScrollArea::horizontal()
             .id_salt("columns")
             .show(ui, |ui| {
-                ui.set_min_width(WIDTH);
-                ui.spacing_mut().item_spacing.x = CELL_GAP;
+                ui.set_min_width(COLUMN_WIDTH + 14.0 * cell_gap());
+                ui.spacing_mut().item_spacing.x = cell_gap();
                 ui.horizontal(|ui| {
-                    cell(ui, "select", SELECT, |ui| ui.label("Sel"));
-                    cell(ui, "expand", EXPAND, |ui| ui.label("+"));
+                    cell(ui, "select", SELECT, |ui| {
+                        components::table_header(ui, "Sel")
+                    });
+                    cell(ui, "expand", EXPAND, |ui| components::table_header(ui, "+"));
                     self.header(ui, Sort::Name, "Name", NAME);
-                    cell(ui, "actions", COMMAND, |ui| ui.label("TX actions"));
-                    cell(ui, "status", STATUS, |ui| ui.label("Status / TX"));
+                    cell(ui, "actions", COMMAND, |ui| {
+                        components::table_header(ui, "TX actions")
+                    });
+                    cell(ui, "status", STATUS, |ui| {
+                        components::table_header(ui, "Status / TX")
+                    });
                     self.header(ui, Sort::Group, "Group", GROUP);
-                    cell(ui, "use", USE, |ui| ui.label("Use"));
+                    cell(ui, "use", USE, |ui| components::table_header(ui, "Use"));
                     self.header(ui, Sort::Channel, "Channel", CHANNEL);
                     self.header(ui, Sort::Id, "CAN ID", CAN_ID);
-                    cell(ui, "flags", FLAGS, |ui| ui.label("Frame / flags"));
-                    cell(ui, "dlc", DLC, |ui| ui.label("DLC"));
-                    cell(ui, "payload", PAYLOAD, |ui| ui.label("Payload (hex)"));
+                    cell(ui, "flags", FLAGS, |ui| {
+                        components::table_header(ui, "Frame / flags")
+                    });
+                    cell(ui, "dlc", DLC, |ui| components::table_header(ui, "DLC"));
+                    cell(ui, "payload", PAYLOAD, |ui| {
+                        components::table_header(ui, "Payload (hex)")
+                    });
                     self.header(ui, Sort::Cycle, "Cycle ms", CYCLE);
-                    cell(ui, "mode", MODE, |ui| ui.label("Mode"));
+                    cell(ui, "mode", MODE, |ui| components::table_header(ui, "Mode"));
                 });
                 // Prefix index: one entry per message, not one per signal.
                 let mut ends = Vec::with_capacity(order.len());
@@ -766,7 +783,7 @@ impl GeneratorUi {
                     }
                     ends.push(total);
                 }
-                let height = ui.spacing().interact_size.y.max(HEIGHT);
+                let height = row_height(ui);
                 let mut scroll = egui::ScrollArea::vertical().id_salt("messages");
                 if let Some(position) = self
                     .focus_next
@@ -813,7 +830,7 @@ impl GeneratorUi {
         actions: &mut Vec<Action>,
     ) {
         ui.horizontal(|ui| {
-            ui.add_space(SELECT + EXPAND + 2.0 * CELL_GAP);
+            ui.add_space(SELECT + EXPAND + 2.0 * cell_gap());
             cell(ui, "signal-name", 210.0, |ui| ui.label(&signal.name));
             cell(ui, "signal-editor", 550.0, |ui| {
                 let value = ui
@@ -902,12 +919,16 @@ impl GeneratorUi {
                     edit_text(ui, &mut draft.name, 128, false)
                 });
                 cell(ui, "actions", COMMAND, |ui| {
-                    let start =
-                        ui.add_enabled(startable(row, view.channels), egui::Button::new("Start"));
+                    let start = components::button(
+                        ui,
+                        ButtonKind::Primary,
+                        "Start",
+                        startable(row, view.channels),
+                    );
                     if start.clicked() {
                         actions.push(Action::Start(vec![row.id.clone()]));
                     }
-                    let stop = ui.add_enabled(!idle, egui::Button::new("Stop"));
+                    let stop = components::button(ui, ButtonKind::Destructive, "Stop", !idle);
                     if stop.clicked() {
                         actions.push(Action::Stop(vec![row.id.clone()]));
                     }
@@ -938,16 +959,19 @@ impl GeneratorUi {
                         label.push_str(&format!(" · {delta} µs late"));
                     }
                     let detail = status_detail(row, view.channels);
-                    let color = if row.problem.is_some()
+                    let kind = if row.problem.is_some()
                         || row.status.error.is_some()
                         || draft.validate().is_err()
                     {
-                        ui.visuals().error_fg_color
-                    } else if row.status.pending {
-                        ui.visuals().warn_fg_color
+                        StatusKind::Error
+                    } else if row.status.pending || row.status.evidence_incomplete {
+                        StatusKind::Warning
+                    } else if row.status.active {
+                        StatusKind::Success
                     } else {
-                        ui.visuals().text_color()
+                        StatusKind::Neutral
                     };
+                    let color = kind.foreground(ui.visuals());
                     ui.add(egui::Label::new(egui::RichText::new(label).color(color)).truncate())
                         .on_hover_text(detail);
                 });
@@ -955,7 +979,7 @@ impl GeneratorUi {
                     group_picker(ui, &mut draft.group, view.groups)
                 });
                 cell(ui, "use", USE, |ui| {
-                    ui.checkbox(&mut draft.enabled, "Use").on_hover_text(
+                    components::checkbox(ui, &mut draft.enabled, "Use").on_hover_text(
                         "Enable explicit TX starts; disabling withdraws active/pending work",
                     );
                 });
@@ -1006,7 +1030,9 @@ impl GeneratorUi {
                     );
                 });
                 cell(ui, "payload", PAYLOAD, |ui| {
-                    edit_text(ui, &mut draft.payload, 256, true);
+                    ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
+                        edit_text(ui, &mut draft.payload, 256, true);
+                    });
                 });
                 cell(ui, "cycle", CYCLE, |ui| {
                     ui.add_enabled(

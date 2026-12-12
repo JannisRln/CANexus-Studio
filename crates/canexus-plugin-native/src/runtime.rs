@@ -26,6 +26,29 @@ use std::{
 pub const MAX_NATIVE_WORKERS: usize = 16;
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+/// Reserve an idle worker counter without admitting a concurrent startup.
+/// The sentinel is above the normal slot limit and is never a worker count.
+pub(crate) struct IdleReservation<'a>(&'a AtomicUsize);
+
+impl<'a> IdleReservation<'a> {
+    pub(crate) fn acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        counter
+            .compare_exchange(0, limit + 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+
+impl Drop for IdleReservation<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+pub(crate) fn reserve_idle_workers() -> Option<IdleReservation<'static>> {
+    IdleReservation::acquire(&ACTIVE_WORKERS, MAX_NATIVE_WORKERS)
+}
+
 /// Bridge fault codes are host-defined, not untrusted native status codes.
 pub const FAULT_UNAPPROVED: Fault = Fault(0x4e00_0001);
 pub const FAULT_NATIVE: Fault = Fault(0x4e00_0002);
@@ -459,10 +482,30 @@ mod tests {
             .map(|_| WorkerSlot::acquire().unwrap())
             .collect();
         assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
+        let called = std::cell::Cell::new(false);
+        assert!(matches!(
+            crate::panel_session::with_quiescent_sessions(|| called.set(true)),
+            Err(crate::panel_session::Error::Busy)
+        ));
+        assert!(!called.get());
         slots.pop();
         slots.push(WorkerSlot::acquire().unwrap());
         assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
         drop(slots);
         assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
+        let reservation = reserve_idle_workers().unwrap();
+        assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
+        assert!(reserve_idle_workers().is_none());
+        drop(reservation);
+        assert!(WorkerSlot::acquire().is_ok());
+        crate::panel_session::with_quiescent_sessions(|| {
+            assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
+            assert!(matches!(
+                crate::panel_session::with_quiescent_sessions(|| ()),
+                Err(crate::panel_session::Error::Busy)
+            ));
+        })
+        .unwrap();
+        assert!(WorkerSlot::acquire().is_ok());
     }
 }
