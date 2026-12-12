@@ -1,5 +1,7 @@
 # DEV-012: Portable generator to runtime binding
 
+**2026-12-12 / #384:** the new native library module `interactive_generator_host` provides bounded measurement-local identity allocation, serial correlation, passive row/status projection and portable clipboard helpers. Its regression target exercises the actual existing compiler and scheduler under separate widget namespaces, missing resource rejection and no implicit dispatch. The remaining production host must instantiate the registry once per measurement, provide verified DBC revisions/logical channel routes, serialize outstanding result-dependent requests and apply explicit commands via the existing `TxLink`. No runtime or project store is duplicated. New tests are unqualified until exact-head CI passes.
+
 The renderer's explicit selected row IDs now have a typed translation into the
 existing measurement-scoped InteractiveRuntime. The binding is transient:
 the host supplies widget, message and group identities, the live generation,
