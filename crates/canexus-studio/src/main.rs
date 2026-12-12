@@ -1343,6 +1343,8 @@ impl Panels<'_> {
         let dbc = preset_ui.dbc;
         if trace.filters_open {
             let controls = trace.controls.get_mut(mode);
+            let active_id = ui.make_persistent_id("trace-active-filter-details");
+            let mut active_open = ui.ctx().data(|data| data.get_temp::<bool>(active_id)).unwrap_or(false);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
                 let scope = if whole_history_scope(
@@ -1444,7 +1446,9 @@ impl Panels<'_> {
                 {
                     controls.clear_filters();
                 }
-                active_filter_menu(ui, controls, mode);
+                if ui.button(format!("Active filters: {}", active_filter_columns(controls, mode).len() + usize::from(controls.signal_filter_active()))).clicked() {
+                    active_open = !active_open;
+                }
                 // Last in the row and only with a DBC (or a saved filter), so
                 // the default cell order, Tab counts and accessible names stay
                 // as they were. The scope keeps later auto-ids stable whether
@@ -1475,6 +1479,14 @@ impl Panels<'_> {
                     }
                 });
             });
+            if active_open {
+                ui.horizontal_wrapped(|ui| {
+                    if active_filter_actions(ui, controls, mode) {
+                        active_open = false;
+                    }
+                });
+            }
+            ui.ctx().data_mut(|data| data.insert_temp(active_id, active_open));
             let mut groups = trace.controls.get(mode).groups.clone();
             trace_filter_ui::show(
                 ui,
@@ -2247,27 +2259,25 @@ fn active_filter_columns(
         .collect()
 }
 
-fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
+/// Inline disclosure keeps filter actions in the originating dock and
+/// scroll area, avoiding a detached popup losing its accessibility subtree.
+fn active_filter_actions(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) -> bool {
     let active = active_filter_columns(controls, mode);
     let signal = controls.signal_filter_active();
-    ui.menu_button(
-        format!("Active filters: {}", active.len() + usize::from(signal)),
-        |ui| {
-            if active.is_empty() && !signal {
-                ui.label("No active view filters");
-            }
-            if signal && ui.button("Clear Signal filter").clicked() {
-                controls.signal.clear();
-                ui.close();
-            }
-            for &&(column, label, _) in &active {
-                if ui.button(format!("Clear {label} filter")).clicked() {
-                    controls.clear_column_filter(column);
-                    ui.close();
-                }
-            }
-        },
-    );
+    if active.is_empty() && !signal {
+        ui.label("No active view filters");
+    }
+    if signal && ui.button("Clear Signal filter").clicked() {
+        controls.signal.clear();
+        return true;
+    }
+    for &&(column, label, _) in &active {
+        if ui.button(format!("Clear {label} filter")).clicked() {
+            controls.clear_column_filter(column);
+            return true;
+        }
+    }
+    false
 }
 
 fn column_filter_menu(

@@ -337,7 +337,12 @@ impl Expansion {
 
         if let Some(focus) = &self.focused_signal {
             if focus.resolves(event, slots) {
-                if let Some(name) = focus.target.dbc.as_ref().and_then(|dbc| dbc.signal.as_deref()) {
+                if let Some(name) = focus
+                    .target
+                    .dbc
+                    .as_ref()
+                    .and_then(|dbc| dbc.signal.as_deref())
+                {
                     components::status(ui, StatusKind::Info, &format!("Selected signal: {name}"))
                         .on_hover_text(focus.target.label());
                 }

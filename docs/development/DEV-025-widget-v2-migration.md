@@ -2,6 +2,12 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Package A — native filter accessibility repair (2026-12-12)
+
+- Exact head `1e3a08e5`: Windows native desktop, Windows layout recovery and both project-state jobs passed. Workspace Rust formatting failed on both OSes (one reported hunk in `trace_signals.rs`); applied exact formatter output. Linux native desktop failed in `verify_trace_filters` after opening Active filters: 2: the next Clear CAN ID filter action had no AT-SPI screen position, and the dock subtree was absent from the observed accessibility tree. The precise underlying popup failure is not established.
+- Replace that scroll-area popup with a compact native inline disclosure of the same individual clear actions, scoped to the current view/mode. Retain the original button and individual action names, existing X11 assertion and semantics (clearing CAN ID must retain Channel). No test bypass or query/acquisition change. Verify on exact-head CI before merge.
+- Reconcile current main `150d22b8` with the Trace branch, preserving #389 screenshot metadata, independent QA checkpoint and the new confirmed Jump to Live focus assertion. No full qualification or requirement promotion.
+
 ## Package A — visible row and decoded signal continuation (#383, 2026-12-12)
 
 - `adbc4d07`: partitions the existing ordered visible-line slice into contiguous item slices, rather than rescanning the entire visible range and allocating a child index vector for each displayed frame. Uses the existing expansion map directly instead of constructing a duplicate hash set. The loaded-page scan for expanded keys remains bounded by the existing query/page contract; no acquisition or query changes.
@@ -149,6 +155,16 @@ All rows were open at initial inventory. See current checkpoint for implementati
 - Replace depicted Python editor with external-editor action, metadata, output/results; report only supported formats/actions.
 - Diagnostic and plugin screens do not authorize actual hardware, formats, ECU writes, or installation by imitation. Native OS title bar and platform window handling remain authoritative.
 - Density uses logical points and native DPI scaling once. Do not copy web CSS or create hard-coded module palettes, icons, font bundles, padding profiles or a competing Inspector.
+
+## Independent native qualification checkpoint (2026-12-12)
+
+- Baseline [268b8015a](https://github.com/JannisRln/CANexus-Studio/commit/268b8015a06758eaa706afeea3e1212664a76c9b), the actual main after #379. #370/#371/#372/#373/#376/#377/#379/#381/#382 are merged; #374 (unified save), #383 (Trace controls) and #384 (TX/sequence/trigger) remain open at inspection. Their implementation scopes are not modified here.
+- Exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48986816520): Linux Rust and both state jobs passed; Windows Rust pending at inspection. [Desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48986816580): Linux native mixed-split smoke passed; full desktop suite pending; no artifacts yet at inspection. [Windows recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/48986816544) pending. Script engine and hardware ABI workflows passed; neither proves UI qualification.
+- Existing X11/Wayland AT-SPI, Windows UIA, keyboard, clipboard, launcher, setup/recording continuity, Trace and native float/redock/recovery tests remain intact. Existing X11 screenshot script captures chronological/fixed and dark/light standalone virtual preview windows at a 1440x900 Xvfb screen, scale requested as 1.0; it is not the complete 13-surface matrix. The preview stops capture after a row-count readiness threshold and is not an exact fixed-frame-count dataset. No baseline/native visual comparison is asserted.
+- Evidence increment: `packaging/screenshot_evidence.py` (relative to `crates/canexus-studio`) records embedded binary SHA matched against actual Git checkout, display/window dimensions, image hash, requested scale, theme, mode, fixture and REQ-UX-019/027 association. Effective DPI and density remain explicitly unknown. Existing PNG validation and shell brightness gates are retained. The existing CI artifact now includes JSON sidecars and runs the same capture on main and dispatch as well as PRs. No new native evidence is claimed until this revision runs.
+- Four local Python metadata tests passed, with exact Git blob identity verified; these are synthetic parser inputs, never product screenshots. Rust toolchain and network checkout unavailable locally. No new native capture, performance measurement, manual screen reader, physical multi-monitor or mixed-DPI test performed. Native CI and review are required before merging the evidence increment.
+- Source-review concern: main still imports `legacy_host::configure_theme` while the Craft-next host is mandatory. The shared V2 Craft appearance and legacy egui visual projection coexist; confirm effective shell/widget roles and density with actual native evidence before declaring REQ-UX-019 verified. This is a review finding, not an observed visual regression. Coordinate any renderer correction with its owner.
+- All 13 reference screens and all catalog types above remain unqualified for the combined revision. Existing implemented/functionally tested increments are not invalidated, but historical checks cannot establish exact-main visual, performance or accessibility status. No requirement or DEV task is promoted.
 
 ## Qualification ledger (per module PR)
 
