@@ -631,3 +631,6 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 
 - In Progress; QA scope on `chore/DEV-025-native-screenshot-evidence`, baseline `268b8015a06758eaa706afeea3e1212664a76c9b`. Own existing screenshot evidence packaging and its CI integration only; no renderer, project, safety or shared API changes. #374, #383 and #384 are open and own their implementation paths. Reconcile this checkpoint with concurrent status edits before integration.
 - Existing native desktop workflow and screenshots are reused; native evidence metadata and validation are the first independent increment. Full DEV-024/025 qualification remains open; no requirement promoted. Local checkout and Cargo unavailable; exact-head native CI required.
+
+## DEV-025 package F — XCP V2 (2026-12-12)
+- In Progress; owner/session: protocol widget migration agent; branch `feat/DEV-025-xcp-v2`; base `739ed62577b7756b1f3eaaaaecc05e7b9fa52d90`. Own only project_pages/xcp.rs and its view tests. Shared design/selection, protocol service, plugin, workspace and project-save contracts remain unchanged. No competing open E/F PR found at inspection. Local Git checkout and Cargo unavailable; exact-head CI and native qualification required. No requirement promoted.
