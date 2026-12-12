@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025 package A — Trace V2 tools (2026-12-12)
+
+- Active branch `feat/DEV-025-trace-v2-tools`, Trace migration session; owned scope: `trace_tools.rs` and package A evidence. Base `72e8e733`; #373 integrated, #374 and #379 remain draft and both own shared `main.rs` paths. Do not edit their shared host or persistence contracts without reconciliation. Independent tools migration first; full native Trace V2, combined-host and persistence acceptance remain open. No requirement or task promoted.
+
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
 - [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) merged as `3b345c3b` (Bus Statistics and Access & Audit); [#381](https://github.com/JannisRln/CANexus-Studio/pull/381) as `44896b6c` (Diagnostics); [#382](https://github.com/JannisRln/CANexus-Studio/pull/382) as `1e6ea2b8` (Script Manager/Test Runner); [#375](https://github.com/JannisRln/CANexus-Studio/pull/375) as `4cdd6aaf` (migration register). All applicable exact-head workspace and native desktop CI passed against the integrated V2 shell baseline `885d39a3`. Rechecked the disjoint renderer scopes during sequential merges, verified all four renderer blob identities on combined main, and initiated post-merge CI. Combined-code [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788478073), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477902) and [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477923) checks were pending at integration. See the [migration register](DEV-025-widget-v2-migration.md) for exact evidence.
