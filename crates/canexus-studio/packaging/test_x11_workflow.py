@@ -67,7 +67,8 @@ def poll(check, label, process=None, timeout=8):
                     continue
                 nodes.extend((normalized_role(node), node.get_name() or "", node)
                              for node in walk(app_node))
-            last_nodes = [(role, name) for role, name, _ in nodes if name][:40]
+            # Include the dock subtree, not just the first global toolbar nodes.
+            last_nodes = [(role, name) for role, name, _ in nodes if name][:300]
             comparison_tab_y = None
             for role, name, node in nodes:
                 if role == "page tab" and name == "Comparison Trace":
@@ -519,6 +520,8 @@ def verify_trace_filters():
     enter_at_screen_position("Channel filter", "1")
     assert_ids({"456"})
     click_at_screen_position("Active filters: 2", "button")
+    find("Clear CAN ID filter", "button")
+    find("Clear Channel filter", "button")
     click_at_screen_position("Clear CAN ID filter", "button")
     assert_ids({"123", "456"})
     click_at_screen_position("Clear filters", "button")

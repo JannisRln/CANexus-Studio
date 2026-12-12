@@ -1348,6 +1348,24 @@ impl Panels<'_> {
                 .ctx()
                 .data(|data| data.get_temp::<bool>(active_id))
                 .unwrap_or(false);
+            // Keep individual clear actions at the top of the scrollable editor.
+            // Their visibility must not depend on the height of the filter form.
+            ui.push_id("active-filter-actions", |ui| {
+                let count = active_filter_columns(controls, mode).len()
+                    + usize::from(controls.signal_filter_active());
+                if ui.button(format!("Active filters: {count}")).clicked() {
+                    active_open = !active_open;
+                    ui.ctx().request_repaint();
+                }
+                if active_open {
+                    ui.vertical(|ui| {
+                        if active_filter_actions(ui, controls, mode) {
+                            active_open = false;
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
                 let scope = if whole_history_scope(
@@ -1449,9 +1467,6 @@ impl Panels<'_> {
                 {
                     controls.clear_filters();
                 }
-                if ui.button(format!("Active filters: {}", active_filter_columns(controls, mode).len() + usize::from(controls.signal_filter_active()))).clicked() {
-                    active_open = !active_open;
-                }
                 // Last in the row and only with a DBC (or a saved filter), so
                 // the default cell order, Tab counts and accessible names stay
                 // as they were. The scope keeps later auto-ids stable whether
@@ -1482,13 +1497,6 @@ impl Panels<'_> {
                     }
                 });
             });
-            if active_open {
-                ui.horizontal_wrapped(|ui| {
-                    if active_filter_actions(ui, controls, mode) {
-                        active_open = false;
-                    }
-                });
-            }
             ui.ctx()
                 .data_mut(|data| data.insert_temp(active_id, active_open));
             let mut groups = trace.controls.get(mode).groups.clone();

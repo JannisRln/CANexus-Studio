@@ -2,6 +2,12 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Package A — X11 filter action placement follow-up (2026-12-12)
+
+- Exact head `34f9772f`: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49012127738) passed on both platforms; Windows native desktop passed. [Linux native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49012127714) again failed to locate Clear CAN ID filter after the disclosure click. The previous assertion that the dock subtree was absent is not established: the test previously printed only the first 40 named nodes.
+- Move the disclosure and its individual actions to the top of the scrollable filter editor, use a stable explicit UI scope and request repaint on open/close. This addresses potential clipping and makes actions independent of the height of the filter form; the actual failure mechanism still requires native confirmation. Preserve the existing pointer click and result assertion; additionally require both individual clear actions to exist. Expand AT-SPI failure diagnostics to 300 named nodes.
+- Reconcile main `3941b04a`, preserving #388 shared control contrast changes and its documentation. No capture, query, persistence or requirement-status change. Fresh exact-head checks required.
+
 ## Package A — native filter accessibility repair (2026-12-12)
 
 - Exact head `1e3a08e5`: Windows native desktop, Windows layout recovery and both project-state jobs passed. Workspace Rust formatting failed on both OSes (one reported hunk in `trace_signals.rs`); applied exact formatter output. Linux native desktop failed in `verify_trace_filters` after opening Active filters: 2: the next Clear CAN ID filter action had no AT-SPI screen position, and the dock subtree was absent from the observed accessibility tree. The precise underlying popup failure is not established.
@@ -42,6 +48,36 @@ Status: active implementation and native qualification pending; **not a complete
 | REQ-UX-025/026 (Accepted) | Existing filter keyboard alternatives retained; shared drop component | Empty-table, Inspector and native accessibility acceptance still open |
 
 - Local Git checkout blocked by DNS resolution; no cargo, rustc or rustfmt available. No local formatting, build, tests, native screenshots, hardware tests, memory/FPS/row-count measurements or manual OS accessibility runs performed. Use exact-head workspace and native desktop PR CI; do not merge on pending or failed checks. Full DEV-025 remains In Progress.
+
+## Shared design-system CI repair and reconciliation (2026-12-12)
+
+- Previous head `6cfb984` failed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48990458014) formatting on both platforms (both project-state jobs passed), and [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48990458016): Windows showcase UI Automation exited before the window, while Linux X11 failed keyboard Jump to Live in the freeze/scroll-away phase. Both release builds and basic showcase smoke passed. The Windows test launches `--demo-workspace`; the new strict parser rejected it. Restored that compatibility flag and applied exact CI formatter output in `c403bd7` / `c0d6786`. No test weakening. X11 Trace behavior remains separately owned; fresh combined CI is required. Incorporated main `150d22b` including #389 screenshot provenance, retaining both documentation histories and all intervening main files.
+
+## Shared design-system qualification checkpoint (2026-12-12)
+
+- Main `268b8015a06758eaa706afeea3e1212664a76c9b`: #371 shared V2, #373 selection/Inspector, #377 shell and #379 mandatory Craft host are integrated. Older staged-host and unresolved #379 descriptions below are historical. #374 remains the unified save draft; #383–#387 are independent active widget drafts.
+- Branch `fix/DEV-025-shared-control-contrast` owns the shared design-system mapping and native example only. Existing native control API signatures are preserved; use `control_outline_for` for essential neutral control edges instead of local colors. Dark edge minimum on canonical opaque surfaces improves from 2.53:1 to 4.69:1, Light minimum 3.51:1. No plot palette approval or font adoption. See [shared design-system evidence](DEV-025-design-reference-v2.md) for contrast method, tests, font provenance and consumer guidance.
+- No complete consumer audit, rendered contrast, native screenshot or CI claim for this increment. Shared document edits must be reconciled with the active module PRs; no productive module renderer is changed by this branch. REQ-UX-019/026/027 retain Accepted status; DEV-025 remains In Progress.
+
+## Shared design-system continuation and renderer source scan (2026-12-12)
+
+Baseline main `268b8015a06758eaa706afeea3e1212664a76c9b`. This is a bounded static source inventory, not visual or accessibility qualification. Cross-checked the 15 built-in kinds in `project_pages.rs`, the `plugin.native` binding and the actual panel dispatch in `main.rs`. Inspected the production portions of 32 source files (common test-module tails excluded where present) for direct shared component calls, direct native controls/grids, explicit color constructors, local style/spacing mutations and row virtualization geometry. Aliases, macros, dynamic provider output, indirect helpers and native rendered results require separate inspection; absence of a lexical match does not establish compliance.
+
+| Consumer family | Baseline source evidence and remaining work | Coordination |
+| --- | --- | --- |
+| Root, shell, pages, launcher, Inspector | `main.rs:84,3576,6339`: legacy theme initialization/success role is still live despite mandatory Craft root; migrated scopes coexist. `project_ui.rs`, `project_start.rs`, `project_navigation.rs`, `project_pages.rs`, `property_inspector.rs`, `craft_next_host.rs` inspected; shared shell/Inspector calls exist. Missing/unavailable widget presentation remains an explicit review target (`project_pages.rs:214`). | #374 and integrator own overlapping root/project files; no edit in #388. |
+| Trace / Comparison / extra Trace | `main.rs:1143,1674` local spacing, `1886,1900` fixed `trace_signals::LINE_HEIGHT` in virtual rows. `trace_controls.rs`, `trace_filter_ui.rs`, `trace_tools.rs`, `trace_bus_events.rs`, `trace_signals.rs` inspected. Preserve exact fixed-height virtual child-line contracts and acquisition independence while migrating density. | #383 |
+| Graphics, Numeric, Signal Explorer | `plot.rs` consumes shared signal styles; `signals.rs:52,1091` uses a fixed 22-point Explorer row in baseline. Same-signal multi-bus style identity reported open by #386; retain production palette. | #386 |
+| Measurement Configuration | `project_ui.rs:1275,1288` native heading and raw assignment grid; `channel_map_ui.rs` also inspected. | #385 / #374 |
+| CANopen Network Explorer / Monitor | `canopen_panel.rs:303,447,508,575` local heading and node/dictionary/audit grids; `canopen_live.rs:580,631,642` local headings and live-node grid. No direct shared component calls in the bounded scan; needs a disjoint migration owner. Preserve physical command gates. | Separate module handoff required |
+| XCP Measurement & Monitor | Dispatched through the project-owned `View::Xcp` path at `project_pages.rs:208`. `project_pages/xcp.rs:414,428,436,902` uses direct native controls; `710,914,1036` builds raw catalog/draft/packet grids. Full behavior and native qualification remain open; do not infer shared coverage from host alone. | Separate module handoff required |
+| Diagnostics, Bus Statistics, Access & Audit, Scripts | `diagnostics_panel.rs`, `bus_stats_panel.rs`, `access_panel.rs`, `script_ui.rs` have direct shared component usage in baseline (merged #381/#376/#382); native behavior and full consistency remain unqualified. | Existing module owners |
+| TX, Sequence, Trigger | `send_panel.rs`, `sequence_panel.rs`, `trigger_panel.rs` retain direct native controls on baseline; preserve authorization and scheduler behavior. | #384 |
+| Recording / Replay / Spill | `recording_ui.rs`, `spill_ui.rs` retain direct native controls in baseline; preserve capture vs recording vs display pause and bounded I/O. | #390 |
+| Plugins / J1939 | `plugin_ui.rs`, `plugin_ui/j1939.rs`, timeline and workbench inspected. Timeline `298,379` fixes virtual rows at 22/20 points; workbench `463,540` at 20 points and contains local grids. Dynamic provider UI requires separate coverage. | #387 |
+| Shared icon geometry | `toolbar_icons.rs` inspected; native shared painter remains the contract, no new icon source. | #388 / design-system owner |
+
+No blanket visual changes to these renderer paths. Findings refer to the inspected main, not an assertion that the parallel branch still has the same defect. #389 owns screenshot provenance, #390 owns recording/replay. #388 continues shared outline/semantic state changes and native showcase profiles; no runtime or palette approval changes. The formatter correction is based on actual failed CI. See [shared design evidence](DEV-025-design-reference-v2.md) for contrast/typography tests, exact profile commands and remaining native gates. DEV-025 remains In Progress.
 
 ## Integrated module increment (2026-12-11)
 
