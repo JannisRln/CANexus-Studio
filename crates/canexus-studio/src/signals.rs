@@ -314,13 +314,14 @@ impl GraphicsInstance {
             resolved: HashSet::new(),
             unresolved: Vec::new(),
             drop_notice: None,
-            numeric_precision: None,
+            numeric_precision: preferences.numeric_precision,
         }
     }
 
     fn preferences(&self) -> PlotPreferences {
         let mut preferences = self.plot.preferences();
         preferences.bindings.clone_from(&self.bindings);
+        preferences.numeric_precision = self.numeric_precision;
         preferences
     }
 }
@@ -2269,6 +2270,21 @@ mod tests {
     }
 
     #[test]
+    fn numeric_precision_round_trips_in_existing_widget_preferences() {
+        let old = serde_json::json!({"lanes": "overlay", "follow": true, "follow_window": 30.0});
+        let mut preferences: PlotPreferences = serde_json::from_value(old).unwrap();
+        assert_eq!(preferences.numeric_precision, None);
+        preferences.numeric_precision = Some(7);
+        let encoded = serde_json::to_string(&preferences).unwrap();
+        let decoded: PlotPreferences = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.valid());
+        let instance = GraphicsInstance::new(Panel::ProjectWidget(1), decoded.clone());
+        assert_eq!(instance.preferences(), decoded);
+        preferences.numeric_precision = Some(10);
+        assert!(!preferences.valid());
+    }
+
+    #[test]
     fn project_graphics_share_decoder_but_not_bindings_or_view_state() {
         let mut workspace = SignalWorkspace::new();
         workspace.load_demo_blocking();
@@ -2290,6 +2306,7 @@ mod tests {
         graphics.instances[1].numeric_precision = Some(2);
         assert_eq!(graphics.instances[0].numeric_precision, None);
         assert_eq!(graphics.instances[1].numeric_precision, Some(2));
+        other.numeric_precision = Some(2);
         assert_eq!(
             workspace.project_graphics_preferences(),
             vec![(a, saved), (b, other)]

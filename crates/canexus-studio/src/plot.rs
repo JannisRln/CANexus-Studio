@@ -231,6 +231,9 @@ pub(crate) struct PlotPreferences {
     pub(crate) lanes: LaneMode,
     pub(crate) follow: bool,
     pub(crate) follow_window: f64,
+    /// Decimal precision for Numeric Display; absent means automatic formatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) numeric_precision: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bindings: Vec<SignalBinding>,
 }
@@ -241,6 +244,7 @@ impl Default for PlotPreferences {
             lanes: LaneMode::Overlay,
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
+            numeric_precision: None,
             bindings: Vec::new(),
         }
     }
@@ -249,6 +253,7 @@ impl Default for PlotPreferences {
 impl PlotPreferences {
     pub(crate) fn valid(&self) -> bool {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
+            && self.numeric_precision.is_none_or(|digits| digits <= 9)
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
             && self.bindings.iter().all(SignalBinding::valid)
             && self
@@ -347,6 +352,7 @@ impl PlotState {
             lanes: self.lanes,
             follow: self.follow,
             follow_window: self.follow_window,
+            numeric_precision: None,
             bindings: Vec::new(),
         }
     }
@@ -1669,6 +1675,7 @@ mod tests {
             lanes: LaneMode::Lanes,
             follow: false,
             follow_window: 12.5,
+            numeric_precision: None,
             bindings: Vec::new(),
         };
         let mut plot = PlotState::default();
