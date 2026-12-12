@@ -194,13 +194,20 @@ pub fn chrome<R>(
     };
     let t = theme_for(ui.visuals());
     egui::Frame::new()
-        .fill(t.surface_container)
+        .fill(chrome_fill(kind, &t))
         .stroke(egui::Stroke::new(fixed.separator, t.outline_variant))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(0.0));
             ui.set_min_height((height - fixed.separator * 2.0).max(0.0));
             ui.horizontal_wrapped(contents).inner
         })
+}
+
+fn chrome_fill(kind: ChromeKind, tokens: &super::ThemeTokens) -> egui::Color32 {
+    match kind {
+        ChromeKind::PageStrip => tokens.surface_container_high,
+        _ => tokens.surface_container,
+    }
 }
 
 /// A toolbar group keeps related actions together without assigning shortcuts.
@@ -224,8 +231,7 @@ pub fn page_tab_with_sense(
     sense: egui::Sense,
 ) -> egui::Response {
     ui.scope(|ui| {
-        let t = theme_for(ui.visuals());
-        ui.visuals_mut().selection.bg_fill = t.surface_container_lowest;
+        style_page_tab(ui.visuals_mut(), selected);
         ui.add(
             egui::Button::selectable(selected, label)
                 .corner_radius(Radius::Default.corner())
@@ -233,6 +239,24 @@ pub fn page_tab_with_sense(
         )
     })
     .inner
+}
+
+fn style_page_tab(v: &mut egui::Visuals, selected: bool) {
+    let t = theme_for(v);
+    v.selection.bg_fill = t.surface_container_lowest;
+    v.selection.stroke = egui::Stroke::new(chrome_metrics().separator, t.primary);
+    if selected {
+        v.override_text_color = Some(t.on_surface);
+    } else {
+        v.override_text_color = None;
+        v.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+        v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        v.widgets.inactive.fg_stroke.color = t.on_surface_variant;
+        v.widgets.hovered.bg_fill = t.surface_container;
+        v.widgets.hovered.weak_bg_fill = t.surface_container;
+        v.widgets.hovered.fg_stroke.color = t.on_surface;
+    }
 }
 
 /// Standard labelled widget title with an optional host-owned action group.
@@ -437,6 +461,57 @@ mod tests {
                 assert_eq!(v.widgets.inactive.fg_stroke.color, text);
                 assert!(v.widgets.active.bg_stroke.width > v.widgets.hovered.bg_stroke.width);
             }
+        }
+    }
+
+    #[test]
+    fn page_chrome_distinguishes_navigation_and_tab_states() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let style = ctx.style_of(theme);
+            let tokens = theme_for(&style.visuals);
+            assert_eq!(
+                chrome_fill(ChromeKind::PageStrip, &tokens),
+                tokens.surface_container_high
+            );
+            for kind in [
+                ChromeKind::Menu,
+                ChromeKind::GlobalToolbar,
+                ChromeKind::WidgetToolbar,
+                ChromeKind::WidgetTitle,
+                ChromeKind::StatusBar,
+            ] {
+                assert_eq!(chrome_fill(kind, &tokens), tokens.surface_container);
+            }
+
+            let mut selected = style.visuals.clone();
+            style_page_tab(&mut selected, true);
+            assert_eq!(selected.selection.bg_fill, tokens.surface_container_lowest);
+            assert_eq!(selected.selection.stroke.color, tokens.primary);
+            assert_eq!(selected.override_text_color, Some(tokens.on_surface));
+
+            let mut inactive = style.visuals.clone();
+            style_page_tab(&mut inactive, false);
+            assert_eq!(
+                inactive.widgets.inactive.bg_fill,
+                egui::Color32::TRANSPARENT
+            );
+            assert_eq!(inactive.widgets.inactive.bg_stroke, egui::Stroke::NONE);
+            assert_eq!(
+                inactive.widgets.inactive.fg_stroke.color,
+                tokens.on_surface_variant
+            );
+            assert_eq!(
+                inactive.widgets.hovered.weak_bg_fill,
+                tokens.surface_container
+            );
+            assert_eq!(inactive.widgets.hovered.fg_stroke.color, tokens.on_surface);
+            assert_eq!(inactive.widgets.active, style.visuals.widgets.active);
+            assert_eq!(
+                inactive.widgets.hovered.bg_stroke,
+                style.visuals.widgets.hovered.bg_stroke
+            );
         }
     }
 
