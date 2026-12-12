@@ -61,9 +61,12 @@ fn dynamic_driver_lifecycle() {
     assert!(matches!(port.poll(), Ok(Poll::Empty)));
     assert!(matches!(port.poll(), Err(Error::Driver(99))));
     assert!(matches!(port.poll(), Err(Error::Faulted)));
+    assert!(matches!(port.arm_tx(), Err(Error::Faulted)));
     port.close().unwrap();
     port.close().unwrap();
     assert!(matches!(port.poll(), Err(Error::Closed)));
+    assert!(matches!(port.arm_tx(), Err(Error::Closed)));
+    assert!(!port.is_tx_armed());
 }
 
 #[test]
@@ -224,11 +227,6 @@ fn transmit_needs_transmit_mode_and_an_explicit_arm() {
         port.transmit(&classic(0x7fe, &[])),
         Err(Error::Driver(77))
     ));
-    assert!(matches!(
-        port.transmit(&classic(0x7fd, &[])),
-        Err(Error::Driver(status::BUS_OFF))
-    ));
-    assert!(matches!(port.poll(), Ok(Poll::Empty)));
     // A Classic channel refuses FD frames before reaching the driver.
     let fd = CanFrame::new(CanId::standard(1).unwrap(), CanFrameFlags::FD, 0, &[]).unwrap();
     assert!(matches!(port.transmit(&fd), Err(Error::FrameNotSupported)));
@@ -237,6 +235,29 @@ fn transmit_needs_transmit_mode_and_an_explicit_arm() {
         port.transmit(&classic(0x100, &[1])),
         Err(Error::TxDisarmed)
     ));
+    port.arm_tx().unwrap();
+    assert!(matches!(
+        port.transmit(&classic(0x7fd, &[])),
+        Err(Error::Driver(status::BUS_OFF))
+    ));
+    assert!(matches!(port.poll(), Ok(Poll::Empty)));
+    assert!(!port.is_tx_armed());
+    assert!(matches!(port.arm_tx(), Err(Error::Driver(status::BUS_OFF))));
+    assert!(matches!(
+        port.transmit(&classic(0x100, &[1])),
+        Err(Error::Driver(status::BUS_OFF))
+    ));
+    port.close().unwrap();
+    let mut fresh = open(OpenMode::Transmit, timing).unwrap();
+    assert!(!fresh.is_tx_armed());
+    fresh.arm_tx().unwrap();
+    assert_eq!(
+        fresh.transmit(&classic(0x100, &[1])).unwrap(),
+        TxOutcome::Accepted
+    );
+    fresh.close().unwrap();
+    assert!(!fresh.is_tx_armed());
+    assert!(matches!(fresh.arm_tx(), Err(Error::Closed)));
 }
 
 #[test]
@@ -384,6 +405,28 @@ fn scheduler_drives_the_worker_only_after_arming() {
     assert!(!health.tx_armed);
     assert_eq!((health.tx_accepted, health.tx_queue_full), (1, 1));
     assert!(health.caps.unwrap().transmit);
+
+    // The real worker must revoke TX at the driver boundary, without waiting
+    // for the UI or scheduler to process the fault report.
+    tx.arm().unwrap();
+    let bus_off = start(&mut scheduler, 0x7fd).remove(0);
+    tx.submit(bus_off.request, bus_off.frame).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut reports = Vec::new();
+    while reports.is_empty() && Instant::now() < deadline {
+        reports.extend(tx.take_reports(8));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].request, bus_off.request);
+    assert_eq!(reports[0].result, Err(TxFault::BusOff));
+    scheduler
+        .fail(bus_off.request, TxFault::BusOff.failure())
+        .unwrap();
+    assert!(!tx.is_armed());
+    assert_eq!(tx.arm(), Err(TxFault::BusOff));
+    assert_eq!(tx.submit(ok.request, ok.frame), Err(TxFault::BusOff));
+    assert_eq!(worker.health().phase, Phase::Running);
     worker.stop().unwrap();
     assert_eq!(tx.arm(), Err(TxFault::Disconnected));
     session.stop();
