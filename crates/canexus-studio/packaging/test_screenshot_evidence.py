@@ -4,7 +4,7 @@ import hashlib
 import struct
 import unittest
 
-from screenshot_evidence import evidence
+from screenshot_evidence import evidence, recovery_evidence
 
 
 class ScreenshotEvidenceTests(unittest.TestCase):
@@ -50,6 +50,38 @@ class ScreenshotEvidenceTests(unittest.TestCase):
         result = self.describe(mode="--preview", theme="dark")
         self.assertEqual(result["widget_state"]["mode"], "chronological")
         self.assertEqual(result["theme"], "dark")
+
+
+class RecoveryEvidenceTests(unittest.TestCase):
+    def describe(self, **overrides):
+        sha = "a" * 40
+        png = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+               + struct.pack(">II", 720, 540) + b"\x00" * 9)
+        args = dict(png=png, identity={"commit": sha, "os": "linux"}, checkout=sha,
+                    display=[2160, 1350], scale=1.5, geometry=[120, 90, 720, 540],
+                    floating={"id": 72831, "monitor": {"name": "connected", "scale": 1.5},
+                              "native": [80, 60, 480, 360]}, restart=False)
+        args.update(overrides)
+        return recovery_evidence(**args)
+
+    def test_records_geometry_without_claiming_physical_qualification(self):
+        result = self.describe()
+        self.assertEqual(result["native_client_rect_px"], [120, 90, 720, 540])
+        self.assertEqual(result["floating_id"], 72831)
+        self.assertEqual(result["persisted_native_rect_points"], [80, 60, 480, 360])
+        self.assertIsNone(result["observed_dpi_scale"])
+        self.assertEqual(result["qualification"], "capture_only_uniform_dpi")
+        self.assertEqual(self.describe(restart=True)["test_case"],
+                         "native-x11-monitor-recovery-restart")
+
+    def test_rejects_stale_or_unreachable_capture(self):
+        for overrides in ({"identity": {"commit": "b" * 40, "os": "linux"}},
+                          {"geometry": [-1, 0, 720, 540]},
+                          {"geometry": [1600, 0, 720, 540]},
+                          {"geometry": [120, 90, 721, 540]},
+                          {"png": b"invalid"}, {"scale": float("inf")}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.describe(**overrides)
 
 
 if __name__ == "__main__":
