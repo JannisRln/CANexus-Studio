@@ -260,3 +260,11 @@ Current evidence: catalog completeness and 31 PNG/HTML path existence checked ag
 
 - [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) is an isolated Bus Statistics interaction preparation (head `5d86c168ea6a452526047783e1b0596e9ff4e41e`): keep loss, retention, unknown-value legend, errors and counters in the main content; move explanatory methodology into existing native disclosure. A headless regression test checks initial collapse. Shared V2 visual conversion and native qualification remain open. No Rust checks completed at the time of this note.
 - [#373](https://github.com/JannisRln/CANexus-Studio/pull/373) now owns the typed Explorer-to-Graphics/Numeric drop increment in signals.rs and trace_filter_ui.rs. [#374](https://github.com/JannisRln/CANexus-Studio/pull/374) now owns the core unified portable save increment. Coordination comments posted in both PRs and [#371](https://github.com/JannisRln/CANexus-Studio/pull/371#issuecomment-7610550185) for shared component consumer requirements. These messages do not imply approval by the owners. No independent shell or UX qualification agent session is accessible here.
+
+
+## Package E implementation checkpoint (2026-12-12)
+
+- Branch `feat/DEV-025-canopen-v2`, source checkpoint `7527cd91f49d4dfa77c60b3a6127f4419049a74a`. Shared native scope, semantic passive/uncertain/loss status, channel/node-qualified filtered virtual rows, retained NMT selection and existing authorization, shared explorer grids and description/history density. New deterministic cross-channel and filter-order test. Existing monitor/SDO/NMT/description fixtures retained.
+- Reference patterns: C/T1 for passive monitor; C/M/T1 for explorer. No dedicated protocol Stitch screen. Native reference comparison not performed.
+- Local checkout fails DNS, Cargo/GUI unavailable. Rustfmt, Clippy, build, tests and native CI have not yet been verified for this branch. No requirement or task promoted.
+- Remaining: Shared Inspector and typed protocol signal handoff, complete hierarchy, per-widget persisted filters, native screenshots and full platform/DPI/keyboard/performance acceptance. No new physical or virtual service capabilities.
