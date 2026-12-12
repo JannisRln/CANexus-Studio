@@ -12,7 +12,7 @@ use craft_behavior::{
     dock::{Floating, Layout, Node, Permissions, SplitSize, Workspace},
     Axis,
 };
-use craft_host::target::ShellInfo;
+use craft_host::target::{Backend, ShellInfo};
 use craft_ui::{
     docking::{
         DockContent, Floating as LegacyFloating, Layout as LegacyLayout, Monitor,
@@ -102,7 +102,10 @@ pub(crate) struct Host {
 
 impl Host {
     pub(crate) fn install(ctx: &egui::Context) -> Result<Self, InstallError> {
-        let spec = InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows));
+        // ShellInfo::current defaults to X11. Match winit's native backend
+        // selection so Wayland does not advertise desktop window positions.
+        let shell = ShellInfo::current().backend(Backend::from_env());
+        let spec = InstallSpec::new(shell, Arc::new(SystemWindows));
         embed::install(ctx, spec, &UiFonts::new(&I18nScripts))?;
         Ok(Self::default())
     }

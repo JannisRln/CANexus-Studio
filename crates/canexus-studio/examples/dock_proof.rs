@@ -17,7 +17,7 @@ use std::{
 
 use canexus_project::{DockAxis, DockNode, WidgetInstance, WorkspacePage};
 use craft_behavior::dock::{Permissions, Workspace};
-use craft_host::target::ShellInfo;
+use craft_host::target::{Backend, ShellInfo};
 use craft_ui::{
     contract::{Bind, BodyCx, Tracked},
     docking::{DockConfig, DockPanels, PanelSpec, PanelSpecs},
@@ -212,7 +212,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "CANexus Studio | Craft next docking proof",
         options,
         Box::new(move |cc| {
-            let spec = InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows));
+            let shell = ShellInfo::current().backend(Backend::from_env());
+            let spec = InstallSpec::new(shell, Arc::new(SystemWindows));
             embed::install(&cc.egui_ctx, spec, &UiFonts::new(&I18nScripts))?;
             Ok(Box::new(App {
                 page,

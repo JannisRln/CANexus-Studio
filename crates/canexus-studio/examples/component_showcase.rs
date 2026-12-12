@@ -8,7 +8,7 @@ mod native_renderer;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use craft_behavior::dock::{Layout, Node, Permissions, Workspace};
-use craft_host::target::ShellInfo;
+use craft_host::target::{Backend, ShellInfo};
 use craft_ui_next::{
     contract::{Bind, BodyCx, PlainData, Tracked},
     docking::{DockConfig, DockPanels, PanelSpec, PanelSpecs},
@@ -671,7 +671,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             design_system::configure_theme(&creation.egui_ctx);
-            let spec = InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows));
+            let shell = ShellInfo::current().backend(Backend::from_env());
+            let spec = InstallSpec::new(shell, Arc::new(SystemWindows));
             embed::install(&creation.egui_ctx, spec, &UiFonts::new(&I18nScripts))?;
             Ok(Box::new(App {
                 theme: egui::ThemePreference::System,
