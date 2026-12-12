@@ -286,16 +286,23 @@ pub(crate) fn recover_page_position(size: [u32; 2], monitors: &[Monitor]) -> Opt
     if size.contains(&0) {
         return None;
     }
-    let usable = |monitor: &&Monitor| {
-        monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT
+    let usable =
+        |monitor: &&Monitor| monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT;
+    // Prefer a display that fits the saved window. Otherwise maximize the
+    // visible area without silently resizing the saved layout.
+    let visible_area = |monitor: &Monitor| {
+        monitor.rect[2].min(size[0] as f32) * monitor.rect[3].min(size[1] as f32)
     };
-    // Prefer a display that fits the saved window. A small display sorted
-    // first by desktop origin must not hide a window that fits another one.
     let monitor = monitors
         .iter()
         .filter(usable)
         .find(|monitor| monitor.rect[2] >= size[0] as f32 && monitor.rect[3] >= size[1] as f32)
-        .or_else(|| monitors.iter().find(usable))?;
+        .or_else(|| {
+            monitors
+                .iter()
+                .filter(usable)
+                .max_by(|a, b| visible_area(a).total_cmp(&visible_area(b)))
+        })?;
     let [x, y, width, height] = monitor.rect;
     let offset_x = ((width - size[0] as f32) / 2.0).max(0.0);
     let offset_y = ((height - size[1] as f32) / 2.0).max(0.0);
@@ -381,7 +388,7 @@ mod tests {
             logical_monitors(&[physical(-800, 800, 1.0), physical(0, 1920, 1.0)], 1.0, 1.0);
         let size = [1200, 600];
         assert_eq!(recover_page_position(size, &monitors), Some([360, 240]));
-        assert_eq!(recover_page_position([2000, 1200], &monitors), Some([-800, 0]));
+        assert_eq!(recover_page_position([2000, 1200], &monitors), Some([0, 0]));
         assert!(recover_page_position([0, 600], &monitors).is_none());
         assert!(!page_position_reachable([0, 0], [0, 600], &monitors));
     }
