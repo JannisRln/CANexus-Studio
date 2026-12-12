@@ -70,10 +70,9 @@ pub struct RecordingUi {
     open_job: Option<OpenJob>,
     open_message: Option<(StatusKind, String)>,
     offline: Option<OfflineSession>,
-    /// File identity of the recording being opened / open (bookmark key).
-    pending_identity: Option<crate::trace_bookmarks::RecordingKey>,
+    /// File identity of the open recording (bookmark key).
     identity: Option<crate::trace_bookmarks::RecordingKey>,
-    seek_drag: Option<f32>,
+    seek_drag: Option<f64>,
     range_start_text: String,
     range_end_text: String,
     range_input_error: Option<String>,
@@ -120,7 +119,6 @@ impl RecordingUi {
             open_job: None,
             open_message: None,
             offline: None,
-            pending_identity: None,
             identity: None,
             seek_drag: None,
             range_start_text: String::new(),
@@ -190,14 +188,17 @@ impl RecordingUi {
         self.recovery.poll();
         self.poll_preferences();
         let mut change = None;
-        let finished = self.open_job.as_ref().and_then(OpenJob::take_result);
+        let finished = self
+            .open_job
+            .as_ref()
+            .and_then(|job| job.take_result().map(|result| (result, job.identity())));
         match finished {
-            Some(Ok(opened)) => {
+            Some((Ok(opened), identity)) => {
                 self.open_job = None;
                 match OfflineSession::start_with_signals(opened, self.signals.clone()) {
                     Ok(session) => {
                         self.offline = Some(session);
-                        self.identity = self.pending_identity.take();
+                        self.identity = identity;
                         self.open_message = None;
                         self.reset_replay_inputs();
                         change = Some(ViewChange::SourceSwitched);
@@ -205,11 +206,11 @@ impl RecordingUi {
                     Err(error) => self.open_message = Some((StatusKind::Error, error)),
                 }
             }
-            Some(Err(OpenError::Cancelled)) => {
+            Some((Err(OpenError::Cancelled), _)) => {
                 self.open_job = None;
                 self.open_message = Some((StatusKind::Warning, "Opening cancelled".into()));
             }
-            Some(Err(error)) => {
+            Some((Err(error), _)) => {
                 self.open_job = None;
                 self.open_message = Some((StatusKind::Error, error.to_string()));
             }
@@ -315,11 +316,6 @@ impl RecordingUi {
     }
 
     fn setup_contents(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Bus Recorder");
-        let view = self.controller.view();
-        if view.phase == RecordingPhaseView::Idle {
-            components::status(ui, StatusKind::Neutral, "Not recording");
-        }
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
                 components::text_field(
@@ -347,8 +343,8 @@ impl RecordingUi {
             }
         });
         ui.separator();
-        ui.strong("Open an existing recording");
-        ui.weak("Offline replay is passive; it never transmits to hardware.");
+        ui.strong("Open an existing recording")
+            .on_hover_text("Offline replay is passive; it never transmits to hardware.");
         ui.horizontal_wrapped(|ui| {
             components::text_field(
                 ui,
@@ -614,11 +610,6 @@ impl RecordingUi {
         self.open_message = None;
         self.open_job = None;
         let path = PathBuf::from(self.open_path.trim());
-        // Imported logs replay from a temporary conversion whose sequence
-        // determinism is unverified: their bookmarks stay session-only.
-        self.pending_identity = crate::trace_bookmarks::RecordingKey::of(&path)
-            .ok()
-            .filter(|_| path.is_file() && crate::import::format_of(&path).is_none());
         match OpenJob::start(path) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => {
@@ -735,7 +726,7 @@ impl RecordingUi {
                 self.seek_drag = Some(position);
             } else if slider.drag_stopped() || (slider.changed() && self.seek_drag.is_none()) {
                 self.seek_drag = None;
-                seek = Some((f64::from(position) * status.duration_ns as f64) as u64);
+                seek = Some((position * status.duration_ns as f64).round() as u64);
             }
             ui.label(position_text(&status, self.seek_drag));
             ui.label(format!(
@@ -903,11 +894,11 @@ fn speed_milli(speed: Speed) -> Option<u32> {
     }
 }
 
-fn fraction(position: u64, duration: u64) -> f32 {
+fn fraction(position: u64, duration: u64) -> f64 {
     if duration == 0 {
         0.0
     } else {
-        (position as f64 / duration as f64).clamp(0.0, 1.0) as f32
+        (position as f64 / duration as f64).clamp(0.0, 1.0)
     }
 }
 
@@ -981,9 +972,9 @@ fn range_summary(status: &PlayerStatus) -> String {
     }
 }
 
-fn position_text(status: &PlayerStatus, drag: Option<f32>) -> String {
+fn position_text(status: &PlayerStatus, drag: Option<f64>) -> String {
     let position = drag.map_or(status.position_ns, |fraction| {
-        (f64::from(fraction) * status.duration_ns as f64) as u64
+        (fraction * status.duration_ns as f64).round() as u64
     });
     format!(
         "{:.3} s / {:.3} s{}",
@@ -1180,6 +1171,32 @@ mod tests {
             range_summary(&status),
             "Range: 1.000 s to 2.500 s, loop 3 done"
         );
+    }
+
+    #[test]
+    fn configuration_renders_across_themes_densities_and_scales() {
+        use canexus_studio::design_system::{configure_density, Density};
+
+        let mut recording = RecordingUi::new();
+        let context = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&context, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    context.set_pixels_per_point(scale);
+                    let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                        recording.setup(ui);
+                        recording.capture_controls(ui, false, None);
+                        design_system::native_scope(ui, |ui| recording.recording_settings(ui));
+                        assert!(recording.replay_bar(ui).is_none());
+                    });
+                    output.textures_delta.clear();
+                    assert!(!recording.controller.is_busy());
+                    assert!(recording.open_job.is_none());
+                }
+            }
+        }
     }
 
     #[test]
