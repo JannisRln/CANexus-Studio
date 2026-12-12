@@ -1053,8 +1053,51 @@ mod tests {
                 assert!(contrast(foreground, background) >= 4.5);
             }
             let t = theme_tokens(theme);
-            assert!(contrast(t.on_primary, t.primary) >= 4.5);
-            assert!(contrast(t.on_error, t.error) >= 4.5);
+            for (name, background, foreground) in [
+                ("background", t.background, t.on_background),
+                ("surface", t.surface, t.on_surface),
+                ("surface variant", t.surface_variant, t.on_surface_variant),
+                ("inverse surface", t.inverse_surface, t.inverse_on_surface),
+                ("primary", t.primary, t.on_primary),
+                ("primary container", t.primary_container, t.on_primary_container),
+                ("secondary", t.secondary, t.on_secondary),
+                ("secondary container", t.secondary_container, t.on_secondary_container),
+                ("tertiary", t.tertiary, t.on_tertiary),
+                ("tertiary container", t.tertiary_container, t.on_tertiary_container),
+                ("success", t.success, t.on_success),
+                ("success container", t.success_container, t.on_success_container),
+                ("warning", t.warning, t.on_warning),
+                ("warning container", t.warning_container, t.on_warning_container),
+                ("error", t.error, t.on_error),
+                ("error container", t.error_container, t.on_error_container),
+            ] {
+                let ratio = contrast(foreground, background);
+                assert!(ratio >= 4.5, "{theme:?} {name}: {ratio:.2}:1");
+            }
+        }
+    }
+
+    #[test]
+    fn native_typography_preserves_reference_sizes_and_fallback_families() {
+        for role in [
+            TypographyRole::DisplayLg,
+            TypographyRole::DisplayLgMobile,
+            TypographyRole::HeadlineMd,
+            TypographyRole::TitleSm,
+            TypographyRole::BodyMd,
+            TypographyRole::BodySm,
+            TypographyRole::LabelMd,
+            TypographyRole::LabelSm,
+            TypographyRole::MonoMd,
+            TypographyRole::MonoSm,
+        ] {
+            let font = role.font();
+            let family = match role {
+                TypographyRole::MonoMd | TypographyRole::MonoSm => egui::FontFamily::Monospace,
+                _ => egui::FontFamily::Proportional,
+            };
+            assert_eq!(font.size, role.token().size);
+            assert_eq!(font.family, family);
         }
     }
 
