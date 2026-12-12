@@ -2,6 +2,25 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Package A — isolated Trace tools increment (2026-12-12)
+
+- Baseline main `72e8e733e5b0f49a8cca004d8b6bdbbc3fee21be`; workspace CI, native desktop, Windows layout recovery and script engine workflows reported success on that baseline only. #373 merged; #374 and #379 are still drafts and overlap the shared `main.rs` host. Branch `feat/DEV-025-trace-v2-tools` owns only `trace_tools.rs`, `trace_filter_ui.rs`, `trace_bus_events.rs` and package documentation.
+- Inspected T0/T1 design PNGs and HTML control structure. These are illustrative references, not native captures. Preserve the existing view/measurement separation, named filters, source identity fences, bounded copy/export, visible-window merge and independent search/selection state.
+- Find: shared labelled field, selectable mode buttons, existing vector navigation/close icons with accessible names and tooltips; selected rows retain selection fill when matching the search; mode switch clears stale cap notices; notice expiry requests one deferred repaint rather than a periodic tick. Existing amber Find highlights are retained as a compatibility deviation until the full table visual contract is coordinated.
+- Pass/Stop: shared buttons, checkboxes, menu, semantic diagnostics and typed drop zone; existing payload validation and keyboard menu alternatives remain authoritative. Bus events: shared toggle and warning/error roles; existing event merge, explicit loss text and visibility conditions unchanged.
+- No changes to acquisition, retention, projection, project schema, query, recording, host or Inspector contracts. Native visual migration of the actual table, density-consistent frame/bus/child row geometry, numeric typography, empty table, combined host, selection/Inspector journeys and portable persistence remain open. The existing native X11 fixture explicitly asserts the current empty-table message; coordinate a replacement assertion with #379 rather than silently deleting it.
+- Traceability (no requirement status changed):
+
+| Requirement | Implementation / test | Evidence |
+|---|---|---|
+| REQ-TRACE-027 (Accepted) | Per-view selection and Find state retained; `switching_modes_clears_the_selection_limit_notice`, `selected_find_match_keeps_selection_fill_in_both_themes`; existing independent view tests | Added; exact-head CI pending |
+| REQ-TRACE-059/060 (Accepted) | Shared native filter controls and typed drop target; `rendering_filter_groups_does_not_change_view_configuration`, existing group and source-revision tests | Added; exact-head CI pending; physical DnD and keyboard acceptance open |
+| REQ-TRACE-012/013/017 (Proposed) | Shared Find controls, existing Ctrl+F/F3/copy/export tests; bounded search scope retained | No requirement promotion; exact-head CI pending |
+| REQ-TRACE-019/050 | Shared bus-event feedback and existing virtual merge tests | Exact-head CI pending |
+| REQ-UX-025/026 (Accepted) | Existing filter keyboard alternatives retained; shared drop component | Empty-table, Inspector and native accessibility acceptance still open |
+
+- Local Git checkout blocked by DNS resolution; no cargo, rustc or rustfmt available. No local formatting, build, tests, native screenshots, hardware tests, memory/FPS/row-count measurements or manual OS accessibility runs performed. Use exact-head workspace and native desktop PR CI; do not merge on pending or failed checks. Full DEV-025 remains In Progress.
+
 ## Integrated module increment (2026-12-11)
 
 All four scoped PRs merged into main on owner direction following successful checks on the exact refreshed heads. The prior checkpoints below are historical.
