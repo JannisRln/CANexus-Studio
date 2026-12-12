@@ -209,7 +209,7 @@ impl Maintenance {
         let description = action.description();
         let response = ds::dialog(
             ctx,
-            egui::Id::new("plugin-package-confirm"),
+            egui::Id::unique("plugin-package-confirm"),
             "Confirm local package change",
             |ui| {
                 ui.label(description);

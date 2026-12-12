@@ -449,7 +449,7 @@ impl ShellPreferences {
         };
         let response = ds::dialog(
             ctx,
-            egui::Id::new("application-settings"),
+            egui::Id::unique("application-settings"),
             "Application Settings",
             |ui| {
                 design_system::native_scope(ui, |ui| {

@@ -339,14 +339,26 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
     # the anchor in the requested pane, not whichever is enumerated first.
     anchor = poll(matching_anchor, f"Tab anchor {anchor_name!r} missing in {panel or 'view'}")
     assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
-    poll(lambda nodes: True if (
-        focused_in_panel(nodes, "button", anchor_name, panel)
-        if panel is not None else ("button", anchor_name) in focused_accessibles(nodes)
-    ) else None, f"Tab anchor {anchor_name!r} did not receive focus", timeout=3)
+    # Wait for the focused anchor to survive another accessibility snapshot.
+    # A live view can publish a replacement tree immediately after grab_focus.
+    # Do not send Tab while the focus change is still being propagated.
+    anchor_observations = 0
+
+    def anchor_settled(nodes):
+        nonlocal anchor_observations
+        focused = (
+            focused_in_panel(nodes, "button", anchor_name, panel)
+            if panel is not None else ("button", anchor_name) in focused_accessibles(nodes)
+        )
+        anchor_observations = anchor_observations + 1 if focused else 0
+        return True if anchor_observations >= 2 else None
+
+    poll(anchor_settled, f"Tab anchor {anchor_name!r} did not retain focus", timeout=3)
     find(target_name, role)
     last_focus = []
+    focus_history = []
     for step in range(1, max_tabs + 1):
-        subprocess.run(["xdotool", "key", "Tab"], check=True, timeout=5)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "Tab"], check=True, timeout=5)
 
         def reached_target(nodes):
             nonlocal last_focus
@@ -364,9 +376,10 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
         except AssertionError:
             if current_app is not None and current_app.poll() is not None:
                 raise
+            focus_history.append((step, last_focus))
     raise AssertionError(
         f"Tab did not reach {target_name!r} after {max_tabs} keys; "
-        f"last focused controls were {last_focus!r}"
+        f"focus history was {focus_history!r}"
     )
 
 
@@ -914,11 +927,12 @@ def verify_trace_preferences(app):
     # Real Space key activates the named comparison panel button.
     target = find("Comparison Jump to Live", "button")
     assert target.grab_focus(), "cannot focus Comparison Jump to Live"
-    # AT-SPI focus requests are asynchronous, just as for primary Jump to Live.
+    # AT-SPI focus requests are asynchronous, as for primary Jump to Live.
     poll(lambda nodes: True if focused_in_panel(
         nodes, "button", "Comparison Jump to Live", "comparison") else None,
-         "comparison Jump to Live did not receive focus", timeout=3)
-    subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+        "Comparison Jump to Live did not receive focus", timeout=3)
+    print("Confirmed comparison Jump to Live keyboard focus", flush=True)
+    subprocess.run(["xdotool", "key", "--clearmodifiers", "space"], check=True, timeout=5)
     # Freeze is per view: Jump to Live on the comparison view leaves the frozen
     # primary view alone. Give the click time to take effect, then require the
     # primary to still be frozen; resume it explicitly.
@@ -1548,11 +1562,11 @@ def verify_project_start(restart=False):
     click("Trace", "page tab")
     click("Measurement Configuration", "page tab")
     find("Drive", "label")
-    click("Save measurement channels")
+    # The single Save Project operation publishes both the portable channel
+    # draft and the page. A separate layout save must not be required.
+    click("Save Project")
     find("Measurement channels saved in canexus.toml", "label")
     assert b"Drive" in manifest.read_bytes()
-
-    click("Save project layout")
     poll(lambda _: True if page.is_file() else None, "page file not saved")
     saved_page = page.read_text(encoding="utf-8")
     assert "builtin.measurement_configuration" in saved_page, saved_page
@@ -1562,6 +1576,13 @@ def verify_project_start(restart=False):
     find("Stop measurement and recording, and close replay before editing.", "label")
     assert not find("New logical channel", "entry").get_state_set().contains(
         Atspi.StateType.ENABLED), "measurement configuration remained editable during capture"
+    saved_manifest = manifest.read_bytes()
+    saved_page_bytes = page.read_bytes()
+    subprocess.run(["xdotool", "key", "ctrl+s"], check=True, timeout=5)
+    find("Project unchanged", "label")
+    find("Capturing", "label")
+    assert manifest.read_bytes() == saved_manifest
+    assert page.read_bytes() == saved_page_bytes
     click("Stop")
     find("Stopped", "label")
     poll(lambda nodes: True if any(
