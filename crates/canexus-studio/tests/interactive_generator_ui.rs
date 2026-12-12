@@ -365,6 +365,44 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
             |_| panic!("uncertain command must prevent enqueue"),
         )
         .is_err());
+    let mut late = acknowledged.clone();
+    late.last_result = Some((lost, Ok(InteractiveOutcome::Stopped(0))));
+    assert_eq!(
+        gate.observe(Some(&late), timeout),
+        CommandProgress::Uncertain {
+            serial: lost,
+            reason: CommandUncertainty::TimedOut,
+        }
+    );
+
+    let mut gate = MeasurementIdentities::new(generation);
+    gate.register("widget-a", &GeneratorConfig::default())
+        .unwrap();
+    let prepare = |ids: &MeasurementIdentities, serial| {
+        Ok(ids.binding("widget-a", &channels)?.stop_generator(serial))
+    };
+    assert!(gate
+        .submit(&initial, Duration::ZERO, timeout, prepare, |_| {
+            Err("queue full".into())
+        })
+        .is_err());
+    assert_eq!(
+        gate.observe(Some(&initial), Duration::ZERO),
+        CommandProgress::Idle
+    );
+    let serial = gate
+        .submit(&initial, Duration::ZERO, timeout, prepare, |_| Ok(()))
+        .unwrap();
+    assert_eq!(serial, 2, "queue refusal must not reuse a serial");
+    let mut overwritten = initial.clone();
+    overwritten.last_result = Some((serial + 1, Ok(InteractiveOutcome::Stopped(0))));
+    assert_eq!(
+        gate.observe(Some(&overwritten), Duration::ZERO),
+        CommandProgress::Uncertain {
+            serial,
+            reason: CommandUncertainty::ResultSuperseded,
+        }
+    );
 }
 
 #[test]
