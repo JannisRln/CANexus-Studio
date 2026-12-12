@@ -524,13 +524,16 @@ impl WorkspaceEdit {
         }
         let instance = ProjectInstance::new(&self.path)?;
         for (index, script) in scripts.iter().enumerate() {
+            // Retaining a reference does not permit adding it a second time.
+            if scripts[..index].contains(script) {
+                return Err(WorkspaceSaveError::Edit(
+                    "invalid or duplicate script reference".into(),
+                ));
+            }
             if previous.contains(script) {
                 continue;
             }
-            if script.is_empty()
-                || script.len() > MAX_RESOURCE_LEN
-                || scripts[..index].contains(script)
-            {
+            if script.is_empty() || script.len() > MAX_RESOURCE_LEN {
                 return Err(WorkspaceSaveError::Edit(
                     "invalid or duplicate script reference".into(),
                 ));
@@ -1222,4 +1225,147 @@ mod project_save_tests {
         assert!(editor.dirty_state(&draft).unwrap().is_dirty());
         assert!(!directory.path().join("canexus").exists());
     }
+
+    #[test]
+    fn retained_script_reference_cannot_be_duplicated_in_combined_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        let root = format!("{ROOT}\n[resources]\nscripts = ['missing.py']\n");
+        fs::write(&path, &root).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let mut draft = editor.saved_draft().unwrap();
+        draft.workspace = Some(page("Local"));
+        draft.channels = Some(channels(500_000));
+        draft.scripts = Some(vec!["missing.py".into(), "missing.py".into()]);
+
+        assert!(matches!(
+            editor.save_project(&draft),
+            Err(WorkspaceSaveError::Edit(_))
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), root);
+        assert!(!directory.path().join("canexus").exists());
+        assert!(editor.dirty_state(&draft).unwrap().is_dirty());
+
+        // A retained missing resource is recoverable, not silently deleted.
+        draft.scripts = Some(vec!["missing.py".into()]);
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        let reopened = WorkspaceEdit::open(&path).unwrap();
+        assert!(!reopened.dirty_state(&draft).unwrap().is_dirty());
+    }
+
+    #[test]
+    fn failed_reload_preserves_baseline_and_recovery_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let mut draft = editor.saved_draft().unwrap();
+        draft.workspace = Some(page("Local"));
+        draft.channels = Some(channels(500_000));
+        let dirty = editor.dirty_state(&draft).unwrap();
+
+        fs::write(&path, "schema_version = [").unwrap();
+        assert!(editor.discard_draft().is_err());
+        assert_eq!(editor.dirty_state(&draft).unwrap(), dirty);
+        assert!(editor.workspace().is_none());
+        assert!(editor.save_project(&draft).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "schema_version = [");
+        assert!(!directory.path().join("canexus").exists());
+
+        fs::write(&path, ROOT).unwrap();
+        editor.discard_draft().unwrap();
+        assert_eq!(editor.dirty_state(&draft).unwrap(), dirty);
+        assert!(editor.save_project(&draft).unwrap().is_complete());
+        let mut reopened = WorkspaceEdit::open(&path).unwrap();
+        assert!(!reopened.dirty_state(&draft).unwrap().is_dirty());
+        assert!(reopened.save_project(&draft).unwrap().files.is_empty());
+    }
+
+    fn git(directory: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .output()
+            .expect("Git is required for the worktree acceptance fixture");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn unified_save_isolated_across_real_git_worktrees() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        fs::create_dir(&first).unwrap();
+        let first_path = first.join("canexus.toml");
+        let second_path = second.join("canexus.toml");
+        fs::write(&first_path, ROOT).unwrap();
+        git(&first, &["init", "-q"]);
+        git(&first, &["add", "canexus.toml"]);
+        git(
+            &first,
+            &[
+                "-c",
+                "user.name=CANexus Test",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-qm",
+                "fixture",
+            ],
+        );
+        git(
+            &first,
+            &[
+                "worktree",
+                "add",
+                "-qb",
+                "other",
+                second.to_str().unwrap(),
+            ],
+        );
+        let mut a = WorkspaceEdit::open(&first_path).unwrap();
+        let mut b = WorkspaceEdit::open(&second_path).unwrap();
+        let mut draft_a = a.saved_draft().unwrap();
+        let mut draft_b = b.saved_draft().unwrap();
+        draft_a.workspace = Some(page("First"));
+        draft_b.workspace = Some(page("Second"));
+        draft_a.channels = Some(channels(500_000));
+        draft_b.channels = Some(channels(250_000));
+
+        assert!(a.save_project(&draft_a).unwrap().is_complete());
+        assert_eq!(fs::read_to_string(&second_path).unwrap(), ROOT);
+        assert!(git(&second, &["status", "--porcelain"]).is_empty());
+        assert!(!second.join("canexus").exists());
+        let first_root = fs::read(&first_path).unwrap();
+        let first_page = fs::read(first.join("canexus/pages/analysis.toml")).unwrap();
+
+        assert!(b.save_project(&draft_b).unwrap().is_complete());
+        assert_eq!(fs::read(&first_path).unwrap(), first_root);
+        assert_eq!(
+            fs::read(first.join("canexus/pages/analysis.toml")).unwrap(),
+            first_page
+        );
+        for (root, path, draft) in [
+            (&first, &first_path, &draft_a),
+            (&second, &second_path, &draft_b),
+        ] {
+            git(root, &["add", "canexus.toml", "canexus/pages/analysis.toml"]);
+            let mut reopened = WorkspaceEdit::open(path).unwrap();
+            assert!(!reopened.dirty_state(draft).unwrap().is_dirty());
+            let before = git(root, &["status", "--porcelain"]);
+            assert!(reopened.save_project(draft).unwrap().files.is_empty());
+            assert_eq!(git(root, &["status", "--porcelain"]), before);
+        }
+    }
+
 }
