@@ -670,7 +670,8 @@ fn make_event_for_workload(
     };
     let pattern = (sequence ^ REFERENCE_SEED ^ source.get().rotate_left(17)).to_le_bytes();
     let mut payload = [0_u8; 64];
-    for (index, chunk) in payload[..len].chunks_exact_mut(8).enumerate() {
+    let (chunks, _) = payload[..len].as_chunks_mut::<8>();
+    for (index, chunk) in chunks.iter_mut().enumerate() {
         chunk.copy_from_slice(
             &u64::from_le_bytes(pattern)
                 .wrapping_add(index as u64)
