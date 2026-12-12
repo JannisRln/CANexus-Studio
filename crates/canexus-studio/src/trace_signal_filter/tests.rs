@@ -581,13 +581,18 @@ fn exact_filter_never_matches_another_typed_id_with_the_same_names() {
         )
         .unwrap(),
     );
-    let filter = SignalFilter::exact(&slots[0], CanId::standard(291).unwrap(), "Value", "= 10")
-        .unwrap();
+    let filter =
+        SignalFilter::exact(&slots[0], CanId::standard(291).unwrap(), "Value", "= 10").unwrap();
     let raw = frame_event(291, CanFrameFlags::CLASSIC, &[10]);
     let other = frame_event(292, CanFrameFlags::CLASSIC, &[10]);
     let mut extended = raw;
-    extended.value =
-        CanFrame::new(CanId::extended(291).unwrap(), CanFrameFlags::CLASSIC, 1, &[10]).unwrap();
+    extended.value = CanFrame::new(
+        CanId::extended(291).unwrap(),
+        CanFrameFlags::CLASSIC,
+        1,
+        &[10],
+    )
+    .unwrap();
     assert!(filter.matches(&slots, &raw));
     assert!(!filter.matches(&slots, &other));
     assert!(!filter.matches(&slots, &extended));
