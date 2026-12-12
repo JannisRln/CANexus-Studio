@@ -112,6 +112,10 @@ impl Maintenance {
         self.receiver.is_some()
     }
 
+    pub(super) fn confirmation_open(&self) -> bool {
+        self.confirmation.is_some()
+    }
+
     pub(super) fn cancel_confirmation(&mut self) {
         self.confirmation = None;
         self.confirmed = false;

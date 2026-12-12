@@ -880,6 +880,10 @@ impl PluginUi {
         self.open = true;
     }
 
+    pub(crate) fn confirmation_open(&self) -> bool {
+        self.maintenance.confirmation_open()
+    }
+
     fn start_scan(&mut self) {
         let Some(project) = self.project.clone() else {
             return;
