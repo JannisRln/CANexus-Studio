@@ -807,7 +807,9 @@ fn saved_topology(
     let spacing = Spacing::GutterMd.points();
     let base_width = metrics.control * 9.0;
     let available = ui.available_width();
-    let stacked = zoom.is_none() && available < base_width * 2.0 + metrics.control * 4.0;
+    let connector_width = metrics.control * 4.0;
+    let stacked =
+        zoom.is_none() && available < base_width * 2.0 + connector_width + spacing * 6.0;
     let scale = zoom.unwrap_or(1.0);
     let node_width = if stacked {
         (available - spacing * 4.0).max(metrics.control)
@@ -829,7 +831,11 @@ fn saved_topology(
             let selector = topology_selector(row);
             let (title, detail, status) = match selector {
                 Some(selector) => (
-                    "Saved endpoint",
+                    if selector.backend() == "virtual" {
+                        "Saved virtual mapping"
+                    } else {
+                        "Saved endpoint"
+                    },
                     selector_text(selector),
                     StatusKind::Neutral,
                 ),
@@ -853,11 +859,7 @@ fn saved_topology(
             ui.push_id(name, |ui| {
                 let contents = |ui: &mut egui::Ui| {
                     topology_node(ui, node_width, scale, title, &detail, status);
-                    if selector.is_some() {
-                        ui.label("— Assigned to —");
-                    } else {
-                        ui.label("No resolved assignment");
-                    }
+                    topology_connection(ui, selector.is_some(), stacked, connector_width);
                     topology_node(ui, node_width, scale, name, &channel, StatusKind::Neutral);
                 };
                 if stacked {
@@ -869,6 +871,43 @@ fn saved_topology(
             });
         }
     });
+}
+
+/// Renders only a resolved configuration association, not a live flow arrow.
+/// The accompanying native label carries the same meaning for keyboard and AT.
+fn topology_connection(ui: &mut egui::Ui, resolved: bool, stacked: bool, width: f32) {
+    if !resolved {
+        components::status(ui, StatusKind::Warning, "No resolved assignment");
+        return;
+    }
+    let theme = design_system::theme_for(ui.visuals());
+    let stroke = egui::Stroke::new(design_system::chrome_metrics().separator, theme.outline);
+    let extent = Spacing::GutterLg.points();
+    let line = |ui: &mut egui::Ui| {
+        let size = if stacked {
+            egui::vec2(extent, extent)
+        } else {
+            egui::vec2(width, extent)
+        };
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let points = if stacked {
+            [rect.center_top(), rect.center_bottom()]
+        } else {
+            [rect.left_center(), rect.right_center()]
+        };
+        ui.painter().line_segment(points, stroke);
+    };
+    if stacked {
+        ui.horizontal(|ui| {
+            line(ui);
+            ui.label("Assigned to");
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.label("Assigned to");
+            line(ui);
+        });
+    }
 }
 
 fn topology_node(
