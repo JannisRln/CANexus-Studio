@@ -2,6 +2,10 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Shared design-system CI repair and reconciliation (2026-12-12)
+
+- Previous head `6cfb984` failed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48990458014) formatting on both platforms (both project-state jobs passed), and [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48990458016): Windows showcase UI Automation exited before the window, while Linux X11 failed keyboard Jump to Live in the freeze/scroll-away phase. Both release builds and basic showcase smoke passed. The Windows test launches `--demo-workspace`; the new strict parser rejected it. Restored that compatibility flag and applied exact CI formatter output in `c403bd7` / `c0d6786`. No test weakening. X11 Trace behavior remains separately owned; fresh combined CI is required. Incorporated main `150d22b` including #389 screenshot provenance, retaining both documentation histories and all intervening main files.
+
 ## Shared design-system qualification checkpoint (2026-12-12)
 
 - Main `268b8015a06758eaa706afeea3e1212664a76c9b`: #371 shared V2, #373 selection/Inspector, #377 shell and #379 mandatory Craft host are integrated. Older staged-host and unresolved #379 descriptions below are historical. #374 remains the unified save draft; #383–#387 are independent active widget drafts.
@@ -140,6 +144,16 @@ All rows were open at initial inventory. See current checkpoint for implementati
 - Replace depicted Python editor with external-editor action, metadata, output/results; report only supported formats/actions.
 - Diagnostic and plugin screens do not authorize actual hardware, formats, ECU writes, or installation by imitation. Native OS title bar and platform window handling remain authoritative.
 - Density uses logical points and native DPI scaling once. Do not copy web CSS or create hard-coded module palettes, icons, font bundles, padding profiles or a competing Inspector.
+
+## Independent native qualification checkpoint (2026-12-12)
+
+- Baseline [268b8015a](https://github.com/JannisRln/CANexus-Studio/commit/268b8015a06758eaa706afeea3e1212664a76c9b), the actual main after #379. #370/#371/#372/#373/#376/#377/#379/#381/#382 are merged; #374 (unified save), #383 (Trace controls) and #384 (TX/sequence/trigger) remain open at inspection. Their implementation scopes are not modified here.
+- Exact-main [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48986816520): Linux Rust and both state jobs passed; Windows Rust pending at inspection. [Desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48986816580): Linux native mixed-split smoke passed; full desktop suite pending; no artifacts yet at inspection. [Windows recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/48986816544) pending. Script engine and hardware ABI workflows passed; neither proves UI qualification.
+- Existing X11/Wayland AT-SPI, Windows UIA, keyboard, clipboard, launcher, setup/recording continuity, Trace and native float/redock/recovery tests remain intact. Existing X11 screenshot script captures chronological/fixed and dark/light standalone virtual preview windows at a 1440x900 Xvfb screen, scale requested as 1.0; it is not the complete 13-surface matrix. The preview stops capture after a row-count readiness threshold and is not an exact fixed-frame-count dataset. No baseline/native visual comparison is asserted.
+- Evidence increment: `packaging/screenshot_evidence.py` (relative to `crates/canexus-studio`) records embedded binary SHA matched against actual Git checkout, display/window dimensions, image hash, requested scale, theme, mode, fixture and REQ-UX-019/027 association. Effective DPI and density remain explicitly unknown. Existing PNG validation and shell brightness gates are retained. The existing CI artifact now includes JSON sidecars and runs the same capture on main and dispatch as well as PRs. No new native evidence is claimed until this revision runs.
+- Four local Python metadata tests passed, with exact Git blob identity verified; these are synthetic parser inputs, never product screenshots. Rust toolchain and network checkout unavailable locally. No new native capture, performance measurement, manual screen reader, physical multi-monitor or mixed-DPI test performed. Native CI and review are required before merging the evidence increment.
+- Source-review concern: main still imports `legacy_host::configure_theme` while the Craft-next host is mandatory. The shared V2 Craft appearance and legacy egui visual projection coexist; confirm effective shell/widget roles and density with actual native evidence before declaring REQ-UX-019 verified. This is a review finding, not an observed visual regression. Coordinate any renderer correction with its owner.
+- All 13 reference screens and all catalog types above remain unqualified for the combined revision. Existing implemented/functionally tested increments are not invalidated, but historical checks cannot establish exact-main visual, performance or accessibility status. No requirement or DEV task is promoted.
 
 ## Qualification ledger (per module PR)
 
