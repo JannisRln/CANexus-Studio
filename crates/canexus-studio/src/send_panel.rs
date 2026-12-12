@@ -25,6 +25,10 @@ use canexus_core::{
     can::CanFrame,
     transmit::{TxJobKind, TxTimestampKind},
 };
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
+};
 use eframe::egui;
 
 mod generator;
@@ -78,6 +82,8 @@ enum RowAction {
 /// State of the Send panel.
 pub struct SendPanel {
     rows: Vec<SendRow>,
+    /// Local editor selection; never part of a send-list or runtime identity.
+    selected_row: Option<RowId>,
     next_id: RowId,
     armed: bool,
     /// Refused arms already applied (see `TxStatus::refused_arms`).
@@ -120,6 +126,7 @@ impl SendPanel {
     pub fn new() -> Self {
         let mut panel = Self {
             rows: Vec::new(),
+            selected_row: None,
             next_id: 1,
             armed: false,
             seen_refused: 0,
@@ -479,6 +486,10 @@ impl SendPanel {
     /// frame. The sub-row window between mutation and bump is bounded by one
     /// row's widget code on the UI thread (microseconds) and is accepted.
     pub fn show(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>, library: &DbcLibrary) {
+        design_system::native_scope(ui, |ui| self.show_contents(ui, link, library));
+    }
+
+    fn show_contents(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>, library: &DbcLibrary) {
         match link {
             Some(link) => self.set_status(link.status()),
             None => self.reset_session(),
@@ -499,7 +510,11 @@ impl SendPanel {
                     self.mark_rows_edited(link);
                 }
                 let mut action: Option<(usize, RowAction)> = None;
-                for index in 0..self.rows.len() {
+                self.message_table(ui);
+                if let Some(index) = self
+                    .selected_row
+                    .and_then(|id| self.rows.iter().position(|row| row.id == id))
+                {
                     let row_id = self.rows[index].id;
                     let before = self.rows[index].clone();
                     ui.push_id(row_id, |ui| {
@@ -543,12 +558,84 @@ impl SendPanel {
             });
     }
 
+    /// Renders the bounded message list without owning or starting TX jobs.
+    fn message_table(&mut self, ui: &mut egui::Ui) {
+        self.selected_row = selected_row(&self.rows, self.selected_row);
+        egui::ScrollArea::horizontal()
+            .id_salt("send-message-table")
+            .show(ui, |ui| {
+                components::table(ui, "messages", true, |ui| {
+                    for header in [
+                        "Name", "Channel", "ID", "Format", "Cycle", "DLC", "Payload", "Status",
+                    ] {
+                        components::table_header(ui, header);
+                    }
+                    ui.end_row();
+                    for row in &self.rows {
+                        ui.push_id(row.id, |ui| {
+                            if ui
+                                .selectable_label(self.selected_row == Some(row.id), &row.name)
+                                .accessible_name(format!("Edit message {}", row.name))
+                                .clicked()
+                            {
+                                self.selected_row = Some(row.id);
+                            }
+                        });
+                        ui.monospace(format!("CAN {}", row.channel + 1));
+                        let frame = row.build_frame();
+                        match &frame {
+                            Ok(frame) => {
+                                ui.monospace(format!("0x{:X}", frame.id().raw()));
+                            }
+                            Err(_) => {
+                                ui.monospace(&row.id_text);
+                            }
+                        }
+                        ui.label(match row.format {
+                            FrameFormat::Classic => "CAN",
+                            FrameFormat::Fd => "CAN FD",
+                        });
+                        if row.mode == SendMode::Cyclic {
+                            ui.monospace(format!("{} ms", row.period_ms));
+                        } else {
+                            ui.label("One-shot");
+                        }
+                        match frame {
+                            Ok(frame) => {
+                                ui.monospace(frame.dlc().to_string());
+                                ui.monospace(hex(frame.data()));
+                                if let Some(status) = self.status.rows.get(&row.id) {
+                                    components::status(
+                                        ui,
+                                        row_status_kind(status.state),
+                                        &status_text(status),
+                                    );
+                                } else {
+                                    components::status(
+                                        ui,
+                                        StatusKind::Neutral,
+                                        if row.enabled { "Idle" } else { "Disabled" },
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                ui.label("—");
+                                ui.label("—");
+                                components::status(ui, StatusKind::Error, "Invalid frame")
+                                    .on_hover_text(error);
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
-        ui.horizontal_wrapped(|ui| {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             let target = link.map(|link| link.target().clone());
             let can_arm = target.as_ref().is_some_and(TxTarget::can_arm);
-            let stop = ui
-                .add_enabled(link.is_some(), egui::Button::new("Stop all"))
+            let stop = components::button(ui, ButtonKind::Destructive, "Stop all", link.is_some())
                 .on_hover_text("Stops every transmit job; healthy channels remain ready");
             if stop.clicked() {
                 self.stop_all(link);
@@ -572,24 +659,34 @@ impl SendPanel {
             } else {
                 "TX unavailable: check measurement status".to_owned()
             };
-            if self.armed {
-                ui.colored_label(ui.visuals().warn_fg_color, text);
+            let kind = if self.armed && self.status.armed {
+                if target.as_ref().is_some_and(TxTarget::is_physical) {
+                    StatusKind::Warning
+                } else {
+                    StatusKind::Success
+                }
             } else {
-                ui.label(text);
-            }
+                StatusKind::Neutral
+            };
+            components::status(ui, kind, &text);
         });
         if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
-            ui.colored_label(ui.visuals().warn_fg_color, message);
+            components::status(ui, StatusKind::Warning, message);
         }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, library: &DbcLibrary, link: Option<&TxLink>) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.rows.len() < MAX_ROWS, egui::Button::new("Add frame"))
-                .clicked()
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            if components::button(
+                ui,
+                ButtonKind::Primary,
+                "Add frame",
+                self.rows.len() < MAX_ROWS,
+            )
+            .clicked()
             {
                 self.add_frame();
+                self.selected_row = self.rows.last().map(|row| row.id);
             }
             let mut chosen = None;
             egui::ComboBox::from_id_salt("send-dbc-picker")
@@ -605,6 +702,7 @@ impl SendPanel {
                 });
             if let Some(binding) = chosen {
                 self.add_dbc(binding);
+                self.selected_row = self.rows.last().map(|row| row.id);
             }
         });
         self.list_file_row(ui, link);
@@ -697,7 +795,7 @@ impl SendPanel {
         let row = &mut self.rows[index];
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut row.enabled, "On")
+                components::checkbox(ui, &mut row.enabled, "On")
                     .on_hover_text("Disabled rows cannot send or start");
                 ui.add(
                     egui::TextEdit::singleline(&mut row.name)
@@ -819,7 +917,8 @@ impl SendPanel {
                 } else {
                     "Start"
                 };
-                let mut button = ui.add_enabled(startable && !running, egui::Button::new(label));
+                let mut button =
+                    components::button(ui, ButtonKind::Primary, label, startable && !running);
                 if let Some(reason) = &blocker {
                     button = button.on_disabled_hover_text(reason);
                 }
@@ -830,17 +929,17 @@ impl SendPanel {
                         RowAction::Start
                     });
                 }
-                if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                if components::button(ui, ButtonKind::Destructive, "Stop", running).clicked() {
                     action = Some(RowAction::Stop);
                 }
-                if ui.button("Duplicate").clicked() {
+                if components::button(ui, ButtonKind::Secondary, "Duplicate", true).clicked() {
                     action = Some(RowAction::Duplicate);
                 }
-                if ui.button("Delete").clicked() {
+                if components::button(ui, ButtonKind::Destructive, "Delete", true).clicked() {
                     action = Some(RowAction::Delete);
                 }
                 if let Some(status) = &status {
-                    ui.label(status_text(status));
+                    components::status(ui, row_status_kind(status.state), &status_text(status));
                 }
             });
             if let Some(error) = status.as_ref().and_then(|status| status.error.as_ref()) {
@@ -927,6 +1026,21 @@ impl SendPanel {
                     ));
                 }
             });
+    }
+}
+
+/// Retains selection by stable row identity, falling back only when it disappears.
+fn selected_row(rows: &[SendRow], selected: Option<RowId>) -> Option<RowId> {
+    selected
+        .filter(|id| rows.iter().any(|row| row.id == *id))
+        .or_else(|| rows.first().map(|row| row.id))
+}
+
+fn row_status_kind(state: RowState) -> StatusKind {
+    match state {
+        RowState::Idle | RowState::Stopped => StatusKind::Neutral,
+        RowState::Running | RowState::Completed => StatusKind::Success,
+        RowState::Rejected => StatusKind::Error,
     }
 }
 
@@ -1044,6 +1158,21 @@ fn payload_line(ui: &mut egui::Ui, frame: &CanFrame) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn message_selection_survives_reordering_and_deleted_rows() {
+        let mut panel = super::SendPanel::new();
+        panel.add_frame();
+        let first = panel.rows[0].id;
+        let second = panel.rows[1].id;
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), Some(second));
+        panel.rows.swap(0, 1);
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), Some(second));
+        panel.rows.remove(0);
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), Some(first));
+        panel.rows.clear();
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), None);
+    }
+
     use super::*;
     use crate::{
         dbc_library::{import_text, ChannelScope, DEMO_DBC},

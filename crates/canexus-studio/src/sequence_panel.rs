@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 
 use crate::{
@@ -264,17 +265,18 @@ impl SequencePanel {
                      same measurement readiness as Send rows; Stop all or a fault cancels them at \
                      once. Sequences are saved with the Send list (Save list / Load list).",
                 );
-                if ui
-                    .add_enabled(
-                        self.sequences.len() < MAX_SEQUENCES,
-                        egui::Button::new("New sequence"),
-                    )
-                    .clicked()
+                if components::button(
+                    ui,
+                    ButtonKind::Primary,
+                    "New sequence",
+                    self.sequences.len() < MAX_SEQUENCES,
+                )
+                .clicked()
                 {
                     self.add_sequence();
                 }
                 if let Some(message) = &self.message {
-                    ui.colored_label(ui.visuals().warn_fg_color, message);
+                    components::status(ui, StatusKind::Warning, message);
                 }
                 let mut action: Option<(usize, SeqAction)> = None;
                 for index in 0..self.sequences.len() {
@@ -326,8 +328,7 @@ impl SequencePanel {
                         .char_limit(48),
                 )
                 .accessible_name(format!("Sequence {id} name"));
-                let start = ui
-                    .add_enabled(blocker.is_none(), egui::Button::new("Start"))
+                let start = components::button(ui, ButtonKind::Primary, "Start", blocker.is_none())
                     .on_hover_text(
                         blocker
                             .clone()
@@ -337,14 +338,18 @@ impl SequencePanel {
                 if start.clicked() {
                     action = Some(SeqAction::Start);
                 }
-                let stop = ui
-                    .add_enabled(active && link.is_some(), egui::Button::new("Stop"))
-                    .on_hover_text("Cancel this sequence now");
+                let stop = components::button(
+                    ui,
+                    ButtonKind::Destructive,
+                    "Stop",
+                    active && link.is_some(),
+                )
+                .on_hover_text("Cancel this sequence now");
                 let stop = stop.accessible_name(format!("Stop sequence {name}"));
                 if stop.clicked() {
                     action = Some(SeqAction::Stop);
                 }
-                let delete = ui.button("Delete");
+                let delete = components::button(ui, ButtonKind::Destructive, "Delete", true);
                 let delete = delete.accessible_name(format!("Delete sequence {name}"));
                 if delete.clicked() {
                     action = Some(SeqAction::Delete);
@@ -394,7 +399,7 @@ fn status_ui(ui: &mut egui::Ui, status: Option<&SeqStatus>) {
         status.sent
     ));
     if let Some(failure) = &status.failure {
-        ui.colored_label(ui.visuals().error_fg_color, format!("Failed: {failure}"));
+        components::status(ui, StatusKind::Error, &format!("Failed: {failure}"));
     }
     if let Some(message) = &status.message {
         let color = if status.state == SeqState::Refused {
