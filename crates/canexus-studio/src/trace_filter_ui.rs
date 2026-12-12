@@ -6,6 +6,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 
 use crate::{
@@ -260,23 +261,23 @@ pub(crate) fn show(
         .default_open(!groups.groups.is_empty() && !starter)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("+ Pass filter").clicked() {
+                if components::button(ui, ButtonKind::Secondary, "+ Pass filter", true).clicked() {
                     actions.push(Action::AddGroup(FilterKind::Pass));
                 }
-                if ui.button("+ Stop filter").clicked() {
+                if components::button(ui, ButtonKind::Secondary, "+ Stop filter", true).clicked() {
                     actions.push(Action::AddGroup(FilterKind::Stop));
                 }
-                ui.checkbox(&mut groups.bypass, "Bypass all Pass / Stop filters");
-                if ui.add_enabled(!selection.selected.is_empty(), egui::Button::new("Remove selected")).clicked() {
+                components::checkbox(ui, &mut groups.bypass, "Bypass all Pass / Stop filters");
+                if components::button(ui, ButtonKind::Secondary, "Remove selected", !selection.selected.is_empty()).clicked() {
                     actions.push(Action::RemoveRules(selection.selected.iter().copied().collect()));
                 }
             });
             ui.weak("View only · OR across enabled Pass groups; Stop wins. Ctrl/Shift selects multiple rules.");
             if let Err(error) = groups.compile(dbc) {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Filter unresolved: {error}. Disable the group or correct its binding; no rows pass."));
+                components::status(ui, StatusKind::Error, &format!("Filter unresolved: {error}. Disable the group or correct its binding; no rows pass."));
             }
             if let Some(notice) = &selection.notice {
-                ui.colored_label(ui.visuals().warn_fg_color, notice);
+                components::status(ui, StatusKind::Warning, notice);
             }
             egui::ScrollArea::vertical()
                 .id_salt(owner.with("scroll"))
@@ -290,10 +291,10 @@ pub(crate) fn show(
                                 let key = group.key;
                                 ui.group(|ui| {
                                     if let Some(error) = FilterGroups::group_error(group, dbc) {
-                                        ui.colored_label(ui.visuals().warn_fg_color, error);
+                                        components::status(ui, StatusKind::Warning, &error);
                                     }
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.checkbox(&mut group.enabled, "Enabled");
+                                        components::checkbox(ui, &mut group.enabled, "Enabled");
                                         let mut name = group.name.clone();
                                         let name_response = ui.add(
                                             egui::TextEdit::singleline(&mut name)
@@ -304,7 +305,7 @@ pub(crate) fn show(
                                             group.name = name;
                                         }
                                         ui.label(format!("{} rules", group.rules.len()));
-                                        ui.menu_button("Actions", |ui| {
+                                        components::menu(ui, "Actions", |ui| {
                                             if ui.button("Duplicate (disabled)").clicked() {
                                                 actions.push(Action::Duplicate(key));
                                                 ui.close();
@@ -328,11 +329,10 @@ pub(crate) fn show(
                                             }
                                         });
                                     });
-                                    let drop = ui.add_sized(
-                                        [ui.available_width().max(80.0), 25.0],
-                                        egui::Button::new("Drop signals, messages or selected rules here"),
-                                    );
-                                    if let Some(payload) = drop.dnd_release_payload::<DragPayload>() {
+                                    let (_, payload) = components::drop_zone::<DragPayload, _>(ui, |ui| {
+                                        ui.label("Drop signals, messages or selected rules here");
+                                    });
+                                    if let Some(payload) = payload {
                                         actions.push(Action::Drop(key, (*payload).clone()));
                                     }
                                     egui::CollapsingHeader::new("Rules")
@@ -423,6 +423,33 @@ pub(crate) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendering_filter_groups_does_not_change_view_configuration() {
+        use canexus_studio::design_system::{configure_density, configure_theme, Density};
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let mut state = FilterUiState::default();
+        let mut groups = FilterGroups::starter();
+        groups.add_group(FilterKind::Stop).unwrap();
+        let before = groups.clone();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&ctx, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    ctx.set_pixels_per_point(scale);
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        show(ui, &mut state, &mut groups, &[], (0, 0));
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(groups, before);
+                    assert!(state.selection.selected.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn explorer_scope_change_invalidates_local_selection() {

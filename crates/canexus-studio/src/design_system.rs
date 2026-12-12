@@ -536,6 +536,25 @@ pub fn signal_style_for(slot: usize, visuals: &egui::Visuals) -> SignalStyle {
     )
 }
 
+/// Essential control edges use a neutral role with sufficient surface contrast.
+/// The original outline remains available for nonessential separators and chrome.
+pub fn control_outline(theme: egui::Theme) -> Color32 {
+    let t = theme_tokens(theme);
+    match theme {
+        egui::Theme::Light => t.outline,
+        egui::Theme::Dark => t.on_surface_variant,
+    }
+}
+
+/// Resolves the essential control edge for the effective native theme.
+pub fn control_outline_for(visuals: &egui::Visuals) -> Color32 {
+    control_outline(if visuals.dark_mode {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    })
+}
+
 fn visuals(theme: egui::Theme) -> egui::Visuals {
     let t = theme_tokens(theme);
     let mut v = match theme {
@@ -565,7 +584,12 @@ fn visuals(theme: egui::Theme) -> egui::Visuals {
             t.outline_variant,
             1.0,
         ),
-        (&mut v.widgets.inactive, t.surface_container, t.outline, 1.0),
+        (
+            &mut v.widgets.inactive,
+            t.surface_container,
+            control_outline(theme),
+            1.0,
+        ),
         (
             &mut v.widgets.hovered,
             t.surface_container_high,
@@ -905,6 +929,32 @@ mod tests {
     }
 
     #[test]
+    fn essential_control_edges_and_focus_contrast_on_all_neutral_surfaces() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let t = theme_tokens(theme);
+            let v = visuals(theme);
+            let edge = control_outline(theme);
+            assert_eq!(edge, control_outline_for(&v));
+            assert_eq!(edge, v.widgets.inactive.bg_stroke.color);
+            assert_eq!(v.window_stroke.color, t.outline);
+            for background in [
+                t.background,
+                t.surface,
+                t.surface_dim,
+                t.surface_bright,
+                t.surface_container_lowest,
+                t.surface_container_low,
+                t.surface_container,
+                t.surface_container_high,
+                t.surface_container_highest,
+            ] {
+                assert!(contrast(edge, background) >= 3.0);
+                assert!(contrast(v.widgets.active.bg_stroke.color, background) >= 3.0);
+            }
+        }
+    }
+
+    #[test]
     fn density_changes_both_styles_without_changing_theme_preference() {
         let ctx = egui::Context::default();
         ctx.set_theme(egui::ThemePreference::System);
@@ -1003,8 +1053,71 @@ mod tests {
                 assert!(contrast(foreground, background) >= 4.5);
             }
             let t = theme_tokens(theme);
-            assert!(contrast(t.on_primary, t.primary) >= 4.5);
-            assert!(contrast(t.on_error, t.error) >= 4.5);
+            for (name, background, foreground) in [
+                ("background", t.background, t.on_background),
+                ("surface", t.surface, t.on_surface),
+                ("surface variant", t.surface_variant, t.on_surface_variant),
+                ("inverse surface", t.inverse_surface, t.inverse_on_surface),
+                ("primary", t.primary, t.on_primary),
+                (
+                    "primary container",
+                    t.primary_container,
+                    t.on_primary_container,
+                ),
+                ("secondary", t.secondary, t.on_secondary),
+                (
+                    "secondary container",
+                    t.secondary_container,
+                    t.on_secondary_container,
+                ),
+                ("tertiary", t.tertiary, t.on_tertiary),
+                (
+                    "tertiary container",
+                    t.tertiary_container,
+                    t.on_tertiary_container,
+                ),
+                ("success", t.success, t.on_success),
+                (
+                    "success container",
+                    t.success_container,
+                    t.on_success_container,
+                ),
+                ("warning", t.warning, t.on_warning),
+                (
+                    "warning container",
+                    t.warning_container,
+                    t.on_warning_container,
+                ),
+                ("error", t.error, t.on_error),
+                ("error container", t.error_container, t.on_error_container),
+            ] {
+                let ratio = contrast(foreground, background);
+                assert!(ratio >= 4.5, "{theme:?} {name}: {ratio:.2}:1");
+            }
+        }
+    }
+
+    #[test]
+    fn native_typography_preserves_reference_sizes_and_fallback_families() {
+        for role in [
+            TypographyRole::DisplayLg,
+            TypographyRole::DisplayLgMobile,
+            TypographyRole::HeadlineMd,
+            TypographyRole::TitleSm,
+            TypographyRole::BodyMd,
+            TypographyRole::BodySm,
+            TypographyRole::LabelMd,
+            TypographyRole::LabelSm,
+            TypographyRole::MonoMd,
+            TypographyRole::MonoSm,
+        ] {
+            let font = role.font();
+            let family = match role {
+                TypographyRole::MonoMd | TypographyRole::MonoSm => egui::FontFamily::Monospace,
+                _ => egui::FontFamily::Proportional,
+            };
+            assert_eq!(font.size, role.token().size);
+            assert_eq!(font.family, family);
         }
     }
 
