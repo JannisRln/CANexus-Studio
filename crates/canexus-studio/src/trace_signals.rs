@@ -34,15 +34,17 @@ pub(crate) const MAX_EXPANDED: usize = 64;
 pub(crate) const MAX_CHILD_LINES: usize = 64;
 /// Most signals listed by the Inspector for one frame.
 pub(crate) const MAX_INSPECTOR_SIGNALS: usize = 512;
-/// Height in points of a frame row and of a child line.
-pub(crate) const LINE_HEIGHT: f32 = 22.0;
+/// Content height shared by every frame, bus event and decoded signal line.
+pub(crate) fn line_height(ui: &egui::Ui) -> f32 {
+    canexus_studio::design_system::components::table_row_content_height(ui)
+}
 
 /// Give every virtual line its own height budget. A centered horizontal
 /// scope otherwise inherits the entire remaining viewport and stretches
 /// the row, violating ScrollArea::show_rows' fixed-height contract.
 pub(crate) fn row_builder(ui: &egui::Ui, id: egui::Id) -> egui::UiBuilder {
     let mut rect = ui.available_rect_before_wrap();
-    rect.max.y = rect.min.y + LINE_HEIGHT;
+    rect.max.y = rect.min.y + line_height(ui);
     egui::UiBuilder::new()
         .scope_id(id)
         .max_rect(rect)
@@ -475,7 +477,8 @@ pub(crate) fn disclosure(
     } else {
         egui::Sense::hover()
     };
-    let (_, response) = ui.allocate_exact_size(egui::vec2(DISCLOSURE_WIDTH, LINE_HEIGHT), sense);
+    let height = line_height(ui);
+    let (_, response) = ui.allocate_exact_size(egui::vec2(DISCLOSURE_WIDTH, height), sense);
     if !expandable {
         return false;
     }
@@ -529,6 +532,7 @@ pub(crate) fn draw_children(
     let revision = source_revision(event, slots);
     let target = |index: usize| signal_target(event, slots, entries.get(index)?.name.as_str());
     let changed = expansion.record_count(&key, text.len());
+    let height = line_height(ui);
     for index in visible {
         let id = ui.make_persistent_id(("signal-child", key, index));
         let builder = row_builder(ui, id);
@@ -539,7 +543,7 @@ pub(crate) fn draw_children(
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let response = ui
                     .add_sized(
-                        [width, LINE_HEIGHT],
+                        [width, height],
                         egui::Button::selectable(
                             selection.revision == revision && selection.contains(index),
                             egui::RichText::new(line).monospace(),
@@ -555,7 +559,7 @@ pub(crate) fn draw_children(
                 }
             } else {
                 ui.add_sized(
-                    [width, LINE_HEIGHT],
+                    [width, height],
                     egui::Label::new(egui::RichText::new(line).monospace()).truncate(),
                 );
             }

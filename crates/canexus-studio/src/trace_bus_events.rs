@@ -365,6 +365,7 @@ pub(crate) fn draw_row(
     view: &ViewContext<'_>,
 ) -> bool {
     let tint = color(ui, &event.value);
+    let height = crate::trace_signals::line_height(ui);
     let text = |value: String| egui::RichText::new(value).italics().color(tint);
     let description = event.value.describe();
     let mut clicked = false;
@@ -372,14 +373,14 @@ pub(crate) fn draw_row(
     for &(column, _, width) in columns {
         let response = match column {
             Column::Sequence => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Button::selectable(selected, text("Bus".into()))
                     .truncate()
                     .corner_radius(0)
                     .frame_when_inactive(false),
             ),
             Column::Time => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(
                     text(match view.time_mode {
                         // Delta is defined between frame rows only.
@@ -392,13 +393,13 @@ pub(crate) fn draw_row(
                 .sense(egui::Sense::CLICK),
             ),
             Column::Channel => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(text(channel_text(event)))
                     .truncate()
                     .sense(egui::Sense::CLICK),
             ),
             Column::Dir => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(text(direction_name(event.direction).to_owned()))
                     .truncate()
                     .sense(egui::Sense::CLICK),
@@ -406,14 +407,14 @@ pub(crate) fn draw_row(
             Column::Data => {
                 described = true;
                 ui.add_sized(
-                    [width, crate::trace_signals::LINE_HEIGHT],
+                    [width, height],
                     egui::Label::new(text(description.clone()))
                         .truncate()
                         .sense(egui::Sense::CLICK),
                 )
             }
             _ => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(text("—".into()))
                     .truncate()
                     .sense(egui::Sense::CLICK),

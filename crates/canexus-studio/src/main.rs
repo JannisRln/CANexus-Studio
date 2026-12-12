@@ -1138,7 +1138,7 @@ impl Panels<'_> {
         panel: &Panel,
         (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
     ) {
-        ui.horizontal_wrapped(|ui| {
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
             // Keep the existing scope so later controls retain stable ids.
@@ -1672,9 +1672,12 @@ impl Panels<'_> {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+            let line_height = trace_signals::line_height(ui);
+            // Virtual row content must not inherit the taller toolbar control minimum.
+            ui.spacing_mut().interact_size.y = line_height;
             ui.horizontal(|ui| {
                 // Aligns the headers with the disclosure cell of each row.
-                ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, 24.0));
+                ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -1698,8 +1701,11 @@ impl Panels<'_> {
                     let background = ui.painter().add(egui::Shape::Noop);
                     let header = ui
                         .add_sized(
-                            [width, 24.0],
-                            egui::Button::new(egui::RichText::new(label.clone()).strong())
+                            [width, line_height],
+                            egui::Button::new(
+                                egui::RichText::new(label.clone())
+                                    .font(design_system::TypographyRole::LabelSm.font()),
+                            )
                                 .truncate()
                                 .corner_radius(0)
                                 .frame_when_inactive(false)
@@ -1733,7 +1739,7 @@ impl Panels<'_> {
                                 .pivot(egui::Align2::CENTER_CENTER)
                                 .interactable(false)
                                 .show(ui.ctx(), |ui| {
-                                    ui.add_sized([width, 24.0], egui::Button::new(label.clone()));
+                                    ui.add_sized([width, line_height], egui::Button::new(label.clone()));
                                 });
                         }
                     }
@@ -1864,7 +1870,7 @@ impl Panels<'_> {
             let bus_slice = trace.bus_events.visible_events(&rows, candidate, descending);
             let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
             if merged.is_empty() {
-                ui.label("No frames match the current view.");
+                // A zero-row Trace keeps its ordinary toolbar and column headers.
                 return;
             }
             if search_scroll.is_some() {
@@ -1883,7 +1889,6 @@ impl Panels<'_> {
             // layout is empty when no frame is expanded.
             let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
             let total_lines = layout.total(merged.len());
-            let line_height = trace_signals::LINE_HEIGHT;
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(trace_scroll_id_salt(mode))
                 .stick_to_bottom(follow);
@@ -1938,7 +1943,7 @@ impl Panels<'_> {
                             ui.scope_builder(builder, |ui| {
                                 ui.allocate_space(egui::vec2(
                                     trace_signals::DISCLOSURE_WIDTH,
-                                    trace_signals::LINE_HEIGHT,
+                                    line_height,
                                 ));
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
@@ -1986,9 +1991,19 @@ impl Panels<'_> {
                                     | Column::Time
                                     | Column::Delta
                                     | Column::Id
+                                    | Column::Dlc
+                                    | Column::Length
+                                    | Column::Count
+                                    | Column::Cycle
                                     | Column::Data
                             ) {
-                                text.monospace()
+                                text.font(design_system::TypographyRole::MonoMd.font())
+                            } else if column == Column::Dir {
+                                let theme = design_system::theme_for(ui.visuals());
+                                text.color(match event.direction {
+                                    canexus_core::event::EventDirection::Rx => theme.primary,
+                                    canexus_core::event::EventDirection::Tx => theme.tertiary,
+                                })
                             } else {
                                 text
                             };
@@ -2012,11 +2027,6 @@ impl Panels<'_> {
                                         vec![trace_filter_groups::Target::frame(event)]
                                     };
                                     trace_filter_ui::source_payload(ui, &response, targets);
-                                }
-                                if response.clicked() {
-                                    trace.selected = Some(*event);
-                                    trace.bus_events.selected = None;
-                                    *inspector_source = *panel;
                                 }
                                 if trace
                                     .bookmarks
@@ -2048,6 +2058,9 @@ impl Panels<'_> {
                                 response
                             };
                             if response.clicked() {
+                                trace.selected = Some(*event);
+                                trace.bus_events.selected = None;
+                                *inspector_source = *panel;
                                 let kind = trace_tools::ClickKind::from_modifiers(
                                     &ui.input(|input| input.modifiers),
                                 );
@@ -2111,8 +2124,17 @@ impl Panels<'_> {
                             });
                         }
                     });
+                    let theme = design_system::theme_for(ui.visuals());
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
-                        (this_item % 2 == 1).then_some(ui.visuals().faint_bg_color)
+                        if ui.rect_contains_pointer(scope.response.rect) {
+                            Some(theme.surface_container_high)
+                        } else {
+                            Some(if this_item % 2 == 1 {
+                                theme.surface_container_low
+                            } else {
+                                theme.surface_container_lowest
+                            })
+                        }
                     });
                     if let Some(fill) = fill {
                         ui.painter()
@@ -2152,10 +2174,11 @@ fn paint_trace_header(
     filtered: bool,
 ) {
     let visuals = ui.visuals();
-    let fill = if sorted {
-        visuals.selection.bg_fill
+    let theme = design_system::theme_for(visuals);
+    let fill = if sorted || header.hovered() || header.has_focus() {
+        theme.surface_container_high
     } else {
-        visuals.faint_bg_color
+        theme.surface_container
     };
     let rect = header.rect;
     ui.painter()
