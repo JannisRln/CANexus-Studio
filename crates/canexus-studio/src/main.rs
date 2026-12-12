@@ -2244,45 +2244,48 @@ fn active_filter_columns(
 /// Keep filter commands above the scrolling form so that they remain
 /// reachable even when the Trace dock is too short to show all fields.
 fn trace_filter_action_bar(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
-    ui.push_id(("trace-filter-action-bar", trace_scroll_id_salt(mode)), |ui| {
-        let active_id = ui.make_persistent_id("details");
-        let mut active_open = ui
-            .ctx()
-            .data(|data| data.get_temp::<bool>(active_id))
-            .unwrap_or(false);
-        ui.horizontal_wrapped(|ui| {
-            if toolbar_icon(
-                ui,
-                ToolbarIcon::ClearFilter,
-                "Clear filters",
-                "Clear column and text signal filters; named Pass/Stop groups are retained.",
-                None,
-                true,
-            )
-            .clicked()
-            {
-                controls.clear_filters();
-                active_open = false;
-                ui.ctx().request_repaint();
-            }
-            let count = active_filter_columns(controls, mode).len()
-                + usize::from(controls.signal_filter_active());
-            if ui.button(format!("Active filters: {count}")).clicked() {
-                active_open = !active_open;
-                ui.ctx().request_repaint();
-            }
-        });
-        if active_open {
-            ui.vertical(|ui| {
-                if active_filter_actions(ui, controls, mode) {
+    ui.push_id(
+        ("trace-filter-action-bar", trace_scroll_id_salt(mode)),
+        |ui| {
+            let active_id = ui.make_persistent_id("details");
+            let mut active_open = ui
+                .ctx()
+                .data(|data| data.get_temp::<bool>(active_id))
+                .unwrap_or(false);
+            ui.horizontal_wrapped(|ui| {
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::ClearFilter,
+                    "Clear filters",
+                    "Clear column and text signal filters; named Pass/Stop groups are retained.",
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    controls.clear_filters();
                     active_open = false;
                     ui.ctx().request_repaint();
                 }
+                let count = active_filter_columns(controls, mode).len()
+                    + usize::from(controls.signal_filter_active());
+                if ui.button(format!("Active filters: {count}")).clicked() {
+                    active_open = !active_open;
+                    ui.ctx().request_repaint();
+                }
             });
-        }
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(active_id, active_open));
-    });
+            if active_open {
+                ui.vertical(|ui| {
+                    if active_filter_actions(ui, controls, mode) {
+                        active_open = false;
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(active_id, active_open));
+        },
+    );
 }
 
 /// Individual actions preserve all other column and named group filters.
