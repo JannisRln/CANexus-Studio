@@ -486,6 +486,12 @@ impl RunIndex {
         self.marker.recorded
     }
 
+    /// Completion counts reconciled against the indexed native segment files.
+    #[must_use]
+    pub const fn completion_counts(&self) -> CompletionCounts {
+        self.marker
+    }
+
     /// Number of retained sparse points.
     #[must_use]
     pub const fn point_count(&self) -> usize {
