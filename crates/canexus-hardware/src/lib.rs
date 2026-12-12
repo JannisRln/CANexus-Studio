@@ -136,7 +136,7 @@ pub enum OpenMode {
     #[default]
     ListenOnly,
     /// Receive and transmit capable. Needs exclusive configuration rights;
-    /// transmission still requires an explicit per-session arm.
+    /// transmission still requires internal, measurement-bound authorization.
     Transmit,
 }
 
@@ -593,7 +593,7 @@ impl Adapter {
     }
 
     /// Opens a physical channel. [`OpenMode::Transmit`] never arms the channel:
-    /// call [`Channel::arm_tx`] explicitly, per session, before sending.
+    /// the authorized measurement host establishes readiness before sending.
     /// Listen-only opens on a channel owned by another application succeed in
     /// shared mode ([`ChannelCaps::shared_without_init`]); transmit opens fail
     /// with [`status::NO_INIT_ACCESS`].
@@ -628,6 +628,7 @@ impl Adapter {
                 shared_without_init: bits & CAP_NO_INIT != 0,
             },
             armed: false,
+            tx_bus_off: false,
         };
         if mode == OpenMode::Transmit && !port.caps.transmit {
             // Dropping closes the handle; never hand out a channel that
@@ -657,6 +658,8 @@ pub struct Channel {
     fd: bool,
     caps: ChannelCaps,
     armed: bool,
+    // Bus-off revokes TX for this handle lifetime, even if RX recovers.
+    tx_bus_off: bool,
 }
 
 impl Channel {
@@ -718,8 +721,18 @@ impl Channel {
     }
 
     /// Explicitly arms transmission for the lifetime of this channel object.
-    /// Never called implicitly; a new channel is always disarmed (DEV-DEC-016).
+    /// Internal authorization gate; measurement readiness is owned by the host
+    /// (DEV-DEC-027). A new channel always starts disarmed.
     pub fn arm_tx(&mut self) -> Result<(), Error> {
+        if self.handle.is_none() {
+            return Err(Error::Closed);
+        }
+        if self.faulted {
+            return Err(Error::Faulted);
+        }
+        if self.tx_bus_off {
+            return Err(Error::Driver(status::BUS_OFF));
+        }
         if !self.caps.transmit {
             return Err(Error::TxUnavailable);
         }
@@ -744,6 +757,9 @@ impl Channel {
         if !self.caps.transmit {
             return Err(Error::TxUnavailable);
         }
+        if self.tx_bus_off {
+            return Err(Error::Driver(status::BUS_OFF));
+        }
         if !self.armed {
             return Err(Error::TxDisarmed);
         }
@@ -767,7 +783,16 @@ impl Channel {
         match handle.transmit(&record) {
             (0, _) => Ok(TxOutcome::Accepted),
             (1, _) => Ok(TxOutcome::QueueFull),
-            (_, status) => Err(Error::Driver(status)),
+            (_, status) => {
+                if status == status::BUS_OFF {
+                    self.tx_bus_off = true;
+                    self.armed = false;
+                } else if status == status::DISCONNECTED {
+                    self.faulted = true;
+                    self.armed = false;
+                }
+                Err(Error::Driver(status))
+            }
         }
     }
 
@@ -822,10 +847,17 @@ impl Channel {
                 Ok(Poll::Frame(observation))
             }
             2 => Ok(Poll::Overflow(status)),
-            3 => Ok(Poll::BusStatus(status)),
+            3 => {
+                if status == status::BUS_OFF || handle.bus_health().state == BusState::BusOff {
+                    self.tx_bus_off = true;
+                    self.armed = false;
+                }
+                Ok(Poll::BusStatus(status))
+            }
             4 => Ok(Poll::Other(status)),
             _ => {
                 self.faulted = true;
+                self.armed = false;
                 Err(Error::Driver(status))
             }
         }
@@ -847,6 +879,7 @@ impl Channel {
 
     /// Explicit shutdown reports the vendor's cleanup status.
     pub fn close(&mut self) -> Result<(), Error> {
+        self.armed = false;
         let Some(mut handle) = self.handle.take() else {
             return Ok(());
         };
