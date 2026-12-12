@@ -425,6 +425,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rendering_filter_groups_does_not_change_view_configuration() {
+        use canexus_studio::design_system::{configure_density, configure_theme, Density};
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let mut state = FilterUiState::default();
+        let mut groups = FilterGroups::starter();
+        groups.add_group(FilterKind::Stop).unwrap();
+        let before = groups.clone();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                configure_density(&ctx, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    ctx.set_pixels_per_point(scale);
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        show(ui, &mut state, &mut groups, &[], (0, 0));
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(groups, before);
+                    assert!(state.selection.selected.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn explorer_scope_change_invalidates_local_selection() {
         let mut a = SourceSelection::default();
         let mut b = SourceSelection::default();
