@@ -365,3 +365,37 @@ Still outside this task and not claimed: DEV-018 (MCP stdio transport and
 authentication), DEV-019 and DEV-020 (AI project and dashboard edits), DEV-021,
 a real script or macro runner (documented contract only), and owner real-bus
 verification. No full requirement is marked Verified.
+
+
+## Endpoint and operation-result fencing (2026-12-12)
+
+The accepted DEV-DEC-027 / REQ-TX-020 supersedes the manual TX arming
+clauses in the historical increments above. Measurement Start establishes
+ordinary trusted application TX readiness for opened transmit-capable
+endpoints, without sending or granting protected operations. Exact client,
+session and endpoint authorization, fault/stop fences and the external
+client restrictions in DEV-DEC-021 remain mandatory.
+
+This narrow hardening increment leaves the existing service and scheduler
+architecture unchanged:
+
+- Physical CAN captures reject all virtual active-operation permissions
+  before inserting grants; the exact opened physical endpoint remains the
+  only physical target. Synthetic Ethernet remains capture-only.
+- Stopping a session clears retained result payloads of all operations
+  scoped to that generation (including completed read operations). Terminal
+  status remains inspectable by the live owning client; operations of
+  another live session are unaffected.
+
+Regression fixtures in `crates/canexus-core/tests/app_service.rs`:
+`physical_session_rejects_all_virtual_active_permissions` and
+`session_stop_drops_completed_read_results_without_affecting_other_sessions`.
+These are additions to the DEV-017 authorization evidence, not full
+REQ-TX-020, REQ-NET-014 or REQ-SCR-030 acceptance. Local Rust verification is
+unavailable; exact-revision CI and review are pending.
+
+Broader migration remains coordinated with DEV-012 (measurement readiness
+and owner-scoped TX), DEV-033 (transport-neutral capabilities and identity),
+DEV-039 (protected diagnostics) and DEV-042 (isolated script-session
+adapters). No new public contract, MCP operation or permission class is
+introduced; no requirement status is promoted.
