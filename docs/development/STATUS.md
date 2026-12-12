@@ -2,6 +2,7 @@
 
 ## DEV-029 — unified save regression follow-up (2026-12-12)
 
+- Code through `0116c732`: reject duplicate retained script references before combined publication; added recovery and real Git worktree/resource/no-op regression fixtures. Local Git fixture commands passed on Linux; Rust/native tests not run. See [save contract](DEV-029-unified-project-save.md#post-merge-regression-follow-up-2026-12-12). Exact-head CI and review pending; full native, provider and physical acceptance remain open. No task or requirement promoted.
 - In Progress; owner/session: DEV-029 persistence qualification agent; branch `fix/DEV-029-unified-save-regressions`, base `deb01b783bbacc5f816bb70cc73359b53486f523`. Owns script-reference validation and combined-save regression fixtures in `crates/canexus-project/src/workspace_save.rs`; #374 integrated. No changes to native host, IG provider schema, script execution or measurement runtime. #394/#395 remain separate GUI scopes. Local Git checkout blocked by DNS and Cargo unavailable; exact-head CI required. No task or requirement promoted.
 
 ## DEV-025 release integration reconciliation (2026-12-12, main `2f82ddfa`)
