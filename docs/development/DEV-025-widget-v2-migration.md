@@ -22,6 +22,10 @@ cargo test --locked -p canexus-studio --bin canexus-studio --release benchmark_d
 
 The fixture checks the output bound and reports elapsed milliseconds. Run the same workload on both revisions/hardware and record configuration, sample counts and results; this is a decimation microbenchmark, not a GUI frame-time or decoder-throughput qualification.
 
+## Package D CI repair checkpoint (2026-12-12)
+
+Exact head `029d6c3`: [Windows workspace job](https://github.com/JannisRln/CANexus-Studio/actions/runs/48988513560/job/150677455666) reported five rustfmt locations (six hunks); [Linux native desktop job](https://github.com/JannisRln/CANexus-Studio/actions/runs/48988513557/job/150677455421) reached Rust compilation and failed E0063 in the pre-existing `workspace_layout.rs` test initializer. Applied the reported formatting and extended that existing JSON round-trip test to exercise both new display preference fields. No checks disabled. New exact-head CI remains required; no native acceptance or merge claimed.
+
 ## Integrated module increment (2026-12-11)
 
 All four scoped PRs merged into main on owner direction following successful checks on the exact refreshed heads. The prior checkpoints below are historical.

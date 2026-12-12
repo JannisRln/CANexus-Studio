@@ -32,7 +32,9 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
-    plot::{format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay},
+    plot::{
+        format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay,
+    },
     signal_store::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
         SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
@@ -2331,7 +2333,12 @@ mod tests {
             false,
         );
         let graphics = workspace.project_graphics.as_mut().unwrap();
-        let key = graphics.instances[0].resolved.iter().next().unwrap().clone();
+        let key = graphics.instances[0]
+            .resolved
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
         let settings = SignalDisplay {
             hidden: true,
             y_range: Some((-5.0, 100.0)),

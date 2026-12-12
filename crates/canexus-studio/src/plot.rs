@@ -285,9 +285,10 @@ impl PlotPreferences {
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
             && self.bindings.iter().all(SignalBinding::valid)
             && self.binding_display.len() <= self.bindings.len()
-            && self.binding_display.iter().all(|entry| {
-                entry.binding_index < self.bindings.len() && entry.settings.valid()
-            })
+            && self
+                .binding_display
+                .iter()
+                .all(|entry| entry.binding_index < self.bindings.len() && entry.settings.valid())
             && self
                 .binding_display
                 .iter()
@@ -958,8 +959,11 @@ impl PlotState {
                         }
                         let (swatch, _) =
                             ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
+                        ui.painter().rect_filled(
+                            swatch,
+                            2.0,
+                            palette(entry.color, ui.visuals().dark_mode),
+                        );
                         ui.label(&entry.title);
                         let marker =
                             crate::design_system::signal_style_for(entry.color, ui.visuals())
@@ -1525,9 +1529,8 @@ mod tests {
     #[test]
     #[ignore = "opt-in release-mode decimation benchmark"]
     fn benchmark_decimation_high_rate() {
-        let mut samples = ring((0..1_000_000).map(|i| {
-            (f64::from(i) * 1e-5, (f64::from(i) * 0.01).sin())
-        }));
+        let mut samples =
+            ring((0..1_000_000).map(|i| (f64::from(i) * 1e-5, (f64::from(i) * 0.01).sin())));
         for index in (0..samples.len()).step_by(97) {
             samples[index].valid = false;
         }
