@@ -3290,6 +3290,12 @@ impl App {
                         }
                     });
                     ds::menu(ui, "Toolbars", |ui| self.toolbar_settings(ui));
+                    if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true)
+                        .clicked()
+                    {
+                        self.shell_preferences.open_settings();
+                        ui.close();
+                    }
                 }
             });
             ui.menu_button("Measurement", |ui| {
@@ -5488,7 +5494,18 @@ impl eframe::App for App {
         if self.project_first {
             self.shell_preferences.tick(ui.ctx());
         }
-        if !self.about_open && (!self.project_first || self.project.open_project().is_some()) {
+        if self.project_first
+            && self
+                .shell_preferences
+                .settings_window(ui.ctx(), self.project.open_project().is_some())
+        {
+            self.execute_command(CommandId::PluginManager);
+        }
+        if !self.about_open
+            && !self.shell_preferences.settings_open()
+            && !self.plugins.confirmation_open()
+            && (!self.project_first || self.project.open_project().is_some())
+        {
             self.command_palette(ui.ctx());
         }
         self.plugins.poll(ui.ctx());
@@ -5543,6 +5560,9 @@ impl eframe::App for App {
             ui.ctx(),
         );
         if self.project_first && self.project.open_project().is_none() {
+            if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true).clicked() {
+                self.shell_preferences.open_settings();
+            }
             if ui.button("About").clicked() {
                 self.about_open = true;
                 self.about_focus_pending = true;

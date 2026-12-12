@@ -6,6 +6,11 @@
 - REQ-UX-019/021/027: source/reference comparison only until native captures exist. Local checkout DNS and Cargo unavailable; native before/after, full matrix and exact-head CI pending. No task or requirement promoted.
 - Implemented shared PageStrip and tab state mapping in `d6353f44` and added Light/Dark projection regression. Static token contrast (Light/Dark): inactive text 6.23/5.35, selected text 17.63/15.16, selected outline against strip 7.65/5.94, hover text 15.03/12.22. No native compositing claim. See [migration register](DEV-025-widget-v2-migration.md#shared-pagestrip-and-page-tab-polish-2026-12-12).
 - Synchronized the branch with main `afaa8445ea432ba2b8c29f5364b8acdb1d7abeb6` (#390), preserving its recording/replay evidence; unchanged Rust blob `0076b8ec`. Exact combined CI remains required.
+- Refreshed against main `53c7c9696fd5a9789c32569c889d921aba420253` (#387); shared Rust blob unchanged. Both previous documentation histories retained. Exact combined-head CI required.
+
+## DEV-025 package L — plugin V2 migration (in progress, 2026-12-12)
+
+- [#387](https://github.com/JannisRln/CANexus-Studio/pull/387), branch `feat/DEV-025-plugin-manager-v2`: native Settings, local package transactions with existing runtime quiescence, native plugin/J1939 presentation. All nine CI jobs passed at `6d1872e2` (workspace 49019708738, desktop 49019708671, SDK 49019708734, Windows recovery 49019708658). Main `afaa8445` (#390) integrated on the branch by reconciling shared documentation only; all ten package L code/test blobs preserved. Exact refreshed-head CI and native Settings/plugin/J1939 acceptance gaps remain open. No requirement promoted.
 
 ## DEV-025 package G — recording/replay V2 (active, 2026-12-12)
 
