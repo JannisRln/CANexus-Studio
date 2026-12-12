@@ -101,15 +101,13 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
             FlushClock, SessionConfig,
         },
         transmit::{
-            interactive::{GeneratorId, InteractiveOutcome, InteractiveRuntime, MessageId},
+            interactive::{InteractiveOutcome, InteractiveRuntime},
             TargetKind, TxAuthorization, TxConfig, TxScheduler,
         },
         SourceId,
     };
-    use canexus_project::{
-        interactive_generator::{GeneratorConfig, MessageConfig, SendMode},
-        interactive_generator_binding::GeneratorBinding,
-    };
+    use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
+    use canexus_studio::interactive_generator_host::MeasurementIdentities;
     use interactive_generator_ui::Action;
 
     let mut host = AppService::new(
@@ -176,20 +174,19 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         dbc: None,
         waveform: None,
     });
-    let messages = BTreeMap::from([("row-1".into(), MessageId(1))]);
-    let groups = BTreeMap::new();
     let channels = BTreeMap::from([("powertrain".into(), channel)]);
-    let first = GeneratorBinding {
-        generation,
-        generator: GeneratorId(1),
-        messages: &messages,
-        groups: &groups,
-        channels: &channels,
-    };
-    let second = GeneratorBinding {
-        generator: GeneratorId(2),
-        ..first
-    };
+    let mut identities = MeasurementIdentities::new(generation);
+    identities.register("widget-a", &config).unwrap();
+    identities.register("widget-b", &config).unwrap();
+    // Re-registering after a move must not allocate a new runtime identity.
+    identities.register("widget-a", &config).unwrap();
+    assert_eq!(identities.next_serial().unwrap(), 1);
+    assert_eq!(identities.next_serial().unwrap(), 2);
+    let first = identities.binding("widget-a", &channels).unwrap();
+    let second = identities.binding("widget-b", &channels).unwrap();
+    assert_ne!(first.generator, second.generator);
+    assert_eq!(first.messages["row-1"], second.messages["row-1"]);
+    assert!(identities.binding("missing-widget", &channels).is_err());
     let Action::Start(selected) = Action::Start(vec!["row-1".into()]) else {
         unreachable!();
     };
@@ -221,6 +218,29 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         panic!("expected second start");
     };
     assert_ne!(first_runs[0].key, second_runs[0].key);
+    let snapshot = runtime.snapshot(&scheduler);
+    assert_eq!(
+        identities
+            .status(&snapshot, "widget-a", "row-1")
+            .unwrap()
+            .run,
+        Some(first_runs[0])
+    );
+    assert_eq!(
+        identities
+            .status(&snapshot, "widget-b", "row-1")
+            .unwrap()
+            .run,
+        Some(second_runs[0])
+    );
+    assert!(identities
+        .status(&snapshot, "missing-widget", "row-1")
+        .is_none());
+    assert!(identities.result(&snapshot, 1).is_none());
+    assert!(matches!(
+        identities.result(&snapshot, 2),
+        Some(Ok(InteractiveOutcome::Started(_)))
+    ));
     assert!(first
         .start(&config, &["missing".into()], 3, |_| None)
         .is_err());
