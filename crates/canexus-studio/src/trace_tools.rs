@@ -1307,15 +1307,17 @@ mod tests {
         tools.search.query = "02 03".into();
         run_frame(&ctx, &mut tools, &snapshot, &rows, vec![]);
         assert!(tools.search.is_match(1));
+        canexus_studio::design_system::configure_theme(&ctx);
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
-            let visuals = canexus_studio::design_system::visuals(theme);
+            let style = ctx.style_of(theme);
+            let visuals = &style.visuals;
             assert_eq!(
-                tools.row_fill(1, &visuals),
+                tools.row_fill(1, visuals),
                 Some(visuals.selection.bg_fill.gamma_multiply(0.6))
             );
             assert_eq!(
-                tools.row_fill(2, &visuals),
-                Some(StatusKind::Warning.foreground(&visuals).gamma_multiply(0.22))
+                tools.row_fill(2, visuals),
+                Some(StatusKind::Warning.foreground(visuals).gamma_multiply(0.22))
             );
         }
     }
