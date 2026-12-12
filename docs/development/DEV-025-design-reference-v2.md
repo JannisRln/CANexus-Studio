@@ -118,3 +118,35 @@ No requirement status changes. Font candidates remain unqualified and no fonts o
 | Chivo Mono | [Google Fonts OFL](https://github.com/google/fonts/blob/main/ofl/chivomono/OFL.txt), SIL OFL 1.1 | [Google Fonts metadata](https://github.com/google/fonts/blob/main/ofl/chivomono/METADATA.pb) identifies variable TTF, monospace, Latin/Latin-ext/Vietnamese, upstream Chivo commit `dc61c468d79781eb5183426e88e844af16cdc3e5` | Not tested |
 
 OFL permits application bundling subject to its conditions, including retention of copyright and license; do not sell the font separately or distribute modified fonts under a different license. Observe reserved font names, notably Hubot Sans. Before owner-approved adoption, pin the exact unmodified font binaries and their license files; verify cmap/metrics (ASCII hex, all decimal digits, umlauts, degree, micro/Greek mu, plus/minus, arrows and engineering symbols), equal digit advances and actual toolkit tabular figures/monospace behavior. An upstream feature or coverage claim does not prove that the pinned egui font rasterizer activates it. Inspect the bundled fonts and fallback chain on Windows, X11 and Wayland at 100/150/200% DPI, including missing-glyph fallback, baseline clipping, numeric column alignment, contrast, cold/idle initialization and installer/offline behavior. No font files downloaded into the product, no runtime CDN and no font adoption or full license/asset inventory claim.
+
+
+## Continuation: reproducible native showcase profiles (2026-12-12)
+
+- Exact previous head `35cd4ae`: [workspace CI 48987775417](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987775417) passed both project-state jobs and failed Rustfmt on Linux and Windows. The actual Linux formatter output in job [150675118217](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987775417/job/150675118217) requires one import wrap in `design_system/components.rs`. Applied that exact change in `1847cbef`; fresh CI is mandatory.
+- `1b590d8` expands the native component example with all ten typography roles using the actual shared `TypographyRole::font`, reference metadata and a representative engineering glyph string. Semantic foreground/background pairs and both canonical density metrics are shown using the shared table/tree APIs. The actual active density and effective pixels per point are displayed, without multiplying sizes manually. The reference sections are collapsed initially so they do not displace the existing smoke regions.
+- Example profile arguments: `--theme=system|light|dark`, `--density=compact|comfortable`, and existing `--smoke`. Default remains System/Compact; invalid arguments fail explicitly rather than silently mislabeling a capture. Profile parser tests are added. Theme initialization happens once; the selector updates the preference only on change. No idle performance improvement claimed without measurement.
+- Example capture command (interactive, not itself screenshot evidence):
+
+  ```sh
+  cargo run --locked -p canexus-studio --example component_showcase -- --theme=dark --density=comfortable
+  ```
+
+  For a smoke pass append `--smoke`; smoke checks the existing visible regions, not the full token gallery. Run on the native backend and record build SHA, OS, effective theme, density, pixels per point, window dimensions and screenshot digest. Use the existing screenshot-evidence work in #389 rather than introducing a competing capture pipeline. OS scaling must remain native. No screenshots were captured in this connector-only session.
+
+### Static font-binary evidence
+
+[PR evidence](https://github.com/JannisRln/CANexus-Studio/pull/388#issuecomment-7653645410): exact upstream Git blobs were inspected for Unicode cmap coverage, default hmtx advances, GSUB feature tags and the post fixed-pitch flag.
+
+| Candidate | Upstream Git blob | Missing in the engineering sample | Default digit advance |
+| --- | --- | --- | --- |
+| Hubot Sans | `7a166d728e2eca2d8019998db1487d9630a15f52` | U+00B5, U+03A9, U+21E7, U+0394 | unequal |
+| Commissioner | `9ea68baecf0aa88603fd9b8dc0c01fb2cd57fb69` | U+21E7 | unequal |
+| Chivo Mono | `4adcb2908841a8eb16a846bba8fac98e67d74d7e` | U+2192, U+2190, U+2194, U+21E7 | all 600 font units |
+
+All three contain the tnum feature tag; only Chivo Mono had equal default advances over printable ASCII. This is bounded static evidence, not proof of egui feature activation, variable-axis metrics or native fallback/rasterization. No font adoption, vendoring or license changes.
+
+### Remaining production integration gap
+
+Current main `268b8015` still imports `legacy_host::configure_theme` in `crates/canexus-studio/src/main.rs`, invokes it at desktop creation and has an explicit legacy success-color call. The mandatory Craft host already uses the canonical root appearance, while migrated egui subtrees use `native_scope`. Therefore the old projection is still consumed in production and cannot be removed merely because #379 merged. Coordinate root and remaining renderer migration with #374 and the integrator before retiring it; preserve native interaction geometry and qualify the resulting combined host on exact revisions. #390 recording/replay and #389 screenshot QA own separate source scopes. The independent package D #386 reported that same-signal multi-bus traces share one palette slot; keep palette values unchanged and coordinate per-series identity/marker assignment with that owner.
+
+DEV-025 and the accepted requirements remain unpromoted; local DNS and Rust toolchain blockers persist. The new reference sections and parser are authored but not executed or natively verified.
