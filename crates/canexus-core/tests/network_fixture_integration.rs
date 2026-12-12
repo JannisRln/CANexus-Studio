@@ -2,10 +2,12 @@
 
 use std::{
     collections::VecDeque,
-    io,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     mem::size_of,
+    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use canexus_core::{
@@ -36,7 +38,10 @@ use canexus_core::{
         EthernetCaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase,
         SessionStatus, SourceStatus,
     },
-    time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
+    time::{
+        correlation::{ClockCalibration, ClockCorrelation, CorrelationError, TemporalRelation},
+        ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution,
+    },
     trace_history::{HistoryLimits, PageRequest, TraceHistory},
     virtual_can::{fixtures, VirtualCanAdapter},
     SourceId,
@@ -701,4 +706,267 @@ fn shared_plugin_host_receives_both_transports_and_fences_old_feeds() {
     stop(&mut service, client, restarted);
     stop(&mut service, client, ethernet);
     assert_eq!(budget.live_bytes(), 0);
+}
+
+
+// Private test representation only: do not expose this as a recording format.
+struct FixtureDirectory(PathBuf);
+
+impl FixtureDirectory {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "canexus-network-fixture-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn file(&self, name: &str) -> File {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.0.join(name))
+            .unwrap()
+    }
+}
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// One generic writer consumes the original shared batch for either transport.
+// The payload-specific encoder is injected, not inferred from its length.
+struct FixtureFile<T> {
+    file: File,
+    encode: fn(&T, &mut File) -> io::Result<()>,
+}
+
+impl<T> FixtureFile<T> {
+    fn new(file: File, encode: fn(&T, &mut File) -> io::Result<()>) -> Self {
+        Self { file, encode }
+    }
+}
+
+impl<T: Send + 'static> RecordingWriter<T> for FixtureFile<T> {
+    fn write_batch(&mut self, batch: &SharedBatch<T>) -> io::Result<()> {
+        for event in batch.events() {
+            let stamp = event.timestamp;
+            writeln!(
+                self.file,
+                "{} {} {} {} {} {}/{} {:?} {:?} {:?}",
+                event.id.source.get(),
+                event.id.sequence,
+                event.channel.get(),
+                stamp.ticks,
+                stamp.domain.get(),
+                stamp.resolution.numerator_ns(),
+                stamp.resolution.denominator(),
+                stamp.origin,
+                stamp.quality,
+                event.direction,
+            )?;
+            (self.encode)(&event.value, &mut self.file)?;
+        }
+        Ok(())
+    }
+
+    fn finalize(&mut self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+fn encode_can(frame: &CanFrame, file: &mut File) -> io::Result<()> {
+    let flags = frame.flags();
+    writeln!(
+        file,
+        "{} {} {:?} {} {} {} {} {}",
+        frame.id().raw(),
+        frame.id().is_extended(),
+        flags.format,
+        flags.bit_rate_switch,
+        flags.error_state_indicator,
+        flags.remote,
+        frame.dlc(),
+        frame.data_len(),
+    )?;
+    file.write_all(frame.data())
+}
+
+fn encode_ethernet(bytes: &BudgetedBytes, file: &mut File) -> io::Result<()> {
+    writeln!(file, "{}", bytes.as_slice().len())?;
+    file.write_all(bytes.as_slice())
+}
+
+#[test]
+fn mixed_capture_persists_fixture_bytes_and_correlates_only_calibrated_epochs() {
+    let directory = FixtureDirectory::new();
+    let budget = BatchBudget::new(64 * 1024);
+    let mut service = AppService::new(CaptureProviders::new(true), config(), budget.clone());
+    let project = service.open_project(&[CAN, ETH]).unwrap();
+    let client = connect(&mut service, project);
+    let can_handle = start(&mut service, client, project, ProviderId::VirtualCan);
+    let eth_handle = start(&mut service, client, project, ProviderId::SyntheticEthernet);
+    let Some(StartedProvider::Can(can)) = service.capture(can_handle) else {
+        panic!("expected CAN");
+    };
+    let Some(StartedProvider::Ethernet(ethernet)) = service.capture(eth_handle) else {
+        panic!("expected Ethernet");
+    };
+    let can_rx = can.subscribe(CAN, 1).unwrap();
+    let eth_rx = ethernet.subscribe(ETH, 1).unwrap();
+    let can_input = can.input();
+    let eth_input = ethernet.input();
+
+    let mut can_recorder =
+        Recorder::start(FixtureFile::new(directory.file("can"), encode_can), 4, 1).unwrap();
+    let mut eth_recorder = Recorder::start(
+        FixtureFile::new(directory.file("ethernet"), encode_ethernet),
+        2,
+        1,
+    )
+    .unwrap();
+
+    let can_script = fixtures::mixed_classic_fd();
+    let bytes = frame::<9014>();
+    let eth_script = [fixture(1, &bytes), fixture(10, &bytes)];
+    let mut virtual_can = VirtualCanAdapter::new(
+        CAN,
+        CAN_CLOCK,
+        TimestampResolution::new(1, 1).unwrap(),
+        &can_script,
+    )
+    .unwrap();
+    let mut virtual_eth = adapter(&eth_script);
+    virtual_can.start().unwrap();
+    virtual_eth.start().unwrap();
+
+    let mut can_stamps = Vec::new();
+    let mut eth_stamps = Vec::new();
+    for (index, expected_can) in can_script.iter().enumerate() {
+        assert!(can_input
+            .poll_virtual(can_handle.generation(), &mut virtual_can, 25)
+            .unwrap());
+        let delivery = can_rx.recv_timeout(WAIT).unwrap();
+        let event = &delivery.batch.events()[0];
+        assert_eq!(event.value, expected_can.frame);
+        assert_eq!(event.timestamp.ticks, expected_can.at_tick);
+        can_stamps.push(event.timestamp);
+        can_recorder.try_submit(delivery.batch).unwrap();
+
+        if let Some(expected) = eth_script.get(index) {
+            assert!(eth_input
+                .poll_virtual(eth_handle.generation(), &mut virtual_eth, expected.at_tick)
+                .unwrap());
+            let delivery = eth_rx.recv_timeout(WAIT).unwrap();
+            let event = &delivery.batch.events()[0];
+            assert_eq!(event.value.as_slice(), expected.bytes);
+            eth_stamps.push(event.timestamp);
+            eth_recorder.try_submit(delivery.batch).unwrap();
+        }
+    }
+
+    // Raw ticks cannot establish a cross-network order.
+    assert_eq!(can_stamps[1].delta_ticks(eth_stamps[1]), None);
+    let can_epoch = can_handle.generation().clock_epoch(CAN_CLOCK);
+    let eth_epoch = eth_handle.generation().clock_epoch(ETH_CLOCK);
+    let can_mapping = ClockCorrelation::new(ClockCalibration {
+        source: can_epoch,
+        source_resolution: can_stamps[0].resolution,
+        reference: can_epoch,
+        anchor_tick: 0,
+        anchor_ns: 0,
+        rate: can_stamps[0].resolution,
+        valid_ticks: 0..=25,
+        uncertainty_ns: 0,
+    })
+    .unwrap();
+    let eth_mapping = ClockCorrelation::new(ClockCalibration {
+        source: eth_epoch,
+        source_resolution: eth_stamps[0].resolution,
+        reference: can_epoch,
+        anchor_tick: 10,
+        anchor_ns: 10,
+        rate: eth_stamps[0].resolution,
+        valid_ticks: 1..=10,
+        uncertainty_ns: 2,
+    })
+    .unwrap();
+    let can_point = can_mapping.map(can_epoch, can_stamps[1]).unwrap();
+    let eth_point = eth_mapping.map(eth_epoch, eth_stamps[1]).unwrap();
+    assert_eq!(eth_point.bounds_ns(), (8, 12));
+    assert_eq!(eth_point.original(), eth_stamps[1]);
+    assert_eq!(eth_point.compare(can_point), TemporalRelation::Indeterminate);
+    assert_eq!(
+        eth_mapping
+            .map(eth_epoch, eth_stamps[0])
+            .unwrap()
+            .compare(can_point),
+        TemporalRelation::Before
+    );
+    assert_eq!(
+        eth_mapping.map(can_epoch, eth_stamps[1]),
+        Err(CorrelationError::SourceMismatch)
+    );
+
+    virtual_can.stop().unwrap();
+    virtual_eth.stop().unwrap();
+    let can_done = stop(&mut service, client, can_handle);
+    let eth_done = stop(&mut service, client, eth_handle);
+    assert_eq!(source_status(&can_done, CAN).ingest.accepted_events, 4);
+    assert_eq!(source_status(&eth_done, ETH).ingest.accepted_events, 2);
+    for (status, count) in [
+        (can_recorder.finish(WAIT), 4),
+        (eth_recorder.finish(WAIT), 2),
+    ] {
+        assert_eq!(status.phase, RecordingPhase::Complete);
+        assert_eq!(status.written_events, count);
+        assert!(status.worker_exited);
+    }
+    assert_eq!(budget.live_bytes(), 0);
+
+    // Reopen only after successful finalization; compare exact original data
+    // including the remote-frame DLC, empty payload, and FD metadata.
+    let mut expected_can =
+        b"1 0 0 0 2 1/1 Synthetic Uncorrelated Rx\n291 false Classic false false false 2 2\n".to_vec();
+    expected_can.extend_from_slice(&[0x12, 0x34]);
+    expected_can.extend_from_slice(
+        b"1 1 1 10 2 1/1 Synthetic Uncorrelated Rx\n1752286 true Fd true false false 15 64\n",
+    );
+    expected_can.extend_from_slice(&[0xa5; 64]);
+    expected_can.extend_from_slice(
+        b"1 2 0 10 2 1/1 Synthetic Uncorrelated Tx\n1110 false Classic false false true 8 0\n1 3 1 25 2 1/1 Synthetic Uncorrelated Rx\n0 false Classic false false false 0 0\n",
+    );
+    assert_eq!(fs::read(directory.0.join("can")).unwrap(), expected_can);
+    let mut expected_eth = b"8 0 3 1 9 125/2 Synthetic Uncorrelated Rx\n9014\n".to_vec();
+    expected_eth.extend_from_slice(&bytes);
+    expected_eth.extend_from_slice(b"8 1 3 10 9 125/2 Synthetic Uncorrelated Rx\n9014\n");
+    expected_eth.extend_from_slice(&bytes);
+    assert_eq!(fs::read(directory.0.join("ethernet")).unwrap(), expected_eth);
+
+    // A restart creates a new generation even if the source clock ID repeats.
+    let Reply::Started(restarted) = service
+        .dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartCapture {
+                project,
+                provider: ProviderId::SyntheticEthernet,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected restarted capture");
+    };
+    assert_eq!(
+        eth_mapping.map(restarted.generation().clock_epoch(ETH_CLOCK), eth_stamps[1]),
+        Err(CorrelationError::SourceMismatch)
+    );
+    stop(&mut service, client, restarted);
 }
