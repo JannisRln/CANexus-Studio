@@ -634,7 +634,10 @@ mod tests {
             assert!(opened.label.contains("imported"));
             assert_eq!(opened.metadata.path, log);
             assert_eq!(opened.metadata.format, format.name());
-            assert_eq!(opened.metadata.data_bytes, fs::metadata(&log).unwrap().len());
+            assert_eq!(
+                opened.metadata.data_bytes,
+                fs::metadata(&log).unwrap().len()
+            );
             assert!(opened.metadata.index_points > 0);
             let channels = opened.metadata.channels.as_ref().unwrap();
             assert!(channels.observed);

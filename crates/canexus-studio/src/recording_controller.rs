@@ -1824,7 +1824,10 @@ mod tests {
         telemetry.sample(ms(1_500), 10);
         assert_eq!(telemetry.rate, None);
         telemetry.stop(ms(2_000));
-        assert_eq!(telemetry.active_time(ms(9_000)), Some(Duration::from_secs(2)));
+        assert_eq!(
+            telemetry.active_time(ms(9_000)),
+            Some(Duration::from_secs(2))
+        );
         assert_eq!(telemetry.rate, None);
     }
 

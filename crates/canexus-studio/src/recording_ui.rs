@@ -1215,7 +1215,10 @@ fn recording_telemetry_text(view: &RecordingView) -> String {
     );
     let queue = if view.phase == RecordingPhaseView::Recording && view.counters_known {
         let queue = view.counters.queue;
-        format!("{}/{} batches", queue.queued_batches, queue.capacity_batches)
+        format!(
+            "{}/{} batches",
+            queue.queued_batches, queue.capacity_batches
+        )
     } else {
         "unavailable".to_owned()
     };
@@ -1387,8 +1390,7 @@ mod tests {
     fn destination_status_cannot_be_reused_after_configuration_changes() {
         let mut recording = RecordingUi::new();
         let checked = recording.controller.destination_request();
-        recording.destination_probe.result =
-            Some((checked.clone(), Ok(DestinationStatus::Exists)));
+        recording.destination_probe.result = Some((checked.clone(), Ok(DestinationStatus::Exists)));
         assert!(recording
             .destination_probe
             .status(&checked)
@@ -1400,9 +1402,10 @@ mod tests {
             recording.destination_probe.status(&current).1,
             "Destination not checked"
         );
-        recording.destination_probe.result =
-            Some((current.clone(), Ok(DestinationStatus::Exists)));
-        recording.tap.set_spill_directory(Some(std::env::temp_dir()));
+        recording.destination_probe.result = Some((current.clone(), Ok(DestinationStatus::Exists)));
+        recording
+            .tap
+            .set_spill_directory(Some(std::env::temp_dir()));
         let current = recording.controller.destination_request();
         assert_eq!(
             recording.destination_probe.status(&current).1,
