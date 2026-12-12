@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 
 use crate::{
@@ -33,6 +34,7 @@ use crate::{
     trace_projection::{TraceMode, TraceRow},
     trace_query::HistorySource,
     trace_search::{SearchMode, SearchState, MAX_QUERY_CHARS},
+    toolbar_icons::{toolbar_icon, ToolbarIcon},
     Panel,
 };
 
@@ -81,8 +83,7 @@ impl Selection {
     /// identities differ between Chronological and Fixed.
     pub(crate) fn sync_mode(&mut self, mode: TraceMode) {
         if self.mode != Some(mode) {
-            self.keys.clear();
-            self.anchor = None;
+            self.clear();
             self.mode = Some(mode);
         }
     }
@@ -313,12 +314,12 @@ impl TraceTools {
 
     /// Row background of selected and matching rows, if any.
     pub(crate) fn row_fill(&self, key: u64, visuals: &egui::Visuals) -> Option<egui::Color32> {
-        if self.search.open && self.search.is_current(key) {
-            Some(visuals.warn_fg_color.gamma_multiply(0.55))
-        } else if self.search.open && self.search.is_match(key) {
-            Some(visuals.warn_fg_color.gamma_multiply(0.22))
-        } else if self.selection.contains(key) {
+        if self.selection.contains(key) {
             Some(visuals.selection.bg_fill.gamma_multiply(0.6))
+        } else if self.search.open && self.search.is_current(key) {
+            Some(StatusKind::Warning.foreground(visuals).gamma_multiply(0.55))
+        } else if self.search.open && self.search.is_match(key) {
+            Some(StatusKind::Warning.foreground(visuals).gamma_multiply(0.22))
         } else {
             None
         }
@@ -359,21 +360,30 @@ impl TraceTools {
     /// Draws changing selection and export feedback outside the toolbar.
     pub(crate) fn status(&mut self, ui: &mut egui::Ui) {
         if !self.selection.is_empty() {
-            ui.label(format!("{} selected", self.selection.len()));
+            components::status(
+                ui,
+                StatusKind::Info,
+                &format!("{} selected", self.selection.len()),
+            );
         }
         if self.selection.capped {
-            ui.label(format!("Selection limit {MAX_SELECTED} reached"));
+            components::status(
+                ui,
+                StatusKind::Warning,
+                &format!("Selection limit {MAX_SELECTED} reached"),
+            );
         }
         if let Some((text, at)) = &self.notice {
-            if at.elapsed() < Duration::from_secs(NOTICE_SECONDS) {
+            let remaining = Duration::from_secs(NOTICE_SECONDS).saturating_sub(at.elapsed());
+            if !remaining.is_zero() {
                 ui.label(text);
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
+                ui.ctx().request_repaint_after(remaining);
             } else {
                 self.notice = None;
             }
         }
         if self.export.job.is_some() {
-            ui.label("Exporting…");
+            components::status(ui, StatusKind::Info, "Exporting…");
         }
     }
 
@@ -525,23 +535,25 @@ impl TraceTools {
         let mut first_match = false;
         let search = &mut self.search;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Find");
             let hint = match search.mode {
                 SearchMode::Text => "Text in visible columns",
                 SearchMode::Hex => "Hex bytes, ?? wildcard",
             };
-            let field = ui
-                .add(
-                    egui::TextEdit::singleline(&mut search.query)
-                        .char_limit(MAX_QUERY_CHARS)
-                        .hint_text(hint)
-                        .desired_width(ui.available_width().clamp(0.0, 200.0)),
-                )
-                .accessible_name(if comparison {
-                    "Comparison Find in loaded rows"
-                } else {
-                    "Find in loaded rows"
-                });
+            let width = ui.available_width().clamp(0.0, 200.0);
+            let field = components::text_field(
+                ui,
+                "Find",
+                egui::TextEdit::singleline(&mut search.query)
+                    .char_limit(MAX_QUERY_CHARS)
+                    .hint_text(hint)
+                    .desired_width(width),
+                false,
+            )
+            .accessible_name(if comparison {
+                "Comparison Find in loaded rows"
+            } else {
+                "Find in loaded rows"
+            });
             if search.focus_request {
                 field.request_focus();
                 search.focus_request = false;
@@ -569,28 +581,42 @@ impl TraceTools {
                     field.request_focus();
                 }
             }
-            let mut mode_changed = false;
-            mode_changed |= ui
-                .selectable_value(&mut search.mode, SearchMode::Text, "Text")
-                .changed();
-            mode_changed |= ui
-                .selectable_value(&mut search.mode, SearchMode::Hex, "Hex")
-                .changed();
-            if mode_changed {
-                search.reset_position();
-                first_match = true;
+            for (mode, label) in [(SearchMode::Text, "Text"), (SearchMode::Hex, "Hex")] {
+                if components::toggle_button(ui, search.mode == mode, label, true).clicked()
+                    && search.mode != mode
+                {
+                    search.mode = mode;
+                    search.reset_position();
+                    first_match = true;
+                }
             }
-            if ui
-                .button("Previous match")
-                .on_hover_text("Shift+F3")
-                .clicked()
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::Older,
+                "Previous match",
+                "Previous match (Shift+F3)",
+                None,
+                true,
+            )
+            .clicked()
             {
                 previous = true;
             }
-            if ui.button("Next match").on_hover_text("F3").clicked() {
+            if toolbar_icon(ui, ToolbarIcon::Newer, "Next match", "Next match (F3)", None, true)
+                .clicked()
+            {
                 next = true;
             }
-            if ui.button("Close search").on_hover_text("Esc").clicked() {
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::Close,
+                "Close search",
+                "Close search (Esc)",
+                None,
+                true,
+            )
+            .clicked()
+            {
                 close = true;
             }
             ui.label(search.count_label());
@@ -1265,6 +1291,18 @@ mod tests {
         assert!(message.contains("Exported 40 frames"), "{message}");
         let text = std::fs::read_to_string(dir.path().join("view.csv")).unwrap();
         assert_eq!(text.lines().count(), 41);
+    }
+
+    #[test]
+    fn switching_modes_clears_the_selection_limit_notice() {
+        let mut selection = Selection::default();
+        selection.sync_mode(TraceMode::Chronological);
+        selection.capped = true;
+        selection.sync_mode(TraceMode::Chronological);
+        assert!(selection.capped);
+        selection.sync_mode(TraceMode::Fixed);
+        assert!(!selection.capped);
+        assert!(selection.is_empty());
     }
 
     #[test]
