@@ -68,14 +68,23 @@ class EvidenceTests(unittest.TestCase):
 
     def test_reference_fixture_metadata_is_required(self):
         data = fixture()
-        data.update(workload="reference", fixture_seed=str(REFERENCE_SEED), fixture_key_space="1024")
+        data.update(workload="reference", fixture_seed=str(REFERENCE_SEED), fixture_key_space="1024",
+                    fixture_verified_distinct_keys="1024", fixture_verified_classic_frames="2500",
+                    fixture_verified_fd_frames="2500")
         self.assertEqual(assess(data, 5000, 1000, 256, False, "reference"), [])
         data["fixture_key_space"] = "8"
-        self.assertIn("fixture key space", assess(data, 5000, 1000, 256, False, "reference"))
+        data["fixture_verified_distinct_keys"] = "1023"
+        data["fixture_verified_classic_frames"] = "2499"
+        errors = assess(data, 5000, 1000, 256, False, "reference")
+        self.assertIn("fixture key space", errors)
+        self.assertIn("verified distinct keys", errors)
+        self.assertIn("verified frame mix", errors)
 
     def test_burst_report_checks_counts_and_measured_window(self):
         data = fixture()
         data.update(workload="burst", fixture_seed=str(REFERENCE_SEED), fixture_key_space="1024",
+                    fixture_verified_distinct_keys="1024", fixture_verified_classic_frames="5000",
+                    fixture_verified_fd_frames="5000",
                     burst_period_ms="60000", burst_duration_ms="1000",
                     burst_target_events_per_second="10000", burst_events_offered="10000",
                     burst_full_windows="1", burst_window_max_elapsed_ns="1000000000",
