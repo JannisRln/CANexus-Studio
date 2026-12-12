@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-029 — unified save regression follow-up (2026-12-12)
+
+- In Progress; owner/session: DEV-029 persistence qualification agent; branch `fix/DEV-029-unified-save-regressions`, base `deb01b783bbacc5f816bb70cc73359b53486f523`. Owns script-reference validation and combined-save regression fixtures in `crates/canexus-project/src/workspace_save.rs`; #374 integrated. No changes to native host, IG provider schema, script execution or measurement runtime. #394/#395 remain separate GUI scopes. Local Git checkout blocked by DNS and Cargo unavailable; exact-head CI required. No task or requirement promoted.
+
 ## DEV-025 release integration reconciliation (2026-12-12, main `2f82ddfa`)
 
 - #393 documentation-only scope, branch `chore/DEV-025-release-integration-checkpoint`; reconciled against main `2f82ddfa3f7a751b6288d90195fc5513e2085ab0`. Preserve the merged package histories below and the original #393 checkpoint as historical evidence, not current PR state. No source, workflow, requirement status or acceptance gate changes.
