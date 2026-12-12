@@ -2,6 +2,12 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Shared design-system qualification checkpoint (2026-12-12)
+
+- Main `268b8015a06758eaa706afeea3e1212664a76c9b`: #371 shared V2, #373 selection/Inspector, #377 shell and #379 mandatory Craft host are integrated. Older staged-host and unresolved #379 descriptions below are historical. #374 remains the unified save draft; #383–#387 are independent active widget drafts.
+- Branch `fix/DEV-025-shared-control-contrast` owns the shared design-system mapping and native example only. Existing native control API signatures are preserved; use `control_outline_for` for essential neutral control edges instead of local colors. Dark edge minimum on canonical opaque surfaces improves from 2.53:1 to 4.69:1, Light minimum 3.51:1. No plot palette approval or font adoption. See [shared design-system evidence](DEV-025-design-reference-v2.md) for contrast method, tests, font provenance and consumer guidance.
+- No complete consumer audit, rendered contrast, native screenshot or CI claim for this increment. Shared document edits must be reconciled with the active module PRs; no productive module renderer is changed by this branch. REQ-UX-019/026/027 retain Accepted status; DEV-025 remains In Progress.
+
 ## Integrated module increment (2026-12-11)
 
 All four scoped PRs merged into main on owner direction following successful checks on the exact refreshed heads. The prior checkpoints below are historical.
