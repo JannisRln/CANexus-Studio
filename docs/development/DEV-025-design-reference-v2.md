@@ -86,3 +86,67 @@ PR #378 is merged into main (`7f1c841c`). This branch integrates that main tree,
 ## Staged foundation merge boundary
 
 The `a0ff783c` run passed Rustfmt, project-state, Windows native desktop/recovery, script engine and hardware ABI. Workspace Clippy rejected the speculative inline-filter regression's default-then-reassign initialization. The unchanged X11 workflow still failed at the same active-filter action despite the inline disclosure. Therefore that unproven UI repair and the legacy-host-wide V2 activation are withdrawn rather than weakening the native acceptance test. The existing pre-V2 application shell, Trace popup and legacy docking geometry from qualified main `7f1c841c` are restored; the baseline palette and its geometry-preservation tests live explicitly under `design_system::legacy_host`. The expanded icon catalog retains the previous 24-point hit-target minimum. The new public V2 token/component APIs, component showcase, shared engineering signal styles, Craft-next theme and component adapter and feature-enabled CI remain intact. This is a staged foundation, not a native production appearance migration. No existing product filter behavior, layout schema or X11 test is changed. The previous native X11 failure has not been proven fixed until exact-head CI succeeds. Follow-up shell and widget migration must apply V2 on the new Craft host, qualify the interactions, and retire the legacy-host projection instead of evolving it as a parallel design system. DEV-025 remains In Progress.
+
+## Shared control qualification increment (2026-12-12)
+
+Baseline main `268b8015a06758eaa706afeea3e1212664a76c9b`. The actual PR metadata confirms #371, #373, #377 and #379 merged; #374 is a separate open draft. The mandatory Craft-next host from #379 supersedes the earlier staged-host descriptions above. The native acceptance gate remains independent of that cutover.
+
+- `control_outline(theme)` / `control_outline_for(visuals)` derive an essential control edge from existing canonical roles: Light uses `outline`, Dark uses `on_surface_variant`. Both egui inactive controls and the Craft `line.control_edge` pin use that projection; the shared typed drop zone uses it too. Decorative borders/dividers retain their original roles. No authored palette value or proposed Light plot replacement is changed.
+- Static sRGB contrast on the nine canonical opaque background/surface roles: Light essential edge minimum 3.51:1; Dark previous outline minimum 2.53:1, new essential edge minimum 4.69:1. On the highest Dark surface, the primary focus role is 5.21:1. These are token-level calculations, not captured native/composited contrast. Disabled, hover, pressed, selected and focus visibility still require actual interaction and platform evidence.
+- Shared button style uses the error role for the inactive destructive edge instead of the primary accent; invalid field active stroke keeps the error role and the configured focus width. Existing response, command and accessibility ownership remain with callers. The native showcase uses the shared threshold field, button and table, and adds action/disabled/status samples; no actual measurement or plugin activation.
+- Regression tests cover neutral edges/focus against all nine surfaces, Craft projection pins and semantic button states. Existing renderer-less theme/density/scale test retained. Tests are authored, not locally executed. CI must check exact head; the Craft pin test does not alone prove upstream rendered states.
+- Reference showcase PNG and relevant component HTML headings inspected; the mockup's WCAG AA label is not acceptance evidence. The native showcase still needs full typography and color role views, side-by-side density comparison, comprehensive Craft component coverage, native screenshots and accessibility/keyboard tests.
+
+### Consumer and acceptance handoff
+
+Use existing `components::button`, `text_field`, `table`, `drop_zone` and `craft_next` APIs. No caller signature changes. New essential neutral control edges should use `control_outline_for` rather than copying colors. Do not use the stronger edge for decorative table separators. #374 owns unified save; #383 Trace, #384 TX/sequence/trigger, #385 measurement mapping, #386 signal graphics/numeric/explorer and #387 plugin/J1939 are independent draft scopes. Coordinate shared documentation merges; do not overwrite their renderer changes.
+
+| Requirement | Evidence in this increment | Remaining gate |
+| --- | --- | --- |
+| REQ-UX-019 (Accepted) | Shared native/Craft edge projection and semantic control states; regression tests authored | Exact-head CI; productive consumer audit and native theme/density/keyboard/accessibility qualification |
+| REQ-UX-026 (Accepted) | Existing typed drop target receives shared edge, no command changes | Native drop preview, cancellation and keyboard equivalent evidence |
+| REQ-UX-027 (Accepted), ADR-012 | Native showcase expanded, static token contrast computed | Native Windows/Linux/X11/Wayland, 100/150/200% DPI, resize, detached windows, screenshot and performance qualification |
+
+No requirement status changes. Font candidates remain unqualified and no fonts or dependencies are added. Local Git checkout (DNS resolution) and Cargo unavailable; no native GUI screenshots, benchmark or local Rust check claimed. DEV-025 remains In Progress.
+
+### Font candidate provenance (preliminary, no adoption)
+
+| Candidate | Verified upstream license source | Available formats / documented coverage | Native qualification |
+| --- | --- | --- | --- |
+| Hubot Sans | [GitHub upstream LICENSE](https://github.com/github/hubot-sans/blob/main/LICENSE), SIL OFL 1.1; reserved name Hubot Sans | [Upstream](https://github.com/github/hubot-sans) variable family | Not tested |
+| Commissioner | [Google Fonts OFL](https://github.com/google/fonts/blob/main/ofl/commissioner/OFL.txt), SIL OFL 1.1 | [Upstream](https://github.com/kosbarts/Commissioner) static/variable fonts; Latin, Cyrillic and Greek sets; upstream release notes mention tabular figures | Not tested |
+| Chivo Mono | [Google Fonts OFL](https://github.com/google/fonts/blob/main/ofl/chivomono/OFL.txt), SIL OFL 1.1 | [Google Fonts metadata](https://github.com/google/fonts/blob/main/ofl/chivomono/METADATA.pb) identifies variable TTF, monospace, Latin/Latin-ext/Vietnamese, upstream Chivo commit `dc61c468d79781eb5183426e88e844af16cdc3e5` | Not tested |
+
+OFL permits application bundling subject to its conditions, including retention of copyright and license; do not sell the font separately or distribute modified fonts under a different license. Observe reserved font names, notably Hubot Sans. Before owner-approved adoption, pin the exact unmodified font binaries and their license files; verify cmap/metrics (ASCII hex, all decimal digits, umlauts, degree, micro/Greek mu, plus/minus, arrows and engineering symbols), equal digit advances and actual toolkit tabular figures/monospace behavior. An upstream feature or coverage claim does not prove that the pinned egui font rasterizer activates it. Inspect the bundled fonts and fallback chain on Windows, X11 and Wayland at 100/150/200% DPI, including missing-glyph fallback, baseline clipping, numeric column alignment, contrast, cold/idle initialization and installer/offline behavior. No font files downloaded into the product, no runtime CDN and no font adoption or full license/asset inventory claim.
+
+
+## Continuation: reproducible native showcase profiles (2026-12-12)
+
+- Exact previous head `35cd4ae`: [workspace CI 48987775417](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987775417) passed both project-state jobs and failed Rustfmt on Linux and Windows. The actual Linux formatter output in job [150675118217](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987775417/job/150675118217) requires one import wrap in `design_system/components.rs`. Applied that exact change in `1847cbef`; fresh CI is mandatory.
+- `1b590d8` expands the native component example with all ten typography roles using the actual shared `TypographyRole::font`, reference metadata and a representative engineering glyph string. Semantic foreground/background pairs and both canonical density metrics are shown using the shared table/tree APIs. The actual active density and effective pixels per point are displayed, without multiplying sizes manually. The reference sections are collapsed initially so they do not displace the existing smoke regions.
+- Example profile arguments: `--theme=system|light|dark`, `--density=compact|comfortable`, and existing `--smoke`. Default remains System/Compact; invalid arguments fail explicitly rather than silently mislabeling a capture. Profile parser tests are added. Theme initialization happens once; the selector updates the preference only on change. No idle performance improvement claimed without measurement.
+- Example capture command (interactive, not itself screenshot evidence):
+
+  ```sh
+  cargo run --locked -p canexus-studio --example component_showcase -- --theme=dark --density=comfortable
+  ```
+
+  For a smoke pass append `--smoke`; smoke checks the existing visible regions, not the full token gallery. Run on the native backend and record build SHA, OS, effective theme, density, pixels per point, window dimensions and screenshot digest. Use the existing screenshot-evidence work in #389 rather than introducing a competing capture pipeline. OS scaling must remain native. No screenshots were captured in this connector-only session.
+
+### Static font-binary evidence
+
+[PR evidence](https://github.com/JannisRln/CANexus-Studio/pull/388#issuecomment-7653645410): exact upstream Git blobs were inspected for Unicode cmap coverage, default hmtx advances, GSUB feature tags and the post fixed-pitch flag.
+
+| Candidate | Upstream Git blob | Missing in the engineering sample | Default digit advance |
+| --- | --- | --- | --- |
+| Hubot Sans | `7a166d728e2eca2d8019998db1487d9630a15f52` | U+00B5, U+03A9, U+21E7, U+0394 | unequal |
+| Commissioner | `9ea68baecf0aa88603fd9b8dc0c01fb2cd57fb69` | U+21E7 | unequal |
+| Chivo Mono | `4adcb2908841a8eb16a846bba8fac98e67d74d7e` | U+2192, U+2190, U+2194, U+21E7 | all 600 font units |
+
+All three contain the tnum feature tag; only Chivo Mono had equal default advances over printable ASCII. This is bounded static evidence, not proof of egui feature activation, variable-axis metrics or native fallback/rasterization. No font adoption, vendoring or license changes.
+
+### Remaining production integration gap
+
+Current main `268b8015` still imports `legacy_host::configure_theme` in `crates/canexus-studio/src/main.rs`, invokes it at desktop creation and has an explicit legacy success-color call. The mandatory Craft host already uses the canonical root appearance, while migrated egui subtrees use `native_scope`. Therefore the old projection is still consumed in production and cannot be removed merely because #379 merged. Coordinate root and remaining renderer migration with #374 and the integrator before retiring it; preserve native interaction geometry and qualify the resulting combined host on exact revisions. #390 recording/replay and #389 screenshot QA own separate source scopes. The independent package D #386 reported that same-signal multi-bus traces share one palette slot; keep palette values unchanged and coordinate per-series identity/marker assignment with that owner.
+
+DEV-025 and the accepted requirements remain unpromoted; local DNS and Rust toolchain blockers persist. The new reference sections and parser are authored but not executed or natively verified.
