@@ -84,3 +84,7 @@ Interactive Generator), persistent identity/reload fencing, performance/property
 qualification and end-to-end native acceptance remain open. Coordinate shared
 host/TX contracts with DEV-012/025/032, project identities with DEV-029 and load
 qualification with DEV-009; no new TX capability or authorization is introduced.
+
+### CI repair — PR #401
+
+Workspace [CI 49029790574](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029790574) at `9207c1a` failed formatting on Windows and Linux (two identical hunks in the exact filter regression); both project-state jobs passed. Clippy/build/workspace tests were skipped. Applied both exact rustfmt hunks in `7d3b05e`; no functional change. Native Linux job passed on the old head; native Windows was still running when inspected. Fresh exact-head workspace and native CI remain mandatory. No local formatter or test execution is claimed.
