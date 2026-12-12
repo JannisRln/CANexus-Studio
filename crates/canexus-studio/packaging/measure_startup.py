@@ -77,7 +77,7 @@ def process_rss_kib(pid):
 
 
 def process_cpu_ticks(pid):
-    return cpu_ticks(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8"))
+    return cpu_ticks(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace"))
 
 
 def sample_idle(pid, seconds):
@@ -87,8 +87,8 @@ def sample_idle(pid, seconds):
     if seconds == 0:
         return result
     ticks_per_second = os.sysconf("SC_CLK_TCK")
-    logical_cpus = os.cpu_count()
-    if logical_cpus is None:
+    logical_cpus = os.sysconf("SC_NPROCESSORS_ONLN")
+    if logical_cpus <= 0:
         raise RuntimeError("Logical CPU count unavailable")
     start_ticks = process_cpu_ticks(pid)
     started = time.monotonic()
@@ -120,7 +120,7 @@ def evidence_manifest(args):
         "binary_sha256": digest,
         "system": platform.platform(),
         "machine": platform.machine(),
-        "logical_cpus": os.cpu_count(),
+        "logical_cpus": os.sysconf("SC_NPROCESSORS_ONLN"),
         "display": "Xvfb 1440x900x24",
         "renderer_request": "LIBGL_ALWAYS_SOFTWARE=1",
         "scale_factor": 1,
@@ -202,6 +202,7 @@ def run_sample(binary, index, timeout, capture_seconds, settle_seconds, idle_sec
             time.sleep(min(0.1, max(0.0, capture_deadline - time.monotonic())))
         capture_elapsed = time.monotonic() - capture_start
         capture_rss_end = process_rss_kib(app.pid)
+        capture_rss_max = max(capture_rss_max, capture_rss_end)
         counters = capture_counters(nodes(pid))
         if not counters or counters["accepted"] == 0:
             raise RuntimeError(f"Virtual capture produced no accepted events: {counters}")
@@ -253,10 +254,13 @@ def worker(args):
         check=True, timeout=10, stdout=subprocess.DEVNULL,
     )
     Atspi.init()
-    print(json.dumps({"manifest": evidence_manifest(args)}, sort_keys=True), flush=True)
+    manifest = evidence_manifest(args)
+    print(json.dumps({"manifest": manifest}, sort_keys=True), flush=True)
     rows = [run_sample(args.binary, index, args.timeout, args.capture_seconds,
                        args.settle_seconds, args.idle_seconds)
             for index in range(1, args.runs + 1)]
+    if evidence_manifest(args)["binary_sha256"] != manifest["binary_sha256"]:
+        raise RuntimeError("Measured executable changed during the run")
     summaries = {}
     for field in ("startup_visible_ms", "startup_native_ready_ms", "rss_idle_kib",
                   "rss_idle_max_kib", "rss_capture_max_kib", "rss_capture_end_kib"):
