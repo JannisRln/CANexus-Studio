@@ -106,7 +106,9 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         SourceId,
     };
     use canexus_project::interactive_generator::{GeneratorConfig, MessageConfig, SendMode};
-    use canexus_studio::interactive_generator_host::{project_message, MeasurementIdentities};
+    use canexus_studio::interactive_generator_host::{
+        project_message, CommandProgress, CommandUncertainty, MeasurementIdentities,
+    };
     use interactive_generator_ui::Action;
 
     let mut host = AppService::new(
@@ -281,6 +283,88 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].job, second_runs[0].job);
     assert_eq!(due[0].frame.data(), &[42; 12]);
+
+    // A real worker result is correlated once, even when two widgets compete
+    // for the single-slot acknowledgement channel.
+    let mut gate = MeasurementIdentities::new(generation);
+    gate.register("widget-a", &GeneratorConfig::default())
+        .unwrap();
+    // Use a fresh worker: the serial namespace belongs to one measurement host.
+    let mut worker = InteractiveRuntime::new(generation);
+    let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
+    let initial = worker.snapshot(&scheduler);
+    let mut commands = Vec::new();
+    let timeout = Duration::from_secs(1);
+    let serial = gate
+        .submit(
+            &initial,
+            Duration::ZERO,
+            timeout,
+            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
+            |request| {
+                commands.push(request);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        gate.observe(Some(&initial), Duration::ZERO),
+        CommandProgress::Waiting(serial)
+    );
+    assert!(gate
+        .submit(
+            &initial,
+            Duration::ZERO,
+            timeout,
+            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
+            |_| panic!("pending command must prevent enqueue"),
+        )
+        .is_err());
+    worker
+        .apply(
+            &mut scheduler,
+            commands.pop().unwrap(),
+            &auth,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let acknowledged = worker.snapshot(&scheduler);
+    assert!(matches!(
+        gate.observe(Some(&acknowledged), Duration::ZERO),
+        CommandProgress::Resolved {
+            serial: reported,
+            outcome: Ok(InteractiveOutcome::Stopped(_)),
+        } if reported == serial
+    ));
+    assert_eq!(
+        gate.observe(Some(&acknowledged), Duration::ZERO),
+        CommandProgress::Idle
+    );
+    let lost = gate
+        .submit(
+            &acknowledged,
+            Duration::ZERO,
+            timeout,
+            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        gate.observe(Some(&acknowledged), timeout),
+        CommandProgress::Uncertain {
+            serial: lost,
+            reason: CommandUncertainty::TimedOut,
+        }
+    );
+    assert!(gate
+        .submit(
+            &acknowledged,
+            timeout,
+            timeout,
+            |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
+            |_| panic!("uncertain command must prevent enqueue"),
+        )
+        .is_err());
 }
 
 #[test]

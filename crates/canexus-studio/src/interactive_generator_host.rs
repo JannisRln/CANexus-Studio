@@ -13,8 +13,9 @@ use canexus_core::{
     event::ChannelId,
     session::Generation,
     transmit::interactive::{
-        GeneratorId, GroupId, InteractiveError, InteractiveOutcome, InteractiveSnapshot, MessageId,
-        MessageKey, MessageState, MessageStatus, MAX_INTERACTIVE_MESSAGES,
+        GeneratorId, GroupId, InteractiveError, InteractiveOutcome, InteractiveRequest,
+        InteractiveSnapshot, MessageId, MessageKey, MessageState, MessageStatus,
+        MAX_INTERACTIVE_MESSAGES,
     },
 };
 use canexus_project::{
@@ -24,6 +25,38 @@ use canexus_project::{
 };
 
 use crate::interactive_generator_ui::{DbcKey, Draft, Message, Mode, Signal, Status};
+
+/// Why an accepted queue entry has no trustworthy command result.
+///
+/// None of these states proves cancellation. The host must request the
+/// independent central Stop all fence and require a new measurement before
+/// dispatching more interactive commands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandUncertainty {
+    SessionEnded,
+    ResultSuperseded,
+    TimedOut,
+}
+
+/// Control-plane evidence, never a statement about bus transmission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommandProgress {
+    Idle,
+    Waiting(u64),
+    Resolved {
+        serial: u64,
+        outcome: Result<InteractiveOutcome, InteractiveError>,
+    },
+    Uncertain {
+        serial: u64,
+        reason: CommandUncertainty,
+    },
+}
+
+struct PendingCommand {
+    serial: u64,
+    deadline: Duration,
+}
 
 struct WidgetIdentities {
     generator: GeneratorId,
@@ -40,6 +73,8 @@ pub struct MeasurementIdentities {
     generation: Generation,
     widgets: BTreeMap<String, WidgetIdentities>,
     next_serial: u64,
+    pending: Option<PendingCommand>,
+    uncertainty: Option<(u64, CommandUncertainty)>,
 }
 
 impl MeasurementIdentities {
@@ -50,6 +85,8 @@ impl MeasurementIdentities {
             generation,
             widgets: BTreeMap::new(),
             next_serial: 1,
+            pending: None,
+            uncertainty: None,
         }
     }
 
@@ -114,6 +151,110 @@ impl MeasurementIdentities {
             .checked_add(1)
             .ok_or("measurement command identity exhausted")?;
         Ok(serial)
+    }
+
+    /// Queue at most one result-dependent interactive command per measurement.
+    ///
+    /// The caller supplies the latest worker snapshot, a monotonic clock and
+    /// the existing nonblocking TX queue. The deadline bounds acknowledgement
+    /// waiting, not hardware execution. A rejected queue entry is never retried.
+    /// Emergency Stop all must remain independent of this normal command gate;
+    /// if a scoped Stop cannot be queued, the host uses that safety path.
+    pub fn submit(
+        &mut self,
+        snapshot: &InteractiveSnapshot,
+        now: Duration,
+        timeout: Duration,
+        prepare: impl FnOnce(&Self, u64) -> Result<InteractiveRequest, String>,
+        enqueue: impl FnOnce(InteractiveRequest) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        if self.uncertainty.is_some() {
+            return Err("unconfirmed command; stop the measurement".into());
+        }
+        if self.pending.is_some() {
+            return Err("an interactive command is awaiting acknowledgement".into());
+        }
+        if snapshot.closed || snapshot.generation != self.generation {
+            return Err("interactive measurement is unavailable".into());
+        }
+        let deadline = now
+            .checked_add(timeout)
+            .filter(|deadline| *deadline > now)
+            .ok_or("invalid acknowledgement deadline")?;
+        let serial = self.next_serial()?;
+        // A nonempty worker result at or beyond this serial would mean another
+        // producer used the registry's private command namespace.
+        if snapshot
+            .last_result
+            .as_ref()
+            .is_some_and(|(reported, _)| *reported >= serial)
+        {
+            self.uncertainty = Some((serial, CommandUncertainty::ResultSuperseded));
+            return Err("interactive command namespace is not exclusive".into());
+        }
+        let request = prepare(self, serial)?;
+        if request.generation != self.generation || request.serial != serial {
+            return Err("interactive command identity mismatch".into());
+        }
+        enqueue(request)?;
+        self.pending = Some(PendingCommand { serial, deadline });
+        Ok(serial)
+    }
+
+    /// Reconcile the single worker result slot against the pending command.
+    ///
+    /// Once uncertain, fail closed for the rest of the measurement. An old
+    /// snapshot or a late result cannot clear the uncertainty; the caller must
+    /// use central Stop all and dispose of the measurement.
+    pub fn observe(
+        &mut self,
+        snapshot: Option<&InteractiveSnapshot>,
+        now: Duration,
+    ) -> CommandProgress {
+        if let Some((serial, reason)) = self.uncertainty {
+            return CommandProgress::Uncertain { serial, reason };
+        }
+        let Some(pending) = &self.pending else {
+            return CommandProgress::Idle;
+        };
+        let serial = pending.serial;
+        let reason = match snapshot {
+            None => {
+                if now < pending.deadline {
+                    return CommandProgress::Waiting(serial);
+                }
+                CommandUncertainty::TimedOut
+            }
+            Some(snapshot) if snapshot.closed || snapshot.generation != self.generation => {
+                CommandUncertainty::SessionEnded
+            }
+            Some(snapshot) => {
+                if let Some((reported, outcome)) = &snapshot.last_result {
+                    if *reported == serial {
+                        self.pending = None;
+                        return CommandProgress::Resolved {
+                            serial,
+                            outcome: outcome.clone(),
+                        };
+                    }
+                    if *reported > serial {
+                        self.pending = None;
+                        self.uncertainty = Some((serial, CommandUncertainty::ResultSuperseded));
+                        return CommandProgress::Uncertain {
+                            serial,
+                            reason: CommandUncertainty::ResultSuperseded,
+                        };
+                    }
+                }
+                if now < pending.deadline {
+                    return CommandProgress::Waiting(serial);
+                }
+                CommandUncertainty::TimedOut
+            }
+        };
+        self.pending = None;
+        self.uncertainty = Some((serial, reason));
+        CommandProgress::Uncertain { serial, reason }
     }
 
     /// Borrow the existing portable-to-runtime compiler for a registered widget.
