@@ -208,3 +208,59 @@ Dedicated reference hardware, repeat trials, concurrent desktop and recorder
 coverage, and burst-profile acceptance remain open. The raw counters and
 resource metadata are under
 `/workspace/canexus-benchmark-evidence/burst-reserve/30min-q256/`.
+
+
+## Cross-platform diagnostic report runner
+
+The existing paced example has a report orchestrator, not a second capture
+implementation. It builds the locked, optimized publication-instrumented
+binary and preserves the exact command, clean checkout revision, lockfile,
+fixture source and binary SHA-256, toolchain, OS, CPU count and RAM. It retains
+stdout/stderr, per-trial JSON, and a 250 ms sampled main-process resource
+series (RSS on Linux, working set on Windows, user+system CPU seconds).
+Sampled peaks are lower bounds on the lifetime peak; child processes, GPU,
+filesystem cache, allocation/copy counts and unsampled CPU tail are not measured.
+The reporting-only Python dependency is explicit and does not change the
+application or Rust lockfile.
+
+From a clean checkout, on Windows or Linux with the pinned Rust toolchain:
+
+```sh
+python -m pip install psutil==7.2.2
+python -m unittest discover -s tests -p test_dev009_diagnostics.py -v
+python scripts/run_dev009_diagnostics.py --profile smoke --output /path/outside/checkout/smoke
+python scripts/run_dev009_diagnostics.py --profile sustained --output /path/outside/checkout/sustained
+```
+
+Use a new output directory for each invocation (substitute a valid local path
+on Windows). Smoke runs the existing 1 event/s, 3-second and 5,000 event/s,
+1-second workloads with 256 queue slots. Timing is reported, not used as a CI
+threshold; counts, checksums, loss accounting, publication sample counts and
+queue/batch limits are checked. The sustained diagnostic runs three nominal
+50,000 event/s, 30-minute trials, and also checks the actual offered rate
+(unrounded count divided by submission seconds) and instrumented submission
+to publication p99 upper bound of 5 ms. It may fail when pacing cannot achieve
+the requested rate. An overflow-only percentile cannot pass the p99 check.
+The runner never reports product reference qualification. A timeout, missing
+or duplicate required evidence, nonzero process exit or known loss fails the
+diagnostic. Do not compare sampled memory to an exact OS peak.
+
+The dedicated hosted workflow is a correctness/diagnostic smoke, not a
+dedicated reference host. Its reports must not be used as evidence for the
+native UI or hardware gates.
+
+| Scope | Existing or next required evidence |
+| --- | --- |
+| REQ-ARCH-005/006/007/009/010/011/033/035, REQ-CORE-005 | Existing paced ingest plus report runner; actual results required for each revision. The paced fixture has only two fixed CAN IDs per channel, not the 1,024-key reference. |
+| REQ-ARCH-034 / REQ-NET-014 (DEV-033) | Keep deterministic identity/payload checks, add 1,024-key seeded profile and periodic 100k/s burst without restarting the session; verify actual ingress schedule and overload/lifecycle with common session contracts. |
+| REQ-TRACE-045/047/048/049/050, REQ-UX-027 (DEV-025/032) | Two independent production Trace views, active filters, 10M/100M indexed fixture, cancellation and stale generations, measured input-to-present and live update age; no native evidence from this runner. |
+| REQ-PLOT-004/008, REQ-MEAS-006/007/011/012/015/016 (DEV-032) | Concurrent DBC decoding, bounded plot history and graphics while recording, view-independent capture, sampled resource high-water marks and valid gaps. |
+| REQ-LOG-001/003/004/005/006, REQ-ARCH-013/031/032 (DEV-030) | Independent durable reader counts, storage fault/overflow and finalization, 8 GiB reference storage run and physical SSD qualification; distinguish retention eviction from loss. |
+| REQ-SCR-030/034/036/041, REQ-MEAS-018/019/020/026 | Prepared script worker under load, worker-specific queue/CPU/RSS/loss, repeated start/stop and project/session switch, released budgets and no stale delivery. |
+
+Dedicated Windows and Linux runs still need exact CPU/GPU/driver, power mode,
+filesystem/SSD, scaling and display metadata, lifetime peak and steady-state
+memory, profiling/allocations, the full workload and three trials per long
+profile as specified in the proposed analysis baseline. Physical CAN adapter
+qualification is separate. No thresholds, production queue sizes, or
+requirement status are changed by this increment.
