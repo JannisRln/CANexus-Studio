@@ -51,6 +51,28 @@ const FINE_HISTOGRAM_LIMIT_NS: u64 = 1_000_000;
 const HISTOGRAM_OVERFLOW_THRESHOLD_NS: u64 =
     FINE_HISTOGRAM_LIMIT_NS + COARSE_HISTOGRAM_BUCKETS as u64 * COARSE_HISTOGRAM_WIDTH_NS;
 const MAX_CATCH_UP_STREAK: u64 = 4;
+const REFERENCE_SEED: u64 = 0x4341_4e45_5855_5309;
+const REFERENCE_KEYS_PER_SOURCE: u64 = 256;
+const BURST_PERIOD_MS: u64 = 60_000;
+const BURST_DURATION_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Workload {
+    #[default]
+    Legacy,
+    Reference,
+    Burst,
+}
+
+impl Workload {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Reference => "reference",
+            Self::Burst => "burst",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum PacingMode {
@@ -74,6 +96,7 @@ struct Config {
     duration_ms: u64,
     pacing_mode: PacingMode,
     queue_batches: usize,
+    workload: Workload,
 }
 
 fn per_source_capture_budget(
@@ -101,6 +124,10 @@ struct PacingStats {
     catch_up_events: u64,
     max_catch_up_streak: u64,
     schedule_rebases: u64,
+    burst_events_offered: u64,
+    burst_full_windows: u64,
+    burst_window_max_elapsed_ns: u64,
+    burst_cycle_max_elapsed_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,7 +225,7 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("{message}");
             eprintln!(
-                "Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS] [reset|catch-up] [QUEUE_BATCHES]"
+                "Usage: cargo run --release -p canexus-core --example capture_trace_latency -- [EVENTS_PER_SECOND] [DURATION_MS] [reset|catch-up] [QUEUE_BATCHES] [legacy|reference|burst]"
             );
             eprintln!(
                 "DURATION_MS is a nominal pacing schedule from 100 to 1800000 ms (30 minutes maximum)."
@@ -280,8 +307,10 @@ fn run(config: Config) -> Result<(), String> {
         let mut readers = Vec::with_capacity(SOURCE_COUNT);
         for (source, subscription, history) in subscriptions {
             let origin = started;
-            readers
-                .push(scope.spawn(move || receive_source(source, subscription, history, origin)));
+            let workload = config.workload;
+            readers.push(scope.spawn(move || {
+                receive_source(source, subscription, history, origin, workload)
+            }));
         }
 
         let producer_result = (|| {
@@ -290,8 +319,10 @@ fn run(config: Config) -> Result<(), String> {
             let mut accepted = 0_u64;
             let mut offered = 0_u64;
             let mut producer_rejections = 0_u64;
-            let event_period_ns = 1_000_000_000_u64 / config.rate;
+            let event_period_ns = 1_000_000_000_u64 / rate_at_index(config, 0);
             let mut pacing_schedule = PacingSchedule::new(event_period_ns, config.pacing_mode);
+            let mut burst_cycle_start_ns = 0;
+            let mut last_completion_ns = 0;
             for event_index in 0..requested {
                 let pacing_deadline_ns = pacing_schedule.next_deadline_ns;
                 let pacing_deadline = started
@@ -305,7 +336,13 @@ fn run(config: Config) -> Result<(), String> {
                 let source_sequence = sequence[source_index];
                 let now_ns = elapsed_ns(started)?;
                 pacing_schedule.event_started(pacing_deadline_ns, now_ns);
-                let event = make_event(source, channel, source_sequence, now_ns);
+                let event = make_event_for_workload(
+                    config.workload,
+                    source,
+                    channel,
+                    source_sequence,
+                    now_ns,
+                );
                 offered += 1;
                 match input.submit(generation, event) {
                     Ok(()) => {
@@ -318,7 +355,35 @@ fn run(config: Config) -> Result<(), String> {
                     Err(error) => return Err(format!("Capture input failed: {error:?}")),
                 }
                 sequence[source_index] = source_sequence.saturating_add(1);
-                pacing_schedule.event_completed(pacing_deadline_ns, elapsed_ns(started)?)?;
+                let completed_ns = elapsed_ns(started)?;
+                if config.workload == Workload::Burst {
+                    let cycle_events = burst_cycle_events(config.rate);
+                    let in_cycle = event_index % cycle_events;
+                    let burst_events = config.rate * 2;
+                    if in_cycle == 0 {
+                        burst_cycle_start_ns = last_completion_ns;
+                    }
+                    if in_cycle < burst_events {
+                        pacing_schedule.stats.burst_events_offered += 1;
+                    }
+                    if in_cycle + 1 == burst_events {
+                        pacing_schedule.stats.burst_full_windows += 1;
+                        pacing_schedule.stats.burst_window_max_elapsed_ns = pacing_schedule
+                            .stats
+                            .burst_window_max_elapsed_ns
+                            .max(completed_ns - burst_cycle_start_ns);
+                    }
+                    if in_cycle + 1 == cycle_events {
+                        pacing_schedule.stats.burst_cycle_max_elapsed_ns = pacing_schedule
+                            .stats
+                            .burst_cycle_max_elapsed_ns
+                            .max(completed_ns - burst_cycle_start_ns);
+                    }
+                }
+                last_completion_ns = completed_ns;
+                pacing_schedule.period_ns =
+                    1_000_000_000_u64 / rate_at_index(config, event_index + 1);
+                pacing_schedule.event_completed(pacing_deadline_ns, completed_ns)?;
             }
             Ok((
                 offered,
@@ -406,6 +471,7 @@ fn receive_source(
     subscription: Subscription,
     history: TraceHistory<CanFrame>,
     origin: Instant,
+    workload: Workload,
 ) -> Result<ReaderSummary, String> {
     let mut summary = ReaderSummary {
         source,
@@ -429,7 +495,7 @@ fn receive_source(
                     .map_err(|error| format!("Trace history append failed: {error:?}"))?;
                 let trace_elapsed_ns = elapsed_ns(origin)?;
                 for event in batch.events() {
-                    record_event(&mut summary, event, trace_elapsed_ns);
+                    record_event(&mut summary, event, trace_elapsed_ns, workload);
                 }
             }
             Err(RecvTimeoutError::Timeout) => continue,
@@ -439,10 +505,15 @@ fn receive_source(
     Ok(summary)
 }
 
-fn record_event(summary: &mut ReaderSummary, event: &Observed<CanFrame>, trace_elapsed_ns: u64) {
+fn record_event(
+    summary: &mut ReaderSummary,
+    event: &Observed<CanFrame>,
+    trace_elapsed_ns: u64,
+    workload: Workload,
+) {
     summary.delivered += 1;
     summary.sequence.observe(event.id.sequence);
-    let expected = expected_delivery_event(summary.source, event);
+    let expected = expected_delivery_event(summary.source, event, workload);
     let (payload_mismatch, metadata_mismatch) = event_mismatches(&expected, event);
     summary.payload_mismatches += u64::from(payload_mismatch);
     summary.metadata_mismatches += u64::from(metadata_mismatch);
@@ -459,8 +530,13 @@ fn record_event(summary: &mut ReaderSummary, event: &Observed<CanFrame>, trace_e
     }
 }
 
-fn expected_delivery_event(source: SourceId, event: &Observed<CanFrame>) -> Observed<CanFrame> {
-    make_event(
+fn expected_delivery_event(
+    source: SourceId,
+    event: &Observed<CanFrame>,
+    workload: Workload,
+) -> Observed<CanFrame> {
+    make_event_for_workload(
+        workload,
         source,
         ChannelId::new((source.get() - 1) as u32),
         event.id.sequence,
@@ -543,6 +619,69 @@ fn make_event(
         ),
         direction: EventDirection::Rx,
         value: frame,
+    }
+}
+
+// An odd multiplier permutes all 256 slots per source. Frame type and
+// direction are part of the key; payload bytes vary deterministically by sequence.
+fn make_event_for_workload(
+    workload: Workload,
+    source: SourceId,
+    channel: ChannelId,
+    sequence: u64,
+    elapsed_ns: u64,
+) -> Observed<CanFrame> {
+    if workload == Workload::Legacy {
+        return make_event(source, channel, sequence, elapsed_ns);
+    }
+    let slot = (sequence
+        .wrapping_mul(73)
+        .wrapping_add(REFERENCE_SEED ^ source.get()))
+        % REFERENCE_KEYS_PER_SOURCE;
+    let is_fd = slot.is_multiple_of(2);
+    let id = (slot / 4) as u16;
+    let (can_id, flags, dlc, len) = if is_fd {
+        (
+            CanId::extended(0x1ab_0000 + u32::from(id)).expect("valid synthetic extended ID"),
+            CanFrameFlags::FD,
+            15,
+            64,
+        )
+    } else {
+        (
+            CanId::standard(0x100 + id).expect("valid synthetic standard ID"),
+            CanFrameFlags::CLASSIC,
+            8,
+            8,
+        )
+    };
+    let pattern = (sequence ^ REFERENCE_SEED ^ source.get().rotate_left(17)).to_le_bytes();
+    let mut payload = [0_u8; 64];
+    for (index, chunk) in payload[..len].chunks_exact_mut(8).enumerate() {
+        chunk.copy_from_slice(
+            &u64::from_le_bytes(pattern)
+                .wrapping_add(index as u64)
+                .to_le_bytes(),
+        );
+    }
+    Observed {
+        id: RawEventId { source, sequence },
+        channel,
+        timestamp: EventTimestamp::new(
+            elapsed_ns,
+            ClockDomainId::new(source.get()),
+            TimestampResolution::new(1, 1).expect("positive clock resolution"),
+            TimestampOrigin::Host,
+            TimestampQuality::Uncorrelated,
+        ),
+        // Synthetic metadata only; this benchmark never transmits on hardware.
+        direction: if slot & 2 == 0 {
+            EventDirection::Rx
+        } else {
+            EventDirection::Tx
+        },
+        value: CanFrame::new(can_id, flags, dlc, &payload[..len])
+            .expect("valid synthetic reference frame"),
     }
 }
 
@@ -649,10 +788,8 @@ impl Default for LatencyHistogram {
 }
 
 fn parse_args(args: &[&str]) -> Result<Config, String> {
-    if args.len() > 4 {
-        return Err(
-            "Expected rate, duration, pacing mode and optional receiver queue batch count".into(),
-        );
+    if args.len() > 5 {
+        return Err("Expected rate, duration, pacing mode, queue count and workload".into());
     }
     let rate = args.first().map_or(Ok(DEFAULT_RATE), |value| {
         value
@@ -686,20 +823,51 @@ fn parse_args(args: &[&str]) -> Result<Config, String> {
             "Receiver queue batch count must be in 1..={MAX_QUEUE_BATCHES}"
         ));
     }
+    let workload = match args.get(4).copied().unwrap_or("legacy") {
+        "legacy" => Workload::Legacy,
+        "reference" => Workload::Reference,
+        "burst" => Workload::Burst,
+        _ => return Err("Workload must be legacy, reference or burst".into()),
+    };
+    if workload == Workload::Burst && rate > MAX_RATE / 2 {
+        return Err("Burst workload doubles the base rate beyond the maximum".into());
+    }
     Ok(Config {
         rate,
         duration_ms,
         pacing_mode,
         queue_batches,
+        workload,
     })
 }
 
 fn requested_events(config: Config) -> Result<u64, String> {
+    let extra_ms = if config.workload == Workload::Burst {
+        config.duration_ms / BURST_PERIOD_MS * BURST_DURATION_MS
+            + (config.duration_ms % BURST_PERIOD_MS).min(BURST_DURATION_MS)
+    } else {
+        0
+    };
     config
-        .rate
-        .checked_mul(config.duration_ms)
+        .duration_ms
+        .checked_add(extra_ms)
+        .and_then(|duration| config.rate.checked_mul(duration))
         .and_then(|value| value.checked_div(1_000))
         .ok_or_else(|| "Requested event count exceeds u64".to_owned())
+}
+
+fn burst_cycle_events(rate: u64) -> u64 {
+    rate * (BURST_PERIOD_MS + BURST_DURATION_MS) / 1_000
+}
+
+fn rate_at_index(config: Config, index: u64) -> u64 {
+    if config.workload == Workload::Burst
+        && index % burst_cycle_events(config.rate) < config.rate * 2
+    {
+        config.rate * 2
+    } else {
+        config.rate
+    }
 }
 
 fn checked_counter_sum(values: impl IntoIterator<Item = u64>, name: &str) -> Result<u64, String> {
@@ -847,6 +1015,29 @@ fn report(
     println!("duration_ms={}", config.duration_ms);
     println!("duration_semantics=nominal_pacing_schedule_not_wall_deadline");
     println!("pacing_mode={}", config.pacing_mode.as_str());
+    println!("workload={}", config.workload.as_str());
+    if config.workload != Workload::Legacy {
+        println!("fixture_seed={REFERENCE_SEED}");
+        println!(
+            "fixture_key_space={}",
+            REFERENCE_KEYS_PER_SOURCE * SOURCE_COUNT as u64
+        );
+    }
+    if config.workload == Workload::Burst {
+        println!("burst_period_ms={BURST_PERIOD_MS}");
+        println!("burst_duration_ms={BURST_DURATION_MS}");
+        println!("burst_target_events_per_second={}", config.rate * 2);
+        println!("burst_events_offered={}", pacing_stats.burst_events_offered);
+        println!("burst_full_windows={}", pacing_stats.burst_full_windows);
+        println!(
+            "burst_window_max_elapsed_ns={}",
+            pacing_stats.burst_window_max_elapsed_ns
+        );
+        println!(
+            "burst_cycle_max_elapsed_ns={}",
+            pacing_stats.burst_cycle_max_elapsed_ns
+        );
+    }
     println!("pacing_period_ns={}", 1_000_000_000_u64 / config.rate);
     println!(
         "pacing_late_deadline_events={}",
@@ -1008,6 +1199,7 @@ mod tests {
                 duration_ms: DEFAULT_DURATION_MS,
                 pacing_mode: PacingMode::ResetOnLateness,
                 queue_batches: QUEUE_BATCHES,
+                workload: Workload::Legacy,
             })
         );
         assert_eq!(
@@ -1017,6 +1209,7 @@ mod tests {
                 duration_ms: 500,
                 pacing_mode: PacingMode::ResetOnLateness,
                 queue_batches: QUEUE_BATCHES,
+                workload: Workload::Legacy,
             })
         );
         assert_eq!(
@@ -1026,6 +1219,7 @@ mod tests {
                 duration_ms: MAX_DURATION_MS,
                 pacing_mode: PacingMode::ResetOnLateness,
                 queue_batches: QUEUE_BATCHES,
+                workload: Workload::Legacy,
             })
         );
         assert_eq!(
@@ -1035,6 +1229,7 @@ mod tests {
                 duration_ms: 1_000,
                 pacing_mode: PacingMode::BoundedCatchUp,
                 queue_batches: QUEUE_BATCHES,
+                workload: Workload::Legacy,
             })
         );
         assert!(parse_args(&["0"]).is_err());
@@ -1057,6 +1252,60 @@ mod tests {
         assert!(parse_args(&["50000", "1000", "catch-up", "1025"]).is_err());
         assert!(parse_args(&["50000", "1000", "catch-up", "many"]).is_err());
         assert!(parse_args(&["50000", "1000", "catch-up", "32", "extra"]).is_err());
+    }
+
+    #[test]
+    fn reference_fixture_has_exact_key_space_and_balanced_formats() {
+        let mut keys = std::collections::BTreeSet::new();
+        let mut fd = 0;
+        for index in 0..SOURCE_COUNT {
+            let source = SourceId::new(index as u64 + 1);
+            let channel = ChannelId::new(index as u32);
+            for sequence in 0..REFERENCE_KEYS_PER_SOURCE {
+                let event =
+                    make_event_for_workload(Workload::Reference, source, channel, sequence, 0);
+                let is_fd = event.value.data_len() == 64;
+                fd += usize::from(is_fd);
+                assert_eq!(event.value.data_len(), if is_fd { 64 } else { 8 });
+                assert!(keys.insert((
+                    index,
+                    event.value.id().raw(),
+                    event.value.id().is_extended(),
+                    event.direction == EventDirection::Tx,
+                )));
+                assert_eq!(
+                    event_mismatches(
+                        &expected_delivery_event(source, &event, Workload::Reference),
+                        &event
+                    ),
+                    (false, false)
+                );
+                let repeated = make_event_for_workload(
+                    Workload::Burst,
+                    source,
+                    channel,
+                    sequence,
+                    0,
+                );
+                assert_eq!(event_mismatches(&event, &repeated), (false, false));
+            }
+        }
+        assert_eq!(keys.len(), 1024);
+        assert_eq!(fd, 512);
+    }
+
+    #[test]
+    fn burst_schedule_has_exact_counts_and_rate_transitions() {
+        let config = parse_args(&["50000", "1800000", "catch-up", "256", "burst"]).unwrap();
+        assert_eq!(requested_events(config), Ok(91_500_000));
+        assert_eq!(rate_at_index(config, 0), 100_000);
+        assert_eq!(rate_at_index(config, 99_999), 100_000);
+        assert_eq!(rate_at_index(config, 100_000), 50_000);
+        assert_eq!(rate_at_index(config, 3_049_999), 50_000);
+        assert_eq!(rate_at_index(config, 3_050_000), 100_000);
+        let partial = parse_args(&["50000", "60500", "catch-up", "256", "burst"]).unwrap();
+        assert_eq!(requested_events(partial), Ok(3_100_000));
+        assert!(parse_args(&["125001", "1000", "catch-up", "256", "burst"]).is_err());
     }
 
     #[test]
@@ -1109,7 +1358,7 @@ mod tests {
         let after_gap = make_event(source, channel, 3, 30);
         sequence.observe(after_gap.id.sequence);
 
-        let expected = expected_delivery_event(source, &after_gap);
+        let expected = expected_delivery_event(source, &after_gap, Workload::Legacy);
         assert_eq!(event_mismatches(&expected, &after_gap), (false, false));
         assert_eq!(sequence.forward_gap_observations, 2);
 
@@ -1160,6 +1409,7 @@ mod tests {
                 duration_ms: MAX_DURATION_MS,
                 pacing_mode: PacingMode::ResetOnLateness,
                 queue_batches: QUEUE_BATCHES,
+                workload: Workload::Legacy,
             }),
             Ok(450_000_000)
         );
@@ -1168,6 +1418,7 @@ mod tests {
             duration_ms: MAX_DURATION_MS,
             pacing_mode: PacingMode::ResetOnLateness,
             queue_batches: QUEUE_BATCHES,
+            workload: Workload::Legacy,
         })
         .is_err());
     }
