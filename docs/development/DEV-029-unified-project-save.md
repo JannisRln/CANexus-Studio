@@ -109,3 +109,34 @@ claim. Do not merge until required exact-revision CI and integration review succ
 The previous exact head `2a882f58` passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210174), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210215), [Windows recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210322) and [script](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210384). Main subsequently advanced via #373 and #379 to `268b8015`. The two-parent reconciliation `ded98e6e074b8bf447406f460e9df9b96acffb03` preserves all 20 exact save hunks in main.rs, project_pages.rs and the X11 workflow and the six other save blobs unchanged. The patch also reproduces the old PR head exactly on its old base. Verified the full tree delta is confined to the nine original PR paths, then updated the existing branch without force. The new renderer and Inspector/selection contracts coexist with the save worker and its close guard; no alternate renderer or storage system reintroduced. Combined-code CI was initiated but still pending at inspection; the final documentation-inclusive head needs its own checks. Keep draft until exact-revision qualification and main health are verified.
 
 Remaining gates above are still applicable, except that the actual Craft-next production host is now integrated on main and reconciled into this branch; native qualification of the combined save path is not yet complete. DEV-029/025 remain In Progress.
+
+## Post-merge regression follow-up (2026-12-12)
+
+#374 is integrated as `9ba85e6e` (see BACKLOG). This follow-up starts
+from main `deb01b783bbacc5f816bb70cc73359b53486f523` and retains the
+existing `WorkspaceEdit::save_project` contract and native Craft host.
+
+- Fixed a validation bypass: a previously referenced script could be added
+  again because retained references skipped duplicate validation. Changed
+  reference lists now reject duplicate entries before publication. An
+  unchanged missing reference remains recoverable and is not deleted or
+  opened merely because another configuration participant is saved.
+- Added combined-save regression fixtures for duplicate retained references
+  (no manifest or page publication), malformed external manifest and failed
+  reload (retained baseline and draft, explicit repair/reload/retry), and
+  two actual Git worktrees with distinct resource contents and independent
+  root/page saves, reopen and clean no-op Git status.
+- Traceability: REQ-PROJ-011/012, accepted REQ-UX-023; proposed
+  REQ-GIT-003/005/006/008, REQ-PATH-003/010 and REQ-SCR-012. The DBC
+  fixture tests resource path isolation, not DBC parsing or hardware.
+  No requirement status is promoted.
+- Local Git 2.47.3 fixture command smoke test passed (init, worktree add,
+  separate resource commits and clean status). Local repository checkout
+  failed DNS; no Cargo, Rustfmt, Clippy, Rust build/test or native GUI
+  run. Exact-head workspace/native CI and review remain required.
+- Remaining: independent root-field three-way merge, full multi-file
+  interruption recovery, native dirty/switch/reopen/monitor acceptance,
+  provider-specific configuration and portable IG sequence/trigger
+  references with DEV-012/025; script activation belongs to DEV-042.
+  Non-page fragment schemas are not approved; no alternate persistence
+  mechanism introduced. Physical and platform-specific acceptance open.
