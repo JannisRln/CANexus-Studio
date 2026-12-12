@@ -7,7 +7,7 @@ mod preferences;
 mod recovery;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
@@ -28,7 +28,8 @@ use crate::{
     capture::{PageRequests, Snapshot},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{
-        RecordingController, RecordingFormat, RecordingPhaseView, RecordingTap, RecordingView,
+        parse_recording_id, validate_output_path_syntax, RecordingController, RecordingFormat,
+        RecordingPhaseView, RecordingTap, RecordingView,
     },
     signal_store::SignalFeed,
     trigger_host::LoggingOutcome,
@@ -292,6 +293,8 @@ impl RecordingUi {
                 Some("Recording is finalizing.")
             } else if !capture_running {
                 Some("Start a capture to record it.")
+            } else if validate_output_path_syntax(Path::new(self.directory().trim())).is_err() {
+                Some("Choose an absolute output directory without parent traversal.")
             } else if self.controller.selected_filter().is_err() {
                 Some("Correct the recording filter before starting.")
             } else if recorder_budget.is_none() {
@@ -317,6 +320,7 @@ impl RecordingUi {
 
     fn setup_contents(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            let invalid = validate_output_path_syntax(Path::new(self.directory().trim())).is_err();
             ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
                 components::text_field(
                     ui,
@@ -324,7 +328,7 @@ impl RecordingUi {
                     egui::TextEdit::singleline(&mut self.controller.directory_text)
                         .desired_width(220.0)
                         .hint_text("output directory"),
-                    false,
+                    invalid,
                 )
                 .on_hover_text(
                     "A new recording-* subdirectory is created here for each run. \
@@ -527,23 +531,30 @@ impl RecordingUi {
                         ui.selectable_value(&mut filter.direction, Some(EventDirection::Rx), "RX");
                         ui.selectable_value(&mut filter.direction, Some(EventDirection::Tx), "TX");
                     });
+                let invalid = parse_recording_id(
+                    &self.controller.filter_id,
+                    self.controller.extended_id,
+                )
+                .is_err();
                 components::text_field(
                     ui,
                     "CAN ID",
                     egui::TextEdit::singleline(&mut self.controller.filter_id)
                         .desired_width(90.0)
                         .hint_text("Any ID (hex)"),
-                    false,
+                    invalid,
                 );
                 components::checkbox(ui, &mut self.controller.extended_id, "Extended ID");
             });
             ui.horizontal_wrapped(|ui| {
+                let invalid =
+                    validate_output_path_syntax(Path::new(self.directory().trim())).is_err();
                 components::text_field(
                     ui,
                     "Output directory",
                     egui::TextEdit::singleline(&mut self.controller.directory_text)
                         .desired_width(300.0),
-                    false,
+                    invalid,
                 );
             });
             let enabled = self.preferences_store.is_some() && self.preferences_job.is_none();
@@ -553,6 +564,9 @@ impl RecordingUi {
                 self.save_preferences();
             }
         });
+        if let Err(error) = validate_output_path_syntax(Path::new(self.directory().trim())) {
+            components::status(ui, StatusKind::Error, &error);
+        }
         if let Err(error) = self.controller.selected_filter() {
             components::status(ui, StatusKind::Error, &error);
         }
