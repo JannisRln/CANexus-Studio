@@ -597,7 +597,8 @@ impl WorkspaceEdit {
         expected: &str,
         edited: &str,
     ) -> Result<(), WorkspaceSaveError> {
-        let parent = path.parent()
+        let parent = path
+            .parent()
             .ok_or_else(|| WorkspaceSaveError::Edit("missing parent directory".into()))?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(edited.as_bytes())?;
@@ -1442,7 +1443,6 @@ mod project_save_tests {
         assert!(reopened.save_project(&draft).unwrap().files.is_empty());
         assert_eq!(fs::read(&page_path).unwrap(), bytes);
     }
-
 
     #[test]
     fn combined_save_rebases_external_root_formatting_without_losing_comments() {
