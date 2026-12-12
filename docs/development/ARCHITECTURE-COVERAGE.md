@@ -179,3 +179,14 @@ Partial REQ-XCP-001/004/007/008/010 and REQ-TX-007/008/009: [#225/#240](https://
 | REQ-SIG-006/009 (Proposed), REQ-UX-025/026 (Accepted) | Existing protocol facts only; no new Inspector/signal binding | Open for shared integration, no status promotion. |
 
 Source checkpoint `7527cd91f49d4dfa77c60b3a6127f4419049a74a` on `feat/DEV-025-canopen-v2`. Local checkout fails DNS, Cargo/GUI unavailable. Rustfmt, Clippy, build, tests and native CI have not yet been verified for this branch. No requirement or task promoted.
+
+
+## DEV-025 package F protocol V2 increment (2026-12-12)
+
+| Requirement | Implementation / test | Evidence and gap |
+|---|---|---|
+| REQ-XCP-006/007 (Accepted), REQ-XCP-008/009 (Proposed) | project_pages/xcp.rs existing ELF draft and passive route, explicit unknown ECU readiness; native_widget_renders_empty_loaded_and_packet_views_in_both_themes expanded to both densities; existing packing/route tests | Authored, not executed; no active ECU/DAQ, compatibility or A2L acceptance asserted. |
+| REQ-UX-019, REQ-UX-017 (Accepted) | Shared native components/density and existing independent view identity | Native UI, save/restore, detach, keyboard, DPI and performance acceptance open. |
+| REQ-SIG-006/009 (Proposed), REQ-UX-025/026 (Accepted) | Existing protocol facts only; no new Inspector/signal binding | Open for shared integration, no status promotion. |
+
+Source checkpoint `dc308ff601131fcc9cadee7ad547d45077a0f4ad` on `feat/DEV-025-xcp-v2`. Local checkout fails DNS, Cargo/GUI unavailable. Rustfmt, Clippy, build, tests and native CI have not yet been verified for this branch. No requirement or task promoted.

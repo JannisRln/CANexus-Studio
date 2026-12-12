@@ -394,3 +394,15 @@ Integration refresh: main advanced through #390 to `afaa8445ea432ba2b8c29f5364b8
 - Remaining: Shared Inspector and typed protocol signal handoff, complete hierarchy, per-widget persisted filters, native screenshots and full platform/DPI/keyboard/performance acceptance. No new physical or virtual service capabilities.
 
 - Repair/integration checkpoint (2026-12-12): Prior repair head `8aff9f50`: Linux workspace and native desktop passed; Windows and remaining state jobs pending at inspection. Passive monitoring safety notice restored; no test weakening. [Workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022980914), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022980907). Main `53c7c9696fd5a9789c32569c889d921aba420253` reconciled with package-only renderer blobs unchanged; preserve all main documentation and append only package entries. Fresh combined-head CI required; no acceptance promotion.
+
+
+## Package F implementation checkpoint (2026-12-12)
+
+- Branch `feat/DEV-025-xcp-v2`, source checkpoint `dc308ff601131fcc9cadee7ad547d45077a0f4ad`. Shared native scope, tabs, labelled route/search fields, bounded ELF draft tables, explicit unverified ECU readiness and virtual latest-128 matching packet rows with source/channel/raw clock quality. Existing route, packing, legacy config and independent runtime fixtures retained; headless render test extended to both densities.
+- Reference patterns: C/G for XCP. No dedicated protocol Stitch screen. Native reference comparison not performed.
+- Local checkout fails DNS, Cargo/GUI unavailable. Rustfmt, Clippy, build, tests and native CI have not yet been verified for this branch. No requirement or task promoted.
+- Remaining: Active session integration, verified capability/identity and DAQ state, actual measurement samples, signal handoff/Inspector and native screenshots/platform/DPI/keyboard/performance acceptance. No new A2L/ELF/DAQ/transport/calibration capabilities.
+
+- Repair/integration checkpoint (2026-12-12): Prior repair head `0ad773cb`: Linux workspace and both project-state jobs passed; Windows workspace and native desktop pending at inspection. Exact CI Rustfmt corrections, no functional change. [Workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022988577), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022988566). Main `53c7c9696fd5a9789c32569c889d921aba420253` reconciled with package-only renderer blobs unchanged; preserve all main documentation and append only package entries. Fresh combined-head CI required; no acceptance promotion.
+
+- Integration checkpoint (2026-12-12): CANopen #391 merged into main `073c250de932b5d133734b6268ef571a10cf8e33`; XCP #392 remains separate. Previous XCP head `c1d7864b`: Linux native and both project-state jobs passed; workspace Rust and Windows native jobs pending at inspection. Reconciled append-only documentation with main and retained XCP renderer blob unchanged. Fresh exact-head CI and outstanding acceptance required; no requirement promotion.
