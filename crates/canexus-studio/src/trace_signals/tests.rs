@@ -284,12 +284,17 @@ fn inline_signal_focus_is_exact_and_clears_on_session_reset() {
     let dbc = slots(ChannelScope::All, true);
     let first = event(256, 0, &[0; 8]);
     let focus = SignalFocus::new(&first, &dbc, "Temp").unwrap();
-    assert!(focus.resolves(&first, &dbc));
+    let (_, definition) = focus.resolve(&first, &dbc).unwrap();
+    assert_eq!(definition.name, "Temp");
+    assert_eq!(definition.unit, "degC");
+    assert_eq!(definition.layout.bit_length(), 16);
+    assert_eq!((definition.minimum, definition.maximum), (-100.0, 100.0));
     assert!(focus.target.is_signal());
     let mut later = first;
     later.id.sequence += 1;
-    assert!(!focus.resolves(&later, &dbc));
-    assert!(!focus.resolves(&first, &[]));
+    assert!(focus.resolve(&later, &dbc).is_none());
+    assert!(focus.resolve(&first, &[]).is_none());
+    assert!(SignalFocus::new(&first, &dbc, "Missing").is_none());
 
     let mut expansion = Expansion {
         focused_signal: Some(focus),
@@ -297,6 +302,34 @@ fn inline_signal_focus_is_exact_and_clears_on_session_reset() {
     };
     expansion.clear();
     assert!(expansion.focused_signal.is_none());
+}
+
+#[test]
+fn signal_selection_rejects_scope_reload_and_provider_changes() {
+    let mut dbc = slots(ChannelScope::All, true);
+    let frame = event(256, 0, &[0; 8]);
+    let focus = SignalFocus::new(&frame, &dbc, "Temp").unwrap();
+    let revision = source_revision(&frame, &dbc);
+
+    // Scope changes do not replace the imported entry or its generation.
+    dbc[0].scope = ChannelScope::Channel(0);
+    assert!(focus.resolve(&frame, &dbc).is_none());
+    assert_ne!(source_revision(&frame, &dbc), revision);
+
+    dbc[0].scope = ChannelScope::All;
+    assert!(focus.resolve(&frame, &dbc).is_some());
+    dbc[0].enabled = false;
+    assert!(focus.resolve(&frame, &dbc).is_none());
+    dbc[0].enabled = true;
+
+    // Re-importing the same resource creates a different interpretation.
+    let replacement = slots(ChannelScope::All, true);
+    assert!(focus.resolve(&frame, &replacement).is_none());
+    assert_ne!(source_revision(&frame, &replacement), revision);
+
+    // A higher-priority provider cannot silently replace the selected one.
+    dbc.insert(0, replacement[0].clone());
+    assert!(focus.resolve(&frame, &dbc).is_none());
 }
 
 #[test]

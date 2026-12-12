@@ -2,7 +2,7 @@
 
 ## DEV-025 — Inspector signal identity increment (2026-12-12)
 
-- In Progress; owner/session: Inspector extension agent; branch `feat/DEV-025-inspector-signal-revision`, base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Owns `trace_signals.rs` and its tests only; exact DBC interpretation identity and read-only selected-signal properties. #384/#386 integrated; #387/#390/#391/#392 open; no overlapping Trace signal files in their inspected diffs. Shared main/project/plugin contracts remain with their existing owners. No requirement promotion; local checkout and Rust toolchain unavailable, exact-head workspace/native CI required.
+- In Progress; owner/session: Inspector extension agent; branch `feat/DEV-025-inspector-signal-revision`, base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Owns `trace_signals.rs` and its tests only; exact DBC interpretation identity and read-only selected-signal properties. #384/#386 integrated; #387/#390/#391/#392 open; no overlapping Trace signal files in their inspected diffs. Shared main/project/plugin contracts remain with their existing owners. Exact DBC interpretation fence and read-only signal definition property grid implemented on the task branch; two deterministic regression cases added/extended. No requirement promotion; local checkout and Rust toolchain unavailable, tests not executed, exact-head workspace/native CI required. See [inspector continuation](DEV-025-inspector-selection-drops.md#scoped-signal-identity-continuation-2026-12-12).
 
 
 ## DEV-012/025 — Package H TX widget migration (2026-12-12)

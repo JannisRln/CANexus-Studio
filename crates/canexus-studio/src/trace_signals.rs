@@ -19,7 +19,7 @@ use crate::{trace_bus_events::Merged, trace_projection::TraceRow};
 use canexus_core::{
     can::{CanFrame, CanId},
     dbc::{
-        import::DbcMessage,
+        import::{DbcMessage, DbcSignal},
         signal::{DbcDecodeError, DbcRawValue, DbcSignalRaw},
     },
     event::{ChannelId, Observed, RawEventId},
@@ -262,25 +262,74 @@ pub(crate) struct Expansion {
     focused_signal: Option<SignalFocus>,
 }
 
+/// Identity of the effective DBC interpretation, including mutable scope.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct InterpretationRevision {
+    generation: u64,
+    channel_scope: Option<u32>,
+}
+
+impl InterpretationRevision {
+    fn of(slot: &DbcSlot) -> Self {
+        Self {
+            generation: slot.entry.generation,
+            channel_scope: match slot.scope {
+                crate::dbc_library::ChannelScope::All => None,
+                crate::dbc_library::ChannelScope::Channel(channel) => Some(channel),
+            },
+        }
+    }
+}
+
 /// Exact observation and typed DBC target selected by an inline signal click.
 #[derive(Debug)]
 struct SignalFocus {
     observation: RawEventId,
-    revision: u64,
+    revision: InterpretationRevision,
     target: crate::trace_filter_groups::Target,
 }
 
 impl SignalFocus {
     fn new(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Self> {
+        let (slot, message) = find_message(slots, event.channel, event.value.id())?;
+        if !message
+            .message
+            .signals
+            .iter()
+            .any(|signal| signal.name == name)
+        {
+            return None;
+        }
         Some(Self {
             observation: event.id,
-            revision: source_revision(event, slots),
+            revision: InterpretationRevision::of(slot),
             target: signal_target(event, slots, name)?,
         })
     }
 
-    fn resolves(&self, event: &Observed<CanFrame>, slots: &[DbcSlot]) -> bool {
-        self.observation == event.id && self.revision == source_revision(event, slots)
+    fn resolve<'a>(
+        &self,
+        event: &Observed<CanFrame>,
+        slots: &'a [DbcSlot],
+    ) -> Option<(&'a DbcSlot, &'a DbcSignal)> {
+        if self.observation != event.id
+            || self.target.channel != Some(event.channel.get())
+            || self.target.id != event.value.id().raw()
+            || self.target.extended != event.value.id().is_extended()
+        {
+            return None;
+        }
+        let (slot, message) = find_message(slots, event.channel, event.value.id())?;
+        if self.revision != InterpretationRevision::of(slot) {
+            return None;
+        }
+        let name = self.target.dbc.as_ref()?.signal.as_deref()?;
+        let signal = message
+            .message
+            .signals
+            .iter()
+            .find(|signal| signal.name == name)?;
+        Some((slot, signal))
     }
 }
 
@@ -336,16 +385,40 @@ impl Expansion {
         use canexus_studio::design_system::components::{self, StatusKind};
 
         if let Some(focus) = &self.focused_signal {
-            if focus.resolves(event, slots) {
-                if let Some(name) = focus
-                    .target
-                    .dbc
-                    .as_ref()
-                    .and_then(|dbc| dbc.signal.as_deref())
-                {
-                    components::status(ui, StatusKind::Info, &format!("Selected signal: {name}"))
-                        .on_hover_text(focus.target.label());
-                }
+            if let Some((slot, signal)) = focus.resolve(event, slots) {
+                components::status(
+                    ui,
+                    StatusKind::Info,
+                    &format!("Selected signal: {}", signal.name),
+                )
+                .on_hover_text(focus.target.label());
+                components::property_grid(ui, "selected-signal-properties", |ui| {
+                    ui.label("DBC resource");
+                    ui.label(&slot.entry.label);
+                    ui.end_row();
+                    ui.label("Channel scope");
+                    ui.label(slot.scope.label());
+                    ui.end_row();
+                    ui.label("Unit");
+                    ui.label(if signal.unit.is_empty() {
+                        "None declared"
+                    } else {
+                        signal.unit.as_str()
+                    });
+                    ui.end_row();
+                    ui.label("Bit length");
+                    ui.monospace(signal.layout.bit_length().to_string());
+                    ui.end_row();
+                    ui.label("Storage type");
+                    ui.label(format!("{:?}", signal.layout.value_type()));
+                    ui.end_row();
+                    ui.label("Declared range");
+                    ui.monospace(format!("{} … {}", signal.minimum, signal.maximum));
+                    ui.end_row();
+                    ui.label("Value labels");
+                    ui.monospace(signal.value_table.len().to_string());
+                    ui.end_row();
+                });
             } else {
                 components::status(
                     ui,
@@ -659,9 +732,11 @@ fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {
     event.id.source.get().hash(&mut hasher);
     event.id.sequence.hash(&mut hasher);
     event.channel.get().hash(&mut hasher);
-    if let Some((slot, _)) = find_message(slots, event.channel, event.value.id()) {
-        slot.entry.generation.hash(&mut hasher);
-    }
+    event.value.id().raw().hash(&mut hasher);
+    event.value.id().is_extended().hash(&mut hasher);
+    find_message(slots, event.channel, event.value.id())
+        .map(|(slot, _)| InterpretationRevision::of(slot))
+        .hash(&mut hasher);
     hasher.finish()
 }
 

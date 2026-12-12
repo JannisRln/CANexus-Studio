@@ -2,6 +2,14 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+
+## Scoped signal identity continuation (2026-12-12)
+
+Branch `feat/DEV-025-inspector-signal-revision`, base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. The existing inline Trace signal focus now resolves an exact observation, CAN identifier, channel and effective DBC import generation plus channel scope. The existing row-selection revision also includes scope and CAN identifier; changing an effective scope invalidates the previous selection revision. The selected-signal section presents read-only definition metadata (resource, scope, unit, bit length, storage type, declared range and value-label count) using the existing native property grid. Existing decoded values remain in the existing decoded-signal section. No operational commands, new service, persistence schema, ABI or editable DBC path added.
+
+Traceability: REQ-TRACE-014/056, REQ-UX-019/025/026 — partial implementation; `inline_signal_focus_is_exact_and_clears_on_session_reset` extended and `signal_selection_rejects_scope_reload_and_provider_changes` added. Tests are not yet executed; local checkout and Rust tooling unavailable. Exact-head Windows/Linux workspace and native CI required. Native screenshots, keyboard/accessibility, independent signal pins, shared measurement/configuration adapters, undo/redo and other object types remain open. No task or requirement promoted.
+
+
 ## Package H — implementation checkpoint (2026-12-12)
 
 **Qualification checkpoint:** Exact head `6ae543e5` passed all Windows/Linux [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49020377136) (formatting, Clippy, build, tests and project state) and [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49020377139). Main advanced to `89b0c703` with #386 (Graphics/Numeric/Signal Explorer); this merge preserves both workstreams' evidence. New exact-head CI is required. The green checks qualify this increment only; the production IG workspace dispatch, acknowledged lifecycle and portable sequence/trigger integration remain open.
