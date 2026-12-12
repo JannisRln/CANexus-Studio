@@ -2095,6 +2095,41 @@ fn panicking_hook_cannot_leave_state_half_closed() {
 }
 
 #[test]
+fn physical_session_rejects_all_virtual_active_permissions() {
+    let (mut host, _) = physical_host(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let physical = endpoint(1, 0, true);
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartPhysical(physical),
+    )
+    .unwrap();
+    let session = start_physical_session(&mut host, client, project, physical);
+    let scope = Scope::Session(session);
+    let virtual_endpoint = TxEndpoint::Virtual(0);
+    for permission in [
+        Permission::ArmTransmit(virtual_endpoint),
+        Permission::Transmit(virtual_endpoint),
+        Permission::DiagnosticRequest(virtual_endpoint),
+        Permission::CalibrationWrite(virtual_endpoint),
+    ] {
+        assert_eq!(
+            host.grant(client, scope, permission).unwrap_err().kind(),
+            ErrorKind::InvalidScope
+        );
+    }
+    assert!(host.active_approvals().is_empty());
+    host.grant(
+        client,
+        scope,
+        Permission::Transmit(TxEndpoint::Physical(physical)),
+    )
+    .unwrap();
+}
+
+#[test]
 fn physical_approval_requires_an_endpoint_the_session_opened() {
     let (mut host, _) = physical_host(false);
     let project = host.open_project(&[SOURCE]).unwrap();
@@ -2181,6 +2216,61 @@ fn safety_and_operation_floods_cannot_evict_owner_records() {
     assert!(actions
         .iter()
         .any(|a| matches!(a, AuditAction::Command(Command::ArmTransmit { .. }))));
+}
+
+#[test]
+fn session_stop_drops_completed_read_results_without_affecting_other_sessions() {
+    let mut f = fixture();
+    let client = connect(&mut f.host, f.project, Origin::Gui);
+    f.host
+        .grant(
+            client,
+            Scope::Project(f.project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    let other = start(&mut f.host, client, f.project, ProviderId::VirtualCan);
+    let complete = |host: &mut AppService, session: SessionHandle| {
+        let scope = Scope::Session(session);
+        host.grant(client, scope, Permission::ReadHealth).unwrap();
+        let id = host
+            .begin_operation(client, SERVICE_VERSION, scope, Permission::ReadHealth)
+            .unwrap();
+        host.start_operation(client, id).unwrap();
+        host.complete_operation(id, scope, vec![1]).unwrap();
+        id
+    };
+    let stopped_result = complete(&mut f.host, f.session);
+    let live_result = complete(&mut f.host, other);
+    assert!(f
+        .host
+        .operation_status(client, stopped_result)
+        .unwrap()
+        .result
+        .is_some());
+    f.host.stop_capture(f.session).unwrap();
+    let stopped = f.host.operation_status(client, stopped_result).unwrap();
+    assert_eq!(stopped.state, OperationState::Done);
+    assert!(stopped.result.is_none());
+    assert!(f
+        .host
+        .operation_status(client, live_result)
+        .unwrap()
+        .result
+        .is_some());
+    assert_eq!(
+        f.host
+            .complete_operation(stopped_result, Scope::Session(f.session), vec![2])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidScope
+    );
+    assert!(f
+        .host
+        .operation_status(client, stopped_result)
+        .unwrap()
+        .result
+        .is_none());
 }
 
 #[test]
