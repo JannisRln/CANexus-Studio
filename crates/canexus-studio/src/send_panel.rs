@@ -25,6 +25,10 @@ use canexus_core::{
     can::CanFrame,
     transmit::{TxJobKind, TxTimestampKind},
 };
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
+};
 use eframe::egui;
 
 mod generator;
@@ -78,6 +82,8 @@ enum RowAction {
 /// State of the Send panel.
 pub struct SendPanel {
     rows: Vec<SendRow>,
+    /// Local editor selection; never part of a send-list or runtime identity.
+    selected_row: Option<RowId>,
     next_id: RowId,
     armed: bool,
     /// Refused arms already applied (see `TxStatus::refused_arms`).
@@ -120,6 +126,7 @@ impl SendPanel {
     pub fn new() -> Self {
         let mut panel = Self {
             rows: Vec::new(),
+            selected_row: None,
             next_id: 1,
             armed: false,
             seen_refused: 0,
@@ -283,8 +290,10 @@ impl SendPanel {
         if index >= self.rows.len() {
             return;
         }
-        // Keep the row until its Stop is queued, so no job is orphaned.
+        // Invalidate trigger lookups before queuing Stop. Keep the row if
+        // the command was refused; a full queue requests the safety barrier.
         if let Some(link) = link {
+            self.mark_rows_edited(Some(link));
             let id = self.rows[index].id;
             if !self.send(link, TxCommand::Stop(id)) {
                 return;
@@ -309,14 +318,16 @@ impl SendPanel {
         );
     }
 
-    /// Replaces rows and sequences by the content of `path`. Refused while
-    /// any job or sequence runs (use Stop all first). Never starts anything
-    /// and never changes arming. Bad entries are skipped and reported; if
-    /// nothing valid remains the current list is kept. Status is the published
-    /// snapshot (at most ~20 ms old): a Start queued within that window is not
-    /// yet visible and is not detected; such a job keeps running by its row
-    /// id and the user can Stop all.
+    /// Replaces rows and sequences only outside a measurement. A published
+    /// idle snapshot cannot prove that the worker has no queued start.
+    /// Loading never starts anything or changes authorization. Bad entries
+    /// are skipped and reported; if nothing valid remains the list is kept.
     pub fn load_list(&mut self, path: &Path, link: Option<&TxLink>) {
+        if link.is_some() {
+            self.message =
+                Some("Load refused: stop the measurement before replacing the list.".into());
+            return;
+        }
         if !self.status.active.is_empty() || self.sequences.any_active() {
             self.message = Some(
                 "Load refused: jobs or sequences are running. Press Stop all first.".to_owned(),
@@ -355,8 +366,14 @@ impl SendPanel {
     }
 
     fn send(&mut self, link: &TxLink, command: TxCommand) -> bool {
+        let stopping = matches!(&command, TxCommand::Stop(_));
         match link.send(command) {
             Ok(()) => true,
+            Err(TxSendError::QueueFull) if stopping => {
+                link.request_stop_all();
+                self.message = Some("Command queue full; Stop all requested".into());
+                false
+            }
             Err(TxSendError::QueueFull) => {
                 self.message = Some("Command queue is full; try again".into());
                 false
@@ -479,6 +496,10 @@ impl SendPanel {
     /// frame. The sub-row window between mutation and bump is bounded by one
     /// row's widget code on the UI thread (microseconds) and is accepted.
     pub fn show(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>, library: &DbcLibrary) {
+        design_system::native_scope(ui, |ui| self.show_contents(ui, link, library));
+    }
+
+    fn show_contents(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>, library: &DbcLibrary) {
         match link {
             Some(link) => self.set_status(link.status()),
             None => self.reset_session(),
@@ -498,17 +519,26 @@ impl SendPanel {
                 if before != (self.rows.len(), self.next_id) {
                     self.mark_rows_edited(link);
                 }
-                let mut action: Option<(usize, RowAction)> = None;
-                for index in 0..self.rows.len() {
+                let mut action = self.message_table(ui, link);
+                if let Some(index) = self
+                    .selected_row
+                    .and_then(|id| self.rows.iter().position(|row| row.id == id))
+                {
                     let row_id = self.rows[index].id;
                     let before = self.rows[index].clone();
                     ui.push_id(row_id, |ui| {
                         if let Some(found) = self.row_ui(ui, index, link) {
-                            action = Some((index, found));
+                            // A stop from the overview wins over an editor action.
+                            if action.is_none() {
+                                action = Some((index, found));
+                            }
                         }
                     });
                     if self.rows[index] != before {
                         self.mark_rows_edited(link);
+                        if before.enabled && !self.rows[index].enabled {
+                            action = Some((index, RowAction::Stop));
+                        }
                     }
                 }
                 if let Some((index, action)) = action {
@@ -518,8 +548,10 @@ impl SendPanel {
                         }
                         RowAction::Stop => self.stop_row(index, link),
                         RowAction::Duplicate => {
-                            self.duplicate(index);
-                            self.mark_rows_edited(link);
+                            if let Some(copy) = self.duplicate(index) {
+                                self.selected_row = Some(self.rows[copy].id);
+                                self.mark_rows_edited(link);
+                            }
                         }
                         RowAction::Delete => {
                             self.delete(index, link);
@@ -543,12 +575,134 @@ impl SendPanel {
             });
     }
 
+    /// Renders draft frames and independently reported runtime status.
+    /// The table never starts jobs; Stop uses the existing bounded command path.
+    fn message_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        link: Option<&TxLink>,
+    ) -> Option<(usize, RowAction)> {
+        self.selected_row = selected_row(&self.rows, self.selected_row);
+        let mut action = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("send-message-table")
+            .show(ui, |ui| {
+                components::table(ui, "messages", true, |ui| {
+                    for header in [
+                        "Name",
+                        "Stop",
+                        "Enabled",
+                        "Channel",
+                        "ID",
+                        "Format",
+                        "Cycle",
+                        "DLC",
+                        "Draft payload",
+                        "Job status",
+                    ] {
+                        components::table_header(ui, header);
+                    }
+                    ui.end_row();
+                    for (index, row) in self.rows.iter().enumerate() {
+                        let frame = row.build_frame();
+                        ui.push_id((row.id, "select"), |ui| {
+                            let name = ui
+                                .selectable_label(self.selected_row == Some(row.id), &row.name)
+                                .accessible_name(format!("Edit message {}", row.name));
+                            if name.clicked() {
+                                self.selected_row = Some(row.id);
+                            }
+                            components::context_menu(&name, |ui| {
+                                if ui.button("Copy name").clicked() {
+                                    ui.ctx().copy_text(row.name.clone());
+                                    ui.close();
+                                }
+                                if let Ok(frame) = &frame {
+                                    if ui.button("Copy CAN ID").clicked() {
+                                        ui.ctx().copy_text(format!("0x{:X}", frame.id().raw()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy draft payload").clicked() {
+                                        ui.ctx().copy_text(hex(frame.data()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                        let status = self.status.rows.get(&row.id);
+                        ui.push_id((row.id, "stop"), |ui| {
+                            if components::button(
+                                ui,
+                                ButtonKind::Destructive,
+                                "Stop",
+                                link.is_some(),
+                            )
+                            .accessible_name(format!("Stop message {}", row.name))
+                            .clicked()
+                            {
+                                action = Some((index, RowAction::Stop));
+                            }
+                        });
+                        ui.label(if row.enabled { "Yes" } else { "No" });
+                        ui.monospace(format!("CAN {}", row.channel + 1));
+                        match &frame {
+                            Ok(frame) => {
+                                ui.monospace(format!(
+                                    "0x{:X} {}",
+                                    frame.id().raw(),
+                                    if frame.id().is_extended() {
+                                        "Ext"
+                                    } else {
+                                        "Std"
+                                    }
+                                ));
+                            }
+                            Err(_) => {
+                                ui.monospace(&row.id_text);
+                            }
+                        }
+                        ui.label(match (row.format, row.brs) {
+                            (FrameFormat::Classic, _) => "CAN",
+                            (FrameFormat::Fd, false) => "CAN FD",
+                            (FrameFormat::Fd, true) => "CAN FD BRS",
+                        });
+                        if row.mode == SendMode::Cyclic {
+                            ui.monospace(format!("{} ms", row.period_ms));
+                        } else {
+                            ui.label("One-shot");
+                        }
+                        match frame {
+                            Ok(frame) => {
+                                ui.monospace(frame.dlc().to_string());
+                                ui.monospace(hex(frame.data()));
+                            }
+                            Err(error) => {
+                                ui.label("—");
+                                components::status(ui, StatusKind::Error, "Invalid frame")
+                                    .on_hover_text(error);
+                            }
+                        }
+                        if let Some(status) = status {
+                            components::status(
+                                ui,
+                                row_status_kind(status.state),
+                                &status_text(status),
+                            );
+                        } else {
+                            components::status(ui, StatusKind::Neutral, "Not started");
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        action
+    }
+
     fn controls(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
-        ui.horizontal_wrapped(|ui| {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             let target = link.map(|link| link.target().clone());
             let can_arm = target.as_ref().is_some_and(TxTarget::can_arm);
-            let stop = ui
-                .add_enabled(link.is_some(), egui::Button::new("Stop all"))
+            let stop = components::button(ui, ButtonKind::Destructive, "Stop all", link.is_some())
                 .on_hover_text("Stops every transmit job; healthy channels remain ready");
             if stop.clicked() {
                 self.stop_all(link);
@@ -572,24 +726,35 @@ impl SendPanel {
             } else {
                 "TX unavailable: check measurement status".to_owned()
             };
-            if self.armed {
-                ui.colored_label(ui.visuals().warn_fg_color, text);
+            let kind = if self.armed && self.status.armed {
+                if target.as_ref().is_some_and(TxTarget::is_physical) {
+                    StatusKind::Warning
+                } else {
+                    StatusKind::Success
+                }
             } else {
-                ui.label(text);
-            }
+                StatusKind::Neutral
+            };
+            components::status(ui, kind, &text);
         });
         if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
-            ui.colored_label(ui.visuals().warn_fg_color, message);
+            components::status(ui, StatusKind::Warning, message);
         }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, library: &DbcLibrary, link: Option<&TxLink>) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.rows.len() < MAX_ROWS, egui::Button::new("Add frame"))
-                .clicked()
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            if components::button(
+                ui,
+                ButtonKind::Primary,
+                "Add frame",
+                self.rows.len() < MAX_ROWS,
+            )
+            .clicked()
             {
-                self.add_frame();
+                if let Some(index) = self.add_frame() {
+                    self.selected_row = Some(self.rows[index].id);
+                }
             }
             let mut chosen = None;
             egui::ComboBox::from_id_salt("send-dbc-picker")
@@ -604,7 +769,9 @@ impl SendPanel {
                     chosen = self.picker(ui, library);
                 });
             if let Some(binding) = chosen {
-                self.add_dbc(binding);
+                if let Some(index) = self.add_dbc(binding) {
+                    self.selected_row = Some(self.rows[index].id);
+                }
             }
         });
         self.list_file_row(ui, link);
@@ -633,8 +800,9 @@ impl SendPanel {
                 self.save_list(&path);
             }
             if ui
-                .add_enabled(has_path, egui::Button::new("Load list"))
-                .on_hover_text("Replace rows and sequences from the file (refused while jobs run)")
+                .add_enabled(has_path && link.is_none(), egui::Button::new("Load list"))
+                .on_hover_text("Replace rows and sequences outside a measurement")
+                .on_disabled_hover_text("Stop the measurement before loading a send list")
                 .accessible_name("Load send list from file")
                 .clicked()
             {
@@ -697,7 +865,7 @@ impl SendPanel {
         let row = &mut self.rows[index];
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut row.enabled, "On")
+                components::checkbox(ui, &mut row.enabled, "On")
                     .on_hover_text("Disabled rows cannot send or start");
                 ui.add(
                     egui::TextEdit::singleline(&mut row.name)
@@ -819,7 +987,8 @@ impl SendPanel {
                 } else {
                     "Start"
                 };
-                let mut button = ui.add_enabled(startable && !running, egui::Button::new(label));
+                let mut button =
+                    components::button(ui, ButtonKind::Primary, label, startable && !running);
                 if let Some(reason) = &blocker {
                     button = button.on_disabled_hover_text(reason);
                 }
@@ -830,17 +999,18 @@ impl SendPanel {
                         RowAction::Start
                     });
                 }
-                if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                if components::button(ui, ButtonKind::Destructive, "Stop", link.is_some()).clicked()
+                {
                     action = Some(RowAction::Stop);
                 }
-                if ui.button("Duplicate").clicked() {
+                if components::button(ui, ButtonKind::Secondary, "Duplicate", true).clicked() {
                     action = Some(RowAction::Duplicate);
                 }
-                if ui.button("Delete").clicked() {
+                if components::button(ui, ButtonKind::Destructive, "Delete", true).clicked() {
                     action = Some(RowAction::Delete);
                 }
                 if let Some(status) = &status {
-                    ui.label(status_text(status));
+                    components::status(ui, row_status_kind(status.state), &status_text(status));
                 }
             });
             if let Some(error) = status.as_ref().and_then(|status| status.error.as_ref()) {
@@ -930,6 +1100,21 @@ impl SendPanel {
     }
 }
 
+/// Retains selection by stable row identity, falling back only when it disappears.
+fn selected_row(rows: &[SendRow], selected: Option<RowId>) -> Option<RowId> {
+    selected
+        .filter(|id| rows.iter().any(|row| row.id == *id))
+        .or_else(|| rows.first().map(|row| row.id))
+}
+
+fn row_status_kind(state: RowState) -> StatusKind {
+    match state {
+        RowState::Idle | RowState::Stopped => StatusKind::Neutral,
+        RowState::Running | RowState::Completed => StatusKind::Success,
+        RowState::Rejected => StatusKind::Error,
+    }
+}
+
 fn status_text(status: &RowStatus) -> String {
     let state = match status.state {
         RowState::Idle => "idle",
@@ -939,7 +1124,7 @@ fn status_text(status: &RowStatus) -> String {
         RowState::Rejected => "rejected",
     };
     format!(
-        "{state} · sent {}/{} · late {} · failed {}",
+        "{state} · confirmed {}/{} · late {} · failed {}",
         status.confirmed, status.requested, status.late, status.failed
     )
 }
@@ -1044,6 +1229,21 @@ fn payload_line(ui: &mut egui::Ui, frame: &CanFrame) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn message_selection_survives_reordering_and_deleted_rows() {
+        let mut panel = super::SendPanel::new();
+        panel.add_frame();
+        let first = panel.rows[0].id;
+        let second = panel.rows[1].id;
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), Some(second));
+        panel.rows.swap(0, 1);
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), Some(second));
+        panel.rows.remove(0);
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), Some(first));
+        panel.rows.clear();
+        assert_eq!(super::selected_row(&panel.rows, Some(second)), None);
+    }
+
     use super::*;
     use crate::{
         dbc_library::{import_text, ChannelScope, DEMO_DBC},
@@ -1198,8 +1398,9 @@ mod tests {
         }
         assert_eq!(
             panel.message.as_deref(),
-            Some("Command queue is full; try again")
+            Some("Command queue full; Stop all requested")
         );
+        assert_eq!(link.pending_safety() & 1, 1);
         // A full queue never orphans a job: the row stays until Stop is queued.
         let before = panel.rows.len();
         panel.delete(0, Some(&link));
@@ -1408,7 +1609,6 @@ mod tests {
     fn list_files_round_trip_through_the_panel_and_never_restore_arming() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("list.toml");
-        let (link, _receiver) = TxLink::detached();
         let mut panel = SendPanel::new();
         panel.rows[0].name = "First".into();
         panel.add_frame();
@@ -1427,7 +1627,7 @@ mod tests {
         assert!(panel.message.as_deref().unwrap().starts_with("Saved 2 row"));
 
         let mut fresh = SendPanel::new();
-        fresh.load_list(&path, Some(&link));
+        fresh.load_list(&path, None);
         assert!(!fresh.is_armed());
         assert_eq!(fresh.rows.len(), 2);
         assert_eq!(fresh.rows[1].name, "Second");
@@ -1438,8 +1638,33 @@ mod tests {
                 fresh.rows[1].id
             )))
         );
-        // Loading queued nothing besides the edit generation bump.
+        // Loading outside the measurement leaves the panel idle.
         assert!(fresh.status.active.is_empty());
+    }
+
+    #[test]
+    fn load_is_refused_even_before_a_queued_start_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.toml");
+        let (link, receiver) = TxLink::detached();
+        let mut panel = SendPanel::new();
+        panel.save_list(&path);
+        panel.rows[0].name = "Edited".into();
+        panel.set_status(TxStatus {
+            armed: true,
+            ..TxStatus::default()
+        });
+        assert!(panel.start_row(0, Some(&link)));
+        assert!(panel.status.active.is_empty());
+        let before = panel.rows.clone();
+        panel.load_list(&path, Some(&link));
+        assert_eq!(panel.rows, before);
+        assert!(panel
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("stop the measurement"));
+        assert!(matches!(queued(&receiver)[..], [TxCommand::Start { .. }]));
     }
 
     #[test]
