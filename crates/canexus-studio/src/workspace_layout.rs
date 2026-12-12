@@ -1505,6 +1505,14 @@ mod tests {
             lanes: crate::plot::LaneMode::Lanes,
             follow: false,
             follow_window: 12.5,
+            numeric_precision: Some(4),
+            binding_display: vec![crate::plot::BindingDisplay {
+                binding_index: 0,
+                settings: crate::plot::SignalDisplay {
+                    hidden: true,
+                    y_range: Some((-5.0, 100.0)),
+                },
+            }],
             bindings: vec![crate::plot::SignalBinding {
                 path: None,
                 channel: Some(0),

@@ -2,14 +2,12 @@
 //! min/max decimation (REQ-PLOT-001, REQ-PLOT-002, REQ-SIG-009).
 //!
 //! The pure parts ([`decimate`], [`build_frame`], [`zoom`], [`pan`]) are
-//! headless and unit-tested. Per frame the plot copies at most
-//! `4 * width` points per signal out of the store (min/max/first/last per
-//! pixel column), so drawing cost is bounded by `width * signals` regardless
-//! of the retained history; the scan that finds those extrema is bounded by
-//! the ring capacity of each signal.
+//! headless and unit-tested. The store snapshot copies only the visible
+//! retained windows (plus edge neighbours); decimation outside the lock
+//! bounds drawing cost by the plot width and number of series.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
 };
 
@@ -17,6 +15,11 @@ use canexus_core::{
     can::{CanFrame, CanId},
     event::{Observed, RawEventId},
     statistics::{summarize, SampleStatistics},
+};
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    TypographyRole,
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 use serde::{Deserialize, Serialize};
@@ -59,7 +62,7 @@ fn push_gap(out: &mut Vec<Point>, t: f64) {
     }
 }
 
-/// Reduces the samples of `[t0, t1]` to at most `5 * columns` points.
+/// Reduces the samples of `[t0, t1]` to at most `8 * columns` points.
 ///
 /// If the window holds no more than `2 * columns` samples they are returned
 /// unchanged (plus one neighbour on each side so lines reach the edges).
@@ -67,6 +70,8 @@ fn push_gap(out: &mut Vec<Point>, t: f64) {
 /// plottable sample in time order, so spikes inside a column are never lost.
 /// Invalid and non-finite samples are gaps: they appear as a marker point
 /// with `NaN` value ([`is_gap`]) and never take part in the extrema.
+/// Each retained extremum carries its contiguous valid-run identity so a
+/// reduced column cannot draw through an invalid sample.
 #[must_use]
 pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Point> {
     if columns == 0
@@ -95,14 +100,13 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
         return out;
     }
     let scale = columns as f64 / (t1 - t0);
-    let mut out = Vec::with_capacity(columns.saturating_mul(5).min(count));
-    // Column, first/min/max/last, and whether a gap follows the last sample.
-    let mut bucket: Option<(usize, [Point; 4], bool)> = None;
+    let mut out = Vec::with_capacity(columns.saturating_mul(8).min(count));
+    let mut run = 0_usize;
+    let mut last_run = None;
+    let mut bucket: Option<(usize, [(Point, usize); 4])> = None;
     for sample in &samples[first..last] {
         if !plottable(sample) {
-            if let Some((_, _, gap)) = &mut bucket {
-                *gap = true;
-            }
+            run += 1;
             continue;
         }
         let column = (((sample.t - t0) * scale) as usize).min(columns - 1);
@@ -111,39 +115,42 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
             v: sample.value,
         };
         match &mut bucket {
-            Some((current, extrema, gap)) if *current == column => {
-                if point.v < extrema[1].v {
-                    extrema[1] = point;
+            Some((current, extrema)) if *current == column => {
+                if point.v < extrema[1].0.v {
+                    extrema[1] = (point, run);
                 }
-                if point.v > extrema[2].v {
-                    extrema[2] = point;
+                if point.v > extrema[2].0.v {
+                    extrema[2] = (point, run);
                 }
-                extrema[3] = point;
-                *gap = false;
+                extrema[3] = (point, run);
             }
             _ => {
-                if let Some((_, extrema, gap)) = bucket.take() {
-                    flush(&mut out, extrema, gap);
+                if let Some((_, extrema)) = bucket.take() {
+                    flush(&mut out, extrema, &mut last_run);
                 }
-                bucket = Some((column, [point; 4], false));
+                bucket = Some((column, [(point, run); 4]));
             }
         }
     }
-    if let Some((_, extrema, gap)) = bucket {
-        flush(&mut out, extrema, gap);
+    if let Some((_, extrema)) = bucket {
+        flush(&mut out, extrema, &mut last_run);
+    }
+    if last_run.is_some_and(|last| last != run) {
+        push_gap(&mut out, samples[last - 1].t);
     }
     out
 }
 
-fn flush(out: &mut Vec<Point>, mut extrema: [Point; 4], gap_after: bool) {
-    extrema.sort_by(|a, b| a.t.total_cmp(&b.t));
-    for point in extrema {
+fn flush(out: &mut Vec<Point>, mut extrema: [(Point, usize); 4], last_run: &mut Option<usize>) {
+    extrema.sort_by(|(a, ar), (b, br)| a.t.total_cmp(&b.t).then(ar.cmp(br)));
+    for (point, run) in extrema {
+        if last_run.is_some_and(|last| last != run) {
+            push_gap(out, point.t);
+        }
         if out.last() != Some(&point) {
             out.push(point);
         }
-    }
-    if gap_after {
-        push_gap(out, extrema[3].t);
+        *last_run = Some(run);
     }
 }
 
@@ -217,15 +224,45 @@ impl SignalBinding {
     }
 }
 
-/// Machine-local plot preferences, independent of the current data epoch.
+/// Display settings for one stable binding, independent of decoded data.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignalDisplay {
+    #[serde(default)]
+    pub(crate) hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) y_range: Option<(f64, f64)>,
+}
+
+impl SignalDisplay {
+    fn valid(self) -> bool {
+        self.y_range.is_none_or(|(lo, hi)| valid_y_range(lo, hi))
+    }
+}
+
+/// Associates display settings with an entry in the serialized binding list.
+/// The index is meaningful only within the containing preference object.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BindingDisplay {
+    pub(crate) binding_index: usize,
+    pub(crate) settings: SignalDisplay,
+}
+
+/// Plot preferences, independent of the current data epoch.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlotPreferences {
     pub(crate) lanes: LaneMode,
     pub(crate) follow: bool,
     pub(crate) follow_window: f64,
+    /// Decimal precision for Numeric Display; absent means automatic formatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) numeric_precision: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bindings: Vec<SignalBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) binding_display: Vec<BindingDisplay>,
 }
 
 impl Default for PlotPreferences {
@@ -234,7 +271,9 @@ impl Default for PlotPreferences {
             lanes: LaneMode::Overlay,
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
+            numeric_precision: None,
             bindings: Vec::new(),
+            binding_display: Vec::new(),
         }
     }
 }
@@ -242,8 +281,21 @@ impl Default for PlotPreferences {
 impl PlotPreferences {
     pub(crate) fn valid(&self) -> bool {
         (MIN_SPAN_S..=MAX_SPAN_S).contains(&self.follow_window)
+            && self.numeric_precision.is_none_or(|digits| digits <= 9)
             && self.bindings.len() <= crate::signal_store::MAX_SELECTED
             && self.bindings.iter().all(SignalBinding::valid)
+            && self.binding_display.len() <= self.bindings.len()
+            && self
+                .binding_display
+                .iter()
+                .all(|entry| entry.binding_index < self.bindings.len() && entry.settings.valid())
+            && self
+                .binding_display
+                .iter()
+                .map(|entry| entry.binding_index)
+                .collect::<HashSet<_>>()
+                .len()
+                == self.binding_display.len()
             && self
                 .bindings
                 .iter()
@@ -273,6 +325,8 @@ pub struct PlotState {
     link_status: Option<String>,
     /// None selects the standalone view; Some filters the shared decoded series.
     selection: Option<HashSet<SignalKey>>,
+    hidden: HashSet<SignalKey>,
+    manual_y: HashMap<SignalKey, (f64, f64)>,
 }
 
 impl Default for PlotState {
@@ -290,6 +344,8 @@ impl Default for PlotState {
             inspection: None,
             link_status: None,
             selection: None,
+            hidden: HashSet::new(),
+            manual_y: HashMap::new(),
         }
     }
 }
@@ -302,7 +358,31 @@ impl PlotState {
             self.inspection = None;
             self.link_status = None;
         }
+        self.hidden.retain(|key| keys.contains(key));
+        self.manual_y.retain(|key, _| keys.contains(key));
         self.selection = Some(keys);
+    }
+
+    /// Returns only display configuration, never samples or cursor state.
+    pub(crate) fn display_settings(&self, key: &SignalKey) -> SignalDisplay {
+        SignalDisplay {
+            hidden: self.hidden.contains(key),
+            y_range: self.manual_y.get(key).copied(),
+        }
+    }
+
+    /// Applies a stable binding's settings after resolving its current decoder key.
+    pub(crate) fn set_display_settings(&mut self, key: &SignalKey, settings: SignalDisplay) {
+        if settings.hidden {
+            self.hidden.insert(key.clone());
+        } else {
+            self.hidden.remove(key);
+        }
+        if let Some((lo, hi)) = settings.y_range.filter(|&(lo, hi)| valid_y_range(lo, hi)) {
+            self.manual_y.insert(key.clone(), (lo, hi));
+        } else {
+            self.manual_y.remove(key);
+        }
     }
 
     fn includes(&self, key: &SignalKey) -> bool {
@@ -334,12 +414,16 @@ impl PlotState {
             lanes: self.lanes,
             follow: self.follow,
             follow_window: self.follow_window,
+            numeric_precision: None,
             bindings: Vec::new(),
+            binding_display: Vec::new(),
         }
     }
 
     pub(crate) fn restore_preferences(&mut self, preferences: &PlotPreferences) {
         self.reset_session();
+        self.hidden.clear();
+        self.manual_y.clear();
         self.lanes = preferences.lanes;
         self.follow = preferences.follow;
         self.follow_window = preferences.follow_window;
@@ -440,6 +524,8 @@ pub struct LegendEntry {
     pub color: usize,
     /// `Message.Signal [unit]`.
     pub title: String,
+    /// Physical unit used on the independent vertical scale.
+    pub unit: String,
     /// Value (and label) at the cursor, or the latest value.
     pub readout: String,
     sample: Option<(RawEventId, f64)>,
@@ -486,7 +572,7 @@ fn readout(series: &Series, sample: Option<&Sample>) -> String {
     let Some(sample) = sample else {
         return "no data".to_owned();
     };
-    if !sample.valid {
+    if !plottable(sample) {
         return "invalid".to_owned();
     }
     let mut text = format_value(sample.value);
@@ -594,7 +680,12 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         let first = samples.partition_point(|sample| sample.t < view.0);
         let last = samples.partition_point(|sample| sample.t <= view.1);
         let range = first.saturating_sub(1)..(last + 1).min(samples.len());
-        windows.push((series.meta.color, samples.range(range).copied().collect()));
+        let window = if plot.hidden.contains(&series.meta.key) {
+            Vec::new()
+        } else {
+            samples.range(range).copied().collect()
+        };
+        windows.push((series.meta.color, window));
         let shown = match (plot.pinned_event, cursor) {
             (Some(id), Some(t)) => {
                 let first = samples.partition_point(|sample| sample.t < t);
@@ -611,17 +702,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         } else {
             format!(" [{}]", series.meta.unit)
         };
-        let shared = state
-            .series()
-            .iter()
-            .filter(|other| other.meta.key == series.meta.key)
-            .count()
-            > 1;
-        let bus = if shared {
-            format!(" @{}", series.bus.label())
-        } else {
-            String::new()
-        };
+        let bus = format!(" @{} · DBC #{}", series.bus.label(), series.meta.key.dbc);
         legend.push(LegendEntry {
             key: series.meta.key.clone(),
             color: series.meta.color,
@@ -629,12 +710,49 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 "{}.{}{}{}",
                 series.meta.message_name, series.meta.key.signal, unit, bus
             ),
+            unit: series.meta.unit.clone(),
             readout: readout(series, shown),
             sample: shown.map(|sample| (sample.event_id, sample.t)),
             samples: series.len(),
             invalid: series.invalid,
             evicted: series.evicted,
             freshness: classify(state.effective_age(series), STALE_AFTER_S),
+        });
+    }
+    for meta in state
+        .selection()
+        .iter()
+        .filter(|meta| plot.includes(&meta.key))
+    {
+        if state
+            .series()
+            .iter()
+            .any(|series| series.meta.key == meta.key)
+        {
+            continue;
+        }
+        windows.push((meta.color, Vec::new()));
+        if plot.measurement.is_some() {
+            measurements.push(RangeSamples {
+                values: Vec::new(),
+                invalid: 0,
+                outside_extent: true,
+            });
+        }
+        legend.push(LegendEntry {
+            key: meta.key.clone(),
+            color: meta.color,
+            title: format!(
+                "{}.{} · DBC #{}",
+                meta.message_name, meta.key.signal, meta.key.dbc
+            ),
+            unit: meta.unit.clone(),
+            readout: "no data".to_owned(),
+            sample: None,
+            samples: 0,
+            invalid: 0,
+            evicted: 0,
+            freshness: Freshness::NoData,
         });
     }
     Capture {
@@ -732,34 +850,53 @@ pub fn nice_step(raw: f64) -> f64 {
 impl PlotState {
     /// Draws the plot and returns signals the user removed via the legend.
     pub fn show(&mut self, ui: &mut egui::Ui, hub: &SignalHub) -> Vec<SignalKey> {
+        design_system::native_scope(ui, |ui| self.show_native(ui, hub)).inner
+    }
+
+    fn show_native(&mut self, ui: &mut egui::Ui, hub: &SignalHub) -> Vec<SignalKey> {
         let mut removed = Vec::new();
         let mut measure_visible = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.follow, "Follow live").on_hover_text(
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            ds::checkbox(ui, &mut self.follow, "Follow live").on_hover_text(
                 "Keep the right edge at the newest data. Dragging the plot stops following.",
             );
-            ui.selectable_value(&mut self.lanes, LaneMode::Overlay, "Overlay")
-                .on_hover_text("One frame; each signal auto-scaled to its own range");
-            ui.selectable_value(&mut self.lanes, LaneMode::Lanes, "Lanes")
-                .on_hover_text("One normalised lane per signal");
-            if ui.button("Fit all").clicked() {
+            if ds::toggle_button(ui, self.lanes == LaneMode::Overlay, "Overlay", true)
+                .on_hover_text("Independent signal scales; no shared physical Y axis")
+                .clicked()
+            {
+                self.lanes = LaneMode::Overlay;
+            }
+            if ds::toggle_button(ui, self.lanes == LaneMode::Lanes, "Lanes", true)
+                .on_hover_text("One independent physical scale per signal and bus")
+                .clicked()
+            {
+                self.lanes = LaneMode::Lanes;
+            }
+            if ds::button(ui, ButtonKind::Secondary, "Fit all", true).clicked() {
                 self.fit();
             }
-            if ui.button("Reset view").clicked() {
+            if ds::button(ui, ButtonKind::Secondary, "Fit Y axes", true).clicked() {
+                self.manual_y.clear();
+            }
+            if ds::button(ui, ButtonKind::Quiet, "Reset view", true).clicked() {
                 self.reset_view();
             }
-            if ui.button("Measure visible range").clicked() {
+            if ds::button(ui, ButtonKind::Secondary, "Measure visible range", true).clicked() {
                 measure_visible = true;
             }
-            if self.measurement.is_some() && ui.button("Clear measurement").clicked() {
+            if self.measurement.is_some()
+                && ds::button(ui, ButtonKind::Quiet, "Clear measurement", true).clicked()
+            {
                 self.measurement = None;
             }
-            if self.pinned_t.is_some() && ui.button("Clear pinned cursor").clicked() {
+            if self.pinned_t.is_some()
+                && ds::button(ui, ButtonKind::Quiet, "Clear pinned cursor", true).clicked()
+            {
                 self.pinned_t = None;
                 self.pinned_event = None;
                 self.link_status = None;
             }
-            ui.weak("Wheel: zoom   Drag: pan   Click: pin cursor   Double-click: reset");
+            ui.weak("Wheel: zoom · Drag: pan · Click: pin");
         });
         let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
         if let Some((a, b)) = &mut self.measurement {
@@ -780,12 +917,20 @@ impl PlotState {
         }
         let captured = hub.with_state(|state| {
             self.sync_generation(state.data_generation());
+            self.hidden
+                .retain(|key| state.selection().iter().any(|meta| &meta.key == key));
+            self.manual_y
+                .retain(|key, _| state.selection().iter().any(|meta| &meta.key == key));
             if measure_visible {
                 self.measurement = Some(self.resolve_view(data_extent(state, self)));
             }
             capture(state, self, self.pinned_t.or(self.cursor_t))
         });
         let frame = captured.into_frame(width as usize);
+        ui.monospace(format!(
+            "Window: {} s",
+            format_value(frame.view.1 - frame.view.0)
+        ));
         if let Some(message) = &self.link_status {
             ui.label(message);
         }
@@ -796,50 +941,110 @@ impl PlotState {
             }
         }
         if frame.legend.is_empty() {
-            ui.add_space(8.0);
-            ui.label("No signals selected. Tick signals in the Signals panel to plot them.");
+            ds::empty_state(ui, "No signal bindings. Add signals in Signal Explorer.");
             return removed;
         }
-        for entry in &frame.legend {
-            ui.horizontal(|ui| {
-                let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
-                ui.label(&entry.title);
-                let marker =
-                    crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
-                if !marker.label().is_empty() {
-                    ui.weak(marker.label());
-                }
-                ui.monospace(&entry.readout)
-                    .on_hover_text(format!("{} samples retained", entry.samples));
-                if let Some((id, time)) = entry.sample {
-                    ui.weak(format!("sample {} s", format_value(time)));
-                    if ui.small_button("Inspect sample").clicked() {
-                        self.inspection = self.data_generation.map(|generation| (generation, id));
-                    }
-                }
-                if entry.freshness == Freshness::Stale {
-                    ui.weak("stale");
-                }
-                if entry.invalid > 0 {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("{} invalid", entry.invalid),
-                    );
-                }
-                if entry.evicted > 0 {
-                    ui.weak(format!("{} older samples dropped", entry.evicted));
-                }
-                if ui
-                    .small_button("x")
-                    .on_hover_text("Remove from plot")
-                    .clicked()
-                {
-                    removed.push(entry.key.clone());
+        let legend_height = (ui.available_height() - MIN_PLOT_HEIGHT).clamp(24.0, 160.0);
+        egui::ScrollArea::vertical()
+            .id_salt("plot-legend")
+            .max_height(legend_height)
+            .show(ui, |ui| {
+                for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut visible = !self.hidden.contains(&entry.key);
+                        if ds::checkbox(ui, &mut visible, "Show").changed() {
+                            if visible {
+                                self.hidden.remove(&entry.key);
+                            } else {
+                                self.hidden.insert(entry.key.clone());
+                            }
+                        }
+                        let (swatch, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            swatch,
+                            2.0,
+                            palette(entry.color, ui.visuals().dark_mode),
+                        );
+                        ui.label(&entry.title);
+                        let marker =
+                            crate::design_system::signal_style_for(entry.color, ui.visuals())
+                                .marker;
+                        if !marker.label().is_empty() {
+                            ui.weak(marker.label());
+                        }
+                        ui.monospace(&entry.readout)
+                            .on_hover_text(format!("{} samples retained", entry.samples));
+                        if let Some((id, time)) = entry.sample {
+                            ui.weak(format!("sample {} s", format_value(time)));
+                            if ui.small_button("Inspect sample").clicked() {
+                                self.inspection =
+                                    self.data_generation.map(|generation| (generation, id));
+                            }
+                        }
+                        if entry.freshness == Freshness::Stale {
+                            ds::status(ui, StatusKind::Warning, "Stale");
+                        } else if entry.freshness == Freshness::NoData {
+                            ds::status(ui, StatusKind::Neutral, "No data");
+                        }
+                        if let Some((lo, hi)) = self
+                            .manual_y
+                            .get(&entry.key)
+                            .copied()
+                            .or_else(|| trace.y.and_then(padded_y_range))
+                        {
+                            ui.monospace(format!(
+                                "Y: {} … {} {}",
+                                format_value(lo),
+                                format_value(hi),
+                                entry.unit
+                            ));
+                        }
+                        ds::menu(ui, "Y scale", |ui| {
+                            let mut auto = !self.manual_y.contains_key(&entry.key);
+                            ds::checkbox(ui, &mut auto, "Automatic");
+                            if auto {
+                                self.manual_y.remove(&entry.key);
+                            } else {
+                                let previous = self
+                                    .manual_y
+                                    .get(&entry.key)
+                                    .copied()
+                                    .or_else(|| trace.y.and_then(padded_y_range))
+                                    .unwrap_or((0.0, 1.0));
+                                let (mut lo, mut hi) = previous;
+                                ds::numeric_field(ui, "Minimum", egui::DragValue::new(&mut lo));
+                                ds::numeric_field(ui, "Maximum", egui::DragValue::new(&mut hi));
+                                if valid_y_range(lo, hi) {
+                                    self.manual_y.insert(entry.key.clone(), (lo, hi));
+                                } else {
+                                    self.manual_y.insert(entry.key.clone(), previous);
+                                    ds::status(
+                                        ui,
+                                        StatusKind::Error,
+                                        "Minimum must be below maximum",
+                                    );
+                                }
+                                ui.weak(&entry.unit);
+                            }
+                        });
+                        if entry.invalid > 0 {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("{} invalid", entry.invalid),
+                            );
+                        }
+                        if entry.evicted > 0 {
+                            ui.weak(format!("{} older samples dropped", entry.evicted));
+                        }
+                        if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
+                            self.hidden.remove(&entry.key);
+                            self.manual_y.remove(&entry.key);
+                            removed.push(entry.key.clone());
+                        }
+                    });
                 }
             });
-        }
         if let Some((a, b)) = self.measurement {
             ui.label(format!(
                 "A: {} s · B: {} s · Δt (B − A): {} s",
@@ -880,35 +1085,42 @@ impl PlotState {
                             }
                         });
                 });
-            let counters = hub.counters();
-            if counters.queue_dropped_frames > 0
-                || counters.clock_mismatch > 0
-                || counters.out_of_order > 0
-                || counters.untimed > 0
-                || counters.series_limit > 0
-            {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "Signal data is incomplete; see Signals counters.",
-                );
-            }
+        }
+        let counters = hub.counters();
+        if counters.queue_dropped_frames > 0
+            || counters.clock_mismatch > 0
+            || counters.out_of_order > 0
+            || counters.untimed > 0
+            || counters.series_limit > 0
+        {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Signal data is incomplete; see Signals counters.",
+            );
         }
         let size = egui::vec2(
             ui.available_width().max(1.0),
-            ui.available_height().max(MIN_PLOT_HEIGHT),
+            ui.available_height().max(1.0),
         );
         let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let plot = Rect::from_min_max(
-            Pos2::new(outer.left() + LEFT_MARGIN, outer.top() + 2.0),
+            Pos2::new(
+                outer.left() + LEFT_MARGIN.min(outer.width() * 0.35),
+                outer.top() + 2.0,
+            ),
             Pos2::new(outer.right() - 4.0, outer.bottom() - BOTTOM_MARGIN),
         );
+        if !plot.is_positive() {
+            return removed;
+        }
         self.interact(ui, &response, plot, frame.view);
         paint(
             ui,
             plot,
             outer,
             &frame,
-            self.lanes,
+            self,
             self.pinned_t.or(self.cursor_t),
         );
         if let Some((a, b)) = self.measurement {
@@ -971,20 +1183,44 @@ impl PlotState {
     }
 }
 
+/// Checks a physical axis without accepting non-finite or overflowing spans.
+fn valid_y_range(lo: f64, hi: f64) -> bool {
+    lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()
+}
+
+/// Gives constant traces a finite, non-zero range without changing sample values.
+fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
+    if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
+        let pad = (lo.abs() * 0.05).max(0.5);
+        lo -= pad;
+        hi += pad;
+    }
+    valid_y_range(lo, hi).then_some((lo, hi))
+}
+
+/// Bounds off-screen coordinates before conversion to the native painter's f32.
+fn axis_fraction(value: f64, lo: f64, hi: f64) -> f32 {
+    ((value - lo) / (hi - lo)).clamp(-4096.0, 4096.0) as f32
+}
+
 fn paint(
     ui: &egui::Ui,
     plot: Rect,
     outer: Rect,
     frame: &Frame,
-    lanes: LaneMode,
+    state: &PlotState,
     cursor: Option<f64>,
 ) {
     let painter = ui.painter_at(outer);
     let visuals = ui.visuals();
-    let grid = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
-    let text_color = visuals.weak_text_color();
-    let font = FontId::monospace(10.0);
-    painter.rect_filled(plot, 2.0, visuals.extreme_bg_color);
+    if !plot.is_positive() {
+        return;
+    }
+    let tokens = design_system::theme_for(visuals);
+    let grid = Stroke::new(1.0, tokens.outline_variant);
+    let text_color = tokens.on_surface_variant;
+    let font = TypographyRole::MonoSm.font();
+    painter.rect_filled(plot, 0.0, tokens.surface_container_lowest);
 
     let (t0, t1) = frame.view;
     let span = t1 - t0;
@@ -1012,11 +1248,18 @@ fn paint(
     }
     painter.rect_stroke(plot, 2.0, grid, egui::StrokeKind::Inside);
 
-    let count = frame.traces.len().max(1);
-    let gap = 3.0;
+    let visible = || {
+        frame
+            .traces
+            .iter()
+            .zip(&frame.legend)
+            .filter(|(_, entry)| !state.hidden.contains(&entry.key))
+    };
+    let count = visible().count().max(1);
+    let gap = 3.0_f32.min(plot.height() / (2.0 * count as f32));
     let lane_height = (plot.height() - gap * (count as f32 - 1.0)) / count as f32;
-    for (index, trace) in frame.traces.iter().enumerate() {
-        let area = match lanes {
+    for (index, (trace, entry)) in visible().enumerate() {
+        let area = match state.lanes {
             LaneMode::Overlay => plot,
             LaneMode::Lanes => {
                 let top = plot.top() + index as f32 * (lane_height + gap);
@@ -1036,34 +1279,42 @@ fn paint(
                 lane
             }
         };
-        let Some((mut lo, mut hi)) = trace.y else {
+        let Some((lo, hi)) = state
+            .manual_y
+            .get(&entry.key)
+            .copied()
+            .or_else(|| trace.y.and_then(padded_y_range))
+        else {
             continue;
         };
-        if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
-            let pad = (lo.abs() * 0.05).max(0.5);
-            lo -= pad;
-            hi += pad;
-        }
         let inner = area.shrink2(egui::vec2(0.0, area.height() * 0.05));
-        let y_of = |v: f64| inner.bottom() - (((v - lo) / (hi - lo)) as f32) * inner.height();
+        let y_of = |v: f64| inner.bottom() - axis_fraction(v, lo, hi) * inner.height();
         let color = palette(trace.color, visuals.dark_mode);
-        if lanes == LaneMode::Lanes {
+        if state.lanes == LaneMode::Lanes {
+            let middle = inner.center().y;
+            painter.line_segment(
+                [
+                    Pos2::new(inner.left(), middle),
+                    Pos2::new(inner.right(), middle),
+                ],
+                grid,
+            );
             painter.text(
                 Pos2::new(outer.left() + 2.0, inner.top()),
                 Align2::LEFT_TOP,
-                format_value(hi),
+                format!("{} {}", format_value(hi), entry.unit),
                 font.clone(),
-                color,
+                text_color,
             );
             painter.text(
                 Pos2::new(outer.left() + 2.0, inner.bottom()),
                 Align2::LEFT_BOTTOM,
-                format_value(lo),
+                format!("{} {}", format_value(lo), entry.unit),
                 font.clone(),
-                color,
+                text_color,
             );
         }
-        let clipped = painter.with_clip_rect(area.intersect(plot));
+        let clipped = painter.with_clip_rect(inner.intersect(plot));
         // Gap markers split the polyline into segments.
         for segment in trace.points.split(is_gap) {
             let points: Vec<Pos2> = segment
@@ -1100,11 +1351,11 @@ fn paint(
             }
         }
     }
-    if lanes == LaneMode::Overlay {
+    if state.lanes == LaneMode::Overlay {
         painter.text(
             Pos2::new(outer.left() + 2.0, plot.top()),
             Align2::LEFT_TOP,
-            "each signal\nauto-scaled",
+            "independent\nY scales",
             font.clone(),
             text_color,
         );
@@ -1216,6 +1467,23 @@ mod tests {
     }
 
     #[test]
+    fn decimated_column_never_connects_across_an_invalid_sample() {
+        let mut samples = ring((0..20).map(|i| (f64::from(i), f64::from(i))));
+        samples[10].valid = false;
+        let points = decimate(&samples, 0.0, 20.0, 1);
+        assert!(points.len() <= 8);
+        assert!(points.iter().any(is_gap));
+        assert!(points.iter().any(|point| point.v == 0.0));
+        assert!(points.iter().any(|point| point.v == 19.0));
+        for segment in points.split(is_gap) {
+            assert!(
+                !segment.iter().any(|point| point.t < 10.0)
+                    || !segment.iter().any(|point| point.t > 10.0)
+            );
+        }
+    }
+
+    #[test]
     fn non_finite_samples_are_gaps_in_both_paths_and_never_enter_the_range() {
         // Raw path.
         let mut samples = ring((0..6).map(|i| (f64::from(i), f64::from(i))));
@@ -1234,7 +1502,7 @@ mod tests {
             };
         }
         let points = decimate(&many, 0.0, 10.0, 20);
-        assert!(points.len() <= 20 * 5);
+        assert!(points.len() <= 20 * 8);
         assert!(points.iter().any(is_gap));
         assert!(points
             .iter()
@@ -1251,6 +1519,37 @@ mod tests {
         .traces
         .remove(0);
         assert_eq!(trace.y, Some((0.0, 6.0)));
+    }
+
+    #[test]
+    fn manual_axis_projection_stays_finite_for_extreme_offscreen_samples() {
+        assert_eq!(axis_fraction(2.0, 0.0, 4.0), 0.5);
+        assert!(axis_fraction(f64::MAX, 0.0, 1e-300).is_finite());
+        assert!(axis_fraction(-f64::MAX, 0.0, 1e-300).is_finite());
+    }
+
+    #[test]
+    #[ignore = "opt-in release-mode decimation benchmark"]
+    fn benchmark_decimation_high_rate() {
+        let mut samples =
+            ring((0..1_000_000).map(|i| (f64::from(i) * 1e-5, (f64::from(i) * 0.01).sin())));
+        for index in (0..samples.len()).step_by(97) {
+            samples[index].valid = false;
+        }
+        for columns in [640, 1280, 2560] {
+            let start = std::time::Instant::now();
+            let mut points = 0;
+            for _ in 0..20 {
+                let output = decimate(std::hint::black_box(&samples), 0.0, 10.0, columns);
+                assert!(output.len() <= columns * 8);
+                points += std::hint::black_box(output).len();
+            }
+            println!(
+                "samples={} columns={columns} iterations=20 points={points} elapsed_ms={:.3}",
+                samples.len(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 
     #[test]
@@ -1404,6 +1703,18 @@ mod tests {
     }
 
     #[test]
+    fn manual_and_automatic_y_ranges_reject_invalid_spans() {
+        assert!(valid_y_range(-1.0, 1.0));
+        assert!(!valid_y_range(1.0, 1.0));
+        assert!(!valid_y_range(2.0, 1.0));
+        assert!(!valid_y_range(f64::NAN, 1.0));
+        assert!(!valid_y_range(-f64::MAX, f64::MAX));
+        assert_eq!(padded_y_range((0.0, 0.0)), Some((-0.5, 0.5)));
+        assert_eq!(padded_y_range((-2.0, 3.0)), Some((-2.0, 3.0)));
+        assert_eq!(padded_y_range((f64::INFINITY, f64::INFINITY)), None);
+    }
+
+    #[test]
     fn nice_steps_and_value_formatting() {
         assert_eq!(nice_step(0.7), 1.0);
         assert_eq!(nice_step(1.5), 2.0);
@@ -1438,7 +1749,9 @@ mod tests {
             lanes: LaneMode::Lanes,
             follow: false,
             follow_window: 12.5,
+            numeric_precision: None,
             bindings: Vec::new(),
+            binding_display: Vec::new(),
         };
         let mut plot = PlotState::default();
         plot.restore_preferences(&preferences);
