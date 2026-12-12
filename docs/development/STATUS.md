@@ -4,6 +4,7 @@
 
 - In progress; owner/session: visual polish implementation; branch `fix/DEV-025-page-chrome-polish`; base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Own only shared PageStrip/page-tab styling and regression tests in `crates/canexus-studio/src/design_system/components.rs`, plus scoped evidence in the V2 registers. Open #387/#390/#391/#392 changed-file lists inspected; no overlap with this Rust file. Do not edit their renderer or shared host routes. Coordinate shared component scope with #388 and #387.
 - REQ-UX-019/021/027: source/reference comparison only until native captures exist. Local checkout DNS and Cargo unavailable; native before/after, full matrix and exact-head CI pending. No task or requirement promoted.
+- Implemented shared PageStrip and tab state mapping in `d6353f44` and added Light/Dark projection regression. Static token contrast (Light/Dark): inactive text 6.23/5.35, selected text 17.63/15.16, selected outline against strip 7.65/5.94, hover text 15.03/12.22. No native compositing claim. See [migration register](DEV-025-widget-v2-migration.md#shared-pagestrip-and-page-tab-polish-2026-12-12).
 
 ## DEV-012/025 — Package H TX widget migration (2026-12-12)
 
