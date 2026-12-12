@@ -7,6 +7,12 @@
 
 Main advanced to `afaa8445ea432ba2b8c29f5364b8acdb1d7abeb6` with #390 (recording/replay). Reconciled on the task branch without changing the scoped Rust blobs; exact combined CI remains required.
 
+**CI repair:** PR #394 head `179d38cf` passed Linux/Windows formatting and Clippy, Linux workspace build/tests and both project-state jobs. [Linux native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49023857355/job/150791606580) failed in Trace live keyboard navigation: Tab from Export skipped `Sequence ↑`; freeze and scroll-away checks passed. The preceding [main Linux job](https://github.com/JannisRln/CANexus-Studio/actions/runs/49023620871/job/150790852312) passed that phase. Unstable auto-allocated widget identities are a hypothesis, not a proven root cause. Scope the existing sortable headers by typed panel, mode and column using explicit egui scope IDs; preserve all keyboard, pointer, filter, drag and native acceptance assertions. Added `trace_header_identity_survives_sibling_and_column_changes` regression. Main `53c7c969` includes #387; preserve its plugin changes and docs. Exact new head CI required; no native success or merge claimed.
+
+
+## DEV-025 package L — plugin V2 migration (in progress, 2026-12-12)
+
+- [#387](https://github.com/JannisRln/CANexus-Studio/pull/387), branch `feat/DEV-025-plugin-manager-v2`: native Settings, local package transactions with existing runtime quiescence, native plugin/J1939 presentation. All nine CI jobs passed at `6d1872e2` (workspace 49019708738, desktop 49019708671, SDK 49019708734, Windows recovery 49019708658). Main `afaa8445` (#390) integrated on the branch by reconciling shared documentation only; all ten package L code/test blobs preserved. Exact refreshed-head CI and native Settings/plugin/J1939 acceptance gaps remain open. No requirement promoted.
 
 ## DEV-025 package G — recording/replay V2 (active, 2026-12-12)
 

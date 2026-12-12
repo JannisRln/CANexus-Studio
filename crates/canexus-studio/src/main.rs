@@ -1700,19 +1700,13 @@ impl Panels<'_> {
                         label.clone()
                     };
                     let background = ui.painter().add(egui::Shape::Noop);
-                    let header = ui
-                        .add_sized(
-                            [width, line_height],
-                            egui::Button::new(
-                                egui::RichText::new(label.clone())
-                                    .font(design_system::TypographyRole::LabelSm.font()),
-                            )
-                                .truncate()
-                                .corner_radius(0)
-                                .frame_when_inactive(false)
-                                .sense(egui::Sense::click_and_drag()),
-                        )
-                        .accessible_name(accessible_label);
+                    let header = trace_header_button(
+                        ui,
+                        (*panel, trace_scroll_id_salt(mode), column),
+                        [width, line_height],
+                        &label,
+                    )
+                    .accessible_name(accessible_label);
                     // Keyboard and accessibility focus must reveal a column
                     // even when a side editor narrows the horizontal viewport.
                     if header.gained_focus() {
@@ -2178,6 +2172,29 @@ fn trace_side_width(enabled: bool, available: f32) -> Option<f32> {
 }
 
 /// Paint one square table header while preserving the original Button interaction.
+/// Keep header focus and filter popup identity independent of sibling allocation order.
+fn trace_header_button(
+    ui: &mut egui::Ui,
+    identity: (Panel, &'static str, Column),
+    size: [f32; 2],
+    label: &str,
+) -> egui::Response {
+    let scope = ui.make_persistent_id(("trace-header", identity));
+    ui.scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| {
+        ui.add_sized(
+            size,
+            egui::Button::new(
+                egui::RichText::new(label).font(design_system::TypographyRole::LabelSm.font()),
+            )
+            .truncate()
+            .corner_radius(0)
+            .frame_when_inactive(false)
+            .sense(egui::Sense::click_and_drag()),
+        )
+    })
+    .inner
+}
+
 fn paint_trace_header(
     ui: &egui::Ui,
     header: &egui::Response,
@@ -3290,6 +3307,12 @@ impl App {
                         }
                     });
                     ds::menu(ui, "Toolbars", |ui| self.toolbar_settings(ui));
+                    if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true)
+                        .clicked()
+                    {
+                        self.shell_preferences.open_settings();
+                        ui.close();
+                    }
                 }
             });
             ui.menu_button("Measurement", |ui| {
@@ -5488,7 +5511,18 @@ impl eframe::App for App {
         if self.project_first {
             self.shell_preferences.tick(ui.ctx());
         }
-        if !self.about_open && (!self.project_first || self.project.open_project().is_some()) {
+        if self.project_first
+            && self
+                .shell_preferences
+                .settings_window(ui.ctx(), self.project.open_project().is_some())
+        {
+            self.execute_command(CommandId::PluginManager);
+        }
+        if !self.about_open
+            && !self.shell_preferences.settings_open()
+            && !self.plugins.confirmation_open()
+            && (!self.project_first || self.project.open_project().is_some())
+        {
             self.command_palette(ui.ctx());
         }
         self.plugins.poll(ui.ctx());
@@ -5543,6 +5577,9 @@ impl eframe::App for App {
             ui.ctx(),
         );
         if self.project_first && self.project.open_project().is_none() {
+            if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true).clicked() {
+                self.shell_preferences.open_settings();
+            }
             if ui.button("About").clicked() {
                 self.about_open = true;
                 self.about_focus_pending = true;
@@ -6597,6 +6634,43 @@ mod tests {
     ) {
         let mut output = context.run_ui(input, |ui| content(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn trace_header_identity_survives_sibling_and_column_changes() {
+        let context = egui::Context::default();
+        let mut expected = None;
+        for step in 0..3 {
+            run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                ui.horizontal(|ui| {
+                    let mode = trace_scroll_id_salt(TraceMode::Chronological);
+                    let size = [100.0, 20.0];
+                    if step > 0 {
+                        ui.label("Additional status");
+                        trace_header_button(ui, (Panel::Trace, mode, Column::Time), size, "Time");
+                    }
+                    let primary = trace_header_button(
+                        ui,
+                        (Panel::Trace, mode, Column::Sequence),
+                        size,
+                        "Sequence",
+                    );
+                    let comparison = trace_header_button(
+                        ui,
+                        (Panel::ComparisonTrace, mode, Column::Sequence),
+                        size,
+                        "Sequence",
+                    );
+                    assert_ne!(primary.id, comparison.id);
+                    let ids = (primary.id, comparison.id);
+                    if let Some(expected) = expected {
+                        assert_eq!(ids, expected);
+                    } else {
+                        expected = Some(ids);
+                    }
+                });
+            });
+        }
     }
 
     #[test]

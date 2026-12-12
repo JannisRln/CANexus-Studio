@@ -1143,14 +1143,22 @@ function Focus-TargetByTab {
 
         Send-TargetKey -Process $Process -Keys $key
         $previousId = $focusId
-        $focusDeadline = [DateTime]::UtcNow.AddMilliseconds(500)
+        $nextId = $previousId
+        # UIA publishes focus asynchronously on hosted runners. Wait for the
+        # actual next element, never send a second Tab to compensate for lag.
+        $focusDeadline = [DateTime]::UtcNow.AddSeconds(3)
         if ($focusDeadline -gt $deadline) { $focusDeadline = $deadline }
         do {
             Start-Sleep -Milliseconds 25
             $focused = Get-OwnedFocusedElement -Process $Process
             if ($null -ne $focused) {
-                $nextId = [string]::Join(',', $focused.GetRuntimeId())
-                if ($nextId -ne $previousId) { break }
+                try {
+                    $nextId = [string]::Join(',', $focused.GetRuntimeId())
+                    if ($nextId -ne $previousId) { break }
+                }
+                catch [System.Windows.Automation.ElementNotAvailableException] {
+                    $focused = $null
+                }
             }
         } while ([DateTime]::UtcNow -lt $focusDeadline)
         if ($null -eq $focused -or $nextId -eq $previousId) {
@@ -1386,12 +1394,11 @@ function Invoke-KeyboardOnlyAcceptance {
 
     # Keep keyboard traversal in the primary Trace. The separate UIA check
     # verifies both Trace panels; this fixture tests filtered row selection.
-    # Hosted UIA round trips can take several seconds each. Two runs timed
-    # out at 30 s while Tab still advanced normally through the filter fields
-    # before the Sequence header. Keep the 400-transition cap, per-transition
-    # focus/ownership assertions and exact target; allow a bounded CI budget
-    # for the traversal itself, not a product responsiveness target.
-    $navigationTimeout = [Math]::Max($TimeoutSeconds, 90)
+    # Hosted UIA round trips can take several seconds each. Main reached
+    # 52 transitions in 90 s while advancing toward the Sequence header.
+    # Preserve the 400-transition cap and exact focus/ownership assertions;
+    # the larger bounded traversal budget is not a responsiveness target.
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 150)
     [void] (Focus-TargetByTab -Process $Process -Name 'Workspace panels' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
@@ -1426,6 +1433,14 @@ function Invoke-KeyboardOnlyAcceptance {
     $unseen = Wait-ForNameMatch -Process $Process -Pattern '^\d+ new since pause' -TimeoutSeconds $TimeoutSeconds
     [void] (Wait-ForAcceptedEvents -Process $Process -MinimumAccepted ($accepted + 4) -TimeoutSeconds $TimeoutSeconds)
     Write-Host ("Keyboard acceptance: frozen view shows unseen count '{0}' while capture continues." -f $unseen)
+
+    # Open the filters only after hiding Comparison Trace and freezing the
+    # primary view. This preserves the keyboard-only filter assertion while
+    # avoiding a full traversal of both expanded Trace panels at startup.
+    [void] (Focus-TargetByTab -Process $Process -Name 'Filters' `
+        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
+    Send-TargetKey -Process $Process -Keys ' '
+    [void] (Wait-ForCanIdInput -Process $Process -TimeoutSeconds $TimeoutSeconds)
 
     # Reset focus to egui's first interested widget before moving into Trace.
     Send-TargetKey -Process $Process -Keys '{ESC}{TAB}'
@@ -1803,10 +1818,6 @@ public static class CanexusKeyboardNative {
         $window = Get-ApplicationWindow -Process $application
         [void] (Wait-ForFocusedElement -Process $application -TimeoutSeconds $TimeoutSeconds)
         if ($KeyboardOnly) {
-            [void] (Focus-TargetByTab -Process $application -Name 'Filters' `
-                -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds ([Math]::Max($TimeoutSeconds, 90)))
-            Send-TargetKey -Process $application -Keys ' '
-            [void] (Wait-ForCanIdInput -Process $application -TimeoutSeconds $TimeoutSeconds)
             $selectedSequence = Invoke-KeyboardOnlyAcceptance -Process $application -TimeoutSeconds $TimeoutSeconds
             Write-Output "Windows keyboard-only acceptance passed: Tab and Space started capture, Ctrl+A and key text filtered CAN ID 123, Space selected sequence $selectedSequence, Inspector showed that exact sequence / 0x123, and Tab / Space stopped capture. UI Automation was read-only in this phase."
             return
