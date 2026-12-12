@@ -8,6 +8,7 @@ mod canopen_network;
 mod canopen_panel;
 mod capture;
 mod channel_map_ui;
+mod craft_next_host;
 mod dbc_library;
 mod demo_traffic;
 mod diagnostics;
@@ -75,9 +76,7 @@ use canexus_core::{
 use canexus_studio::{design_system, toolbar_icons};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
-    docking::{
-        Action, DockArea, DockContent, DockStyle, Layout, Node, Permissions, Placement, Target,
-    },
+    docking::{Action, DockContent, Layout, Node, Permissions, Placement, Target},
     layout::{SplitAxis, SplitSize},
 };
 use design_system::{
@@ -2545,6 +2544,8 @@ struct PendingPlotJump {
 
 struct App {
     layout: Layout<Panel>,
+    next_dock: craft_next_host::Host,
+    next_dock_smoke: Option<Instant>,
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
@@ -3023,6 +3024,8 @@ impl App {
             } else {
                 layout
             },
+            next_dock: craft_next_host::Host::default(),
+            next_dock_smoke: None,
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
@@ -5247,12 +5250,29 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _: &mut egui::RawInput) {
+        craft_next_host::before_input(ctx);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let allow_close = self.project.open_project().is_none()
+            || self.workspace_allow_close
+            || (!self.project_workspace_dirty()
+                && !self.project.workspace_busy()
+                && !self.project.navigation_busy());
+        if craft_next_host::close_guard(ctx, allow_close) {
+            self.workspace_exit_pending = true;
+            ctx.request_repaint();
+        }
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         // eframe's default clear is translucent black, including in Light mode.
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.next_dock.begin_pass(ui.ctx(), frame);
         if self.project_first {
             self.shell_preferences.tick(ui.ctx());
         }
@@ -5640,7 +5660,6 @@ impl eframe::App for App {
             self.shell_preferences.tick(ui.ctx());
         }
         let page_command = menu_page_command.or(page_command);
-        let style = DockStyle::from_ui(ui);
         // Only a running, not yet stopping capture can transmit.
         let tx = self
             .capture
@@ -5719,13 +5738,6 @@ impl eframe::App for App {
                 monitor_update.recovered
             ));
         }
-        // Do not open saved native windows against a stale or missing monitor
-        // list while the first asynchronous topology probe is outstanding.
-        let docked_only = monitor_update.waiting.then(|| Layout {
-            root: self.layout.root.clone(),
-            floating: Vec::new(),
-        });
-        let rendered_layout = docked_only.as_ref().unwrap_or(&self.layout);
         let dock_id = self.project_pages.as_ref().map_or_else(
             || egui::Id::unique("analysis-workspace"),
             project_pages::ProjectPages::dock_id,
@@ -5787,7 +5799,8 @@ impl eframe::App for App {
                 }
             };
         }
-        let actions = {
+
+        let next_layout = {
             let mut panels = make_panels!(
                 self.project_pages
                     .as_mut()
@@ -5800,18 +5813,28 @@ impl eframe::App for App {
             );
             if let Some(panel) = maximized_panel {
                 ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
-                Vec::new()
+                None
             } else {
-                // Project widgets stay inside their Page. Standalone docking
-                // retains Craft's platform default, including Wayland fallback.
-                let area = DockArea::new(dock_id).monitors(monitor_update.monitors.clone());
-                let area = if project_page.is_some() {
-                    area.native_windows(false)
-                } else {
-                    area
-                };
-                area.show_content(ui, rendered_layout, &style, &mut panels)
-                    .actions
+                match self.next_dock.show(
+                    ui,
+                    dock_id,
+                    &self.layout,
+                    &mut panels,
+                    &monitor_update.monitors,
+                    monitor_update.waiting,
+                ) {
+                    Ok(drawn) => {
+                        if let Some(error) = drawn.error {
+                            self.layout_message = Some(error);
+                        }
+                        drawn.replacement
+                    }
+                    Err(error) => {
+                        ui.label(&error);
+                        self.layout_message = Some(error);
+                        None
+                    }
+                }
             }
         };
         let mut detached_commands = Vec::new();
@@ -5843,7 +5866,8 @@ impl eframe::App for App {
                         builder = builder.with_position([position[0] as f32, position[1] as f32]);
                     }
                 }
-                let (command, chrome, actions, geometry) = context.show_viewport_immediate(
+                let mut next_detached_layout = None;
+                let (command, chrome, geometry) = context.show_viewport_immediate(
                     viewport,
                     builder,
                     |ui, class| {
@@ -5853,7 +5877,7 @@ impl eframe::App for App {
                             } else {
                                 return (
                                     Some(project_pages::PageAction::Window(project_pages::WindowCommand::Close(window_id))),
-                                    None, Vec::new(), None,
+                                    None, None,
                                 );
                             }
                         }
@@ -5898,16 +5922,25 @@ impl eframe::App for App {
                             &mut window.inspector_source,
                             &mut window.canopen
                         );
-                        let actions = if let Some(panel) = maximized {
+                        if let Some(panel) = maximized {
                             ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
-                            Vec::new()
                         } else {
-                            let style = DockStyle::from_ui(ui);
-                            DockArea::new(area)
-                                .native_windows(false)
-                                .show_content(ui, &window.layout, &style, &mut panels)
-                                .actions
-                        };
+                            match self.next_dock.show(
+                                ui, area, &window.layout, &mut panels, &monitor_update.monitors,
+                                monitor_update.waiting,
+                            ) {
+                                Ok(drawn) => {
+                                    next_detached_layout = drawn.replacement;
+                                    if let Some(error) = drawn.error {
+                                        self.layout_message = Some(error);
+                                    }
+                                }
+                                Err(error) => {
+                                    ui.label(&error);
+                                    self.layout_message = Some(error);
+                                }
+                            }
+                        }
                         let geometry = if class == egui::ViewportClass::EmbeddedWindow {
                             None
                         } else {
@@ -5922,7 +5955,7 @@ impl eframe::App for App {
                                 })
                             })
                         };
-                        (command, chrome, actions, geometry)
+                        (command, chrome, geometry)
                     },
                 );
                 if let Some((size, position)) = geometry {
@@ -5953,9 +5986,9 @@ impl eframe::App for App {
                         ));
                     }
                 }
-                detached_changed |= !actions.is_empty();
-                if let Err(error) = window.layout.apply_all(actions, panel_permissions) {
-                    self.error = Some(format!("{error:?}"));
+                if let Some(layout) = next_detached_layout {
+                    window.layout = layout;
+                    detached_changed = true;
                 }
                 if let Some(command) = command {
                     detached_commands.push(command);
@@ -5984,10 +6017,13 @@ impl eframe::App for App {
         // Register Send row edits made in this pass before the worker can
         // act on an old definition.
         self.send.publish_jobs(tx_after.as_ref());
-        let dock_changed = !actions.is_empty();
-        if let Err(error) = self.layout.apply_all(actions, panel_permissions) {
-            self.error = Some(format!("{error:?}"));
-        } else if dock_changed || detached_changed {
+        let dock_changed = if let Some(layout) = next_layout {
+            self.layout = layout;
+            true
+        } else {
+            false
+        };
+        if dock_changed || detached_changed {
             if let Err(error) = self.sync_project_page() {
                 self.layout_message = Some(format!("Unable to validate project layout: {error}"));
             }
@@ -6074,6 +6110,19 @@ impl eframe::App for App {
                 self.smoke_stopped = true;
             }
             if self.smoke_stopped && self.capture.is_none() {
+                if let Some(started) = self.next_dock_smoke {
+                    if !self.next_dock.native_split_rendered() {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(15),
+                            "Native mixed-split workspace did not render"
+                        );
+                        ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        return;
+                    }
+                    println!(
+                        "Rendered three visible widget bodies in a native mixed-split workspace."
+                    );
+                }
                 assert!(snapshot
                     .rows
                     .iter()
@@ -6254,7 +6303,10 @@ fn main() -> eframe::Result {
         println!("{}", build_identity::json());
         return Ok(());
     }
+    let next_dock_smoke = args.iter().any(|arg| arg == "--craft-next-window-smoke");
+
     let smoke = args.iter().any(|arg| arg == "--smoke");
+    let smoke = smoke || next_dock_smoke;
     let preview_light = args.iter().any(|arg| arg == "--preview-light");
     // Explicit standalone fixtures keep the native rendering qualification
     // independent of project configuration. Normal launches are project-first.
@@ -6294,9 +6346,14 @@ fn main() -> eframe::Result {
                 });
             }
             let project_first = !smoke && preview_mode.is_none() && !demo_workspace;
-            let app = App::new_with_project_mode(smoke, preview_mode, project_first);
+            let mut app = App::new_with_project_mode(smoke, preview_mode, project_first);
             if project_first {
                 app.shell_preferences.apply_appearance(&creation.egui_ctx);
+            }
+            app.next_dock = craft_next_host::Host::install(&creation.egui_ctx)?;
+            if next_dock_smoke {
+                app.layout = craft_next_host::smoke_layout();
+                app.next_dock_smoke = Some(Instant::now());
             }
             Ok(Box::new(app))
         }),

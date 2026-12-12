@@ -7,8 +7,9 @@ license = "MIT"
 publish = false
 
 [features]
-# Opt-in transition: keep the qualified legacy docking API until native parity is proven.
-craft-next = ["dep:craft-ui-next", "dep:craft-theme"]
+# Compatibility alias for downstream build scripts; the new dock host is mandatory.
+default = ["craft-next"]
+craft-next = []
 
 [dependencies]
 canexus-core = { path = "../canexus-core" }
@@ -17,9 +18,12 @@ canexus-project = { path = "../canexus-project" }
 canexus-hardware = { path = "../canexus-hardware" }
 canexus-plugin-isotp = { path = "../canexus-plugin-isotp" }
 canexus-plugin-native = { path = "../canexus-plugin-native" }
-craft-ui = { git = "https://github.com/storytold/craft-libs.git", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a", default-features = false, features = ["native-windows"] }
-craft-ui-next = { package = "craft-ui", git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false, optional = true }
-craft-theme = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", optional = true }
+craft-ui = { git = "https://github.com/storytold/craft-libs.git", rev = "249a41bd9306a1b34330ac94e596a1a8b881378a", default-features = false }
+craft-ui-next = { package = "craft-ui", git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false }
+craft-behavior = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false }
+craft-host = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false }
+craft-theme = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405" }
+craft-window = { git = "https://github.com/storytold/craft-libs.git", rev = "09947505e1f81a1ad7c7be5297ca1de57ae8c405", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
@@ -31,3 +35,4 @@ eframe = { version = "=0.37.0", default-features = false, features = ["accesskit
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu_no_default_features"] }
 wgpu = { version = "30.0", default-features = false, features = ["dx12"] }
+

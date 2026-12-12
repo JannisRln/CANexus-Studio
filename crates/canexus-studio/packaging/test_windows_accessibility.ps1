@@ -593,12 +593,12 @@ function Invoke-FloatingPanelsOnlyAcceptance {
     $baselineHandles = [CanexusTopLevelWindows]::VisibleForProcess([uint32] $Process.Id)
     Send-TargetRightClick -Process $Process -Element $inspector
     $mainWindow = Get-ApplicationWindow -Process $Process
-    $float = Wait-ForWindowElement -Window $mainWindow -Name 'Float Panel' `
-        -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    $float = Wait-ForWindowElement -Window $mainWindow -Name 'Float' `
+        -ControlType ([System.Windows.Automation.ControlType]::MenuItem) -TimeoutSeconds $TimeoutSeconds
     if ($float.Current.ProcessId -ne $Process.Id -or -not $float.Current.IsEnabled) {
-        throw 'Float Panel menu action is disabled or not owned by the CANexus process.'
+        throw 'Float menu action is disabled or not owned by the CANexus process.'
     }
-    Invoke-WindowElement -Element $float -Name 'Float Panel'
+    Invoke-WindowElement -Element $float -Name 'Float'
 
     $floating = Wait-ForInspectorFloatingWindow -Process $Process `
         -MainWindowHandle $mainHandle -BaselineHandles $baselineHandles -TimeoutSeconds $TimeoutSeconds
@@ -611,7 +611,10 @@ function Invoke-FloatingPanelsOnlyAcceptance {
     Invoke-WindowElement -Element $dock -Name 'Dock floating panels'
     Wait-ForTopLevelWindowClosed -Process $Process -Handle $floating -TimeoutSeconds $TimeoutSeconds
 
-    $inspector = Wait-ForWindowElement -Window $mainWindow -Name 'Inspector' -TimeoutSeconds $TimeoutSeconds
+    # The new DockArea exposes both a named group and its actionable tab.
+    # Select the actual tab, not the non-interactive group with the same name.
+    $inspector = Wait-ForWindowElement -Window $mainWindow -Name 'Inspector' `
+        -ControlType ([System.Windows.Automation.ControlType]::TabItem) -TimeoutSeconds $TimeoutSeconds
     Invoke-WindowElement -Element $inspector -Name 'Inspector'
     [void] (Wait-ForWindowElement -Window $mainWindow -Name 'Following Trace' `
         -ControlType ([System.Windows.Automation.ControlType]::Text) -TimeoutSeconds $TimeoutSeconds)
