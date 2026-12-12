@@ -914,7 +914,12 @@ def verify_trace_preferences(app):
     # Real Space key activates the named comparison panel button.
     target = find("Comparison Jump to Live", "button")
     assert target.grab_focus(), "cannot focus Comparison Jump to Live"
-    subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
+    # AT-SPI focus requests are asynchronous, as for primary Jump to Live.
+    poll(lambda nodes: True if focused_in_panel(
+        nodes, "button", "Comparison Jump to Live", "comparison") else None,
+        "Comparison Jump to Live did not receive focus", timeout=3)
+    print("Confirmed comparison Jump to Live keyboard focus", flush=True)
+    subprocess.run(["xdotool", "key", "--clearmodifiers", "space"], check=True, timeout=5)
     # Freeze is per view: Jump to Live on the comparison view leaves the frozen
     # primary view alone. Give the click time to take effect, then require the
     # primary to still be frozen; resume it explicitly.
