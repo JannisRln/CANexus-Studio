@@ -627,10 +627,8 @@ impl RecordingUi {
         match OpenJob::start(path) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => {
-                self.open_message = Some((
-                    StatusKind::Error,
-                    format!("Cannot start indexing: {error}"),
-                ));
+                self.open_message =
+                    Some((StatusKind::Error, format!("Cannot start indexing: {error}")));
             }
         }
     }
@@ -818,8 +816,8 @@ impl RecordingUi {
                 "Clear range",
                 status.range_ns.is_some(),
             )
-                .accessible_name("Replay clear range")
-                .clicked()
+            .accessible_name("Replay clear range")
+            .clicked()
             {
                 self.range_input_error = None;
                 self.range_start_text.clear();
