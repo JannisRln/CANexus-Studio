@@ -220,6 +220,8 @@ fn parse_threshold_mv(input: &str) -> Result<u16, &'static str> {
 
 impl App {
     fn show(&mut self, ui: &mut egui::Ui) -> SmokeEvidence {
+        use design_system::components as controls;
+
         let mut evidence = SmokeEvidence::default();
         let context = ui.ctx().clone();
         egui::CentralPanel::default().show(ui, |ui| {
@@ -272,15 +274,25 @@ impl App {
                         let property_editor =
                             egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
                                 ui.heading("Property editor");
-                                let threshold_label = ui.label("Alarm threshold (mV, 0–5000)");
                                 ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.threshold_draft)
-                                            .id_salt("threshold-millivolts")
-                                            .desired_width(112.0),
+                                    ui.vertical(|ui| {
+                                        controls::text_field(
+                                            ui,
+                                            "Alarm threshold (mV, 0–5000)",
+                                            egui::TextEdit::singleline(&mut self.threshold_draft)
+                                                .id_salt("threshold-millivolts")
+                                                .desired_width(112.0),
+                                            self.threshold_error.is_some(),
+                                        );
+                                    });
+                                    if controls::button(
+                                        ui,
+                                        controls::ButtonKind::Secondary,
+                                        "Apply threshold",
+                                        true,
                                     )
-                                    .labelled_by(threshold_label.id);
-                                    if ui.button("Apply threshold").clicked() {
+                                    .clicked()
+                                    {
                                         match parse_threshold_mv(&self.threshold_draft) {
                                             Ok(value) => {
                                                 self.applied_threshold_mv = value;
@@ -303,33 +315,31 @@ impl App {
                         let table =
                             egui::Frame::group(columns[0].style()).show(&mut columns[0], |ui| {
                                 ui.heading("Synthetic samples");
-                                egui::Grid::new("showcase-samples")
-                                    .striped(true)
-                                    .show(ui, |ui| {
-                                        ui.strong("Time");
-                                        ui.strong("Signal");
-                                        ui.strong("Value");
+                                controls::table(ui, "showcase-samples", true, |ui| {
+                                    controls::table_header(ui, "Time");
+                                    controls::table_header(ui, "Signal");
+                                    controls::table_header(ui, "Value");
+                                    ui.end_row();
+                                    if self.state == DemoState::Empty {
+                                        ui.label("—");
+                                        ui.label("No matching samples");
+                                        ui.label("—");
                                         ui.end_row();
-                                        if self.state == DemoState::Empty {
-                                            ui.label("—");
-                                            ui.label("No matching samples");
-                                            ui.label("—");
-                                            ui.end_row();
-                                        } else {
-                                            for (index, sample) in SAMPLES.iter().enumerate() {
-                                                let response = ui.selectable_label(
-                                                    self.selected_sample == Some(index),
-                                                    sample.time,
-                                                );
-                                                if response.clicked() {
-                                                    self.selected_sample = Some(index);
-                                                }
-                                                ui.label(sample.signal);
-                                                ui.monospace(format!("{} mV", sample.value_mv));
-                                                ui.end_row();
+                                    } else {
+                                        for (index, sample) in SAMPLES.iter().enumerate() {
+                                            let response = ui.selectable_label(
+                                                self.selected_sample == Some(index),
+                                                sample.time,
+                                            );
+                                            if response.clicked() {
+                                                self.selected_sample = Some(index);
                                             }
+                                            ui.label(sample.signal);
+                                            ui.monospace(format!("{} mV", sample.value_mv));
+                                            ui.end_row();
                                         }
-                                    });
+                                    }
+                                });
                             });
                         evidence.sample_table = columns[0].is_rect_visible(table.response.rect);
 
@@ -491,6 +501,32 @@ impl App {
         });
         controls::notification(ui, controls::StatusKind::Info, "Reference fixture", |ui| {
             ui.label("Synthetic data; no measurement or plugin runtime is started.");
+        });
+        ui.heading("Action and focus states");
+        ui.horizontal_wrapped(|ui| {
+            for (kind, label) in [
+                (controls::ButtonKind::Primary, "Primary"),
+                (controls::ButtonKind::Secondary, "Secondary"),
+                (controls::ButtonKind::Destructive, "Destructive"),
+                (controls::ButtonKind::Quiet, "Quiet"),
+            ] {
+                if controls::button(ui, kind, label, true).clicked() {
+                    self.notice = Some(label);
+                }
+            }
+            controls::button(ui, controls::ButtonKind::Primary, "Disabled primary", false);
+        });
+        ui.label("Use Tab to inspect focus; Enter or Space activates the sample only.");
+        ui.horizontal_wrapped(|ui| {
+            for (kind, label) in [
+                (controls::StatusKind::Neutral, "Idle"),
+                (controls::StatusKind::Info, "Loading"),
+                (controls::StatusKind::Success, "Running"),
+                (controls::StatusKind::Warning, "Warning"),
+                (controls::StatusKind::Error, "Error"),
+            ] {
+                controls::status(ui, kind, label);
+            }
         });
         controls::widget_title(ui, "Property Inspector", |ui| {
             controls::button(ui, controls::ButtonKind::Primary, "Apply", true);
