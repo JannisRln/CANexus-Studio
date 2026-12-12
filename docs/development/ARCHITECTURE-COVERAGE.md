@@ -10,7 +10,7 @@
 | REQ-SIG-006/009 (Proposed) | Existing typed drop/keyboard target; explicit Numeric source, validity and age, per-instance precision | `explorer_drop_is_atomic_and_scoped_to_the_destination`, `numeric_precision_is_bounded_and_invalid_values_are_not_numbers` | Proposed; no promotion |
 | REQ-UX-016/017/025/026; ADR-013/014 | Existing independent instance IDs and typed selection/Inspector; no schema or host change | `project_graphics_share_decoder_but_not_bindings_or_view_state`, missing-binding tests; combined #374/#379 native save/detach acceptance open | Partial |
 
-Branch `feat/DEV-025-package-d-v2`. Exact-head workspace/native CI, native screenshots and comparative performance evidence remain outstanding; see [migration register](DEV-025-widget-v2-migration.md). Numeric precision is serialized by the existing per-widget configuration with a legacy default and validation test. Manual Y scale and visibility remain transient. Combined native save/restore acceptance remains open.
+Branch `feat/DEV-025-package-d-v2`. Exact-head workspace/native CI, native screenshots and comparative performance evidence remain outstanding; see [migration register](DEV-025-widget-v2-migration.md). Numeric precision and project Graphics visibility/manual Y scale are serialized by the existing per-widget configuration, with legacy defaults, binding-index/range validation and instance isolation tests. Standalone manual scale/visibility remain transient. Combined native save/restore acceptance remains open.
 
 ## ADR-014 modular project storage gates
 

@@ -454,7 +454,8 @@ impl ProjectGraphics {
             view.resolved.clear();
             view.unresolved.clear();
             view.resolved_bindings.clear();
-            view.display.retain(|binding, _| view.bindings.contains(binding));
+            view.display
+                .retain(|binding, _| view.bindings.contains(binding));
             for binding in &view.bindings {
                 if let Some(meta) = resolve_binding(slots, binding) {
                     if keys.contains(&meta.key) || keys.len() < MAX_SELECTED {
@@ -2335,7 +2336,9 @@ mod tests {
             hidden: true,
             y_range: Some((-5.0, 100.0)),
         };
-        graphics.instances[0].plot.set_display_settings(&key, settings);
+        graphics.instances[0]
+            .plot
+            .set_display_settings(&key, settings);
         graphics.instances[0].update_display();
         assert_eq!(
             graphics.instances[1].plot.display_settings(&key),

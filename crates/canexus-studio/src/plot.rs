@@ -956,12 +956,14 @@ impl PlotState {
                                 self.hidden.insert(entry.key.clone());
                             }
                         }
-                        let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        let (swatch, _) =
+                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
                         ui.painter()
                             .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
                         ui.label(&entry.title);
                         let marker =
-                            crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
+                            crate::design_system::signal_style_for(entry.color, ui.visuals())
+                                .marker;
                         if !marker.label().is_empty() {
                             ui.weak(marker.label());
                         }
@@ -970,7 +972,8 @@ impl PlotState {
                         if let Some((id, time)) = entry.sample {
                             ui.weak(format!("sample {} s", format_value(time)));
                             if ui.small_button("Inspect sample").clicked() {
-                                self.inspection = self.data_generation.map(|generation| (generation, id));
+                                self.inspection =
+                                    self.data_generation.map(|generation| (generation, id));
                             }
                         }
                         if entry.freshness == Freshness::Stale {
@@ -1010,7 +1013,11 @@ impl PlotState {
                                     self.manual_y.insert(entry.key.clone(), (lo, hi));
                                 } else {
                                     self.manual_y.insert(entry.key.clone(), previous);
-                                    ds::status(ui, StatusKind::Error, "Minimum must be below maximum");
+                                    ds::status(
+                                        ui,
+                                        StatusKind::Error,
+                                        "Minimum must be below maximum",
+                                    );
                                 }
                                 ui.weak(&entry.unit);
                             }
