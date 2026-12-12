@@ -1,5 +1,17 @@
 # Architecture coverage and delivery gates
 
+## DEV-025 package D — Graphics, Numeric Display and Signal Explorer
+
+| Requirement | Implementation / existing contract | Test or acceptance evidence | Coverage |
+| --- | --- | --- | --- |
+| REQ-PLOT-001 | `plot.rs`: independent physical scales, manual/auto limits, visibility, shared toolbar; existing pan/zoom/cursors | `manual_and_automatic_y_ranges_reject_invalid_spans`; existing view and cursor tests; native mixed-unit/DPI tests outstanding | Partial, branch tests pending |
+| REQ-PLOT-004/005 | Existing shared live/replay feed and original-sample statistics; invalid-run-aware decimation | `decimated_column_never_connects_across_an_invalid_sample`, `live_and_recorded_replay_have_identical_measurements_and_raw_identity` | Partial, branch tests pending |
+| REQ-SIG-001/002/013 | `signals.rs`: actual DBC catalog and incremental virtual tree; no new module or derived-signal runtime | Existing search, row-cap and decoder tests; multi-module/derived-signal acceptance remains open | Partial |
+| REQ-SIG-006/009 (Proposed) | Existing typed drop/keyboard target; explicit Numeric source, validity and age, per-instance precision | `explorer_drop_is_atomic_and_scoped_to_the_destination`, `numeric_precision_is_bounded_and_invalid_values_are_not_numbers` | Proposed; no promotion |
+| REQ-UX-016/017/025/026; ADR-013/014 | Existing independent instance IDs and typed selection/Inspector; no schema or host change | `project_graphics_share_decoder_but_not_bindings_or_view_state`, missing-binding tests; combined #374/#379 native save/detach acceptance open | Partial |
+
+Branch `feat/DEV-025-package-d-v2`. Exact-head workspace/native CI, native screenshots and comparative performance evidence remain outstanding; see [migration register](DEV-025-widget-v2-migration.md). New local display settings are transient; portable configuration extension is not claimed.
+
 ## ADR-014 modular project storage gates
 
 | Requirement | Implementation owner | Evidence required | Status |
