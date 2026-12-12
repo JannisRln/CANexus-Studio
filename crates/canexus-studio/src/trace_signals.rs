@@ -11,7 +11,7 @@
 //! only for the first frame, so it starts from the message's signal count and
 //! is replaced by the real active-signal count once the row was drawn.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use eframe::egui;
 
@@ -22,7 +22,7 @@ use canexus_core::{
         import::DbcMessage,
         signal::{DbcDecodeError, DbcRawValue, DbcSignalRaw},
     },
-    event::{ChannelId, Observed},
+    event::{ChannelId, Observed, RawEventId},
     SourceId,
 };
 
@@ -34,15 +34,17 @@ pub(crate) const MAX_EXPANDED: usize = 64;
 pub(crate) const MAX_CHILD_LINES: usize = 64;
 /// Most signals listed by the Inspector for one frame.
 pub(crate) const MAX_INSPECTOR_SIGNALS: usize = 512;
-/// Height in points of a frame row and of a child line.
-pub(crate) const LINE_HEIGHT: f32 = 22.0;
+/// Content height shared by every frame, bus event and decoded signal line.
+pub(crate) fn line_height(ui: &egui::Ui) -> f32 {
+    canexus_studio::design_system::components::table_row_content_height(ui)
+}
 
 /// Give every virtual line its own height budget. A centered horizontal
 /// scope otherwise inherits the entire remaining viewport and stretches
 /// the row, violating ScrollArea::show_rows' fixed-height contract.
 pub(crate) fn row_builder(ui: &egui::Ui, id: egui::Id) -> egui::UiBuilder {
     let mut rect = ui.available_rect_before_wrap();
-    rect.max.y = rect.min.y + LINE_HEIGHT;
+    rect.max.y = rect.min.y + line_height(ui);
     egui::UiBuilder::new()
         .scope_id(id)
         .max_rect(rect)
@@ -257,6 +259,29 @@ pub(crate) fn child_lines(signals: &FrameSignals) -> Vec<String> {
 pub(crate) struct Expansion {
     order: VecDeque<FrameKey>,
     counts: HashMap<FrameKey, usize>,
+    focused_signal: Option<SignalFocus>,
+}
+
+/// Exact observation and typed DBC target selected by an inline signal click.
+#[derive(Debug)]
+struct SignalFocus {
+    observation: RawEventId,
+    revision: u64,
+    target: crate::trace_filter_groups::Target,
+}
+
+impl SignalFocus {
+    fn new(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Self> {
+        Some(Self {
+            observation: event.id,
+            revision: source_revision(event, slots),
+            target: signal_target(event, slots, name)?,
+        })
+    }
+
+    fn resolves(&self, event: &Observed<CanFrame>, slots: &[DbcSlot]) -> bool {
+        self.observation == event.id && self.revision == source_revision(event, slots)
+    }
 }
 
 impl Expansion {
@@ -293,11 +318,42 @@ impl Expansion {
     pub(crate) fn clear(&mut self) {
         self.order.clear();
         self.counts.clear();
+        self.clear_signal_focus();
     }
 
-    /// Expanded row keys for bounded layout scans.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &FrameKey> {
-        self.order.iter()
+    /// Explicit frame selection leaves the signal-specific detail view.
+    pub(crate) fn clear_signal_focus(&mut self) {
+        self.focused_signal = None;
+    }
+
+    /// Reports the selected signal only for its exact observation and DBC revision.
+    pub(crate) fn show_signal_focus(
+        &self,
+        ui: &mut egui::Ui,
+        event: &Observed<CanFrame>,
+        slots: &[DbcSlot],
+    ) {
+        use canexus_studio::design_system::components::{self, StatusKind};
+
+        if let Some(focus) = &self.focused_signal {
+            if focus.resolves(event, slots) {
+                if let Some(name) = focus
+                    .target
+                    .dbc
+                    .as_ref()
+                    .and_then(|dbc| dbc.signal.as_deref())
+                {
+                    components::status(ui, StatusKind::Info, &format!("Selected signal: {name}"))
+                        .on_hover_text(focus.target.label());
+                }
+            } else {
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Selected signal is no longer available for this observation",
+                );
+            }
+        }
     }
 
     /// Child lines reserved for `key`: the measured count or `estimate`.
@@ -402,6 +458,24 @@ pub(crate) enum Line {
     Child { item: usize, index: usize },
 }
 
+impl Line {
+    /// Merged item owning this visible display line.
+    pub(crate) fn owner(self) -> usize {
+        match self {
+            Self::Item(item) | Self::Child { item, .. } => item,
+        }
+    }
+}
+
+/// Consumes the contiguous prefix belonging to one merged item. The caller
+/// walks the ordered visible slice once, without per-frame allocations.
+pub(crate) fn take_item_lines<'a>(remaining: &mut &'a [Line], item: usize) -> &'a [Line] {
+    let count = remaining.partition_point(|line| line.owner() == item);
+    let (current, rest) = (*remaining).split_at(count);
+    *remaining = rest;
+    current
+}
+
 impl LineLayout {
     /// The lines inside `visible`, in order, for a list of `items` merged
     /// items. Only these lines (and so only the frames owning a child line
@@ -446,11 +520,10 @@ pub(crate) fn build_layout(
     if !expansion.active() {
         return LineLayout::default();
     }
-    let keys: HashSet<FrameKey> = expansion.keys().copied().collect();
-    let mut blocks = Vec::with_capacity(keys.len());
+    let mut blocks = Vec::with_capacity(expansion.counts.len());
     for (index, row) in rows.iter().enumerate() {
         let key = (row.event.id.source, row.first_sequence);
-        if !keys.contains(&key) {
+        if !expansion.is_expanded(&key) {
             continue;
         }
         let estimate = estimated_child_lines(slots, row.event.channel, row.event.value.id());
@@ -475,7 +548,8 @@ pub(crate) fn disclosure(
     } else {
         egui::Sense::hover()
     };
-    let (_, response) = ui.allocate_exact_size(egui::vec2(DISCLOSURE_WIDTH, LINE_HEIGHT), sense);
+    let height = line_height(ui);
+    let (_, response) = ui.allocate_exact_size(egui::vec2(DISCLOSURE_WIDTH, height), sense);
     if !expandable {
         return false;
     }
@@ -489,27 +563,33 @@ pub(crate) fn disclosure(
     response.clicked()
 }
 
-/// Draws the visible child lines of the frame at merged item `item`. The frame
-/// is decoded only when at least one of its child lines is visible. Returns
-/// whether the reserved line count changed, so the caller repaints.
+/// Result of rendering the visible decoded children of one frame.
+#[derive(Default)]
+pub(crate) struct ChildResponse {
+    pub(crate) layout_changed: bool,
+    pub(crate) signal_selected: bool,
+}
+
+/// Draws the visible child lines belonging to one merged item. The frame
+/// is decoded only when at least one of its child lines is visible.
 pub(crate) fn draw_children(
     ui: &mut egui::Ui,
     lines: &[Line],
-    item: usize,
     event: &Observed<CanFrame>,
     key: FrameKey,
     slots: &[DbcSlot],
     expansion: &mut Expansion,
-) -> bool {
-    let visible: Vec<usize> = lines
+) -> ChildResponse {
+    let mut result = ChildResponse::default();
+    let mut visible = lines
         .iter()
         .filter_map(|line| match *line {
-            Line::Child { item: owner, index } if owner == item => Some(index),
-            _ => None,
+            Line::Child { index, .. } => Some(index),
+            Line::Item(_) => None,
         })
-        .collect();
-    if visible.is_empty() {
-        return false;
+        .peekable();
+    if visible.peek().is_none() {
+        return result;
     }
     let decoded = decode_frame(slots, event, MAX_CHILD_LINES + 1);
     let text = child_lines(&decoded);
@@ -528,7 +608,8 @@ pub(crate) fn draw_children(
         .unwrap_or_default();
     let revision = source_revision(event, slots);
     let target = |index: usize| signal_target(event, slots, entries.get(index)?.name.as_str());
-    let changed = expansion.record_count(&key, text.len());
+    result.layout_changed = expansion.record_count(&key, text.len());
+    let height = line_height(ui);
     for index in visible {
         let id = ui.make_persistent_id(("signal-child", key, index));
         let builder = row_builder(ui, id);
@@ -539,7 +620,7 @@ pub(crate) fn draw_children(
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let response = ui
                     .add_sized(
-                        [width, LINE_HEIGHT],
+                        [width, height],
                         egui::Button::selectable(
                             selection.revision == revision && selection.contains(index),
                             egui::RichText::new(line).monospace(),
@@ -553,9 +634,15 @@ pub(crate) fn draw_children(
                     selection.reset_if_changed(revision);
                     selection.respond(ui, &response, index, target);
                 }
+                if response.clicked() {
+                    if let Some(focus) = SignalFocus::new(event, slots, &entries[index].name) {
+                        expansion.focused_signal = Some(focus);
+                        result.signal_selected = true;
+                    }
+                }
             } else {
                 ui.add_sized(
-                    [width, LINE_HEIGHT],
+                    [width, height],
                     egui::Label::new(egui::RichText::new(line).monospace()).truncate(),
                 );
             }
@@ -563,7 +650,7 @@ pub(crate) fn draw_children(
     }
     ui.ctx()
         .data_mut(|data| data.insert_temp(selection_id, selection));
-    changed
+    result
 }
 
 fn source_revision(event: &Observed<CanFrame>, slots: &[DbcSlot]) -> u64 {

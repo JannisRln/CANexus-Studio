@@ -19,6 +19,7 @@ use canexus_core::{
     can::bus_event::{CanBusEvent, CanBusState},
     event::{EventDirection, Observed},
 };
+use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
 
 use crate::{
@@ -296,10 +297,7 @@ pub(crate) fn toolbar(
     comparison: bool,
 ) {
     let fixed = mode == TraceMode::Fixed;
-    let response = ui.add_enabled(
-        !fixed,
-        egui::Button::selectable(view.show && !fixed, "Bus events"),
-    );
+    let response = components::toggle_button(ui, view.show && !fixed, "Bus events", !fixed);
     let response = if fixed {
         response.on_disabled_hover_text(
             "Bus events (error frames, controller state changes) are only shown in \
@@ -329,11 +327,8 @@ pub(crate) fn toolbar(
 /// Displays bus-event loss independently of the toolbar's button geometry.
 pub(crate) fn loss_status(ui: &mut egui::Ui, lost: u64) {
     if lost > 0 {
-        ui.label(
-            egui::RichText::new(format!("Bus events lost: {lost}"))
-                .color(ui.visuals().warn_fg_color),
-        )
-        .on_hover_text(
+        components::status(ui, StatusKind::Warning, &format!("Bus events lost: {lost}"))
+            .on_hover_text(
             "Bus events dropped because a bounded queue or the per-session event ring was full \
              (for example during an error storm). Frames are not affected.",
         );
@@ -350,12 +345,12 @@ fn channel_text(event: &Observed<CanBusEvent>) -> String {
 
 fn color(ui: &egui::Ui, event: &CanBusEvent) -> egui::Color32 {
     match event {
-        event if event.is_error() => ui.visuals().error_fg_color,
+        event if event.is_error() => StatusKind::Error.foreground(ui.visuals()),
         CanBusEvent::StateChange {
             state: CanBusState::ErrorActive,
             ..
         } => ui.visuals().text_color(),
-        _ => ui.visuals().warn_fg_color,
+        _ => StatusKind::Warning.foreground(ui.visuals()),
     }
 }
 
@@ -370,6 +365,7 @@ pub(crate) fn draw_row(
     view: &ViewContext<'_>,
 ) -> bool {
     let tint = color(ui, &event.value);
+    let height = crate::trace_signals::line_height(ui);
     let text = |value: String| egui::RichText::new(value).italics().color(tint);
     let description = event.value.describe();
     let mut clicked = false;
@@ -377,14 +373,14 @@ pub(crate) fn draw_row(
     for &(column, _, width) in columns {
         let response = match column {
             Column::Sequence => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Button::selectable(selected, text("Bus".into()))
                     .truncate()
                     .corner_radius(0)
                     .frame_when_inactive(false),
             ),
             Column::Time => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(
                     text(match view.time_mode {
                         // Delta is defined between frame rows only.
@@ -397,13 +393,13 @@ pub(crate) fn draw_row(
                 .sense(egui::Sense::CLICK),
             ),
             Column::Channel => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(text(channel_text(event)))
                     .truncate()
                     .sense(egui::Sense::CLICK),
             ),
             Column::Dir => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(text(direction_name(event.direction).to_owned()))
                     .truncate()
                     .sense(egui::Sense::CLICK),
@@ -411,14 +407,14 @@ pub(crate) fn draw_row(
             Column::Data => {
                 described = true;
                 ui.add_sized(
-                    [width, crate::trace_signals::LINE_HEIGHT],
+                    [width, height],
                     egui::Label::new(text(description.clone()))
                         .truncate()
                         .sense(egui::Sense::CLICK),
                 )
             }
             _ => ui.add_sized(
-                [width, crate::trace_signals::LINE_HEIGHT],
+                [width, height],
                 egui::Label::new(text("—".into()))
                     .truncate()
                     .sense(egui::Sense::CLICK),
