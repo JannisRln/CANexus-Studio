@@ -336,13 +336,8 @@ impl SequencePanel {
                 if start.clicked() {
                     action = Some(SeqAction::Start);
                 }
-                let stop = components::button(
-                    ui,
-                    ButtonKind::Destructive,
-                    "Stop",
-                    link.is_some(),
-                )
-                .on_hover_text("Cancel this sequence now");
+                let stop = components::button(ui, ButtonKind::Destructive, "Stop", link.is_some())
+                    .on_hover_text("Cancel this sequence now");
                 let stop = stop.accessible_name(format!("Stop sequence {name}"));
                 if stop.clicked() {
                     action = Some(SeqAction::Stop);

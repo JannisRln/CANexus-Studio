@@ -1,8 +1,7 @@
 //! Standalone renderer regression target, independent of the workspace shell.
 
 use canexus_studio::design_system;
-#[path = "../src/interactive_generator_ui.rs"]
-pub mod interactive_generator_ui;
+use canexus_studio::interactive_generator_ui;
 
 use eframe::egui;
 use interactive_generator_ui::{Channel, Draft, GeneratorUi, Message, Status, View};

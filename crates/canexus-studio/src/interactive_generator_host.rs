@@ -9,8 +9,8 @@ use canexus_core::{
     event::ChannelId,
     session::Generation,
     transmit::interactive::{
-        GeneratorId, GroupId, InteractiveError, InteractiveOutcome, InteractiveSnapshot,
-        MessageId, MessageKey, MessageStatus, MAX_INTERACTIVE_MESSAGES,
+        GeneratorId, GroupId, InteractiveError, InteractiveOutcome, InteractiveSnapshot, MessageId,
+        MessageKey, MessageStatus, MAX_INTERACTIVE_MESSAGES,
     },
 };
 use canexus_project::{
@@ -51,7 +51,12 @@ impl MeasurementIdentities {
     /// preserves its namespace and its previously allocated IDs.
     pub fn register(&mut self, widget: &str, config: &GeneratorConfig) -> Result<(), String> {
         config.validate()?;
-        if widget.trim().is_empty() || widget.len() > 128 {
+        if widget.is_empty()
+            || widget.len() > 96
+            || !widget
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
             return Err("invalid widget identity".into());
         }
         let existing = self.widgets.get(widget);

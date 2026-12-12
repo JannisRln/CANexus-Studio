@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use canexus_core::can::{payload_len_from_dlc, CanFormat, CanId};
-use canexus_studio::design_system::{
+use crate::design_system::{
     self,
     components::{self, ButtonKind, ChromeKind, StatusKind},
     Spacing,
@@ -1030,7 +1030,9 @@ impl GeneratorUi {
                     );
                 });
                 cell(ui, "payload", PAYLOAD, |ui| {
-                    edit_text(ui, &mut draft.payload, 256, true);
+                    ui.add_enabled_ui(draft.dbc.is_none(), |ui| {
+                        edit_text(ui, &mut draft.payload, 256, true);
+                    });
                 });
                 cell(ui, "cycle", CYCLE, |ui| {
                     ui.add_enabled(
