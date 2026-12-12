@@ -57,3 +57,7 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 - Native egui/Craft floating lifecycle and per-backend interaction evidence (DEV-022), and third-party panel compatibility proof (DEV-026).
 - Hardware adapter and additional recording formats for later milestones.
 - Export format order (`10-transmission-trigger-replay.md`).
+
+## Integration execution note (2026-12-12)
+
+No new owner decision or requirement status change. Apply AGENTS.md and DEV-DEC-029 without exceptions: merge status is not acceptance, pending exact-revision CI is not a pass, and the existing shared TX service/project store remain authoritative. The confirmed single SendPanel route after #384 is an outstanding DEV-012/025 integration gap, not authorization for a competing renderer, scheduler or store. Serialize shared host edits with #387; retain historical failure evidence and review/qualification gates. See the release integration checkpoint in STATUS.md.
