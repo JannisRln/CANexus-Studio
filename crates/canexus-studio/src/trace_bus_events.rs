@@ -328,7 +328,7 @@ pub(crate) fn toolbar(
 pub(crate) fn loss_status(ui: &mut egui::Ui, lost: u64) {
     if lost > 0 {
         components::status(ui, StatusKind::Warning, &format!("Bus events lost: {lost}"))
-        .on_hover_text(
+            .on_hover_text(
             "Bus events dropped because a bounded queue or the per-session event ring was full \
              (for example during an error storm). Frames are not affected.",
         );
