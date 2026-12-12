@@ -1,0 +1,78 @@
+"""Deterministic evidence validation tests; no timing threshold in smoke."""
+import unittest
+from scripts.run_dev009_diagnostics import LOSS, assess, parse_metrics
+
+
+def fixture():
+    metrics = {key: "0" for key in LOSS}
+    metrics.update({key: "5000" for key in (
+        "requested_events", "events_offered", "events_accepted", "session_accepted_events",
+        "events_delivered", "trace_history_admitted", "latency_samples", "publication_latency_samples",
+    )})
+    metrics.update(
+        measurement="paced_capture_session_trace_history", build_profile="optimized",
+        sources="4", target_events_per_second="5000", duration_ms="1000",
+        receiver_queue_batches="256", checksum_matches="true",
+        accepted_checksum="0x1", delivered_checksum="0x1", sequence_gaps_match_known_loss="true",
+        trace_history_retained="100", trace_history_evicted="4900",
+        shared_batch_budget_peak_bytes="100", shared_batch_budget_bytes="200",
+        publication_latency_boundary="submit_entry_to_session_batch_fanout_complete",
+        publication_latency_p99_upper_bound_us="2000", submission_elapsed_seconds="1.0",
+    )
+    metrics.update({f"source_{source}_receiver_peak_pending_batches": "10" for source in range(1, 5)})
+    return metrics
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_complete_report(self):
+        self.assertEqual(assess(fixture(), 5000, 1000, 256, True), [])
+
+    def test_duplicate_and_malformed_output(self):
+        for output in ("a=1\na=2", "not a metric"):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                parse_metrics(output)
+        self.assertEqual(parse_metrics("a=1\nb=two"), {"a": "1", "b": "two"})
+
+    def test_known_loss_and_missing_metric_fail(self):
+        data = fixture()
+        data["receiver_overflow_events"] = "1"
+        self.assertIn("receiver_overflow_events", assess(data, 5000, 1000, 256, False))
+        del data["publication_latency_samples"]
+        self.assertTrue(any("Missing or invalid evidence" in item for item in assess(data, 5000, 1000, 256, False)))
+
+    def test_budget_and_history_accounting(self):
+        data = fixture()
+        data["shared_batch_budget_peak_bytes"] = "201"
+        data["trace_history_evicted"] = "4899"
+        data["source_1_receiver_peak_pending_batches"] = "257"
+        errors = assess(data, 5000, 1000, 256, False)
+        self.assertIn("batch ceiling", errors)
+        self.assertIn("history accounting", errors)
+        self.assertIn("source_1_receiver_peak_pending_batches", errors)
+
+    def test_smoke_does_not_gate_timing(self):
+        data = fixture()
+        data["submission_elapsed_seconds"] = "1.1"
+        data["publication_latency_p99_upper_bound_us"] = "6000"
+        self.assertEqual(assess(data, 5000, 1000, 256, False), [])
+        errors = assess(data, 5000, 1000, 256, True)
+        self.assertIn("actual offered rate below requested rate", errors)
+        self.assertIn("publication p99 diagnostic target", errors)
+
+    def test_overflow_is_not_upper_bound(self):
+        data = fixture()
+        del data["publication_latency_p99_upper_bound_us"]
+        data["publication_latency_p99_at_least_us"] = "10000"
+        self.assertEqual(assess(data, 5000, 1000, 256, False), [])
+        self.assertTrue(assess(data, 5000, 1000, 256, True))
+
+    def test_nonfinite_and_negative_metrics(self):
+        data = fixture()
+        data["submission_elapsed_seconds"] = "nan"
+        self.assertIn("valid submission elapsed", assess(data, 5000, 1000, 256, False))
+        data["receiver_overflow_events"] = "-1"
+        self.assertTrue(any("Negative metric" in item for item in assess(data, 5000, 1000, 256, False)))
+
+
+if __name__ == "__main__":
+    unittest.main()
