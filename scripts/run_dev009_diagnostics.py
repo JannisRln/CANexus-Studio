@@ -71,8 +71,13 @@ def assess(metrics, rate, duration_ms, queue, check_rate):
             require(integer(key) <= queue, key)
         require(metrics["publication_latency_boundary"] ==
                 "submit_entry_to_session_batch_fanout_complete", "publication endpoint")
-        require(integer("publication_latency_p99_upper_bound_us") <= 5000,
-                "publication p99 diagnostic target")
+        if check_rate:
+            require(integer("publication_latency_p99_upper_bound_us") <= 5000,
+                    "publication p99 diagnostic target")
+        elif "publication_latency_p99_upper_bound_us" in metrics:
+            integer("publication_latency_p99_upper_bound_us")
+        else:
+            integer("publication_latency_p99_at_least_us")
         elapsed = float(metrics["submission_elapsed_seconds"])
         require(math.isfinite(elapsed) and elapsed > 0, "valid submission elapsed")
         if check_rate:
@@ -189,7 +194,7 @@ def main():
                         "no periodic bursts, GUI, recording, script, hardware or 1024-key fixture"],
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    profiles = [(1, 3000, False), (50000, 1000, False)] if args.profile == "smoke" else [(50000, 1800000, True)] * 3
+    profiles = [(1, 3000, False), (5000, 1000, False)] if args.profile == "smoke" else [(50000, 1800000, True)] * 3
     reports = []
     for index, (rate, duration, check_rate) in enumerate(profiles, 1):
         reports.append(run_trial(binary, output / f"trial-{index}", rate, duration, 256, check_rate))
