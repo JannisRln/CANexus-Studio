@@ -25,6 +25,7 @@ use eframe::egui;
 
 use crate::{
     capture::{Snapshot, ROW_LIMIT},
+    toolbar_icons::{toolbar_icon, ToolbarIcon},
     trace_controls::Column,
     trace_export::{
         ExportError, ExportFilter, ExportFormat, ExportInput, ExportJob, ExportNotes,
@@ -34,7 +35,6 @@ use crate::{
     trace_projection::{TraceMode, TraceRow},
     trace_query::HistorySource,
     trace_search::{SearchMode, SearchState, MAX_QUERY_CHARS},
-    toolbar_icons::{toolbar_icon, ToolbarIcon},
     Panel,
 };
 
@@ -602,8 +602,15 @@ impl TraceTools {
             {
                 previous = true;
             }
-            if toolbar_icon(ui, ToolbarIcon::Newer, "Next match", "Next match (F3)", None, true)
-                .clicked()
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::Newer,
+                "Next match",
+                "Next match (F3)",
+                None,
+                true,
+            )
+            .clicked()
             {
                 next = true;
             }
