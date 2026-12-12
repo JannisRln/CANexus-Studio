@@ -260,3 +260,11 @@ Current evidence: catalog completeness and 31 PNG/HTML path existence checked ag
 
 - [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) is an isolated Bus Statistics interaction preparation (head `5d86c168ea6a452526047783e1b0596e9ff4e41e`): keep loss, retention, unknown-value legend, errors and counters in the main content; move explanatory methodology into existing native disclosure. A headless regression test checks initial collapse. Shared V2 visual conversion and native qualification remain open. No Rust checks completed at the time of this note.
 - [#373](https://github.com/JannisRln/CANexus-Studio/pull/373) now owns the typed Explorer-to-Graphics/Numeric drop increment in signals.rs and trace_filter_ui.rs. [#374](https://github.com/JannisRln/CANexus-Studio/pull/374) now owns the core unified portable save increment. Coordination comments posted in both PRs and [#371](https://github.com/JannisRln/CANexus-Studio/pull/371#issuecomment-7610550185) for shared component consumer requirements. These messages do not imply approval by the owners. No independent shell or UX qualification agent session is accessible here.
+
+
+## Package F implementation checkpoint (2026-12-12)
+
+- Branch `feat/DEV-025-xcp-v2`, source checkpoint `dc308ff601131fcc9cadee7ad547d45077a0f4ad`. Shared native scope, tabs, labelled route/search fields, bounded ELF draft tables, explicit unverified ECU readiness and virtual latest-128 matching packet rows with source/channel/raw clock quality. Existing route, packing, legacy config and independent runtime fixtures retained; headless render test extended to both densities.
+- Reference patterns: C/G for XCP. No dedicated protocol Stitch screen. Native reference comparison not performed.
+- Local checkout fails DNS, Cargo/GUI unavailable. Rustfmt, Clippy, build, tests and native CI have not yet been verified for this branch. No requirement or task promoted.
+- Remaining: Active session integration, verified capability/identity and DAQ state, actual measurement samples, signal handoff/Inspector and native screenshots/platform/DPI/keyboard/performance acceptance. No new A2L/ELF/DAQ/transport/calibration capabilities.
