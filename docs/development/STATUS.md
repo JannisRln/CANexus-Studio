@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-010 — Native hardware fault fence (2026-12-12)
+
+- In Progress; owner/session: hardware integration; branch `fix/DEV-010-worker-fault-fence`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Scope: `canexus-hardware` worker/channel lifetime and deterministic tests; separate owner hardware acceptance procedure. Keep application-service, project mapping and generator contracts with DEV-017 (#398), DEV-029 (#400) and DEV-012; DEV-009 (#399) remains a dependency. No competing Linux implementation; #168 is closed without merge. Local checkout DNS and Cargo unavailable; physical hardware unavailable. All new CI and owner acceptance evidence pending. No requirement or task promotion.
+
 
 ## DEV-025 — Shared page chrome visual polish (2026-12-12)
 
