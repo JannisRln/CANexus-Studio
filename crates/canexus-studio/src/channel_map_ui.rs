@@ -17,8 +17,8 @@ use std::{
 };
 
 use canexus_project::{
-    ChannelState, DeviceSelector, LoadedProject, LocalChannelMap, MapError, ProjectKey,
-    ResolvedChannel,
+    ChannelDefinition, ChannelState, DeviceSelector, LoadedProject, LocalChannelMap, MapError,
+    ProjectKey, ResolvedChannel,
 };
 use eframe::egui;
 
@@ -28,7 +28,9 @@ use crate::{
         components::{self, ButtonKind, StatusKind},
         Radius, Spacing, TypographyRole,
     },
-    hardware_source::{project_channels, ChannelRequest, ChannelRow},
+    hardware_source::{
+        project_channels, resolve_vector_mapping, vector_channel_timing, ChannelRequest, ChannelRow,
+    },
 };
 
 /// Backends offered in the combo box (identifiers accepted by `channel_map`).
@@ -170,6 +172,18 @@ fn vector_plan_evidence(
         Ok(plan) => VectorPlanEvidence::Validated(plan),
         Err(error) => VectorPlanEvidence::Invalid(error),
     }
+}
+
+/// Checks an individual saved endpoint even if a different channel blocks the full plan.
+fn vector_mapping_evidence<'a>(
+    name: &str,
+    definition: &ChannelDefinition,
+    selector: &DeviceSelector,
+    devices: &'a [ChannelRow],
+) -> Result<&'a ChannelRow, String> {
+    let endpoint = resolve_vector_mapping(name, selector, devices)?;
+    vector_channel_timing(name, definition, endpoint)?;
+    Ok(endpoint)
 }
 
 /// User-facing text for a store error. Failed loads and saves never modify the
@@ -544,6 +558,7 @@ impl ChannelMapUi {
         let busy = self.is_busy();
         self.mapping_summary(ui, project, devices);
         let editable = self.loaded && !busy;
+        let resolved = editable && self.error.is_none();
         let mut save = None;
         let mut remove = None;
         for row in &self.rows {
@@ -563,14 +578,34 @@ impl ChannelMapUi {
                 });
                 ui.label(&row.detail);
                 if row.declared {
-                    let requires_fd =
-                        project
-                            .definition
-                            .channels
-                            .get(&row.name)
-                            .is_some_and(|definition| {
-                                definition.kind == canexus_project::ChannelKind::CanFd
-                            });
+                    let definition = project.definition.channels.get(&row.name);
+                    let requires_fd = definition.is_some_and(|definition| {
+                        definition.kind == canexus_project::ChannelKind::CanFd
+                    });
+                    match (resolved, definition, topology_selector(Some(row))) {
+                        (true, Some(definition), Some(selector)) if selector.backend() == "vector" => {
+                            match vector_mapping_evidence(&row.name, definition, selector, devices) {
+                                Ok(endpoint) => {
+                                    components::status(
+                                        ui,
+                                        StatusKind::Info,
+                                        &format!("Matches last discovery: {}", endpoint.label()),
+                                    );
+                                }
+                                Err(error) => {
+                                    components::status(ui, StatusKind::Warning, &error);
+                                }
+                            }
+                        }
+                        (true, Some(_), Some(_)) => {
+                            components::status(
+                                ui,
+                                StatusKind::Neutral,
+                                "Backend capability not evaluated by Vector discovery",
+                            );
+                        }
+                        _ => {}
+                    }
                     ui.add_enabled_ui(editable, |ui| {
                         ui.add_enabled_ui(!devices.is_empty(), |ui| {
                             vector_picker(ui, &row.name, draft, devices, requires_fd);
@@ -1121,6 +1156,25 @@ data_bitrate = 2000000
                 VectorPlanEvidence::Invalid(_)
             ));
         }
+        let drive = &project.definition.channels["Drive"];
+        let power = &project.definition.channels["Power"];
+        let incompatible = [row(0, 0), row(1, 0)];
+        assert!(vector_mapping_evidence(
+            "Drive",
+            drive,
+            mappings[0].selector.as_ref().unwrap(),
+            &incompatible,
+        )
+        .is_ok());
+        let error = vector_mapping_evidence(
+            "Power",
+            power,
+            mappings[1].selector.as_ref().unwrap(),
+            &incompatible,
+        )
+        .unwrap_err();
+        assert!(error.contains("not CAN FD capable"));
+
         let mut missing = mappings.clone();
         missing[1].label = StateLabel::Unmapped;
         missing[1].selector = None;
