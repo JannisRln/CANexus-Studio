@@ -228,7 +228,7 @@ fn showcase_profile<'a>(
     let mut density = Density::Compact;
     for arg in args {
         match arg {
-            "--smoke" => {}
+            "--smoke" | "--demo-workspace" => {}
             "--theme=system" => theme = egui::ThemePreference::System,
             "--theme=light" => theme = egui::ThemePreference::Light,
             "--theme=dark" => theme = egui::ThemePreference::Dark,
@@ -444,15 +444,35 @@ impl App {
                     ("Bright surface", t.surface_bright, t.on_surface),
                     ("Variant", t.surface_variant, t.on_surface_variant),
                     ("Primary", t.primary, t.on_primary),
-                    ("Primary container", t.primary_container, t.on_primary_container),
+                    (
+                        "Primary container",
+                        t.primary_container,
+                        t.on_primary_container,
+                    ),
                     ("Secondary", t.secondary, t.on_secondary),
-                    ("Secondary container", t.secondary_container, t.on_secondary_container),
+                    (
+                        "Secondary container",
+                        t.secondary_container,
+                        t.on_secondary_container,
+                    ),
                     ("Tertiary", t.tertiary, t.on_tertiary),
-                    ("Tertiary container", t.tertiary_container, t.on_tertiary_container),
+                    (
+                        "Tertiary container",
+                        t.tertiary_container,
+                        t.on_tertiary_container,
+                    ),
                     ("Success", t.success, t.on_success),
-                    ("Success container", t.success_container, t.on_success_container),
+                    (
+                        "Success container",
+                        t.success_container,
+                        t.on_success_container,
+                    ),
                     ("Warning", t.warning, t.on_warning),
-                    ("Warning container", t.warning_container, t.on_warning_container),
+                    (
+                        "Warning container",
+                        t.warning_container,
+                        t.on_warning_container,
+                    ),
                     ("Error", t.error, t.on_error),
                     ("Error container", t.error_container, t.on_error_container),
                     ("Inverse", t.inverse_surface, t.inverse_on_surface),
@@ -467,7 +487,10 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(t.outline, "Outline");
                 ui.colored_label(t.outline_variant, "Divider");
-                ui.colored_label(design_system::control_outline_for(ui.visuals()), "Control edge");
+                ui.colored_label(
+                    design_system::control_outline_for(ui.visuals()),
+                    "Control edge",
+                );
                 ui.colored_label(t.primary, "Focus");
             });
         });
@@ -476,7 +499,10 @@ impl App {
             let comfortable = Density::Comfortable.metrics();
             let active = design_system::current_density(ui.ctx());
             ui.label(format!("Active profile: {active:?}"));
-            ui.label(format!("Effective scale: {:.2} px/pt", ui.ctx().pixels_per_point()));
+            ui.label(format!(
+                "Effective scale: {:.2} px/pt",
+                ui.ctx().pixels_per_point()
+            ));
             controls::table(ui, "density-metrics", true, |ui| {
                 controls::table_header(ui, "Logical points");
                 controls::table_header(ui, "Compact");
@@ -486,9 +512,21 @@ impl App {
                     ("Table row", compact.table_row, comfortable.table_row),
                     ("Control", compact.control, comfortable.control),
                     ("Icon", compact.icon, comfortable.icon),
-                    ("Widget title", compact.widget_title, comfortable.widget_title),
-                    ("Global toolbar", compact.global_toolbar, comfortable.global_toolbar),
-                    ("Widget toolbar", compact.widget_toolbar, comfortable.widget_toolbar),
+                    (
+                        "Widget title",
+                        compact.widget_title,
+                        comfortable.widget_title,
+                    ),
+                    (
+                        "Global toolbar",
+                        compact.global_toolbar,
+                        comfortable.global_toolbar,
+                    ),
+                    (
+                        "Widget toolbar",
+                        compact.widget_toolbar,
+                        comfortable.widget_toolbar,
+                    ),
                 ] {
                     ui.label(name);
                     ui.monospace(format!("{c}"));
@@ -889,7 +927,7 @@ mod tests {
     #[test]
     fn showcase_profile_defaults_and_explicit_profiles() {
         assert_eq!(
-            showcase_profile(["--smoke"]),
+            showcase_profile(["--smoke", "--demo-workspace"]),
             Ok((egui::ThemePreference::System, Density::Compact))
         );
         assert_eq!(
