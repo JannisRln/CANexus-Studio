@@ -61,6 +61,11 @@ def assess(metrics, rate, duration_ms, queue, check_rate, workload="legacy"):
         if workload != "legacy":
             require(integer("fixture_seed") == REFERENCE_SEED, "fixture seed")
             require(integer("fixture_key_space") == 1024, "fixture key space")
+            require(integer("fixture_verified_distinct_keys") == min(count, 1024),
+                    "verified distinct keys")
+            classic = integer("fixture_verified_classic_frames")
+            fd = integer("fixture_verified_fd_frames")
+            require(classic + fd == count and abs(classic - fd) <= 1, "verified frame mix")
         if workload == "burst":
             require(integer("burst_period_ms") == 60000, "burst period")
             require(integer("burst_duration_ms") == 1000, "burst duration")
