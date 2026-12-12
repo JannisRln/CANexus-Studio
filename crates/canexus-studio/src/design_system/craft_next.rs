@@ -31,7 +31,7 @@ fn hex(color: egui::Color32) -> String {
     format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
 }
 
-fn pins(t: ThemeTokens) -> Value {
+fn pins(t: ThemeTokens, theme: egui::Theme) -> Value {
     let mut map = Map::new();
     for (name, value) in [
         ("surface.background", t.background),
@@ -52,7 +52,7 @@ fn pins(t: ThemeTokens) -> Value {
         ("text.on_inverse", t.inverse_on_surface),
         ("line.border", t.outline),
         ("line.divider", t.outline_variant),
-        ("line.control_edge", t.outline),
+        ("line.control_edge", super::control_outline(theme)),
         ("line.focus", t.primary),
         ("accent.solid", t.primary),
         ("accent.strong", t.primary_container),
@@ -105,8 +105,8 @@ pub fn theme_definition() -> Arc<ThemeDef> {
                         "info": hex(dark.primary)
                     }
                 },
-                "light": pins(light),
-                "dark": pins(dark)
+                "light": pins(light, egui::Theme::Light),
+                "dark": pins(dark, egui::Theme::Dark)
             });
             let file = craft_theme::format::parse(definition.to_string().as_bytes())
                 .expect("valid generated CANexus Craft theme");
@@ -233,6 +233,23 @@ pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -
 mod tests {
     use super::*;
     use craft_theme::Rgba;
+
+    #[test]
+    fn essential_control_edge_is_pinned_without_changing_decorative_lines() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let t = theme_tokens(theme);
+            let projected = pins(t, theme);
+            assert_eq!(
+                projected["line.control_edge"],
+                Value::String(hex(super::super::control_outline(theme)))
+            );
+            assert_eq!(projected["line.border"], Value::String(hex(t.outline)));
+            assert_eq!(
+                projected["line.divider"],
+                Value::String(hex(t.outline_variant))
+            );
+        }
+    }
 
     #[test]
     fn stitch_tokens_resolve_through_craft_for_both_profiles() {
