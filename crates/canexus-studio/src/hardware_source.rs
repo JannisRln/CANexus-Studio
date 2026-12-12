@@ -1150,7 +1150,9 @@ pub fn build_channels(
 
 /// Builds the complete project capture plan from saved mappings and discovery.
 /// No device is opened or selected by default; all declared channels must resolve.
-fn project_channels(
+/// This pure validation can also be used for configuration-only UI feedback.
+/// A valid plan does not imply that hardware is reserved, open or authorized.
+pub(crate) fn project_channels(
     project: &LoadedProject,
     mappings: &[DisplayRow],
     discovered: &[ChannelRow],
