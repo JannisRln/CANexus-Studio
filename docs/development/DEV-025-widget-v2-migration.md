@@ -2,6 +2,16 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Package D implementation checkpoint (2026-12-12)
+
+Branch `feat/DEV-025-package-d-v2`, based on `72e8e733` (#371 and #373 integrated). Scope: `plot.rs`, `signals.rs`; no decoder, shared palette, selection, project schema or host changes. Coordination notices posted to #374 and #379; both are still draft, with successful inspected head workflows, and neither changed the two renderer files. Native combined-host/save acceptance remains dependent on their integration.
+
+- Graphics: scoped shared V2 toolbar, plot tokens and mono typography, separate physical lane scales or explicitly independent overlay scales, per-binding visibility and finite manual Y limits, Fit Y, real bus/DBC identity, no-data bindings, retained cursor/statistics behavior. Decimation tracks contiguous valid runs so invalid samples cannot be bridged even inside one column; at most eight output points per column including gap markers. Hidden bindings remain subscribed without copying their visible plot samples.
+- Numeric Display: shared scoped chrome and tonal readouts, physical values, source/database and channel, raw values, age, sample inspection, independent runtime precision (auto or 0–9 decimals), explicit invalid/non-finite/stale/no-data state. Existing unresolved binding recovery retained.
+- Explorer: scoped shared controls, search toolbar, density-based virtual row content height, horizontal scrolling, contextual add/remove actions and existing typed selection/drop and keyboard alternative. Existing bounded incremental search and source model remain unchanged.
+
+New tests cover gap preservation, finite Y scale validation, precision bounds, and precision independence alongside existing decoder, replay, binding and instance tests. Manual Y limits, visibility and numeric precision are transient instance settings in this increment, not new portable schema fields. Full native before/after screenshots, all DPI/theme/density combinations, detached pages, combined unified Save Project, screen-reader interaction, cross-module object availability and measured throughput/frame time are not qualified. The existing bounded visible sample snapshots are still copied; no measured performance improvement is claimed. No Rust toolchain or native display available locally; workspace/native CI required. No task or requirement status promoted.
+
 ## Integrated module increment (2026-12-11)
 
 All four scoped PRs merged into main on owner direction following successful checks on the exact refreshed heads. The prior checkpoints below are historical.
