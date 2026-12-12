@@ -8,7 +8,6 @@ use eframe::egui::{self, Color32};
 use serde_json::Value;
 
 pub mod components;
-#[cfg(feature = "craft-next")]
 pub mod craft_next;
 pub mod legacy_host;
 
