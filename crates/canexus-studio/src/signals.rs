@@ -25,7 +25,8 @@ use canexus_core::{
 use canexus_project::RevisionedInput;
 use canexus_studio::design_system::{
     self,
-    components::{self as ds, ButtonKind, StatusKind},
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    Spacing, TypographyRole,
 };
 use eframe::egui;
 
@@ -49,7 +50,6 @@ const MAX_TOKENS: usize = 8;
 const MAX_LISTED_DIAGNOSTICS: usize = 200;
 /// Channels offered in the scope selector.
 const SCOPE_CHANNELS: u32 = 16;
-const ROW_HEIGHT: f32 = 22.0;
 
 /// One flattened tree row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -299,6 +299,7 @@ struct GraphicsInstance {
     resolved: HashSet<SignalKey>,
     unresolved: Vec<SignalBinding>,
     drop_notice: Option<(StatusKind, String)>,
+    numeric_precision: Option<usize>,
 }
 
 impl GraphicsInstance {
@@ -313,6 +314,7 @@ impl GraphicsInstance {
             resolved: HashSet::new(),
             unresolved: Vec::new(),
             drop_notice: None,
+            numeric_precision: None,
         }
     }
 
@@ -943,7 +945,7 @@ impl SignalWorkspace {
                         valid: false,
                     },
                     Some(sample) => {
-                        let text = if sample.valid {
+                        let text = if sample.valid && sample.value.is_finite() {
                             let mut text = format_value(sample.value);
                             if !series.meta.unit.is_empty() {
                                 text.push(' ');
@@ -961,7 +963,7 @@ impl SignalWorkspace {
                             raw: sample.raw.display(),
                             freshness: classify(age_s, STALE_AFTER_S),
                             age_s,
-                            valid: sample.valid,
+                            valid: sample.valid && sample.value.is_finite(),
                         }
                     }
                 };
@@ -976,6 +978,10 @@ impl SignalWorkspace {
 
     /// Draws the Signal Explorer panel.
     pub fn show_explorer(&mut self, ui: &mut egui::Ui) {
+        design_system::native_scope(ui, |ui| self.show_explorer_native(ui));
+    }
+
+    fn show_explorer_native(&mut self, ui: &mut egui::Ui) {
         if let Some(error) = &self.startup_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
@@ -1001,17 +1007,18 @@ impl SignalWorkspace {
         }
         let latest = self.latest_views();
         let selected = latest.selected.len();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Search");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("name, ID (0x123), unit, value label")
-                    .desired_width(240.0),
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            ds::search_field(
+                ui,
+                "signal-search",
+                "Search",
+                &mut self.search,
+                "name, ID (0x123), unit, value label",
             );
-            if !self.search.is_empty() && ui.small_button("Clear").clicked() {
+            if ds::button(ui, ButtonKind::Quiet, "Clear", !self.search.is_empty()).clicked() {
                 self.search.clear();
             }
-            ui.label(format!("{selected}/{MAX_SELECTED} signals plotted"));
+            ui.monospace(format!("{selected}/{MAX_SELECTED} signals bound"));
         });
         if let Some(hub) = &self.hub {
             let c = hub.counters();
@@ -1044,11 +1051,11 @@ impl SignalWorkspace {
             self.rows_key = Some(key.clone());
         }
         if self.library.slots().is_empty() {
-            ui.label("No DBC loaded. Enter a path and press Load DBC, or load the demo DBC.");
+            ds::empty_state(ui, "No DBC loaded.");
             return;
         }
         if self.rows.is_empty() {
-            ui.label("No signal matches the search.");
+            ds::empty_state(ui, "No signal matches the search.");
         }
         let mut actions = Vec::new();
         let slots = self.library.slots();
@@ -1086,9 +1093,11 @@ impl SignalWorkspace {
                 )
             })
         });
-        egui::ScrollArea::vertical()
+        let row_height = ds::table_row_content_height(ui);
+        egui::ScrollArea::both()
             .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+            .show_rows(ui, row_height, rows.len(), |ui, range| {
+                ui.spacing_mut().interact_size.y = row_height;
                 for index in range {
                     ui.horizontal(|ui| {
                         row_ui(
@@ -1124,26 +1133,26 @@ impl SignalWorkspace {
         let mut load_file = false;
         let mut load_demo = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label("DBC file");
-            let edit = ui.add(
+            let edit = ds::text_field(
+                ui,
+                "DBC file",
                 egui::TextEdit::singleline(&mut self.path_text)
                     .hint_text("path/to/file.dbc")
-                    .desired_width(260.0),
+                    .desired_width(200.0),
+                false,
             );
             if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 load_file = true;
             }
             scope_combo(ui, "load-scope", &mut self.load_scope);
             let can_load = self.load_job.is_none() && !self.path_text.trim().is_empty();
-            if ui
-                .add_enabled(can_load, egui::Button::new("Load DBC..."))
+            if ds::button(ui, ButtonKind::Secondary, "Load DBC...", can_load)
                 .on_disabled_hover_text("Enter a file path first")
                 .clicked()
             {
                 load_file = true;
             }
-            if ui
-                .add_enabled(self.load_job.is_none(), egui::Button::new("Load demo DBC"))
+            if ds::button(ui, ButtonKind::Quiet, "Load demo DBC", self.load_job.is_none())
                 .on_hover_text("Fabricated DBC matching the virtual capture frames")
                 .clicked()
             {
@@ -1391,7 +1400,13 @@ impl SignalWorkspace {
             return None;
         };
         let (removed, request) = if numeric {
-            show_numeric(ui, hub, &view.resolved)
+            show_numeric(
+                ui,
+                hub,
+                &view.resolved,
+                self.library.slots(),
+                &mut view.numeric_precision,
+            )
         } else {
             let removed = view.plot.show(ui, hub);
             (removed, view.plot.take_inspection(hub))
@@ -1508,6 +1523,7 @@ struct NumericRow {
     value: String,
     raw: String,
     freshness: Freshness,
+    valid: bool,
     age_s: Option<f64>,
     sample: Option<(RawEventId, f64)>,
 }
@@ -1515,6 +1531,7 @@ struct NumericRow {
 fn numeric_rows(
     state: &crate::signal_store::StoreState,
     keys: &HashSet<SignalKey>,
+    precision: Option<usize>,
 ) -> Vec<NumericRow> {
     let mut rows = Vec::new();
     for meta in state
@@ -1532,8 +1549,8 @@ fn numeric_rows(
             let age_s = state.effective_age(series);
             let sample = series.latest;
             let value = match sample {
-                Some(sample) if sample.valid => {
-                    let mut text = format_value(sample.value);
+                Some(sample) if sample.valid && sample.value.is_finite() => {
+                    let mut text = numeric_value(sample.value, precision);
                     if !meta.unit.is_empty() {
                         text.push(' ');
                         text.push_str(&meta.unit);
@@ -1553,6 +1570,7 @@ fn numeric_rows(
                 value,
                 raw: sample.map_or_else(String::new, |sample| sample.raw.display()),
                 freshness: classify(age_s, STALE_AFTER_S),
+                valid: sample.is_some_and(|sample| sample.valid && sample.value.is_finite()),
                 age_s,
                 sample: sample.map(|sample| (sample.event_id, sample.t)),
             });
@@ -1565,6 +1583,7 @@ fn numeric_rows(
                 value: "no data".into(),
                 raw: String::new(),
                 freshness: Freshness::NoData,
+                valid: false,
                 age_s: None,
                 sample: None,
             });
@@ -1573,56 +1592,116 @@ fn numeric_rows(
     rows
 }
 
+/// Formats finite physical values with an optional bounded decimal precision.
+fn numeric_value(value: f64, precision: Option<usize>) -> String {
+    if !value.is_finite() {
+        return "invalid".to_owned();
+    }
+    precision.map_or_else(
+        || format_value(value),
+        |digits| format!("{value:.digits$}", digits = digits.min(9)),
+    )
+}
+
 fn show_numeric(
     ui: &mut egui::Ui,
     hub: &SignalHub,
     keys: &HashSet<SignalKey>,
+    slots: &[DbcSlot],
+    precision: &mut Option<usize>,
 ) -> (Vec<SignalKey>, Option<(u64, RawEventId)>) {
-    let (generation, rows) =
-        hub.with_state(|state| (state.data_generation(), numeric_rows(state, keys)));
-    let mut removed = Vec::new();
-    let mut inspect = None;
-    ui.label("Latest decoded values · select bindings in Signal Explorer");
-    if rows.is_empty() {
-        ui.label("No resolved signal bindings.");
-    }
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for row in rows {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(&row.name);
-                ui.monospace(&row.value);
-                ui.weak(&row.bus);
-                if !row.raw.is_empty() {
-                    ui.label(format!("Raw: {}", row.raw));
-                }
-                match row.freshness {
-                    Freshness::Fresh => {
-                        ui.weak("fresh");
-                    }
-                    Freshness::Stale => {
-                        ui.colored_label(ui.visuals().warn_fg_color, "stale");
-                    }
-                    Freshness::NoData => {
-                        ui.weak("no data");
-                    }
-                }
-                if let Some(age) = row.age_s {
-                    ui.weak(format!("age {:.3} s", age));
-                }
-                if let Some((id, time)) = row.sample {
-                    ui.weak(format!("sample {:.6} s", time));
-                    if ui.small_button("Inspect sample").clicked() {
-                        inspect = Some((generation, id));
-                    }
-                }
-                if ui.small_button("Remove").clicked() {
-                    removed.push(row.key);
-                }
-            });
-            ui.separator();
+    design_system::native_scope(ui, |ui| {
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            ui.label("Latest decoded values");
+            let mut automatic = precision.is_none();
+            ds::checkbox(ui, &mut automatic, "Auto precision");
+            if automatic {
+                *precision = None;
+            } else {
+                let mut digits = precision.unwrap_or(3);
+                ds::numeric_field(
+                    ui,
+                    "Decimals",
+                    egui::DragValue::new(&mut digits).range(0..=9),
+                );
+                *precision = Some(digits);
+            }
+        });
+        let (generation, rows) = hub
+            .with_state(|state| (state.data_generation(), numeric_rows(state, keys, *precision)));
+        let mut removed = Vec::new();
+        let mut inspect = None;
+        if rows.is_empty() {
+            ds::empty_state(ui, "No resolved signal bindings.");
         }
-    });
-    (removed, inspect)
+        let tokens = design_system::theme_for(ui.visuals());
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for row in rows {
+                let source = slots
+                    .iter()
+                    .find(|slot| slot.entry.id.get() == row.key.dbc);
+                egui::Frame::new()
+                    .fill(tokens.surface_container_lowest)
+                    .stroke(egui::Stroke::new(1.0, tokens.outline_variant))
+                    .corner_radius(design_system::Radius::Xs.corner())
+                    .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width().max(0.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&row.name);
+                            ui.label(
+                                egui::RichText::new(&row.value)
+                                    .font(TypographyRole::MonoMd.font())
+                                    .strong(),
+                            );
+                            if row.sample.is_some() && !row.valid {
+                                ds::status(ui, StatusKind::Error, "Invalid");
+                            }
+                            match row.freshness {
+                                Freshness::Fresh => {
+                                    ds::status(ui, StatusKind::Neutral, "Fresh");
+                                }
+                                Freshness::Stale => {
+                                    ds::status(ui, StatusKind::Warning, "Stale");
+                                }
+                                Freshness::NoData => {
+                                    ds::status(ui, StatusKind::Neutral, "No data");
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(slot) = source {
+                                ui.weak(&slot.entry.label);
+                                ui.weak(slot.scope.label());
+                            } else {
+                                ds::status(ui, StatusKind::Error, "Missing database");
+                            }
+                            if !row.bus.is_empty() {
+                                ui.weak(&row.bus);
+                            }
+                            if let Some(age) = row.age_s {
+                                ui.weak(format!("age {age:.3} s"));
+                            }
+                            if !row.raw.is_empty() {
+                                ui.monospace(format!("Raw: {}", row.raw));
+                            }
+                            if let Some((id, time)) = row.sample {
+                                ui.monospace(format!("sample {time:.6} s"));
+                                if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true).clicked()
+                                {
+                                    inspect = Some((generation, id));
+                                }
+                            }
+                            if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
+                                removed.push(row.key);
+                            }
+                        });
+                    });
+            }
+        });
+        (removed, inspect)
+    })
+    .inner
 }
 
 fn scope_combo(
@@ -1707,9 +1786,12 @@ fn row_ui(
                 return;
             };
             let id = slot.entry.id.get();
-            ui.add_space(12.0);
-            if ui
-                .small_button("[+/-]")
+            ui.add_space(Spacing::GutterLg.points());
+            let expanded = matches!(
+                rows.get(index + 1),
+                Some(Row::Signal(s, m, _)) if *s == slot_index && *m == message_index
+            );
+            if ds::button(ui, ButtonKind::Quiet, if expanded { "−" } else { "+" }, true)
                 .on_hover_text("Expand or collapse")
                 .clicked()
             {
@@ -1759,10 +1841,9 @@ fn row_ui(
                 signal: signal.name.clone(),
             };
             let live = latest.views.get(&key);
-            ui.add_space(36.0);
+            ui.add_space(Spacing::GutterLg.points() * 3.0);
             let mut checked = latest.selected.contains(&key);
-            if ui
-                .checkbox(&mut checked, "")
+            if ds::checkbox(ui, &mut checked, "")
                 .on_hover_text("Decode and plot this signal")
                 .changed()
             {
@@ -1786,6 +1867,16 @@ fn row_ui(
                 ));
             selection.respond(ui, &response, index, |index| {
                 filter_target(rows, index, slots)
+            });
+            ds::context_menu(&response, |ui| {
+                if ds::button(ui, ButtonKind::Secondary, "Add to target", !checked).clicked() {
+                    actions.push(Action::Select(slot_index, message_index, signal_index));
+                    ui.close();
+                }
+                if ds::button(ui, ButtonKind::Quiet, "Remove from target", checked).clicked() {
+                    actions.push(Action::Deselect(key.clone()));
+                    ui.close();
+                }
             });
             ui.weak(type_label(signal));
             if !signal.unit.is_empty() {
@@ -2156,6 +2247,15 @@ mod tests {
         assert_eq!(tokens("  A  b "), ["a", "b"]);
     }
     #[test]
+    fn numeric_precision_is_bounded_and_invalid_values_are_not_numbers() {
+        assert_eq!(numeric_value(12.345, Some(2)), "12.35");
+        assert_eq!(numeric_value(12.0, Some(0)), "12");
+        assert_eq!(numeric_value(1.0, Some(usize::MAX)), "1.000000000");
+        assert_eq!(numeric_value(f64::NAN, Some(2)), "invalid");
+        assert_eq!(numeric_value(f64::INFINITY, None), "invalid");
+    }
+
+    #[test]
     fn project_graphics_share_decoder_but_not_bindings_or_view_state() {
         let mut workspace = SignalWorkspace::new();
         workspace.load_demo_blocking();
@@ -2173,6 +2273,10 @@ mod tests {
             false,
         );
         assert_eq!(workspace.selected_count(), 1);
+        let graphics = workspace.project_graphics.as_mut().unwrap();
+        graphics.instances[1].numeric_precision = Some(2);
+        assert_eq!(graphics.instances[0].numeric_precision, None);
+        assert_eq!(graphics.instances[1].numeric_precision, Some(2));
         assert_eq!(
             workspace.project_graphics_preferences(),
             vec![(a, saved), (b, other)]
@@ -2181,12 +2285,12 @@ mod tests {
         let keys = workspace.project_graphics.as_ref().unwrap().instances[1]
             .resolved
             .clone();
-        let empty = hub.with_state(|state| numeric_rows(state, &keys));
+        let empty = hub.with_state(|state| numeric_rows(state, &keys, None));
         assert_eq!(empty.len(), 1);
         assert_eq!(empty[0].value, "no data");
         workspace.inject_virtual_frames(5);
         let hub = workspace.hub.as_ref().unwrap();
-        let values = hub.with_state(|state| numeric_rows(state, &keys));
+        let values = hub.with_state(|state| numeric_rows(state, &keys, Some(2)));
         assert!(!values.is_empty());
         assert!(values
             .iter()
