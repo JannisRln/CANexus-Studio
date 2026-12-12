@@ -277,7 +277,10 @@ channel, giving 1,024 distinct keys across four channels with exactly half
 Classic CAN (8 bytes) and half CAN FD (64 bytes) per complete cycle. Payloads
 vary deterministically by sequence and source. RX/TX are synthetic event
 metadata only; no physical transmission occurs. Receiver validation uses the
-same declared fixture and checks metadata, ordering and content. Unit tests
+same declared fixture and checks metadata, ordering and content. A fixed
+256-bit bitmap per source counts distinct verified keys without retaining
+per-event state; verified Classic/FD totals must reconcile with delivery.
+Sparse runs report only the observed keys, not all 1,024 possible keys. Unit tests
 check the complete key cycle, mix and deterministic replay. Wall-clock
 latency markers and the existing run-local checksums still vary between runs.
 
