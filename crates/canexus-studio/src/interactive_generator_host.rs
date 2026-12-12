@@ -203,6 +203,7 @@ impl MeasurementIdentities {
 
     /// Reconcile the single worker result slot against the pending command.
     ///
+    /// The exact acknowledgement must be observed before the deadline.
     /// Once uncertain, fail closed for the rest of the measurement. An old
     /// snapshot or a late result cannot clear the uncertainty; the caller must
     /// use central Stop all and dispose of the measurement.
@@ -228,6 +229,10 @@ impl MeasurementIdentities {
             Some(snapshot) if snapshot.closed || snapshot.generation != self.generation => {
                 CommandUncertainty::SessionEnded
             }
+            // The snapshot has no result timestamp. Once the observation
+            // deadline is reached, even an exact serial cannot establish
+            // that the acknowledgement arrived within the allowed interval.
+            Some(_) if now >= pending.deadline => CommandUncertainty::TimedOut,
             Some(snapshot) => {
                 if let Some((reported, outcome)) = &snapshot.last_result {
                     if *reported == serial {
