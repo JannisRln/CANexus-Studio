@@ -43,8 +43,7 @@ impl Action {
 }
 
 fn source_path(source: &str) -> Option<PathBuf> {
-    (source.len() <= MAX_PATH && Path::new(source).is_absolute())
-        .then(|| PathBuf::from(source))
+    (source.len() <= MAX_PATH && Path::new(source).is_absolute()).then(|| PathBuf::from(source))
 }
 
 fn execute(project: &Project, config: &Config, action: Action) -> Result<String, String> {
@@ -52,17 +51,29 @@ fn execute(project: &Project, config: &Config, action: Action) -> Result<String,
     if crate::spill_ui::enclosing_project(&paths.root).is_some() {
         return Err("Package root must be outside ECU projects".into());
     }
-    panel_session::with_quiescent_sessions(|| match action {
-        Action::Install(source) => plugin_package::install(&paths.root, &source)
-            .map(|package| format!("Installed {}. Scan again; no approval granted.", package.manifest().id()))
+    panel_session::with_quiescent_sessions(|| apply_package(&paths.root, action))
+        .map_err(|_| {
+            "Native controllers or workers are still running. No package changed.".to_owned()
+        })?
+}
+
+fn apply_package(root: &Path, action: Action) -> Result<String, String> {
+    match action {
+        Action::Install(source) => plugin_package::install(root, &source)
+            .map(|package| {
+                format!(
+                    "Installed {}. Scan again; no approval granted.",
+                    package.manifest().id()
+                )
+            })
             .map_err(|error| format!("{error:?}")),
         Action::Update { source, id, digest } => {
-            let package = plugin_package::inspect_package(&source)
-                .map_err(|error| format!("{error:?}"))?;
+            let package =
+                plugin_package::inspect_package(&source).map_err(|error| format!("{error:?}"))?;
             if package.manifest().id() != id {
                 return Err("Update source does not match the selected provider".into());
             }
-            plugin_package::update(&paths.root, &source, digest)
+            plugin_package::update(root, &source, digest)
                 .map(|update| {
                     format!(
                         "Updated {id}. Previous directory retained: {:?}. Scan again; no approval inherited.",
@@ -71,13 +82,19 @@ fn execute(project: &Project, config: &Config, action: Action) -> Result<String,
                 })
                 .map_err(|error| format!("{error:?}"))
         }
-        Action::Remove { id, version, digest } => {
-            plugin_package::uninstall_exact(&paths.root, &id, version, digest)
-                .map(|removal| format!("Removed {id}. Retained directory: {:?}. Scan again.", removal.retained_stage))
-                .map_err(|error| format!("{error:?}"))
-        }
-    })
-    .map_err(|_| "Native controllers or workers are still running. No package changed.".to_owned())?
+        Action::Remove {
+            id,
+            version,
+            digest,
+        } => plugin_package::uninstall_exact(root, &id, version, digest)
+            .map(|removal| {
+                format!(
+                    "Removed {id}. Retained directory: {:?}. Scan again.",
+                    removal.retained_stage
+                )
+            })
+            .map_err(|error| format!("{error:?}")),
+    }
 }
 
 #[derive(Default)]
@@ -111,11 +128,12 @@ impl Maintenance {
             if !allowed {
                 ds::empty_state(ui, "Scan packages and stop capture and active plugins before making changes.");
             }
+            let invalid = !self.source.is_empty() && source_path(&self.source).is_none();
             ds::text_field(
                 ui,
                 "Local package source directory",
                 egui::TextEdit::singleline(&mut self.source).char_limit(MAX_PATH),
-                !self.source.is_empty() && source_path(&self.source).is_none(),
+                invalid,
             );
             let source = source_path(&self.source);
             if ds::button(ui, ButtonKind::Secondary, "Install from disk", allowed && source.is_some()).clicked() {
@@ -131,8 +149,12 @@ impl Maintenance {
         }
         if let Some(message) = &self.message {
             match message {
-                Ok(message) => { ds::status(ui, StatusKind::Success, message); }
-                Err(message) => { ds::status(ui, StatusKind::Error, message); }
+                Ok(message) => {
+                    ds::status(ui, StatusKind::Success, message);
+                }
+                Err(message) => {
+                    ds::status(ui, StatusKind::Error, message);
+                }
             }
         }
     }
@@ -148,7 +170,11 @@ impl Maintenance {
         ui.horizontal_wrapped(|ui| {
             if ds::button(ui, ButtonKind::Secondary, "Update from disk", allowed && source.is_some()).clicked() {
                 if let Some(source) = source {
-                    self.request(Action::Update { source, id: manifest.id().to_owned(), digest });
+                    self.request(Action::Update {
+                        source,
+                        id: manifest.id().to_owned(),
+                        digest,
+                    });
                 }
             }
             if ds::button(ui, ButtonKind::Destructive, "Uninstall", allowed).clicked() {
@@ -239,6 +265,113 @@ mod tests {
     fn relative_and_oversize_sources_are_rejected() {
         assert!(source_path("relative/package").is_none());
         assert!(source_path(&"x".repeat(MAX_PATH + 1)).is_none());
+    }
+
+    fn package_fixture(path: &Path, id: &str, version: [u16; 3]) {
+        use canexus_core::{
+            plugin_host::CONTRACT_VERSION,
+            plugin_package::{Target, MANIFEST_FILE},
+        };
+
+        std::fs::create_dir(path).unwrap();
+        let digest = Sha256Digest::of(b"fixture").to_string();
+        let manifest = serde_json::json!({
+            "schema_version": 2,
+            "id": id,
+            "version": version,
+            "host_contract": CONTRACT_VERSION,
+            "kind": "panel",
+            "capabilities": {
+                "discover_capture": false,
+                "read_capture_health": false,
+                "receive_capture": false
+            },
+            "actions": [{
+                "id": "inspect",
+                "title": "Inspect",
+                "max_request_bytes": 4,
+                "max_reply_bytes": 8
+            }],
+            "artifacts": [
+                {"target": "linux-x86_64", "size": 7, "sha256": digest},
+                {"target": "windows-x86_64", "size": 7, "sha256": digest}
+            ]
+        });
+        std::fs::write(
+            path.join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for target in [Target::LinuxX86_64, Target::WindowsX86_64] {
+            std::fs::write(path.join(target.filename()), b"fixture").unwrap();
+        }
+    }
+
+    #[test]
+    fn package_actions_preserve_exact_identity_and_do_not_load_code() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("installed");
+        std::fs::create_dir(&root).unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        let other = temp.path().join("other");
+        let id = "example.maintenance";
+        package_fixture(&first, id, [1, 0, 0]);
+        package_fixture(&second, id, [2, 0, 0]);
+        package_fixture(&other, "example.other", [2, 0, 0]);
+        let installed = root.join(id);
+        apply_package(&root, Action::Install(first)).unwrap();
+        let initial = plugin_package::inspect_package(&installed).unwrap();
+        let digest = initial.manifest_digest();
+        let stale = Sha256Digest::of(b"stale");
+        for (source, digest) in [(other, digest), (second.clone(), stale)] {
+            assert!(apply_package(
+                &root,
+                Action::Update {
+                    source,
+                    id: id.into(),
+                    digest,
+                },
+            )
+            .is_err());
+        }
+        assert_eq!(
+            plugin_package::inspect_package(&installed)
+                .unwrap()
+                .manifest_digest(),
+            digest
+        );
+        apply_package(
+            &root,
+            Action::Update {
+                source: second,
+                id: id.into(),
+                digest,
+            },
+        )
+        .unwrap();
+        let updated = plugin_package::inspect_package(&installed).unwrap();
+        assert_eq!(updated.manifest().version(), [2, 0, 0]);
+        assert!(apply_package(
+            &root,
+            Action::Remove {
+                id: id.into(),
+                version: [1, 0, 0],
+                digest,
+            },
+        )
+        .is_err());
+        assert!(installed.exists());
+        apply_package(
+            &root,
+            Action::Remove {
+                id: id.into(),
+                version: [2, 0, 0],
+                digest: updated.manifest_digest(),
+            },
+        )
+        .unwrap();
+        assert!(!installed.exists());
     }
 
     #[test]
