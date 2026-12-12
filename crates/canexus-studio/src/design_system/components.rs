@@ -8,7 +8,8 @@ use std::{any::Any, sync::Arc};
 use eframe::egui;
 
 use super::{
-    chrome_metrics, control_outline_for, current_density, theme_for, Radius, Spacing, TypographyRole,
+    chrome_metrics, control_outline_for, current_density, theme_for, Radius, Spacing,
+    TypographyRole,
 };
 
 /// Standard action prominence; destructive actions still require host policy.
