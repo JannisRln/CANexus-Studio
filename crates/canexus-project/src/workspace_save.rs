@@ -1321,7 +1321,10 @@ mod project_save_tests {
         );
         fs::write(second.join("network.dbc"), "second DBC").unwrap();
         git(&second, &["add", "network.dbc"]);
-        git(&second, &["commit", "--no-verify", "-qm", "second resource"]);
+        git(
+            &second,
+            &["commit", "--no-verify", "-qm", "second resource"],
+        );
         let (project_a, mut a) = WorkspaceEdit::open_project(&first_path).unwrap();
         let (project_b, mut b) = WorkspaceEdit::open_project(&second_path).unwrap();
         for (project, expected) in [(project_a, "first DBC"), (project_b, "second DBC")] {
@@ -1356,7 +1359,10 @@ mod project_save_tests {
             (&first, &first_path, &draft_a),
             (&second, &second_path, &draft_b),
         ] {
-            git(root, &["add", "canexus.toml", "canexus/pages/analysis.toml"]);
+            git(
+                root,
+                &["add", "canexus.toml", "canexus/pages/analysis.toml"],
+            );
             git(root, &["commit", "--no-verify", "-qm", "save"]);
             let mut reopened = WorkspaceEdit::open(path).unwrap();
             assert!(!reopened.dirty_state(draft).unwrap().is_dirty());
