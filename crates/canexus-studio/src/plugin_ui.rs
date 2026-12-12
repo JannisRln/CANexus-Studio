@@ -6,7 +6,7 @@ use canexus_core::{
     plugin_host::{
         catalog::{Catalog, Provider},
         panel::{Control, Reply, Status, MAX_VIEWS},
-        Capabilities, Kind,
+        Capabilities, Kind, Requirement,
     },
     plugin_package::{
         self,
@@ -178,14 +178,84 @@ impl Row {
     }
 }
 
-fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
+/// Read-only projection of an existing package-catalog entry, not a registry.
+struct InventoryRow {
+    id: String,
+    path: PathBuf,
+    status: String,
+    manifest: Option<plugin_package::Manifest>,
+    digest: Option<Sha256Digest>,
+    approved: Option<bool>,
+    declared: bool,
+}
+
+impl InventoryRow {
+    fn from_entry(
+        entry: &plugin_package::Entry,
+        catalog: &Catalog<'_>,
+        target: Target,
+        trust: &Store,
+        requirements: &PluginRequirements,
+    ) -> Self {
+        let id = entry.id.clone().unwrap_or_else(|| "Unknown package".into());
+        let declared = requirements.get(&id).is_some();
+        let mut row = Self {
+            id,
+            path: entry.path.clone(),
+            status: String::new(),
+            manifest: None,
+            digest: None,
+            approved: None,
+            declared,
+        };
+        match &entry.result {
+            Ok(package) => {
+                let manifest = package.manifest();
+                let requirement = Requirement {
+                    id: manifest.id(),
+                    minimum: manifest.version(),
+                    maximum_exclusive: None,
+                };
+                row.status = match catalog.resolve(requirement, target) {
+                    Ok(Provider::Native(_)) => "Compatible metadata".into(),
+                    Ok(Provider::Builtin(_)) => "Conflicting built-in provider".into(),
+                    Err(error) => format!("{error:?}"),
+                };
+                row.approved = Pin::candidate(package, target)
+                    .ok()
+                    .map(|pin| trust.is_approved(&pin));
+                row.digest = Some(package.manifest_digest());
+                row.manifest = Some(manifest.clone());
+            }
+            Err(problem) => row.status = format!("Invalid package: {problem:?}"),
+        }
+        row
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        self.id.to_ascii_lowercase().contains(query)
+            || self.status.to_ascii_lowercase().contains(query)
+    }
+}
+
+struct ScanResult {
+    rows: Vec<Row>,
+    inventory: Vec<InventoryRow>,
+}
+
+fn scan(project: &Project, config: &Config) -> Result<ScanResult, String> {
     let paths = paths(project, config)?;
     let target = Target::current().ok_or("Unsupported native target")?;
-    let catalog = plugin_package::discover(&[paths.root])
+    let packages = plugin_package::discover(&[paths.root])
         .map_err(|error| format!("{:?}: {:?}", error.path, error.problem))?;
     let trust = Store::load(&paths.trust).map_err(|error| format!("Local trust: {error:?}"))?;
-    let catalog = Catalog::new(&BUILTINS, &catalog);
-    Ok(project
+    let catalog = Catalog::new(&BUILTINS, &packages);
+    let inventory = packages
+        .entries()
+        .iter()
+        .map(|entry| InventoryRow::from_entry(entry, &catalog, target, &trust, &project.requirements))
+        .collect();
+    let rows = project
         .requirements
         .iter()
         .map(|requirement| {
@@ -254,7 +324,8 @@ fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
                 dependency_diagnostics,
             }
         })
-        .collect())
+        .collect();
+    Ok(ScanResult { rows, inventory })
 }
 
 fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel_session::Error> {
@@ -295,7 +366,7 @@ fn prepare(project: Project, config: Config, pin: Pin) -> Result<Prepared, panel
 struct ScanJob {
     generation: u64,
     config: Config,
-    receiver: mpsc::Receiver<Result<Vec<Row>, String>>,
+    receiver: mpsc::Receiver<Result<ScanResult, String>>,
 }
 
 /// Render validated controls from owned host data. No runtime or service
@@ -720,6 +791,7 @@ pub(crate) struct PluginUi {
     generation: u64,
     config: Config,
     rows: Vec<Row>,
+    inventory: Vec<InventoryRow>,
     query: String,
     selected: Option<String>,
     scanned: bool,
@@ -747,6 +819,7 @@ impl PluginUi {
             generation: 0,
             config,
             rows: Vec::new(),
+            inventory: Vec::new(),
             query: String::new(),
             selected: None,
             scanned: false,
@@ -772,6 +845,7 @@ impl PluginUi {
             .expect("project generation exhausted");
         self.project = project.map(Project::from);
         self.rows.clear();
+        self.inventory.clear();
         self.selected = None;
         self.scanned = false;
         self.consent = false;
@@ -817,6 +891,7 @@ impl PluginUi {
                     receiver,
                 });
                 self.rows.clear();
+                self.inventory.clear();
                 self.selected = None;
                 self.scanned = false;
                 self.consent = false;
@@ -840,8 +915,9 @@ impl PluginUi {
                 self.job = None;
                 if current {
                     match result {
-                        Ok(rows) => {
-                            self.rows = rows;
+                        Ok(result) => {
+                            self.rows = result.rows;
+                            self.inventory = result.inventory;
                             self.scanned = true;
                         }
                         Err(error) => self.message = Some(error),
@@ -970,6 +1046,65 @@ impl PluginUi {
         }
     }
 
+    fn render_inventory(&self, ui: &mut egui::Ui, query: &str) {
+        ui.collapsing("Installed external packages", |ui| {
+            ui.label("Source: selected local package root. No online catalog is configured.");
+            if !self.scanned {
+                ds::empty_state(ui, "Scan to inspect the local package inventory.");
+                return;
+            }
+            if self.inventory.is_empty() {
+                ds::empty_state(ui, "No local package entries discovered.");
+            }
+            for entry in self.inventory.iter().filter(|entry| entry.matches(query)) {
+                ui.push_id(&entry.path, |ui| {
+                    let title = entry.manifest.as_ref().map_or_else(
+                        || entry.id.clone(),
+                        |manifest| {
+                            let [a, b, c] = manifest.version();
+                            format!("{} · {a}.{b}.{c}", entry.id)
+                        },
+                    );
+                    ui.collapsing(title, |ui| {
+                        ui.label(entry.path.display().to_string());
+                        ui.label(&entry.status);
+                        ui.label(if entry.declared {
+                            "Declared by the current project"
+                        } else {
+                            "Not declared by the current project"
+                        });
+                        if let Some(manifest) = &entry.manifest {
+                            ui.label(format!(
+                                "Role: {:?} · Host contract: {}",
+                                manifest.kind(),
+                                manifest.host_contract()
+                            ));
+                            ui.label(format!("Capabilities: {:?}", manifest.capabilities()));
+                            for dependency in manifest.dependencies() {
+                                ui.label(format!("Dependency: {:?}", dependency.requirement()));
+                            }
+                        }
+                        if let Some(digest) = entry.digest {
+                            ui.label(format!("Manifest SHA-256: {digest}"));
+                        }
+                        match entry.approved {
+                            Some(true) => {
+                                ds::status(ui, StatusKind::Success, "Exact metadata pin approved");
+                            }
+                            Some(false) => {
+                                ds::status(ui, StatusKind::Warning, "Not approved");
+                            }
+                            None => {
+                                ds::status(ui, StatusKind::Neutral, "Approval not resolved");
+                            }
+                        }
+                    });
+                });
+            }
+            ui.small("Local install, update and removal are available through canexus-cli plugins. Stop affected runtimes before package mutation. Metadata is not a native ABI or integrity proof.");
+        });
+    }
+
     fn render(&mut self, ui: &mut egui::Ui) {
         ui.heading("Built-in protocol plugins");
         ds::table(ui, "builtin-protocols", true, |ui| {
@@ -1024,6 +1159,7 @@ impl PluginUi {
         if before != self.config {
             self.scanned = false;
             self.rows.clear();
+            self.inventory.clear();
             self.selected = None;
             self.consent = false;
         }
@@ -1042,7 +1178,7 @@ impl PluginUi {
                 ui.spinner();
                 ds::status(ui, StatusKind::Info, "Scanning");
             } else if self.scanned {
-                ui.label(format!("{} declarations resolved", self.rows.len()));
+                ui.label(format!("{} declarations · {} local entries", self.rows.len(), self.inventory.len()));
             }
         });
         if let Some(message) = &self.message {
@@ -1057,6 +1193,8 @@ impl PluginUi {
             "Provider ID or metadata status",
         );
         let query = self.query.trim().to_ascii_lowercase();
+        self.render_inventory(ui, &query);
+        ui.heading("Project requirements");
         let mut selected = self.selected.clone();
         ds::table(ui, "project-plugin-list", true, |ui| {
             ds::table_header(ui, "Provider ID");
@@ -1195,6 +1333,78 @@ mod tests {
     }
 
     #[test]
+    fn inventory_reports_invalid_undeclared_package_without_loading() {
+        let base = tempfile::tempdir().unwrap();
+        let checkout = base.path().join("ecu");
+        let root = base.path().join("plugins");
+        let stage = base.path().join("stage");
+        for directory in [&checkout, &root, &stage] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let file = checkout.join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let trust = base.path().join("trust.json");
+        std::fs::write(&trust, Store::default().encode().unwrap()).unwrap();
+        let bad = root.join("example.invalid");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join(plugin_package::MANIFEST_FILE), b"invalid json").unwrap();
+        let project = Project::from(&canexus_project::load(&file).unwrap());
+        let config = Config {
+            root: root.display().to_string(),
+            trust: trust.display().to_string(),
+            stage: stage.display().to_string(),
+        };
+        let result = scan(&project, &config).unwrap();
+        assert!(result.rows.is_empty());
+        assert_eq!(result.inventory.len(), 1);
+        let entry = &result.inventory[0];
+        assert!(!entry.declared);
+        assert!(entry.manifest.is_none());
+        assert_eq!(entry.approved, None);
+        assert!(entry.status.contains("Invalid package"));
+    }
+
+    #[test]
+    fn passive_manager_and_missing_widget_render_do_not_activate_providers() {
+        use canexus_studio::design_system::{self, Density};
+
+        let ctx = egui::Context::default();
+        design_system::configure_theme(&ctx);
+        let mut manager = PluginUi::new();
+        manager.project = Some(Project {
+            file: PathBuf::from("canexus.toml"),
+            requirements: PluginRequirements::default(),
+            invalid: false,
+        });
+        let binding = NativeWidget {
+            plugin: "example.missing".into(),
+            panel: "panel".into(),
+            state_version: 1,
+        };
+        for theme in [
+            egui::ThemePreference::System,
+            egui::ThemePreference::Light,
+            egui::ThemePreference::Dark,
+        ] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                design_system::configure_density(&ctx, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    ctx.set_pixels_per_point(scale);
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        manager.render(ui);
+                        manager.render_docked(ui, "missing-widget", &binding);
+                    });
+                    output.textures_delta.clear();
+                    assert!(manager.job.is_none());
+                    assert!(manager.active.is_empty());
+                    assert!(!manager.consent);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owner_storage_is_checkout_independent_and_not_project_controlled() {
         let base = tempfile::tempdir().unwrap();
         let checkout = base.path().join("ecu");
@@ -1218,7 +1428,7 @@ mod tests {
             stage: stage.display().to_string(),
         };
         let resolved = paths(&project, &config).unwrap();
-        let rows = scan(&project, &config).unwrap();
+        let rows = scan(&project, &config).unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert!(!rows[0].activatable);
         assert!(rows[0].status.contains("Missing"));
@@ -1682,6 +1892,7 @@ mod tests {
         manager.set_project(None);
         wait(&mut manager, &ctx);
         assert!(manager.rows.is_empty() && manager.active.is_empty());
+        assert!(manager.inventory.is_empty());
         assert!(manager.widget_types().is_empty());
         assert!(!manager.scanned);
         assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
