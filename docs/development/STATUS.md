@@ -3,6 +3,7 @@
 ## DEV-022 — Native recovery and evidence continuation (2026-12-12)
 
 - In Progress; owner/session: DEV-022 native recovery qualification; branch `test/DEV-022-native-recovery-evidence`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Own X11 monitor-recovery acceptance, associated evidence and bounded monitor selection in `native_monitors.rs` (no overlap in #396/#398/#399/#400 changed-file lists), not shared `main.rs`, Craft dependency graph (#396), widget chrome or project storage (#400). Mandatory renderer #379 and unified Save Project #374 are integrated. Local checkout fails DNS; Rust and product binary unavailable. No native acceptance claimed.
+- Implemented comparable-monitor selection and invalid geometry rejection in `native_monitors.rs`; X11 missing-display fixture now verifies explicit saved geometry/identity in a fresh process at 100% and 150%; recovery screenshot metadata and CI artifact upload added. Local byte-identical screenshot metadata unit tests: 6 passed; local Xvfb synthetic window opened but ImageMagick X11 capture unavailable. Rustfmt, Clippy, build, Rust tests and new native product gates pending. Prior Windows UIA failure logs 49016247864/49022821197 both failed the Sequence header traversal, Linux passed; current baseline already includes a traversal timing mitigation, not verified here. See [monitor topology and physical owner procedures](DEV-022-monitor-topology.md#native-recovery-continuation--2026-12-12). DEV-022 remains In Progress; no requirement promoted.
 
 
 
