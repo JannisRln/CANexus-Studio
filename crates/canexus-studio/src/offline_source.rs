@@ -601,6 +601,7 @@ pub struct OpenJob {
     cancel: CancelToken,
     progress: Arc<Progress>,
     result: Arc<Mutex<Option<Result<OpenedRecording, OpenError>>>>,
+    identity: Arc<Mutex<Option<crate::trace_bookmarks::RecordingKey>>>,
     /// Set by the worker after it has stored its outcome (see [`wait_finished`](Self::wait_finished)).
     finished: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -616,6 +617,8 @@ impl OpenJob {
         let cancel = CancelToken::new();
         let progress = Arc::new(Progress::default());
         let result = Arc::new(Mutex::new(None));
+        let identity = Arc::new(Mutex::new(None));
+        let worker_identity = Arc::clone(&identity);
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let (worker_cancel, worker_progress, slot, done) = (
             cancel.clone(),
@@ -626,8 +629,18 @@ impl OpenJob {
         thread::Builder::new()
             .name("recording-index".into())
             .spawn(move || {
+                // Imported logs and directory sets retain session-local bookmarks.
+                // Keep path metadata and canonicalization off the GUI thread.
+                let key = if import::format_of(&path).is_none() && path.is_file() {
+                    crate::trace_bookmarks::RecordingKey::of(&path).ok()
+                } else {
+                    None
+                };
                 let outcome =
                     open_recording_in(&path, &temp_parent, &worker_cancel, &worker_progress);
+                if outcome.is_ok() {
+                    *lock(&worker_identity) = key;
+                }
                 *lock(&slot) = Some(outcome);
                 let (flag, signal) = &*done;
                 *lock(flag) = true;
@@ -637,8 +650,14 @@ impl OpenJob {
             cancel,
             progress,
             result,
+            identity,
             finished,
         })
+    }
+
+    /// Bookmark identity published before a successful open result.
+    pub(crate) fn identity(&self) -> Option<crate::trace_bookmarks::RecordingKey> {
+        lock(&self.identity).clone()
     }
 
     /// Requests cancellation; the result then becomes `OpenError::Cancelled`.
@@ -1546,7 +1565,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let set = record(dir.path(), 30, 2048);
         for path in [set.clone(), first_segment(&set)] {
-            let job = OpenJob::start(path).unwrap();
+            let job = OpenJob::start(path.clone()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             let opened = loop {
                 if let Some(result) = job.take_result() {
@@ -1555,6 +1574,8 @@ mod tests {
                 assert!(Instant::now() < deadline, "index job timed out");
                 thread::sleep(Duration::from_millis(5));
             };
+            // Single native files have a bookmark identity; sets remain session-local.
+            assert_eq!(job.identity().is_some(), path != set);
             // The UI drops the job (which cancels its token) before replaying.
             drop(job);
             let expected = opened.frames as usize;
