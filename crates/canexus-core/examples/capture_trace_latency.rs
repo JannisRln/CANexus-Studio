@@ -215,6 +215,9 @@ struct ReaderSummary {
     payload_mismatches: u64,
     metadata_mismatches: u64,
     clock_anomalies: u64,
+    reference_keys: [u64; 4],
+    reference_classic: u64,
+    reference_fd: u64,
     histogram: LatencyHistogram,
     history: TraceHistory<CanFrame>,
 }
@@ -482,6 +485,9 @@ fn receive_source(
         payload_mismatches: 0,
         metadata_mismatches: 0,
         clock_anomalies: 0,
+        reference_keys: [0; 4],
+        reference_classic: 0,
+        reference_fd: 0,
         histogram: LatencyHistogram::default(),
         history,
     };
@@ -519,6 +525,15 @@ fn record_event(
     summary.metadata_mismatches += u64::from(metadata_mismatch);
     if payload_mismatch || metadata_mismatch {
         summary.validation_mismatches += 1;
+    } else if workload != Workload::Legacy {
+        // Count only frames whose key and payload were verified against the fixture.
+        let slot = reference_slot(summary.source, event.id.sequence) as usize;
+        summary.reference_keys[slot / 64] |= 1_u64 << (slot % 64);
+        if event.value.data_len() == 64 {
+            summary.reference_fd += 1;
+        } else {
+            summary.reference_classic += 1;
+        }
     }
     summary.checksum = summary.checksum.wrapping_add(event_checksum(event));
     if trace_elapsed_ns < event.timestamp.ticks {
@@ -634,10 +649,7 @@ fn make_event_for_workload(
     if workload == Workload::Legacy {
         return make_event(source, channel, sequence, elapsed_ns);
     }
-    let slot = (sequence
-        .wrapping_mul(73)
-        .wrapping_add(REFERENCE_SEED ^ source.get()))
-        % REFERENCE_KEYS_PER_SOURCE;
+    let slot = reference_slot(source, sequence);
     let is_fd = slot.is_multiple_of(2);
     let id = (slot / 4) as u16;
     let (can_id, flags, dlc, len) = if is_fd {
@@ -683,6 +695,13 @@ fn make_event_for_workload(
         value: CanFrame::new(can_id, flags, dlc, &payload[..len])
             .expect("valid synthetic reference frame"),
     }
+}
+
+fn reference_slot(source: SourceId, sequence: u64) -> u64 {
+    sequence
+        .wrapping_mul(73)
+        .wrapping_add(REFERENCE_SEED ^ source.get())
+        % REFERENCE_KEYS_PER_SOURCE
 }
 
 fn event_checksum(event: &Observed<CanFrame>) -> u64 {
@@ -906,6 +925,9 @@ fn report(
     let mut history_retained = 0_u64;
     let mut history_evicted = 0_u64;
     let mut history_pages = 0_u64;
+    let mut reference_keys = 0_u64;
+    let mut reference_classic = 0_u64;
+    let mut reference_fd = 0_u64;
     let mut histogram = LatencyHistogram::default();
     for summary in summaries {
         delivered += summary.delivered;
@@ -925,6 +947,13 @@ fn report(
         };
         sequence_order_errors += summary.sequence.order_errors;
         clock_anomalies += summary.clock_anomalies;
+        reference_keys += summary
+            .reference_keys
+            .iter()
+            .map(|word| u64::from(word.count_ones()))
+            .sum::<u64>();
+        reference_classic += summary.reference_classic;
+        reference_fd += summary.reference_fd;
         history_admitted += summary.history.stats().admitted_events;
         history_retained += summary.history.stats().retained_events as u64;
         history_evicted += summary.history.stats().evicted_events;
@@ -1022,6 +1051,9 @@ fn report(
             "fixture_key_space={}",
             REFERENCE_KEYS_PER_SOURCE * SOURCE_COUNT as u64
         );
+        println!("fixture_verified_distinct_keys={reference_keys}");
+        println!("fixture_verified_classic_frames={reference_classic}");
+        println!("fixture_verified_fd_frames={reference_fd}");
     }
     if config.workload == Workload::Burst {
         println!("burst_period_ms={BURST_PERIOD_MS}");
@@ -1167,6 +1199,10 @@ fn report(
         || session_rejected != producer_rejections
         || delivered > accepted
         || history_admitted != delivered
+        || (config.workload != Workload::Legacy
+            && (reference_keys != requested.min(REFERENCE_KEYS_PER_SOURCE * SOURCE_COUNT as u64)
+                || reference_classic + reference_fd != delivered
+                || reference_classic.abs_diff(reference_fd) > 1))
         || known_missing_events != 0
         || missing_sequence_events != Some(known_missing_events)
         || sequence_order_errors != 0
