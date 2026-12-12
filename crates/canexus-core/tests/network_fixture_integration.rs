@@ -523,6 +523,43 @@ fn ethernet_capture_is_read_only_and_disabled_provider_never_gets_a_grant() {
         ErrorKind::Unavailable
     );
     let session = start(&mut service, client, project, ProviderId::VirtualCan);
+    let Some(StartedProvider::Can(capture)) = service.capture(session) else {
+        panic!("expected CAN with Ethernet disabled");
+    };
+    let receiver = capture.subscribe(CAN, 1).unwrap();
+    let input = capture.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut virtual_can = VirtualCanAdapter::new(
+        CAN,
+        CAN_CLOCK,
+        TimestampResolution::new(1, 1).unwrap(),
+        &script,
+    )
+    .unwrap();
+    virtual_can.start().unwrap();
+    let mut history = TraceHistory::new(
+        CAN,
+        HistoryLimits::new(4 * size_of::<Observed<CanFrame>>(), 4, 1).unwrap(),
+    );
+    for _ in &script {
+        assert!(input
+            .poll_virtual(session.generation(), &mut virtual_can, 25)
+            .unwrap());
+        history
+            .append(receiver.recv_timeout(WAIT).unwrap().batch)
+            .unwrap();
+    }
+    let mut cursor = None;
+    for expected in &script {
+        let page = history
+            .page_with(PageRequest { cursor, limit: 1 }, |_| true)
+            .unwrap();
+        assert_eq!(page.rows[0].value, expected.frame);
+        assert_eq!(page.rows[0].timestamp.ticks, expected.at_tick);
+        cursor = page.next;
+    }
+    assert!(cursor.is_none());
+    virtual_can.stop().unwrap();
     stop(&mut service, client, session);
 }
 
@@ -965,7 +1002,10 @@ fn mixed_capture_persists_fixture_bytes_and_correlates_only_calibrated_epochs() 
         panic!("expected restarted capture");
     };
     assert_eq!(
-        eth_mapping.map(restarted.generation().clock_epoch(ETH_CLOCK), eth_stamps[1]),
+        eth_mapping.map(
+            restarted.generation().clock_epoch(ETH_CLOCK),
+            eth_stamps[1]
+        ),
         Err(CorrelationError::SourceMismatch)
     );
     stop(&mut service, client, restarted);
