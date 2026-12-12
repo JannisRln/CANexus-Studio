@@ -18,7 +18,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use canexus_core::{
@@ -35,7 +35,7 @@ use canexus_core::{
             rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
             PcapNgClock, PcapNgInterface,
         },
-        RecordingFailure, RecordingPhase, RecordingStatus,
+        QueueOccupancy, RecordingFailure, RecordingPhase, RecordingStatus,
     },
     session::{CaptureBatch, Generation},
     time::{correlation::ClockCalibration, ClockDomainId, TimestampResolution},
@@ -350,7 +350,7 @@ impl RecordingTap {
     fn sample(&self) -> Option<(RecordingStatus, Counters)> {
         lock(&self.recorder)
             .as_ref()
-            .map(|recorder| (recorder.writer.status(), Counters::sample(&recorder.writer)))
+            .map(|recorder| Counters::sample_with_status(&recorder.writer))
     }
 }
 
@@ -432,10 +432,10 @@ impl Writer {
         }
     }
 
-    fn status(&self) -> RecordingStatus {
+    fn status_with_queue(&self) -> (RecordingStatus, QueueOccupancy) {
         match self {
-            Self::Pcapng(writer) => writer.status(),
-            Self::Mdf4(writer) => writer.status(),
+            Self::Pcapng(writer) => writer.status_with_queue(),
+            Self::Mdf4(writer) => writer.status_with_queue(),
         }
     }
 
@@ -509,12 +509,22 @@ pub struct Counters {
     pub segments: u64,
     /// Events known to be lost before or at the recorder queue.
     pub lost: u64,
+    /// Known upstream loss reported to this recorder, not global acquisition loss.
+    pub upstream_lost: u64,
+    /// Observations rejected by the recorder's admission failure.
+    pub rejected: u64,
     /// Accepted observations not acknowledged by a completed batch write.
     pub pending: u64,
+    /// Actual pending-batch occupancy, not the unacknowledged event count.
+    pub queue: QueueOccupancy,
 }
 
 impl Counters {
     fn sample(recorder: &Writer) -> Self {
+        Self::sample_with_status(recorder).1
+    }
+
+    fn sample_with_status(recorder: &Writer) -> (RecordingStatus, Self) {
         let (frames, filtered, sealed_bytes, active_bytes, sealed_segments) = match recorder {
             Writer::Pcapng(writer) => {
                 let s = writer.segment_status();
@@ -537,17 +547,23 @@ impl Counters {
                 )
             }
         };
-        let status = recorder.status();
-        Self {
-            frames,
-            filtered,
-            bytes: sealed_bytes.saturating_add(active_bytes),
-            segments: sealed_segments.saturating_add(u64::from(active_bytes != 0)),
-            lost: status
-                .rejected_events
-                .saturating_add(status.upstream_lost_events),
-            pending: status.accepted_events.saturating_sub(status.written_events),
-        }
+        let (status, queue) = recorder.status_with_queue();
+        (
+            status,
+            Self {
+                frames,
+                filtered,
+                bytes: sealed_bytes.saturating_add(active_bytes),
+                segments: sealed_segments.saturating_add(u64::from(active_bytes != 0)),
+                lost: status
+                    .rejected_events
+                    .saturating_add(status.upstream_lost_events),
+                upstream_lost: status.upstream_lost_events,
+                rejected: status.rejected_events,
+                pending: status.unacknowledged_events(),
+                queue,
+            },
+        )
     }
 }
 
@@ -558,6 +574,12 @@ pub struct RecordingView {
     pub phase: RecordingPhaseView,
     /// Counters of the current or last run.
     pub counters: Counters,
+    /// False when no authoritative recorder sample exists.
+    pub counters_known: bool,
+    /// Monotonic time accepting live batches, excluding startup and finalization.
+    pub active_time: Option<Duration>,
+    /// Recent encoded-data rate; not a physical disk throughput measurement.
+    pub encoded_bytes_per_second: Option<u64>,
     /// Output directory of the current or last run.
     pub directory: Option<PathBuf>,
     /// Explicit failure text.
@@ -586,7 +608,7 @@ enum State {
     },
     Done {
         directory: Option<PathBuf>,
-        counters: Counters,
+        counters: Option<Counters>,
         error: Option<String>,
     },
 }
@@ -617,6 +639,50 @@ fn status_error(status: RecordingStatus) -> Option<String> {
     }
 }
 
+/// GUI-side telemetry sampled from the existing recorder status poll.
+#[derive(Default)]
+struct RunTelemetry {
+    active_since: Option<Instant>,
+    stopped_time: Option<Duration>,
+    rate_baseline: Option<(Instant, u64)>,
+    rate: Option<u64>,
+}
+
+impl RunTelemetry {
+    fn start(&mut self, now: Instant) {
+        self.active_since = Some(now);
+    }
+
+    fn active_time(&self, now: Instant) -> Option<Duration> {
+        self.active_since
+            .map(|start| now.saturating_duration_since(start))
+            .or(self.stopped_time)
+    }
+
+    fn stop(&mut self, now: Instant) {
+        self.stopped_time = self.active_time(now);
+        self.active_since = None;
+        self.rate_baseline = None;
+        self.rate = None;
+    }
+
+    fn sample(&mut self, now: Instant, bytes: u64) {
+        let Some((previous, previous_bytes)) = self.rate_baseline else {
+            self.rate_baseline = Some((now, bytes));
+            return;
+        };
+        let elapsed = now.saturating_duration_since(previous);
+        if elapsed < Duration::from_millis(500) {
+            return;
+        }
+        self.rate = bytes.checked_sub(previous_bytes).map(|delta| {
+            let per_second = u128::from(delta) * 1_000_000_000 / elapsed.as_nanos();
+            u64::try_from(per_second).unwrap_or(u64::MAX)
+        });
+        self.rate_baseline = Some((now, bytes));
+    }
+}
+
 /// Owns recording start/stop and the output-directory text field.
 pub struct RecordingController {
     tap: Arc<RecordingTap>,
@@ -629,6 +695,7 @@ pub struct RecordingController {
     pub(crate) extended_id: bool,
     pub(crate) pretrigger_notice: Option<String>,
     state: State,
+    telemetry: RunTelemetry,
     runs: u32,
     /// A stop arrived while the recorder was still starting: applied as soon
     /// as it is up.
@@ -662,12 +729,8 @@ pub(crate) fn parse_recording_id(text: &str, extended: bool) -> Result<Option<Ca
         .ok_or_else(|| "Recording ID exceeds the selected CAN ID width".to_owned())
 }
 
-/// Checks the output before creating any directories. Resolves existing path
-/// aliases so changing the recording destination during capture cannot bypass
-/// the independent temporary Trace history policy.
-fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), String> {
-    use crate::spill_ui::{enclosing_project, resolve_existing_prefix};
-
+/// Validates the output path's lexical constraints without filesystem access.
+pub(crate) fn validate_output_path_syntax(base: &Path) -> Result<(), String> {
     if !base.is_absolute()
         || base
             .components()
@@ -675,6 +738,16 @@ fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), St
     {
         return Err("Choose an absolute output directory without parent traversal".into());
     }
+    Ok(())
+}
+
+/// Checks the output before creating any directories. Resolves existing path
+/// aliases so changing the recording destination during capture cannot bypass
+/// the independent temporary Trace history policy.
+fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), String> {
+    use crate::spill_ui::{enclosing_project, resolve_existing_prefix};
+
+    validate_output_path_syntax(base)?;
     let resolved = resolve_existing_prefix(base);
     if enclosing_project(base).is_some() || enclosing_project(&resolved).is_some() {
         return Err("Recording output directory must be outside ECU projects".into());
@@ -686,6 +759,51 @@ fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// Immutable inputs to a non-mutating destination check.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DestinationRequest {
+    path: PathBuf,
+    spill: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DestinationStatus {
+    Exists,
+    NeedsCreation,
+}
+
+impl DestinationRequest {
+    /// Checks directory topology and policy without creating or writing files.
+    /// Must run off the UI thread; a later start still revalidates the path.
+    pub(crate) fn check(&self) -> Result<DestinationStatus, String> {
+        validate_output_directory(&self.path, self.spill.as_deref())?;
+        for (depth, candidate) in self.path.ancestors().take(64).enumerate() {
+            match fs::metadata(candidate) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(format!("Not a directory: {}", candidate.display()));
+                }
+                Ok(_) => {
+                    return Ok(if depth == 0 {
+                        DestinationStatus::Exists
+                    } else {
+                        DestinationStatus::NeedsCreation
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // A dangling symlink is not a directory that can be created.
+                    if fs::symlink_metadata(candidate).is_ok() {
+                        return Err(format!("Unresolvable destination: {}", candidate.display()));
+                    }
+                }
+                Err(error) => {
+                    return Err(format!("Cannot inspect {}: {error}", candidate.display()));
+                }
+            }
+        }
+        Err("No accessible existing parent directory found".into())
+    }
 }
 
 impl RecordingController {
@@ -708,8 +826,17 @@ impl RecordingController {
             extended_id: false,
             pretrigger_notice: None,
             state: State::Idle,
+            telemetry: RunTelemetry::default(),
             runs: 0,
             stop_when_started: false,
+        }
+    }
+
+    /// Captures the current destination and disk-history policy for a worker.
+    pub(crate) fn destination_request(&self) -> DestinationRequest {
+        DestinationRequest {
+            path: PathBuf::from(self.directory_text.trim()),
+            spill: lock(&self.tap.spill_directory).clone(),
         }
     }
 
@@ -797,9 +924,10 @@ impl RecordingController {
             return;
         }
         self.pretrigger_notice = None;
+        self.telemetry = RunTelemetry::default();
         let failed = |message: String| State::Done {
             directory: None,
-            counters: Counters::default(),
+            counters: None,
             error: Some(message),
         };
         let base = self.directory_text.trim().to_owned();
@@ -966,10 +1094,12 @@ impl RecordingController {
             return;
         };
         let directory = directory.clone();
-        let Some(mut recorder) = self.tap.take() else {
+        let recorder = self.tap.take();
+        self.telemetry.stop(Instant::now());
+        let Some(mut recorder) = recorder else {
             self.state = State::Done {
                 directory: Some(directory),
-                counters: Counters::default(),
+                counters: None,
                 error: Some("recorder is no longer attached".into()),
             };
             return;
@@ -1007,7 +1137,7 @@ impl RecordingController {
             },
             Err(error) => State::Done {
                 directory: Some(directory),
-                counters: last,
+                counters: Some(last),
                 error: Some(format!("Cannot finalize recording: {error}")),
             },
         };
@@ -1028,13 +1158,14 @@ impl RecordingController {
                             self.stop_when_started = false;
                             self.state = State::Done {
                                 directory: Some(directory),
-                                counters: Counters::default(),
+                                counters: None,
                                 error: Some(
                                     "Capture ended or changed while starting recording".into(),
                                 ),
                             };
                             return;
                         }
+                        self.telemetry.start(Instant::now());
                         self.state = State::Recording { directory };
                         if std::mem::take(&mut self.stop_when_started) {
                             self.stop();
@@ -1045,7 +1176,7 @@ impl RecordingController {
                         self.stop_when_started = false;
                         self.state = State::Done {
                             directory: None,
-                            counters: Counters::default(),
+                            counters: None,
                             error: Some(message),
                         };
                     }
@@ -1054,9 +1185,14 @@ impl RecordingController {
             }
             State::Recording { directory } => {
                 let Some((status, counters)) = self.tap.sample() else {
+                    self.telemetry.rate_baseline = None;
+                    self.telemetry.rate = None;
                     return;
                 };
+                let now = Instant::now();
+                self.telemetry.sample(now, counters.bytes);
                 if let Some(error) = status_error(status) {
+                    self.telemetry.stop(now);
                     let directory = directory.clone();
                     // The recorder is fenced; release it off the UI and capture threads.
                     if let Some(recorder) = self.tap.take() {
@@ -1066,7 +1202,7 @@ impl RecordingController {
                     }
                     self.state = State::Done {
                         directory: Some(directory),
-                        counters,
+                        counters: Some(counters),
                         error: Some(error),
                     };
                 }
@@ -1078,7 +1214,7 @@ impl RecordingController {
                 if let Some(done) = finished {
                     self.state = State::Done {
                         directory: Some(directory.clone()),
-                        counters: done.counters,
+                        counters: Some(done.counters),
                         error: done.error,
                     };
                 }
@@ -1094,12 +1230,18 @@ impl RecordingController {
             State::Idle => RecordingView {
                 phase: RecordingPhaseView::Idle,
                 counters: Counters::default(),
+                counters_known: false,
+                active_time: None,
+                encoded_bytes_per_second: None,
                 directory: None,
                 error: None,
             },
             State::Starting { directory, .. } => RecordingView {
                 phase: RecordingPhaseView::Starting,
                 counters: Counters::default(),
+                counters_known: false,
+                active_time: None,
+                encoded_bytes_per_second: None,
                 directory: Some(directory.clone()),
                 error: None,
             },
@@ -1108,6 +1250,9 @@ impl RecordingController {
                 RecordingView {
                     phase: RecordingPhaseView::Recording,
                     counters: sampled.map(|(_, counters)| counters).unwrap_or_default(),
+                    counters_known: sampled.is_some(),
+                    active_time: self.telemetry.active_time(Instant::now()),
+                    encoded_bytes_per_second: self.telemetry.rate,
                     directory: Some(directory.clone()),
                     error: sampled.and_then(|(status, _)| status_error(status)),
                 }
@@ -1117,6 +1262,9 @@ impl RecordingController {
             } => RecordingView {
                 phase: RecordingPhaseView::Finalizing,
                 counters: *last,
+                counters_known: true,
+                active_time: self.telemetry.stopped_time,
+                encoded_bytes_per_second: None,
                 directory: Some(directory.clone()),
                 error: None,
             },
@@ -1130,7 +1278,10 @@ impl RecordingController {
                 } else {
                     RecordingPhaseView::Complete
                 },
-                counters: *counters,
+                counters: counters.unwrap_or_default(),
+                counters_known: counters.is_some(),
+                active_time: self.telemetry.stopped_time,
+                encoded_bytes_per_second: None,
                 directory: directory.clone(),
                 error: error.clone(),
             },
@@ -1152,7 +1303,7 @@ mod tests {
             replay::{ReplayState, Speed},
         },
     };
-    use std::{io, time::Instant};
+    use std::io;
 
     const LIMIT: Duration = Duration::from_secs(15);
 
@@ -1526,6 +1677,7 @@ mod tests {
         start_recording(&mut controller, &rig);
         let view = controller.view();
         assert_eq!(view.phase, RecordingPhaseView::Failed);
+        assert!(!view.counters_known);
         assert!(view.error.unwrap().contains("output directory"));
         assert!(!controller.is_busy());
         let seen = rig.accepted();
@@ -1653,6 +1805,67 @@ mod tests {
         assert_eq!(controller.selected_filter().unwrap().id, None);
         controller.filter.channel = Some(ChannelId::new(99));
         assert!(controller.selected_filter().is_err());
+    }
+
+    #[test]
+    fn recorder_telemetry_uses_monotonic_active_time_and_encoded_deltas() {
+        let mut telemetry = RunTelemetry::default();
+        let now = Instant::now();
+        let ms = |value| now + Duration::from_millis(value);
+        assert_eq!(telemetry.active_time(now), None);
+        telemetry.start(now);
+        telemetry.sample(now, 10_000);
+        telemetry.sample(ms(100), 12_000);
+        assert_eq!(telemetry.rate, None);
+        telemetry.sample(ms(500), 14_000);
+        assert_eq!(telemetry.rate, Some(8_000));
+        telemetry.sample(ms(1_000), 14_000);
+        assert_eq!(telemetry.rate, Some(0));
+        telemetry.sample(ms(1_500), 10);
+        assert_eq!(telemetry.rate, None);
+        telemetry.stop(ms(2_000));
+        assert_eq!(
+            telemetry.active_time(ms(9_000)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(telemetry.rate, None);
+    }
+
+    #[test]
+    fn destination_check_does_not_create_files_and_rejects_conflicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let mut request = DestinationRequest {
+            path: base.to_path_buf(),
+            spill: None,
+        };
+        assert_eq!(request.check(), Ok(DestinationStatus::Exists));
+        request.path = base.join("new").join("recordings");
+        assert_eq!(request.check(), Ok(DestinationStatus::NeedsCreation));
+        assert!(!base.join("new").exists());
+
+        let file = base.join("file");
+        fs::write(&file, b"file").unwrap();
+        request.path = file.join("child");
+        assert!(request.check().is_err());
+        request.path = file;
+        assert!(request.check().is_err());
+
+        request.path = base.join("recordings");
+        request.spill = Some(request.path.clone());
+        assert!(request.check().unwrap_err().contains("disk history"));
+        request.spill = None;
+        fs::write(base.join("canexus.toml"), b"").unwrap();
+        assert!(request.check().unwrap_err().contains("ECU projects"));
+    }
+
+    #[test]
+    fn recording_output_path_syntax_requires_no_filesystem_access() {
+        let base = std::env::temp_dir();
+        assert!(validate_output_path_syntax(&base.join("not-created")).is_ok());
+        assert!(validate_output_path_syntax(Path::new("relative")).is_err());
+        assert!(validate_output_path_syntax(&base.join("../escape")).is_err());
+        assert!(validate_output_path_syntax(Path::new("")).is_err());
     }
 
     #[test]
