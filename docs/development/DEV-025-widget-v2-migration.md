@@ -386,6 +386,16 @@ Third CI and integration checkpoint: all nine jobs passed at PR head `6d1872e277
 Integration refresh: main advanced through #390 to `afaa8445ea432ba2b8c29f5364b8acdb1d7abeb6` while `a4ac38b1` CI was still running. At refresh, both SDK jobs and Linux project-state passed; other jobs were queued or running. Only the migration register and STATUS overlap; preserve all upstream recording/replay changes and the ten package L non-documentation blobs unchanged. The last fully green package L revision remains `6d1872e2`. New combined revision checks required; no acceptance promotion.
 
 
+## Package E implementation checkpoint (2026-12-12)
+
+- Branch `feat/DEV-025-canopen-v2`, source checkpoint `7527cd91f49d4dfa77c60b3a6127f4419049a74a`. Shared native scope, semantic passive/uncertain/loss status, channel/node-qualified filtered virtual rows, retained NMT selection and existing authorization, shared explorer grids and description/history density. New deterministic cross-channel and filter-order test. Existing monitor/SDO/NMT/description fixtures retained.
+- Reference patterns: C/T1 for passive monitor; C/M/T1 for explorer. No dedicated protocol Stitch screen. Native reference comparison not performed.
+- Local checkout fails DNS, Cargo/GUI unavailable. Rustfmt, Clippy, build, tests and native CI have not yet been verified for this branch. No requirement or task promoted.
+- Remaining: Shared Inspector and typed protocol signal handoff, complete hierarchy, per-widget persisted filters, native screenshots and full platform/DPI/keyboard/performance acceptance. No new physical or virtual service capabilities.
+
+- Repair/integration checkpoint (2026-12-12): Prior repair head `8aff9f50`: Linux workspace and native desktop passed; Windows and remaining state jobs pending at inspection. Passive monitoring safety notice restored; no test weakening. [Workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022980914), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022980907). Main `53c7c9696fd5a9789c32569c889d921aba420253` reconciled with package-only renderer blobs unchanged; preserve all main documentation and append only package entries. Fresh combined-head CI required; no acceptance promotion.
+
+
 ## Package F implementation checkpoint (2026-12-12)
 
 - Branch `feat/DEV-025-xcp-v2`, source checkpoint `dc308ff601131fcc9cadee7ad547d45077a0f4ad`. Shared native scope, tabs, labelled route/search fields, bounded ELF draft tables, explicit unverified ECU readiness and virtual latest-128 matching packet rows with source/channel/raw clock quality. Existing route, packing, legacy config and independent runtime fixtures retained; headless render test extended to both densities.
@@ -394,3 +404,5 @@ Integration refresh: main advanced through #390 to `afaa8445ea432ba2b8c29f5364b8
 - Remaining: Active session integration, verified capability/identity and DAQ state, actual measurement samples, signal handoff/Inspector and native screenshots/platform/DPI/keyboard/performance acceptance. No new A2L/ELF/DAQ/transport/calibration capabilities.
 
 - Repair/integration checkpoint (2026-12-12): Prior repair head `0ad773cb`: Linux workspace and both project-state jobs passed; Windows workspace and native desktop pending at inspection. Exact CI Rustfmt corrections, no functional change. [Workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022988577), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49022988566). Main `53c7c9696fd5a9789c32569c889d921aba420253` reconciled with package-only renderer blobs unchanged; preserve all main documentation and append only package entries. Fresh combined-head CI required; no acceptance promotion.
+
+- Integration checkpoint (2026-12-12): CANopen #391 merged into main `073c250de932b5d133734b6268ef571a10cf8e33`; XCP #392 remains separate. Previous XCP head `c1d7864b`: Linux native and both project-state jobs passed; workspace Rust and Windows native jobs pending at inspection. Reconciled append-only documentation with main and retained XCP renderer blob unchanged. Fresh exact-head CI and outstanding acceptance required; no requirement promotion.
