@@ -1537,7 +1537,18 @@ def verify_project_start(restart=False):
     find("Engine | 2 widgets", "label")
     click("Measurement Configuration", "page tab")
     original_manifest = manifest.read_bytes()
-    enter("New logical channel", "Drive")
+    # AT-SPI focus requests are asynchronous. Verify the actual editor focus
+    # and entered value before invoking the channel action.
+    click_at_screen_position("New logical channel", "entry")
+    poll(lambda nodes: True if any(
+        role == "entry" and name == "New logical channel"
+        and node.get_state_set().contains(Atspi.StateType.FOCUSED)
+        for role, name, node in nodes
+    ) else None, "logical channel editor did not receive focus")
+    subprocess.run(["xdotool", "key", "Ctrl+a", "BackSpace"], check=True, timeout=5)
+    subprocess.run(["xdotool", "type", "Drive"], check=True, timeout=5)
+    poll(lambda nodes: True if trace_entry_value(nodes, "New logical channel") == "Drive"
+         else None, "logical channel editor did not contain the requested name")
     click("Add channel")
     find("Unsaved measurement channels; save or discard before physical capture.", "label")
     assert manifest.read_bytes() == original_manifest, "channel edit was written implicitly"
