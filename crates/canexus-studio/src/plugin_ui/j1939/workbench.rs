@@ -243,10 +243,16 @@ impl Preferences {
                 ui.label(format!("Last Cannot Claim: {} · event {} · {}", name_text(Some(claim.name)), claim.observation.id.sequence, claim_label(Some(claim))));
             }
         });
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.page, Page::Diagnostics, "ECUs & diagnostics");
-            ui.selectable_value(&mut self.page, Page::Traffic, "PGN traffic");
-            ui.selectable_value(&mut self.page, Page::Timeline, "Diagnostic history");
+        ui.horizontal_wrapped(|ui| {
+            for (page, label) in [
+                (Page::Diagnostics, "ECUs & diagnostics"),
+                (Page::Traffic, "PGN traffic"),
+                (Page::Timeline, "Diagnostic history"),
+            ] {
+                if ds::page_tab(ui, self.page == page, label).clicked() {
+                    self.page = page;
+                }
+            }
         });
         ui.separator();
         match self.page {
@@ -309,11 +315,9 @@ impl Preferences {
             .id_salt("j1939-ecu-list")
             .max_height(280.0)
             .show(ui, |ui| {
-                egui::Grid::new("j1939-ecu-grid-v2")
-                    .striped(true)
-                    .show(ui, |ui| {
+                ds::table(ui, "j1939-ecu-grid-v2", true, |ui| {
                         for label in ["SA", "Claim / evidence", "DM1", "DM2"] {
-                            ui.strong(label);
+                            ds::table_header(ui, label);
                         }
                         ui.end_row();
                         for (&address, row) in rows {
@@ -356,7 +360,7 @@ impl Preferences {
         ui.horizontal_wrapped(|ui| {
             ui.monospace(name_text(row.claim.map(|claim| claim.name)));
             if let Some(claim) = row.claim {
-                if ui.button("Copy NAME").clicked() {
+                if ds::button(ui, ButtonKind::Secondary, "Copy NAME", true).clicked() {
                     ui.ctx().copy_text(name_text(Some(claim.name)));
                 }
             }
@@ -405,11 +409,9 @@ impl Preferences {
                 "Status 0x{:02X} · flash 0x{:02X}; observed values, not live indicators",
                 list.lamps, list.flash
             ));
-            egui::Grid::new("j1939-lamp-states")
-                .striped(true)
-                .show(ui, |ui| {
+            ds::table(ui, "j1939-lamp-states", true, |ui| {
                     for label in ["Lamp", "Status", "Flash code"] {
-                        ui.strong(label);
+                        ds::table_header(ui, label);
                     }
                     ui.end_row();
                     for (label, shift) in [
@@ -439,9 +441,7 @@ impl Preferences {
             .collect();
         ui.horizontal_wrapped(|ui| {
             ui.small(format!("{} of {} DTCs", dtcs.len(), list.dtcs.len()));
-            if ui
-                .add_enabled(!dtcs.is_empty(), egui::Button::new("Copy filtered DTCs"))
-                .clicked()
+            if ds::button(ui, ButtonKind::Secondary, "Copy filtered DTCs", !dtcs.is_empty()).clicked()
             {
                 let mut text = String::from("SPN\tFMI\tOccurrence\n");
                 for dtc in &dtcs {
@@ -488,7 +488,7 @@ impl Preferences {
             &mut self.traffic_query,
             "PGN, source or destination (decimal / 0x)",
         );
-        ui.checkbox(&mut self.traffic_latest, "Most recently observed first");
+        ds::checkbox(ui, &mut self.traffic_latest, "Most recently observed first");
         let query = self.traffic_query.trim().to_ascii_lowercase();
         let mut rows: Vec<_> = view
             .traffic
@@ -597,9 +597,7 @@ fn identity(ui: &mut egui::Ui, claim: Option<Claim>) {
         claim.observation.id.sequence,
         claim_label(Some(claim))
     ));
-    egui::Grid::new("j1939-name-fields")
-        .striped(true)
-        .show(ui, |ui| {
+    ds::property_grid(ui, "j1939-name-fields", |ui| {
             for (label, value) in [
                 ("Manufacturer code", name.manufacturer_code().to_string()),
                 ("Identity number", name.identity_number().to_string()),

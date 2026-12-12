@@ -374,10 +374,10 @@ struct ScanJob {
 
 /// Render validated controls from owned host data. No runtime or service
 /// access is available to this renderer; it returns only a command intent.
-fn render_controls(
+fn render_controls<'a>(
     ui: &mut egui::Ui,
     panel: &canexus_core::plugin_host::panel::Panel,
-    replies: Option<&BTreeMap<String, String>>,
+    reply: impl Fn(&str) -> Option<&'a str>,
 ) -> Option<String> {
     let mut intent = None;
     for control in &panel.controls {
@@ -386,16 +386,70 @@ fn render_controls(
                 ui.label(text);
             }
             Control::Button { label, .. } | Control::Readout { label, .. } => {
+                let readout_label;
+                let label = if matches!(control, Control::Readout { .. }) {
+                    readout_label = format!("Refresh {label}");
+                    &readout_label
+                } else {
+                    label
+                };
                 if ds::button(ui, ButtonKind::Secondary, label, true).clicked() {
                     intent = Some(control.id().to_owned());
                 }
-                if let Some(value) = replies.and_then(|values| values.get(control.id())) {
+                if let Some(value) = reply(control.id()) {
                     ui.label(value);
                 }
             }
         });
     }
     intent
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewChangeKind {
+    Remove,
+    Reset,
+}
+
+struct ViewChange {
+    id: String,
+    panel: String,
+    version: u16,
+    kind: ViewChangeKind,
+}
+
+impl ViewChange {
+    fn new(view: &panel_session::View, kind: ViewChangeKind) -> Self {
+        Self {
+            id: view.saved.id().to_owned(),
+            panel: view.saved.panel_id().to_owned(),
+            version: view.saved.state_version(),
+            kind,
+        }
+    }
+
+    fn matches(&self, view: &panel_session::View) -> bool {
+        self.id == view.saved.id()
+            && self.panel == view.saved.panel_id()
+            && self.version == view.saved.state_version()
+            && (self.kind == ViewChangeKind::Remove
+                || matches!(
+                    view.status,
+                    Status::Placeholder(Some(
+                        canexus_core::plugin_host::panel::Error::IncompatibleState { .. }
+                    ))
+                ))
+    }
+
+    fn operation(self, view: &panel_session::View) -> Option<Operation> {
+        if !self.matches(view) {
+            return None;
+        }
+        Some(match self.kind {
+            ViewChangeKind::Remove => Operation::Remove { view: self.id },
+            ViewChangeKind::Reset => Operation::Reset { view: self.id },
+        })
+    }
 }
 
 /// One independently scheduled provider. A busy native callback cannot
@@ -410,6 +464,7 @@ struct ActivePanel {
     pending_dock_view: Option<String>,
     dock_replies: BTreeMap<String, BTreeMap<String, String>>,
     dock_errors: BTreeMap<String, String>,
+    view_change: Option<ViewChange>,
 }
 
 impl ActivePanel {
@@ -424,6 +479,7 @@ impl ActivePanel {
             pending_dock_view: None,
             dock_replies: BTreeMap::new(),
             dock_errors: BTreeMap::new(),
+            view_change: None,
         }
     }
 
@@ -500,6 +556,7 @@ impl ActivePanel {
     }
 
     fn submit(&mut self, operation: Operation, reply: Option<(String, String)>) {
+        self.view_change = None;
         let origin = match &operation {
             Operation::Create { view, .. }
             | Operation::Show { view }
@@ -635,19 +692,20 @@ impl ActivePanel {
             ui.spinner();
         }
         if let Some(message) = &self.message {
-            ui.label(message);
+            ds::status(ui, StatusKind::Error, message);
         }
         if let Some(message) = self.dock_errors.get(&id) {
-            ui.label(message);
+            ds::status(ui, StatusKind::Error, message);
         }
         ui.add_enabled_ui(!busy, |ui| {
             let Some(view) = snapshot.views.iter().find(|view| view.saved.id() == id) else {
-                if ui
-                    .add_enabled(
-                        snapshot.views.len() < MAX_VIEWS,
-                        egui::Button::new("Open plugin widget"),
-                    )
-                    .clicked()
+                if ds::button(
+                    ui,
+                    ButtonKind::Primary,
+                    "Open plugin widget",
+                    snapshot.views.len() < MAX_VIEWS,
+                )
+                .clicked()
                 {
                     operation = Some(Operation::Create {
                         view: id.clone(),
@@ -668,7 +726,7 @@ impl ActivePanel {
             }
             match view.status {
                 Status::Hidden => {
-                    if ui.button("Reopen plugin widget").clicked() {
+                    if ds::button(ui, ButtonKind::Secondary, "Reopen plugin widget", true).clicked() {
                         operation = Some(Operation::Show { view: id.clone() });
                     }
                 }
@@ -682,7 +740,12 @@ impl ActivePanel {
                 Status::Bound(token) => {
                     if let Some(panel) = &view.panel {
                         if let Some(control) =
-                            render_controls(ui, panel, self.dock_replies.get(&id))
+                            render_controls(ui, panel, |control| {
+                                self.dock_replies
+                                    .get(&id)
+                                    .and_then(|values| values.get(control))
+                                    .map(String::as_str)
+                            })
                         {
                             operation = Some(Operation::Invoke {
                                 token,
@@ -691,7 +754,7 @@ impl ActivePanel {
                             reply = Some((id.clone(), control));
                         }
                     }
-                    if ui.button("Save local plugin state").clicked() {
+                    if ds::button(ui, ButtonKind::Secondary, "Save local plugin state", true).clicked() {
                         operation = Some(Operation::Save);
                         reply = None;
                     }
@@ -706,88 +769,131 @@ impl ActivePanel {
     fn render_manager(&mut self, ui: &mut egui::Ui) {
         let busy = self.busy();
         if self.session.is_some() {
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !busy && self.snapshot.is_some(),
-                        egui::Button::new("Save plugin views"),
-                    )
-                    .clicked()
+            ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+                if ds::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Save plugin views",
+                    !busy && self.snapshot.is_some(),
+                )
+                .clicked()
                 {
                     self.submit(Operation::Save, None);
                 }
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Deactivate"))
-                    .clicked()
-                {
+                if ds::button(ui, ButtonKind::Secondary, "Deactivate", !self.busy()).clicked() {
                     self.submit(Operation::Shutdown, None);
                 }
-                if busy {
+                if self.busy() {
                     ui.spinner();
-                    ui.label("Plugin worker busy");
+                    ds::status(ui, StatusKind::Info, "Plugin worker busy");
                 }
             });
         }
         if let Some(message) = &self.message {
-            ui.label(message);
+            ds::status(ui, StatusKind::Error, message);
         }
-        if let Some(snapshot) = self.snapshot.as_ref() {
-            let mut action = None;
-            let mut reply = None;
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.heading(&snapshot.plugin_id);
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let busy = self.busy();
+        if busy
+            || self.view_change.as_ref().is_some_and(|change| {
+                !snapshot.views.iter().any(|view| change.matches(view))
+            })
+        {
+            self.view_change = None;
+        }
+        let mut action = None;
+        let mut reply = None;
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.heading(&snapshot.plugin_id);
+            ds::toolbar_group(ui, |ui| {
                 for panel in &snapshot.panels {
-                    if ui.add_enabled(snapshot.views.len() < MAX_VIEWS, egui::Button::new(format!("New {}", panel.title))).clicked() {
-                        if let Some(view) = (1..=MAX_VIEWS).map(|id| format!("view-{id}")).find(|id| !snapshot.views.iter().any(|v| v.saved.id() == id)) {
-                            action = Some(Operation::Create { view, panel: panel.id.clone() });
+                    if ds::button(
+                        ui,
+                        ButtonKind::Secondary,
+                        &format!("New {}", panel.title),
+                        snapshot.views.len() < MAX_VIEWS,
+                    )
+                    .clicked()
+                    {
+                        if let Some(view) = (1..=MAX_VIEWS)
+                            .map(|id| format!("view-{id}"))
+                            .find(|id| !snapshot.views.iter().any(|v| v.saved.id() == id))
+                        {
+                            action = Some(Operation::Create {
+                                view,
+                                panel: panel.id.clone(),
+                            });
                         }
                     }
                 }
-                for view in snapshot.views.iter().filter(|view| !view.saved.id().starts_with("dock-")) {
-                    let id = view.saved.id().to_owned();
-                    ui.push_id(&id, |ui| {
-                        ui.group(|ui| {
-                            ui.strong(format!("{} · {}", view.panel.as_ref().map_or(view.saved.panel_id(), |p| p.title.as_str()), id));
-                            match view.status {
-                                Status::Hidden => {
-                                    if ui.button("Reopen view").clicked() { action = Some(Operation::Show { view: id.clone() }); }
+            });
+            for view in snapshot.views.iter().filter(|view| !view.saved.id().starts_with("dock-")) {
+                let id = view.saved.id().to_owned();
+                ui.push_id(&id, |ui| {
+                    ui.group(|ui| {
+                        ui.strong(format!(
+                            "{} · {}",
+                            view.panel.as_ref().map_or(view.saved.panel_id(), |p| p.title.as_str()),
+                            id
+                        ));
+                        match view.status {
+                            Status::Hidden => {
+                                ds::status(ui, StatusKind::Neutral, "Hidden");
+                                if ds::button(ui, ButtonKind::Secondary, "Reopen view", true).clicked() {
+                                    action = Some(Operation::Show { view: id.clone() });
                                 }
-                                Status::Placeholder(problem) => {
-                                    ui.label(format!("Unavailable: {problem:?}"));
-                                    if matches!(problem, Some(canexus_core::plugin_host::panel::Error::IncompatibleState { .. })) && ui.button("Reset incompatible view state").clicked() { action = Some(Operation::Reset { view: id.clone() }); }
+                            }
+                            Status::Placeholder(problem) => {
+                                ds::status(ui, StatusKind::Warning, &format!("Unavailable: {problem:?}"));
+                                if matches!(problem, Some(canexus_core::plugin_host::panel::Error::IncompatibleState { .. }))
+                                    && ds::button(ui, ButtonKind::Destructive, "Reset incompatible view state", true).clicked()
+                                {
+                                    self.view_change = Some(ViewChange::new(view, ViewChangeKind::Reset));
                                 }
-                                Status::Bound(token) => {
-                                    if ui.button("Close view").clicked() { action = Some(Operation::Hide { token }); }
-                                    if let Some(panel) = &view.panel {
-                                        for control in &panel.controls {
-                                            ui.push_id(control.id(), |ui| {
-                                                match control {
-                                                    Control::Text { text, .. } => { ui.label(text); }
-                                                    Control::Button { label, .. } | Control::Readout { label, .. } => {
-                                                        let label = if matches!(control, Control::Readout { .. }) { format!("Refresh {label}") } else { label.clone() };
-                                                        if ui.button(label).clicked() {
-                                                            action = Some(Operation::Invoke { token, control: control.id().to_owned() });
-                                                            reply = Some((id.clone(), control.id().to_owned()));
-                                                        }
-                                                        if let Some((view_id, control_id, value)) = &self.last_reply {
-                                                            if view_id == &id && control_id == control.id() { ui.label(value); }
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                        }
+                            }
+                            Status::Bound(token) => {
+                                if ds::button(ui, ButtonKind::Quiet, "Close view", true).clicked() {
+                                    action = Some(Operation::Hide { token });
+                                }
+                                if let Some(panel) = &view.panel {
+                                    if let Some(control) = render_controls(ui, panel, |control| {
+                                        self.last_reply.as_ref().and_then(|(view_id, control_id, value)| {
+                                            (view_id == &id && control_id == control).then_some(value.as_str())
+                                        })
+                                    }) {
+                                        action = Some(Operation::Invoke { token, control: control.clone() });
+                                        reply = Some((id.clone(), control));
                                     }
                                 }
                             }
-                            if ui.button("Remove view").on_hover_text("Delete saved view state").clicked() { action = Some(Operation::Remove { view: id.clone() }); }
-                        });
+                        }
+                        if ds::button(ui, ButtonKind::Destructive, "Remove view", true).clicked() {
+                            self.view_change = Some(ViewChange::new(view, ViewChangeKind::Remove));
+                        }
+                        if let Some(change) = self.view_change.as_ref().filter(|change| change.matches(view)) {
+                            let description = match change.kind {
+                                ViewChangeKind::Remove => "Remove this view and its local saved state?",
+                                ViewChangeKind::Reset => "Discard incompatible local view state?",
+                            };
+                            ds::status(ui, StatusKind::Warning, description);
+                            ui.horizontal_wrapped(|ui| {
+                                if ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
+                                    self.view_change = None;
+                                }
+                                if ds::button(ui, ButtonKind::Destructive, "Confirm", true).clicked() {
+                                    action = self.view_change.take().and_then(|change| change.operation(view));
+                                    reply = None;
+                                }
+                            });
+                        }
                     });
-                }
-            });
-            if let Some(operation) = action {
-                self.submit(operation, reply);
+                });
             }
+        });
+        if let Some(operation) = action {
+            self.submit(operation, reply);
         }
     }
 }
@@ -1066,6 +1172,9 @@ impl PluginUi {
         self.open = open;
         if !open {
             self.maintenance.cancel_confirmation();
+            for panel in self.active.values_mut() {
+                panel.view_change = None;
+            }
         }
         let allowed = self.maintenance_allowed();
         if let Some(action) = self.maintenance.confirm(ctx, allowed) {

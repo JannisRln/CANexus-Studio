@@ -480,17 +480,23 @@ impl Panel {
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.job.is_none(), |ui| {
-                ui.label("Source ID");
-                ui.add(
+                let source_invalid = self.source.parse::<u64>().is_err();
+                let channel_invalid = self.channel.parse::<u32>().is_err();
+                ds::text_field(
+                    ui,
+                    "Source ID",
                     egui::TextEdit::singleline(&mut self.source)
                         .char_limit(20)
                         .desired_width(90.0),
+                    source_invalid,
                 );
-                ui.label("Channel ID");
-                ui.add(
+                ds::text_field(
+                    ui,
+                    "Channel ID",
                     egui::TextEdit::singleline(&mut self.channel)
                         .char_limit(10)
                         .desired_width(60.0),
+                    channel_invalid,
                 );
                 if ds::button(
                     ui,

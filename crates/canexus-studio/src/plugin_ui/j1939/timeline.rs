@@ -246,12 +246,16 @@ impl Preferences {
         ui.heading("Diagnostic history");
         ui.small("Observed list changes only; identical reports are counted, not retained as new rows. No inferred fault clear or complete log.");
         ui.horizontal_wrapped(|ui| {
-            ui.label("Source address");
-            ui.add(
+            let invalid = !self.source.trim().is_empty()
+                && self.source.trim().parse::<u8>().map_or(true, |value| value >= 254);
+            ds::text_field(
+                ui,
+                "Source address",
                 egui::TextEdit::singleline(&mut self.source)
                     .hint_text("All")
                     .char_limit(3)
                     .desired_width(52.0),
+                invalid,
             );
             ui.selectable_value(&mut self.filter, Filter::All, "All");
             ui.selectable_value(&mut self.filter, Filter::Dm1, "DM1");
