@@ -1170,6 +1170,20 @@ data_bitrate = 2000000
         mapping.start_load(&project);
         settle(&mut mapping);
         let rows = mapping.rows().to_vec();
+        let graph_rows = display_rows(&[
+            ResolvedChannel {
+                name: "CAN1".into(),
+                state: ChannelState::Mapped(
+                    DeviceSelector::new("virtual", "v0", None).unwrap(),
+                ),
+            },
+            ResolvedChannel {
+                name: "CAN2".into(),
+                state: ChannelState::Unmapped,
+            },
+        ]);
+        assert!(topology_selector(Some(&graph_rows[0])).is_some());
+        assert!(topology_selector(Some(&graph_rows[1])).is_none());
         let context = egui::Context::default();
         design_system::configure_theme(&context);
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
@@ -1196,12 +1210,12 @@ data_bitrate = 2000000
                         ui.push_id("first-topology", |ui| {
                             let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
                             ui.data_mut(|data| data.insert_temp(id, 1.25f32));
-                            saved_topology(ui, &project, &rows, 1);
+                            saved_topology(ui, &project, &graph_rows, 1);
                             assert_eq!(ui.data_mut(|data| data.get_temp::<f32>(id)), Some(1.25));
                         });
                         ui.push_id("second-topology", |ui| {
                             let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
-                            saved_topology(ui, &project, &rows, 1);
+                            saved_topology(ui, &project, &graph_rows, 1);
                             assert_eq!(ui.data_mut(|data| data.get_temp::<f32>(id)), None);
                         });
                         ui.push_id("locked-mapping", |ui| {
