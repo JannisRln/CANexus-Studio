@@ -2,7 +2,7 @@
 
 ## DEV-025 package G — recording/replay V2 (active, 2026-12-12)
 
-- Owner/session: recording/replay implementation agent, branch `feat/DEV-025-recording-replay-v2`, baseline `268b8015`. Owned scope: `recording_ui.rs` and module-local recording UI; existing recorder/replay services remain authoritative. #371, #373, #379 and #381 are integrated; #374 owns portable project save and is still open. No overlapping shell, project storage or Diagnostics edits. Native qualification and exact-head CI pending; no requirement promoted.
+- Owner/session: recording/replay implementation agent, branch `feat/DEV-025-recording-replay-v2`, baseline `268b8015`. Owned scope: `recording_ui.rs`, `recording_controller.rs`, `offline_source.rs`; existing recorder/replay services remain authoritative. #371, #373, #379 and #381 are integrated; #374 owns portable project save and is still open. No overlapping shell, project storage or Diagnostics edits. Source increment committed through `10a57f81`: shared controls, lexical validation, loss provenance, atomic replay Stop and worker-owned bookmark metadata; regression tests added but not executed locally. See [migration register](DEV-025-widget-v2-migration.md#package-g-recording-replay-and-offline-analysis-2026-12-12) for traceability and outstanding acceptance scope. Native qualification and exact-head CI pending; no requirement promoted.
 
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
