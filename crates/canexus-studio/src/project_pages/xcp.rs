@@ -581,7 +581,10 @@ impl XcpView {
     fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &ProjectUi) {
         ui.strong("1  Device and firmware");
         let Some(opened) = project.open_project() else {
-            components::empty_state(ui, "Open a project containing an ELF resource to select measurement symbols.");
+            components::empty_state(
+                ui,
+                "Open a project containing an ELF resource to select measurement symbols.",
+            );
             return;
         };
         let old_channel = self.logical_channel.clone();
@@ -720,55 +723,53 @@ impl XcpView {
                     .max_height(240.0)
                     .show(ui, |ui| {
                         components::table(ui, "xcp-catalog-grid", true, |ui| {
-                                for heading in
-                                    ["Variable / scope", "Compilation unit", "Representation", ""]
-                                {
-                                    components::table_header(ui, heading);
-                                }
+                            for heading in
+                                ["Variable / scope", "Compilation unit", "Representation", ""]
+                            {
+                                components::table_header(ui, heading);
+                            }
+                            ui.end_row();
+                            for (index, row) in page.candidates.iter().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    ui.label(&row.name);
+                                    ui.label(
+                                        row.selection.as_ref().map_or("Unresolved", |selection| {
+                                            selection.unit.as_str()
+                                        }),
+                                    );
+                                    match &row.facts {
+                                        Ok(facts) => ui.label(format!(
+                                            "{} B · {}",
+                                            facts.bytes, facts.representation
+                                        )),
+                                        Err(error) => ui.label(error),
+                                    };
+                                    let already = row
+                                        .selection
+                                        .as_ref()
+                                        .is_some_and(|selection| self.selected.contains(selection));
+                                    if ui
+                                        .add_enabled(
+                                            !already
+                                                && row.facts.is_ok()
+                                                && self.selected.len() < MAX_SELECTIONS,
+                                            egui::Button::new(if already {
+                                                "Added"
+                                            } else {
+                                                "Add"
+                                            }),
+                                        )
+                                        .on_hover_text(
+                                            "Add this logical scalar to the local DAQ draft",
+                                        )
+                                        .clicked()
+                                    {
+                                        add = row.selection.clone();
+                                    }
+                                });
                                 ui.end_row();
-                                for (index, row) in page.candidates.iter().enumerate() {
-                                    ui.push_id(index, |ui| {
-                                        ui.label(&row.name);
-                                        ui.label(
-                                            row.selection
-                                                .as_ref()
-                                                .map_or("Unresolved", |selection| {
-                                                    selection.unit.as_str()
-                                                }),
-                                        );
-                                        match &row.facts {
-                                            Ok(facts) => ui.label(format!(
-                                                "{} B · {}",
-                                                facts.bytes, facts.representation
-                                            )),
-                                            Err(error) => ui.label(error),
-                                        };
-                                        let already =
-                                            row.selection.as_ref().is_some_and(|selection| {
-                                                self.selected.contains(selection)
-                                            });
-                                        if ui
-                                            .add_enabled(
-                                                !already
-                                                    && row.facts.is_ok()
-                                                    && self.selected.len() < MAX_SELECTIONS,
-                                                egui::Button::new(if already {
-                                                    "Added"
-                                                } else {
-                                                    "Add"
-                                                }),
-                                            )
-                                            .on_hover_text(
-                                                "Add this logical scalar to the local DAQ draft",
-                                            )
-                                            .clicked()
-                                        {
-                                            add = row.selection.clone();
-                                        }
-                                    });
-                                    ui.end_row();
-                                }
-                            });
+                            }
+                        });
                     });
             }
         }
@@ -922,54 +923,51 @@ impl XcpView {
                 .max_height(220.0)
                 .show(ui, |ui| {
                     components::table(ui, "xcp-draft-grid", true, |ui| {
-                            for heading in [
-                                "Measurement",
-                                "Compilation unit",
-                                "ELF facts",
-                                "ODT",
-                                "Offset",
-                            ] {
-                                components::table_header(ui, heading);
-                            }
-                            ui.end_row();
-                            for (index, selection) in self.selected.iter().enumerate() {
-                                ui.push_id(index, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            state.focus == Some(index),
-                                            selection.label(),
-                                        )
-                                        .clicked()
-                                    {
-                                        state.focus = Some(index);
-                                    }
-                                    ui.label(&selection.unit);
-                                    match facts[index] {
-                                        Some(Ok(fact)) => ui.label(format!(
-                                            "{} B · {}",
-                                            fact.bytes, fact.representation
-                                        )),
-                                        Some(Err(error)) => ui.label(error),
-                                        None => ui.label("Not validated / stale"),
-                                    };
-                                    let placement = plan
-                                        .as_ref()
-                                        .and_then(|plan| plan.as_ref().ok())
-                                        .and_then(|plan| plan.get(index));
-                                    ui.label(
-                                        placement.map_or_else(
-                                            || "—".into(),
-                                            |entry| entry.odt.to_string(),
-                                        ),
-                                    );
-                                    ui.label(placement.map_or_else(
+                        for heading in [
+                            "Measurement",
+                            "Compilation unit",
+                            "ELF facts",
+                            "ODT",
+                            "Offset",
+                        ] {
+                            components::table_header(ui, heading);
+                        }
+                        ui.end_row();
+                        for (index, selection) in self.selected.iter().enumerate() {
+                            ui.push_id(index, |ui| {
+                                if ui
+                                    .selectable_label(state.focus == Some(index), selection.label())
+                                    .clicked()
+                                {
+                                    state.focus = Some(index);
+                                }
+                                ui.label(&selection.unit);
+                                match facts[index] {
+                                    Some(Ok(fact)) => ui.label(format!(
+                                        "{} B · {}",
+                                        fact.bytes, fact.representation
+                                    )),
+                                    Some(Err(error)) => ui.label(error),
+                                    None => ui.label("Not validated / stale"),
+                                };
+                                let placement = plan
+                                    .as_ref()
+                                    .and_then(|plan| plan.as_ref().ok())
+                                    .and_then(|plan| plan.get(index));
+                                ui.label(
+                                    placement
+                                        .map_or_else(|| "—".into(), |entry| entry.odt.to_string()),
+                                );
+                                ui.label(
+                                    placement.map_or_else(
                                         || "—".into(),
                                         |entry| entry.offset.to_string(),
-                                    ));
-                                });
-                                ui.end_row();
-                            }
-                        });
+                                    ),
+                                );
+                            });
+                            ui.end_row();
+                        }
+                    });
                 });
         }
         match &plan {
@@ -1019,7 +1017,11 @@ impl XcpView {
         } else {
             "List/event: not specified"
         });
-        components::status(ui, StatusKind::Warning, "ECU connection / identity / protection / DAQ capabilities: not established.");
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "ECU connection / identity / protection / DAQ capabilities: not established.",
+        );
         components::status(ui, StatusKind::Neutral, "DAQ configuration and live samples: unavailable until the capture worker is connected to the XCP host and the ECU layout is validated.");
         ui.small("Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
     }
@@ -1028,7 +1030,10 @@ impl XcpView {
         components::status(ui, StatusKind::Info, "Passive CAN / CAN FD packet monitor");
         ui.small("Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
         let Ok((request, response, source)) = self.route() else {
-            components::empty_state(ui, "Enter the two configured XCP CAN identifiers to display matching packets.");
+            components::empty_state(
+                ui,
+                "Enter the two configured XCP CAN identifiers to display matching packets.",
+            );
             return;
         };
         ui.label(format!(
@@ -1038,7 +1043,11 @@ impl XcpView {
             snapshot.rows.len()
         ));
         if snapshot.receiver_loss != 0 {
-            components::status(ui, StatusKind::Warning, "Capture loss present: this packet view cannot prove complete ECU state.");
+            components::status(
+                ui,
+                StatusKind::Warning,
+                "Capture loss present: this packet view cannot prove complete ECU state.",
+            );
         }
         let matching: Vec<_> = snapshot
             .rows
@@ -1084,8 +1093,16 @@ impl XcpView {
                                 event.channel.get().to_string(),
                                 event.timestamp.ticks.to_string(),
                                 format!("{:?}", event.timestamp.quality),
-                                format!("{} {:?}", if master { "Master" } else { "Slave" }, event.direction),
-                                format!("{:X} {:?}", event.value.id().raw(), event.value.flags().format),
+                                format!(
+                                    "{} {:?}",
+                                    if master { "Master" } else { "Slave" },
+                                    event.direction
+                                ),
+                                format!(
+                                    "{:X} {:?}",
+                                    event.value.id().raw(),
+                                    event.value.flags().format
+                                ),
                                 packet.to_owned(),
                                 crate::diagnostics::hex(event.value.data()),
                             ];
@@ -1235,7 +1252,10 @@ mod tests {
         assert!(view.runtime.borrow().page.is_some());
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             ctx.set_theme(theme);
-            for density in [design_system::Density::Compact, design_system::Density::Comfortable] {
+            for density in [
+                design_system::Density::Compact,
+                design_system::Density::Comfortable,
+            ] {
                 design_system::configure_density(&ctx, density);
                 view.runtime.borrow_mut().tab = Tab::Setup;
                 render(&mut view, &project, &ctx);
