@@ -1344,7 +1344,10 @@ impl Panels<'_> {
         if trace.filters_open {
             let controls = trace.controls.get_mut(mode);
             let active_id = ui.make_persistent_id("trace-active-filter-details");
-            let mut active_open = ui.ctx().data(|data| data.get_temp::<bool>(active_id)).unwrap_or(false);
+            let mut active_open = ui
+                .ctx()
+                .data(|data| data.get_temp::<bool>(active_id))
+                .unwrap_or(false);
             ui.horizontal_wrapped(|ui| {
                 ui.strong("View filters");
                 let scope = if whole_history_scope(
@@ -1486,7 +1489,8 @@ impl Panels<'_> {
                     }
                 });
             }
-            ui.ctx().data_mut(|data| data.insert_temp(active_id, active_open));
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(active_id, active_open));
             let mut groups = trace.controls.get(mode).groups.clone();
             trace_filter_ui::show(
                 ui,
