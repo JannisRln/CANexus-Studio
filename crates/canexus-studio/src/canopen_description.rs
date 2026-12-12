@@ -13,6 +13,7 @@ use canexus_plugin_canopen::canopen::{
     pdo::{Kind, Mapping, Number, Sample},
     NodeId,
 };
+use canexus_studio::design_system::components;
 use eframe::egui;
 use std::{
     fs::{self, File},
@@ -781,7 +782,7 @@ impl DescriptionWorkbench {
         egui::ScrollArea::vertical()
             .id_salt("live-sdo-object-picker")
             .max_height(150.0)
-            .show_rows(ui, 22.0, self.matching.len(), |ui, rows| {
+            .show_rows(ui, components::table_row_content_height(ui), self.matching.len(), |ui, rows| {
                 for &address in &self.matching[rows] {
                     if let Some(object) = loaded.description.object(address) {
                         let name: String = object.name.chars().take(100).collect();
@@ -870,9 +871,7 @@ impl DescriptionWorkbench {
         }
         let mut load = None;
         let mut remove = None;
-        egui::Grid::new("canopen-device-bindings")
-            .striped(true)
-            .show(ui, |ui| {
+        components::table(ui, "canopen-device-bindings", true, |ui| {
                 for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
                     ui.strong(heading);
                 }
@@ -1018,7 +1017,7 @@ impl DescriptionWorkbench {
         egui::ScrollArea::both()
             .id_salt("canopen-imported-objects")
             .max_height(220.0)
-            .show_rows(ui, 23.0, self.matching.len(), |ui, visible| {
+            .show_rows(ui, components::table_row_content_height(ui), self.matching.len(), |ui, visible| {
                 for &address in &self.matching[visible] {
                     let Some(object) = loaded.description.object(address) else {
                         continue;
@@ -1084,7 +1083,7 @@ impl DescriptionWorkbench {
                 egui::ScrollArea::vertical()
                     .id_salt("canopen-import-diagnostics")
                     .max_height(140.0)
-                    .show_rows(ui, 23.0, loaded.diagnostics.len(), |ui, visible| {
+                    .show_rows(ui, components::table_row_content_height(ui), loaded.diagnostics.len(), |ui, visible| {
                         for diagnostic in &loaded.diagnostics[visible] {
                             let text = format!(
                                 "Line {} · {:?} · {:?}",
