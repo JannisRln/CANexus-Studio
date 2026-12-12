@@ -33,6 +33,7 @@ use std::{
 use crate::service_link::{LiveService, ServiceLink};
 
 mod j1939;
+mod maintenance;
 
 const MAX_PATH: usize = 4096;
 
@@ -803,6 +804,7 @@ pub(crate) struct PluginUi {
     scanned: bool,
     consent: bool,
     job: Option<ScanJob>,
+    maintenance: maintenance::Maintenance,
     active: BTreeMap<String, ActivePanel>,
     capture: Option<ServiceLink>,
     message: Option<String>,
@@ -831,6 +833,7 @@ impl PluginUi {
             scanned: false,
             consent: false,
             job: None,
+            maintenance: maintenance::Maintenance::default(),
             active: BTreeMap::new(),
             capture: None,
             message: None,
@@ -842,6 +845,7 @@ impl PluginUi {
     pub(crate) fn set_project(&mut self, project: Option<&LoadedProject>) {
         self.j1939.retire();
         self.retire_session();
+        self.maintenance.cancel_confirmation();
         // A running capture belongs to the project that started it, not to
         // a newly loaded project. Only a new capture can supply a new binding.
         self.capture = None;
@@ -868,6 +872,7 @@ impl PluginUi {
     pub(crate) fn set_capture(&mut self, capture: Option<ServiceLink>) {
         self.j1939.retire();
         self.retire_session();
+        self.maintenance.cancel_confirmation();
         self.capture = capture;
     }
 
@@ -879,7 +884,7 @@ impl PluginUi {
         let Some(project) = self.project.clone() else {
             return;
         };
-        if self.job.is_some() || !self.active.is_empty() {
+        if self.job.is_some() || !self.active.is_empty() || self.maintenance.busy() {
             return;
         }
         let config = self.config.clone();
@@ -908,6 +913,7 @@ impl PluginUi {
     }
 
     pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        self.maintenance.poll(ctx);
         self.j1939
             .poll(ctx, self.capture.as_ref().and_then(ServiceLink::live));
         if let Some(job) = &self.job {
@@ -948,7 +954,11 @@ impl PluginUi {
     }
 
     fn activate(&mut self, pin: Pin) {
-        if !self.consent || self.active.contains_key(pin.id()) || !self.scanned {
+        if !self.consent
+            || self.active.contains_key(pin.id())
+            || !self.scanned
+            || self.maintenance.busy()
+        {
             return;
         }
         let Some(project) = self.project.clone() else {
@@ -1050,12 +1060,38 @@ impl PluginUi {
                 egui::ScrollArea::vertical().show(ui, |ui| self.render(ui));
             });
         self.open = open;
+        if !open {
+            self.maintenance.cancel_confirmation();
+        }
+        let allowed = self.maintenance_allowed();
+        if let Some(action) = self.maintenance.confirm(ctx, allowed) {
+            if let Some(project) = self.project.clone() {
+                if self.maintenance.start(project, self.config.clone(), action) {
+                    self.rows.clear();
+                    self.inventory.clear();
+                    self.selected = None;
+                    self.scanned = false;
+                    self.consent = false;
+                }
+            }
+        }
         if self.job.is_some() || self.active.values().any(ActivePanel::busy) {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
 
-    fn render_inventory(&self, ui: &mut egui::Ui, query: &str) {
+    fn maintenance_allowed(&self) -> bool {
+        self.project.is_some()
+            && self.scanned
+            && self.job.is_none()
+            && self.capture.is_none()
+            && self.active.is_empty()
+            && !self.maintenance.busy()
+    }
+
+    fn render_inventory(&mut self, ui: &mut egui::Ui, query: &str) {
+        let allowed = self.maintenance_allowed();
+        self.maintenance.controls(ui, &self.config, allowed);
         ui.collapsing("Installed external packages", |ui| {
             ui.label("Source: selected local package root. No online catalog is configured.");
             if !self.scanned {
@@ -1096,6 +1132,9 @@ impl PluginUi {
                         if let Some(digest) = entry.digest {
                             ui.label(format!("Manifest SHA-256: {digest}"));
                         }
+                        if let (Some(manifest), Some(digest)) = (&entry.manifest, entry.digest) {
+                            self.maintenance.package_actions(ui, manifest, digest, allowed);
+                        }
                         match entry.approved {
                             Some(true) => {
                                 ds::status(ui, StatusKind::Success, "Exact metadata pin approved");
@@ -1110,7 +1149,7 @@ impl PluginUi {
                     });
                 });
             }
-            ui.small("Local install, update and removal are available through canexus-cli plugins. Stop affected runtimes before package mutation. Metadata is not a native ABI or integrity proof.");
+            ui.small("Metadata is not a native ABI or integrity proof. Package changes do not approve or activate code.");
         });
     }
 
@@ -1158,7 +1197,7 @@ impl PluginUi {
         if project.requirements.is_empty() {
             ds::empty_state(ui, "No plugin dependencies declared in canexus.toml.");
         }
-        let active = !self.active.is_empty();
+        let active = !self.active.is_empty() || self.maintenance.busy();
         let before = self.config.clone();
         ui.collapsing("Local plugin locations", |ui| {
             ui.add_enabled_ui(!active && self.job.is_none(), |ui| {
@@ -1183,6 +1222,7 @@ impl PluginUi {
             });
         });
         if before != self.config {
+            self.maintenance.cancel_confirmation();
             self.scanned = false;
             self.rows.clear();
             self.inventory.clear();
