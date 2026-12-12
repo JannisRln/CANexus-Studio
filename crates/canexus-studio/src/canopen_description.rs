@@ -779,10 +779,11 @@ impl DescriptionWorkbench {
         {
             self.matching = loaded.filter(&self.filter);
         }
+        let row_height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
         egui::ScrollArea::vertical()
             .id_salt("live-sdo-object-picker")
             .max_height(150.0)
-            .show_rows(ui, components::table_row_content_height(ui), self.matching.len(), |ui, rows| {
+            .show_rows(ui, row_height, self.matching.len(), |ui, rows| {
                 for &address in &self.matching[rows] {
                     if let Some(object) = loaded.description.object(address) {
                         let name: String = object.name.chars().take(100).collect();
@@ -1014,10 +1015,11 @@ impl DescriptionWorkbench {
             ui.label(format!("{} matching objects", self.matching.len()));
         });
         // Only visible rows are formatted/rendered, independent of total OD size.
+        let row_height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
         egui::ScrollArea::both()
             .id_salt("canopen-imported-objects")
             .max_height(220.0)
-            .show_rows(ui, components::table_row_content_height(ui), self.matching.len(), |ui, visible| {
+            .show_rows(ui, row_height, self.matching.len(), |ui, visible| {
                 for &address in &self.matching[visible] {
                     let Some(object) = loaded.description.object(address) else {
                         continue;
@@ -1026,7 +1028,7 @@ impl DescriptionWorkbench {
                         ui.horizontal(|ui| {
                             if ui
                                 .add_sized(
-                                    [85.0, 23.0],
+                                    [85.0, row_height],
                                     egui::Button::selectable(
                                         self.selected == Some(address),
                                         address_text(address),
@@ -1037,7 +1039,7 @@ impl DescriptionWorkbench {
                                 self.selected = Some(address);
                             }
                             let name: String = object.name.chars().take(100).collect();
-                            ui.add_sized([240.0, 23.0], egui::Label::new(name).truncate());
+                            ui.add_sized([240.0, row_height], egui::Label::new(name).truncate());
                             ui.monospace(format!(
                                 "0x{:04X} {:?} {:?}",
                                 object.type_code, object.access, object.pdo
@@ -1083,7 +1085,7 @@ impl DescriptionWorkbench {
                 egui::ScrollArea::vertical()
                     .id_salt("canopen-import-diagnostics")
                     .max_height(140.0)
-                    .show_rows(ui, components::table_row_content_height(ui), loaded.diagnostics.len(), |ui, visible| {
+                    .show_rows(ui, row_height, loaded.diagnostics.len(), |ui, visible| {
                         for diagnostic in &loaded.diagnostics[visible] {
                             let text = format!(
                                 "Line {} · {:?} · {:?}",
