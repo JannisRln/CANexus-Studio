@@ -247,7 +247,7 @@ impl Preferences {
         ui.small("Observed list changes only; identical reports are counted, not retained as new rows. No inferred fault clear or complete log.");
         ui.horizontal_wrapped(|ui| {
             let invalid = !self.source.trim().is_empty()
-                && self.source.trim().parse::<u8>().map_or(true, |value| value >= 254);
+                && !matches!(self.source.trim().parse::<u8>(), Ok(value) if value < 254);
             ds::text_field(
                 ui,
                 "Source address",

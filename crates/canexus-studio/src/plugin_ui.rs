@@ -1507,6 +1507,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn destructive_view_confirmation_requires_the_current_schema_and_view() {
+        use canexus_core::plugin_host::panel::{Error, Placement, SavedPanel};
+
+        let mut view = panel_session::View {
+            saved: SavedPanel::new("view-1", "example.echo", "panel", 1, Placement::Docked)
+                .unwrap(),
+            status: Status::Placeholder(Some(Error::IncompatibleState {
+                saved: 1,
+                current: 2,
+            })),
+            panel: None,
+        };
+        let reset = ViewChange::new(&view, ViewChangeKind::Reset);
+        assert!(reset.matches(&view));
+        view.status = Status::Hidden;
+        assert!(reset.operation(&view).is_none());
+        let remove = ViewChange::new(&view, ViewChangeKind::Remove);
+        view.saved =
+            SavedPanel::new("view-1", "example.echo", "panel", 2, Placement::Docked).unwrap();
+        assert!(remove.operation(&view).is_none());
+        let remove = ViewChange::new(&view, ViewChangeKind::Remove);
+        assert!(matches!(
+            remove.operation(&view),
+            Some(Operation::Remove { view }) if view == "view-1"
+        ));
+    }
+
+    #[test]
     fn plugin_filter_matches_identity_and_diagnostics_without_activation() {
         let row = Row {
             id: "example.echo".into(),

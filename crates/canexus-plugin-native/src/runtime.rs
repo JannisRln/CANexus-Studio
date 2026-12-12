@@ -482,6 +482,12 @@ mod tests {
             .map(|_| WorkerSlot::acquire().unwrap())
             .collect();
         assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
+        let called = std::cell::Cell::new(false);
+        assert!(matches!(
+            crate::panel_session::with_quiescent_sessions(|| called.set(true)),
+            Err(crate::panel_session::Error::Busy)
+        ));
+        assert!(!called.get());
         slots.pop();
         slots.push(WorkerSlot::acquire().unwrap());
         assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
@@ -491,6 +497,15 @@ mod tests {
         assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
         assert!(reserve_idle_workers().is_none());
         drop(reservation);
+        assert!(WorkerSlot::acquire().is_ok());
+        crate::panel_session::with_quiescent_sessions(|| {
+            assert!(matches!(WorkerSlot::acquire(), Err(FAULT_WORKER_LIMIT)));
+            assert!(matches!(
+                crate::panel_session::with_quiescent_sessions(|| ()),
+                Err(crate::panel_session::Error::Busy)
+            ));
+        })
+        .unwrap();
         assert!(WorkerSlot::acquire().is_ok());
     }
 }

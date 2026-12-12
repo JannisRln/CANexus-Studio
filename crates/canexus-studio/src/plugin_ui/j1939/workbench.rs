@@ -642,6 +642,57 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn passive_workbench_renders_all_pages_with_observed_and_missing_data() {
+        use canexus_studio::design_system::{self, Density};
+
+        let ctx = egui::Context::default();
+        design_system::configure_theme(&ctx);
+        let mut preferences = Preferences::default();
+        let mut view = View::default();
+        view.rows.insert(
+            1,
+            Row {
+                active: Some(List {
+                    sequence: 1,
+                    name: None,
+                    uncertain: true,
+                    lamps: 0,
+                    flash: 0,
+                    dtcs: std::sync::Arc::from([Dtc {
+                        spn: 1234,
+                        fmi: 5,
+                        occurrence_count: None,
+                    }]),
+                }),
+                ..Row::default()
+            },
+        );
+        view.dropped = 1;
+        for theme in [
+            egui::ThemePreference::System,
+            egui::ThemePreference::Light,
+            egui::ThemePreference::Dark,
+        ] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                design_system::configure_density(&ctx, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    ctx.set_pixels_per_point(scale);
+                    for page in [Page::Diagnostics, Page::Traffic, Page::Timeline] {
+                        preferences.page = page;
+                        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                            preferences.render(ui, &view, false);
+                        });
+                        output.textures_delta.clear();
+                    }
+                }
+            }
+        }
+        assert_eq!(view.dropped, 1);
+        assert_eq!(view.rows[&1].active.as_ref().unwrap().dtcs[0].spn, 1234);
+    }
+
+    #[test]
     fn filters_distinguish_missing_empty_active_and_uncertain_lists() {
         let mut row = Row::default();
         assert!(ecu_matches(10, &row, EcuFilter::All, "0xa"));
