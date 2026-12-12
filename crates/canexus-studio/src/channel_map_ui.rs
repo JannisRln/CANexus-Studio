@@ -1012,6 +1012,70 @@ data_bitrate = 2000000
     }
 
     #[test]
+    fn topology_view_state_is_independent_and_rendering_does_not_save() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let manifest = pdir.path().join("canexus.toml");
+        let before = fs::read(&manifest).unwrap();
+        let store = sdir.path().join(STORE_FILE);
+        let mut mapping = ChannelMapUi::new(Some(store.clone()));
+        mapping.start_load(&project);
+        settle(&mut mapping);
+        let rows = mapping.rows().to_vec();
+        let context = egui::Context::default();
+        design_system::configure_theme(&context);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            for density in [
+                design_system::Density::Compact,
+                design_system::Density::Comfortable,
+            ] {
+                design_system::configure_density(&context, density);
+                for (width, scale) in [(320.0, 1.0), (800.0, 1.5), (1100.0, 2.0)] {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 900.0),
+                        )),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(scale);
+                    let mut output = context.run_ui(input, |ui| {
+                        ui.push_id("first-topology", |ui| {
+                            let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
+                            ui.data_mut(|data| data.insert_temp(id, 1.25f32));
+                            saved_topology(ui, &project, &rows, 1);
+                            assert_eq!(
+                                ui.data_mut(|data| data.get_temp::<f32>(id)),
+                                Some(1.25)
+                            );
+                        });
+                        ui.push_id("second-topology", |ui| {
+                            let id = ui.scope_id().with(("saved-topology-zoom", 1u64));
+                            saved_topology(ui, &project, &rows, 1);
+                            assert_eq!(ui.data_mut(|data| data.get_temp::<f32>(id)), None);
+                        });
+                        ui.push_id("locked-mapping", |ui| {
+                            ui.add_enabled_ui(false, |ui| {
+                                mapping.ui(ui, &project, &[]);
+                            });
+                        });
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(mapping.rows(), rows.as_slice());
+                    assert!(!mapping.is_busy());
+                    assert!(!store.exists());
+                    assert_eq!(fs::read(&manifest).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn store_path_is_in_state_dir_and_not_in_a_project() {
         let dir = crate::workspace_layout::state_dir();
         let path = default_store_path();
