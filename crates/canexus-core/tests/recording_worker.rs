@@ -160,8 +160,16 @@ fn recorder_overflow_does_not_stop_capture_or_trace() {
         if sequence == 0 {
             result.unwrap();
             entered.recv_timeout(WAIT).unwrap();
+            let (status, queue) = recorder.status_with_queue();
+            assert_eq!(queue.queued_batches, 0);
+            assert_eq!(queue.capacity_batches, 1);
+            assert_eq!(status.unacknowledged_events(), 1);
         } else if sequence == 1 {
             result.unwrap();
+            let (status, queue) = recorder.status_with_queue();
+            assert_eq!(queue.queued_batches, 1);
+            assert_eq!(queue.capacity_batches, 1);
+            assert_eq!(status.unacknowledged_events(), 2);
         } else {
             assert_eq!(
                 result,
@@ -170,7 +178,9 @@ fn recorder_overflow_does_not_stop_capture_or_trace() {
         }
     }
 
-    let fault = recorder.status();
+    let (fault, queue) = recorder.status_with_queue();
+    assert_eq!(queue.queued_batches, 0);
+    assert_eq!(queue.capacity_batches, 1);
     assert_eq!(
         fault.phase,
         RecordingPhase::Incomplete(RecordingFailure::QueueFull)
