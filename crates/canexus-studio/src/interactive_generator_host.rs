@@ -3,7 +3,10 @@
 //! The project owns portable definitions and the capture worker owns the
 //! runtime. This registry owns neither. It never schedules or transmits frames.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use canexus_core::{
     can::{payload_len_from_dlc, CanFormat, CanFrameFlags, CanId},
@@ -17,6 +20,7 @@ use canexus_core::{
 use canexus_project::{
     interactive_generator::{GeneratorConfig, MessageConfig, SendMode},
     interactive_generator_binding::{GeneratorBinding, ResolvedDbc},
+    new_workspace_id,
 };
 
 use crate::interactive_generator_ui::{DbcKey, Draft, Message, Mode, Signal, Status};
@@ -324,4 +328,73 @@ pub fn project_message(
         problem,
         status: project_status(runtime, pending),
     }
+}
+
+/// Copy a lossless, bounded subset of the portable definition. Include only
+/// referenced groups; keep DBC values and waveform definitions intact.
+pub fn copy_messages(config: &GeneratorConfig, selected: &[String]) -> Result<String, String> {
+    config.validate()?;
+    if selected.is_empty() {
+        return Err("select at least one message".into());
+    }
+    let ids: BTreeSet<_> = selected.iter().collect();
+    if ids.len() != selected.len() {
+        return Err("duplicate selected message".into());
+    }
+    let mut subset = GeneratorConfig::default();
+    subset.messages = config
+        .messages
+        .iter()
+        .filter(|row| ids.contains(&row.id))
+        .cloned()
+        .collect();
+    if subset.messages.len() != selected.len() {
+        return Err("selected message no longer exists".into());
+    }
+    subset.groups = config
+        .groups
+        .iter()
+        .filter(|group| {
+            subset
+                .messages
+                .iter()
+                .any(|row| row.group.as_ref() == Some(&group.id))
+        })
+        .cloned()
+        .collect();
+    subset.encode()
+}
+
+/// Validate a complete clipboard candidate and allocate fresh group and row
+/// IDs. Return a new portable draft; the caller owns explicit project editing
+/// and save. No runtime, permission or active state is copied.
+pub fn paste_messages(config: &GeneratorConfig, text: &str) -> Result<GeneratorConfig, String> {
+    config.validate()?;
+    let mut incoming = GeneratorConfig::decode(text)?;
+    if incoming.messages.is_empty() {
+        return Err("clipboard contains no messages".into());
+    }
+    let mut candidate = config.clone();
+    let mut group_ids = BTreeMap::new();
+    for mut group in incoming.groups.drain(..) {
+        let fresh = new_workspace_id()?;
+        group_ids.insert(group.id, fresh.clone());
+        group.id = fresh;
+        candidate.groups.push(group);
+    }
+    for mut row in incoming.messages.drain(..) {
+        row.id = new_workspace_id()?;
+        row.group = row
+            .group
+            .map(|group| {
+                group_ids
+                    .get(&group)
+                    .cloned()
+                    .ok_or("missing clipboard group")
+            })
+            .transpose()?;
+        candidate.messages.push(row);
+    }
+    candidate.encode()?;
+    Ok(candidate)
 }

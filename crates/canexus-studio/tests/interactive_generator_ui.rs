@@ -282,3 +282,49 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     assert_eq!(due[0].job, second_runs[0].job);
     assert_eq!(due[0].frame.data(), &[42; 12]);
 }
+
+#[test]
+fn clipboard_round_trip_preserves_definitions_and_allocates_fresh_ids() {
+    use canexus_project::interactive_generator::{
+        GeneratorConfig, MessageConfig, MessageGroup, SendMode,
+    };
+    use canexus_studio::interactive_generator_host::{copy_messages, paste_messages};
+
+    let mut config = GeneratorConfig::default();
+    config.groups.push(MessageGroup {
+        id: "group-a".into(),
+        name: "Group A".into(),
+    });
+    config.messages.push(MessageConfig {
+        id: "row-a".into(),
+        name: "Frame".into(),
+        group: Some("group-a".into()),
+        enabled: true,
+        channel: "powertrain".into(),
+        can_id: 0x123,
+        extended: false,
+        fd: true,
+        brs: true,
+        payload: vec![42; 12],
+        mode: SendMode::Cyclic,
+        period_ms: 10,
+        delay_ms: 5,
+        repetitions: 2,
+        dbc: None,
+        waveform: None,
+    });
+    let text = copy_messages(&config, &["row-a".into()]).unwrap();
+    let candidate = paste_messages(&config, &text).unwrap();
+    assert_eq!(candidate.messages.len(), 2);
+    assert_eq!(candidate.groups.len(), 2);
+    assert_ne!(candidate.messages[0].id, candidate.messages[1].id);
+    assert_ne!(candidate.groups[0].id, candidate.groups[1].id);
+    let mut copied = candidate.messages[1].clone();
+    assert_eq!(copied.group.as_ref(), Some(&candidate.groups[1].id));
+    copied.id.clone_from(&config.messages[0].id);
+    copied.group.clone_from(&config.messages[0].group);
+    assert_eq!(copied, config.messages[0]);
+    assert!(copy_messages(&config, &["missing".into()]).is_err());
+    assert!(paste_messages(&config, "invalid config").is_err());
+    assert_eq!(config.messages.len(), 1);
+}
