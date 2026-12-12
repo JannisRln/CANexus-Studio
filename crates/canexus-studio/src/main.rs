@@ -1100,32 +1100,34 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
         (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
     ) {
-        trace_tools::TraceTools::note_hover(ui, *panel);
-        Self::trace_toolbar(
-            ui,
-            (snapshot, page_index, frozen),
-            trace,
-            panel,
-            (jump_to_live, freeze_toggle),
-        );
-        Self::trace_status(ui, snapshot, page_index, frozen, trace, *panel);
-        let mode = trace.mode;
-        let groups = &trace.controls.get(mode).groups;
-        if groups.active() {
-            if let Err(error) = groups.compile(preset_ui.dbc) {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
-            }
-        }
-        ui.push_id(mode == TraceMode::Fixed, |ui| {
-            Self::trace_view(
+        design_system::native_scope(ui, |ui| {
+            trace_tools::TraceTools::note_hover(ui, *panel);
+            Self::trace_toolbar(
                 ui,
-                snapshot,
-                mode,
+                (snapshot, page_index, frozen),
                 trace,
-                inspector_source,
                 panel,
-                preset_ui,
-            )
+                (jump_to_live, freeze_toggle),
+            );
+            Self::trace_status(ui, snapshot, page_index, frozen, trace, *panel);
+            let mode = trace.mode;
+            let groups = &trace.controls.get(mode).groups;
+            if groups.active() {
+                if let Err(error) = groups.compile(preset_ui.dbc) {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
+                }
+            }
+            ui.push_id(mode == TraceMode::Fixed, |ui| {
+                Self::trace_view(
+                    ui,
+                    snapshot,
+                    mode,
+                    trace,
+                    inspector_source,
+                    panel,
+                    preset_ui,
+                )
+            });
         });
     }
 
@@ -1257,8 +1259,8 @@ impl Panels<'_> {
                 mode,
                 *panel == Panel::ComparisonTrace,
             );
-            // Last toolbar item: existing Tab paths only gain one stop here.
-            trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
+            // Keep Find and Export together before the bookmark controls.
+            trace.tools.toolbar(ui, *panel);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
         });
     }
@@ -1902,6 +1904,7 @@ impl Panels<'_> {
                 let line = layout.line_of(merged.position_of_frame(frame_index));
                 scroll = scroll.vertical_scroll_offset(line.saturating_sub(2) as f32 * height);
             }
+            let theme = design_system::theme_for(ui.visuals());
             let scroll_output = scroll.show_rows(ui, line_height, total_lines, |ui, visible| {
                 let lines = layout.visible_lines(merged.len(), visible);
                 let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
@@ -1999,7 +2002,6 @@ impl Panels<'_> {
                             ) {
                                 text.font(design_system::TypographyRole::MonoMd.font())
                             } else if column == Column::Dir {
-                                let theme = design_system::theme_for(ui.visuals());
                                 text.color(match event.direction {
                                     canexus_core::event::EventDirection::Rx => theme.primary,
                                     canexus_core::event::EventDirection::Tx => theme.tertiary,
@@ -2124,7 +2126,6 @@ impl Panels<'_> {
                             });
                         }
                     });
-                    let theme = design_system::theme_for(ui.visuals());
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
                         if ui.rect_contains_pointer(scope.response.rect) {
                             Some(theme.surface_container_high)

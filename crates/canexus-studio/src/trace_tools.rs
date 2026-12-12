@@ -7,12 +7,9 @@
 //!
 //! # Keyboard order
 //!
-//! The only always-present widget is the `Export…` button, appended as the
-//! last item of the toolbar row, so every existing Tab path to the filter
-//! fields, headers and rows keeps its order and only gains one stop after
-//! the toolbar. The search bar exists only after Ctrl+F (or the context menu
-//! item) and sits between the column headers and the rows; the export dialog
-//! is a separate window that exists only while open.
+//! Export and Find occupy the toolbar tail. The search bar is opened by the
+//! Find button, Ctrl+F or the context menu and sits between the column
+//! headers and rows. The export dialog exists only while open.
 
 use std::{
     collections::BTreeSet,
@@ -315,19 +312,20 @@ impl TraceTools {
     /// Row background of selected and matching rows, if any.
     pub(crate) fn row_fill(&self, key: u64, visuals: &egui::Visuals) -> Option<egui::Color32> {
         if self.selection.contains(key) {
-            Some(visuals.selection.bg_fill.gamma_multiply(0.6))
+            Some(canexus_studio::design_system::theme_for(visuals).surface_container_highest)
         } else if self.search.open && self.search.is_current(key) {
-            Some(StatusKind::Warning.foreground(visuals).gamma_multiply(0.55))
+            Some(StatusKind::Warning.container(visuals).0)
         } else if self.search.open && self.search.is_match(key) {
-            Some(StatusKind::Warning.foreground(visuals).gamma_multiply(0.22))
+            Some(StatusKind::Warning.container(visuals).0.gamma_multiply(0.55))
         } else {
             None
         }
     }
 
-    /// Toolbar tail: the Export button, selection count and notices. Also
-    /// polls a running export so the result arrives while the dialog is shut.
-    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, comparison: bool) {
+    /// Toolbar tail: Export and Find. Also polls a running export so the
+    /// result arrives while the dialog is shut.
+    pub(crate) fn toolbar(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        let comparison = panel == Panel::ComparisonTrace;
         if let Some(job) = &self.export.job {
             if let Some(result) = job.poll() {
                 self.export.job = None;
@@ -354,6 +352,23 @@ impl TraceTools {
         }
         if button.clicked() {
             self.export.open = true;
+        }
+        let name = if comparison { "Comparison Find" } else { "Find" };
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Search,
+            name,
+            "Find in loaded rows (Ctrl+F)",
+            Some(self.search.open),
+            true,
+        )
+        .clicked()
+        {
+            if self.search.open {
+                self.search.close();
+            } else {
+                self.search.open();
+            }
         }
     }
 
@@ -1074,7 +1089,7 @@ mod tests {
         };
         let mut scroll = None;
         let mut output = ctx.run_ui(raw, |ui| {
-            tools.toolbar(ui, false);
+            tools.toolbar(ui, Panel::Trace);
             scroll = tools.frame(
                 ui,
                 &FrameInput {
@@ -1320,11 +1335,11 @@ mod tests {
             let visuals = &style.visuals;
             assert_eq!(
                 tools.row_fill(1, visuals),
-                Some(visuals.selection.bg_fill.gamma_multiply(0.6))
+                Some(canexus_studio::design_system::theme_for(visuals).surface_container_highest)
             );
             assert_eq!(
                 tools.row_fill(2, visuals),
-                Some(StatusKind::Warning.foreground(visuals).gamma_multiply(0.22))
+                Some(StatusKind::Warning.container(visuals).0.gamma_multiply(0.55))
             );
         }
     }

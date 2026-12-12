@@ -290,55 +290,64 @@ fn live_end_offset_counts_child_lines() {
 
 #[test]
 fn virtual_trace_rows_keep_constant_pitch_at_different_scroll_positions() {
+    use canexus_studio::design_system::{configure_density, configure_theme, Density};
+
     const TOTAL: usize = 2048;
-    for (height, offset_row) in [(360.0, 0), (760.0, 1500)] {
-        let context = egui::Context::default();
-        for _ in 0..2 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1000.0, height),
-                )),
-                ..Default::default()
-            };
-            let mut frame_output = context.run_ui(input, |ui| {
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
-                    let pitch = LINE_HEIGHT + ui.spacing().item_spacing.y;
-                    let output = egui::ScrollArea::vertical()
-                        .content_margin(egui::Margin::ZERO)
-                        .vertical_scroll_offset(offset_row as f32 * pitch)
-                        .show_rows(ui, LINE_HEIGHT, TOTAL, |ui, visible| {
-                            assert!(visible.len() > 3 && visible.len() < 100);
-                            assert_eq!(visible.start, offset_row);
-                            let mut previous: Option<f32> = None;
-                            for index in visible {
-                                let expected_top = ui.cursor().top();
-                                let builder = row_builder(ui, ui.make_persistent_id(index));
-                                let row = ui.scope_builder(builder, |ui| {
-                                    ui.add_sized(
-                                        [110.0, LINE_HEIGHT],
-                                        egui::Button::new(index.to_string()).truncate(),
-                                    );
-                                    ui.add_sized(
-                                        [120.0, LINE_HEIGHT],
-                                        egui::Label::new("CAN 1").truncate(),
-                                    );
-                                });
-                                let rect = row.response.rect;
-                                assert!((rect.top() - expected_top).abs() < 1.0);
-                                assert!((rect.height() - LINE_HEIGHT).abs() < 1.0);
-                                if let Some(top) = previous {
-                                    assert!((rect.top() - top - pitch).abs() < 1.0);
+    for density in [Density::Compact, Density::Comfortable] {
+        for (height, offset_row) in [(360.0, 0), (760.0, 1500)] {
+            let context = egui::Context::default();
+            configure_theme(&context);
+            configure_density(&context, density);
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, height),
+                    )),
+                    ..Default::default()
+                };
+                let mut frame_output = context.run_ui(input, |ui| {
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
+                        let row_height = line_height(ui);
+                        let pitch = row_height + ui.spacing().item_spacing.y;
+                        assert_eq!(pitch, density.metrics().table_row);
+                        ui.spacing_mut().interact_size.y = row_height;
+                        let output = egui::ScrollArea::vertical()
+                            .content_margin(egui::Margin::ZERO)
+                            .vertical_scroll_offset(offset_row as f32 * pitch)
+                            .show_rows(ui, row_height, TOTAL, |ui, visible| {
+                                assert!(visible.len() > 3 && visible.len() < 100);
+                                assert_eq!(visible.start, offset_row);
+                                let mut previous: Option<f32> = None;
+                                for index in visible {
+                                    let expected_top = ui.cursor().top();
+                                    let builder = row_builder(ui, ui.make_persistent_id(index));
+                                    let row = ui.scope_builder(builder, |ui| {
+                                        ui.add_sized(
+                                            [110.0, row_height],
+                                            egui::Button::new(index.to_string()).truncate(),
+                                        );
+                                        ui.add_sized(
+                                            [120.0, row_height],
+                                            egui::Label::new("CAN 1").truncate(),
+                                        );
+                                    });
+                                    let rect = row.response.rect;
+                                    assert!((rect.top() - expected_top).abs() < 1.0);
+                                    assert!((rect.height() - row_height).abs() < 1.0);
+                                    if let Some(top) = previous {
+                                        assert!((rect.top() - top - pitch).abs() < 1.0);
+                                    }
+                                    previous = Some(rect.top());
                                 }
-                                previous = Some(rect.top());
-                            }
-                        });
-                    let expected_height = TOTAL as f32 * pitch - ui.spacing().item_spacing.y;
-                    assert!((output.content_size.y - expected_height).abs() < 1.0);
+                            });
+                        let expected_height = TOTAL as f32 * pitch - ui.spacing().item_spacing.y;
+                        assert!((output.content_size.y - expected_height).abs() < 1.0);
+                    });
                 });
-            });
-            frame_output.textures_delta.clear();
+                frame_output.textures_delta.clear();
+            }
         }
     }
 }
