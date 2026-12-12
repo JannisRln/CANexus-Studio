@@ -125,7 +125,9 @@ existing `WorkspaceEdit::save_project` contract and native Craft host.
   (no manifest or page publication), malformed external manifest and failed
   reload (retained baseline and draft, explicit repair/reload/retry), and
   two actual Git worktrees with distinct resource contents and independent
-  root/page saves, reopen and clean no-op Git status.
+  root/page saves, reopen and clean no-op Git status. A further fixture
+  retains an unavailable widget's opaque configuration and version through
+  a channel-only manifest save and reopen without rewriting its page.
 - Traceability: REQ-PROJ-011/012, accepted REQ-UX-023; proposed
   REQ-GIT-003/005/006/008, REQ-PATH-003/010 and REQ-SCR-012. The DBC
   fixture tests resource path isolation, not DBC parsing or hardware.

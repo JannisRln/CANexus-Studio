@@ -1365,4 +1365,54 @@ mod project_save_tests {
             assert!(git(root, &["status", "--porcelain"]).is_empty());
         }
     }
+
+    #[test]
+    fn unrelated_manifest_save_preserves_unavailable_widget_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let widget = crate::WidgetInstance {
+            id: "external-widget".into(),
+            kind: "vendor.unavailable".into(),
+            title: "Unavailable provider".into(),
+            configuration_version: 99,
+            configuration: "future = 'opaque'\n".into(),
+        };
+        let mut analysis = page("Analysis").pages()[0].clone();
+        analysis.root = Some("tabs".into());
+        analysis.widgets.push(widget.clone());
+        analysis.nodes.push(crate::DockNode::Tabs {
+            id: "tabs".into(),
+            widgets: vec![widget.id.clone()],
+            active: 0,
+        });
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let mut draft = editor.saved_draft().unwrap();
+        draft.workspace =
+            Some(WorkspaceDefinition::new("analysis".into(), vec![analysis]).unwrap());
+        assert!(editor.save_project(&draft).unwrap().is_complete());
+        let page_path = directory.path().join("canexus/pages/analysis.toml");
+        let bytes = fs::read(&page_path).unwrap();
+
+        let mut reopened = WorkspaceEdit::open(&path).unwrap();
+        let mut draft = reopened.saved_draft().unwrap();
+        assert_eq!(
+            draft.workspace.as_ref().unwrap().pages()[0].widgets,
+            vec![widget.clone()]
+        );
+        draft.channels = Some(channels(500_000));
+        let report = reopened.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].relative_path, "canexus.toml");
+        assert_eq!(fs::read(&page_path).unwrap(), bytes);
+
+        let mut reopened = WorkspaceEdit::open(&path).unwrap();
+        assert_eq!(
+            reopened.workspace().unwrap().pages()[0].widgets,
+            vec![widget]
+        );
+        assert!(reopened.save_project(&draft).unwrap().files.is_empty());
+        assert_eq!(fs::read(&page_path).unwrap(), bytes);
+    }
 }
