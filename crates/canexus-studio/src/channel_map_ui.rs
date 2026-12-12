@@ -28,7 +28,7 @@ use crate::{
         components::{self, ButtonKind, StatusKind},
         Radius, Spacing, TypographyRole,
     },
-    hardware_source::{project_channels, ChannelRow},
+    hardware_source::{project_channels, ChannelRequest, ChannelRow},
 };
 
 /// Backends offered in the combo box (identifiers accepted by `channel_map`).
@@ -139,11 +139,11 @@ pub(crate) fn display_rows(rows: &[ResolvedChannel]) -> Vec<DisplayRow> {
 }
 
 /// Evidence about the saved Vector capture plan, not about an active session.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 enum VectorPlanEvidence {
     NoChannels,
     OtherBackend,
-    Validated(usize),
+    Validated(Vec<ChannelRequest>),
     Invalid(String),
 }
 
@@ -167,7 +167,7 @@ fn vector_plan_evidence(
         return VectorPlanEvidence::OtherBackend;
     }
     match project_channels(project, rows, devices) {
-        Ok(plan) => VectorPlanEvidence::Validated(plan.len()),
+        Ok(plan) => VectorPlanEvidence::Validated(plan),
         Err(error) => VectorPlanEvidence::Invalid(error),
     }
 }
@@ -260,6 +260,16 @@ impl Draft {
                 ..Self::default()
             },
         }
+    }
+
+    /// Whether this draft differs from its last saved local selector.
+    fn is_dirty(&self, saved: Option<&DeviceSelector>) -> bool {
+        *self != Self::from_selector(saved)
+    }
+
+    /// Resets only the editable text; no store operation is submitted.
+    fn discard(&mut self, saved: Option<&DeviceSelector>) {
+        *self = Self::from_selector(saved);
     }
 
     /// Populates only the editable draft from a concrete discovered endpoint.
@@ -586,13 +596,39 @@ impl ChannelMapUi {
                         });
                     });
                 }
+                let dirty = row.declared && draft.is_dirty(row.selector.as_ref());
+                let validation = dirty.then(|| draft.selector());
+                if dirty {
+                    components::status(ui, StatusKind::Info, "Unsaved local mapping");
+                }
+                if let Some(Err(error)) = &validation {
+                    components::status(ui, StatusKind::Error, &error.to_string());
+                }
+                let valid = validation.as_ref().is_some_and(Result::is_ok);
                 ui.horizontal_wrapped(|ui| {
                     if row.declared
-                        && components::button(ui, ButtonKind::Primary, "Save mapping", editable)
-                            .on_hover_text(format!("Save the mapping of {}", row.name))
-                            .clicked()
+                        && components::button(
+                            ui,
+                            ButtonKind::Primary,
+                            "Save mapping",
+                            editable && valid,
+                        )
+                        .on_hover_text(format!("Save the mapping of {}", row.name))
+                        .clicked()
                     {
                         save = Some(row.name.clone());
+                    }
+                    if row.declared
+                        && components::button(
+                            ui,
+                            ButtonKind::Secondary,
+                            "Discard mapping draft",
+                            editable && dirty,
+                        )
+                        .on_hover_text("Restore the saved selector without writing to disk")
+                        .clicked()
+                    {
+                        draft.discard(row.selector.as_ref());
                     }
                     if components::button(
                         ui,
@@ -654,12 +690,20 @@ impl ChannelMapUi {
                         "Not evaluated: non-Vector mapping",
                     );
                 }
-                VectorPlanEvidence::Validated(count) => {
+                VectorPlanEvidence::Validated(plan) => {
                     components::status(
                         ui,
                         StatusKind::Success,
-                        &format!("Validated {count} channel(s) against last discovery"),
+                        &format!("Validated {} channel(s) against last discovery", plan.len()),
                     );
+                    egui::CollapsingHeader::new("Validated Vector bit timing")
+                        .id_salt("vector-plan-timing")
+                        .show(ui, |ui| {
+                            ui.label("Computed capture-plan values, not hardware readback.");
+                            for (name, channel) in project.definition.channels.keys().zip(&plan) {
+                                show_vector_timing(ui, name, channel);
+                            }
+                        });
                 }
                 VectorPlanEvidence::Invalid(error) => {
                     components::status(ui, StatusKind::Warning, &error);
@@ -689,6 +733,32 @@ impl ChannelMapUi {
                 saved_topology(ui, project, rows, self.generation);
             });
     }
+}
+
+/// Displays the actual timing generated by the existing Vector capture planner.
+fn show_vector_timing(ui: &mut egui::Ui, name: &str, channel: &ChannelRequest) {
+    let timing = &channel.timing;
+    ui.push_id(name, |ui| {
+        ui.strong(name);
+        ui.label(channel.device_label());
+        ui.monospace(format!("Nominal: {} bit/s", timing.nominal_bitrate));
+        if timing.data_bitrate == 0 {
+            ui.label("Classic CAN: driver selects sample point and segments");
+        } else {
+            ui.monospace(format!(
+                "Data: {} bit/s · clock: {} Hz",
+                timing.data_bitrate, timing.clock_hz
+            ));
+            ui.monospace(format!(
+                "Nominal: BRP {} · TSEG1 {} · TSEG2 {} · SJW {}",
+                timing.nominal_brp, timing.nominal_tseg1, timing.nominal_tseg2, timing.nominal_sjw
+            ));
+            ui.monospace(format!(
+                "Data: BRP {} · TSEG1 {} · TSEG2 {} · SJW {}",
+                timing.data_brp, timing.data_tseg1, timing.data_tseg2, timing.data_sjw
+            ));
+        }
+    });
 }
 
 /// A configured association exists only for an unambiguous declared mapping.
@@ -988,10 +1058,20 @@ data_bitrate = 2000000
             mapped("Power", "vector", "4711", "controller:1"),
         ];
         let discovered = [row(0, 0), row(1, 1)];
-        assert_eq!(
-            vector_plan_evidence(&project, &mappings, &discovered),
-            VectorPlanEvidence::Validated(2)
-        );
+        let VectorPlanEvidence::Validated(plan) =
+            vector_plan_evidence(&project, &mappings, &discovered)
+        else {
+            panic!("expected a validated Vector plan");
+        };
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].timing.nominal_bitrate, 250_000);
+        assert_eq!(plan[0].timing.data_bitrate, 0);
+        assert_eq!(plan[1].timing.nominal_bitrate, 500_000);
+        assert_eq!(plan[1].timing.data_bitrate, 2_000_000);
+        assert_eq!(plan[1].timing.clock_hz, 80_000_000);
+        assert!(plan[1].timing.nominal_tseg1 > 0);
+        assert!(plan[1].timing.data_tseg1 > 0);
+        assert!(plan.iter().all(|channel| !channel.transmit()));
         for devices in [
             vec![],
             vec![row(0, 0), row(1, 0)],
@@ -1018,10 +1098,26 @@ data_bitrate = 2000000
             mapped("Drive", "virtual", "v0", "0"),
             mapped("Power", "virtual", "v1", "1"),
         ];
-        assert_eq!(
+        assert!(matches!(
             vector_plan_evidence(&project, &virtual_mappings, &[]),
             VectorPlanEvidence::OtherBackend
-        );
+        ));
+    }
+
+    #[test]
+    fn discard_mapping_draft_restores_saved_selector_without_store_write() {
+        let saved = DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap();
+        let mut draft = Draft::from_selector(Some(&saved));
+        assert!(!draft.is_dirty(Some(&saved)));
+        draft.device.clear();
+        assert!(draft.is_dirty(Some(&saved)));
+        assert!(draft.selector().is_err());
+        draft.discard(Some(&saved));
+        assert!(!draft.is_dirty(Some(&saved)));
+        assert_eq!(draft.selector().unwrap(), saved);
+
+        draft.discard(None);
+        assert!(!draft.is_dirty(None));
     }
 
     #[test]
