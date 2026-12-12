@@ -745,7 +745,6 @@ fn shared_plugin_host_receives_both_transports_and_fences_old_feeds() {
     assert_eq!(budget.live_bytes(), 0);
 }
 
-
 // Private test representation only: do not expose this as a recording format.
 struct FixtureDirectory(PathBuf);
 
@@ -939,7 +938,10 @@ fn mixed_capture_persists_fixture_bytes_and_correlates_only_calibrated_epochs() 
     let eth_point = eth_mapping.map(eth_epoch, eth_stamps[1]).unwrap();
     assert_eq!(eth_point.bounds_ns(), (8, 12));
     assert_eq!(eth_point.original(), eth_stamps[1]);
-    assert_eq!(eth_point.compare(can_point), TemporalRelation::Indeterminate);
+    assert_eq!(
+        eth_point.compare(can_point),
+        TemporalRelation::Indeterminate
+    );
     assert_eq!(
         eth_mapping
             .map(eth_epoch, eth_stamps[0])
@@ -971,7 +973,8 @@ fn mixed_capture_persists_fixture_bytes_and_correlates_only_calibrated_epochs() 
     // Reopen only after successful finalization; compare exact original data
     // including the remote-frame DLC, empty payload, and FD metadata.
     let mut expected_can =
-        b"1 0 0 0 2 1/1 Synthetic Uncorrelated Rx\n291 false Classic false false false 2 2\n".to_vec();
+        b"1 0 0 0 2 1/1 Synthetic Uncorrelated Rx\n291 false Classic false false false 2 2\n"
+            .to_vec();
     expected_can.extend_from_slice(&[0x12, 0x34]);
     expected_can.extend_from_slice(
         b"1 1 1 10 2 1/1 Synthetic Uncorrelated Rx\n1752286 true Fd true false false 15 64\n",
@@ -985,7 +988,10 @@ fn mixed_capture_persists_fixture_bytes_and_correlates_only_calibrated_epochs() 
     expected_eth.extend_from_slice(&bytes);
     expected_eth.extend_from_slice(b"8 1 3 10 9 125/2 Synthetic Uncorrelated Rx\n9014\n");
     expected_eth.extend_from_slice(&bytes);
-    assert_eq!(fs::read(directory.0.join("ethernet")).unwrap(), expected_eth);
+    assert_eq!(
+        fs::read(directory.0.join("ethernet")).unwrap(),
+        expected_eth
+    );
 
     // A restart creates a new generation even if the source clock ID repeats.
     let Reply::Started(restarted) = service
@@ -1002,10 +1008,7 @@ fn mixed_capture_persists_fixture_bytes_and_correlates_only_calibrated_epochs() 
         panic!("expected restarted capture");
     };
     assert_eq!(
-        eth_mapping.map(
-            restarted.generation().clock_epoch(ETH_CLOCK),
-            eth_stamps[1]
-        ),
+        eth_mapping.map(restarted.generation().clock_epoch(ETH_CLOCK), eth_stamps[1]),
         Err(CorrelationError::SourceMismatch)
     );
     stop(&mut service, client, restarted);
