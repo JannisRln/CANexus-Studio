@@ -9,7 +9,7 @@
 //! the ring capacity of each signal.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
 };
 
@@ -17,6 +17,11 @@ use canexus_core::{
     can::{CanFrame, CanId},
     event::{Observed, RawEventId},
     statistics::{summarize, SampleStatistics},
+};
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    TypographyRole,
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 use serde::{Deserialize, Serialize};
@@ -273,6 +278,8 @@ pub struct PlotState {
     link_status: Option<String>,
     /// None selects the standalone view; Some filters the shared decoded series.
     selection: Option<HashSet<SignalKey>>,
+    hidden: HashSet<SignalKey>,
+    manual_y: HashMap<SignalKey, (f64, f64)>,
 }
 
 impl Default for PlotState {
@@ -290,6 +297,8 @@ impl Default for PlotState {
             inspection: None,
             link_status: None,
             selection: None,
+            hidden: HashSet::new(),
+            manual_y: HashMap::new(),
         }
     }
 }
@@ -302,6 +311,8 @@ impl PlotState {
             self.inspection = None;
             self.link_status = None;
         }
+        self.hidden.retain(|key| keys.contains(key));
+        self.manual_y.retain(|key, _| keys.contains(key));
         self.selection = Some(keys);
     }
 
@@ -440,6 +451,8 @@ pub struct LegendEntry {
     pub color: usize,
     /// `Message.Signal [unit]`.
     pub title: String,
+    /// Physical unit used on the independent vertical scale.
+    pub unit: String,
     /// Value (and label) at the cursor, or the latest value.
     pub readout: String,
     sample: Option<(RawEventId, f64)>,
@@ -486,7 +499,7 @@ fn readout(series: &Series, sample: Option<&Sample>) -> String {
     let Some(sample) = sample else {
         return "no data".to_owned();
     };
-    if !sample.valid {
+    if !plottable(sample) {
         return "invalid".to_owned();
     }
     let mut text = format_value(sample.value);
@@ -594,7 +607,12 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         let first = samples.partition_point(|sample| sample.t < view.0);
         let last = samples.partition_point(|sample| sample.t <= view.1);
         let range = first.saturating_sub(1)..(last + 1).min(samples.len());
-        windows.push((series.meta.color, samples.range(range).copied().collect()));
+        let window = if plot.hidden.contains(&series.meta.key) {
+            Vec::new()
+        } else {
+            samples.range(range).copied().collect()
+        };
+        windows.push((series.meta.color, window));
         let shown = match (plot.pinned_event, cursor) {
             (Some(id), Some(t)) => {
                 let first = samples.partition_point(|sample| sample.t < t);
@@ -611,17 +629,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         } else {
             format!(" [{}]", series.meta.unit)
         };
-        let shared = state
-            .series()
-            .iter()
-            .filter(|other| other.meta.key == series.meta.key)
-            .count()
-            > 1;
-        let bus = if shared {
-            format!(" @{}", series.bus.label())
-        } else {
-            String::new()
-        };
+        let bus = format!(" @{} · DBC #{}", series.bus.label(), series.meta.key.dbc);
         legend.push(LegendEntry {
             key: series.meta.key.clone(),
             color: series.meta.color,
@@ -629,6 +637,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 "{}.{}{}{}",
                 series.meta.message_name, series.meta.key.signal, unit, bus
             ),
+            unit: series.meta.unit.clone(),
             readout: readout(series, shown),
             sample: shown.map(|sample| (sample.event_id, sample.t)),
             samples: series.len(),
@@ -732,34 +741,54 @@ pub fn nice_step(raw: f64) -> f64 {
 impl PlotState {
     /// Draws the plot and returns signals the user removed via the legend.
     pub fn show(&mut self, ui: &mut egui::Ui, hub: &SignalHub) -> Vec<SignalKey> {
+        design_system::native_scope(ui, |ui| self.show_native(ui, hub)).inner
+    }
+
+    fn show_native(&mut self, ui: &mut egui::Ui, hub: &SignalHub) -> Vec<SignalKey> {
         let mut removed = Vec::new();
         let mut measure_visible = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.follow, "Follow live").on_hover_text(
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            ds::checkbox(ui, &mut self.follow, "Follow live").on_hover_text(
                 "Keep the right edge at the newest data. Dragging the plot stops following.",
             );
-            ui.selectable_value(&mut self.lanes, LaneMode::Overlay, "Overlay")
-                .on_hover_text("One frame; each signal auto-scaled to its own range");
-            ui.selectable_value(&mut self.lanes, LaneMode::Lanes, "Lanes")
-                .on_hover_text("One normalised lane per signal");
-            if ui.button("Fit all").clicked() {
+            if ds::toggle_button(ui, self.lanes == LaneMode::Overlay, "Overlay", true)
+                .on_hover_text("Independent signal scales; no shared physical Y axis")
+                .clicked()
+            {
+                self.lanes = LaneMode::Overlay;
+            }
+            if ds::toggle_button(ui, self.lanes == LaneMode::Lanes, "Lanes", true)
+                .on_hover_text("One independent physical scale per signal and bus")
+                .clicked()
+            {
+                self.lanes = LaneMode::Lanes;
+            }
+            if ds::button(ui, ButtonKind::Secondary, "Fit all", true).clicked() {
                 self.fit();
             }
-            if ui.button("Reset view").clicked() {
+            if ds::button(ui, ButtonKind::Secondary, "Fit Y axes", true).clicked() {
+                self.manual_y.clear();
+            }
+            if ds::button(ui, ButtonKind::Quiet, "Reset view", true).clicked() {
                 self.reset_view();
             }
-            if ui.button("Measure visible range").clicked() {
+            if ds::button(ui, ButtonKind::Secondary, "Measure visible range", true).clicked() {
                 measure_visible = true;
             }
-            if self.measurement.is_some() && ui.button("Clear measurement").clicked() {
+            if self.measurement.is_some()
+                && ds::button(ui, ButtonKind::Quiet, "Clear measurement", true).clicked()
+            {
                 self.measurement = None;
             }
-            if self.pinned_t.is_some() && ui.button("Clear pinned cursor").clicked() {
+            if self.pinned_t.is_some()
+                && ds::button(ui, ButtonKind::Quiet, "Clear pinned cursor", true).clicked()
+            {
                 self.pinned_t = None;
                 self.pinned_event = None;
                 self.link_status = None;
             }
-            ui.weak("Wheel: zoom   Drag: pan   Click: pin cursor   Double-click: reset");
+            ui.monospace(format!("Window: {} s", format_value(self.follow_window)))
+                .on_hover_text("Wheel: zoom; drag: pan; click: pin cursor; double-click: reset");
         });
         let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
         if let Some((a, b)) = &mut self.measurement {
@@ -780,6 +809,10 @@ impl PlotState {
         }
         let captured = hub.with_state(|state| {
             self.sync_generation(state.data_generation());
+            self.hidden
+                .retain(|key| state.selection().iter().any(|meta| &meta.key == key));
+            self.manual_y
+                .retain(|key, _| state.selection().iter().any(|meta| &meta.key == key));
             if measure_visible {
                 self.measurement = Some(self.resolve_view(data_extent(state, self)));
             }
@@ -796,12 +829,19 @@ impl PlotState {
             }
         }
         if frame.legend.is_empty() {
-            ui.add_space(8.0);
-            ui.label("No signals selected. Tick signals in the Signals panel to plot them.");
+            ds::empty_state(ui, "No signal samples yet. Add signals in Signal Explorer.");
             return removed;
         }
-        for entry in &frame.legend {
-            ui.horizontal(|ui| {
+        for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
+            ui.horizontal_wrapped(|ui| {
+                let mut visible = !self.hidden.contains(&entry.key);
+                if ds::checkbox(ui, &mut visible, "Show").changed() {
+                    if visible {
+                        self.hidden.remove(&entry.key);
+                    } else {
+                        self.hidden.insert(entry.key.clone());
+                    }
+                }
                 let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
                 ui.painter()
                     .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
@@ -820,8 +860,35 @@ impl PlotState {
                     }
                 }
                 if entry.freshness == Freshness::Stale {
-                    ui.weak("stale");
+                    ds::status(ui, StatusKind::Warning, "Stale");
+                } else if entry.freshness == Freshness::NoData {
+                    ds::status(ui, StatusKind::Neutral, "No data");
                 }
+                ds::menu(ui, "Y scale", |ui| {
+                    let automatic = !self.manual_y.contains_key(&entry.key);
+                    let mut auto = automatic;
+                    ds::checkbox(ui, &mut auto, "Automatic");
+                    if auto {
+                        self.manual_y.remove(&entry.key);
+                    } else {
+                        let previous = self
+                            .manual_y
+                            .get(&entry.key)
+                            .copied()
+                            .or_else(|| trace.y.and_then(padded_y_range))
+                            .unwrap_or((0.0, 1.0));
+                        let (mut lo, mut hi) = previous;
+                        ds::numeric_field(ui, "Minimum", egui::DragValue::new(&mut lo));
+                        ds::numeric_field(ui, "Maximum", egui::DragValue::new(&mut hi));
+                        if valid_y_range(lo, hi) {
+                            self.manual_y.insert(entry.key.clone(), (lo, hi));
+                        } else {
+                            self.manual_y.insert(entry.key.clone(), previous);
+                            ds::status(ui, StatusKind::Error, "Minimum must be below maximum");
+                        }
+                        ui.weak(&entry.unit);
+                    }
+                });
                 if entry.invalid > 0 {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
@@ -831,11 +898,9 @@ impl PlotState {
                 if entry.evicted > 0 {
                     ui.weak(format!("{} older samples dropped", entry.evicted));
                 }
-                if ui
-                    .small_button("x")
-                    .on_hover_text("Remove from plot")
-                    .clicked()
-                {
+                if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
+                    self.hidden.remove(&entry.key);
+                    self.manual_y.remove(&entry.key);
                     removed.push(entry.key.clone());
                 }
             });
@@ -908,7 +973,7 @@ impl PlotState {
             plot,
             outer,
             &frame,
-            self.lanes,
+            self,
             self.pinned_t.or(self.cursor_t),
         );
         if let Some((a, b)) = self.measurement {
@@ -971,20 +1036,39 @@ impl PlotState {
     }
 }
 
+/// Checks a physical axis without accepting non-finite or overflowing spans.
+fn valid_y_range(lo: f64, hi: f64) -> bool {
+    lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()
+}
+
+/// Gives constant traces a finite, non-zero range without changing sample values.
+fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
+    if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
+        let pad = (lo.abs() * 0.05).max(0.5);
+        lo -= pad;
+        hi += pad;
+    }
+    valid_y_range(lo, hi).then_some((lo, hi))
+}
+
 fn paint(
     ui: &egui::Ui,
     plot: Rect,
     outer: Rect,
     frame: &Frame,
-    lanes: LaneMode,
+    state: &PlotState,
     cursor: Option<f64>,
 ) {
     let painter = ui.painter_at(outer);
     let visuals = ui.visuals();
-    let grid = Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
-    let text_color = visuals.weak_text_color();
-    let font = FontId::monospace(10.0);
-    painter.rect_filled(plot, 2.0, visuals.extreme_bg_color);
+    if !plot.is_positive() {
+        return;
+    }
+    let tokens = design_system::theme_for(visuals);
+    let grid = Stroke::new(1.0, tokens.outline_variant);
+    let text_color = tokens.on_surface_variant;
+    let font = TypographyRole::MonoSm.font();
+    painter.rect_filled(plot, 0.0, tokens.surface_container_lowest);
 
     let (t0, t1) = frame.view;
     let span = t1 - t0;
@@ -1012,11 +1096,18 @@ fn paint(
     }
     painter.rect_stroke(plot, 2.0, grid, egui::StrokeKind::Inside);
 
-    let count = frame.traces.len().max(1);
-    let gap = 3.0;
+    let visible = || {
+        frame
+            .traces
+            .iter()
+            .zip(&frame.legend)
+            .filter(|(_, entry)| !state.hidden.contains(&entry.key))
+    };
+    let count = visible().count().max(1);
+    let gap = 3.0_f32.min(plot.height() / (2.0 * count as f32));
     let lane_height = (plot.height() - gap * (count as f32 - 1.0)) / count as f32;
-    for (index, trace) in frame.traces.iter().enumerate() {
-        let area = match lanes {
+    for (index, (trace, entry)) in visible().enumerate() {
+        let area = match state.lanes {
             LaneMode::Overlay => plot,
             LaneMode::Lanes => {
                 let top = plot.top() + index as f32 * (lane_height + gap);
@@ -1036,31 +1127,36 @@ fn paint(
                 lane
             }
         };
-        let Some((mut lo, mut hi)) = trace.y else {
+        let Some((lo, hi)) = state
+            .manual_y
+            .get(&entry.key)
+            .copied()
+            .or_else(|| trace.y.and_then(padded_y_range))
+        else {
             continue;
         };
-        if (hi - lo).abs() < f64::EPSILON * hi.abs().max(1.0) {
-            let pad = (lo.abs() * 0.05).max(0.5);
-            lo -= pad;
-            hi += pad;
-        }
         let inner = area.shrink2(egui::vec2(0.0, area.height() * 0.05));
         let y_of = |v: f64| inner.bottom() - (((v - lo) / (hi - lo)) as f32) * inner.height();
         let color = palette(trace.color, visuals.dark_mode);
-        if lanes == LaneMode::Lanes {
+        if state.lanes == LaneMode::Lanes {
+            let middle = inner.center().y;
+            painter.line_segment(
+                [Pos2::new(inner.left(), middle), Pos2::new(inner.right(), middle)],
+                grid,
+            );
             painter.text(
                 Pos2::new(outer.left() + 2.0, inner.top()),
                 Align2::LEFT_TOP,
-                format_value(hi),
+                format!("{} {}", format_value(hi), entry.unit),
                 font.clone(),
-                color,
+                text_color,
             );
             painter.text(
                 Pos2::new(outer.left() + 2.0, inner.bottom()),
                 Align2::LEFT_BOTTOM,
-                format_value(lo),
+                format!("{} {}", format_value(lo), entry.unit),
                 font.clone(),
-                color,
+                text_color,
             );
         }
         let clipped = painter.with_clip_rect(area.intersect(plot));
@@ -1100,11 +1196,11 @@ fn paint(
             }
         }
     }
-    if lanes == LaneMode::Overlay {
+    if state.lanes == LaneMode::Overlay {
         painter.text(
             Pos2::new(outer.left() + 2.0, plot.top()),
             Align2::LEFT_TOP,
-            "each signal\nauto-scaled",
+            "independent\nY scales",
             font.clone(),
             text_color,
         );
@@ -1401,6 +1497,18 @@ mod tests {
         plot.sync_generation(store.data_generation());
         assert!(plot.measurement.is_none());
         assert!(plot.cursor_t.is_none());
+    }
+
+    #[test]
+    fn manual_and_automatic_y_ranges_reject_invalid_spans() {
+        assert!(valid_y_range(-1.0, 1.0));
+        assert!(!valid_y_range(1.0, 1.0));
+        assert!(!valid_y_range(2.0, 1.0));
+        assert!(!valid_y_range(f64::NAN, 1.0));
+        assert!(!valid_y_range(-f64::MAX, f64::MAX));
+        assert_eq!(padded_y_range((0.0, 0.0)), Some((-0.5, 0.5)));
+        assert_eq!(padded_y_range((-2.0, 3.0)), Some((-2.0, 3.0)));
+        assert_eq!(padded_y_range((f64::INFINITY, f64::INFINITY)), None);
     }
 
     #[test]
