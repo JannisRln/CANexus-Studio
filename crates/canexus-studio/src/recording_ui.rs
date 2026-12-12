@@ -309,18 +309,20 @@ impl RecordingUi {
     /// Edit the next recording and select an offline recording to open.
     pub fn setup(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Record to");
-            ui.add_enabled(
-                !self.controller.is_busy(),
-                egui::TextEdit::singleline(&mut self.controller.directory_text)
-                    .desired_width(220.0)
-                    .hint_text("output directory"),
-            )
-            .labelled_by(label.id)
-            .on_hover_text(
-                "A new recording-* subdirectory is created here for each run. \
-                 The default is the OS temp directory; choose a location outside project repositories.",
-            );
+            ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
+                components::text_field(
+                    ui,
+                    "Record to",
+                    egui::TextEdit::singleline(&mut self.controller.directory_text)
+                        .desired_width(220.0)
+                        .hint_text("output directory"),
+                    false,
+                )
+                .on_hover_text(
+                    "A new recording-* subdirectory is created here for each run. \
+                     The default is the OS temp directory; choose a location outside project repositories.",
+                );
+            });
             ui.label(match self.controller.format {
                 RecordingFormat::Pcapng => "Format: PCAPNG",
                 RecordingFormat::Mdf4 => "Format: MDF4",
@@ -335,13 +337,14 @@ impl RecordingUi {
         ui.separator();
         ui.strong("Open an existing recording");
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Recording path");
-            ui.add(
+            components::text_field(
+                ui,
+                "Recording path",
                 egui::TextEdit::singleline(&mut self.open_path)
                     .desired_width(260.0)
                     .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
-            )
-            .labelled_by(label.id);
+                false,
+            );
             // Opening another recording cancels a running open or import.
             if components::button(
                 ui,
@@ -423,14 +426,18 @@ impl RecordingUi {
                 let mut policy = self.controller.rollover();
                 let mut size = policy.max_bytes.unwrap_or(0) / 1_048_576;
                 let mut age = policy.max_duration.unwrap_or_default().as_secs();
-                ui.label("Split MiB (0 = off)");
-                let size_changed = ui
-                    .add(egui::DragValue::new(&mut size).range(0..=1_048_576))
-                    .changed();
-                ui.label("Split seconds (0 = off)");
-                let age_changed = ui
-                    .add(egui::DragValue::new(&mut age).range(0..=604_800))
-                    .changed();
+                let size_changed = components::numeric_field(
+                    ui,
+                    "Split MiB (0 = off)",
+                    egui::DragValue::new(&mut size).range(0..=1_048_576),
+                )
+                .changed();
+                let age_changed = components::numeric_field(
+                    ui,
+                    "Split seconds (0 = off)",
+                    egui::DragValue::new(&mut age).range(0..=604_800),
+                )
+                .changed();
                 if size_changed {
                     policy.max_bytes = (size != 0).then_some(size * 1_048_576);
                 }
@@ -442,11 +449,13 @@ impl RecordingUi {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("Pre-trigger seconds (0 = off)");
                 let mut seconds = self.controller.pretrigger_seconds();
-                if ui
-                    .add(egui::DragValue::new(&mut seconds).range(0..=60))
-                    .changed()
+                if components::numeric_field(
+                    ui,
+                    "Pre-trigger seconds (0 = off)",
+                    egui::DragValue::new(&mut seconds).range(0..=60),
+                )
+                .changed()
                 {
                     self.controller.set_pretrigger_seconds(seconds);
                 }
@@ -497,18 +506,23 @@ impl RecordingUi {
                         ui.selectable_value(&mut filter.direction, Some(EventDirection::Rx), "RX");
                         ui.selectable_value(&mut filter.direction, Some(EventDirection::Tx), "TX");
                     });
-                ui.add(
+                components::text_field(
+                    ui,
+                    "CAN ID",
                     egui::TextEdit::singleline(&mut self.controller.filter_id)
                         .desired_width(90.0)
                         .hint_text("Any ID (hex)"),
+                    false,
                 );
                 components::checkbox(ui, &mut self.controller.extended_id, "Extended ID");
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label("Output directory");
-                ui.add(
+                components::text_field(
+                    ui,
+                    "Output directory",
                     egui::TextEdit::singleline(&mut self.controller.directory_text)
                         .desired_width(300.0),
+                    false,
                 );
             });
             let enabled = self.preferences_store.is_some() && self.preferences_job.is_none();
@@ -672,12 +686,17 @@ impl RecordingUi {
             let mut position = self
                 .seek_drag
                 .unwrap_or(fraction(status.position_ns, status.duration_ns));
-            let slider = ui.add(
-                egui::Slider::new(&mut position, 0.0..=1.0)
-                    .show_value(false)
-                    .smart_aim(false),
-            );
-            if slider.dragged() {
+            let slider = ui
+                .add_enabled(
+                    replay_can_control(status.state) && status.duration_ns != 0,
+                    egui::Slider::new(&mut position, 0.0..=1.0)
+                        .show_value(false)
+                        .smart_aim(false),
+                )
+                .accessible_name("Replay position");
+            if seek.is_some() {
+                self.seek_drag = None;
+            } else if slider.dragged() {
                 self.seek_drag = Some(position);
             } else if slider.drag_stopped() || (slider.changed() && self.seek_drag.is_none()) {
                 self.seek_drag = None;
@@ -707,36 +726,37 @@ impl RecordingUi {
                 self.pending_loop = Some(looping);
                 session.set_loop(looping);
             }
-            ui.label("Range start (s)");
-            ui.add(
+            components::text_field(
+                ui,
+                "Range start (s)",
                 egui::TextEdit::singleline(&mut self.range_start_text)
                     .desired_width(70.0)
                     .hint_text("0.000"),
+                self.range_input_error.is_some(),
             )
             .accessible_name("Replay range start seconds");
-            if ui
-                .button("Set start from position")
+            if components::button(ui, ButtonKind::Secondary, "Set start from position", true)
                 .accessible_name("Replay set range start from position")
                 .clicked()
             {
                 self.range_start_text = seconds_text(status.position_ns);
             }
-            ui.label("end (s)");
-            ui.add(
+            components::text_field(
+                ui,
+                "end (s)",
                 egui::TextEdit::singleline(&mut self.range_end_text)
                     .desired_width(70.0)
                     .hint_text(seconds_text(status.duration_ns)),
+                self.range_input_error.is_some(),
             )
             .accessible_name("Replay range end seconds");
-            if ui
-                .button("Set end from position")
+            if components::button(ui, ButtonKind::Secondary, "Set end from position", true)
                 .accessible_name("Replay set range end from position")
                 .clicked()
             {
                 self.range_end_text = seconds_text(status.position_ns);
             }
-            if ui
-                .button("Apply range")
+            if components::button(ui, ButtonKind::Secondary, "Apply range", true)
                 .accessible_name("Replay apply range")
                 .clicked()
             {
@@ -752,8 +772,12 @@ impl RecordingUi {
                     Err(message) => self.range_input_error = Some(message),
                 }
             }
-            if ui
-                .add_enabled(status.range_ns.is_some(), egui::Button::new("Clear range"))
+            if components::button(
+                ui,
+                ButtonKind::Secondary,
+                "Clear range",
+                status.range_ns.is_some(),
+            )
                 .accessible_name("Replay clear range")
                 .clicked()
             {
@@ -771,7 +795,7 @@ impl RecordingUi {
         if let Some(message) = &self.range_input_error {
             components::status(ui, StatusKind::Error, message);
         } else if let Some(error) = status.range_error {
-            components::status(ui, StatusKind::Error, range_error_text(error));
+            components::status(ui, StatusKind::Error, &range_error_text(error));
         }
         if let Some(relative) = seek {
             session.seek(relative);
