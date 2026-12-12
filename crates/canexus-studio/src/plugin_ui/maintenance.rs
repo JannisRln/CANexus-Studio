@@ -34,7 +34,11 @@ impl Action {
             Self::Update { source, id, digest } => {
                 format!("Update {id} ({digest}) from {}", source.display())
             }
-            Self::Remove { id, version, digest } => {
+            Self::Remove {
+                id,
+                version,
+                digest,
+            } => {
                 let [a, b, c] = version;
                 format!("Uninstall {id} {a}.{b}.{c} ({digest})")
             }
@@ -51,10 +55,9 @@ fn execute(project: &Project, config: &Config, action: Action) -> Result<String,
     if crate::spill_ui::enclosing_project(&paths.root).is_some() {
         return Err("Package root must be outside ECU projects".into());
     }
-    panel_session::with_quiescent_sessions(|| apply_package(&paths.root, action))
-        .map_err(|_| {
-            "Native controllers or workers are still running. No package changed.".to_owned()
-        })?
+    panel_session::with_quiescent_sessions(|| apply_package(&paths.root, action)).map_err(|_| {
+        "Native controllers or workers are still running. No package changed.".to_owned()
+    })?
 }
 
 fn apply_package(root: &Path, action: Action) -> Result<String, String> {
@@ -172,7 +175,14 @@ impl Maintenance {
     ) {
         let source = source_path(&self.source);
         ui.horizontal_wrapped(|ui| {
-            if ds::button(ui, ButtonKind::Secondary, "Update from disk", allowed && source.is_some()).clicked() {
+            if ds::button(
+                ui,
+                ButtonKind::Secondary,
+                "Update from disk",
+                allowed && source.is_some(),
+            )
+            .clicked()
+            {
                 if let Some(source) = source {
                     self.request(Action::Update {
                         source,
@@ -197,17 +207,29 @@ impl Maintenance {
         }
         let action = self.confirmation.as_ref()?;
         let description = action.description();
-        let response = ds::dialog(ctx, egui::Id::new("plugin-package-confirm"), "Confirm local package change", |ui| {
-            ui.label(description);
-            ui.label(format!("Destination root: {}", self.root));
-            ui.label("The operation does not authorize or activate code. Uninstall may leave project dependencies unresolved. Use only protected local directories.");
-            ds::checkbox(ui, &mut self.confirmed, "I have stopped all affected runtimes, including other processes, and control the source and destination.");
-            ui.horizontal_wrapped(|ui| {
-                let cancel = ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
-                let apply = ds::button(ui, ButtonKind::Primary, "Confirm package change", self.confirmed).clicked();
-                (cancel, apply)
-            }).inner
-        });
+        let response = ds::dialog(
+            ctx,
+            egui::Id::new("plugin-package-confirm"),
+            "Confirm local package change",
+            |ui| {
+                ui.label(description);
+                ui.label(format!("Destination root: {}", self.root));
+                ui.label("The operation does not authorize or activate code. Uninstall may leave project dependencies unresolved. Use only protected local directories.");
+                ds::checkbox(ui, &mut self.confirmed, "I have stopped all affected runtimes, including other processes, and control the source and destination.");
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                    let apply = ds::button(
+                        ui,
+                        ButtonKind::Primary,
+                        "Confirm package change",
+                        self.confirmed,
+                    )
+                    .clicked();
+                    (cancel, apply)
+                })
+                .inner
+            },
+        );
         let (cancel, apply) = response.inner;
         if apply {
             self.confirmed = false;
@@ -228,8 +250,7 @@ impl Maintenance {
             .name("canexus-package-maintenance".into())
             .spawn(move || {
                 let _ = send.send(execute(&project, &config, action));
-            })
-        {
+            }) {
             Ok(_) => {
                 self.receiver = Some(receive);
                 self.message = None;
@@ -249,7 +270,9 @@ impl Maintenance {
         match receiver.try_recv() {
             Ok(result) => self.message = Some(result),
             Err(TryRecvError::Disconnected) => {
-                self.message = Some(Err("Package transaction worker stopped; inspect local inventory.".into()));
+                self.message = Some(Err(
+                    "Package transaction worker stopped; inspect local inventory.".into(),
+                ));
             }
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(30));

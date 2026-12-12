@@ -3205,7 +3205,9 @@ impl App {
                         }
                     });
                     ds::menu(ui, "Toolbars", |ui| self.toolbar_settings(ui));
-                    if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true).clicked() {
+                    if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true)
+                        .clicked()
+                    {
                         self.shell_preferences.open_settings();
                         ui.close();
                     }
@@ -5281,10 +5283,9 @@ impl eframe::App for App {
             self.shell_preferences.tick(ui.ctx());
         }
         if self.project_first
-            && self.shell_preferences.settings_window(
-                ui.ctx(),
-                self.project.open_project().is_some(),
-            )
+            && self
+                .shell_preferences
+                .settings_window(ui.ctx(), self.project.open_project().is_some())
         {
             self.execute_command(CommandId::PluginManager);
         }

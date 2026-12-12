@@ -336,8 +336,19 @@ fn render_settings(
     }
     let conflict = draft.baseline != current;
     if conflict {
-        ds::status(ui, StatusKind::Warning, "Preferences changed outside this dialog. Reload before applying.");
-        if ds::button(ui, ButtonKind::Secondary, "Reload current preferences", true).clicked() {
+        ds::status(
+            ui,
+            StatusKind::Warning,
+            "Preferences changed outside this dialog. Reload before applying.",
+        );
+        if ds::button(
+            ui,
+            ButtonKind::Secondary,
+            "Reload current preferences",
+            true,
+        )
+        .clicked()
+        {
             action = SettingsAction::Reload;
         }
     }

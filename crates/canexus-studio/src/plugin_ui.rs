@@ -726,7 +726,8 @@ impl ActivePanel {
             }
             match view.status {
                 Status::Hidden => {
-                    if ds::button(ui, ButtonKind::Secondary, "Reopen plugin widget", true).clicked() {
+                    if ds::button(ui, ButtonKind::Secondary, "Reopen plugin widget", true).clicked()
+                    {
                         operation = Some(Operation::Show { view: id.clone() });
                     }
                 }
@@ -739,14 +740,12 @@ impl ActivePanel {
                 }
                 Status::Bound(token) => {
                     if let Some(panel) = &view.panel {
-                        if let Some(control) =
-                            render_controls(ui, panel, |control| {
-                                self.dock_replies
-                                    .get(&id)
-                                    .and_then(|values| values.get(control))
-                                    .map(String::as_str)
-                            })
-                        {
+                        if let Some(control) = render_controls(ui, panel, |control| {
+                            self.dock_replies
+                                .get(&id)
+                                .and_then(|values| values.get(control))
+                                .map(String::as_str)
+                        }) {
                             operation = Some(Operation::Invoke {
                                 token,
                                 control: control.clone(),
@@ -754,7 +753,9 @@ impl ActivePanel {
                             reply = Some((id.clone(), control));
                         }
                     }
-                    if ds::button(ui, ButtonKind::Secondary, "Save local plugin state", true).clicked() {
+                    if ds::button(ui, ButtonKind::Secondary, "Save local plugin state", true)
+                        .clicked()
+                    {
                         operation = Some(Operation::Save);
                         reply = None;
                     }
@@ -797,9 +798,10 @@ impl ActivePanel {
         };
         let busy = self.busy();
         if busy
-            || self.view_change.as_ref().is_some_and(|change| {
-                !snapshot.views.iter().any(|view| change.matches(view))
-            })
+            || self
+                .view_change
+                .as_ref()
+                .is_some_and(|change| !snapshot.views.iter().any(|view| change.matches(view)))
         {
             self.view_change = None;
         }

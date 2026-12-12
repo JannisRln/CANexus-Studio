@@ -316,27 +316,27 @@ impl Preferences {
             .max_height(280.0)
             .show(ui, |ui| {
                 ds::table(ui, "j1939-ecu-grid-v2", true, |ui| {
-                        for label in ["SA", "Claim / evidence", "DM1", "DM2"] {
-                            ds::table_header(ui, label);
+                    for label in ["SA", "Claim / evidence", "DM1", "DM2"] {
+                        ds::table_header(ui, label);
+                    }
+                    ui.end_row();
+                    for (&address, row) in rows {
+                        if ui
+                            .selectable_label(
+                                self.selected == Some(address),
+                                format!("{address} / {address:02X}"),
+                            )
+                            .on_hover_text(name_text(row.claim.map(|claim| claim.name)))
+                            .clicked()
+                        {
+                            self.selected = Some(address);
                         }
+                        ui.label(claim_label(row.claim));
+                        ui.label(list_count(row.active.as_ref()));
+                        ui.label(list_count(row.previous.as_ref()));
                         ui.end_row();
-                        for (&address, row) in rows {
-                            if ui
-                                .selectable_label(
-                                    self.selected == Some(address),
-                                    format!("{address} / {address:02X}"),
-                                )
-                                .on_hover_text(name_text(row.claim.map(|claim| claim.name)))
-                                .clicked()
-                            {
-                                self.selected = Some(address);
-                            }
-                            ui.label(claim_label(row.claim));
-                            ui.label(list_count(row.active.as_ref()));
-                            ui.label(list_count(row.previous.as_ref()));
-                            ui.end_row();
-                        }
-                    });
+                    }
+                });
             });
         ui.small("— not observed · ? uncertain list");
         if self.selected.is_some_and(|address| {
@@ -410,23 +410,23 @@ impl Preferences {
                 list.lamps, list.flash
             ));
             ds::table(ui, "j1939-lamp-states", true, |ui| {
-                    for label in ["Lamp", "Status", "Flash code"] {
-                        ds::table_header(ui, label);
-                    }
+                for label in ["Lamp", "Status", "Flash code"] {
+                    ds::table_header(ui, label);
+                }
+                ui.end_row();
+                for (label, shift) in [
+                    ("Malfunction (MIL)", 6),
+                    ("Red stop (RSL)", 4),
+                    ("Amber warning (AWL)", 2),
+                    ("Protect (PL)", 0),
+                ] {
+                    let (status, flashing) = lamp_fields(list.lamps, list.flash, shift);
+                    ui.label(label);
+                    ui.strong(status);
+                    ui.label(flashing);
                     ui.end_row();
-                    for (label, shift) in [
-                        ("Malfunction (MIL)", 6),
-                        ("Red stop (RSL)", 4),
-                        ("Amber warning (AWL)", 2),
-                        ("Protect (PL)", 0),
-                    ] {
-                        let (status, flashing) = lamp_fields(list.lamps, list.flash, shift);
-                        ui.label(label);
-                        ui.strong(status);
-                        ui.label(flashing);
-                        ui.end_row();
-                    }
-                });
+                }
+            });
         });
         if list.dtcs.is_empty() {
             ui.label("Observed list contains no DTCs.");
@@ -441,7 +441,13 @@ impl Preferences {
             .collect();
         ui.horizontal_wrapped(|ui| {
             ui.small(format!("{} of {} DTCs", dtcs.len(), list.dtcs.len()));
-            if ds::button(ui, ButtonKind::Secondary, "Copy filtered DTCs", !dtcs.is_empty()).clicked()
+            if ds::button(
+                ui,
+                ButtonKind::Secondary,
+                "Copy filtered DTCs",
+                !dtcs.is_empty(),
+            )
+            .clicked()
             {
                 let mut text = String::from("SPN\tFMI\tOccurrence\n");
                 for dtc in &dtcs {
@@ -598,32 +604,32 @@ fn identity(ui: &mut egui::Ui, claim: Option<Claim>) {
         claim_label(Some(claim))
     ));
     ds::property_grid(ui, "j1939-name-fields", |ui| {
-            for (label, value) in [
-                ("Manufacturer code", name.manufacturer_code().to_string()),
-                ("Identity number", name.identity_number().to_string()),
-                ("Function", name.function().to_string()),
-                ("Function instance", name.function_instance().to_string()),
-                ("ECU instance", name.ecu_instance().to_string()),
-                ("Vehicle system", name.vehicle_system().to_string()),
-                (
-                    "Vehicle system instance",
-                    name.vehicle_system_instance().to_string(),
-                ),
-                ("Industry group", name.industry_group().to_string()),
-                (
-                    "Arbitrary address capable",
-                    if name.arbitrary_address_capable() {
-                        "Yes".into()
-                    } else {
-                        "No".into()
-                    },
-                ),
-            ] {
-                ui.label(label);
-                ui.monospace(value);
-                ui.end_row();
-            }
-        });
+        for (label, value) in [
+            ("Manufacturer code", name.manufacturer_code().to_string()),
+            ("Identity number", name.identity_number().to_string()),
+            ("Function", name.function().to_string()),
+            ("Function instance", name.function_instance().to_string()),
+            ("ECU instance", name.ecu_instance().to_string()),
+            ("Vehicle system", name.vehicle_system().to_string()),
+            (
+                "Vehicle system instance",
+                name.vehicle_system_instance().to_string(),
+            ),
+            ("Industry group", name.industry_group().to_string()),
+            (
+                "Arbitrary address capable",
+                if name.arbitrary_address_capable() {
+                    "Yes".into()
+                } else {
+                    "No".into()
+                },
+            ),
+        ] {
+            ui.label(label);
+            ui.monospace(value);
+            ui.end_row();
+        }
+    });
     ui.small("Numeric NAME fields only; no licensed manufacturer or SPN dictionary is included.");
 }
 
