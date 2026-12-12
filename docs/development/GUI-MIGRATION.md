@@ -53,6 +53,22 @@ The project owner confirmed ADR-012's egui/eframe direction with Craft as the pr
 
 DEV-024 remains In Progress. DEV-025 production cutover and DEV-009 full GUI smoke/benchmark remain open; no task completion is implied by these preview checks.
 
+## DEV-024 current framework checkpoint (2026-12-12)
+
+The earlier evidence above is historical. Main `f9e53520` retains #379's mandatory DockArea production host. The root manifest and lockfile now pin the nine egui-family crates at 0.37.0 from `c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe`, winit from `e5ef8d206d4534296b198ea1299011910e785874`, and Craft-next from `09947505e1f81a1ad7c7be5297ca1de57ae8c405`. The legacy Craft revision `249a41bd9306a1b34330ac94e596a1a8b881378a` contributes exactly three packages in the inspected lockfile; it is not an alternative production renderer.
+
+[PR #396](https://github.com/JannisRln/CANexus-Studio/pull/396) adds deterministic lockfile source, version, legacy-budget, headless-closure and platform feature guards to the existing workspace CI. It also separates notice directories of equal-name/version dependencies by source and records explicit review gaps. Local isolated Python distribution tests passed 6/6; exact Windows/Linux CI and actual package/license evidence remain required. See [native validation note](native-validation/DEV-024-framework-dependency-gates.md).
+
+| Remaining gate | Scope and next executable evidence |
+|---|---|
+| Legacy model removal | `main.rs` and `workspace_layout.rs` still use legacy layout/actions/errors/monitor types. `craft_next_host.rs` adapts legacy portable/machine-local layout to `craft_behavior::dock` and wraps legacy DockContent. `design_system.rs` retains a legacy DockStyle helper/test; the startup compatibility palette is also still referenced. Migrate model/persistence transactions and component callers with DEV-022/025 owners before removing the old manifest entry, preserving saved layouts, IDs, focus and measurement lifetimes. No overlapping renderer edits in #396. |
+| Dependency and licensing | Record locked target-filtered cargo metadata, duplicate/feature trees, pinned Rust and upstream MSRV/license/notice/asset provenance for both platforms. Inspect current installed-package hashes, resolved runtime imports and missing-notice review entries. Static lockfile checks do not prove the actual target build or full legal compliance. |
+| Native focus and window capability | Windows/DX12 and Linux/X11/Glow have hosted native precedent. Linux/Wayland/Glow uses the embedded full DockArea fallback where native positioning is not reported; do not claim independent native positioning, physical cross-window drag, mixed DPI or hotplug. #379's exact-head smoke is historical; fresh native evidence is required, including the previous Windows keyboard-input failure recorded in STATUS. DEV-022 owns the independent monitor/docking acceptance and DEV-025 owns production component/theme/accessibility parity. |
+| Performance | Execute the existing reference profile below (release, exact revision, fixture hashes and OS/GPU/compositor/driver). Capture startup/idle, Trace scrolling/update, Plot zoom, workspace switch and dock/redock interaction with presented-frame timing, input-to-present latency and memory. Report backend-specific limitations; hosted smoke or synthetic model timing alone cannot satisfy this gate. |
+| Requirement traceability | ADR-012 gate 1; REQ-UX-004/007/009/010/012/013, REQ-ARCH-027/028/035 and REQ-PLG-012/013/014 relate to the broader qualification. No status promotion: dependency regression tests cover architecture evidence only, not those product behaviors. |
+
+DEV-024 remains In Progress. No new renderer, production feature or public contract is introduced.
+
 ## Benchmarks and measurement
 
 The new UI targets below extend the [analysis reference profiles](../requirements/25-analysis-release-baseline.md#proposed-performance-and-memory-acceptance-gates). The 50,000 events/s workload remains the reference for comparing the two hosts. The 100,000 events/s figure is a stretch profile. Use the RAM and destination settings active in each run as inputs. Publish actual results separately from the targets.
