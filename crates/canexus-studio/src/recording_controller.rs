@@ -670,12 +670,8 @@ pub(crate) fn parse_recording_id(text: &str, extended: bool) -> Result<Option<Ca
         .ok_or_else(|| "Recording ID exceeds the selected CAN ID width".to_owned())
 }
 
-/// Checks the output before creating any directories. Resolves existing path
-/// aliases so changing the recording destination during capture cannot bypass
-/// the independent temporary Trace history policy.
-fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), String> {
-    use crate::spill_ui::{enclosing_project, resolve_existing_prefix};
-
+/// Validates the output path's lexical constraints without filesystem access.
+pub(crate) fn validate_output_path_syntax(base: &Path) -> Result<(), String> {
     if !base.is_absolute()
         || base
             .components()
@@ -683,6 +679,16 @@ fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), St
     {
         return Err("Choose an absolute output directory without parent traversal".into());
     }
+    Ok(())
+}
+
+/// Checks the output before creating any directories. Resolves existing path
+/// aliases so changing the recording destination during capture cannot bypass
+/// the independent temporary Trace history policy.
+fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), String> {
+    use crate::spill_ui::{enclosing_project, resolve_existing_prefix};
+
+    validate_output_path_syntax(base)?;
     let resolved = resolve_existing_prefix(base);
     if enclosing_project(base).is_some() || enclosing_project(&resolved).is_some() {
         return Err("Recording output directory must be outside ECU projects".into());
@@ -1539,6 +1545,7 @@ mod tests {
         start_recording(&mut controller, &rig);
         let view = controller.view();
         assert_eq!(view.phase, RecordingPhaseView::Failed);
+        assert!(!view.counters_known);
         assert!(view.error.unwrap().contains("output directory"));
         assert!(!controller.is_busy());
         let seen = rig.accepted();
@@ -1666,6 +1673,15 @@ mod tests {
         assert_eq!(controller.selected_filter().unwrap().id, None);
         controller.filter.channel = Some(ChannelId::new(99));
         assert!(controller.selected_filter().is_err());
+    }
+
+    #[test]
+    fn recording_output_path_syntax_requires_no_filesystem_access() {
+        let base = std::env::temp_dir();
+        assert!(validate_output_path_syntax(&base.join("not-created")).is_ok());
+        assert!(validate_output_path_syntax(Path::new("relative")).is_err());
+        assert!(validate_output_path_syntax(&base.join("../escape")).is_err());
+        assert!(validate_output_path_syntax(Path::new("")).is_err());
     }
 
     #[test]
