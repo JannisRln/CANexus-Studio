@@ -2,7 +2,7 @@
 
 ## DEV-025 package L — plugin V2 migration (in progress, 2026-12-12)
 
-- Branch `feat/DEV-025-plugin-manager-v2`; owner: package L implementation session. Baseline `268b8015a06758eaa706afeea3e1212664a76c9b`. Own `plugin_ui.rs` and `plugin_ui/j1939/` (including `j1939.rs`); use the integrated #371 design system, #373 selection and #379 Craft host without changing their public contracts. #374 remains a draft and owns `main.rs` and project-save integration; no overlapping edits. Application Settings shell integration remains a coordinated follow-up. No requirement or task promoted. Native qualification and exact-head CI remain pending.
+- [#387](https://github.com/JannisRln/CANexus-Studio/pull/387), branch `feat/DEV-025-plugin-manager-v2`: native Settings, local package transactions with existing runtime quiescence, native plugin/J1939 presentation. Narrow shell routes coordinated with #374/#383; no project persistence or public C ABI change. Latest main #389 evidence increment integrated on branch. Head `34ac6317` failed fmt and Linux X11 Trace live navigation; fixes committed, exact combined-head CI required. Native Settings/plugin/J1939 visual, accessibility and performance qualification and remaining Inspector/signal integration open. No requirement promoted.
 
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
@@ -606,3 +606,8 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 - [#319](https://github.com/JannisRln/CANexus-Studio/pull/319) merged as `0d0f78519839`: bounded blocking CAN/DBC waits and batch callbacks, item/byte limits. All six Windows/Linux checks passed at `ac41401` (CI 48237031829, Script engine 48237032285). Owner authorized merge without waiting for another PR CI cycle after integration of concurrent CANopen changes; combined-tree main CI pending at this snapshot.
 - [#321](https://github.com/JannisRln/CANexus-Studio/pull/321), `feat/DEV-042-split-transport`: independent authenticated loopback data stream and inherited control pipe, bounded Windows socket cancellation. All six required checks passed at `2113a29` (CI 48237143759, Script engine 48237143743). Owner requested the same one-time merge exception on 2026-12-09; current main `0d0f785` integrated without changing qualified script code. Combined-tree verification remains pending; normal CI policy unchanged. No local Rust toolchain.
 - Remaining: full measurement lifecycle, native jobs and cancellation, typed data buffers, explicit runtime/profile qualification and metrics, plugin namespaces, desktop management and external editor. DEV-042 remains In Progress; REQ-SCR-027–041 statuses unchanged. [Scope and traceability](DEV-042-script-engine.md).
+
+## DEV-025 independent native qualification — evidence increment (2026-12-12)
+
+- In Progress; QA scope on `chore/DEV-025-native-screenshot-evidence`, baseline `268b8015a06758eaa706afeea3e1212664a76c9b`. Own existing screenshot evidence packaging and its CI integration only; no renderer, project, safety or shared API changes. #374, #383 and #384 are open and own their implementation paths. Reconcile this checkpoint with concurrent status edits before integration.
+- Existing native desktop workflow and screenshots are reused; native evidence metadata and validation are the first independent increment. Full DEV-024/025 qualification remains open; no requirement promoted. Local checkout and Cargo unavailable; exact-head native CI required.
