@@ -204,8 +204,7 @@ fn search(ui: &mut egui::Ui, query: &mut String, hint: &str) {
                 .desired_width(220.0),
             false,
         );
-        if ds::button(ui, ButtonKind::Quiet, "Clear", !query.is_empty()).clicked()
-        {
+        if ds::button(ui, ButtonKind::Quiet, "Clear", !query.is_empty()).clicked() {
             query.clear();
         }
     });
@@ -230,7 +229,11 @@ impl Preferences {
             ui.label(format!("{} PGNs observed", view.messages));
         });
         if view.dropped != 0 || view.gaps != 0 || view.malformed != 0 || view.expired != 0 {
-            ds::status(ui, StatusKind::Warning, "Incomplete or invalid capture evidence — inspect capture quality below.");
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Incomplete or invalid capture evidence — inspect capture quality below.",
+            );
         }
         ui.collapsing("Capture quality & transport", |ui| {
             ui.label(format!("Malformed: {} · Dropped: {} · Fenced: {} · Gaps: {}", view.malformed, view.dropped, view.fenced, view.gaps));
@@ -514,7 +517,11 @@ impl Preferences {
             });
         }
         if view.dropped != 0 || view.gaps != 0 {
-            ds::status(ui, StatusKind::Warning, "Counts and latest payloads may be incomplete after capture loss.");
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Counts and latest payloads may be incomplete after capture loss.",
+            );
         }
         const WIDTHS: [f32; 7] = [95.0, 44.0, 44.0, 120.0, 55.0, 120.0, 380.0];
         egui::ScrollArea::horizontal()

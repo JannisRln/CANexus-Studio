@@ -253,7 +253,9 @@ fn scan(project: &Project, config: &Config) -> Result<ScanResult, String> {
     let inventory = packages
         .entries()
         .iter()
-        .map(|entry| InventoryRow::from_entry(entry, &catalog, target, &trust, &project.requirements))
+        .map(|entry| {
+            InventoryRow::from_entry(entry, &catalog, target, &trust, &project.requirements)
+        })
         .collect();
     let rows = project
         .requirements
@@ -670,7 +672,11 @@ impl ActivePanel {
                     }
                 }
                 Status::Placeholder(problem) => {
-                    ds::status(ui, StatusKind::Warning, &format!("Unavailable: {problem:?}"));
+                    ds::status(
+                        ui,
+                        StatusKind::Warning,
+                        &format!("Unavailable: {problem:?}"),
+                    );
                 }
                 Status::Bound(token) => {
                     if let Some(panel) = &view.panel {
@@ -1014,7 +1020,10 @@ impl PluginUi {
         } else {
             ds::status(ui, StatusKind::Warning, "Provider not active");
             ui.label(format!("Provider: {}", binding.plugin));
-            ui.label(format!("Panel: {} · Schema {}", binding.panel, binding.state_version));
+            ui.label(format!(
+                "Panel: {} · Schema {}",
+                binding.panel, binding.state_version
+            ));
             ui.label("The saved widget remains in the project.");
             if let Some(message) = self.provider_messages.get(&binding.plugin) {
                 ds::status(ui, StatusKind::Error, message);
@@ -1120,17 +1129,31 @@ impl PluginUi {
                 ui.end_row();
             }
         });
-        if ds::button(ui, ButtonKind::Secondary, "J1939 Network & Diagnostics", true).clicked() {
+        if ds::button(
+            ui,
+            ButtonKind::Secondary,
+            "J1939 Network & Diagnostics",
+            true,
+        )
+        .clicked()
+        {
             self.j1939.open();
         }
         ui.separator();
         let Some(project) = &self.project else {
-            ds::empty_state(ui, "Open a CANexus project before resolving plugin dependencies.");
+            ds::empty_state(
+                ui,
+                "Open a CANexus project before resolving plugin dependencies.",
+            );
             return;
         };
         ui.label(format!("Project: {}", project.file.display()));
         if project.invalid {
-            ds::status(ui, StatusKind::Error, "Invalid plugin declarations; activation blocked.");
+            ds::status(
+                ui,
+                StatusKind::Error,
+                "Invalid plugin declarations; activation blocked.",
+            );
         }
         if project.requirements.is_empty() {
             ds::empty_state(ui, "No plugin dependencies declared in canexus.toml.");
@@ -1142,7 +1165,10 @@ impl PluginUi {
                 for (label, text) in [
                     ("Installed package root", &mut self.config.root),
                     ("Local approval file", &mut self.config.trust),
-                    ("Private local stage/state directory", &mut self.config.stage),
+                    (
+                        "Private local stage/state directory",
+                        &mut self.config.stage,
+                    ),
                 ] {
                     let invalid = text.len() > MAX_PATH || !Path::new(text).is_absolute();
                     ds::text_field(
@@ -1178,7 +1204,11 @@ impl PluginUi {
                 ui.spinner();
                 ds::status(ui, StatusKind::Info, "Scanning");
             } else if self.scanned {
-                ui.label(format!("{} declarations · {} local entries", self.rows.len(), self.inventory.len()));
+                ui.label(format!(
+                    "{} declarations · {} local entries",
+                    self.rows.len(),
+                    self.inventory.len()
+                ));
             }
         });
         if let Some(message) = &self.message {
@@ -1230,9 +1260,11 @@ impl PluginUi {
             self.consent = false;
         }
         let mut activation = None;
-        if let Some(row) = self.rows.iter().find(|row| {
-            self.selected.as_ref() == Some(&row.id) && row.matches(&query)
-        }) {
+        if let Some(row) = self
+            .rows
+            .iter()
+            .find(|row| self.selected.as_ref() == Some(&row.id) && row.matches(&query))
+        {
             ui.separator();
             ui.heading(&row.id);
             ui.label(&row.status);
@@ -1284,8 +1316,13 @@ impl PluginUi {
                             "I trust this exact native binary, its dependencies and ABI, and control the protected local stage directory.",
                         );
                     });
-                    if ds::button(ui, ButtonKind::Primary, "Activate", eligible && self.consent)
-                        .clicked()
+                    if ds::button(
+                        ui,
+                        ButtonKind::Primary,
+                        "Activate",
+                        eligible && self.consent,
+                    )
+                    .clicked()
                     {
                         activation = Some(pin.clone());
                     }
@@ -1294,7 +1331,10 @@ impl PluginUi {
         } else {
             self.consent = false;
             if self.scanned {
-                ds::empty_state(ui, "Select a matching declared plugin to inspect its metadata.");
+                ds::empty_state(
+                    ui,
+                    "Select a matching declared plugin to inspect its metadata.",
+                );
             }
         }
         if let Some(pin) = activation {
@@ -1307,7 +1347,6 @@ impl PluginUi {
             });
         }
     }
-
 }
 
 #[cfg(test)]

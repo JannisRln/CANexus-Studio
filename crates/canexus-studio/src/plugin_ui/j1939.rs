@@ -492,9 +492,14 @@ impl Panel {
                         .char_limit(10)
                         .desired_width(60.0),
                 );
-                if ds::button(ui, ButtonKind::Primary, "Connect", live.is_some() && route_valid)
-                    .on_hover_text("Subscribe to the selected CAN capture without transmitting")
-                    .clicked()
+                if ds::button(
+                    ui,
+                    ButtonKind::Primary,
+                    "Connect",
+                    live.is_some() && route_valid,
+                )
+                .on_hover_text("Subscribe to the selected CAN capture without transmitting")
+                .clicked()
                 {
                     if let Some(live) = live {
                         self.start(live);
@@ -513,9 +518,16 @@ impl Panel {
             }
         });
         if !route_valid {
-            ds::status(ui, StatusKind::Error, "Enter a decimal source ID and channel ID.");
+            ds::status(
+                ui,
+                StatusKind::Error,
+                "Enter a decimal source ID and channel ID.",
+            );
         } else if !capture_available && self.job.is_none() {
-            ds::empty_state(ui, "Start a CAN measurement, then connect to its J1939 route.");
+            ds::empty_state(
+                ui,
+                "Start a CAN measurement, then connect to its J1939 route.",
+            );
         }
         ui.label(&self.notice);
         ui.separator();

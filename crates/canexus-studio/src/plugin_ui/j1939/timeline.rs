@@ -268,12 +268,20 @@ impl Preferences {
             None
         } else if let Ok(address) = self.source.trim().parse::<u8>() {
             if address >= 254 {
-                ds::status(ui, StatusKind::Error, "Enter a source address from 0 to 253.");
+                ds::status(
+                    ui,
+                    StatusKind::Error,
+                    "Enter a source address from 0 to 253.",
+                );
                 return;
             }
             Some(address)
         } else {
-            ds::status(ui, StatusKind::Error, "Enter a decimal source address from 0 to 253.");
+            ds::status(
+                ui,
+                StatusKind::Error,
+                "Enter a decimal source address from 0 to 253.",
+            );
             return;
         };
         let rows: Vec<_> = timeline
