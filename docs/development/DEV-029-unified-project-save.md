@@ -103,3 +103,9 @@ Windows/Linux Rustfmt, Clippy, locked builds/tests and native desktop checks.
 No requirement status changes. No local Git checkout, Rust toolchain or
 network access from the execution container. No local test or native screenshot
 claim. Do not merge until required exact-revision CI and integration review succeed.
+
+## Desktop integration checkpoint (2026-12-12)
+
+The previous exact head `2a882f58` passed [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210174), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210215), [Windows recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210322) and [script](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817210384). Main subsequently advanced via #373 and #379 to `268b8015`. The two-parent reconciliation `ded98e6e074b8bf447406f460e9df9b96acffb03` preserves all 20 exact save hunks in main.rs, project_pages.rs and the X11 workflow and the six other save blobs unchanged. The patch also reproduces the old PR head exactly on its old base. Verified the full tree delta is confined to the nine original PR paths, then updated the existing branch without force. The new renderer and Inspector/selection contracts coexist with the save worker and its close guard; no alternate renderer or storage system reintroduced. Combined-code CI was initiated but still pending at inspection; the final documentation-inclusive head needs its own checks. Keep draft until exact-revision qualification and main health are verified.
+
+Remaining gates above are still applicable, except that the actual Craft-next production host is now integrated on main and reconciled into this branch; native qualification of the combined save path is not yet complete. DEV-029/025 remain In Progress.
