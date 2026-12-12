@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-013 — Bus event integrity increment (2026-12-12)
+
+- In Progress; owner/session: recording integrity implementation; branch `fix/DEV-013-bus-event-integrity`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Scope: typed bus-event reader, PCAPNG/MDF4 recovery inspection and focused regression tests; no GUI, capture, authorization or shared replay contract changes. Open #396/#398/#399/#400 inspected; preserve DEV-009/017/029 and DEV-030/031 ownership. Local checkout DNS and Cargo unavailable; exact-head hosted CI required. Physical acceptance, original-provenance presentation, synchronized replay and remaining service integration are not closed.
+
+
 
 ## DEV-025 — Shared page chrome visual polish (2026-12-12)
 
