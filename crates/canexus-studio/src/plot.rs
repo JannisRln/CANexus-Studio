@@ -873,91 +873,97 @@ impl PlotState {
             ds::empty_state(ui, "No signal bindings. Add signals in Signal Explorer.");
             return removed;
         }
-        for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
-            ui.horizontal_wrapped(|ui| {
-                let mut visible = !self.hidden.contains(&entry.key);
-                if ds::checkbox(ui, &mut visible, "Show").changed() {
-                    if visible {
-                        self.hidden.remove(&entry.key);
-                    } else {
-                        self.hidden.insert(entry.key.clone());
-                    }
-                }
-                let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
-                ui.label(&entry.title);
-                let marker =
-                    crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
-                if !marker.label().is_empty() {
-                    ui.weak(marker.label());
-                }
-                ui.monospace(&entry.readout)
-                    .on_hover_text(format!("{} samples retained", entry.samples));
-                if let Some((id, time)) = entry.sample {
-                    ui.weak(format!("sample {} s", format_value(time)));
-                    if ui.small_button("Inspect sample").clicked() {
-                        self.inspection = self.data_generation.map(|generation| (generation, id));
-                    }
-                }
-                if entry.freshness == Freshness::Stale {
-                    ds::status(ui, StatusKind::Warning, "Stale");
-                } else if entry.freshness == Freshness::NoData {
-                    ds::status(ui, StatusKind::Neutral, "No data");
-                }
-                if let Some((lo, hi)) = self
-                    .manual_y
-                    .get(&entry.key)
-                    .copied()
-                    .or_else(|| trace.y.and_then(padded_y_range))
-                {
-                    ui.monospace(format!(
-                        "Y: {} … {} {}",
-                        format_value(lo),
-                        format_value(hi),
-                        entry.unit
-                    ));
-                }
-                ds::menu(ui, "Y scale", |ui| {
-                    let mut auto = !self.manual_y.contains_key(&entry.key);
-                    ds::checkbox(ui, &mut auto, "Automatic");
-                    if auto {
-                        self.manual_y.remove(&entry.key);
-                    } else {
-                        let previous = self
+        let legend_height = (ui.available_height() - MIN_PLOT_HEIGHT).clamp(24.0, 160.0);
+        egui::ScrollArea::vertical()
+            .id_salt("plot-legend")
+            .max_height(legend_height)
+            .show(ui, |ui| {
+                for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut visible = !self.hidden.contains(&entry.key);
+                        if ds::checkbox(ui, &mut visible, "Show").changed() {
+                            if visible {
+                                self.hidden.remove(&entry.key);
+                            } else {
+                                self.hidden.insert(entry.key.clone());
+                            }
+                        }
+                        let (swatch, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(swatch, 2.0, palette(entry.color, ui.visuals().dark_mode));
+                        ui.label(&entry.title);
+                        let marker =
+                            crate::design_system::signal_style_for(entry.color, ui.visuals()).marker;
+                        if !marker.label().is_empty() {
+                            ui.weak(marker.label());
+                        }
+                        ui.monospace(&entry.readout)
+                            .on_hover_text(format!("{} samples retained", entry.samples));
+                        if let Some((id, time)) = entry.sample {
+                            ui.weak(format!("sample {} s", format_value(time)));
+                            if ui.small_button("Inspect sample").clicked() {
+                                self.inspection = self.data_generation.map(|generation| (generation, id));
+                            }
+                        }
+                        if entry.freshness == Freshness::Stale {
+                            ds::status(ui, StatusKind::Warning, "Stale");
+                        } else if entry.freshness == Freshness::NoData {
+                            ds::status(ui, StatusKind::Neutral, "No data");
+                        }
+                        if let Some((lo, hi)) = self
                             .manual_y
                             .get(&entry.key)
                             .copied()
                             .or_else(|| trace.y.and_then(padded_y_range))
-                            .unwrap_or((0.0, 1.0));
-                        let (mut lo, mut hi) = previous;
-                        ds::numeric_field(ui, "Minimum", egui::DragValue::new(&mut lo));
-                        ds::numeric_field(ui, "Maximum", egui::DragValue::new(&mut hi));
-                        if valid_y_range(lo, hi) {
-                            self.manual_y.insert(entry.key.clone(), (lo, hi));
-                        } else {
-                            self.manual_y.insert(entry.key.clone(), previous);
-                            ds::status(ui, StatusKind::Error, "Minimum must be below maximum");
+                        {
+                            ui.monospace(format!(
+                                "Y: {} … {} {}",
+                                format_value(lo),
+                                format_value(hi),
+                                entry.unit
+                            ));
                         }
-                        ui.weak(&entry.unit);
-                    }
-                });
-                if entry.invalid > 0 {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("{} invalid", entry.invalid),
-                    );
-                }
-                if entry.evicted > 0 {
-                    ui.weak(format!("{} older samples dropped", entry.evicted));
-                }
-                if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
-                    self.hidden.remove(&entry.key);
-                    self.manual_y.remove(&entry.key);
-                    removed.push(entry.key.clone());
+                        ds::menu(ui, "Y scale", |ui| {
+                            let mut auto = !self.manual_y.contains_key(&entry.key);
+                            ds::checkbox(ui, &mut auto, "Automatic");
+                            if auto {
+                                self.manual_y.remove(&entry.key);
+                            } else {
+                                let previous = self
+                                    .manual_y
+                                    .get(&entry.key)
+                                    .copied()
+                                    .or_else(|| trace.y.and_then(padded_y_range))
+                                    .unwrap_or((0.0, 1.0));
+                                let (mut lo, mut hi) = previous;
+                                ds::numeric_field(ui, "Minimum", egui::DragValue::new(&mut lo));
+                                ds::numeric_field(ui, "Maximum", egui::DragValue::new(&mut hi));
+                                if valid_y_range(lo, hi) {
+                                    self.manual_y.insert(entry.key.clone(), (lo, hi));
+                                } else {
+                                    self.manual_y.insert(entry.key.clone(), previous);
+                                    ds::status(ui, StatusKind::Error, "Minimum must be below maximum");
+                                }
+                                ui.weak(&entry.unit);
+                            }
+                        });
+                        if entry.invalid > 0 {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                format!("{} invalid", entry.invalid),
+                            );
+                        }
+                        if entry.evicted > 0 {
+                            ui.weak(format!("{} older samples dropped", entry.evicted));
+                        }
+                        if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
+                            self.hidden.remove(&entry.key);
+                            self.manual_y.remove(&entry.key);
+                            removed.push(entry.key.clone());
+                        }
+                    });
                 }
             });
-        }
         if let Some((a, b)) = self.measurement {
             ui.label(format!(
                 "A: {} s · B: {} s · Δt (B − A): {} s",
@@ -998,28 +1004,35 @@ impl PlotState {
                             }
                         });
                 });
-            let counters = hub.counters();
-            if counters.queue_dropped_frames > 0
-                || counters.clock_mismatch > 0
-                || counters.out_of_order > 0
-                || counters.untimed > 0
-                || counters.series_limit > 0
-            {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    "Signal data is incomplete; see Signals counters.",
-                );
-            }
+        }
+        let counters = hub.counters();
+        if counters.queue_dropped_frames > 0
+            || counters.clock_mismatch > 0
+            || counters.out_of_order > 0
+            || counters.untimed > 0
+            || counters.series_limit > 0
+        {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Signal data is incomplete; see Signals counters.",
+            );
         }
         let size = egui::vec2(
             ui.available_width().max(1.0),
-            ui.available_height().max(MIN_PLOT_HEIGHT),
+            ui.available_height().max(1.0),
         );
         let (outer, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let plot = Rect::from_min_max(
-            Pos2::new(outer.left() + LEFT_MARGIN, outer.top() + 2.0),
+            Pos2::new(
+                outer.left() + LEFT_MARGIN.min(outer.width() * 0.35),
+                outer.top() + 2.0,
+            ),
             Pos2::new(outer.right() - 4.0, outer.bottom() - BOTTOM_MARGIN),
         );
+        if !plot.is_positive() {
+            return removed;
+        }
         self.interact(ui, &response, plot, frame.view);
         paint(
             ui,
@@ -1102,6 +1115,11 @@ fn padded_y_range((mut lo, mut hi): (f64, f64)) -> Option<(f64, f64)> {
         hi += pad;
     }
     valid_y_range(lo, hi).then_some((lo, hi))
+}
+
+/// Bounds off-screen coordinates before conversion to the native painter's f32.
+fn axis_fraction(value: f64, lo: f64, hi: f64) -> f32 {
+    ((value - lo) / (hi - lo)).clamp(-4096.0, 4096.0) as f32
 }
 
 fn paint(
@@ -1189,7 +1207,7 @@ fn paint(
             continue;
         };
         let inner = area.shrink2(egui::vec2(0.0, area.height() * 0.05));
-        let y_of = |v: f64| inner.bottom() - (((v - lo) / (hi - lo)) as f32) * inner.height();
+        let y_of = |v: f64| inner.bottom() - axis_fraction(v, lo, hi) * inner.height();
         let color = palette(trace.color, visuals.dark_mode);
         if state.lanes == LaneMode::Lanes {
             let middle = inner.center().y;
@@ -1215,7 +1233,7 @@ fn paint(
                 text_color,
             );
         }
-        let clipped = painter.with_clip_rect(area.intersect(plot));
+        let clipped = painter.with_clip_rect(inner.intersect(plot));
         // Gap markers split the polyline into segments.
         for segment in trace.points.split(is_gap) {
             let points: Vec<Pos2> = segment
@@ -1420,6 +1438,38 @@ mod tests {
         .traces
         .remove(0);
         assert_eq!(trace.y, Some((0.0, 6.0)));
+    }
+
+    #[test]
+    fn manual_axis_projection_stays_finite_for_extreme_offscreen_samples() {
+        assert_eq!(axis_fraction(2.0, 0.0, 4.0), 0.5);
+        assert!(axis_fraction(f64::MAX, 0.0, 1e-300).is_finite());
+        assert!(axis_fraction(-f64::MAX, 0.0, 1e-300).is_finite());
+    }
+
+    #[test]
+    #[ignore = "opt-in release-mode decimation benchmark"]
+    fn benchmark_decimation_high_rate() {
+        let mut samples = ring((0..1_000_000).map(|i| {
+            (f64::from(i) * 1e-5, (f64::from(i) * 0.01).sin())
+        }));
+        for index in (0..samples.len()).step_by(97) {
+            samples[index].valid = false;
+        }
+        for columns in [640, 1280, 2560] {
+            let start = std::time::Instant::now();
+            let mut points = 0;
+            for _ in 0..20 {
+                let output = decimate(std::hint::black_box(&samples), 0.0, 10.0, columns);
+                assert!(output.len() <= columns * 8);
+                points += std::hint::black_box(output).len();
+            }
+            println!(
+                "samples={} columns={columns} iterations=20 points={points} elapsed_ms={:.3}",
+                samples.len(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
 
     #[test]
