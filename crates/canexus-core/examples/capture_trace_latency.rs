@@ -311,9 +311,10 @@ fn run(config: Config) -> Result<(), String> {
         for (source, subscription, history) in subscriptions {
             let origin = started;
             let workload = config.workload;
-            readers.push(scope.spawn(move || {
-                receive_source(source, subscription, history, origin, workload)
-            }));
+            readers
+                .push(scope.spawn(move || {
+                    receive_source(source, subscription, history, origin, workload)
+                }));
         }
 
         let producer_result = (|| {
@@ -1316,13 +1317,8 @@ mod tests {
                     ),
                     (false, false)
                 );
-                let repeated = make_event_for_workload(
-                    Workload::Burst,
-                    source,
-                    channel,
-                    sequence,
-                    0,
-                );
+                let repeated =
+                    make_event_for_workload(Workload::Burst, source, channel, sequence, 0);
                 assert_eq!(event_mismatches(&event, &repeated), (false, false));
             }
         }
