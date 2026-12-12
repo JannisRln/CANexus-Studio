@@ -18,7 +18,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use canexus_core::{
@@ -35,7 +35,7 @@ use canexus_core::{
             rolling::{CanRecordingFilter, RollingConfig, RollingRecorder, RolloverPolicy},
             PcapNgClock, PcapNgInterface,
         },
-        RecordingFailure, RecordingPhase, RecordingStatus,
+        QueueOccupancy, RecordingFailure, RecordingPhase, RecordingStatus,
     },
     session::{CaptureBatch, Generation},
     time::{correlation::ClockCalibration, ClockDomainId, TimestampResolution},
@@ -350,7 +350,7 @@ impl RecordingTap {
     fn sample(&self) -> Option<(RecordingStatus, Counters)> {
         lock(&self.recorder)
             .as_ref()
-            .map(|recorder| (recorder.writer.status(), Counters::sample(&recorder.writer)))
+            .map(|recorder| Counters::sample_with_status(&recorder.writer))
     }
 }
 
@@ -432,10 +432,10 @@ impl Writer {
         }
     }
 
-    fn status(&self) -> RecordingStatus {
+    fn status_with_queue(&self) -> (RecordingStatus, QueueOccupancy) {
         match self {
-            Self::Pcapng(writer) => writer.status(),
-            Self::Mdf4(writer) => writer.status(),
+            Self::Pcapng(writer) => writer.status_with_queue(),
+            Self::Mdf4(writer) => writer.status_with_queue(),
         }
     }
 
@@ -515,10 +515,16 @@ pub struct Counters {
     pub rejected: u64,
     /// Accepted observations not acknowledged by a completed batch write.
     pub pending: u64,
+    /// Actual pending-batch occupancy, not the unacknowledged event count.
+    pub queue: QueueOccupancy,
 }
 
 impl Counters {
     fn sample(recorder: &Writer) -> Self {
+        Self::sample_with_status(recorder).1
+    }
+
+    fn sample_with_status(recorder: &Writer) -> (RecordingStatus, Self) {
         let (frames, filtered, sealed_bytes, active_bytes, sealed_segments) = match recorder {
             Writer::Pcapng(writer) => {
                 let s = writer.segment_status();
@@ -541,19 +547,23 @@ impl Counters {
                 )
             }
         };
-        let status = recorder.status();
-        Self {
-            frames,
-            filtered,
-            bytes: sealed_bytes.saturating_add(active_bytes),
-            segments: sealed_segments.saturating_add(u64::from(active_bytes != 0)),
-            lost: status
-                .rejected_events
-                .saturating_add(status.upstream_lost_events),
-            upstream_lost: status.upstream_lost_events,
-            rejected: status.rejected_events,
-            pending: status.accepted_events.saturating_sub(status.written_events),
-        }
+        let (status, queue) = recorder.status_with_queue();
+        (
+            status,
+            Self {
+                frames,
+                filtered,
+                bytes: sealed_bytes.saturating_add(active_bytes),
+                segments: sealed_segments.saturating_add(u64::from(active_bytes != 0)),
+                lost: status
+                    .rejected_events
+                    .saturating_add(status.upstream_lost_events),
+                upstream_lost: status.upstream_lost_events,
+                rejected: status.rejected_events,
+                pending: status.unacknowledged_events(),
+                queue,
+            },
+        )
     }
 }
 
@@ -566,6 +576,10 @@ pub struct RecordingView {
     pub counters: Counters,
     /// False when no authoritative recorder sample exists.
     pub counters_known: bool,
+    /// Monotonic time accepting live batches, excluding startup and finalization.
+    pub active_time: Option<Duration>,
+    /// Recent encoded-data rate; not a physical disk throughput measurement.
+    pub encoded_bytes_per_second: Option<u64>,
     /// Output directory of the current or last run.
     pub directory: Option<PathBuf>,
     /// Explicit failure text.
@@ -625,6 +639,50 @@ fn status_error(status: RecordingStatus) -> Option<String> {
     }
 }
 
+/// GUI-side telemetry sampled from the existing recorder status poll.
+#[derive(Default)]
+struct RunTelemetry {
+    active_since: Option<Instant>,
+    stopped_time: Option<Duration>,
+    rate_baseline: Option<(Instant, u64)>,
+    rate: Option<u64>,
+}
+
+impl RunTelemetry {
+    fn start(&mut self, now: Instant) {
+        self.active_since = Some(now);
+    }
+
+    fn active_time(&self, now: Instant) -> Option<Duration> {
+        self.active_since
+            .map(|start| now.saturating_duration_since(start))
+            .or(self.stopped_time)
+    }
+
+    fn stop(&mut self, now: Instant) {
+        self.stopped_time = self.active_time(now);
+        self.active_since = None;
+        self.rate_baseline = None;
+        self.rate = None;
+    }
+
+    fn sample(&mut self, now: Instant, bytes: u64) {
+        let Some((previous, previous_bytes)) = self.rate_baseline else {
+            self.rate_baseline = Some((now, bytes));
+            return;
+        };
+        let elapsed = now.saturating_duration_since(previous);
+        if elapsed < Duration::from_millis(500) {
+            return;
+        }
+        self.rate = bytes.checked_sub(previous_bytes).map(|delta| {
+            let per_second = u128::from(delta) * 1_000_000_000 / elapsed.as_nanos();
+            u64::try_from(per_second).unwrap_or(u64::MAX)
+        });
+        self.rate_baseline = Some((now, bytes));
+    }
+}
+
 /// Owns recording start/stop and the output-directory text field.
 pub struct RecordingController {
     tap: Arc<RecordingTap>,
@@ -637,6 +695,7 @@ pub struct RecordingController {
     pub(crate) extended_id: bool,
     pub(crate) pretrigger_notice: Option<String>,
     state: State,
+    telemetry: RunTelemetry,
     runs: u32,
     /// A stop arrived while the recorder was still starting: applied as soon
     /// as it is up.
@@ -722,6 +781,7 @@ impl RecordingController {
             extended_id: false,
             pretrigger_notice: None,
             state: State::Idle,
+            telemetry: RunTelemetry::default(),
             runs: 0,
             stop_when_started: false,
         }
@@ -811,6 +871,7 @@ impl RecordingController {
             return;
         }
         self.pretrigger_notice = None;
+        self.telemetry = RunTelemetry::default();
         let failed = |message: String| State::Done {
             directory: None,
             counters: None,
@@ -980,7 +1041,9 @@ impl RecordingController {
             return;
         };
         let directory = directory.clone();
-        let Some(mut recorder) = self.tap.take() else {
+        let recorder = self.tap.take();
+        self.telemetry.stop(Instant::now());
+        let Some(mut recorder) = recorder else {
             self.state = State::Done {
                 directory: Some(directory),
                 counters: None,
@@ -1049,6 +1112,7 @@ impl RecordingController {
                             };
                             return;
                         }
+                        self.telemetry.start(Instant::now());
                         self.state = State::Recording { directory };
                         if std::mem::take(&mut self.stop_when_started) {
                             self.stop();
@@ -1068,9 +1132,14 @@ impl RecordingController {
             }
             State::Recording { directory } => {
                 let Some((status, counters)) = self.tap.sample() else {
+                    self.telemetry.rate_baseline = None;
+                    self.telemetry.rate = None;
                     return;
                 };
+                let now = Instant::now();
+                self.telemetry.sample(now, counters.bytes);
                 if let Some(error) = status_error(status) {
+                    self.telemetry.stop(now);
                     let directory = directory.clone();
                     // The recorder is fenced; release it off the UI and capture threads.
                     if let Some(recorder) = self.tap.take() {
@@ -1109,6 +1178,8 @@ impl RecordingController {
                 phase: RecordingPhaseView::Idle,
                 counters: Counters::default(),
                 counters_known: false,
+                active_time: None,
+                encoded_bytes_per_second: None,
                 directory: None,
                 error: None,
             },
@@ -1116,6 +1187,8 @@ impl RecordingController {
                 phase: RecordingPhaseView::Starting,
                 counters: Counters::default(),
                 counters_known: false,
+                active_time: None,
+                encoded_bytes_per_second: None,
                 directory: Some(directory.clone()),
                 error: None,
             },
@@ -1125,6 +1198,8 @@ impl RecordingController {
                     phase: RecordingPhaseView::Recording,
                     counters: sampled.map(|(_, counters)| counters).unwrap_or_default(),
                     counters_known: sampled.is_some(),
+                    active_time: self.telemetry.active_time(Instant::now()),
+                    encoded_bytes_per_second: self.telemetry.rate,
                     directory: Some(directory.clone()),
                     error: sampled.and_then(|(status, _)| status_error(status)),
                 }
@@ -1135,6 +1210,8 @@ impl RecordingController {
                 phase: RecordingPhaseView::Finalizing,
                 counters: *last,
                 counters_known: true,
+                active_time: self.telemetry.stopped_time,
+                encoded_bytes_per_second: None,
                 directory: Some(directory.clone()),
                 error: None,
             },
@@ -1150,6 +1227,8 @@ impl RecordingController {
                 },
                 counters: counters.unwrap_or_default(),
                 counters_known: counters.is_some(),
+                active_time: self.telemetry.stopped_time,
+                encoded_bytes_per_second: None,
                 directory: directory.clone(),
                 error: error.clone(),
             },
@@ -1171,7 +1250,7 @@ mod tests {
             replay::{ReplayState, Speed},
         },
     };
-    use std::{io, time::Instant};
+    use std::io;
 
     const LIMIT: Duration = Duration::from_secs(15);
 
@@ -1673,6 +1752,27 @@ mod tests {
         assert_eq!(controller.selected_filter().unwrap().id, None);
         controller.filter.channel = Some(ChannelId::new(99));
         assert!(controller.selected_filter().is_err());
+    }
+
+    #[test]
+    fn recorder_telemetry_uses_monotonic_active_time_and_encoded_deltas() {
+        let mut telemetry = RunTelemetry::default();
+        let now = Instant::now();
+        let ms = |value| now + Duration::from_millis(value);
+        assert_eq!(telemetry.active_time(now), None);
+        telemetry.start(now);
+        telemetry.sample(now, 10_000);
+        telemetry.sample(ms(100), 12_000);
+        assert_eq!(telemetry.rate, None);
+        telemetry.sample(ms(500), 14_000);
+        assert_eq!(telemetry.rate, Some(8_000));
+        telemetry.sample(ms(1_000), 14_000);
+        assert_eq!(telemetry.rate, Some(0));
+        telemetry.sample(ms(1_500), 10);
+        assert_eq!(telemetry.rate, None);
+        telemetry.stop(ms(2_000));
+        assert_eq!(telemetry.active_time(ms(9_000)), Some(Duration::from_secs(2)));
+        assert_eq!(telemetry.rate, None);
     }
 
     #[test]

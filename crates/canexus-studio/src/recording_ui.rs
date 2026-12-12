@@ -643,6 +643,13 @@ impl RecordingUi {
                 &recording_status_text(&view),
             );
         }
+        if view.phase != RecordingPhaseView::Idle {
+            ui.label(recording_telemetry_text(&view)).on_hover_text(
+                "Active time excludes startup, pre-trigger history and finalization. \
+                 Encoded rate is sampled from format counters, not disk throughput. \
+                 Queue occupancy excludes the in-flight batch.",
+            );
+        }
         if let Some(error) = &view.error {
             components::status(ui, StatusKind::Error, &format!("Recording: {error}"));
         }
@@ -1050,6 +1057,25 @@ fn recording_status_kind(view: &RecordingView) -> StatusKind {
     }
 }
 
+/// Displays only observed live telemetry; finalizer queue samples are not live.
+fn recording_telemetry_text(view: &RecordingView) -> String {
+    let time = view.active_time.map_or_else(
+        || "unavailable".to_owned(),
+        |duration| format!("{:.1} s", duration.as_secs_f64()),
+    );
+    let rate = view.encoded_bytes_per_second.map_or_else(
+        || "unavailable".to_owned(),
+        |bytes| format!("{:.1} KiB/s", bytes as f64 / 1024.0),
+    );
+    let queue = if view.phase == RecordingPhaseView::Recording && view.counters_known {
+        let queue = view.counters.queue;
+        format!("{}/{} batches", queue.queued_batches, queue.capacity_batches)
+    } else {
+        "unavailable".to_owned()
+    };
+    format!("Active time: {time} | Encoded rate: {rate} | Writer queue: {queue}")
+}
+
 /// One-line recording status: state, frames, bytes, segments and loss.
 #[must_use]
 pub fn recording_status_text(view: &RecordingView) -> String {
@@ -1217,6 +1243,8 @@ mod tests {
             phase: RecordingPhaseView::Starting,
             counters: Default::default(),
             counters_known: false,
+            active_time: None,
+            encoded_bytes_per_second: None,
             directory: None,
             error: None,
         };
@@ -1225,7 +1253,12 @@ mod tests {
         view.phase = RecordingPhaseView::Recording;
         assert!(recording_status_text(&view).contains("counters unavailable"));
         view.counters_known = true;
+        view.active_time = Some(Duration::from_secs(2));
+        view.encoded_bytes_per_second = Some(0);
+        view.counters.queue.capacity_batches = 64;
         assert!(recording_status_text(&view).contains("0 frames"));
+        assert!(recording_telemetry_text(&view).contains("0/64 batches"));
+        assert!(recording_telemetry_text(&view).contains("0.0 KiB/s"));
         view.counters.lost = 3;
         view.counters.upstream_lost = 1;
         view.counters.rejected = 2;

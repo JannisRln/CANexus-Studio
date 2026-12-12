@@ -301,6 +301,12 @@ impl RollingMdf4Recorder {
         self.recorder.status()
     }
 
+    /// Samples the writer's pending-batch queue and status without file I/O.
+    #[must_use]
+    pub fn status_with_queue(&self) -> (RecordingStatus, crate::recording::QueueOccupancy) {
+        self.recorder.status_with_queue()
+    }
+
     /// Nonblocking output counters. Sampled independently of queue health.
     #[must_use]
     pub fn progress(&self) -> RollingMdf4Progress {
