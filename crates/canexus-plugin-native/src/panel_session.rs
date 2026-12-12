@@ -1,7 +1,7 @@
 //! Non-blocking application adapter for a single explicitly activated,
 //! command-only native panel plugin. No toolkit or capture-thread dependency.
 
-use crate::runtime::{Definition, SharedTrust};
+use crate::runtime::{self, Definition, IdleReservation, SharedTrust};
 use canexus_core::{
     app_service::{AppService, ProjectHandle},
     ingest::{BatchBudget, IngestConfig},
@@ -36,6 +36,17 @@ use std::{
 /// At most eight controller threads, including blocked startup or teardown.
 pub const MAX_PANEL_SESSIONS: usize = 8;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Run owner-local maintenance only when panel controllers and native bridge
+/// workers are idle, excluding new starts for the entire closure. A timed-out
+/// callback retains its native worker slot until actual unload. This fence
+/// covers these in-process hosts, not other processes or direct ABI callers.
+/// The owner must exclude those separately and run disk work off the UI thread.
+pub fn with_quiescent_sessions<T>(operation: impl FnOnce() -> T) -> Result<T, Error> {
+    let _panels = IdleReservation::acquire(&ACTIVE, MAX_PANEL_SESSIONS).ok_or(Error::Busy)?;
+    let _workers = runtime::reserve_idle_workers().ok_or(Error::Busy)?;
+    Ok(operation())
+}
 
 struct Slot;
 impl Slot {

@@ -23,6 +23,10 @@ use canexus_core::{
     event::Observed,
     trigger::{SnapshotFlags, TriggerConfig, TriggerId, TriggerSnapshot},
 };
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
+};
 use eframe::egui;
 
 use crate::{
@@ -392,6 +396,20 @@ impl TriggerPanel {
         library: &DbcLibrary,
         send_rows: &[(RowId, String)],
     ) -> Option<u64> {
+        design_system::native_scope(ui, |ui| {
+            self.show_contents(ui, link, last, library, send_rows)
+        })
+        .inner
+    }
+
+    fn show_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        link: Option<&TriggerLink>,
+        last: Option<&TriggerLink>,
+        library: &DbcLibrary,
+        send_rows: &[(RowId, String)],
+    ) -> Option<u64> {
         self.sync(link, last);
         if link.is_some() {
             ui.ctx()
@@ -421,12 +439,9 @@ impl TriggerPanel {
     }
 
     fn header(&mut self, ui: &mut egui::Ui, live: bool) {
-        ui.horizontal_wrapped(|ui| {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             let can_add = self.defs.len() < MAX_DEFINITIONS && self.editor.is_none();
-            if ui
-                .add_enabled(can_add, egui::Button::new("Add trigger"))
-                .clicked()
-            {
+            if components::button(ui, ButtonKind::Primary, "Add trigger", can_add).clicked() {
                 self.editor = Some(Editor {
                     target: None,
                     draft: TriggerDraft::new(format!("Trigger {}", self.next_key)),
@@ -442,7 +457,15 @@ impl TriggerPanel {
             } else {
                 "No live capture: triggers apply when capture starts".to_owned()
             };
-            ui.label(text);
+            components::status(
+                ui,
+                if live {
+                    StatusKind::Info
+                } else {
+                    StatusKind::Neutral
+                },
+                &text,
+            );
         });
         ui.label(
             "Triggers apply per capture session and are not saved. Starting capture again \
@@ -455,6 +478,11 @@ impl TriggerPanel {
             engine_slot_limit(),
             engine_buffer_limit()
         ));
+        ui.label(format!(
+            "Command backlog {}/{}",
+            self.outbox.len(),
+            OUTBOX_LIMIT
+        ));
         if self.status.batches_shed > 0 {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -466,14 +494,15 @@ impl TriggerPanel {
             );
         }
         if self.out_of_sync {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
+            components::status(
+                ui,
+                StatusKind::Error,
                 "Trigger commands were lost: the running engine is out of sync with these \
                  definitions. Restart capture.",
             );
         }
         if let Some(message) = self.message.as_ref().or(self.status.notice.as_ref()) {
-            ui.colored_label(ui.visuals().warn_fg_color, message);
+            components::status(ui, StatusKind::Warning, message);
         }
     }
 
@@ -496,19 +525,18 @@ impl TriggerPanel {
             ui.push_id(def.key, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = def.enabled;
-                    if ui.checkbox(&mut enabled, "Enabled").changed() {
+                    if components::checkbox(ui, &mut enabled, "Enabled").changed() {
                         act = Some(Act::Enable(def.key, enabled));
                     }
                     ui.strong(&def.draft.name);
-                    if ui.button("Edit").clicked() {
+                    if components::button(ui, ButtonKind::Secondary, "Edit", true).clicked() {
                         act = Some(Act::Edit(def.key));
                     }
-                    if ui.button("Delete").clicked() {
+                    if components::button(ui, ButtonKind::Destructive, "Delete", true).clicked() {
                         act = Some(Act::Delete(def.key));
                     }
                     if row.is_some_and(|row| row.disarmed)
-                        && ui
-                            .button("Re-arm")
+                        && components::button(ui, ButtonKind::Primary, "Re-arm", true)
                             .on_hover_text("This Once trigger already fired")
                             .clicked()
                     {
@@ -522,9 +550,14 @@ impl TriggerPanel {
                     def.draft.pre_frames,
                     def.draft.post_frames,
                 ));
-                ui.label(row_status_text(row));
+                let kind = match row {
+                    Some(row) if row.error.is_some() => StatusKind::Error,
+                    Some(row) if row.enabled && !row.disarmed => StatusKind::Success,
+                    _ => StatusKind::Neutral,
+                };
+                components::status(ui, kind, &row_status_text(row));
                 if let Some(error) = &def.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    components::status(ui, StatusKind::Error, error);
                 }
                 ui.add_space(4.0);
             });
