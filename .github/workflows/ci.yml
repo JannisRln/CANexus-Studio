@@ -29,6 +29,8 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_project_state_graph.py' -v
       - name: Verify the egui-only workspace
         run: python -m unittest discover -s tests -p 'test_workspace_gui.py' -v
+      - name: Test startup diagnostic metrics
+        run: python -m unittest discover -s crates/canexus-studio/packaging -p 'test_startup_metrics.py' -v
       - name: Test Rust pre-commit hook
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tests -p 'test_git_hooks.py' -v
