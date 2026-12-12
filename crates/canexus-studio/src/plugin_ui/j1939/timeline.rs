@@ -1,6 +1,7 @@
 //! Bounded history of diagnostic observations, not a fault-state inference engine.
 
 use canexus_core::protocol_plugin::j1939::{Dtc, Message, Monitor, Name, Provenance};
+use canexus_studio::design_system::components::{self as ds, StatusKind};
 use eframe::egui;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -267,12 +268,12 @@ impl Preferences {
             None
         } else if let Ok(address) = self.source.trim().parse::<u8>() {
             if address >= 254 {
-                ui.label("Enter a source address from 0 to 253.");
+                ds::status(ui, StatusKind::Error, "Enter a source address from 0 to 253.");
                 return;
             }
             Some(address)
         } else {
-            ui.label("Enter a decimal source address from 0 to 253.");
+            ds::status(ui, StatusKind::Error, "Enter a decimal source address from 0 to 253.");
             return;
         };
         let rows: Vec<_> = timeline
@@ -292,10 +293,11 @@ impl Preferences {
                 "No observations match the filter."
             });
         }
+        let row_height = ds::table_row_content_height(ui);
         egui::ScrollArea::vertical()
             .id_salt("j1939-history")
             .max_height(240.0)
-            .show_rows(ui, 22.0, rows.len(), |ui, range| {
+            .show_rows(ui, row_height, rows.len(), |ui, range| {
                 for entry in &rows[range] {
                     let event = &entry.event;
                     let kind = event.kind().map_or("Capture", Kind::label);

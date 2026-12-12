@@ -134,3 +134,15 @@ Current evidence: catalog completeness and 31 PNG/HTML path existence checked ag
 
 - [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) is an isolated Bus Statistics interaction preparation (head `5d86c168ea6a452526047783e1b0596e9ff4e41e`): keep loss, retention, unknown-value legend, errors and counters in the main content; move explanatory methodology into existing native disclosure. A headless regression test checks initial collapse. Shared V2 visual conversion and native qualification remain open. No Rust checks completed at the time of this note.
 - [#373](https://github.com/JannisRln/CANexus-Studio/pull/373) now owns the typed Explorer-to-Graphics/Numeric drop increment in signals.rs and trace_filter_ui.rs. [#374](https://github.com/JannisRln/CANexus-Studio/pull/374) now owns the core unified portable save increment. Coordination comments posted in both PRs and [#371](https://github.com/JannisRln/CANexus-Studio/pull/371#issuecomment-7610550185) for shared component consumer requirements. These messages do not imply approval by the owners. No independent shell or UX qualification agent session is accessible here.
+
+## Package L implementation checkpoint (2026-12-12)
+
+Branch `feat/DEV-025-plugin-manager-v2` starts from `268b8015a06758eaa706afeea3e1212664a76c9b`. #371, #373, #377 and #379 are integrated; #374 is a draft with overlapping shell/project files. This increment owns only plugin UI and J1939 renderers; Application Settings and the shell remain coordinated work.
+
+| Requirement | Implementation | Evidence / status |
+|---|---|---|
+| REQ-PLG-002/005/006/007 | Existing scan exposes a searchable declared-provider table, selected manifest/contract/capabilities/approval/dependency details and separate runtime status. Dependency-bearing panels cannot activate through the single-image path. | Filter regression authored; existing native fixture tests required. Partial, unverified. |
+| REQ-PLG-003/004/012–014; ADR-013/014 | Preserve exact pin and explicit consent; reset consent on UI selection change, keep saved provider binding, show provider/schema and semantic missing/incompatible state; existing worker/session and ABI unchanged. | Existing independent-provider, capture-fence, restore and stale-token tests required. Partial, unverified. |
+| REQ-J1939-003/004/006 | Existing read-only monitor uses shared status, action and virtual row metrics; loss/uncertainty remains explicit. | Existing virtual worker, transport and diagnostic fixture tests required. Partial, unverified. |
+
+No package mutation, new permission, ABI change, automatic activation, signal decode, second registry or new docking contract. Full inventory (including undeclared/invalid entries), GUI package transactions, global Settings, common Inspector selection, native J1939 docking, before/after screenshots, DPI/accessibility, and performance qualification remain open. Local checkout, Cargo and display are unavailable; exact-head CI required, no tests claimed executed. No requirement or task promoted.

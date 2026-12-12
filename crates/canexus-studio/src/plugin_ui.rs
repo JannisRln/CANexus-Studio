@@ -19,6 +19,7 @@ use canexus_plugin_native::panel_session::{
     self, Operation, Prepared, ServiceBinding, Session, Snapshot,
 };
 use canexus_project::{LoadedProject, PluginRequirements, Severity, WorkspaceDefinition};
+use canexus_studio::design_system::components::{self as ds, ButtonKind, ChromeKind, StatusKind};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -165,6 +166,16 @@ struct Row {
     status: String,
     pin: Option<Pin>,
     activatable: bool,
+    manifest: Option<plugin_package::Manifest>,
+    approved: bool,
+    dependency_diagnostics: Vec<String>,
+}
+
+impl Row {
+    fn matches(&self, query: &str) -> bool {
+        self.id.to_ascii_lowercase().contains(query)
+            || self.status.to_ascii_lowercase().contains(query)
+    }
 }
 
 fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
@@ -184,6 +195,9 @@ fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
                 status,
                 pin: None,
                 activatable: false,
+                manifest: None,
+                approved: false,
+                dependency_diagnostics: Vec::new(),
             };
             let package = match catalog.resolve(requirement.requirement(), target) {
                 Ok(Provider::Native(package)) => package,
@@ -200,8 +214,23 @@ fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
                 Err(error) => return unavailable(format!("{error:?}")),
             };
             let approved = trust.is_approved(&pin);
-            let eligible = package.manifest().kind() == Kind::Panel
-                && package.manifest().capabilities() == Capabilities::default();
+            let manifest = package.manifest();
+            let dependency_diagnostics = manifest
+                .dependencies()
+                .iter()
+                .map(|dependency| {
+                    let requirement = dependency.requirement();
+                    let status = match catalog.resolve(requirement, target) {
+                        Ok(_) => "Compatible metadata".to_owned(),
+                        Err(error) => format!("{error:?}"),
+                    };
+                    format!("{}: {status}", requirement.id)
+                })
+                .collect();
+            // The single-image preparation path cannot activate dependencies.
+            let eligible = manifest.kind() == Kind::Panel
+                && manifest.capabilities() == Capabilities::default()
+                && manifest.dependencies().is_empty();
             let [a, b, c] = pin.version();
             Row {
                 id,
@@ -220,6 +249,9 @@ fn scan(project: &Project, config: &Config) -> Result<Vec<Row>, String> {
                 ),
                 pin: Some(pin),
                 activatable: approved && eligible && !project.invalid,
+                manifest: Some(manifest.clone()),
+                approved,
+                dependency_diagnostics,
             }
         })
         .collect())
@@ -280,7 +312,7 @@ fn render_controls(
                 ui.label(text);
             }
             Control::Button { label, .. } | Control::Readout { label, .. } => {
-                if ui.button(label).clicked() {
+                if ds::button(ui, ButtonKind::Secondary, label, true).clicked() {
                     intent = Some(control.id().to_owned());
                 }
                 if let Some(value) = replies.and_then(|values| values.get(control.id())) {
@@ -495,9 +527,14 @@ impl ActivePanel {
             .as_ref()
             .filter(|snapshot| snapshot.plugin_id == binding.plugin)
         else {
-            ui.label(format!("Plugin {} is not active.", binding.plugin));
+            ds::status(ui, StatusKind::Info, "Waiting for provider schema");
+            ui.label(format!("Provider: {}", binding.plugin));
             ui.label("The saved widget remains in the project.");
-            ui.spinner();
+            if self.busy() {
+                ui.spinner();
+            } else if let Some(message) = &self.message {
+                ds::status(ui, StatusKind::Error, message);
+            }
             return;
         };
         if !snapshot
@@ -505,9 +542,17 @@ impl ActivePanel {
             .iter()
             .any(|panel| panel.id == binding.panel && panel.state_version == binding.state_version)
         {
-            ui.label("The installed plugin does not provide this compatible widget schema.");
+            ds::status(
+                ui,
+                StatusKind::Error,
+                "The installed plugin does not provide this compatible widget schema.",
+            );
             return;
         }
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            ui.label(format!("Provider: {}", binding.plugin));
+            ui.label(format!("Schema {}", binding.state_version));
+        });
         let id = dock_view_id(widget);
         let busy = self.session.as_ref().is_some_and(Session::busy);
         let mut operation = None;
@@ -540,7 +585,11 @@ impl ActivePanel {
             if view.saved.panel_id() != binding.panel
                 || view.saved.state_version() != binding.state_version
             {
-                ui.label("Saved local plugin state is incompatible; no command is enabled.");
+                ds::status(
+                    ui,
+                    StatusKind::Error,
+                    "Saved local plugin state is incompatible; no command is enabled.",
+                );
                 return;
             }
             match view.status {
@@ -550,7 +599,7 @@ impl ActivePanel {
                     }
                 }
                 Status::Placeholder(problem) => {
-                    ui.label(format!("Unavailable: {problem:?}"));
+                    ds::status(ui, StatusKind::Warning, &format!("Unavailable: {problem:?}"));
                 }
                 Status::Bound(token) => {
                     if let Some(panel) = &view.panel {
@@ -671,6 +720,8 @@ pub(crate) struct PluginUi {
     generation: u64,
     config: Config,
     rows: Vec<Row>,
+    query: String,
+    selected: Option<String>,
     scanned: bool,
     consent: bool,
     job: Option<ScanJob>,
@@ -696,6 +747,8 @@ impl PluginUi {
             generation: 0,
             config,
             rows: Vec::new(),
+            query: String::new(),
+            selected: None,
             scanned: false,
             consent: false,
             job: None,
@@ -719,6 +772,7 @@ impl PluginUi {
             .expect("project generation exhausted");
         self.project = project.map(Project::from);
         self.rows.clear();
+        self.selected = None;
         self.scanned = false;
         self.consent = false;
         self.message = None;
@@ -763,6 +817,7 @@ impl PluginUi {
                     receiver,
                 });
                 self.rows.clear();
+                self.selected = None;
                 self.scanned = false;
                 self.consent = false;
                 self.message = None;
@@ -881,12 +936,16 @@ impl PluginUi {
         if let Some(panel) = self.active.get_mut(&binding.plugin) {
             ui.push_id(widget, |ui| panel.render_docked(ui, widget, binding));
         } else {
-            ui.label(format!("Plugin {} is not active.", binding.plugin));
+            ds::status(ui, StatusKind::Warning, "Provider not active");
+            ui.label(format!("Provider: {}", binding.plugin));
+            ui.label(format!("Panel: {} · Schema {}", binding.panel, binding.state_version));
             ui.label("The saved widget remains in the project.");
             if let Some(message) = self.provider_messages.get(&binding.plugin) {
-                ui.label(message);
+                ds::status(ui, StatusKind::Error, message);
             }
-            if ui.button("Open Plugin Manager").clicked() {
+            if ds::button(ui, ButtonKind::Secondary, "Open Plugin Manager", true).clicked() {
+                self.selected = Some(binding.plugin.clone());
+                self.consent = false;
                 self.open();
             }
         }
@@ -901,7 +960,7 @@ impl PluginUi {
         let mut open = self.open;
         egui::Window::new("Plugin Manager")
             .open(&mut open)
-            .default_width(620.0)
+            .default_width(780.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.render(ui));
             });
@@ -913,96 +972,195 @@ impl PluginUi {
 
     fn render(&mut self, ui: &mut egui::Ui) {
         ui.heading("Built-in protocol plugins");
-        for manifest in BUILTINS {
-            let [a, b, c] = manifest.version;
-            ui.label(format!("{} {a}.{b}.{c}", manifest.id));
-        }
-        if ui.button("J1939 Network & Diagnostics").clicked() {
+        ds::table(ui, "builtin-protocols", true, |ui| {
+            ds::table_header(ui, "Provider");
+            ds::table_header(ui, "Version");
+            ds::table_header(ui, "Origin");
+            ui.end_row();
+            for manifest in BUILTINS {
+                let [a, b, c] = manifest.version;
+                ui.label(manifest.id);
+                ui.label(format!("{a}.{b}.{c}"));
+                ds::status(ui, StatusKind::Neutral, "Built-in");
+                ui.end_row();
+            }
+        });
+        if ds::button(ui, ButtonKind::Secondary, "J1939 Network & Diagnostics", true).clicked() {
             self.j1939.open();
         }
         ui.separator();
         let Some(project) = &self.project else {
-            ui.label("Open a CANexus project before resolving plugin dependencies.");
+            ds::empty_state(ui, "Open a CANexus project before resolving plugin dependencies.");
             return;
         };
         ui.label(format!("Project: {}", project.file.display()));
         if project.invalid {
-            ui.label("Invalid plugin declarations; activation blocked.");
+            ds::status(ui, StatusKind::Error, "Invalid plugin declarations; activation blocked.");
         }
         if project.requirements.is_empty() {
-            ui.label("No plugin dependencies declared in canexus.toml.");
+            ds::empty_state(ui, "No plugin dependencies declared in canexus.toml.");
         }
         let active = !self.active.is_empty();
         let before = self.config.clone();
-        ui.add_enabled_ui(!active && self.job.is_none(), |ui| {
-            for (label, text) in [
-                ("Installed package root", &mut self.config.root),
-                ("Local approval file", &mut self.config.trust),
-                (
-                    "Private local stage/state directory",
-                    &mut self.config.stage,
-                ),
-            ] {
-                ui.label(label);
-                ui.add(
-                    egui::TextEdit::singleline(text)
-                        .char_limit(MAX_PATH)
-                        .desired_width(520.0),
-                );
-            }
+        ui.collapsing("Local plugin locations", |ui| {
+            ui.add_enabled_ui(!active && self.job.is_none(), |ui| {
+                for (label, text) in [
+                    ("Installed package root", &mut self.config.root),
+                    ("Local approval file", &mut self.config.trust),
+                    ("Private local stage/state directory", &mut self.config.stage),
+                ] {
+                    let invalid = text.len() > MAX_PATH || !Path::new(text).is_absolute();
+                    ds::text_field(
+                        ui,
+                        label,
+                        egui::TextEdit::singleline(text)
+                            .char_limit(MAX_PATH)
+                            .desired_width(520.0),
+                        invalid,
+                    );
+                }
+            });
         });
         if before != self.config {
             self.scanned = false;
             self.rows.clear();
+            self.selected = None;
             self.consent = false;
         }
-        if ui
-            .add_enabled(
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            if ds::button(
+                ui,
+                ButtonKind::Primary,
+                "Scan plugin requirements",
                 !active && self.job.is_none(),
-                egui::Button::new("Scan plugin requirements"),
             )
             .clicked()
-        {
-            self.start_scan();
-        }
-        if self.job.is_some() {
-            ui.spinner();
+            {
+                self.start_scan();
+            }
+            if self.job.is_some() {
+                ui.spinner();
+                ds::status(ui, StatusKind::Info, "Scanning");
+            } else if self.scanned {
+                ui.label(format!("{} declarations resolved", self.rows.len()));
+            }
+        });
+        if let Some(message) = &self.message {
+            ds::status(ui, StatusKind::Error, message);
         }
         ui.label("Native plugins execute inside CANexus. Only load independently trusted code and dependencies. No capture or transmit permissions are available here.");
-        ui.add_enabled_ui(self.scanned, |ui| {
-            ui.checkbox(&mut self.consent, "I trust the selected native binary, all dependencies and ABI, and control the protected local stage directory.");
+        ds::search_field(
+            ui,
+            "plugin-search",
+            "Find plugin",
+            &mut self.query,
+            "Provider ID or metadata status",
+        );
+        let query = self.query.trim().to_ascii_lowercase();
+        let mut selected = self.selected.clone();
+        ds::table(ui, "project-plugin-list", true, |ui| {
+            ds::table_header(ui, "Provider ID");
+            ds::table_header(ui, "Metadata");
+            ds::table_header(ui, "Runtime");
+            ui.end_row();
+            for row in self.rows.iter().filter(|row| row.matches(&query)) {
+                if ui
+                    .selectable_label(selected.as_ref() == Some(&row.id), &row.id)
+                    .clicked()
+                {
+                    selected = Some(row.id.clone());
+                }
+                ui.label(&row.status);
+                if let Some(panel) = self.active.get(&row.id) {
+                    if panel.busy() {
+                        ds::status(ui, StatusKind::Info, "Busy");
+                    } else if panel.snapshot.is_some() {
+                        ds::status(ui, StatusKind::Success, "Active");
+                    } else {
+                        ds::status(ui, StatusKind::Info, "Starting");
+                    }
+                } else if self.provider_messages.contains_key(&row.id) {
+                    ds::status(ui, StatusKind::Error, "Failed / retired");
+                } else {
+                    ds::status(ui, StatusKind::Neutral, "Inactive");
+                }
+                ui.end_row();
+            }
         });
-        let mut selected = None;
-        for row in &self.rows {
-            ui.push_id(&row.id, |ui| {
-                ui.group(|ui| {
-                    ui.strong(&row.id);
-                    ui.label(&row.status);
-                    if let Some(message) = self.provider_messages.get(&row.id) {
-                        ui.label(message);
+        if selected != self.selected {
+            self.selected = selected;
+            self.consent = false;
+        }
+        let mut activation = None;
+        if let Some(row) = self.rows.iter().find(|row| {
+            self.selected.as_ref() == Some(&row.id) && row.matches(&query)
+        }) {
+            ui.separator();
+            ui.heading(&row.id);
+            ui.label(&row.status);
+            if let Some(message) = self.provider_messages.get(&row.id) {
+                ds::status(ui, StatusKind::Error, message);
+            }
+            if let Some(manifest) = &row.manifest {
+                ds::property_grid(ui, "plugin-metadata", |ui| {
+                    ui.label("Kind");
+                    ui.label(format!("{:?}", manifest.kind()));
+                    ui.end_row();
+                    ui.label("Host contract");
+                    ui.label(manifest.host_contract().to_string());
+                    ui.end_row();
+                    ui.label("Native ABI");
+                    ui.label("Checked at explicit activation, not by metadata scan");
+                    ui.end_row();
+                    ui.label("Requested capabilities");
+                    ui.label(format!("{:?}", manifest.capabilities()));
+                    ui.end_row();
+                    ui.label("Local metadata approval");
+                    if row.approved {
+                        ds::status(ui, StatusKind::Success, "Exact pin approved at scan");
+                    } else {
+                        ds::status(ui, StatusKind::Warning, "Not approved");
                     }
-                    if let Some(pin) = &row.pin {
-                        ui.label(format!("Manifest SHA-256: {}", pin.manifest_sha256()));
-                        if ui
-                            .add_enabled(
-                                row.activatable
-                                    && self.consent
-                                    && !self.active.contains_key(&row.id),
-                                egui::Button::new("Activate"),
-                            )
-                            .clicked()
-                        {
-                            selected = Some(pin.clone());
-                        }
-                    }
+                    ui.end_row();
                 });
-            });
+                if let Some(pin) = &row.pin {
+                    ui.label(format!("Manifest SHA-256: {}", pin.manifest_sha256()));
+                    ui.strong("Dependencies");
+                    if row.dependency_diagnostics.is_empty() {
+                        ui.label("None declared");
+                    } else {
+                        for diagnostic in &row.dependency_diagnostics {
+                            ui.label(diagnostic);
+                        }
+                        ds::status(
+                            ui,
+                            StatusKind::Warning,
+                            "Dependency activation is not supported by this panel runtime.",
+                        );
+                    }
+                    let eligible = row.activatable && !self.active.contains_key(&row.id);
+                    ui.add_enabled_ui(eligible, |ui| {
+                        ds::checkbox(
+                            ui,
+                            &mut self.consent,
+                            "I trust this exact native binary, its dependencies and ABI, and control the protected local stage directory.",
+                        );
+                    });
+                    if ds::button(ui, ButtonKind::Primary, "Activate", eligible && self.consent)
+                        .clicked()
+                    {
+                        activation = Some(pin.clone());
+                    }
+                }
+            }
+        } else {
+            self.consent = false;
+            if self.scanned {
+                ds::empty_state(ui, "Select a matching declared plugin to inspect its metadata.");
+            }
         }
-        if let Some(pin) = selected {
+        if let Some(pin) = activation {
             self.activate(pin);
-        }
-        if let Some(message) = &self.message {
-            ui.label(message);
         }
         for (id, panel) in &mut self.active {
             ui.push_id(id, |ui| {
@@ -1011,11 +1169,31 @@ impl PluginUi {
             });
         }
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_filter_matches_identity_and_diagnostics_without_activation() {
+        let row = Row {
+            id: "example.echo".into(),
+            status: "Native(Missing)".into(),
+            pin: None,
+            activatable: false,
+            manifest: None,
+            approved: false,
+            dependency_diagnostics: Vec::new(),
+        };
+        assert!(row.matches("echo"));
+        assert!(row.matches("missing"));
+        assert!(row.matches(""));
+        assert!(!row.matches("approved"));
+        assert!(!row.activatable);
+    }
+
     #[test]
     fn owner_storage_is_checkout_independent_and_not_project_controlled() {
         let base = tempfile::tempdir().unwrap();

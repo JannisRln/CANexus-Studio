@@ -2,6 +2,7 @@
 
 use super::{List, Row, View};
 use canexus_core::protocol_plugin::j1939::{Claim, Dtc, Message};
+use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
 use eframe::egui;
 use std::collections::BTreeMap;
 
@@ -194,15 +195,16 @@ fn list_count(list: Option<&List>) -> String {
 
 fn search(ui: &mut egui::Ui, query: &mut String, hint: &str) {
     ui.horizontal_wrapped(|ui| {
-        ui.add(
+        ds::text_field(
+            ui,
+            "Filter",
             egui::TextEdit::singleline(query)
                 .hint_text(hint)
                 .char_limit(64)
                 .desired_width(220.0),
+            false,
         );
-        if ui
-            .add_enabled(!query.is_empty(), egui::Button::new("Clear"))
-            .clicked()
+        if ds::button(ui, ButtonKind::Quiet, "Clear", !query.is_empty()).clicked()
         {
             query.clear();
         }
@@ -228,7 +230,7 @@ impl Preferences {
             ui.label(format!("{} PGNs observed", view.messages));
         });
         if view.dropped != 0 || view.gaps != 0 || view.malformed != 0 || view.expired != 0 {
-            ui.label("Incomplete or invalid capture evidence — inspect capture quality below.");
+            ds::status(ui, StatusKind::Warning, "Incomplete or invalid capture evidence — inspect capture quality below.");
         }
         ui.collapsing("Capture quality & transport", |ui| {
             ui.label(format!("Malformed: {} · Dropped: {} · Fenced: {} · Gaps: {}", view.malformed, view.dropped, view.fenced, view.gaps));
@@ -385,11 +387,11 @@ impl Preferences {
             ui.label("No diagnostic list observed. This does not mean there are no faults.");
             return;
         };
-        ui.label(if list.uncertain {
-            "Uncertain evidence"
+        if list.uncertain {
+            ds::status(ui, StatusKind::Warning, "Uncertain evidence");
         } else {
-            "Last observed list"
-        });
+            ds::status(ui, StatusKind::Neutral, "Last observed list");
+        }
         ui.small(format!(
             "Event {} · associated NAME {}",
             list.sequence,
@@ -457,14 +459,15 @@ impl Preferences {
             ui.add_sized([60.0, 20.0], egui::Label::new("FMI"));
             ui.label("Occurrence");
         });
+        let row_height = ds::table_row_content_height(ui);
         egui::ScrollArea::vertical()
             .id_salt("j1939-dtc-rows")
             .max_height(300.0)
-            .show_rows(ui, 20.0, dtcs.len(), |ui, range| {
+            .show_rows(ui, row_height, dtcs.len(), |ui, range| {
                 for dtc in &dtcs[range] {
                     ui.horizontal(|ui| {
-                        ui.add_sized([90.0, 20.0], egui::Label::new(dtc.spn.to_string()));
-                        ui.add_sized([60.0, 20.0], egui::Label::new(dtc.fmi.to_string()));
+                        ui.add_sized([90.0, row_height], egui::Label::new(dtc.spn.to_string()));
+                        ui.add_sized([60.0, row_height], egui::Label::new(dtc.fmi.to_string()));
                         ui.label(
                             dtc.occurrence_count
                                 .map_or_else(|| "N/A".into(), |count| count.to_string()),
@@ -511,7 +514,7 @@ impl Preferences {
             });
         }
         if view.dropped != 0 || view.gaps != 0 {
-            ui.label("Counts and latest payloads may be incomplete after capture loss.");
+            ds::status(ui, StatusKind::Warning, "Counts and latest payloads may be incomplete after capture loss.");
         }
         const WIDTHS: [f32; 7] = [95.0, 44.0, 44.0, 120.0, 55.0, 120.0, 380.0];
         egui::ScrollArea::horizontal()
@@ -534,10 +537,11 @@ impl Preferences {
                     }
                 });
                 ui.separator();
+                let row_height = ds::table_row_content_height(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("j1939-traffic-rows")
                     .max_height(380.0)
-                    .show_rows(ui, 20.0, rows.len(), |ui, range| {
+                    .show_rows(ui, row_height, rows.len(), |ui, range| {
                         for (key, entry) in &rows[range] {
                             let mut prefix = entry.preview[..entry.length.min(PREVIEW_BYTES)]
                                 .iter()
@@ -560,7 +564,7 @@ impl Preferences {
                                 ];
                                 for (width, value) in WIDTHS.into_iter().zip(cells) {
                                     ui.add_sized(
-                                        [width, 20.0],
+                                        [width, row_height],
                                         egui::Label::new(egui::RichText::new(value).monospace()),
                                     )
                                     .on_hover_text(format!(
