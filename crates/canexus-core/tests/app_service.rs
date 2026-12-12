@@ -1284,6 +1284,54 @@ fn disarm_and_stop_all_are_always_permitted_and_never_throttled() {
 }
 
 #[test]
+fn stale_disarm_does_not_notify_reopened_endpoint() {
+    let mut f = fixture();
+    let client = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, client, VCH);
+    run(&mut f.host, client, arm(f.session, VCH)).unwrap();
+    let stale = f.session;
+    f.host.stop_capture(stale).unwrap();
+    f.host
+        .grant(
+            client,
+            Scope::Project(f.project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    f.session = start(&mut f.host, client, f.project, ProviderId::VirtualCan);
+    approve_arm(&mut f, client, VCH);
+    run(&mut f.host, client, arm(f.session, VCH)).unwrap();
+    let before = f.log.lock().unwrap().len();
+    assert!(matches!(
+        run(
+            &mut f.host,
+            client,
+            Command::DisarmTransmit {
+                session: stale,
+                endpoint: VCH,
+            },
+        )
+        .unwrap(),
+        Reply::TxDisarmed { count: 0 }
+    ));
+    assert_eq!(f.log.lock().unwrap().len(), before);
+    assert_eq!(f.host.armed_endpoints(f.session), vec![VCH]);
+    // The same safety command against the live generation is still effective.
+    assert!(matches!(
+        run(
+            &mut f.host,
+            client,
+            Command::DisarmTransmit {
+                session: f.session,
+                endpoint: VCH,
+            },
+        )
+        .unwrap(),
+        Reply::TxDisarmed { count: 1 }
+    ));
+}
+
+#[test]
 fn approvals_are_revoked_on_stop_close_expiry_and_stale_generation() {
     // Session stop.
     let mut f = fixture();
@@ -1470,6 +1518,73 @@ fn stale_async_results_are_rejected_at_delivery() {
     assert!(f.host.audit().any(|e| e.action
         == AuditAction::Operation(id, OperationEvent::RejectResult)
         && e.outcome.is_err()));
+}
+
+#[test]
+fn readiness_owner_revocation_fences_other_clients_across_rearm() {
+    let (mut f, owner) = transmit_op_fixture();
+    let client = connect(&mut f.host, f.project, Origin::Script);
+    let scope = Scope::Session(f.session);
+    let permission = Permission::Transmit(VCH);
+    f.host.grant(client, scope, permission).unwrap();
+    run(&mut f.host, owner, arm(f.session, VCH)).unwrap();
+    let begin = |host: &mut AppService| {
+        host.begin_operation(client, SERVICE_VERSION, scope, permission)
+            .unwrap()
+    };
+    let pending = begin(&mut f.host);
+    let running = begin(&mut f.host);
+    f.host.start_operation(client, running).unwrap();
+    let done = begin(&mut f.host);
+    f.host.start_operation(client, done).unwrap();
+    f.host.complete_operation(done, scope, vec![7]).unwrap();
+
+    f.host.revoke(owner, scope, Permission::ArmTransmit(VCH));
+    for id in [pending, running] {
+        assert_eq!(
+            f.host.operation_status(client, id).unwrap().state,
+            OperationState::Cancelled
+        );
+    }
+    assert!(f
+        .host
+        .operation_status(client, done)
+        .unwrap()
+        .result
+        .is_none());
+
+    // A new readiness transition permits new work, not old tickets.
+    approve_arm(&mut f, owner, VCH);
+    run(&mut f.host, owner, arm(f.session, VCH)).unwrap();
+    assert_eq!(
+        f.host.start_operation(client, pending).unwrap_err().kind(),
+        ErrorKind::StaleHandle
+    );
+    assert_eq!(
+        f.host
+            .complete_operation(running, scope, vec![8])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleHandle
+    );
+    assert!(f
+        .host
+        .operation_status(client, done)
+        .unwrap()
+        .result
+        .is_none());
+    let fresh = begin(&mut f.host);
+    f.host.start_operation(client, fresh).unwrap();
+    f.host.complete_operation(fresh, scope, vec![9]).unwrap();
+    assert_eq!(
+        f.host
+            .operation_status(client, fresh)
+            .unwrap()
+            .result
+            .unwrap()
+            .bytes,
+        vec![9]
+    );
 }
 
 #[test]

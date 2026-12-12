@@ -399,3 +399,23 @@ and owner-scoped TX), DEV-033 (transport-neutral capabilities and identity),
 DEV-039 (protected diagnostics) and DEV-042 (isolated script-session
 adapters). No new public contract, MCP operation or permission class is
 introduced; no requirement status is promoted.
+
+### Readiness-owner and stale safety-command follow-up
+
+- An expired readiness owner fences every dependent active operation even
+  before the worker sweeps its clients. Read-only result status retains
+  metadata but suppresses unauthorized payloads.
+- Revoking the readiness owner's arm grant cancels all clients' pending and
+  running active operations on the affected endpoint and drops their stored
+  results. Other clients' independent grants are not expanded or inherited;
+  a later authorized readiness transition cannot resurrect old operation IDs.
+- A stale generation's disarm remains a successful idempotent no-op, without
+  notifying the host hook for an endpoint that may have been reopened. Live
+  disarm and project Stop all retain their unconditional safety behavior.
+
+New regression tests: `expired_readiness_owner_fences_other_client_before_sweep`
+(Core unit test with deterministic expiry),
+`readiness_owner_revocation_fences_other_clients_across_rearm`, and
+`stale_disarm_does_not_notify_reopened_endpoint` (service fixtures).
+No new user-visible arm action, capability, permission class or external
+operation is introduced. Exact-revision CI and review remain required.

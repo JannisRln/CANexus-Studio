@@ -1772,6 +1772,11 @@ impl AppService {
                 Ok(Reply::TxArmed { changed: true })
             }
             Command::DisarmTransmit { session, endpoint } => {
+                // A stopped generation is already disarmed. Do not send a
+                // stale request to a backend that may have reopened the port.
+                if !self.sessions.contains_key(&session) {
+                    return Ok(Reply::TxDisarmed { count: 0 });
+                }
                 let was_armed = self.disarm_endpoint(session, endpoint);
                 Ok(Reply::TxDisarmed {
                     count: usize::from(was_armed),
@@ -2050,8 +2055,16 @@ impl AppService {
                 );
             }
         }
-        // The host hook runs only after all service state is cleared.
+        // A lost readiness owner invalidates every client's outstanding
+        // active operation on that endpoint, not only the owner's operations.
+        // Never allow an old ticket or result to survive a later re-arm.
         for (session, endpoint) in hooks {
+            let affected = |op: &OperationStatus| {
+                op.scope == Scope::Session(session)
+                    && op.permission.active_endpoint() == Some(endpoint)
+            };
+            self.operations.cancel_matching(affected);
+            self.operations.clear_results(affected);
             self.hook(|authority| authority.disarm(session, endpoint));
         }
     }
@@ -2109,8 +2122,9 @@ impl AppService {
         scope: Scope,
         permission: Permission,
     ) -> Result<(), ErrorKind> {
+        let now = Instant::now();
         let entry = self.clients.get(&client).ok_or(ErrorKind::UnknownClient)?;
-        entry.check_live(Instant::now())?;
+        entry.check_live(now)?;
         if !entry.allows_scope(scope) {
             return Err(ErrorKind::PermissionDenied);
         }
@@ -2125,10 +2139,24 @@ impl AppService {
             if !entry.origin.may_hold_active_approval() {
                 return Err(ErrorKind::PermissionDenied);
             }
-            if !matches!(permission, Permission::ArmTransmit(_))
-                && !self.armed.contains_key(&(session, endpoint))
-            {
-                return Err(ErrorKind::PermissionDenied);
+            if !matches!(permission, Permission::ArmTransmit(_)) {
+                let record = self
+                    .armed
+                    .get(&(session, endpoint))
+                    .ok_or(ErrorKind::PermissionDenied)?;
+                // Read-only checks cannot sweep expired clients. Validate the
+                // readiness owner directly, even before the next worker sweep.
+                let owner = self
+                    .clients
+                    .get(&record.client)
+                    .ok_or(ErrorKind::PermissionDenied)?;
+                if owner.check_live(now).is_err()
+                    || !owner
+                        .grants
+                        .contains(&(scope, Permission::ArmTransmit(endpoint)))
+                {
+                    return Err(ErrorKind::PermissionDenied);
+                }
             }
         }
         Ok(())
@@ -2421,11 +2449,22 @@ impl AppService {
             .get(&client)
             .ok_or(ErrorKind::UnknownClient)?
             .check_live(Instant::now())?;
-        self.operations
+        let mut status = self
+            .operations
             .get(id)
             .filter(|op| op.client == client)
             .cloned()
-            .ok_or_else(|| ErrorKind::StaleHandle.into())
+            .ok_or(ErrorKind::StaleHandle)?;
+        // A read-only status call cannot sweep expired readiness owners.
+        // Keep terminal metadata, but never expose an unauthorized payload.
+        if status.result.is_some()
+            && self
+                .authorize_operation(client, status.scope, status.permission)
+                .is_err()
+        {
+            status.result = None;
+        }
+        Ok(status)
     }
 
     /// Number of retained operation records (bounded by [`MAX_OPERATIONS`]).
@@ -2511,6 +2550,72 @@ mod tests {
             Err(ErrorKind::ExpiredClient)
         );
         drop(lease);
+    }
+
+    #[test]
+    fn expired_readiness_owner_fences_other_client_before_sweep() {
+        let mut host = AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 2, 1).unwrap(),
+                flush_after: Duration::from_millis(1),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(4096),
+        );
+        let project = host.open_project(&[SourceId::new(1)]).unwrap();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+        let caller = host.connect(project, Origin::Script, expiry).unwrap();
+        host.grant(
+            owner,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+        let Reply::Started(session) = host
+            .dispatch(
+                owner,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected session");
+        };
+        let endpoint = TxEndpoint::Virtual(1);
+        let scope = Scope::Session(session);
+        let permission = Permission::Transmit(endpoint);
+        host.grant(owner, scope, Permission::ArmTransmit(endpoint))
+            .unwrap();
+        host.grant(caller, scope, permission).unwrap();
+        // Install the readiness record directly to exercise the read-only
+        // authorization path without hardware or a wall-clock sleep.
+        host.armed
+            .insert((session, endpoint), ArmRecord { client: owner });
+        assert!(host.verify_approval(caller, session, permission).is_ok());
+        let id = host
+            .begin_operation(caller, SERVICE_VERSION, scope, permission)
+            .unwrap();
+        host.start_operation(caller, id).unwrap();
+        host.complete_operation(id, scope, vec![1]).unwrap();
+        assert!(host.operation_status(caller, id).unwrap().result.is_some());
+
+        host.clients.get_mut(&owner).unwrap().expires_at = Instant::now();
+        assert_eq!(
+            host.verify_approval(caller, session, permission)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(host.operation_status(caller, id).unwrap().result.is_none());
+        host.sweep_expired();
+        assert!(host.armed_endpoints(session).is_empty());
+        assert!(host.operations.get(id).unwrap().result.is_none());
     }
 
     #[test]
