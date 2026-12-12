@@ -11,7 +11,7 @@
 //! only for the first frame, so it starts from the message's signal count and
 //! is replaced by the real active-signal count once the row was drawn.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use eframe::egui;
 
@@ -297,11 +297,6 @@ impl Expansion {
         self.counts.clear();
     }
 
-    /// Expanded row keys for bounded layout scans.
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &FrameKey> {
-        self.order.iter()
-    }
-
     /// Child lines reserved for `key`: the measured count or `estimate`.
     pub(crate) fn child_count(&self, key: &FrameKey, estimate: usize) -> usize {
         match self.counts.get(key) {
@@ -404,6 +399,24 @@ pub(crate) enum Line {
     Child { item: usize, index: usize },
 }
 
+impl Line {
+    /// Merged item owning this visible display line.
+    pub(crate) fn owner(self) -> usize {
+        match self {
+            Self::Item(item) | Self::Child { item, .. } => item,
+        }
+    }
+}
+
+/// Consumes the contiguous prefix belonging to one merged item. The caller
+/// walks the ordered visible slice once, without per-frame allocations.
+pub(crate) fn take_item_lines<'a>(remaining: &mut &'a [Line], item: usize) -> &'a [Line] {
+    let count = remaining.partition_point(|line| line.owner() == item);
+    let (current, rest) = remaining.split_at(count);
+    *remaining = rest;
+    current
+}
+
 impl LineLayout {
     /// The lines inside `visible`, in order, for a list of `items` merged
     /// items. Only these lines (and so only the frames owning a child line
@@ -448,11 +461,10 @@ pub(crate) fn build_layout(
     if !expansion.active() {
         return LineLayout::default();
     }
-    let keys: HashSet<FrameKey> = expansion.keys().copied().collect();
-    let mut blocks = Vec::with_capacity(keys.len());
+    let mut blocks = Vec::with_capacity(expansion.counts.len());
     for (index, row) in rows.iter().enumerate() {
         let key = (row.event.id.source, row.first_sequence);
-        if !keys.contains(&key) {
+        if !expansion.is_expanded(&key) {
             continue;
         }
         let estimate = estimated_child_lines(slots, row.event.channel, row.event.value.id());
@@ -492,26 +504,25 @@ pub(crate) fn disclosure(
     response.clicked()
 }
 
-/// Draws the visible child lines of the frame at merged item `item`. The frame
+/// Draws the visible child lines belonging to one merged item. The frame
 /// is decoded only when at least one of its child lines is visible. Returns
 /// whether the reserved line count changed, so the caller repaints.
 pub(crate) fn draw_children(
     ui: &mut egui::Ui,
     lines: &[Line],
-    item: usize,
     event: &Observed<CanFrame>,
     key: FrameKey,
     slots: &[DbcSlot],
     expansion: &mut Expansion,
 ) -> bool {
-    let visible: Vec<usize> = lines
+    let mut visible = lines
         .iter()
         .filter_map(|line| match *line {
-            Line::Child { item: owner, index } if owner == item => Some(index),
-            _ => None,
+            Line::Child { index, .. } => Some(index),
+            Line::Item(_) => None,
         })
-        .collect();
-    if visible.is_empty() {
+        .peekable();
+    if visible.peek().is_none() {
         return false;
     }
     let decoded = decode_frame(slots, event, MAX_CHILD_LINES + 1);

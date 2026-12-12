@@ -280,6 +280,63 @@ fn only_visible_lines_are_produced() {
 }
 
 #[test]
+fn visible_item_blocks_partition_a_large_virtual_trace_without_losing_children() {
+    let layout = LineLayout::new(vec![
+        Block {
+            merged_index: 500_000,
+            children: 4,
+        },
+        Block {
+            merged_index: 500_002,
+            children: 2,
+        },
+    ]);
+    let visible = layout.visible_lines(1_000_000, 500_002..500_010);
+    assert_eq!(visible.len(), 8);
+    let mut remaining = visible.as_slice();
+    assert_eq!(
+        take_item_lines(&mut remaining, 500_000),
+        &[
+            Line::Child {
+                item: 500_000,
+                index: 1,
+            },
+            Line::Child {
+                item: 500_000,
+                index: 2,
+            },
+            Line::Child {
+                item: 500_000,
+                index: 3,
+            },
+        ]
+    );
+    assert_eq!(
+        take_item_lines(&mut remaining, 500_001),
+        &[Line::Item(500_001)]
+    );
+    assert_eq!(
+        take_item_lines(&mut remaining, 500_002),
+        &[
+            Line::Item(500_002),
+            Line::Child {
+                item: 500_002,
+                index: 0,
+            },
+            Line::Child {
+                item: 500_002,
+                index: 1,
+            },
+        ]
+    );
+    assert_eq!(
+        take_item_lines(&mut remaining, 500_003),
+        &[Line::Item(500_003)]
+    );
+    assert!(remaining.is_empty());
+}
+
+#[test]
 fn live_end_offset_counts_child_lines() {
     let layout = LineLayout::new(vec![Block {
         merged_index: 2,

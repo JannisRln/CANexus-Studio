@@ -1910,24 +1910,22 @@ impl Panels<'_> {
                 let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
                     return;
                 };
-                let line_item = |line: &trace_signals::Line| match *line {
-                    trace_signals::Line::Item(item)
-                    | trace_signals::Line::Child { item, .. } => item,
-                };
-                let first_item = line_item(first_line);
+                let first_item = first_line.owner();
                 let mut item_index = first_item;
-                let mut window = merged.window(first_item..line_item(last_line) + 1);
+                let mut remaining = lines.as_slice();
+                let mut window = merged.window(first_item..last_line.owner() + 1);
                 while let Some(item) = window.next() {
                     let this_item = item_index;
                     item_index += 1;
+                    let item_lines = trace_signals::take_item_lines(&mut remaining, this_item);
                     // Index in `rows` of a frame item; its predecessor in
                     // display order is the previous displayed frame.
                     let frame_index = window.frame_position().wrapping_sub(1);
-                    if !lines.contains(&trace_signals::Line::Item(this_item)) {
+                    if !matches!(item_lines.first(), Some(trace_signals::Line::Item(_))) {
                         // Only child lines of this frame are on screen.
                         if let trace_bus_events::Item::Frame(row) = item {
                             let key = (row.event.id.source, row.first_sequence);
-                            if trace_signals::draw_children(ui, &lines, this_item, row.event, key, dbc, &mut trace.expansion) {
+                            if trace_signals::draw_children(ui, item_lines, row.event, key, dbc, &mut trace.expansion) {
                                 ui.ctx().request_repaint();
                             }
                         }
@@ -2142,7 +2140,7 @@ impl Panels<'_> {
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
                     let key = (event.id.source, row.first_sequence);
-                    if trace_signals::draw_children(ui, &lines, this_item, event, key, dbc, &mut trace.expansion) {
+                    if trace_signals::draw_children(ui, item_lines, event, key, dbc, &mut trace.expansion) {
                         ui.ctx().request_repaint();
                     }
                 }
