@@ -22,7 +22,13 @@ use canexus_project::{
 };
 use eframe::egui;
 
-use crate::hardware_source::ChannelRow;
+use crate::{
+    design_system::{
+        self,
+        components::{self, ButtonKind, StatusKind},
+    },
+    hardware_source::{project_channels, ChannelRow},
+};
 
 /// Backends offered in the combo box (identifiers accepted by `channel_map`).
 pub(crate) const KNOWN_BACKENDS: [&str; 4] = ["virtual", "socketcan", "pcan", "vector"];
@@ -129,6 +135,40 @@ pub(crate) fn display_rows(rows: &[ResolvedChannel]) -> Vec<DisplayRow> {
             }
         })
         .collect()
+}
+
+/// Evidence about the saved Vector capture plan, not about an active session.
+#[derive(Debug, Eq, PartialEq)]
+enum VectorPlanEvidence {
+    NoChannels,
+    OtherBackend,
+    Validated(usize),
+    Invalid(String),
+}
+
+/// Uses the capture path's own validator without opening or reserving hardware.
+fn vector_plan_evidence(
+    project: &LoadedProject,
+    rows: &[DisplayRow],
+    devices: &[ChannelRow],
+) -> VectorPlanEvidence {
+    if project.definition.channels.is_empty() {
+        return VectorPlanEvidence::NoChannels;
+    }
+    if rows.iter().any(|row| {
+        row.declared
+            && row.label == StateLabel::Mapped
+            && row
+                .selector
+                .as_ref()
+                .is_some_and(|selector| selector.backend() != "vector")
+    }) {
+        return VectorPlanEvidence::OtherBackend;
+    }
+    match project_channels(project, rows, devices) {
+        Ok(plan) => VectorPlanEvidence::Validated(plan.len()),
+        Err(error) => VectorPlanEvidence::Invalid(error),
+    }
 }
 
 /// User-facing text for a store error. Failed loads and saves never modify the
@@ -461,6 +501,15 @@ impl ChannelMapUi {
         project: &LoadedProject,
         devices: &[ChannelRow],
     ) {
+        design_system::native_scope(ui, |ui| self.mapping_ui(ui, project, devices));
+    }
+
+    fn mapping_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+    ) {
         ui.strong("Local channel mappings");
         ui.label(SAFETY_HINT);
         match &self.store_path {
@@ -481,12 +530,15 @@ impl ChannelMapUi {
             });
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Error: {error}"));
+            components::status(ui, StatusKind::Error, &format!("Error: {error}"));
         }
         if self.rows.is_empty() && !self.is_busy() && self.error.is_none() {
             ui.label("The project declares no logical channels.");
         }
         let busy = self.is_busy();
+        if self.loaded && !busy && self.error.is_none() {
+            self.mapping_summary(ui, project, devices);
+        }
         let editable = self.loaded && !busy;
         let mut save = None;
         let mut remove = None;
@@ -498,12 +550,12 @@ impl ChannelMapUi {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(&row.name);
-                    let color = match row.label {
-                        StateLabel::Mapped => crate::design_system::success_color(ui.visuals()),
-                        StateLabel::Unmapped | StateLabel::Stale => ui.visuals().warn_fg_color,
-                        StateLabel::Ambiguous => ui.visuals().error_fg_color,
+                    let kind = match row.label {
+                        StateLabel::Mapped => StatusKind::Neutral,
+                        StateLabel::Unmapped | StateLabel::Stale => StatusKind::Warning,
+                        StateLabel::Ambiguous => StatusKind::Error,
                     };
-                    ui.colored_label(color, row.label.text());
+                    components::status(ui, kind, row.label.text());
                 });
                 ui.label(&row.detail);
                 if row.declared {
@@ -521,39 +573,41 @@ impl ChannelMapUi {
                         });
                         ui.horizontal_wrapped(|ui| {
                             backend_combo(ui, &row.name, &mut draft.backend);
-                            let device_label = ui.label("Device id");
-                            ui.add(
+                            components::text_field(
+                                ui,
+                                "Device id",
                                 egui::TextEdit::singleline(&mut draft.device)
                                     .desired_width(110.0)
                                     .hint_text("device id"),
-                            )
-                            .labelled_by(device_label.id);
-                            let channel_label = ui.label("Channel (optional)");
-                            ui.add(
+                                false,
+                            );
+                            components::text_field(
+                                ui,
+                                "Channel (optional)",
                                 egui::TextEdit::singleline(&mut draft.channel)
                                     .desired_width(80.0)
                                     .hint_text("channel"),
-                            )
-                            .labelled_by(channel_label.id);
+                                false,
+                            );
                         });
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
                     if row.declared
-                        && ui
-                            .add_enabled(editable, egui::Button::new("Save mapping"))
+                        && components::button(ui, ButtonKind::Primary, "Save mapping", editable)
                             .on_hover_text(format!("Save the mapping of {}", row.name))
                             .clicked()
                     {
                         save = Some(row.name.clone());
                     }
-                    if ui
-                        .add_enabled(
-                            editable && row.selector.is_some(),
-                            egui::Button::new("Remove mapping"),
-                        )
-                        .on_hover_text(format!("Remove the mapping of {}", row.name))
-                        .clicked()
+                    if components::button(
+                        ui,
+                        ButtonKind::Secondary,
+                        "Remove mapping",
+                        editable && row.selector.is_some(),
+                    )
+                    .on_hover_text(format!("Remove the mapping of {}", row.name))
+                    .clicked()
                     {
                         remove = Some(row.name.clone());
                     }
@@ -566,6 +620,97 @@ impl ChannelMapUi {
         if let Some(name) = remove {
             self.remove_mapping(&name);
         }
+    }
+
+    /// Summarizes saved assignments and the last discovery snapshot only.
+    fn mapping_summary(
+        &self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+    ) {
+        let count = |label| self.rows.iter().filter(|row| row.label == label).count();
+        ui.horizontal_wrapped(|ui| {
+            components::status(
+                ui,
+                StatusKind::Neutral,
+                &format!("{} mapped", count(StateLabel::Mapped)),
+            );
+            components::status(
+                ui,
+                StatusKind::Warning,
+                &format!("{} unmapped", count(StateLabel::Unmapped)),
+            );
+            components::status(
+                ui,
+                StatusKind::Error,
+                &format!("{} ambiguous", count(StateLabel::Ambiguous)),
+            );
+            components::status(
+                ui,
+                StatusKind::Warning,
+                &format!("{} stale", count(StateLabel::Stale)),
+            );
+        });
+        ui.label(format!(
+            "Last supplied Vector discovery: {} channel(s)",
+            devices.len()
+        ));
+        ui.strong("Vector capture plan (saved configuration)");
+        match vector_plan_evidence(project, &self.rows, devices) {
+            VectorPlanEvidence::NoChannels => {
+                components::status(ui, StatusKind::Neutral, "No logical channels");
+            }
+            VectorPlanEvidence::OtherBackend => {
+                components::status(
+                    ui,
+                    StatusKind::Neutral,
+                    "Not evaluated: non-Vector mapping",
+                );
+            }
+            VectorPlanEvidence::Validated(count) => {
+                components::status(
+                    ui,
+                    StatusKind::Success,
+                    &format!("Validated {count} channel(s) against last discovery"),
+                );
+            }
+            VectorPlanEvidence::Invalid(error) => {
+                components::status(ui, StatusKind::Warning, &error);
+            }
+        }
+        ui.label("A valid plan does not establish hardware availability, reservation or TX readiness.");
+        egui::CollapsingHeader::new("Saved assignment topology")
+            .id_salt("saved-assignment-topology")
+            .show(ui, |ui| {
+                ui.label("Configured associations only; not live data flow.");
+                for (name, definition) in &project.definition.channels {
+                    ui.push_id(name, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(name);
+                            ui.monospace(format!(
+                                "{} · {} bit/s",
+                                definition.kind.key(),
+                                definition.bitrate
+                            ));
+                            if let Some(data) = definition.data_bitrate {
+                                ui.monospace(format!("data {data} bit/s"));
+                            }
+                        });
+                        match self.rows.iter().find(|row| row.name == *name) {
+                            Some(row) if row.label == StateLabel::Mapped => {
+                                ui.label(format!("Assigned to: {}", row.detail));
+                            }
+                            Some(row) => {
+                                ui.label(format!("{}: {}", row.label.text(), row.detail));
+                            }
+                            None => {
+                                ui.label("Assignment unavailable");
+                            }
+                        }
+                    });
+                }
+            });
     }
 }
 
@@ -681,6 +826,79 @@ mod tests {
         assert_eq!(
             draft.selector().unwrap(),
             DeviceSelector::new("vector", "4711", Some("controller:2")).unwrap()
+        );
+    }
+
+    #[test]
+    fn saved_vector_plan_uses_capture_validation_and_never_treats_virtual_as_vector() {
+        let project = canexus_project::load_str(
+            &std::env::temp_dir().join("canexus.toml"),
+            r#"schema_version = 1
+[project]
+name = "Bench"
+[channels.Drive]
+type = "can"
+bitrate = 250000
+[channels.Power]
+type = "canfd"
+bitrate = 500000
+data_bitrate = 2000000
+"#,
+        )
+        .unwrap();
+        let mapped = |name: &str, backend: &str, device: &str, controller: &str| DisplayRow {
+            name: name.into(),
+            label: StateLabel::Mapped,
+            detail: String::new(),
+            selector: Some(DeviceSelector::new(backend, device, Some(controller)).unwrap()),
+            declared: true,
+        };
+        let row = |channel, capabilities| ChannelRow {
+            device: canexus_hardware::Device {
+                device_id: 4711,
+                channel,
+                controller: channel,
+                capabilities,
+            },
+        };
+        let mappings = [
+            mapped("Drive", "vector", "4711", "controller:0"),
+            mapped("Power", "vector", "4711", "controller:1"),
+        ];
+        let discovered = [row(0, 0), row(1, 1)];
+        assert_eq!(
+            vector_plan_evidence(&project, &mappings, &discovered),
+            VectorPlanEvidence::Validated(2)
+        );
+        for devices in [
+            vec![],
+            vec![row(0, 0), row(1, 0)],
+            vec![row(0, 0), row(1, 1), row(1, 1)],
+        ] {
+            assert!(matches!(
+                vector_plan_evidence(&project, &mappings, &devices),
+                VectorPlanEvidence::Invalid(_)
+            ));
+        }
+        let mut missing = mappings.clone();
+        missing[1].label = StateLabel::Unmapped;
+        missing[1].selector = None;
+        assert!(matches!(
+            vector_plan_evidence(&project, &missing, &discovered),
+            VectorPlanEvidence::Invalid(_)
+        ));
+        missing[1].label = StateLabel::Ambiguous;
+        assert!(matches!(
+            vector_plan_evidence(&project, &missing, &discovered),
+            VectorPlanEvidence::Invalid(_)
+        ));
+        let virtual_mappings = [
+            mapped("Drive", "virtual", "v0", "0"),
+            mapped("Power", "virtual", "v1", "1"),
+        ];
+        assert_eq!(
+            vector_plan_evidence(&project, &virtual_mappings, &[]),
+            VectorPlanEvidence::OtherBackend
         );
     }
 
