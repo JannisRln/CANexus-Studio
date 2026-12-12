@@ -286,7 +286,7 @@ pub(crate) fn inspect_companion_count(
     let count = reader.remaining();
     while reader.remaining() != 0 {
         check_cancel()?;
-        reader.next_event()?;
+        let _ = reader.next_event()?;
     }
     check_cancel()?;
     Ok(Some(count))
@@ -415,12 +415,50 @@ mod tests {
             inspect_companion_count(&directory, &cancel).unwrap(),
             Some(2)
         );
+        // Both explicit recovery inventories must reject same-size corruption.
+        // An event-only run has no native data segments.
+        let pcapng_marker = directory.join("recording.complete");
+        let mdf4_marker = directory.join("mdf4-recording.complete");
+        let counts = "segments=0\nrecorded=0\nfiltered=0\nbytes=0\nbus_events=2\n";
+        fs::write(&pcapng_marker, format!("canexus-recording-v2\n{counts}")).unwrap();
+        assert_eq!(
+            super::super::recovery::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::recovery::RunState::Committed
+        );
+
         let path = directory.join(NAME);
         let mut bytes = fs::read(&path).unwrap();
         // Keep the header and record count intact, but corrupt a reserved byte.
         bytes[MAGIC.len() + 59] = 1;
         fs::write(&path, &bytes).unwrap();
         assert_eq!(companion_count(&directory).unwrap(), Some(2));
+        assert_eq!(
+            super::super::recovery::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::recovery::RunState::Inconsistent
+        );
+        fs::remove_file(pcapng_marker).unwrap();
+        fs::write(&mdf4_marker, format!("canexus-mdf4-recording-v4\n{counts}")).unwrap();
+        assert_eq!(
+            super::super::mdf4::inventory::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::mdf4::inventory::RunState::Inconsistent
+        );
+        bytes[MAGIC.len() + 59] = 0;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            super::super::mdf4::inventory::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::mdf4::inventory::RunState::Committed
+        );
+        fs::remove_file(mdf4_marker).unwrap();
+        bytes[MAGIC.len() + 59] = 1;
+        fs::write(&path, &bytes).unwrap();
         assert_eq!(
             inspect_companion_count(&directory, &cancel)
                 .unwrap_err()
