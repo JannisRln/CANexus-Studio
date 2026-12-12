@@ -1294,6 +1294,33 @@ mod tests {
     }
 
     #[test]
+    fn selected_find_match_keeps_selection_fill_in_both_themes() {
+        let ctx = egui::Context::default();
+        let snapshot = Snapshot::default();
+        let events: Vec<_> = (0..4).map(frame).collect();
+        let rows = rows_of(&events);
+        let mut tools = TraceTools::default();
+        tools.selection.sync_mode(TraceMode::Chronological);
+        tools.selection.click(1, ClickKind::Plain, &rows);
+        tools.search.open();
+        tools.search.mode = SearchMode::Hex;
+        tools.search.query = "02 03".into();
+        run_frame(&ctx, &mut tools, &snapshot, &rows, vec![]);
+        assert!(tools.search.is_match(1));
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let visuals = canexus_studio::design_system::visuals(theme);
+            assert_eq!(
+                tools.row_fill(1, &visuals),
+                Some(visuals.selection.bg_fill.gamma_multiply(0.6))
+            );
+            assert_eq!(
+                tools.row_fill(2, &visuals),
+                Some(StatusKind::Warning.foreground(&visuals).gamma_multiply(0.22))
+            );
+        }
+    }
+
+    #[test]
     fn switching_modes_clears_the_selection_limit_notice() {
         let mut selection = Selection::default();
         selection.sync_mode(TraceMode::Chronological);
