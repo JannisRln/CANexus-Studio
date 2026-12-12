@@ -22,6 +22,7 @@ use eframe::egui;
 
 use crate::{
     capture::{PageRequests, Snapshot},
+    design_system::components::{self, ButtonKind, StatusKind},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{
         RecordingController, RecordingFormat, RecordingPhaseView, RecordingTap, RecordingView,
@@ -279,7 +280,7 @@ impl RecordingUi {
         recorder_budget: Option<BatchBudget>,
     ) {
         if self.controller.is_recording() || self.controller.is_starting() {
-            if ui.button("Stop recording").clicked() {
+            if components::button(ui, ButtonKind::Secondary, "Stop recording", true).clicked() {
                 self.controller.stop();
             }
         } else {
@@ -294,7 +295,7 @@ impl RecordingUi {
             } else {
                 None
             };
-            let response = ui.add_enabled(reason.is_none(), egui::Button::new("Record…"));
+            let response = components::button(ui, ButtonKind::Primary, "Record…", reason.is_none());
             if let Some(reason) = reason {
                 response.on_disabled_hover_text(reason);
             } else if response.clicked() {
@@ -324,10 +325,10 @@ impl RecordingUi {
                 RecordingFormat::Pcapng => "Format: PCAPNG",
                 RecordingFormat::Mdf4 => "Format: MDF4",
             });
-            if ui.button("Recording settings").clicked() {
+            if components::button(ui, ButtonKind::Secondary, "Recording settings", true).clicked() {
                 self.settings_open = true;
             }
-            if ui.button("Recover recording").clicked() {
+            if components::button(ui, ButtonKind::Secondary, "Recover recording", true).clicked() {
                 self.recovery_open = true;
             }
         });
@@ -342,12 +343,13 @@ impl RecordingUi {
             )
             .labelled_by(label.id);
             // Opening another recording cancels a running open or import.
-            if ui
-                .add_enabled(
-                    !self.open_path.trim().is_empty(),
-                    egui::Button::new("Open recording…"),
-                )
-                .clicked()
+            if components::button(
+                ui,
+                ButtonKind::Primary,
+                "Open recording…",
+                !self.open_path.trim().is_empty(),
+            )
+            .clicked()
             {
                 self.begin_open();
             }
@@ -377,7 +379,7 @@ impl RecordingUi {
                             total as f64 / 1_048_576.0
                         )),
                 );
-                if ui.button("Cancel").clicked() {
+                if components::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
                     job.cancel();
                 }
             }
@@ -500,7 +502,7 @@ impl RecordingUi {
                         .desired_width(90.0)
                         .hint_text("Any ID (hex)"),
                 );
-                ui.checkbox(&mut self.controller.extended_id, "Extended ID");
+                components::checkbox(ui, &mut self.controller.extended_id, "Extended ID");
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Output directory");
@@ -510,15 +512,14 @@ impl RecordingUi {
                 );
             });
             let enabled = self.preferences_store.is_some() && self.preferences_job.is_none();
-            if ui
-                .add_enabled(enabled, egui::Button::new("Save recording settings"))
+            if components::button(ui, ButtonKind::Primary, "Save recording settings", enabled)
                 .clicked()
             {
                 self.save_preferences();
             }
         });
         if let Err(error) = self.controller.selected_filter() {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            components::status(ui, StatusKind::Error, &error);
         }
         if let Some(message) = &self.preferences_message {
             ui.label(message);
@@ -589,13 +590,17 @@ impl RecordingUi {
     pub fn status(&self, ui: &mut egui::Ui) {
         let view = self.controller.view();
         if view.phase != RecordingPhaseView::Idle {
-            ui.label(recording_status_text(&view));
+            components::status(
+                ui,
+                recording_status_kind(&view),
+                &recording_status_text(&view),
+            );
         }
         if let Some(error) = &view.error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Recording: {error}"));
+            components::status(ui, StatusKind::Error, &format!("Recording: {error}"));
         }
         if let Some(notice) = &self.controller.pretrigger_notice {
-            ui.label(notice);
+            components::status(ui, StatusKind::Warning, notice);
         }
     }
 
@@ -612,28 +617,51 @@ impl RecordingUi {
             let playing = status.state == ReplayState::Playing;
             let finished = status.state == ReplayState::Finished;
             if finished {
-                if ui.button("Replay").clicked() {
+                if components::button(ui, ButtonKind::Primary, "Replay", true).clicked() {
                     session.play();
                 }
             } else if playing {
-                if ui.button("Pause").clicked() {
+                if components::button(ui, ButtonKind::Secondary, "Pause", true).clicked() {
                     session.pause();
                 }
-            } else if ui.button("Play").clicked() {
+            } else if components::button(
+                ui,
+                ButtonKind::Primary,
+                "Play",
+                replay_can_control(status.state),
+            )
+            .clicked()
+            {
                 session.play();
             }
+            if components::button(
+                ui,
+                ButtonKind::Secondary,
+                "Stop",
+                replay_can_control(status.state),
+            )
+            .accessible_name("Stop replay")
+            .clicked()
+            {
+                session.pause();
+                self.seek_drag = None;
+                seek = Some(replay_start(&status));
+            }
+            components::status(
+                ui,
+                replay_status_kind(status.state),
+                replay_state_text(status.state),
+            );
             let mut selected = SPEEDS
                 .iter()
                 .position(|(_, milli)| speed_milli(status.speed) == *milli)
                 .unwrap_or(3);
             let before = selected;
-            egui::ComboBox::from_id_salt("offline-speed")
-                .selected_text(SPEEDS[selected].0)
-                .show_ui(ui, |ui| {
-                    for (index, (label, _)) in SPEEDS.iter().enumerate() {
-                        ui.selectable_value(&mut selected, index, *label);
-                    }
-                });
+            components::combo(ui, "offline-speed", "Speed", SPEEDS[selected].0, |ui| {
+                for (index, (label, _)) in SPEEDS.iter().enumerate() {
+                    ui.selectable_value(&mut selected, index, *label);
+                }
+            });
             if selected != before {
                 let speed = SPEEDS[selected]
                     .1
@@ -660,7 +688,7 @@ impl RecordingUi {
                 "{} of {} frames emitted",
                 status.emitted, status.total_frames
             ));
-            if ui.button("Close").clicked() {
+            if components::button(ui, ButtonKind::Quiet, "Close", true).clicked() {
                 close = true;
             }
         });
@@ -672,8 +700,7 @@ impl RecordingUi {
                 self.pending_loop = None;
             }
             let mut looping = self.pending_loop.unwrap_or(status.looping);
-            if ui
-                .checkbox(&mut looping, "Loop")
+            if components::checkbox(ui, &mut looping, "Loop")
                 .accessible_name("Replay Loop")
                 .changed()
             {
@@ -741,30 +768,34 @@ impl RecordingUi {
             session.set_range(range);
             seeked = true;
         }
-        let error_colour = ui.visuals().error_fg_color;
         if let Some(message) = &self.range_input_error {
-            ui.colored_label(error_colour, message);
+            components::status(ui, StatusKind::Error, message);
         } else if let Some(error) = status.range_error {
-            ui.colored_label(error_colour, range_error_text(error));
+            components::status(ui, StatusKind::Error, range_error_text(error));
         }
         if let Some(relative) = seek {
             session.seek(relative);
             seeked = true;
         }
-        let colour = ui.visuals().warn_fg_color;
         for warning in session.warnings() {
-            ui.colored_label(colour, format!("Incomplete recording: {warning}"));
+            components::status(
+                ui,
+                StatusKind::Warning,
+                &format!("Incomplete recording: {warning}"),
+            );
         }
         if status.truncated {
-            ui.colored_label(
-                colour,
+            components::status(
+                ui,
+                StatusKind::Warning,
                 "Playback reached a truncated end: remaining frames are unavailable.",
             );
         }
         if status.skipped_invalid != 0 {
-            ui.colored_label(
-                colour,
-                format!("{} invalid packet(s) skipped", status.skipped_invalid),
+            components::status(
+                ui,
+                StatusKind::Warning,
+                &format!("{} invalid packet(s) skipped", status.skipped_invalid),
             );
         }
         if close {
@@ -914,6 +945,51 @@ const fn phase_text(phase: Phase) -> &'static str {
     }
 }
 
+/// The active range start is relative to the recording's first frame.
+fn replay_start(status: &PlayerStatus) -> u64 {
+    status.range_ns.map_or(0, |(start, _)| start)
+}
+
+fn replay_can_control(state: ReplayState) -> bool {
+    !matches!(state, ReplayState::Cancelled | ReplayState::Failed)
+}
+
+fn replay_state_text(state: ReplayState) -> &'static str {
+    match state {
+        ReplayState::Paused => "Paused",
+        ReplayState::Playing => "Playing",
+        ReplayState::Finished => "Finished",
+        ReplayState::Cancelled => "Cancelled",
+        ReplayState::Failed => "Replay failed",
+    }
+}
+
+fn replay_status_kind(state: ReplayState) -> StatusKind {
+    match state {
+        ReplayState::Paused => StatusKind::Neutral,
+        ReplayState::Playing => StatusKind::Info,
+        ReplayState::Finished => StatusKind::Success,
+        ReplayState::Cancelled => StatusKind::Warning,
+        ReplayState::Failed => StatusKind::Error,
+    }
+}
+
+fn recording_status_kind(view: &RecordingView) -> StatusKind {
+    if view.error.is_some() || view.phase == RecordingPhaseView::Failed {
+        return StatusKind::Error;
+    }
+    if view.counters.lost != 0 {
+        return StatusKind::Warning;
+    }
+    match view.phase {
+        RecordingPhaseView::Idle => StatusKind::Neutral,
+        RecordingPhaseView::Starting | RecordingPhaseView::Recording => StatusKind::Info,
+        RecordingPhaseView::Finalizing => StatusKind::Warning,
+        RecordingPhaseView::Complete => StatusKind::Success,
+        RecordingPhaseView::Failed => StatusKind::Error,
+    }
+}
+
 /// One-line recording status: state, frames, bytes, segments and loss.
 #[must_use]
 pub fn recording_status_text(view: &RecordingView) -> String {
@@ -925,11 +1001,17 @@ pub fn recording_status_text(view: &RecordingView) -> String {
         RecordingPhaseView::Complete => "Recording complete",
         RecordingPhaseView::Failed => "Recording FAILED",
     };
-    let counters = view.counters;
     let place = view
         .directory
         .as_ref()
         .map_or(String::new(), |path| format!("   → {}", path.display()));
+    if matches!(
+        view.phase,
+        RecordingPhaseView::Idle | RecordingPhaseView::Starting
+    ) {
+        return format!("{state}: counters unavailable{place}");
+    }
+    let counters = view.counters;
     format!(
         "{state}: {} frames, {} filtered, {:.1} KiB, {} segment(s), {} lost, {} unacknowledged{place}",
         counters.frames,
@@ -1032,13 +1114,36 @@ mod tests {
             range_error: None,
         };
         assert_eq!(range_summary(&status), "Range: whole recording");
+        assert_eq!(replay_start(&status), 0);
+        assert!(replay_can_control(status.state));
+        assert!(!replay_can_control(ReplayState::Failed));
+        assert!(!replay_can_control(ReplayState::Cancelled));
         status.range_ns = Some((1_000_000_000, 2_500_000_000));
+        assert_eq!(replay_start(&status), 1_000_000_000);
         status.looping = true;
         status.loop_iterations = 3;
         assert_eq!(
             range_summary(&status),
             "Range: 1.000 s to 2.500 s, loop 3 done"
         );
+    }
+
+    #[test]
+    fn recording_status_distinguishes_startup_and_loss() {
+        let mut view = RecordingView {
+            phase: RecordingPhaseView::Starting,
+            counters: Default::default(),
+            directory: None,
+            error: None,
+        };
+        assert_eq!(recording_status_kind(&view), StatusKind::Info);
+        assert!(recording_status_text(&view).contains("counters unavailable"));
+        view.phase = RecordingPhaseView::Recording;
+        assert!(recording_status_text(&view).contains("0 frames"));
+        view.counters.lost = 1;
+        assert_eq!(recording_status_kind(&view), StatusKind::Warning);
+        view.error = Some("write failed".into());
+        assert_eq!(recording_status_kind(&view), StatusKind::Error);
     }
 
     #[test]
