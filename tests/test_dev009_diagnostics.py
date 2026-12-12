@@ -1,6 +1,6 @@
 """Deterministic evidence validation tests; no timing threshold in smoke."""
 import unittest
-from scripts.run_dev009_diagnostics import LOSS, assess, parse_metrics
+from scripts.run_dev009_diagnostics import LOSS, REFERENCE_SEED, assess, parse_metrics, requested_events
 
 
 def fixture():
@@ -10,7 +10,7 @@ def fixture():
         "events_delivered", "trace_history_admitted", "latency_samples", "publication_latency_samples",
     )})
     metrics.update(
-        measurement="paced_capture_session_trace_history", build_profile="optimized",
+        measurement="paced_capture_session_trace_history", build_profile="optimized", workload="legacy",
         sources="4", target_events_per_second="5000", duration_ms="1000",
         receiver_queue_batches="256", checksum_matches="true",
         accepted_checksum="0x1", delivered_checksum="0x1", sequence_gaps_match_known_loss="true",
@@ -65,6 +65,37 @@ class EvidenceTests(unittest.TestCase):
         data["publication_latency_p99_at_least_us"] = "10000"
         self.assertEqual(assess(data, 5000, 1000, 256, False), [])
         self.assertTrue(assess(data, 5000, 1000, 256, True))
+
+    def test_reference_fixture_metadata_is_required(self):
+        data = fixture()
+        data.update(workload="reference", fixture_seed=str(REFERENCE_SEED), fixture_key_space="1024")
+        self.assertEqual(assess(data, 5000, 1000, 256, False, "reference"), [])
+        data["fixture_key_space"] = "8"
+        self.assertIn("fixture key space", assess(data, 5000, 1000, 256, False, "reference"))
+
+    def test_burst_report_checks_counts_and_measured_window(self):
+        data = fixture()
+        data.update(workload="burst", fixture_seed=str(REFERENCE_SEED), fixture_key_space="1024",
+                    burst_period_ms="60000", burst_duration_ms="1000",
+                    burst_target_events_per_second="10000", burst_events_offered="10000",
+                    burst_full_windows="1", burst_window_max_elapsed_ns="1000000000",
+                    burst_cycle_max_elapsed_ns="0")
+        for key in ("requested_events", "events_offered", "events_accepted", "session_accepted_events",
+                    "events_delivered", "trace_history_admitted", "latency_samples", "publication_latency_samples"):
+            data[key] = "10000"
+        data["trace_history_evicted"] = "9900"
+        self.assertEqual(assess(data, 5000, 1000, 256, True, "burst"), [])
+        data["burst_window_max_elapsed_ns"] = "1000000001"
+        self.assertEqual(assess(data, 5000, 1000, 256, False, "burst"), [])
+        self.assertIn("actual burst window exceeded one second",
+                      assess(data, 5000, 1000, 256, True, "burst"))
+        data["burst_events_offered"] = "9999"
+        self.assertIn("burst offered", assess(data, 5000, 1000, 256, False, "burst"))
+
+    def test_burst_count_includes_partial_final_window(self):
+        self.assertEqual(requested_events(50000, 1800000, "burst"), 91500000)
+        self.assertEqual(requested_events(50000, 60500, "burst"), 3100000)
+        self.assertEqual(requested_events(50000, 1800000, "reference"), 90000000)
 
     def test_nonfinite_and_negative_metrics(self):
         data = fixture()
