@@ -3,6 +3,7 @@
 use super::Snapshot;
 use canexus_core::event::{ChannelId, EventDirection};
 use canexus_plugin_canopen::monitor::history::{Entry, EMCY_CAPACITY, SDO_CAPACITY};
+use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,10 +49,16 @@ pub(super) fn show_tabs(ui: &mut egui::Ui, snapshot: &Snapshot) -> bool {
     let mut view = ui
         .ctx()
         .data_mut(|data| data.get_temp::<View>(id).unwrap_or_default());
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut view.tab, Tab::Nodes, "Nodes");
-        ui.selectable_value(&mut view.tab, Tab::Emergency, "EMCY history");
-        ui.selectable_value(&mut view.tab, Tab::Sdo, "SDO history");
+    components::toolbar_group(ui, |ui| {
+        for (tab, label) in [
+            (Tab::Nodes, "Nodes"),
+            (Tab::Emergency, "EMCY history"),
+            (Tab::Sdo, "SDO history"),
+        ] {
+            if components::page_tab(ui, view.tab == tab, label).clicked() {
+                view.tab = tab;
+            }
+        }
     });
     let tab = view.tab;
     if tab != Tab::Nodes {
@@ -71,15 +78,16 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
         "Raw observed candidates on default identifiers, not verified device or transfer results.",
     );
     if snapshot.capture_loss > 0 {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            format!(
+        components::status(
+            ui,
+            StatusKind::Warning,
+            &format!(
                 "Capture loss: {}. History may be incomplete.",
                 snapshot.capture_loss
             ),
         );
     }
-    ui.horizontal_wrapped(|ui| {
+    components::toolbar_group(ui, |ui| {
         egui::ComboBox::from_id_salt(("diagnostic-channel", tab as u8))
             .selected_text(filter.channel.map_or_else(
                 || "All channels".into(),
@@ -105,14 +113,14 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
         ] {
             ui.selectable_value(&mut filter.direction, direction, label);
         }
-        ui.checkbox(&mut filter.errors_only, "Errors / aborts only");
-        ui.checkbox(&mut filter.oldest_first, "Oldest first");
-        if ui.button("Reset history filters").clicked() {
+        components::checkbox(ui, &mut filter.errors_only, "Errors / aborts only");
+        components::checkbox(ui, &mut filter.oldest_first, "Oldest first");
+        if components::button(ui, ButtonKind::Quiet, "Reset history filters", true).clicked() {
             *filter = Filter::default();
         }
     });
     if snapshot.channels.is_empty() {
-        ui.label("No capture history available.");
+        components::empty_state(ui, "No capture history available.");
         return;
     }
     let mut matching: Vec<&Entry> = Vec::new();
@@ -147,8 +155,9 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
             entries.len()
         ));
         if channel.uncertain() {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
+            components::status(
+                ui,
+                StatusKind::Warning,
                 "Channel uncertain — observations may be incomplete.",
             );
         }
@@ -156,10 +165,10 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
     ui.label("Grouped by channel; ordering within each channel is delivery order.");
     ui.label("CAN | Delivery ms | Sequence | Node | RX/TX | COB-ID | Raw bytes | Interpretation");
     if matching.is_empty() {
-        ui.label("No matching observations.");
+        components::empty_state(ui, "No matching observations.");
         return;
     }
-    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    let row_height = components::table_row_content_height(ui);
     egui::ScrollArea::both()
         .id_salt(("canopen-history", tab as u8))
         .auto_shrink([false, false])
