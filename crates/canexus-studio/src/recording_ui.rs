@@ -18,11 +18,14 @@ use canexus_core::{
     ingest::BatchBudget,
     recording::replay::{ReplayState, Speed},
 };
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, ChromeKind, StatusKind},
+};
 use eframe::egui;
 
 use crate::{
     capture::{PageRequests, Snapshot},
-    design_system::components::{self, ButtonKind, StatusKind},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{
         RecordingController, RecordingFormat, RecordingPhaseView, RecordingTap, RecordingView,
@@ -65,7 +68,7 @@ pub struct RecordingUi {
     preferences_message: Option<String>,
     open_path: String,
     open_job: Option<OpenJob>,
-    open_message: Option<String>,
+    open_message: Option<(StatusKind, String)>,
     offline: Option<OfflineSession>,
     /// File identity of the recording being opened / open (bookmark key).
     pending_identity: Option<crate::trace_bookmarks::RecordingKey>,
@@ -199,16 +202,16 @@ impl RecordingUi {
                         self.reset_replay_inputs();
                         change = Some(ViewChange::SourceSwitched);
                     }
-                    Err(error) => self.open_message = Some(error),
+                    Err(error) => self.open_message = Some((StatusKind::Error, error)),
                 }
             }
             Some(Err(OpenError::Cancelled)) => {
                 self.open_job = None;
-                self.open_message = Some("Opening cancelled".into());
+                self.open_message = Some((StatusKind::Warning, "Opening cancelled".into()));
             }
             Some(Err(error)) => {
                 self.open_job = None;
-                self.open_message = Some(error.to_string());
+                self.open_message = Some((StatusKind::Error, error.to_string()));
             }
             None => {}
         }
@@ -308,6 +311,15 @@ impl RecordingUi {
 
     /// Edit the next recording and select an offline recording to open.
     pub fn setup(&mut self, ui: &mut egui::Ui) {
+        design_system::native_scope(ui, |ui| self.setup_contents(ui));
+    }
+
+    fn setup_contents(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Bus Recorder");
+        let view = self.controller.view();
+        if view.phase == RecordingPhaseView::Idle {
+            components::status(ui, StatusKind::Neutral, "Not recording");
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!self.controller.is_busy(), |ui| {
                 components::text_field(
@@ -336,6 +348,7 @@ impl RecordingUi {
         });
         ui.separator();
         ui.strong("Open an existing recording");
+        ui.weak("Offline replay is passive; it never transmits to hardware.");
         ui.horizontal_wrapped(|ui| {
             components::text_field(
                 ui,
@@ -364,30 +377,38 @@ impl RecordingUi {
         if self.open_job.is_none() && self.open_message.is_none() {
             return;
         }
+        design_system::native_scope(ui, |ui| self.open_status_contents(ui));
+    }
+
+    fn open_status_contents(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             if let Some(job) = &self.open_job {
                 let (done, total) = job.progress();
-                let percent = if total == 0 {
-                    0.0
+                if total == 0 {
+                    components::status(
+                        ui,
+                        StatusKind::Info,
+                        &format!("{}: total size unavailable", phase_text(job.phase())),
+                    );
                 } else {
-                    done as f32 / total as f32
-                };
-                ui.add(
-                    egui::ProgressBar::new(percent.clamp(0.0, 1.0))
-                        .desired_width(120.0)
-                        .text(format!(
-                            "{} {:.1}/{:.1} MiB",
-                            phase_text(job.phase()),
-                            done as f64 / 1_048_576.0,
-                            total as f64 / 1_048_576.0
-                        )),
-                );
+                    let percent = done as f32 / total as f32;
+                    ui.add(
+                        egui::ProgressBar::new(percent.clamp(0.0, 1.0))
+                            .desired_width(120.0)
+                            .text(format!(
+                                "{} {:.1}/{:.1} MiB",
+                                phase_text(job.phase()),
+                                done as f64 / 1_048_576.0,
+                                total as f64 / 1_048_576.0
+                            )),
+                    );
+                }
                 if components::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
                     job.cancel();
                 }
             }
-            if let Some(message) = &self.open_message {
-                ui.label(message);
+            if let Some((kind, message)) = &self.open_message {
+                components::status(ui, *kind, message);
             }
         });
     }
@@ -398,14 +419,18 @@ impl RecordingUi {
         egui::Window::new("Recording settings")
             .open(&mut settings_open)
             .default_width(620.0)
-            .show(ctx, |ui| self.recording_settings(ui));
+            .show(ctx, |ui| {
+                design_system::native_scope(ui, |ui| self.recording_settings(ui));
+            });
         self.settings_open = settings_open;
         let mut recovery_open = self.recovery_open;
         egui::Window::new("Recover recording")
             .open(&mut recovery_open)
             .default_width(460.0)
             .show(ctx, |ui| {
-                self.recovery.show(ui, self.controller.is_busy());
+                design_system::native_scope(ui, |ui| {
+                    self.recovery.show(ui, self.controller.is_busy());
+                });
             });
         self.recovery_open = recovery_open;
     }
@@ -596,7 +621,9 @@ impl RecordingUi {
             .filter(|_| path.is_file() && crate::import::format_of(&path).is_none());
         match OpenJob::start(path) {
             Ok(job) => self.open_job = Some(job),
-            Err(error) => self.open_message = Some(format!("Cannot start indexing: {error}")),
+            Err(error) => {
+                self.open_message = Some((StatusKind::Error, format!("Cannot start indexing: {error}")));
+            }
         }
     }
 
@@ -620,13 +647,19 @@ impl RecordingUi {
 
     /// Replay toolbar and completeness warnings; returns a change on Close.
     pub fn replay_bar(&mut self, ui: &mut egui::Ui) -> Option<ViewChange> {
+        self.offline.as_ref()?;
+        design_system::native_scope(ui, |ui| self.replay_contents(ui)).inner
+    }
+
+    fn replay_contents(&mut self, ui: &mut egui::Ui) -> Option<ViewChange> {
         let session = self.offline.as_ref()?;
         let status = session.status();
         let mut close = false;
         let mut seek = None;
         let mut seeked = false;
+        let mut stop_requested = false;
         let mut range_command = None;
-        ui.horizontal_wrapped(|ui| {
+        components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             ui.strong(format!("Offline: {}", session.label()));
             let playing = status.state == ReplayState::Playing;
             let finished = status.state == ReplayState::Finished;
@@ -657,9 +690,8 @@ impl RecordingUi {
             .accessible_name("Stop replay")
             .clicked()
             {
-                session.pause();
+                stop_requested = true;
                 self.seek_drag = None;
-                seek = Some(replay_start(&status));
             }
             components::status(
                 ui,
@@ -694,7 +726,7 @@ impl RecordingUi {
                         .smart_aim(false),
                 )
                 .accessible_name("Replay position");
-            if seek.is_some() {
+            if stop_requested {
                 self.seek_drag = None;
             } else if slider.dragged() {
                 self.seek_drag = Some(position);
@@ -797,7 +829,10 @@ impl RecordingUi {
         } else if let Some(error) = status.range_error {
             components::status(ui, StatusKind::Error, &range_error_text(error));
         }
-        if let Some(relative) = seek {
+        if stop_requested {
+            session.stop();
+            seeked = true;
+        } else if let Some(relative) = seek {
             session.seek(relative);
             seeked = true;
         }
@@ -969,11 +1004,6 @@ const fn phase_text(phase: Phase) -> &'static str {
     }
 }
 
-/// The active range start is relative to the recording's first frame.
-fn replay_start(status: &PlayerStatus) -> u64 {
-    status.range_ns.map_or(0, |(start, _)| start)
-}
-
 fn replay_can_control(state: ReplayState) -> bool {
     !matches!(state, ReplayState::Cancelled | ReplayState::Failed)
 }
@@ -1138,12 +1168,10 @@ mod tests {
             range_error: None,
         };
         assert_eq!(range_summary(&status), "Range: whole recording");
-        assert_eq!(replay_start(&status), 0);
         assert!(replay_can_control(status.state));
         assert!(!replay_can_control(ReplayState::Failed));
         assert!(!replay_can_control(ReplayState::Cancelled));
         status.range_ns = Some((1_000_000_000, 2_500_000_000));
-        assert_eq!(replay_start(&status), 1_000_000_000);
         status.looping = true;
         status.loop_iterations = 3;
         assert_eq!(
