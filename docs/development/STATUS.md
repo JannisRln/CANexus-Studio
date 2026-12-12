@@ -1,5 +1,6 @@
 # Implementation status
 
+
 ## DEV-025 — Shared page chrome visual polish (2026-12-12)
 
 - In progress; owner/session: visual polish implementation; branch `fix/DEV-025-page-chrome-polish`; base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Own only shared PageStrip/page-tab styling and regression tests in `crates/canexus-studio/src/design_system/components.rs`, plus scoped evidence in the V2 registers. Open #387/#390/#391/#392 changed-file lists inspected; no overlap with this Rust file. Do not edit their renderer or shared host routes. Coordinate shared component scope with #388 and #387.
@@ -8,6 +9,18 @@
 - Synchronized the branch with main `afaa8445ea432ba2b8c29f5364b8acdb1d7abeb6` (#390), preserving its recording/replay evidence; unchanged Rust blob `0076b8ec`. Exact combined CI remains required.
 - Refreshed against main `53c7c9696fd5a9789c32569c889d921aba420253` (#387); shared Rust blob unchanged. Both previous documentation histories retained. Exact combined-head CI required.
 - Refreshed against main `deb01b783bbacc5f816bb70cc73359b53486f523` (#391/#392/#393); unchanged shared Rust blob. Previous head `3599c518` passed Linux workspace/native jobs and Windows formatting, Clippy, build, tests and project state; Windows full workflow completion was pending at inspection ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/49024398843), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/49024399155)). Fresh exact-head qualification required.
+- Refreshed against main `f9e53520f81c16d60b9cf7afd6f6be6ac90ce280` (#394); shared Rust blob unchanged. Previous head `271671c5` passed Linux workspace/native jobs and Windows formatting, Clippy, build, tests and project state; Windows full workflow completion was pending at inspection ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/49026307905), [native](https://github.com/JannisRln/CANexus-Studio/actions/runs/49026307991)). Fresh exact-head qualification required.
+
+## DEV-025 — Inspector signal identity increment (2026-12-12)
+
+- In Progress; owner/session: Inspector extension agent; branch `feat/DEV-025-inspector-signal-revision`, base `8e171bc92ede89c943ee5265c5ba3e3f0515b6e0`. Owns `trace_signals.rs` and its tests only; exact DBC interpretation identity and read-only selected-signal properties. #384/#386 integrated; #390 subsequently integrated; #387/#391/#392 open; no overlapping Trace signal files in their inspected diffs. Shared main/project/plugin contracts remain with their existing owners. Exact DBC interpretation fence and read-only signal definition property grid implemented on the task branch; two deterministic regression cases added/extended. No requirement promotion; local checkout and Rust toolchain unavailable, tests not executed, exact-head workspace/native CI required. See [inspector continuation](DEV-025-inspector-selection-drops.md#scoped-signal-identity-continuation-2026-12-12).
+
+Main advanced to `afaa8445ea432ba2b8c29f5364b8acdb1d7abeb6` with #390 (recording/replay). Reconciled on the task branch without changing the scoped Rust blobs; exact combined CI remains required.
+
+**CI repair:** PR #394 head `179d38cf` passed Linux/Windows formatting and Clippy, Linux workspace build/tests and both project-state jobs. [Linux native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49023857355/job/150791606580) failed in Trace live keyboard navigation: Tab from Export skipped `Sequence ↑`; freeze and scroll-away checks passed. The preceding [main Linux job](https://github.com/JannisRln/CANexus-Studio/actions/runs/49023620871/job/150790852312) passed that phase. Unstable auto-allocated widget identities are a hypothesis, not a proven root cause. Scope the existing sortable headers by typed panel, mode and column using explicit egui scope IDs; preserve all keyboard, pointer, filter, drag and native acceptance assertions. Added `trace_header_identity_survives_sibling_and_column_changes` regression. Main `53c7c969` includes #387; preserve its plugin changes and docs. Exact new head CI required; no native success or merge claimed.
+
+**Integration checkpoint:** `3dd4422a` passed [Linux workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49025521750/job/150797028556) (formatting, Clippy, build, tests including the header identity regression) and both project-state jobs; Windows formatting and Clippy passed, Windows build/test and native desktop checks were still running at reconciliation. Main `deb01b78` incorporates CANopen #391, XCP #392 and release integration documentation. Reconciled shared documents with that base; scoped Rust blobs and acceptance tests unchanged. Exact combined-head gates remain required; no native success or merge claimed.
+
 
 ## DEV-025 release integration reconciliation (2026-12-12, main `2f82ddfa`)
 
