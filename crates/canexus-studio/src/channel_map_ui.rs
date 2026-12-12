@@ -532,9 +532,7 @@ impl ChannelMapUi {
             ui.label("The project declares no logical channels.");
         }
         let busy = self.is_busy();
-        if self.loaded && !busy && self.error.is_none() {
-            self.mapping_summary(ui, project, devices);
-        }
+        self.mapping_summary(ui, project, devices);
         let editable = self.loaded && !busy;
         let mut save = None;
         let mut remove = None;
@@ -620,51 +618,51 @@ impl ChannelMapUi {
 
     /// Summarizes saved assignments and the last discovery snapshot only.
     fn mapping_summary(&self, ui: &mut egui::Ui, project: &LoadedProject, devices: &[ChannelRow]) {
-        let count = |label| self.rows.iter().filter(|row| row.label == label).count();
-        ui.horizontal_wrapped(|ui| {
-            components::status(
-                ui,
-                StatusKind::Neutral,
-                &format!("{} mapped", count(StateLabel::Mapped)),
-            );
-            components::status(
-                ui,
-                StatusKind::Warning,
-                &format!("{} unmapped", count(StateLabel::Unmapped)),
-            );
-            components::status(
-                ui,
-                StatusKind::Error,
-                &format!("{} ambiguous", count(StateLabel::Ambiguous)),
-            );
-            components::status(
-                ui,
-                StatusKind::Warning,
-                &format!("{} stale", count(StateLabel::Stale)),
-            );
-        });
+        let resolved = self.loaded && !self.is_busy() && self.error.is_none();
+        if resolved {
+            ui.horizontal_wrapped(|ui| {
+                for (label, kind, name) in [
+                    (StateLabel::Mapped, StatusKind::Neutral, "mapped"),
+                    (StateLabel::Unmapped, StatusKind::Warning, "unmapped"),
+                    (StateLabel::Ambiguous, StatusKind::Error, "ambiguous"),
+                    (StateLabel::Stale, StatusKind::Warning, "stale"),
+                ] {
+                    let count = self.rows.iter().filter(|row| row.label == label).count();
+                    let kind = if count == 0 { StatusKind::Neutral } else { kind };
+                    components::status(ui, kind, &format!("{count} {name}"));
+                }
+            });
+        }
         ui.label(format!(
             "Last supplied Vector discovery: {} channel(s)",
             devices.len()
         ));
         ui.strong("Vector capture plan (saved configuration)");
-        match vector_plan_evidence(project, &self.rows, devices) {
-            VectorPlanEvidence::NoChannels => {
-                components::status(ui, StatusKind::Neutral, "No logical channels");
+        if resolved {
+            match vector_plan_evidence(project, &self.rows, devices) {
+                VectorPlanEvidence::NoChannels => {
+                    components::status(ui, StatusKind::Neutral, "No logical channels");
+                }
+                VectorPlanEvidence::OtherBackend => {
+                    components::status(
+                        ui,
+                        StatusKind::Neutral,
+                        "Not evaluated: non-Vector mapping",
+                    );
+                }
+                VectorPlanEvidence::Validated(count) => {
+                    components::status(
+                        ui,
+                        StatusKind::Success,
+                        &format!("Validated {count} channel(s) against last discovery"),
+                    );
+                }
+                VectorPlanEvidence::Invalid(error) => {
+                    components::status(ui, StatusKind::Warning, &error);
+                }
             }
-            VectorPlanEvidence::OtherBackend => {
-                components::status(ui, StatusKind::Neutral, "Not evaluated: non-Vector mapping");
-            }
-            VectorPlanEvidence::Validated(count) => {
-                components::status(
-                    ui,
-                    StatusKind::Success,
-                    &format!("Validated {count} channel(s) against last discovery"),
-                );
-            }
-            VectorPlanEvidence::Invalid(error) => {
-                components::status(ui, StatusKind::Warning, &error);
-            }
+        } else {
+            components::status(ui, StatusKind::Neutral, "Assignment resolution unavailable");
         }
         ui.label("A valid plan does not establish hardware availability, reservation or TX readiness.");
         egui::CollapsingHeader::new("Discovered Vector channels")
@@ -681,7 +679,8 @@ impl ChannelMapUi {
         egui::CollapsingHeader::new("Saved assignment topology")
             .id_salt("saved-assignment-topology")
             .show(ui, |ui| {
-                saved_topology(ui, project, &self.rows, self.generation);
+                let rows = if resolved { self.rows.as_slice() } else { &[] };
+                saved_topology(ui, project, rows, self.generation);
             });
     }
 }
@@ -694,12 +693,7 @@ fn topology_selector(row: Option<&DisplayRow>) -> Option<&DeviceSelector> {
 
 /// Native, read-only view of saved configuration associations. Its zoom and
 /// scroll state belong to the widget UI, not the shared project or mapping store.
-fn saved_topology(
-    ui: &mut egui::Ui,
-    project: &LoadedProject,
-    rows: &[DisplayRow],
-    generation: u64,
-) {
+fn saved_topology(ui: &mut egui::Ui, project: &LoadedProject, rows: &[DisplayRow], generation: u64) {
     ui.label("Configured associations only; not live data flow.");
     let id = ui.scope_id().with(("saved-topology-zoom", generation));
     let mut zoom = ui.data_mut(|data| data.get_temp::<f32>(id));
@@ -760,7 +754,11 @@ fn saved_topology(
                     Some(row) => (
                         row.label.text(),
                         row.detail.clone(),
-                        StatusKind::Warning,
+                        if row.label == StateLabel::Ambiguous {
+                            StatusKind::Error
+                        } else {
+                            StatusKind::Warning
+                        },
                     ),
                     None => (
                         "Assignment unavailable",
