@@ -419,3 +419,22 @@ New regression tests: `expired_readiness_owner_fences_other_client_before_sweep`
 `stale_disarm_does_not_notify_reopened_endpoint` (service fixtures).
 No new user-visible arm action, capability, permission class or external
 operation is introduced. Exact-revision CI and review remain required.
+
+### Windows mock capture publication regression
+
+PR revision `262ff2c` passed Linux workspace CI, project-state on both
+platforms, Script engine and Native SDK, but Windows mock ABI capture
+failed in `two_channels_round_trip_with_measurement_readiness` with
+"timed out waiting for an echo on each channel" ([job 150806304331](https://github.com/JannisRln/CANexus-Studio/actions/runs/49028397901/job/150806304331)).
+The inspected worker scheduled publication from driver health progress;
+relay and main-session flush timers can deliver after that deadline has
+already drained an empty queue. With no subsequent driver progress the
+late batch could remain unpublished. The existing hardware status tick
+now also observes pending main subscription deliveries and schedules the
+same bounded publication deadline without resetting an existing deadline.
+This changes no TX grant, queue capacity, timeout or test acceptance gate.
+The deterministic `late_relay_delivery_reschedules_publication_without_driver_progress`
+fixture covers the empty initial publication, late batch, unchanged
+existing deadline and idle queue after consumption. The actual Windows
+mock test must pass again on the current revision; causal diagnosis is
+source-based and has not been reproduced locally.
