@@ -271,11 +271,7 @@ struct SignalFocus {
 }
 
 impl SignalFocus {
-    fn new(
-        event: &Observed<CanFrame>,
-        slots: &[DbcSlot],
-        name: &str,
-    ) -> Option<Self> {
+    fn new(event: &Observed<CanFrame>, slots: &[DbcSlot], name: &str) -> Option<Self> {
         Some(Self {
             observation: event.id,
             revision: source_revision(event, slots),
@@ -346,7 +342,11 @@ impl Expansion {
                         .on_hover_text(focus.target.label());
                 }
             } else {
-                components::status(ui, StatusKind::Warning, "Selected signal is no longer available for this observation");
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Selected signal is no longer available for this observation",
+                );
             }
         }
     }
@@ -466,7 +466,7 @@ impl Line {
 /// walks the ordered visible slice once, without per-frame allocations.
 pub(crate) fn take_item_lines<'a>(remaining: &mut &'a [Line], item: usize) -> &'a [Line] {
     let count = remaining.partition_point(|line| line.owner() == item);
-    let (current, rest) = remaining.split_at(count);
+    let (current, rest) = (*remaining).split_at(count);
     *remaining = rest;
     current
 }

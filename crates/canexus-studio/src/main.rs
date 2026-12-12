@@ -913,6 +913,9 @@ impl Panels<'_> {
                     state.pin = Some(FramePin::new(source, snapshot, &event));
                 }
             }
+            if let Some(event) = selected.as_ref() {
+                trace.expansion.show_signal_focus(ui, event, view.dbc);
+            }
             let clear_selection =
                 inspector(ui, name, trace.selected.is_some(), selected.as_ref(), &view);
             if clear_selection {
@@ -920,7 +923,6 @@ impl Panels<'_> {
                 trace.expansion.clear_signal_focus();
             }
             if let Some(event) = trace.inspected_frame(snapshot).copied() {
-                trace.expansion.show_signal_focus(ui, &event, view.dbc);
                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
                 trace
                     .bookmarks
