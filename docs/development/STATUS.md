@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025 package G — recording/replay V2 (active, 2026-12-12)
+
+- Owner/session: recording/replay implementation agent, branch `feat/DEV-025-recording-replay-v2`, baseline `268b8015`. Owned scope: `recording_ui.rs` and module-local recording UI; existing recorder/replay services remain authoritative. #371, #373, #379 and #381 are integrated; #374 owns portable project save and is still open. No overlapping shell, project storage or Diagnostics edits. Native qualification and exact-head CI pending; no requirement promoted.
+
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
 - [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) merged as `3b345c3b` (Bus Statistics and Access & Audit); [#381](https://github.com/JannisRln/CANexus-Studio/pull/381) as `44896b6c` (Diagnostics); [#382](https://github.com/JannisRln/CANexus-Studio/pull/382) as `1e6ea2b8` (Script Manager/Test Runner); [#375](https://github.com/JannisRln/CANexus-Studio/pull/375) as `4cdd6aaf` (migration register). All applicable exact-head workspace and native desktop CI passed against the integrated V2 shell baseline `885d39a3`. Rechecked the disjoint renderer scopes during sequential merges, verified all four renderer blob identities on combined main, and initiated post-merge CI. Combined-code [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788478073), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477902) and [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477923) checks were pending at integration. See the [migration register](DEV-025-widget-v2-migration.md) for exact evidence.
