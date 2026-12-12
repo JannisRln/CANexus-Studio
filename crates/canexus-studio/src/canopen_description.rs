@@ -13,6 +13,7 @@ use canexus_plugin_canopen::canopen::{
     pdo::{Kind, Mapping, Number, Sample},
     NodeId,
 };
+use canexus_studio::design_system::components;
 use eframe::egui;
 use std::{
     fs::{self, File},
@@ -778,10 +779,11 @@ impl DescriptionWorkbench {
         {
             self.matching = loaded.filter(&self.filter);
         }
+        let row_height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
         egui::ScrollArea::vertical()
             .id_salt("live-sdo-object-picker")
             .max_height(150.0)
-            .show_rows(ui, 22.0, self.matching.len(), |ui, rows| {
+            .show_rows(ui, row_height, self.matching.len(), |ui, rows| {
                 for &address in &self.matching[rows] {
                     if let Some(object) = loaded.description.object(address) {
                         let name: String = object.name.chars().take(100).collect();
@@ -870,37 +872,35 @@ impl DescriptionWorkbench {
         }
         let mut load = None;
         let mut remove = None;
-        egui::Grid::new("canopen-device-bindings")
-            .striped(true)
-            .show(ui, |ui| {
-                for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
-                    ui.strong(heading);
-                }
+        components::table(ui, "canopen-device-bindings", true, |ui| {
+            for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
+                ui.strong(heading);
+            }
+            ui.end_row();
+            for binding in &self.bindings {
+                ui.label(format!("CAN {}", binding.channel + 1));
+                ui.label(binding.node.to_string());
+                ui.label(&binding.path);
+                ui.horizontal(|ui| {
+                    if self.loaded_binding.as_ref() == Some(binding) {
+                        ui.strong("Active");
+                    }
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("Load"))
+                        .clicked()
+                    {
+                        load = Some(binding.clone());
+                    }
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        remove = Some(binding.clone());
+                    }
+                });
                 ui.end_row();
-                for binding in &self.bindings {
-                    ui.label(format!("CAN {}", binding.channel + 1));
-                    ui.label(binding.node.to_string());
-                    ui.label(&binding.path);
-                    ui.horizontal(|ui| {
-                        if self.loaded_binding.as_ref() == Some(binding) {
-                            ui.strong("Active");
-                        }
-                        if ui
-                            .add_enabled(self.job.is_none(), egui::Button::new("Load"))
-                            .clicked()
-                        {
-                            load = Some(binding.clone());
-                        }
-                        if ui
-                            .add_enabled(self.job.is_none(), egui::Button::new("Remove"))
-                            .clicked()
-                        {
-                            remove = Some(binding.clone());
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
+            }
+        });
         if let Some(binding) = remove {
             self.bindings.retain(|entry| entry != &binding);
             if self.loaded_binding.as_ref() == Some(&binding) {
@@ -1015,10 +1015,11 @@ impl DescriptionWorkbench {
             ui.label(format!("{} matching objects", self.matching.len()));
         });
         // Only visible rows are formatted/rendered, independent of total OD size.
+        let row_height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
         egui::ScrollArea::both()
             .id_salt("canopen-imported-objects")
             .max_height(220.0)
-            .show_rows(ui, 23.0, self.matching.len(), |ui, visible| {
+            .show_rows(ui, row_height, self.matching.len(), |ui, visible| {
                 for &address in &self.matching[visible] {
                     let Some(object) = loaded.description.object(address) else {
                         continue;
@@ -1027,7 +1028,7 @@ impl DescriptionWorkbench {
                         ui.horizontal(|ui| {
                             if ui
                                 .add_sized(
-                                    [85.0, 23.0],
+                                    [85.0, row_height],
                                     egui::Button::selectable(
                                         self.selected == Some(address),
                                         address_text(address),
@@ -1038,7 +1039,7 @@ impl DescriptionWorkbench {
                                 self.selected = Some(address);
                             }
                             let name: String = object.name.chars().take(100).collect();
-                            ui.add_sized([240.0, 23.0], egui::Label::new(name).truncate());
+                            ui.add_sized([240.0, row_height], egui::Label::new(name).truncate());
                             ui.monospace(format!(
                                 "0x{:04X} {:?} {:?}",
                                 object.type_code, object.access, object.pdo
@@ -1084,7 +1085,7 @@ impl DescriptionWorkbench {
                 egui::ScrollArea::vertical()
                     .id_salt("canopen-import-diagnostics")
                     .max_height(140.0)
-                    .show_rows(ui, 23.0, loaded.diagnostics.len(), |ui, visible| {
+                    .show_rows(ui, row_height, loaded.diagnostics.len(), |ui, visible| {
                         for diagnostic in &loaded.diagnostics[visible] {
                             let text = format!(
                                 "Line {} · {:?} · {:?}",

@@ -3,6 +3,10 @@
 use canexus_plugin_canopen::canopen::{
     dictionary::Address, Heartbeat, NmtTarget, NodeId, Presence,
 };
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, StatusKind},
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -281,6 +285,20 @@ impl CanopenPanel {
         tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
+        design_system::native_scope(ui, |ui| {
+            self.show_contents(ui, live, active, read_status, tx, service);
+        });
+    }
+
+    fn show_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        live: &crate::canopen_live::Snapshot,
+        active: bool,
+        read_status: &SdoStatus,
+        tx: Option<&TxLink>,
+        service: Option<&crate::service_link::LiveService>,
+    ) {
         // Stopping a measurement invalidates pending NMT actions even while
         // another explorer tab is visible.
         if !active {
@@ -300,26 +318,18 @@ impl CanopenPanel {
             );
         }
         let previous_tab = (self.show_descriptions, self.show_live);
-        ui.heading("CANopen");
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(!self.show_descriptions && !self.show_live, "Simulation")
+        components::toolbar_group(ui, |ui| {
+            if components::page_tab(ui, !self.show_descriptions && !self.show_live, "Simulation")
                 .clicked()
             {
                 self.show_live = false;
                 self.show_descriptions = false;
             }
-            if ui
-                .selectable_label(self.show_descriptions, "Device setup")
-                .clicked()
-            {
+            if components::page_tab(ui, self.show_descriptions, "Device setup").clicked() {
                 self.show_live = false;
                 self.show_descriptions = true;
             }
-            if ui
-                .selectable_label(self.show_live, "Live network")
-                .clicked()
-            {
+            if components::page_tab(ui, self.show_live, "Live network").clicked() {
                 self.show_descriptions = false;
                 self.show_live = true;
             }
@@ -369,8 +379,12 @@ impl CanopenPanel {
             self.descriptions.show(ui);
             return;
         }
-        ui.label("Virtual network only — no hardware transmission.");
-        if ui.button("Reset virtual network").clicked() {
+        components::status(
+            ui,
+            StatusKind::Info,
+            "Virtual network only — no hardware transmission.",
+        );
+        if components::button(ui, ButtonKind::Secondary, "Reset virtual network", true).clicked() {
             let descriptions = std::mem::take(&mut self.descriptions);
             *self = Self::default();
             self.descriptions = descriptions;
@@ -444,11 +458,9 @@ impl CanopenPanel {
                     self.message = None;
                 }
                 ui.strong("Network nodes");
-                egui::Grid::new("canopen-nodes")
-                    .striped(true)
-                    .show(ui, |ui| {
+                components::table(ui, "canopen-nodes", true, |ui| {
                         for heading in ["Node", "State (reported)", "Heartbeat", "NMT request", "SDO frames", "TPDO frames", "Last TPDO"] {
-                            ui.strong(heading);
+                            components::table_header(ui, heading);
                         }
                         ui.end_row();
                         for row in network.rows() {
@@ -502,14 +514,11 @@ impl CanopenPanel {
                 });
                 ui.separator();
                 ui.strong("Object Dictionary — bundled EDS");
-                let label = ui.label("Virtual object filter");
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter address or name").char_limit(128)).labelled_by(label.id);
+                components::text_field(ui, "Virtual object filter", egui::TextEdit::singleline(&mut self.filter).hint_text("Filter address or name").char_limit(128), false);
                 if let Some(description) = network.description(node) {
-                    egui::Grid::new("canopen-dictionary")
-                        .striped(true)
-                        .show(ui, |ui| {
+                    components::table(ui, "canopen-dictionary", true, |ui| {
                             for label in ["Address", "Name", "Type", "Access", "PDO", "EDS default"] {
-                                ui.strong(label);
+                                components::table_header(ui, label);
                             }
                             ui.end_row();
                             let filter = self.filter.to_ascii_lowercase();
@@ -538,7 +547,7 @@ impl CanopenPanel {
                 ui.strong(format!("SDO 0x{:04X}:{:02X}", self.address.index, self.address.subindex));
                 let enabled = available && network.ready_for_sdo(node);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(enabled, egui::Button::new("Read SDO")).clicked() {
+                    if components::button(ui, ButtonKind::Primary, "Read SDO", enabled).clicked() {
                         self.message = Some(outcome(network.read(node, self.address), |value| format!("SDO upload verified: {value}")));
                     }
                     if ui.add_enabled(enabled, egui::Button::new("Test unknown-object abort")).clicked() {
@@ -555,7 +564,7 @@ impl CanopenPanel {
                     ui.selectable_value(&mut self.fault, Fault::LostAck, "Lost ACK");
                 });
                 let value = self.write.parse::<u32>().ok().filter(|value| *value <= 1000);
-                if ui.add_enabled(enabled && self.address == POSITION && value.is_some(), egui::Button::new("Write SDO and verify readback")).clicked() {
+                if components::button(ui, ButtonKind::Primary, "Write SDO and verify readback", enabled && self.address == POSITION && value.is_some()).clicked() {
                     if let Some(value) = value {
                         self.message = Some(outcome(network.write(node, self.address, value, self.fault), |report| {
                             format!("Node {} {:04X}:{:02X}: before {}, requested {}, verified {}", report.node.get(), report.address.index, report.address.subindex, report.before, report.requested, report.readback)
@@ -572,9 +581,9 @@ impl CanopenPanel {
                 }
                 ui.separator();
                 ui.strong("SDO session audit (latest 128 attempts)");
-                egui::Grid::new("canopen-audit").striped(true).show(ui, |ui| {
+                components::table(ui, "canopen-audit", true, |ui| {
                     for label in ["Time (ms)", "Node", "Object", "Result"] {
-                        ui.strong(label);
+                        components::table_header(ui, label);
                     }
                     ui.end_row();
                     for entry in network.history().rev() {
