@@ -2,6 +2,38 @@
 
 Status: active implementation and native qualification pending; **not a completed visual migration**. Baseline `b677ec2b41e4f602966803acc4168b3387f9634c` (main, PR #372 merge), inspected 2026-12-11. No requirement or backlog status is promoted. This register is a proposed work split and acceptance ledger, not a new product specification.
 
+## Package D implementation checkpoint (2026-12-12)
+
+Draft PR [#386](https://github.com/JannisRln/CANexus-Studio/pull/386), branch `feat/DEV-025-package-d-v2`. Initial base `72e8e733` includes #371 and #373. Current branch incorporates `268b8015` (#379 merged); the independent renderer files and main changes were disjoint. #374 remains draft. Coordination notices posted to #374 and #379. Scope: `plot.rs`, `signals.rs`; no competing decoder, palette, selection, project container schema or host implementation. Numeric precision and project Graphics display settings are additive optional fields in the existing widget configuration.
+
+- Graphics: scoped shared V2 toolbar, plot tokens and mono typography, separate physical lane scales or explicitly independent overlay scales, per-binding visibility and finite manual Y limits, Fit Y, real bus/DBC identity, no-data bindings, retained cursor/statistics behavior. Decimation tracks contiguous valid runs so invalid samples cannot be bridged even inside one column; at most eight output points per column including gap markers. Hidden bindings remain subscribed without copying their visible plot samples.
+- Numeric Display: shared scoped chrome and tonal readouts, physical values, source/database and channel, raw values, age, sample inspection, independent serialized precision (auto or 0–9 decimals; missing field defaults to automatic), explicit invalid/non-finite/stale/no-data state. Existing unresolved binding recovery retained.
+- Explorer: scoped shared controls, search toolbar, density-based virtual row content height, horizontal scrolling, contextual add/remove actions and existing typed selection/drop and keyboard alternative. Existing bounded incremental search and source model remain unchanged.
+
+New tests cover gap preservation, finite Y scale validation and painter coordinates, precision bounds, backward-compatible precision serialization and precision independence alongside existing decoder, replay, binding and instance tests. Project Graphics manual Y limits and visibility are serialized via binding-indexed settings in `PlotPreferences`; the in-memory map uses the stable resource binding and retains unresolved settings. Numeric precision is serialized via the same existing configuration. Standalone (non-project) Graphics now also persist manual scales and visibility in the existing local layout preferences, including unresolved saved bindings and changed import IDs. Older configurations without these fields retain their default behavior; combined native save/restore and old-reader forward compatibility are not qualified. Full native before/after screenshots, all DPI/theme/density combinations, detached pages, combined unified Save Project, screen-reader interaction, cross-module object availability and measured throughput/frame time are not qualified. The existing bounded visible sample snapshots are still copied; no measured performance improvement is claimed. No Rust toolchain or native display available locally; workspace/native CI required. No task or requirement status promoted.
+
+Initial [CI run 48987435562](https://github.com/JannisRln/CANexus-Studio/actions/runs/48987435562): both project-state jobs passed; Linux rustfmt failed before Clippy/build/tests, Windows Rust job cancelled. Applied the exact rustfmt diff in `cd8a4c1`. Subsequent source changes need exact-head CI. Native before/after visual evidence and timing results are not available.
+
+Opt-in deterministic release benchmark (1,000,000 samples, invalid samples every 97th sample, 640/1280/2560 columns, 20 iterations each):
+
+```sh
+cargo test --locked -p canexus-studio --bin canexus-studio --release benchmark_decimation_high_rate -- --ignored --nocapture
+```
+
+The fixture checks the output bound and reports elapsed milliseconds. Run the same workload on both revisions/hardware and record configuration, sample counts and results; this is a decimation microbenchmark, not a GUI frame-time or decoder-throughput qualification.
+
+## Package D CI repair checkpoint (2026-12-12)
+
+Exact head `029d6c3`: [Windows workspace job](https://github.com/JannisRln/CANexus-Studio/actions/runs/48988513560/job/150677455666) reported five rustfmt locations (six hunks); [Linux native desktop job](https://github.com/JannisRln/CANexus-Studio/actions/runs/48988513557/job/150677455421) reached Rust compilation and failed E0063 in the pre-existing `workspace_layout.rs` test initializer. Applied the reported formatting and extended that existing JSON round-trip test to exercise both new display preference fields. No checks disabled. New exact-head CI remains required; no native acceptance or merge claimed.
+
+## Package D rendering and persistence follow-up (2026-12-12)
+
+Extended local layout persistence to retain display settings with stable resource bindings, including pending DBC imports, explicit forgetting and project resource replacement. The existing missing-resource/import-ID round-trip test now covers display settings. Added a headless egui production-widget rendering test over Light/Dark, Compact/Comfortable, 1x/1.5x/2x and 320/960 logical point widths for Graphics, Numeric Display and Signal Explorer (72 renders). The fixture uses the existing demo DBC and virtual decoder input; verifies paint output and unchanged widget preferences/subscriptions. This is not a native screenshot, OS DPI, interaction or accessibility acceptance test. Native screenshot runner ownership remains #389; coordination notice posted there and shared-style coordination in #388. Exact-head test execution pending.
+
+## Package D integration checkpoint (2026-12-12)
+
+Exact head `c39e9aaa6c5f3d54944615abbbf0585754a9c8d9` passed all seven jobs: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48989754092) (Linux/Windows project-state, fmt, Clippy, build, tests), [native desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/48989754100) (Linux/Windows), and [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/48989754134). Headless profile matrix is part of the workspace tests; no widget-specific native screenshot or benchmark timing is claimed. #386 is non-draft; no review threads or reviews at inspection. #374 is non-draft but not merged. Main advanced to `150d22b86bc793307cdba718091cc3cc5e302b0e` with #389 (revision-bound screenshot evidence); reconciled documentation without changing the tested package D Rust blobs. Fresh CI for the combined revision is required. Native widget-specific before/after screenshots, full DPI/system/keyboard/accessibility acceptance, combined unified Save Project and measured performance remain open. No task or requirement promoted.
+
 ## Package A — fixed filter action bar (2026-12-12)
 
 - Exact head `a5d1cbc8`: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49014287911), Windows layout recovery and Windows desktop passed. [Linux desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49014287901) failed earlier: a pointer click on Clear filters at y=490 left the invalid CAN ID filter active, the same height as the previous failing Active filters action. Expanded AT-SPI output confirms the dock and filter controls were present. Clipped or overlapped input geometry is a working hypothesis, not a proven root cause.
