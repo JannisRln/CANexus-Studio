@@ -286,8 +286,7 @@ pub(crate) fn recover_page_position(size: [u32; 2], monitors: &[Monitor]) -> Opt
     if size.contains(&0) {
         return None;
     }
-    let usable =
-        |monitor: &&Monitor| monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT;
+    let usable = |monitor: &&Monitor| monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT;
     // Prefer a display that fits the saved window. Otherwise maximize the
     // visible area without silently resizing the saved layout.
     let visible_area = |monitor: &Monitor| {
@@ -384,8 +383,11 @@ mod tests {
 
     #[test]
     fn recovery_prefers_a_display_that_fits_the_saved_window() {
-        let monitors =
-            logical_monitors(&[physical(-800, 800, 1.0), physical(0, 1920, 1.0)], 1.0, 1.0);
+        let monitors = logical_monitors(
+            &[physical(-800, 800, 1.0), physical(0, 1920, 1.0)],
+            1.0,
+            1.0,
+        );
         let size = [1200, 600];
         assert_eq!(recover_page_position(size, &monitors), Some([360, 240]));
         assert_eq!(recover_page_position([2000, 1200], &monitors), Some([0, 0]));
