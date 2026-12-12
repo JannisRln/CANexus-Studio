@@ -622,7 +622,10 @@ impl RecordingUi {
         match OpenJob::start(path) {
             Ok(job) => self.open_job = Some(job),
             Err(error) => {
-                self.open_message = Some((StatusKind::Error, format!("Cannot start indexing: {error}")));
+                self.open_message = Some((
+                    StatusKind::Error,
+                    format!("Cannot start indexing: {error}"),
+                ));
             }
         }
     }
@@ -1032,7 +1035,7 @@ fn recording_status_kind(view: &RecordingView) -> StatusKind {
     if view.error.is_some() || view.phase == RecordingPhaseView::Failed {
         return StatusKind::Error;
     }
-    if view.counters.lost != 0 {
+    if view.counters_known && view.counters.lost != 0 {
         return StatusKind::Warning;
     }
     match view.phase {
@@ -1059,20 +1062,19 @@ pub fn recording_status_text(view: &RecordingView) -> String {
         .directory
         .as_ref()
         .map_or(String::new(), |path| format!("   → {}", path.display()));
-    if matches!(
-        view.phase,
-        RecordingPhaseView::Idle | RecordingPhaseView::Starting
-    ) {
+    if !view.counters_known {
         return format!("{state}: counters unavailable{place}");
     }
     let counters = view.counters;
     format!(
-        "{state}: {} frames, {} filtered, {:.1} KiB, {} segment(s), {} lost, {} unacknowledged{place}",
+        "{state}: {} frames, {} filtered, {:.1} KiB, {} segment(s), {} lost ({} upstream, {} rejected), {} unacknowledged{place}",
         counters.frames,
         counters.filtered,
         counters.bytes as f64 / 1024.0,
         counters.segments,
         counters.lost,
+        counters.upstream_lost,
+        counters.rejected,
         counters.pending,
     )
 }
@@ -1185,17 +1187,26 @@ mod tests {
         let mut view = RecordingView {
             phase: RecordingPhaseView::Starting,
             counters: Default::default(),
+            counters_known: false,
             directory: None,
             error: None,
         };
         assert_eq!(recording_status_kind(&view), StatusKind::Info);
         assert!(recording_status_text(&view).contains("counters unavailable"));
         view.phase = RecordingPhaseView::Recording;
+        assert!(recording_status_text(&view).contains("counters unavailable"));
+        view.counters_known = true;
         assert!(recording_status_text(&view).contains("0 frames"));
-        view.counters.lost = 1;
+        view.counters.lost = 3;
+        view.counters.upstream_lost = 1;
+        view.counters.rejected = 2;
+        assert!(recording_status_text(&view).contains("3 lost (1 upstream, 2 rejected)"));
         assert_eq!(recording_status_kind(&view), StatusKind::Warning);
         view.error = Some("write failed".into());
         assert_eq!(recording_status_kind(&view), StatusKind::Error);
+        view.phase = RecordingPhaseView::Failed;
+        view.counters_known = false;
+        assert!(recording_status_text(&view).contains("counters unavailable"));
     }
 
     #[test]
