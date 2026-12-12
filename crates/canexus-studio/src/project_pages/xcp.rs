@@ -21,6 +21,10 @@ use canexus_core::xcp::{
     scalar::Codec,
 };
 use canexus_project::{ElfArtifact, LoadedProject, ResourceKind, ResourceStatus, MAX_ELF_BYTES};
+use canexus_studio::design_system::{
+    self,
+    components::{self, ButtonKind, StatusKind},
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -394,34 +398,35 @@ impl XcpView {
             self.source.clone(),
         );
         ui.horizontal_wrapped(|ui| {
-            let channel = ui.label("Channel");
-            ui.add(egui::DragValue::new(&mut self.channel))
-                .labelled_by(channel.id);
-            let request = ui.label("Master CAN ID (hex)");
-            ui.add(
+            components::numeric_field(ui, "Channel", egui::DragValue::new(&mut self.channel));
+            components::text_field(
+                ui,
+                "Master CAN ID (hex)",
                 egui::TextEdit::singleline(&mut self.request_id)
                     .char_limit(8)
                     .desired_width(80.0),
-            )
-            .labelled_by(request.id);
-            let response = ui.label("Slave CAN ID (hex)");
-            ui.add(
+                false,
+            );
+            components::text_field(
+                ui,
+                "Slave CAN ID (hex)",
                 egui::TextEdit::singleline(&mut self.response_id)
                     .char_limit(8)
                     .desired_width(80.0),
-            )
-            .labelled_by(response.id);
-            ui.checkbox(&mut self.extended, "Extended ID");
+                false,
+            );
+            components::checkbox(ui, &mut self.extended, "Extended ID");
         });
         ui.horizontal_wrapped(|ui| {
-            let source = ui.label("Capture source ID");
-            ui.add(
+            components::text_field(
+                ui,
+                "Capture source ID",
                 egui::TextEdit::singleline(&mut self.source)
                     .char_limit(20)
                     .hint_text("Any (monitor only)")
                     .desired_width(140.0),
-            )
-            .labelled_by(source.id);
+                false,
+            );
             egui::ComboBox::from_id_salt("xcp-observed-route")
                 .selected_text("Observed routes")
                 .show_ui(ui, |ui| {
@@ -449,7 +454,7 @@ impl XcpView {
                     }
                 });
             if let Err(message) = self.route() {
-                ui.label(message);
+                components::status(ui, StatusKind::Warning, message);
             }
         });
         if (
@@ -473,13 +478,19 @@ impl XcpView {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, project: &ProjectUi) {
+        design_system::native_scope(ui, |ui| self.show_contents(ui, snapshot, project));
+    }
+
+    fn show_contents(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, project: &ProjectUi) {
         let runtime = Rc::clone(&self.runtime);
         let mut state = runtime.borrow_mut();
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut state.tab, Tab::Setup, "DAQ setup");
-            ui.selectable_value(&mut state.tab, Tab::Packets, "Packet monitor");
-            ui.separator();
-            ui.strong("Offline draft / passive only");
+        components::toolbar_group(ui, |ui| {
+            for (tab, label) in [(Tab::Setup, "DAQ setup"), (Tab::Packets, "Packet monitor")] {
+                if components::page_tab(ui, state.tab == tab, label).clicked() {
+                    state.tab = tab;
+                }
+            }
+            components::status(ui, StatusKind::Info, "Offline draft / passive only");
         });
         ui.separator();
         self.route_controls(ui, snapshot);
@@ -570,7 +581,7 @@ impl XcpView {
     fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &ProjectUi) {
         ui.strong("1  Device and firmware");
         let Some(opened) = project.open_project() else {
-            ui.label("Open a project containing an ELF resource to select measurement symbols.");
+            components::empty_state(ui, "Open a project containing an ELF resource to select measurement symbols.");
             return;
         };
         let old_channel = self.logical_channel.clone();
@@ -624,26 +635,27 @@ impl XcpView {
         }
         let current = self.current_artifact(project).is_some();
         if self.artifact.is_some() && !current {
-            ui.label("ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
+            components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
         }
         ui.small("ELF/DWARF first. No A2L file required for offline symbol inspection. ECU identity is not verified.");
         let mut search = false;
         ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Find variable");
-            let input = ui
-                .add(
-                    egui::TextEdit::singleline(&mut state.search)
-                        .char_limit(MAX_SEARCH_BYTES)
-                        .desired_width(200.0)
-                        .hint_text("Exact name substring"),
-                )
-                .labelled_by(label.id);
-            search = ui
-                .add_enabled(
-                    current && state.job.is_none(),
-                    egui::Button::new("Inspect ELF"),
-                )
-                .clicked()
+            let input = components::text_field(
+                ui,
+                "Find variable",
+                egui::TextEdit::singleline(&mut state.search)
+                    .char_limit(MAX_SEARCH_BYTES)
+                    .desired_width(200.0)
+                    .hint_text("Exact name substring"),
+                false,
+            );
+            search = components::button(
+                ui,
+                ButtonKind::Primary,
+                "Inspect ELF",
+                current && state.job.is_none(),
+            )
+            .clicked()
                 || (current
                     && state.job.is_none()
                     && input.lost_focus()
@@ -707,13 +719,11 @@ impl XcpView {
                     .id_salt("xcp-symbol-results")
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        egui::Grid::new("xcp-catalog-grid")
-                            .striped(true)
-                            .show(ui, |ui| {
+                        components::table(ui, "xcp-catalog-grid", true, |ui| {
                                 for heading in
                                     ["Variable / scope", "Compilation unit", "Representation", ""]
                                 {
-                                    ui.strong(heading);
+                                    components::table_header(ui, heading);
                                 }
                                 ui.end_row();
                                 for (index, row) in page.candidates.iter().enumerate() {
@@ -911,9 +921,7 @@ impl XcpView {
                 .id_salt("xcp-selected")
                 .max_height(220.0)
                 .show(ui, |ui| {
-                    egui::Grid::new("xcp-draft-grid")
-                        .striped(true)
-                        .show(ui, |ui| {
+                    components::table(ui, "xcp-draft-grid", true, |ui| {
                             for heading in [
                                 "Measurement",
                                 "Compilation unit",
@@ -921,7 +929,7 @@ impl XcpView {
                                 "ODT",
                                 "Offset",
                             ] {
-                                ui.strong(heading);
+                                components::table_header(ui, heading);
                             }
                             ui.end_row();
                             for (index, selection) in self.selected.iter().enumerate() {
@@ -1011,15 +1019,16 @@ impl XcpView {
         } else {
             "List/event: not specified"
         });
-        ui.label("ECU connection / identity / protection / DAQ capabilities: not established.");
-        ui.label("DAQ configuration and live samples: unavailable until the capture worker is connected to the XCP host and the ECU layout is validated.");
+        components::status(ui, StatusKind::Warning, "ECU connection / identity / protection / DAQ capabilities: not established.");
+        components::status(ui, StatusKind::Neutral, "DAQ configuration and live samples: unavailable until the capture worker is connected to the XCP host and the ECU layout is validated.");
         ui.small("Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
     }
 
     fn packets(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
-        ui.small("Passive XCP CTO monitor — current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
+        components::status(ui, StatusKind::Info, "Passive CAN / CAN FD packet monitor");
+        ui.small("Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
         let Ok((request, response, source)) = self.route() else {
-            ui.label("Enter the two configured XCP CAN identifiers to display matching packets.");
+            components::empty_state(ui, "Enter the two configured XCP CAN identifiers to display matching packets.");
             return;
         };
         ui.label(format!(
@@ -1029,66 +1038,65 @@ impl XcpView {
             snapshot.rows.len()
         ));
         if snapshot.receiver_loss != 0 {
-            ui.label("Capture loss present: this packet view cannot prove complete ECU state.");
+            components::status(ui, StatusKind::Warning, "Capture loss present: this packet view cannot prove complete ECU state.");
         }
-        let mut count = 0;
-        egui::ScrollArea::both().show(ui, |ui| {
-            egui::Grid::new("xcp-packet-grid")
-                .striped(true)
-                .show(ui, |ui| {
-                    for heading in [
-                        "Source / sequence",
-                        "Raw ticks",
-                        "Route",
-                        "CAN ID / format",
-                        "Packet",
-                        "Data",
-                    ] {
-                        ui.strong(heading);
-                    }
-                    ui.end_row();
-                    for event in snapshot
-                        .rows
-                        .iter()
-                        .rev()
-                        .filter(|event| {
-                            let id = event.value.id();
-                            event.channel.get() == self.channel
-                                && source.is_none_or(|source| event.id.source.get() == source)
-                                && id.is_extended() == self.extended
-                                && (id.raw() == request || id.raw() == response)
-                        })
-                        .take(128)
-                    {
-                        count += 1;
-                        let master = event.value.id().raw() == request;
-                        ui.monospace(format!("{} / {}", event.id.source.get(), event.id.sequence));
-                        ui.monospace(event.timestamp.ticks.to_string());
-                        ui.label(format!(
-                            "{} {:?}",
-                            if master { "Master" } else { "Slave" },
-                            event.direction
-                        ));
-                        ui.monospace(format!(
-                            "{:X} {:?}",
-                            event.value.id().raw(),
-                            event.value.flags().format
-                        ));
-                        ui.label(if event.value.flags().remote {
-                            "Remote frame (not XCP)"
-                        } else {
-                            packet_label(master, event.value.data().first().copied())
-                        });
-                        ui.monospace(crate::diagnostics::hex(event.value.data()));
-                        ui.end_row();
+        let matching: Vec<_> = snapshot
+            .rows
+            .iter()
+            .rev()
+            .filter(|event| {
+                let id = event.value.id();
+                event.channel.get() == self.channel
+                    && source.is_none_or(|source| event.id.source.get() == source)
+                    && id.is_extended() == self.extended
+                    && (id.raw() == request || id.raw() == response)
+            })
+            .take(128)
+            .collect();
+        if matching.is_empty() {
+            components::empty_state(ui, "No matching packets in the current page.");
+            return;
+        }
+        ui.small(format!("{} matching packets (latest first, max 128). Raw timestamps are source-local; no clock synchronization claimed.", matching.len()));
+        let height = components::table_row_content_height(ui);
+        egui::ScrollArea::horizontal()
+            .id_salt("xcp-packet-columns")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (width, heading) in PACKET_COLUMNS {
+                        packet_cell(ui, width, height, heading.to_owned());
                     }
                 });
-        });
-        if count == 0 {
-            ui.label("No matching packets in the current page.");
-        } else {
-            ui.small(format!("{count} matching packets shown (latest first, max 128). Raw timestamps are source-local; no clock synchronization claimed."));
-        }
+                egui::ScrollArea::vertical()
+                    .id_salt("xcp-packet-rows")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, height, matching.len(), |ui, visible| {
+                        for event in &matching[visible] {
+                            let master = event.value.id().raw() == request;
+                            let packet = if event.value.flags().remote {
+                                "Remote frame (not XCP)"
+                            } else {
+                                packet_label(master, event.value.data().first().copied())
+                            };
+                            let values = [
+                                format!("{} / {}", event.id.source.get(), event.id.sequence),
+                                event.channel.get().to_string(),
+                                event.timestamp.ticks.to_string(),
+                                format!("{:?}", event.timestamp.quality),
+                                format!("{} {:?}", if master { "Master" } else { "Slave" }, event.direction),
+                                format!("{:X} {:?}", event.value.id().raw(), event.value.flags().format),
+                                packet.to_owned(),
+                                crate::diagnostics::hex(event.value.data()),
+                            ];
+                            ui.horizontal(|ui| {
+                                for ((width, _), value) in PACKET_COLUMNS.iter().zip(values) {
+                                    packet_cell(ui, *width, height, value);
+                                }
+                            });
+                        }
+                    });
+            });
     }
 }
 
@@ -1096,6 +1104,22 @@ enum Edit {
     Validate,
     Move(usize, usize),
     Remove(usize),
+}
+
+const PACKET_COLUMNS: [(f32, &str); 8] = [
+    (148.0, "Source / sequence"),
+    (84.0, "Channel"),
+    (152.0, "Raw ticks"),
+    (144.0, "Clock quality"),
+    (144.0, "Route / direction"),
+    (160.0, "CAN ID / format"),
+    (220.0, "Packet candidate"),
+    (320.0, "Data"),
+];
+
+fn packet_cell(ui: &mut egui::Ui, width: f32, height: f32, text: String) {
+    ui.add_sized([width, height], egui::Label::new(&text).truncate())
+        .on_hover_text(text);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1211,12 +1235,15 @@ mod tests {
         assert!(view.runtime.borrow().page.is_some());
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             ctx.set_theme(theme);
-            view.runtime.borrow_mut().tab = Tab::Setup;
-            render(&mut view, &project, &ctx);
-            view.request_id = "600".into();
-            view.response_id = "601".into();
-            view.runtime.borrow_mut().tab = Tab::Packets;
-            render(&mut view, &project, &ctx);
+            for density in [design_system::Density::Compact, design_system::Density::Comfortable] {
+                design_system::configure_density(&ctx, density);
+                view.runtime.borrow_mut().tab = Tab::Setup;
+                render(&mut view, &project, &ctx);
+                view.request_id = "600".into();
+                view.response_id = "601".into();
+                view.runtime.borrow_mut().tab = Tab::Packets;
+                render(&mut view, &project, &ctx);
+            }
         }
         assert_eq!(view.selected.len(), 1);
     }
