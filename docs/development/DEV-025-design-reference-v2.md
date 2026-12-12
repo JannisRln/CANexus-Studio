@@ -108,3 +108,13 @@ Use existing `components::button`, `text_field`, `table`, `drop_zone` and `craft
 | REQ-UX-027 (Accepted), ADR-012 | Native showcase expanded, static token contrast computed | Native Windows/Linux/X11/Wayland, 100/150/200% DPI, resize, detached windows, screenshot and performance qualification |
 
 No requirement status changes. Font candidates remain unqualified and no fonts or dependencies are added. Local Git checkout (DNS resolution) and Cargo unavailable; no native GUI screenshots, benchmark or local Rust check claimed. DEV-025 remains In Progress.
+
+### Font candidate provenance (preliminary, no adoption)
+
+| Candidate | Verified upstream license source | Available formats / documented coverage | Native qualification |
+| --- | --- | --- | --- |
+| Hubot Sans | [GitHub upstream LICENSE](https://github.com/github/hubot-sans/blob/main/LICENSE), SIL OFL 1.1; reserved name Hubot Sans | [Upstream](https://github.com/github/hubot-sans) variable family | Not tested |
+| Commissioner | [Google Fonts OFL](https://github.com/google/fonts/blob/main/ofl/commissioner/OFL.txt), SIL OFL 1.1 | [Upstream](https://github.com/kosbarts/Commissioner) static/variable fonts; Latin, Cyrillic and Greek sets; upstream release notes mention tabular figures | Not tested |
+| Chivo Mono | [Google Fonts OFL](https://github.com/google/fonts/blob/main/ofl/chivomono/OFL.txt), SIL OFL 1.1 | [Google Fonts metadata](https://github.com/google/fonts/blob/main/ofl/chivomono/METADATA.pb) identifies variable TTF, monospace, Latin/Latin-ext/Vietnamese, upstream Chivo commit `dc61c468d79781eb5183426e88e844af16cdc3e5` | Not tested |
+
+OFL permits application bundling subject to its conditions, including retention of copyright and license; do not sell the font separately or distribute modified fonts under a different license. Observe reserved font names, notably Hubot Sans. Before owner-approved adoption, pin the exact unmodified font binaries and their license files; verify cmap/metrics (ASCII hex, all decimal digits, umlauts, degree, micro/Greek mu, plus/minus, arrows and engineering symbols), equal digit advances and actual toolkit tabular figures/monospace behavior. An upstream feature or coverage claim does not prove that the pinned egui font rasterizer activates it. Inspect the bundled fonts and fallback chain on Windows, X11 and Wayland at 100/150/200% DPI, including missing-glyph fallback, baseline clipping, numeric column alignment, contrast, cold/idle initialization and installer/offline behavior. No font files downloaded into the product, no runtime CDN and no font adoption or full license/asset inventory claim.
