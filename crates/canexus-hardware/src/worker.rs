@@ -129,6 +129,8 @@ struct TxShared {
     generation: AtomicU64,
     /// Set only while holding the queue lock (see `submit` / `flush_tx`).
     closed: AtomicBool,
+    // Latched for the worker lifetime; recovery requires a fresh measurement.
+    bus_off: AtomicBool,
     queue: Mutex<VecDeque<TxJob>>,
     reports: Mutex<VecDeque<TxReport>>,
     dropped_reports: Mutex<u64>,
@@ -158,9 +160,9 @@ impl TxShared {
 }
 
 /// Thread-safe control surface for transmission. The UI and the scheduler
-/// host use it; they never call the driver. Every worker starts disarmed and
-/// nothing arms it implicitly (DEV-DEC-016); arming is per session and is not
-/// persisted.
+/// host use it; they never call the driver. Every worker starts disarmed.
+/// The authorized measurement host establishes internal readiness (DEV-DEC-027);
+/// it is never persisted.
 #[derive(Clone)]
 pub struct TxHandle(Arc<TxShared>);
 
@@ -168,7 +170,9 @@ impl TxHandle {
     /// Whether this worker can ever transmit (opened with `OpenMode::Transmit`).
     #[must_use]
     pub fn is_available(&self) -> bool {
-        self.0.allowed && !self.0.closed.load(Ordering::Acquire)
+        self.0.allowed
+            && !self.0.closed.load(Ordering::Acquire)
+            && !self.0.bus_off.load(Ordering::Acquire)
     }
 
     /// Whether transmission is currently armed.
@@ -183,11 +187,17 @@ impl TxHandle {
         if !self.0.allowed {
             return Err(TxFault::RxOnly);
         }
-        if self.0.closed.load(Ordering::Acquire) {
-            return Err(TxFault::Disconnected);
+        {
+            let _queue = lock(&self.0.queue);
+            if self.0.closed.load(Ordering::Acquire) {
+                return Err(TxFault::Disconnected);
+            }
+            if self.0.bus_off.load(Ordering::Acquire) {
+                return Err(TxFault::BusOff);
+            }
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
+            self.0.armed.store(true, Ordering::Release);
         }
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
-        self.0.armed.store(true, Ordering::Release);
         self.0.wake();
         Ok(())
     }
@@ -195,8 +205,11 @@ impl TxHandle {
     /// Disarms immediately; queued frames are reported as `Disarmed` without
     /// being sent. Always available.
     pub fn disarm(&self) {
-        self.0.armed.store(false, Ordering::Release);
-        self.0.generation.fetch_add(1, Ordering::AcqRel);
+        {
+            let _queue = lock(&self.0.queue);
+            self.0.armed.store(false, Ordering::Release);
+            self.0.generation.fetch_add(1, Ordering::AcqRel);
+        }
         self.0.wake();
     }
 
@@ -212,6 +225,9 @@ impl TxHandle {
             let mut queue = lock(&self.0.queue);
             if self.0.closed.load(Ordering::Acquire) {
                 return Err(TxFault::Disconnected);
+            }
+            if self.0.bus_off.load(Ordering::Acquire) {
+                return Err(TxFault::BusOff);
             }
             if !self.0.armed.load(Ordering::Acquire) {
                 return Err(TxFault::Disarmed);
@@ -432,6 +448,7 @@ impl CaptureWorker {
             armed: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            bus_off: AtomicBool::new(false),
             queue: Mutex::new(VecDeque::new()),
             reports: Mutex::new(VecDeque::new()),
             dropped_reports: Mutex::new(0),
@@ -496,6 +513,11 @@ impl CaptureWorker {
     /// Requests cancellation without blocking the caller.
     pub fn request_stop(&self) {
         self.cancel.store(true, Ordering::Release);
+        {
+            let _queue = lock(&self.tx.0.queue);
+            self.tx.0.closed.store(true, Ordering::Release);
+            self.tx.0.armed.store(false, Ordering::Release);
+        }
         if let Some(thread) = &self.thread {
             thread.thread().unpark();
         }
@@ -543,7 +565,9 @@ fn service_tx(channel: &mut crate::Channel, tx: &TxShared, health: &mut Health) 
         let Some(job) = lock(&tx.queue).pop_front() else {
             break;
         };
-        let armed = tx.armed.load(Ordering::Acquire)
+        let armed = !tx.closed.load(Ordering::Acquire)
+            && !tx.bus_off.load(Ordering::Acquire)
+            && tx.armed.load(Ordering::Acquire)
             && job.generation == tx.generation.load(Ordering::Acquire);
         if !armed {
             // Not armed, or queued in an earlier arm period: never sent.
@@ -551,7 +575,14 @@ fn service_tx(channel: &mut crate::Channel, tx: &TxShared, health: &mut Health) 
                 channel.disarm_tx();
             }
             health.tx_failed = health.tx_failed.saturating_add(1);
-            tx.report(job.request, Err(TxFault::Disarmed));
+            let fault = if tx.closed.load(Ordering::Acquire) {
+                TxFault::Disconnected
+            } else if tx.bus_off.load(Ordering::Acquire) {
+                TxFault::BusOff
+            } else {
+                TxFault::Disarmed
+            };
+            tx.report(job.request, Err(fault));
             continue;
         }
         if !channel.is_tx_armed() && channel.arm_tx().is_err() {
@@ -585,15 +616,39 @@ fn service_tx(channel: &mut crate::Channel, tx: &TxShared, health: &mut Health) 
         if result.is_err() {
             health.tx_failed = health.tx_failed.saturating_add(1);
         }
+        if result == Err(TxFault::BusOff) {
+            channel.disarm_tx();
+            revoke_bus_off(tx, health);
+            tx.report(job.request, result);
+            break;
+        }
+        if result == Err(TxFault::Disconnected) {
+            channel.disarm_tx();
+            health.fault = Some(Fault::Driver(status::DISCONNECTED));
+            tx.report(job.request, result);
+            flush_tx(tx, health);
+            break;
+        }
         tx.report(job.request, result);
+    }
+}
+
+/// Permanently revokes transmission while leaving receive health observable.
+fn revoke_bus_off(tx: &TxShared, health: &mut Health) {
+    let mut queue = lock(&tx.queue);
+    tx.bus_off.store(true, Ordering::Release);
+    tx.armed.store(false, Ordering::Release);
+    while let Some(job) = queue.pop_front() {
+        health.tx_failed = health.tx_failed.saturating_add(1);
+        tx.report(job.request, Err(TxFault::BusOff));
     }
 }
 
 /// Reports every still-queued frame as failed; used when the worker ends.
 fn flush_tx(tx: &TxShared, health: &mut Health) {
-    tx.armed.store(false, Ordering::Release);
     let mut queue = lock(&tx.queue);
     tx.closed.store(true, Ordering::Release);
+    tx.armed.store(false, Ordering::Release);
     while let Some(job) = queue.pop_front() {
         health.tx_failed = health.tx_failed.saturating_add(1);
         tx.report(job.request, Err(TxFault::Disconnected));
@@ -662,6 +717,9 @@ fn run(
 
     'capture: while !cancel.load(Ordering::Acquire) {
         service_tx(&mut channel, tx, &mut health);
+        if health.fault.is_some() {
+            break;
+        }
         let mut idle = false;
         for _ in 0..MAX_DRAIN {
             if cancel.load(Ordering::Acquire) {
@@ -708,6 +766,10 @@ fn run(
                     let bus = channel.bus_health();
                     let repeat = is_periodic_repeat(&health.bus, &bus);
                     health.bus = bus;
+                    if status == status::BUS_OFF || bus.state == crate::BusState::BusOff {
+                        channel.disarm_tx();
+                        revoke_bus_off(tx, &mut health);
+                    }
                     if !repeat {
                         health.bus_status_reports = health.bus_status_reports.saturating_add(1);
                         health.last_driver_status = Some(status);
@@ -756,6 +818,7 @@ mod tests {
             armed: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            bus_off: AtomicBool::new(false),
             queue: Mutex::new(VecDeque::new()),
             reports: Mutex::new(VecDeque::new()),
             dropped_reports: Mutex::new(0),
@@ -883,6 +946,28 @@ mod tests {
         tx.submit(id, frame).unwrap();
         let fresh = lock(&tx.0.queue).pop_front().unwrap();
         assert_eq!(fresh.generation, tx.0.generation.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn bus_off_revokes_pending_and_future_requests_for_worker_lifetime() {
+        let tx = handle();
+        let (id, frame) = request();
+        tx.arm().unwrap();
+        tx.submit(id, frame).unwrap();
+        let mut health = Health::default();
+        revoke_bus_off(&tx.0, &mut health);
+        assert_eq!(health.tx_failed, 1);
+        assert_eq!(tx.queued(), 0);
+        assert!(!tx.is_armed());
+        assert!(!tx.is_available());
+        assert_eq!(tx.arm(), Err(TxFault::BusOff));
+        assert_eq!(tx.submit(id, frame), Err(TxFault::BusOff));
+        let reports = tx.take_reports(8);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].request, id);
+        assert_eq!(reports[0].result, Err(TxFault::BusOff));
+        tx.disarm();
+        assert_eq!(tx.arm(), Err(TxFault::BusOff));
     }
 
     #[test]
