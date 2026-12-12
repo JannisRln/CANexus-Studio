@@ -761,6 +761,51 @@ fn validate_output_directory(base: &Path, spill: Option<&Path>) -> Result<(), St
     Ok(())
 }
 
+/// Immutable inputs to a non-mutating destination check.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DestinationRequest {
+    path: PathBuf,
+    spill: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DestinationStatus {
+    Exists,
+    NeedsCreation,
+}
+
+impl DestinationRequest {
+    /// Checks directory topology and policy without creating or writing files.
+    /// Must run off the UI thread; a later start still revalidates the path.
+    pub(crate) fn check(&self) -> Result<DestinationStatus, String> {
+        validate_output_directory(&self.path, self.spill.as_deref())?;
+        for (depth, candidate) in self.path.ancestors().take(64).enumerate() {
+            match fs::metadata(candidate) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(format!("Not a directory: {}", candidate.display()));
+                }
+                Ok(_) => {
+                    return Ok(if depth == 0 {
+                        DestinationStatus::Exists
+                    } else {
+                        DestinationStatus::NeedsCreation
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // A dangling symlink is not a directory that can be created.
+                    if fs::symlink_metadata(candidate).is_ok() {
+                        return Err(format!("Unresolvable destination: {}", candidate.display()));
+                    }
+                }
+                Err(error) => {
+                    return Err(format!("Cannot inspect {}: {error}", candidate.display()));
+                }
+            }
+        }
+        Err("No accessible existing parent directory found".into())
+    }
+}
+
 impl RecordingController {
     /// Creates a controller feeding from `tap`.
     #[must_use]
@@ -784,6 +829,14 @@ impl RecordingController {
             telemetry: RunTelemetry::default(),
             runs: 0,
             stop_when_started: false,
+        }
+    }
+
+    /// Captures the current destination and disk-history policy for a worker.
+    pub(crate) fn destination_request(&self) -> DestinationRequest {
+        DestinationRequest {
+            path: PathBuf::from(self.directory_text.trim()),
+            spill: lock(&self.tap.spill_directory).clone(),
         }
     }
 
@@ -1773,6 +1826,34 @@ mod tests {
         telemetry.stop(ms(2_000));
         assert_eq!(telemetry.active_time(ms(9_000)), Some(Duration::from_secs(2)));
         assert_eq!(telemetry.rate, None);
+    }
+
+    #[test]
+    fn destination_check_does_not_create_files_and_rejects_conflicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let mut request = DestinationRequest {
+            path: base.to_path_buf(),
+            spill: None,
+        };
+        assert_eq!(request.check(), Ok(DestinationStatus::Exists));
+        request.path = base.join("new").join("recordings");
+        assert_eq!(request.check(), Ok(DestinationStatus::NeedsCreation));
+        assert!(!base.join("new").exists());
+
+        let file = base.join("file");
+        fs::write(&file, b"file").unwrap();
+        request.path = file.join("child");
+        assert!(request.check().is_err());
+        request.path = file;
+        assert!(request.check().is_err());
+
+        request.path = base.join("recordings");
+        request.spill = Some(request.path.clone());
+        assert!(request.check().unwrap_err().contains("disk history"));
+        request.spill = None;
+        fs::write(base.join("canexus.toml"), b"").unwrap();
+        assert!(request.check().unwrap_err().contains("ECU projects"));
     }
 
     #[test]

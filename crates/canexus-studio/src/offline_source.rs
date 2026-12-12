@@ -197,6 +197,8 @@ impl FrameSource for RecordingSource {
 
 /// At most this many source/channel pairs are counted for presentation.
 const MAX_DISPLAY_CHANNELS: usize = 4096;
+const MAX_DISPLAY_TABLES: usize = 1024;
+const MAX_DISPLAY_INTERFACES: usize = 65_536;
 const CHANNEL_PREVIEW: usize = 8;
 
 /// Bounded summary of source-qualified channels from the reader or import pass.
@@ -223,8 +225,18 @@ impl SourceChannels {
         let mut seen = HashSet::new();
         let mut preview = Vec::new();
         let mut capped = false;
-        'tables: for table in tables {
+        let mut scanned = 0;
+        'tables: for (table_index, table) in tables.into_iter().enumerate() {
+            if table_index == MAX_DISPLAY_TABLES {
+                capped = true;
+                break;
+            }
             for interface in table.interfaces() {
+                if scanned == MAX_DISPLAY_INTERFACES {
+                    capped = true;
+                    break 'tables;
+                }
+                scanned += 1;
                 let key = (interface.source, interface.channel);
                 if seen.contains(&key) {
                     continue;

@@ -28,8 +28,8 @@ use crate::{
     capture::{PageRequests, Snapshot},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{
-        parse_recording_id, validate_output_path_syntax, RecordingController, RecordingFormat,
-        RecordingPhaseView, RecordingTap, RecordingView,
+        parse_recording_id, validate_output_path_syntax, DestinationRequest, DestinationStatus,
+        RecordingController, RecordingFormat, RecordingPhaseView, RecordingTap, RecordingView,
     },
     signal_store::SignalFeed,
     trigger_host::LoggingOutcome,
@@ -57,6 +57,86 @@ pub enum ViewChange {
     Seeked,
 }
 
+type DestinationResult = Result<DestinationStatus, String>;
+
+struct DestinationJob {
+    request: DestinationRequest,
+    receiver: mpsc::Receiver<DestinationResult>,
+}
+
+/// Single-flight, read-only destination check. Results are bound to the exact
+/// output and disk-history paths that were checked.
+#[derive(Default)]
+struct DestinationProbe {
+    job: Option<DestinationJob>,
+    result: Option<(DestinationRequest, DestinationResult)>,
+}
+
+impl DestinationProbe {
+    fn start(&mut self, request: DestinationRequest) {
+        if self.job.is_some() {
+            return;
+        }
+        self.result = None;
+        let worker_request = request.clone();
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("recording-destination-check".into())
+            .spawn(move || {
+                let _ = sender.send(worker_request.check());
+            }) {
+            Ok(_) => self.job = Some(DestinationJob { request, receiver }),
+            Err(error) => {
+                self.result = Some((
+                    request,
+                    Err(format!("Cannot start destination check: {error}")),
+                ));
+            }
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let outcome = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Destination check worker stopped".into()),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        let request = job.request.clone();
+        self.job = None;
+        self.result = Some((request, outcome));
+    }
+
+    fn status(&self, current: &DestinationRequest) -> (StatusKind, &str) {
+        if let Some(job) = &self.job {
+            return (
+                StatusKind::Info,
+                if job.request == *current {
+                    "Checking destination…"
+                } else {
+                    "Checking previous destination…"
+                },
+            );
+        }
+        match &self.result {
+            Some((request, result)) if request == current => match result {
+                Ok(DestinationStatus::Exists) => (
+                    StatusKind::Neutral,
+                    "Directory exists; write access and free space are not verified.",
+                ),
+                Ok(DestinationStatus::NeedsCreation) => (
+                    StatusKind::Warning,
+                    "Directory does not exist; recording start will attempt creation.",
+                ),
+                Err(error) => (StatusKind::Error, error),
+            },
+            _ => (StatusKind::Neutral, "Destination not checked"),
+        }
+    }
+}
+
 /// Recording and offline replay state owned by the app.
 pub struct RecordingUi {
     tap: Arc<RecordingTap>,
@@ -67,6 +147,7 @@ pub struct RecordingUi {
     preferences_store: Option<PathBuf>,
     preferences_job: Option<mpsc::Receiver<std::io::Result<()>>>,
     preferences_message: Option<String>,
+    destination_probe: DestinationProbe,
     open_path: String,
     open_job: Option<OpenJob>,
     open_message: Option<(StatusKind, String)>,
@@ -115,6 +196,7 @@ impl RecordingUi {
             preferences_store: store,
             preferences_job: None,
             preferences_message,
+            destination_probe: DestinationProbe::default(),
             tap,
             open_path: String::new(),
             open_job: None,
@@ -174,6 +256,7 @@ impl RecordingUi {
             || self.controller.is_busy()
             || self.recovery.is_active()
             || self.preferences_job.is_some()
+            || self.destination_probe.job.is_some()
     }
 
     /// Polls background work. Call once per UI frame.
@@ -188,6 +271,7 @@ impl RecordingUi {
         self.controller.poll();
         self.recovery.poll();
         self.poll_preferences();
+        self.destination_probe.poll();
         let mut change = None;
         let finished = self
             .open_job
@@ -556,6 +640,17 @@ impl RecordingUi {
                         .desired_width(300.0),
                     invalid,
                 );
+                let request = self.controller.destination_request();
+                if components::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Check destination",
+                    !invalid && self.destination_probe.job.is_none(),
+                )
+                .clicked()
+                {
+                    self.destination_probe.start(request);
+                }
             });
             let enabled = self.preferences_store.is_some() && self.preferences_job.is_none();
             if components::button(ui, ButtonKind::Primary, "Save recording settings", enabled)
@@ -564,6 +659,9 @@ impl RecordingUi {
                 self.save_preferences();
             }
         });
+        let request = self.controller.destination_request();
+        let (kind, message) = self.destination_probe.status(&request);
+        components::status(ui, kind, message);
         if let Err(error) = validate_output_path_syntax(Path::new(self.directory().trim())) {
             components::status(ui, StatusKind::Error, &error);
         }
@@ -1283,6 +1381,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn destination_status_cannot_be_reused_after_configuration_changes() {
+        let mut recording = RecordingUi::new();
+        let checked = recording.controller.destination_request();
+        recording.destination_probe.result =
+            Some((checked.clone(), Ok(DestinationStatus::Exists)));
+        assert!(recording
+            .destination_probe
+            .status(&checked)
+            .1
+            .contains("exists"));
+        recording.controller.directory_text.push_str("-changed");
+        let current = recording.controller.destination_request();
+        assert_eq!(
+            recording.destination_probe.status(&current).1,
+            "Destination not checked"
+        );
+        recording.destination_probe.result =
+            Some((current.clone(), Ok(DestinationStatus::Exists)));
+        recording.tap.set_spill_directory(Some(std::env::temp_dir()));
+        let current = recording.controller.destination_request();
+        assert_eq!(
+            recording.destination_probe.status(&current).1,
+            "Destination not checked"
+        );
     }
 
     #[test]
