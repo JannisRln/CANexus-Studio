@@ -509,6 +509,10 @@ pub struct Counters {
     pub segments: u64,
     /// Events known to be lost before or at the recorder queue.
     pub lost: u64,
+    /// Known upstream loss reported to this recorder, not global acquisition loss.
+    pub upstream_lost: u64,
+    /// Observations rejected by the recorder's admission failure.
+    pub rejected: u64,
     /// Accepted observations not acknowledged by a completed batch write.
     pub pending: u64,
 }
@@ -546,6 +550,8 @@ impl Counters {
             lost: status
                 .rejected_events
                 .saturating_add(status.upstream_lost_events),
+            upstream_lost: status.upstream_lost_events,
+            rejected: status.rejected_events,
             pending: status.accepted_events.saturating_sub(status.written_events),
         }
     }
@@ -558,6 +564,8 @@ pub struct RecordingView {
     pub phase: RecordingPhaseView,
     /// Counters of the current or last run.
     pub counters: Counters,
+    /// False when no authoritative recorder sample exists.
+    pub counters_known: bool,
     /// Output directory of the current or last run.
     pub directory: Option<PathBuf>,
     /// Explicit failure text.
@@ -586,7 +594,7 @@ enum State {
     },
     Done {
         directory: Option<PathBuf>,
-        counters: Counters,
+        counters: Option<Counters>,
         error: Option<String>,
     },
 }
@@ -799,7 +807,7 @@ impl RecordingController {
         self.pretrigger_notice = None;
         let failed = |message: String| State::Done {
             directory: None,
-            counters: Counters::default(),
+            counters: None,
             error: Some(message),
         };
         let base = self.directory_text.trim().to_owned();
@@ -969,7 +977,7 @@ impl RecordingController {
         let Some(mut recorder) = self.tap.take() else {
             self.state = State::Done {
                 directory: Some(directory),
-                counters: Counters::default(),
+                counters: None,
                 error: Some("recorder is no longer attached".into()),
             };
             return;
@@ -1007,7 +1015,7 @@ impl RecordingController {
             },
             Err(error) => State::Done {
                 directory: Some(directory),
-                counters: last,
+                counters: Some(last),
                 error: Some(format!("Cannot finalize recording: {error}")),
             },
         };
@@ -1028,7 +1036,7 @@ impl RecordingController {
                             self.stop_when_started = false;
                             self.state = State::Done {
                                 directory: Some(directory),
-                                counters: Counters::default(),
+                                counters: None,
                                 error: Some(
                                     "Capture ended or changed while starting recording".into(),
                                 ),
@@ -1045,7 +1053,7 @@ impl RecordingController {
                         self.stop_when_started = false;
                         self.state = State::Done {
                             directory: None,
-                            counters: Counters::default(),
+                            counters: None,
                             error: Some(message),
                         };
                     }
@@ -1066,7 +1074,7 @@ impl RecordingController {
                     }
                     self.state = State::Done {
                         directory: Some(directory),
-                        counters,
+                        counters: Some(counters),
                         error: Some(error),
                     };
                 }
@@ -1078,7 +1086,7 @@ impl RecordingController {
                 if let Some(done) = finished {
                     self.state = State::Done {
                         directory: Some(directory.clone()),
-                        counters: done.counters,
+                        counters: Some(done.counters),
                         error: done.error,
                     };
                 }
@@ -1094,12 +1102,14 @@ impl RecordingController {
             State::Idle => RecordingView {
                 phase: RecordingPhaseView::Idle,
                 counters: Counters::default(),
+                counters_known: false,
                 directory: None,
                 error: None,
             },
             State::Starting { directory, .. } => RecordingView {
                 phase: RecordingPhaseView::Starting,
                 counters: Counters::default(),
+                counters_known: false,
                 directory: Some(directory.clone()),
                 error: None,
             },
@@ -1108,6 +1118,7 @@ impl RecordingController {
                 RecordingView {
                     phase: RecordingPhaseView::Recording,
                     counters: sampled.map(|(_, counters)| counters).unwrap_or_default(),
+                    counters_known: sampled.is_some(),
                     directory: Some(directory.clone()),
                     error: sampled.and_then(|(status, _)| status_error(status)),
                 }
@@ -1117,6 +1128,7 @@ impl RecordingController {
             } => RecordingView {
                 phase: RecordingPhaseView::Finalizing,
                 counters: *last,
+                counters_known: true,
                 directory: Some(directory.clone()),
                 error: None,
             },
@@ -1130,7 +1142,8 @@ impl RecordingController {
                 } else {
                     RecordingPhaseView::Complete
                 },
-                counters: *counters,
+                counters: counters.unwrap_or_default(),
+                counters_known: counters.is_some(),
                 directory: directory.clone(),
                 error: error.clone(),
             },
