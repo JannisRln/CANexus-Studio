@@ -32,7 +32,17 @@ def parse_metrics(output):
     return result
 
 
-def assess(metrics, rate, duration_ms, queue, check_rate):
+REFERENCE_SEED = 0x43414E4558555309
+
+
+def requested_events(rate, duration_ms, workload):
+    extra_ms = 0
+    if workload == "burst":
+        extra_ms = duration_ms // 60000 * 1000 + min(duration_ms % 60000, 1000)
+    return rate * (duration_ms + extra_ms) // 1000
+
+
+def assess(metrics, rate, duration_ms, queue, check_rate, workload="legacy"):
     """Assess headless diagnostic checks, never product qualification."""
     failures = []
     def require(condition, label):
@@ -46,7 +56,30 @@ def assess(metrics, rate, duration_ms, queue, check_rate):
         return value
 
     try:
-        count = rate * duration_ms // 1000
+        count = requested_events(rate, duration_ms, workload)
+        require(metrics["workload"] == workload, "workload")
+        if workload != "legacy":
+            require(integer("fixture_seed") == REFERENCE_SEED, "fixture seed")
+            require(integer("fixture_key_space") == 1024, "fixture key space")
+        if workload == "burst":
+            require(integer("burst_period_ms") == 60000, "burst period")
+            require(integer("burst_duration_ms") == 1000, "burst duration")
+            require(integer("burst_target_events_per_second") == rate * 2, "burst rate")
+            windows = duration_ms // 60000 + int(duration_ms % 60000 >= 1000)
+            burst_offered = windows * rate * 2
+            remainder = duration_ms % 60000
+            if 0 < remainder < 1000:
+                burst_offered += rate * 2 * remainder // 1000
+            require(integer("burst_events_offered") == burst_offered, "burst offered")
+            require(integer("burst_full_windows") == windows, "burst full windows")
+            burst_elapsed = integer("burst_window_max_elapsed_ns")
+            cycle_elapsed = integer("burst_cycle_max_elapsed_ns")
+            require((burst_elapsed > 0) == (windows > 0), "burst window evidence")
+            require((cycle_elapsed > 0) == (duration_ms >= 60000), "burst cycle evidence")
+            if check_rate:
+                require(windows > 0 and burst_elapsed <= 1_000_000_000,
+                        "actual burst window exceeded one second")
+                require(cycle_elapsed <= 60_000_000_000, "actual burst cycle exceeded one minute")
         require(metrics["measurement"] == "paced_capture_session_trace_history", "measurement")
         require(metrics["build_profile"] == "optimized", "release build")
         require(integer("sources") == 4, "source count")
@@ -81,7 +114,7 @@ def assess(metrics, rate, duration_ms, queue, check_rate):
         elapsed = float(metrics["submission_elapsed_seconds"])
         require(math.isfinite(elapsed) and elapsed > 0, "valid submission elapsed")
         if check_rate:
-            require(math.isfinite(elapsed) and elapsed > 0 and count / elapsed >= rate,
+            require(math.isfinite(elapsed) and elapsed > 0 and count / elapsed >= count / (duration_ms / 1000),
                     "actual offered rate below requested rate")
     except (KeyError, ValueError, OverflowError) as error:
         failures.append(f"Missing or invalid evidence: {error}")
@@ -97,11 +130,11 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True, timeout=30).strip()
 
 
-def run_trial(binary, directory, rate, duration_ms, queue, check_rate):
+def run_trial(binary, directory, rate, duration_ms, queue, check_rate, workload):
     import psutil
 
     directory.mkdir()
-    args = [str(binary), str(rate), str(duration_ms), "catch-up", str(queue)]
+    args = [str(binary), str(rate), str(duration_ms), "catch-up", str(queue), workload]
     started = time.monotonic()
     timed_out = False
     samples = 0
@@ -141,7 +174,7 @@ def run_trial(binary, directory, rate, duration_ms, queue, check_rate):
         failures.append(f"Process exit {process.returncode}; timeout={timed_out}")
     try:
         metrics = parse_metrics((directory / "stdout.txt").read_text(encoding="utf-8"))
-        failures.extend(assess(metrics, rate, duration_ms, queue, check_rate))
+        failures.extend(assess(metrics, rate, duration_ms, queue, check_rate, workload))
     except (ValueError, UnicodeError) as error:
         failures.append(str(error))
     if not samples:
@@ -160,7 +193,7 @@ def run_trial(binary, directory, rate, duration_ms, queue, check_rate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--profile", choices=("smoke", "sustained"), default="smoke")
+    parser.add_argument("--profile", choices=("smoke", "sustained", "burst"), default="smoke")
     args = parser.parse_args()
     import psutil
 
@@ -191,13 +224,19 @@ def main():
         "sampling_interval_s": 0.25,
         "limitations": ["sampled main-process RSS/working set, not OS lifetime peak",
                         "CPU samples exclude unsampled tail and child processes",
-                        "no periodic bursts, GUI, recording, script, hardware or 1024-key fixture"],
+                        "no GUI, recording, script or hardware; nominal pacing may slip"],
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    profiles = [(1, 3000, False), (5000, 1000, False)] if args.profile == "smoke" else [(50000, 1800000, True)] * 3
+    if args.profile == "smoke":
+        profiles = [(1, 3000, False, "reference"), (5000, 1000, False, "reference"),
+                    (5000, 1500, False, "burst")]
+    else:
+        workload = "burst" if args.profile == "burst" else "reference"
+        profiles = [(50000, 1800000, True, workload)] * 3
     reports = []
-    for index, (rate, duration, check_rate) in enumerate(profiles, 1):
-        reports.append(run_trial(binary, output / f"trial-{index}", rate, duration, 256, check_rate))
+    for index, (rate, duration, check_rate, workload) in enumerate(profiles, 1):
+        reports.append(run_trial(binary, output / f"trial-{index}", rate, duration,
+                                 256, check_rate, workload))
     passed = all(report["diagnostic_pass"] for report in reports)
     (output / "summary.json").write_text(json.dumps({"diagnostic_pass": passed,
         "reference_qualification": False, "trials": len(reports)}, indent=2) + "\n", encoding="utf-8")
