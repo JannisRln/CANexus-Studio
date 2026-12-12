@@ -142,3 +142,27 @@ existing `WorkspaceEdit::save_project` contract and native Craft host.
   references with DEV-012/025; script activation belongs to DEV-042.
   Non-page fragment schemas are not approved; no alternate persistence
   mechanism introduced. Physical and platform-specific acceptance open.
+
+## CI repair and conservative root formatting rebase (2026-12-12)
+
+- Exact previous head `fe9c782f`: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49027430442) passed both project-state jobs and failed both Rust formatting jobs. Clippy, build and tests did not run. [Script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/49027430445) passed. Applied the two exact rustfmt hunks in `e66a6a32`. Main `2b3fa56d` reconciled without source overlap.
+- The combined save now rebases a root text-only change if the **entire**
+  parsed TOML table, including unknown data, is equal. Existing disk text
+  is the patch base. A no-op refresh publishes nothing; an edited root
+  still checks exact disk bytes before replacement. Failed preflight leaves
+  the original baseline and draft unchanged. Existing separate compatibility
+  helpers keep their conservative byte-conflict behavior.
+- Semantic root changes remain conflicts, including independent known-field
+  edits: desktop currently applies submitted channels rather than a merged
+  root snapshot. Full three-way typed merge requires that coordinated GUI
+  contract; no stale measurement definitions or resource revisions are
+  silently accepted. No new schema, command, or writer.
+- Added deterministic fixtures for text-only refresh/rebase, preflight refusal
+  without baseline advance, and opening a fresh editor after injected
+  manifest-only publication. The latter proves explicit recovery from a
+  consistent on-disk prefix when executed, not a process-kill/power-loss test
+  or durable unsaved-draft recovery.
+- REQ-UX-023; proposed REQ-GIT-003/006/007 and REQ-PATH-010: additional
+  coverage only. Native validation explicitly opted in per CI.md. No local
+  Rust toolchain or checkout (DNS failure reconfirmed); fresh exact-head
+  workspace, script and native desktop evidence required. No status promoted.

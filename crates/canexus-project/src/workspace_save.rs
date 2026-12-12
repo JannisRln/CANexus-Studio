@@ -285,7 +285,9 @@ impl WorkspaceEdit {
     /// error means no participant was published; a page error in the report
     /// may follow successful manifest or page publication. Retain this editor
     /// on every result, never replace it with a stale clone. External writers
-    /// that ignore the lock can still race publication.
+    /// that ignore the lock can still race publication. External changes to
+    /// root formatting alone are retained if the full TOML model is unchanged.
+    /// Semantic root changes still require explicit reload.
     pub fn save_project(
         &mut self,
         draft: &ProjectSaveDraft,
@@ -303,11 +305,19 @@ impl WorkspaceEdit {
         ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError>,
     ) -> Result<ProjectSaveReport, WorkspaceSaveError> {
         let _lock = writer_lock(&self.path)?;
-        if read_project_text(&self.path)? != self.original {
+        let current = read_project_text(&self.path)?;
+        if current != self.original
+            && !matches!(
+                (manifest_table(&self.original), manifest_table(&current)),
+                (Ok(before), Ok(after)) if before == after
+            )
+        {
             return Err(WorkspaceSaveError::Conflict);
         }
         let dirty = self.dirty_state(draft)?;
-        let mut edited = self.original.clone();
+        // Patch the actual disk text, retaining independent formatting edits.
+        // Do not advance the editor baseline until preflight has succeeded.
+        let mut edited = current.clone();
         if let Some(channels) = draft
             .channels
             .as_ref()
@@ -333,10 +343,15 @@ impl WorkspaceEdit {
         self.pages
             .preflight_locked(&self.path, draft.workspace.as_ref())?;
         let mut files = Vec::new();
-        let manifest = if edited == self.original {
+        let manifest = if edited == current {
+            if read_project_text(&self.path)? != current {
+                return Err(WorkspaceSaveError::Conflict);
+            }
+            self.original = current;
             WorkspaceSaveOutcome::Unchanged
         } else {
-            self.persist_edit(edited)?;
+            Self::publish_manifest(&self.path, &current, &edited)?;
+            self.original = edited;
             files.push(ProjectFileOutcome {
                 relative_path: self.path.file_name().map_or_else(
                     || "canexus.toml".into(),
@@ -572,13 +587,21 @@ impl WorkspaceEdit {
     }
 
     fn persist_edit(&mut self, edited: String) -> Result<(), WorkspaceSaveError> {
-        let parent = self
-            .path
-            .parent()
+        Self::publish_manifest(&self.path, &self.original, &edited)?;
+        self.original = edited;
+        Ok(())
+    }
+
+    fn publish_manifest(
+        path: &Path,
+        expected: &str,
+        edited: &str,
+    ) -> Result<(), WorkspaceSaveError> {
+        let parent = path.parent()
             .ok_or_else(|| WorkspaceSaveError::Edit("missing parent directory".into()))?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(edited.as_bytes())?;
-        let metadata = fs::symlink_metadata(&self.path)?;
+        let metadata = fs::symlink_metadata(path)?;
         if crate::input::is_link(&metadata) || !metadata.is_file() {
             return Err(WorkspaceSaveError::Conflict);
         }
@@ -588,26 +611,28 @@ impl WorkspaceEdit {
         temporary.as_file().sync_all()?;
 
         // Minimize the race window after preparation.
-        if read_project_text(&self.path)? != self.original {
+        if read_project_text(path)? != expected {
             return Err(WorkspaceSaveError::Conflict);
         }
-        temporary.persist(&self.path).map_err(|error| error.error)?;
+        temporary.persist(path).map_err(|error| error.error)?;
         #[cfg(unix)]
         if let Ok(directory) = fs::File::open(parent) {
             let _ = directory.sync_all();
         }
 
-        self.original = edited;
         Ok(())
     }
 }
 
-fn without_scripts(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
-    let mut table: toml::Table = text
-        .strip_prefix('\u{feff}')
+fn manifest_table(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
+    text.strip_prefix('\u{feff}')
         .unwrap_or(text)
         .parse()
-        .map_err(|error: toml::de::Error| WorkspaceSaveError::Edit(error.to_string()))?;
+        .map_err(|error: toml::de::Error| WorkspaceSaveError::Edit(error.to_string()))
+}
+
+fn without_scripts(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
+    let mut table = manifest_table(text)?;
     if let Some(resources) = table
         .get_mut("resources")
         .and_then(toml::Value::as_table_mut)
@@ -672,11 +697,7 @@ fn edit_scripts(original: &str, scripts: &[String]) -> Result<String, WorkspaceS
 }
 
 fn without_section(text: &str, section: &str) -> Result<toml::Table, WorkspaceSaveError> {
-    let mut table: toml::Table = text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(text)
-        .parse()
-        .map_err(|error: toml::de::Error| WorkspaceSaveError::Edit(error.to_string()))?;
+    let mut table = manifest_table(text)?;
     table.remove(section);
     Ok(table)
 }
@@ -1420,5 +1441,99 @@ mod project_save_tests {
         );
         assert!(reopened.save_project(&draft).unwrap().files.is_empty());
         assert_eq!(fs::read(&page_path).unwrap(), bytes);
+    }
+
+
+    #[test]
+    fn combined_save_rebases_external_root_formatting_without_losing_comments() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let external = ROOT.replace("# keep the project comment", "# edited externally");
+        fs::write(&path, &external).unwrap();
+        let baseline = editor.saved_draft().unwrap();
+
+        let report = editor.save_project(&baseline).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Unchanged);
+        assert!(report.files.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        assert_eq!(editor.original, external);
+        assert!(!directory.path().join("canexus").exists());
+
+        let formatted = external.replace("unknown = 42", "unknown = 0x2a # external");
+        fs::write(&path, &formatted).unwrap();
+        let mut draft = baseline;
+        draft.workspace = Some(page("Analysis"));
+        draft.channels = Some(channels(500_000));
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Updated);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# edited externally"));
+        assert!(saved.contains("unknown = 0x2a # external"));
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+        assert!(editor.save_project(&draft).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn formatting_rebase_does_not_advance_baseline_on_failed_preflight() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let external = format!("# external comment\n{ROOT}");
+        fs::write(&path, &external).unwrap();
+        let mut draft = editor.saved_draft().unwrap();
+        draft.workspace = Some(page("Analysis"));
+        draft.channels = Some(channels(0));
+
+        assert!(editor.save_project(&draft).is_err());
+        assert_eq!(editor.original, ROOT);
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        assert!(!directory.path().join("canexus").exists());
+        assert!(editor.dirty_state(&draft).unwrap().is_dirty());
+
+        draft.channels = Some(channels(500_000));
+        assert!(editor.save_project(&draft).unwrap().is_complete());
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("# external comment\n"));
+    }
+
+    #[test]
+    fn reopen_after_manifest_only_publication_can_complete_explicit_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let draft = ProjectSaveDraft {
+            workspace: Some(page("Analysis")),
+            channels: Some(channels(500_000)),
+            scripts: None,
+        };
+        let report = editor
+            .save_project_with(&draft, |_, _, _| {
+                Err(io::Error::other("injected interruption before pages").into())
+            })
+            .unwrap();
+        assert!(!report.is_complete());
+        drop(editor);
+
+        let published = fs::read(&path).unwrap();
+        let (loaded, mut reopened) = WorkspaceEdit::open_project(&path).unwrap();
+        assert_eq!(loaded.definition.channels, channels(500_000));
+        assert!(loaded.definition.workspace.is_none());
+        let dirty = reopened.dirty_state(&draft).unwrap();
+        assert!(dirty.channels.is_empty());
+        assert_eq!(dirty.pages, vec!["analysis"]);
+        let report = reopened.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].result, Ok(ProjectFileAction::Created));
+        assert_eq!(fs::read(&path).unwrap(), published);
+        assert!(reopened.save_project(&draft).unwrap().files.is_empty());
     }
 }
