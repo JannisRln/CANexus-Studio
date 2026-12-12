@@ -1,4 +1,4 @@
-"""Focused tests for installed package tree verification."""
+"""Focused tests for license staging and installed package tree verification."""
 
 import hashlib
 import json
@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from package import notices
 
 SCRIPT = Path(__file__).with_name("verify_distribution.py")
 
@@ -111,6 +114,80 @@ class DistributionVerificationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("staged directory contains no regular files:", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+
+class LicenseStagingTests(unittest.TestCase):
+    def test_distinct_cargo_sources_preserve_notices_and_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "LICENSE").write_text("application license", encoding="utf-8")
+            packages = []
+            for name, revision, text in (
+                ("craft-ui", "old", "old revision terms"),
+                ("craft-ui", "new", "new revision terms"),
+                ("craft-ui", "inactive", "inactive revision terms"),
+                ("unique", "one", "unique terms"),
+            ):
+                checkout = root / revision
+                checkout.mkdir()
+                (checkout / ".git").mkdir()
+                (checkout / "LICENSE").write_text(text, encoding="utf-8")
+                package_root = checkout / "crate"
+                package_root.mkdir()
+                (package_root / "NOTICE").write_text(text + " notice", encoding="utf-8")
+                source = f"git+https://example.invalid/{name}?rev={revision}#{revision}"
+                packages.append({
+                    "id": revision,
+                    "name": name,
+                    "version": "0.1.0",
+                    "source": source,
+                    "manifest_path": str(package_root / "Cargo.toml"),
+                    "license": "MIT",
+                    "license_file": None,
+                })
+
+            # An active package without a located notice must be visible as an
+            # audit gap, not described as having an included license file.
+            empty_root = root / "empty"
+            empty_root.mkdir()
+            packages.append({
+                "id": "empty",
+                "name": "no-notices",
+                "version": "0.1.0",
+                "source": "registry+https://example.invalid",
+                "manifest_path": str(empty_root / "Cargo.toml"),
+                "license": None,
+                "license_file": None,
+            })
+            nodes = [{"id": package["id"]} for package in packages
+                     if package["id"] != "inactive"]
+
+            def stage(order, destination):
+                destination.mkdir()
+                metadata = {"packages": order, "resolve": {"nodes": nodes}}
+                with patch("package.REPO", root), patch(
+                    "package.subprocess.check_output", return_value=json.dumps(metadata).encode()
+                ):
+                    notices(destination, "x86_64-pc-windows-msvc")
+                return {path.relative_to(destination).as_posix(): path.read_bytes()
+                        for path in destination.rglob("*") if path.is_file()}
+
+            staged = stage(packages, root / "staged")
+            reversed_staged = stage(list(reversed(packages)), root / "reversed")
+            self.assertEqual(staged, reversed_staged)
+            inventory = staged["THIRD-PARTY.txt"].decode()
+            for package, text in zip(packages[:2], ("old revision terms", "new revision terms")):
+                digest = hashlib.sha256(package["source"].encode()).hexdigest()[:16]
+                directory = f"licenses/craft-ui-0.1.0--source-{digest}"
+                self.assertEqual(staged[f"{directory}/upstream/LICENSE"], text.encode())
+                self.assertEqual(staged[f"{directory}/package/NOTICE"], (text + " notice").encode())
+                self.assertIn(f"Source: {package['source']}", inventory)
+                self.assertIn(f"Notices: {directory}", inventory)
+            self.assertEqual(staged["licenses/unique-0.1.0/upstream/LICENSE"], b"unique terms")
+            self.assertNotIn("inactive", inventory)
+            self.assertIn("no-notices-0.1.0: Undeclared", inventory)
+            self.assertIn("No notice files located; review required", inventory)
+            self.assertEqual(staged["LICENSE.txt"], b"application license")
 
 
 if __name__ == "__main__":
