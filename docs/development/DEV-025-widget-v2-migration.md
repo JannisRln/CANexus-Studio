@@ -32,6 +32,24 @@ Baseline main `268b8015a06758eaa706afeea3e1212664a76c9b`. This is a bounded stat
 
 No blanket visual changes to these renderer paths. Findings refer to the inspected main, not an assertion that the parallel branch still has the same defect. #389 owns screenshot provenance, #390 owns recording/replay. #388 continues shared outline/semantic state changes and native showcase profiles; no runtime or palette approval changes. The formatter correction is based on actual failed CI. See [shared design evidence](DEV-025-design-reference-v2.md) for contrast/typography tests, exact profile commands and remaining native gates. DEV-025 remains In Progress.
 
+## Integrated desktop host and unified-save reconciliation (2026-12-12)
+
+Current main `268b8015`: #371 shared V2, #370 launcher/page strip, #377 shell, #373 Inspector/selection and #379 mandatory Craft renderer are integrated. #374 remains draft on the refreshed branch. The previous visual reference assets and scope boundaries remain authoritative. Do not equate native test passes or a screenshot artifact with full visual qualification.
+
+| Requirement | Implementation / test evidence | Result and coverage |
+|---|---|---|
+| REQ-UX-004/009/013; ADR-012/013 | #379 `craft_next_host.rs`, `craft_next_layout.rs`, `craft_next_transfer.rs`; native Windows/Linux mixed-split smoke, X11 float/redock, Windows recovery, X11 150% uniform-DPI missing-monitor recovery | Exact-head CI passed; partial coverage. Physical cross-area drags, mixed-DPI/hotplug and broader placement/focus remain open. Wayland native positioning is not claimed; embedded fallback passed. |
+| REQ-UX-015/016 | #370 page lifecycle, #373 Inspector slots, #379 complete detached DockAreas; adapter and native smoke tests | Partial; full cross-page/window lifecycle and independent widget configurations require broader acceptance. |
+| REQ-UX-005/017 | Existing measurement-owned acquisition/recording; X11 compact measurement setup and recording continuity | Exact-head desktop test passed; full docking-operation recording/measurement continuity matrix open. |
+| REQ-UX-020/021/022/024 | #370 launcher, #377 shell and catalog, #379 root/detached runtime; installed X11 startup/recent projects and Windows keyboard/UIA | Partial; actual reference-screen comparison, detached shell parity, native picker and global toolbar/focus/accessibility matrix not fully qualified. |
+| REQ-UX-023; REQ-PROJ-011; ADR-014 | #374 shared save service and X11 single-save/Ctrl+S no-op regression; combined code at `ded98e6e` | Prior head `2a882f58` passed four workflows; refreshed integration requires exact-head CI and merge. Dirty title marker, project-switch modal, interruption and worktree acceptance remain open. |
+| REQ-UX-025/026 | #373 typed selection/DnD and independent Inspector, #379 DockAreas; existing passive renderer and native accessibility checks | Partial; broader supported drops, keyboard alternatives, full design and accessibility qualification open. |
+| REQ-UX-027 | #379 [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48969201633), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48969201610), [recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/48969201629) | Exact-head workflows passed; full Light/Dark/System, Compact/Comfortable, 100/150/200% DPI, actual multi-monitor, resize, screenshot and performance matrix open. |
+
+Native CI screenshot artifacts (not Stitch renders): [before, Inspector PR head](https://github.com/JannisRln/CANexus-Studio/actions/runs/48817144131/artifacts/16540188619) and [after, Craft cutover head](https://github.com/JannisRln/CANexus-Studio/actions/runs/48969201610/artifacts/16614344459). Artifact existence verified; contents have not been compared for the four reference screens by this integration session. No pixel or product acceptance claim.
+
+No canonical Requirement statuses changed. DEV-022/024/025/029 remain In Progress.
+
 ## Integrated module increment (2026-12-11)
 
 All four scoped PRs merged into main on owner direction following successful checks on the exact refreshed heads. The prior checkpoints below are historical.
