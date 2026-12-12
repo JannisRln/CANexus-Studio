@@ -509,8 +509,7 @@ impl SendPanel {
                 if before != (self.rows.len(), self.next_id) {
                     self.mark_rows_edited(link);
                 }
-                let mut action: Option<(usize, RowAction)> = None;
-                self.message_table(ui);
+                let mut action = self.message_table(ui, link);
                 if let Some(index) = self
                     .selected_row
                     .and_then(|id| self.rows.iter().position(|row| row.id == id))
@@ -519,7 +518,10 @@ impl SendPanel {
                     let before = self.rows[index].clone();
                     ui.push_id(row_id, |ui| {
                         if let Some(found) = self.row_ui(ui, index, link) {
-                            action = Some((index, found));
+                            // A stop from the overview wins over an editor action.
+                            if action.is_none() {
+                                action = Some((index, found));
+                            }
                         }
                     });
                     if self.rows[index] != before {
@@ -533,8 +535,10 @@ impl SendPanel {
                         }
                         RowAction::Stop => self.stop_row(index, link),
                         RowAction::Duplicate => {
-                            self.duplicate(index);
-                            self.mark_rows_edited(link);
+                            if let Some(copy) = self.duplicate(index) {
+                                self.selected_row = Some(self.rows[copy].id);
+                                self.mark_rows_edited(link);
+                            }
                         }
                         RowAction::Delete => {
                             self.delete(index, link);
@@ -558,42 +562,89 @@ impl SendPanel {
             });
     }
 
-    /// Renders the bounded message list without owning or starting TX jobs.
-    fn message_table(&mut self, ui: &mut egui::Ui) {
+    /// Renders draft frames and independently reported runtime status.
+    /// The table never starts jobs; Stop uses the existing bounded command path.
+    fn message_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        link: Option<&TxLink>,
+    ) -> Option<(usize, RowAction)> {
         self.selected_row = selected_row(&self.rows, self.selected_row);
+        let mut action = None;
         egui::ScrollArea::horizontal()
             .id_salt("send-message-table")
             .show(ui, |ui| {
                 components::table(ui, "messages", true, |ui| {
                     for header in [
-                        "Name", "Channel", "ID", "Format", "Cycle", "DLC", "Payload", "Status",
+                        "Name", "Stop", "Enabled", "Channel", "ID", "Format", "Cycle", "DLC",
+                        "Draft payload", "Job status",
                     ] {
                         components::table_header(ui, header);
                     }
                     ui.end_row();
-                    for row in &self.rows {
-                        ui.push_id(row.id, |ui| {
-                            if ui
+                    for (index, row) in self.rows.iter().enumerate() {
+                        let frame = row.build_frame();
+                        ui.push_id((row.id, "select"), |ui| {
+                            let name = ui
                                 .selectable_label(self.selected_row == Some(row.id), &row.name)
-                                .accessible_name(format!("Edit message {}", row.name))
-                                .clicked()
-                            {
+                                .accessible_name(format!("Edit message {}", row.name));
+                            if name.clicked() {
                                 self.selected_row = Some(row.id);
                             }
+                            components::context_menu(&name, |ui| {
+                                if ui.button("Copy name").clicked() {
+                                    ui.ctx().copy_text(row.name.clone());
+                                    ui.close();
+                                }
+                                if let Ok(frame) = &frame {
+                                    if ui.button("Copy CAN ID").clicked() {
+                                        ui.ctx().copy_text(format!("0x{:X}", frame.id().raw()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy draft payload").clicked() {
+                                        ui.ctx().copy_text(hex(frame.data()));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         });
+                        let status = self.status.rows.get(&row.id);
+                        let running = status.is_some_and(|s| s.state == RowState::Running);
+                        ui.push_id((row.id, "stop"), |ui| {
+                            if components::button(
+                                ui,
+                                ButtonKind::Destructive,
+                                "Stop",
+                                running && link.is_some(),
+                            )
+                            .accessible_name(format!("Stop message {}", row.name))
+                            .clicked()
+                            {
+                                action = Some((index, RowAction::Stop));
+                            }
+                        });
+                        ui.label(if row.enabled { "Yes" } else { "No" });
                         ui.monospace(format!("CAN {}", row.channel + 1));
-                        let frame = row.build_frame();
                         match &frame {
                             Ok(frame) => {
-                                ui.monospace(format!("0x{:X}", frame.id().raw()));
+                                ui.monospace(format!(
+                                    "0x{:X} {}",
+                                    frame.id().raw(),
+                                    if frame.id().is_extended() {
+                                        "Ext"
+                                    } else {
+                                        "Std"
+                                    }
+                                ));
                             }
                             Err(_) => {
                                 ui.monospace(&row.id_text);
                             }
                         }
-                        ui.label(match row.format {
-                            FrameFormat::Classic => "CAN",
-                            FrameFormat::Fd => "CAN FD",
+                        ui.label(match (row.format, row.brs) {
+                            (FrameFormat::Classic, _) => "CAN",
+                            (FrameFormat::Fd, false) => "CAN FD",
+                            (FrameFormat::Fd, true) => "CAN FD BRS",
                         });
                         if row.mode == SendMode::Cyclic {
                             ui.monospace(format!("{} ms", row.period_ms));
@@ -604,31 +655,27 @@ impl SendPanel {
                             Ok(frame) => {
                                 ui.monospace(frame.dlc().to_string());
                                 ui.monospace(hex(frame.data()));
-                                if let Some(status) = self.status.rows.get(&row.id) {
-                                    components::status(
-                                        ui,
-                                        row_status_kind(status.state),
-                                        &status_text(status),
-                                    );
-                                } else {
-                                    components::status(
-                                        ui,
-                                        StatusKind::Neutral,
-                                        if row.enabled { "Idle" } else { "Disabled" },
-                                    );
-                                }
                             }
                             Err(error) => {
-                                ui.label("—");
                                 ui.label("—");
                                 components::status(ui, StatusKind::Error, "Invalid frame")
                                     .on_hover_text(error);
                             }
                         }
+                        if let Some(status) = status {
+                            components::status(
+                                ui,
+                                row_status_kind(status.state),
+                                &status_text(status),
+                            );
+                        } else {
+                            components::status(ui, StatusKind::Neutral, "Not started");
+                        }
                         ui.end_row();
                     }
                 });
             });
+        action
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, link: Option<&TxLink>) {
@@ -685,8 +732,9 @@ impl SendPanel {
             )
             .clicked()
             {
-                self.add_frame();
-                self.selected_row = self.rows.last().map(|row| row.id);
+                if let Some(index) = self.add_frame() {
+                    self.selected_row = Some(self.rows[index].id);
+                }
             }
             let mut chosen = None;
             egui::ComboBox::from_id_salt("send-dbc-picker")
@@ -701,8 +749,9 @@ impl SendPanel {
                     chosen = self.picker(ui, library);
                 });
             if let Some(binding) = chosen {
-                self.add_dbc(binding);
-                self.selected_row = self.rows.last().map(|row| row.id);
+                if let Some(index) = self.add_dbc(binding) {
+                    self.selected_row = Some(self.rows[index].id);
+                }
             }
         });
         self.list_file_row(ui, link);
@@ -1053,7 +1102,7 @@ fn status_text(status: &RowStatus) -> String {
         RowState::Rejected => "rejected",
     };
     format!(
-        "{state} · sent {}/{} · late {} · failed {}",
+        "{state} · confirmed {}/{} · late {} · failed {}",
         status.confirmed, status.requested, status.late, status.failed
     )
 }

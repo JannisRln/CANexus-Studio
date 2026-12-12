@@ -391,13 +391,23 @@ fn status_ui(ui: &mut egui::Ui, status: Option<&SeqStatus>) {
     let step = status
         .step
         .map_or_else(String::new, |step| format!(" · step {}", step + 1));
-    ui.label(format!(
-        "{}{step} · iterations {} · retries {} · frames sent {}",
-        status.state.label(),
-        status.iterations,
-        status.retries,
-        status.sent
-    ));
+    let kind = match status.state {
+        SeqState::Running | SeqState::Completed => StatusKind::Success,
+        SeqState::Waiting => StatusKind::Info,
+        SeqState::Failed | SeqState::Refused => StatusKind::Error,
+        SeqState::Cancelled => StatusKind::Neutral,
+    };
+    components::status(
+        ui,
+        kind,
+        &format!(
+            "{}{step} · iterations {} · retries {} · frames scheduled {}",
+            status.state.label(),
+            status.iterations,
+            status.retries,
+            status.sent
+        ),
+    );
     if let Some(failure) = &status.failure {
         components::status(ui, StatusKind::Error, &format!("Failed: {failure}"));
     }

@@ -441,8 +441,7 @@ impl TriggerPanel {
     fn header(&mut self, ui: &mut egui::Ui, live: bool) {
         components::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             let can_add = self.defs.len() < MAX_DEFINITIONS && self.editor.is_none();
-            if components::button(ui, ButtonKind::Primary, "Add trigger", can_add).clicked()
-            {
+            if components::button(ui, ButtonKind::Primary, "Add trigger", can_add).clicked() {
                 self.editor = Some(Editor {
                     target: None,
                     draft: TriggerDraft::new(format!("Trigger {}", self.next_key)),
@@ -460,7 +459,11 @@ impl TriggerPanel {
             };
             components::status(
                 ui,
-                if live { StatusKind::Info } else { StatusKind::Neutral },
+                if live {
+                    StatusKind::Info
+                } else {
+                    StatusKind::Neutral
+                },
                 &text,
             );
         });
@@ -474,6 +477,11 @@ impl TriggerPanel {
              keep their slot until capture restarts)",
             engine_slot_limit(),
             engine_buffer_limit()
+        ));
+        ui.label(format!(
+            "Command backlog {}/{}",
+            self.outbox.len(),
+            OUTBOX_LIMIT
         ));
         if self.status.batches_shed > 0 {
             ui.colored_label(
@@ -542,7 +550,12 @@ impl TriggerPanel {
                     def.draft.pre_frames,
                     def.draft.post_frames,
                 ));
-                ui.label(row_status_text(row));
+                let kind = match row {
+                    Some(row) if row.error.is_some() => StatusKind::Error,
+                    Some(row) if row.enabled && !row.disarmed => StatusKind::Success,
+                    _ => StatusKind::Neutral,
+                };
+                components::status(ui, kind, &row_status_text(row));
                 if let Some(error) = &def.error {
                     components::status(ui, StatusKind::Error, error);
                 }
