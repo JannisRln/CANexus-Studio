@@ -847,6 +847,22 @@ impl<S: FrameSource> OfflinePlayer<S> {
         self.dirty = true;
     }
 
+    /// Pauses playback and rewinds to the current range start in one worker action.
+    pub fn stop(&mut self, now: Duration) {
+        if matches!(
+            self.engine.state(),
+            ReplayState::Cancelled | ReplayState::Failed
+        ) {
+            return;
+        }
+        let start = self
+            .engine
+            .range()
+            .map_or(self.first_ns, |(start, _)| start);
+        self.pause(now);
+        self.seek(now, start.saturating_sub(self.first_ns));
+    }
+
     /// Changes the playback speed without moving the position.
     pub fn set_speed(&mut self, now: Duration, speed: Speed) {
         if let Err(error) = self.engine.set_speed(now, speed) {
@@ -1062,6 +1078,7 @@ impl<S: FrameSource> Drop for OfflinePlayer<S> {
 enum Command {
     Play,
     Pause,
+    Stop,
     Speed(Speed),
     Seek(u64),
     Range(Option<(u64, u64)>),
@@ -1191,6 +1208,11 @@ impl OfflineSession {
         let _ = self.commands.send(Command::Pause);
     }
 
+    /// Pauses and rewinds to the active range start without closing the source.
+    pub fn stop(&self) {
+        let _ = self.commands.send(Command::Stop);
+    }
+
     /// Changes speed.
     pub fn set_speed(&self, speed: Speed) {
         let _ = self.commands.send(Command::Speed(speed));
@@ -1276,6 +1298,7 @@ fn apply<S: FrameSource>(player: &mut OfflinePlayer<S>, command: Command, now: D
     match command {
         Command::Play => player.play(now),
         Command::Pause => player.pause(now),
+        Command::Stop => player.stop(now),
         Command::Speed(speed) => player.set_speed(now, speed),
         Command::Seek(relative_ns) => player.seek(now, relative_ns),
         Command::Range(range) => player.set_range(now, range),
@@ -1484,6 +1507,37 @@ mod tests {
         assert_eq!(
             player.snapshot(PageRequests::default()).rows[0].id.sequence,
             0
+        );
+    }
+
+    #[test]
+    fn replay_stop_rewinds_the_active_range_and_invalidates_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 100, 4096);
+        let mut player = player(open(&set).unwrap());
+        let ms = Duration::from_millis;
+        player.set_range(ms(0), Some((10 * STEP_NS, 80 * STEP_NS)));
+        player.play(ms(0));
+        player.poll(ms(20));
+        assert!(player.window_len() > 0);
+        let previous_epoch = player.snapshot(PageRequests::default()).epoch;
+        apply(&mut player, Command::Stop, ms(20));
+        let status = player.status(ms(20));
+        assert_eq!(status.state, ReplayState::Paused);
+        assert_eq!(status.position_ns, 10 * STEP_NS);
+        assert_eq!(status.range_ns, Some((10 * STEP_NS, 80 * STEP_NS)));
+        assert_eq!(player.window_len(), 0);
+        assert_ne!(
+            player.snapshot(PageRequests::default()).epoch,
+            previous_epoch
+        );
+        player.poll(ms(100));
+        assert_eq!(player.window_len(), 0);
+        player.play(ms(100));
+        player.poll(ms(100));
+        assert_eq!(
+            player.snapshot(PageRequests::default()).rows[0].id.sequence,
+            10
         );
     }
 
