@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025 package L — plugin V2 migration (in progress, 2026-12-12)
+
+- Branch `feat/DEV-025-plugin-manager-v2`; owner: package L implementation session. Baseline `268b8015a06758eaa706afeea3e1212664a76c9b`. Own `plugin_ui.rs` and `plugin_ui/j1939/` (including `j1939.rs`); use the integrated #371 design system, #373 selection and #379 Craft host without changing their public contracts. #374 remains a draft and owns `main.rs` and project-save integration; no overlapping edits. Application Settings shell integration remains a coordinated follow-up. No requirement or task promoted. Native qualification and exact-head CI remain pending.
+
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
 - [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) merged as `3b345c3b` (Bus Statistics and Access & Audit); [#381](https://github.com/JannisRln/CANexus-Studio/pull/381) as `44896b6c` (Diagnostics); [#382](https://github.com/JannisRln/CANexus-Studio/pull/382) as `1e6ea2b8` (Script Manager/Test Runner); [#375](https://github.com/JannisRln/CANexus-Studio/pull/375) as `4cdd6aaf` (migration register). All applicable exact-head workspace and native desktop CI passed against the integrated V2 shell baseline `885d39a3`. Rechecked the disjoint renderer scopes during sequential merges, verified all four renderer blob identities on combined main, and initiated post-merge CI. Combined-code [workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788478073), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477902) and [script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/48788477923) checks were pending at integration. See the [migration register](DEV-025-widget-v2-migration.md) for exact evidence.
