@@ -2,11 +2,9 @@
 //! min/max decimation (REQ-PLOT-001, REQ-PLOT-002, REQ-SIG-009).
 //!
 //! The pure parts ([`decimate`], [`build_frame`], [`zoom`], [`pan`]) are
-//! headless and unit-tested. Per frame the plot copies at most
-//! `4 * width` points per signal out of the store (min/max/first/last per
-//! pixel column), so drawing cost is bounded by `width * signals` regardless
-//! of the retained history; the scan that finds those extrema is bounded by
-//! the ring capacity of each signal.
+//! headless and unit-tested. The store snapshot copies only the visible
+//! retained windows (plus edge neighbours); decimation outside the lock
+//! bounds drawing cost by the plot width and number of series.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -64,7 +62,7 @@ fn push_gap(out: &mut Vec<Point>, t: f64) {
     }
 }
 
-/// Reduces the samples of `[t0, t1]` to at most `5 * columns` points.
+/// Reduces the samples of `[t0, t1]` to at most `8 * columns` points.
 ///
 /// If the window holds no more than `2 * columns` samples they are returned
 /// unchanged (plus one neighbour on each side so lines reach the edges).
@@ -72,6 +70,8 @@ fn push_gap(out: &mut Vec<Point>, t: f64) {
 /// plottable sample in time order, so spikes inside a column are never lost.
 /// Invalid and non-finite samples are gaps: they appear as a marker point
 /// with `NaN` value ([`is_gap`]) and never take part in the extrema.
+/// Each retained extremum carries its contiguous valid-run identity so a
+/// reduced column cannot draw through an invalid sample.
 #[must_use]
 pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Point> {
     if columns == 0
@@ -100,14 +100,13 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
         return out;
     }
     let scale = columns as f64 / (t1 - t0);
-    let mut out = Vec::with_capacity(columns.saturating_mul(5).min(count));
-    // Column, first/min/max/last, and whether a gap follows the last sample.
-    let mut bucket: Option<(usize, [Point; 4], bool)> = None;
+    let mut out = Vec::with_capacity(columns.saturating_mul(8).min(count));
+    let mut run = 0_usize;
+    let mut last_run = None;
+    let mut bucket: Option<(usize, [(Point, usize); 4])> = None;
     for sample in &samples[first..last] {
         if !plottable(sample) {
-            if let Some((_, _, gap)) = &mut bucket {
-                *gap = true;
-            }
+            run += 1;
             continue;
         }
         let column = (((sample.t - t0) * scale) as usize).min(columns - 1);
@@ -116,39 +115,42 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
             v: sample.value,
         };
         match &mut bucket {
-            Some((current, extrema, gap)) if *current == column => {
-                if point.v < extrema[1].v {
-                    extrema[1] = point;
+            Some((current, extrema)) if *current == column => {
+                if point.v < extrema[1].0.v {
+                    extrema[1] = (point, run);
                 }
-                if point.v > extrema[2].v {
-                    extrema[2] = point;
+                if point.v > extrema[2].0.v {
+                    extrema[2] = (point, run);
                 }
-                extrema[3] = point;
-                *gap = false;
+                extrema[3] = (point, run);
             }
             _ => {
-                if let Some((_, extrema, gap)) = bucket.take() {
-                    flush(&mut out, extrema, gap);
+                if let Some((_, extrema)) = bucket.take() {
+                    flush(&mut out, extrema, &mut last_run);
                 }
-                bucket = Some((column, [point; 4], false));
+                bucket = Some((column, [(point, run); 4]));
             }
         }
     }
-    if let Some((_, extrema, gap)) = bucket {
-        flush(&mut out, extrema, gap);
+    if let Some((_, extrema)) = bucket {
+        flush(&mut out, extrema, &mut last_run);
+    }
+    if last_run.is_some_and(|last| last != run) {
+        push_gap(&mut out, samples[last - 1].t);
     }
     out
 }
 
-fn flush(out: &mut Vec<Point>, mut extrema: [Point; 4], gap_after: bool) {
-    extrema.sort_by(|a, b| a.t.total_cmp(&b.t));
-    for point in extrema {
+fn flush(out: &mut Vec<Point>, mut extrema: [(Point, usize); 4], last_run: &mut Option<usize>) {
+    extrema.sort_by(|(a, ar), (b, br)| a.t.total_cmp(&b.t).then(ar.cmp(br)));
+    for (point, run) in extrema {
+        if last_run.is_some_and(|last| last != run) {
+            push_gap(out, point.t);
+        }
         if out.last() != Some(&point) {
             out.push(point);
         }
-    }
-    if gap_after {
-        push_gap(out, extrema[3].t);
+        *last_run = Some(run);
     }
 }
 
@@ -646,6 +648,31 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             freshness: classify(state.effective_age(series), STALE_AFTER_S),
         });
     }
+    for meta in state.selection().iter().filter(|meta| plot.includes(&meta.key)) {
+        if state.series().iter().any(|series| series.meta.key == meta.key) {
+            continue;
+        }
+        windows.push((meta.color, Vec::new()));
+        if plot.measurement.is_some() {
+            measurements.push(RangeSamples {
+                values: Vec::new(),
+                invalid: 0,
+                outside_extent: true,
+            });
+        }
+        legend.push(LegendEntry {
+            key: meta.key.clone(),
+            color: meta.color,
+            title: format!("{}.{} · DBC #{}", meta.message_name, meta.key.signal, meta.key.dbc),
+            unit: meta.unit.clone(),
+            readout: "no data".to_owned(),
+            sample: None,
+            samples: 0,
+            invalid: 0,
+            evicted: 0,
+            freshness: Freshness::NoData,
+        });
+    }
     Capture {
         view,
         legend,
@@ -787,8 +814,7 @@ impl PlotState {
                 self.pinned_event = None;
                 self.link_status = None;
             }
-            ui.monospace(format!("Window: {} s", format_value(self.follow_window)))
-                .on_hover_text("Wheel: zoom; drag: pan; click: pin cursor; double-click: reset");
+            ui.weak("Wheel: zoom · Drag: pan · Click: pin");
         });
         let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
         if let Some((a, b)) = &mut self.measurement {
@@ -819,6 +845,7 @@ impl PlotState {
             capture(state, self, self.pinned_t.or(self.cursor_t))
         });
         let frame = captured.into_frame(width as usize);
+        ui.monospace(format!("Window: {} s", format_value(frame.view.1 - frame.view.0)));
         if let Some(message) = &self.link_status {
             ui.label(message);
         }
@@ -829,7 +856,7 @@ impl PlotState {
             }
         }
         if frame.legend.is_empty() {
-            ds::empty_state(ui, "No signal samples yet. Add signals in Signal Explorer.");
+            ds::empty_state(ui, "No signal bindings. Add signals in Signal Explorer.");
             return removed;
         }
         for (entry, trace) in frame.legend.iter().zip(&frame.traces) {
@@ -864,9 +891,21 @@ impl PlotState {
                 } else if entry.freshness == Freshness::NoData {
                     ds::status(ui, StatusKind::Neutral, "No data");
                 }
+                if let Some((lo, hi)) = self
+                    .manual_y
+                    .get(&entry.key)
+                    .copied()
+                    .or_else(|| trace.y.and_then(padded_y_range))
+                {
+                    ui.monospace(format!(
+                        "Y: {} … {} {}",
+                        format_value(lo),
+                        format_value(hi),
+                        entry.unit
+                    ));
+                }
                 ds::menu(ui, "Y scale", |ui| {
-                    let automatic = !self.manual_y.contains_key(&entry.key);
-                    let mut auto = automatic;
+                    let mut auto = !self.manual_y.contains_key(&entry.key);
                     ds::checkbox(ui, &mut auto, "Automatic");
                     if auto {
                         self.manual_y.remove(&entry.key);
@@ -1312,6 +1351,23 @@ mod tests {
     }
 
     #[test]
+    fn decimated_column_never_connects_across_an_invalid_sample() {
+        let mut samples = ring((0..20).map(|i| (f64::from(i), f64::from(i))));
+        samples[10].valid = false;
+        let points = decimate(&samples, 0.0, 20.0, 1);
+        assert!(points.len() <= 8);
+        assert!(points.iter().any(is_gap));
+        assert!(points.iter().any(|point| point.v == 0.0));
+        assert!(points.iter().any(|point| point.v == 19.0));
+        for segment in points.split(is_gap) {
+            assert!(
+                !segment.iter().any(|point| point.t < 10.0)
+                    || !segment.iter().any(|point| point.t > 10.0)
+            );
+        }
+    }
+
+    #[test]
     fn non_finite_samples_are_gaps_in_both_paths_and_never_enter_the_range() {
         // Raw path.
         let mut samples = ring((0..6).map(|i| (f64::from(i), f64::from(i))));
@@ -1330,7 +1386,7 @@ mod tests {
             };
         }
         let points = decimate(&many, 0.0, 10.0, 20);
-        assert!(points.len() <= 20 * 5);
+        assert!(points.len() <= 20 * 8);
         assert!(points.iter().any(is_gap));
         assert!(points
             .iter()
