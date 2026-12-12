@@ -1171,9 +1171,7 @@ pub(crate) fn resolve_vector_mapping<'a>(
         .strip_prefix("controller:")
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|value| format!("controller:{value}") == hardware_channel)
-        .ok_or_else(|| {
-            format!("{name}: select and save a Vector controller:<number> mapping")
-        })?;
+        .ok_or_else(|| format!("{name}: select and save a Vector controller:<number> mapping"))?;
     // XL channelIndex is global and can change when devices are connected.
     // Match the physical hwChannel (controller) within the serial instead.
     let mut matches = discovered
@@ -1213,7 +1211,7 @@ pub(crate) fn vector_channel_timing(
         ..BitrateSettings::default()
     }
     .timing()
-    .map_err(|error| format!("{name}: {error}"))?;
+    .map_err(|error| format!("{name}: {error}"))
 }
 
 /// Builds the complete project capture plan from saved mappings and discovery.
