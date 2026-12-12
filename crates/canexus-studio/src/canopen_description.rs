@@ -873,34 +873,34 @@ impl DescriptionWorkbench {
         let mut load = None;
         let mut remove = None;
         components::table(ui, "canopen-device-bindings", true, |ui| {
-                for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
-                    ui.strong(heading);
-                }
+            for heading in ["Channel", "Node", "EDS / DCF", "Actions"] {
+                ui.strong(heading);
+            }
+            ui.end_row();
+            for binding in &self.bindings {
+                ui.label(format!("CAN {}", binding.channel + 1));
+                ui.label(binding.node.to_string());
+                ui.label(&binding.path);
+                ui.horizontal(|ui| {
+                    if self.loaded_binding.as_ref() == Some(binding) {
+                        ui.strong("Active");
+                    }
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("Load"))
+                        .clicked()
+                    {
+                        load = Some(binding.clone());
+                    }
+                    if ui
+                        .add_enabled(self.job.is_none(), egui::Button::new("Remove"))
+                        .clicked()
+                    {
+                        remove = Some(binding.clone());
+                    }
+                });
                 ui.end_row();
-                for binding in &self.bindings {
-                    ui.label(format!("CAN {}", binding.channel + 1));
-                    ui.label(binding.node.to_string());
-                    ui.label(&binding.path);
-                    ui.horizontal(|ui| {
-                        if self.loaded_binding.as_ref() == Some(binding) {
-                            ui.strong("Active");
-                        }
-                        if ui
-                            .add_enabled(self.job.is_none(), egui::Button::new("Load"))
-                            .clicked()
-                        {
-                            load = Some(binding.clone());
-                        }
-                        if ui
-                            .add_enabled(self.job.is_none(), egui::Button::new("Remove"))
-                            .clicked()
-                        {
-                            remove = Some(binding.clone());
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
+            }
+        });
         if let Some(binding) = remove {
             self.bindings.retain(|entry| entry != &binding);
             if self.loaded_binding.as_ref() == Some(&binding) {
