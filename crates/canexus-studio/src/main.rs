@@ -383,6 +383,7 @@ impl Trace {
             return false;
         };
         self.selected = Some(*event);
+        self.expansion.clear_signal_focus();
         self.bus_events.selected = None;
         true
     }
@@ -912,10 +913,14 @@ impl Panels<'_> {
                     state.pin = Some(FramePin::new(source, snapshot, &event));
                 }
             }
+            if let Some(event) = selected.as_ref() {
+                trace.expansion.show_signal_focus(ui, event, view.dbc);
+            }
             let clear_selection =
                 inspector(ui, name, trace.selected.is_some(), selected.as_ref(), &view);
             if clear_selection {
                 trace.selected = None;
+                trace.expansion.clear_signal_focus();
             }
             if let Some(event) = trace.inspected_frame(snapshot).copied() {
                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
@@ -1100,32 +1105,34 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
         (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
     ) {
-        trace_tools::TraceTools::note_hover(ui, *panel);
-        Self::trace_toolbar(
-            ui,
-            (snapshot, page_index, frozen),
-            trace,
-            panel,
-            (jump_to_live, freeze_toggle),
-        );
-        Self::trace_status(ui, snapshot, page_index, frozen, trace, *panel);
-        let mode = trace.mode;
-        let groups = &trace.controls.get(mode).groups;
-        if groups.active() {
-            if let Err(error) = groups.compile(preset_ui.dbc) {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
-            }
-        }
-        ui.push_id(mode == TraceMode::Fixed, |ui| {
-            Self::trace_view(
+        design_system::native_scope(ui, |ui| {
+            trace_tools::TraceTools::note_hover(ui, *panel);
+            Self::trace_toolbar(
                 ui,
-                snapshot,
-                mode,
+                (snapshot, page_index, frozen),
                 trace,
-                inspector_source,
                 panel,
-                preset_ui,
-            )
+                (jump_to_live, freeze_toggle),
+            );
+            Self::trace_status(ui, snapshot, page_index, frozen, trace, *panel);
+            let mode = trace.mode;
+            let groups = &trace.controls.get(mode).groups;
+            if groups.active() {
+                if let Err(error) = groups.compile(preset_ui.dbc) {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Pass/Stop filter unresolved: {error}. Disable the affected group or correct its binding."));
+                }
+            }
+            ui.push_id(mode == TraceMode::Fixed, |ui| {
+                Self::trace_view(
+                    ui,
+                    snapshot,
+                    mode,
+                    trace,
+                    inspector_source,
+                    panel,
+                    preset_ui,
+                )
+            });
         });
     }
 
@@ -1138,7 +1145,7 @@ impl Panels<'_> {
         panel: &Panel,
         (jump_to_live, freeze_toggle): (&mut Option<Panel>, &mut Option<Panel>),
     ) {
-        ui.horizontal_wrapped(|ui| {
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
             // Tighter spacing keeps paging, mode and view toggles on one line.
             ui.spacing_mut().item_spacing.x = 2.0;
             // Keep the existing scope so later controls retain stable ids.
@@ -1257,8 +1264,8 @@ impl Panels<'_> {
                 mode,
                 *panel == Panel::ComparisonTrace,
             );
-            // Last toolbar item: existing Tab paths only gain one stop here.
-            trace.tools.toolbar(ui, *panel == Panel::ComparisonTrace);
+            // Keep Find and Export together before the bookmark controls.
+            trace.tools.toolbar(ui, *panel);
             trace.bookmarks.borrow_mut().toolbar(ui, *panel);
         });
     }
@@ -1303,9 +1310,13 @@ impl Panels<'_> {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(width);
+                        if trace.filters_open {
+                            trace_filter_action_bar(ui, trace.controls.get_mut(mode), mode);
+                        }
+                        let editor_height = ui.available_height().max(0.0);
                         egui::ScrollArea::vertical()
                             .id_salt("trace-side-tools")
-                            .max_height(height)
+                            .max_height(editor_height)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
@@ -1320,6 +1331,9 @@ impl Panels<'_> {
                 );
             });
         } else {
+            if trace.filters_open {
+                trace_filter_action_bar(ui, trace.controls.get_mut(mode), mode);
+            }
             Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
             Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc);
         }
@@ -1425,19 +1439,6 @@ impl Panels<'_> {
                         controls.descending,
                     );
                 }
-                if toolbar_icon(
-                    ui,
-                    ToolbarIcon::ClearFilter,
-                    "Clear filters",
-                    "Clear column and text signal filters; named Pass/Stop groups are retained.",
-                    None,
-                    true,
-                )
-                .clicked()
-                {
-                    controls.clear_filters();
-                }
-                active_filter_menu(ui, controls, mode);
                 // Last in the row and only with a DBC (or a saved filter), so
                 // the default cell order, Tab counts and accessible names stay
                 // as they were. The scope keeps later auto-ids stable whether
@@ -1672,9 +1673,12 @@ impl Panels<'_> {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+            let line_height = trace_signals::line_height(ui);
+            // Virtual row content must not inherit the taller toolbar control minimum.
+            ui.spacing_mut().interact_size.y = line_height;
             ui.horizontal(|ui| {
                 // Aligns the headers with the disclosure cell of each row.
-                ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, 24.0));
+                ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
                 for (column, label, width) in visible_columns(mode, &trace.columns) {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
@@ -1698,8 +1702,11 @@ impl Panels<'_> {
                     let background = ui.painter().add(egui::Shape::Noop);
                     let header = ui
                         .add_sized(
-                            [width, 24.0],
-                            egui::Button::new(egui::RichText::new(label.clone()).strong())
+                            [width, line_height],
+                            egui::Button::new(
+                                egui::RichText::new(label.clone())
+                                    .font(design_system::TypographyRole::LabelSm.font()),
+                            )
                                 .truncate()
                                 .corner_radius(0)
                                 .frame_when_inactive(false)
@@ -1733,7 +1740,7 @@ impl Panels<'_> {
                                 .pivot(egui::Align2::CENTER_CENTER)
                                 .interactable(false)
                                 .show(ui.ctx(), |ui| {
-                                    ui.add_sized([width, 24.0], egui::Button::new(label.clone()));
+                                    ui.add_sized([width, line_height], egui::Button::new(label.clone()));
                                 });
                         }
                     }
@@ -1864,7 +1871,7 @@ impl Panels<'_> {
             let bus_slice = trace.bus_events.visible_events(&rows, candidate, descending);
             let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
             if merged.is_empty() {
-                ui.label("No frames match the current view.");
+                // A zero-row Trace keeps its ordinary toolbar and column headers.
                 return;
             }
             if search_scroll.is_some() {
@@ -1883,7 +1890,6 @@ impl Panels<'_> {
             // layout is empty when no frame is expanded.
             let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
             let total_lines = layout.total(merged.len());
-            let line_height = trace_signals::LINE_HEIGHT;
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(trace_scroll_id_salt(mode))
                 .stick_to_bottom(follow);
@@ -1897,29 +1903,34 @@ impl Panels<'_> {
                 let line = layout.line_of(merged.position_of_frame(frame_index));
                 scroll = scroll.vertical_scroll_offset(line.saturating_sub(2) as f32 * height);
             }
+            let theme = design_system::theme_for(ui.visuals());
             let scroll_output = scroll.show_rows(ui, line_height, total_lines, |ui, visible| {
                 let lines = layout.visible_lines(merged.len(), visible);
                 let (Some(first_line), Some(last_line)) = (lines.first(), lines.last()) else {
                     return;
                 };
-                let line_item = |line: &trace_signals::Line| match *line {
-                    trace_signals::Line::Item(item)
-                    | trace_signals::Line::Child { item, .. } => item,
-                };
-                let first_item = line_item(first_line);
+                let first_item = first_line.owner();
                 let mut item_index = first_item;
-                let mut window = merged.window(first_item..line_item(last_line) + 1);
+                let mut remaining = lines.as_slice();
+                let mut window = merged.window(first_item..last_line.owner() + 1);
                 while let Some(item) = window.next() {
                     let this_item = item_index;
                     item_index += 1;
+                    let item_lines = trace_signals::take_item_lines(&mut remaining, this_item);
                     // Index in `rows` of a frame item; its predecessor in
                     // display order is the previous displayed frame.
                     let frame_index = window.frame_position().wrapping_sub(1);
-                    if !lines.contains(&trace_signals::Line::Item(this_item)) {
+                    if !matches!(item_lines.first(), Some(trace_signals::Line::Item(_))) {
                         // Only child lines of this frame are on screen.
                         if let trace_bus_events::Item::Frame(row) = item {
                             let key = (row.event.id.source, row.first_sequence);
-                            if trace_signals::draw_children(ui, &lines, this_item, row.event, key, dbc, &mut trace.expansion) {
+                            let child = trace_signals::draw_children(ui, item_lines, row.event, key, dbc, &mut trace.expansion);
+                            if child.signal_selected {
+                                trace.selected = Some(*row.event);
+                                trace.bus_events.selected = None;
+                                *inspector_source = *panel;
+                            }
+                            if child.layout_changed || child.signal_selected {
                                 ui.ctx().request_repaint();
                             }
                         }
@@ -1938,13 +1949,14 @@ impl Panels<'_> {
                             ui.scope_builder(builder, |ui| {
                                 ui.allocate_space(egui::vec2(
                                     trace_signals::DISCLOSURE_WIDTH,
-                                    trace_signals::LINE_HEIGHT,
+                                    line_height,
                                 ));
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
                                 if trace_bus_events::draw_row(ui, bus, &row_columns, selected, &view) {
                                     trace.selected = None;
+                                    trace.expansion.clear_signal_focus();
                                     trace.bus_events.selected = Some(*bus);
                                     *inspector_source = *panel;
                                 }
@@ -1986,9 +1998,18 @@ impl Panels<'_> {
                                     | Column::Time
                                     | Column::Delta
                                     | Column::Id
+                                    | Column::Dlc
+                                    | Column::Length
+                                    | Column::Count
+                                    | Column::Cycle
                                     | Column::Data
                             ) {
-                                text.monospace()
+                                text.font(design_system::TypographyRole::MonoMd.font())
+                            } else if column == Column::Dir {
+                                text.color(match event.direction {
+                                    canexus_core::event::EventDirection::Rx => theme.primary,
+                                    canexus_core::event::EventDirection::Tx => theme.tertiary,
+                                })
                             } else {
                                 text
                             };
@@ -2012,11 +2033,6 @@ impl Panels<'_> {
                                         vec![trace_filter_groups::Target::frame(event)]
                                     };
                                     trace_filter_ui::source_payload(ui, &response, targets);
-                                }
-                                if response.clicked() {
-                                    trace.selected = Some(*event);
-                                    trace.bus_events.selected = None;
-                                    *inspector_source = *panel;
                                 }
                                 if trace
                                     .bookmarks
@@ -2048,6 +2064,10 @@ impl Panels<'_> {
                                 response
                             };
                             if response.clicked() {
+                                trace.expansion.clear_signal_focus();
+                                trace.selected = Some(*event);
+                                trace.bus_events.selected = None;
+                                *inspector_source = *panel;
                                 let kind = trace_tools::ClickKind::from_modifiers(
                                     &ui.input(|input| input.modifiers),
                                 );
@@ -2092,6 +2112,7 @@ impl Panels<'_> {
                                     ui.close();
                                 }
                                 if ui.button("Select for Inspector").clicked() {
+                                    trace.expansion.clear_signal_focus();
                                     trace.selected = Some(*event);
                                     trace.bus_events.selected = None;
                                     *inspector_source = *panel;
@@ -2112,14 +2133,28 @@ impl Panels<'_> {
                         }
                     });
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
-                        (this_item % 2 == 1).then_some(ui.visuals().faint_bg_color)
+                        if ui.rect_contains_pointer(scope.response.rect) {
+                            Some(theme.surface_container_high)
+                        } else {
+                            Some(if this_item % 2 == 1 {
+                                theme.surface_container_low
+                            } else {
+                                theme.surface_container_lowest
+                            })
+                        }
                     });
                     if let Some(fill) = fill {
                         ui.painter()
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
                     let key = (event.id.source, row.first_sequence);
-                    if trace_signals::draw_children(ui, &lines, this_item, event, key, dbc, &mut trace.expansion) {
+                    let child = trace_signals::draw_children(ui, item_lines, event, key, dbc, &mut trace.expansion);
+                    if child.signal_selected {
+                        trace.selected = Some(*event);
+                        trace.bus_events.selected = None;
+                        *inspector_source = *panel;
+                    }
+                    if child.layout_changed || child.signal_selected {
                         ui.ctx().request_repaint();
                     }
                 }
@@ -2152,10 +2187,11 @@ fn paint_trace_header(
     filtered: bool,
 ) {
     let visuals = ui.visuals();
-    let fill = if sorted {
-        visuals.selection.bg_fill
+    let theme = design_system::theme_for(visuals);
+    let fill = if sorted || header.hovered() || header.has_focus() {
+        theme.surface_container_high
     } else {
-        visuals.faint_bg_color
+        theme.surface_container
     };
     let rect = header.rect;
     ui.painter()
@@ -2205,27 +2241,71 @@ fn active_filter_columns(
         .collect()
 }
 
-fn active_filter_menu(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
-    let active = active_filter_columns(controls, mode);
-    let signal = controls.signal_filter_active();
-    ui.menu_button(
-        format!("Active filters: {}", active.len() + usize::from(signal)),
+/// Keep filter commands above the scrolling form so that they remain
+/// reachable even when the Trace dock is too short to show all fields.
+fn trace_filter_action_bar(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
+    ui.push_id(
+        ("trace-filter-action-bar", trace_scroll_id_salt(mode)),
         |ui| {
-            if active.is_empty() && !signal {
-                ui.label("No active view filters");
-            }
-            if signal && ui.button("Clear Signal filter").clicked() {
-                controls.signal.clear();
-                ui.close();
-            }
-            for &&(column, label, _) in &active {
-                if ui.button(format!("Clear {label} filter")).clicked() {
-                    controls.clear_column_filter(column);
-                    ui.close();
+            let active_id = ui.make_persistent_id("details");
+            let mut active_open = ui
+                .ctx()
+                .data(|data| data.get_temp::<bool>(active_id))
+                .unwrap_or(false);
+            ui.horizontal_wrapped(|ui| {
+                if toolbar_icon(
+                    ui,
+                    ToolbarIcon::ClearFilter,
+                    "Clear filters",
+                    "Clear column and text signal filters; named Pass/Stop groups are retained.",
+                    None,
+                    true,
+                )
+                .clicked()
+                {
+                    controls.clear_filters();
+                    active_open = false;
+                    ui.ctx().request_repaint();
                 }
+                let count = active_filter_columns(controls, mode).len()
+                    + usize::from(controls.signal_filter_active());
+                if ui.button(format!("Active filters: {count}")).clicked() {
+                    active_open = !active_open;
+                    ui.ctx().request_repaint();
+                }
+            });
+            if active_open {
+                ui.vertical(|ui| {
+                    if active_filter_actions(ui, controls, mode) {
+                        active_open = false;
+                        ui.ctx().request_repaint();
+                    }
+                });
             }
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(active_id, active_open));
         },
     );
+}
+
+/// Individual actions preserve all other column and named group filters.
+fn active_filter_actions(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) -> bool {
+    let active = active_filter_columns(controls, mode);
+    let signal = controls.signal_filter_active();
+    if active.is_empty() && !signal {
+        ui.label("No active view filters");
+    }
+    if signal && ui.button("Clear Signal filter").clicked() {
+        controls.signal.clear();
+        return true;
+    }
+    for &&(column, label, _) in &active {
+        if ui.button(format!("Clear {label} filter")).clicked() {
+            controls.clear_column_filter(column);
+            return true;
+        }
+    }
+    false
 }
 
 fn column_filter_menu(

@@ -67,7 +67,8 @@ def poll(check, label, process=None, timeout=8):
                     continue
                 nodes.extend((normalized_role(node), node.get_name() or "", node)
                              for node in walk(app_node))
-            last_nodes = [(role, name) for role, name, _ in nodes if name][:40]
+            # Include the dock subtree, not just the first global toolbar nodes.
+            last_nodes = [(role, name) for role, name, _ in nodes if name][:300]
             comparison_tab_y = None
             for role, name, node in nodes:
                 if role == "page tab" and name == "Comparison Trace":
@@ -134,6 +135,10 @@ def ids(expected):
 
 
 def verify_workflow():
+    # Find is reachable directly, even with no captured frames.
+    click("Find", "toggle button")
+    find("Find in loaded rows", "entry")
+    click("Close search")
     click("Filters", "toggle button")
     # The compact shell hides panel-management controls until requested.
     poll(
@@ -194,7 +199,8 @@ def verify_workflow():
     enter("Cycle (ms) filter", "299..301")
     ids({"123", "1ABCDE", "456", "0"})
     enter("Cycle (ms) filter", "301")
-    find("No frames match the current view.", "label")
+    find("Data", "button")
+    find("First retained ↑", "button")
     ids(set())
     click("Clear filters")
     enter("Data filter", "12 34")
@@ -458,6 +464,23 @@ def verify_trace_filters():
     all_ids = {"123", "1ABCDE", "456", "0"}
     assert_ids(all_ids)
 
+    # Commands must stay above the filter form even in the short dock.
+    def filter_commands_above_form(nodes):
+        bounds = {}
+        for role, name, node in nodes:
+            if (role, name) in (("button", "Clear filters"),
+                                ("button", "Active filters: 0"), ("entry", "CAN ID")):
+                rect = node.get_extents(Atspi.CoordType.SCREEN)
+                if rect.width > 0 and rect.height > 0:
+                    bounds[name] = rect
+        if len(bounds) != 3:
+            return None
+        entry_y = bounds["CAN ID"].y
+        return True if all(bounds[name].y + bounds[name].height <= entry_y
+                           for name in ("Clear filters", "Active filters: 0")) else None
+
+    poll(filter_commands_above_form, "filter commands must be above the scrolling form")
+
     for query, expected in (
         ("120/7F0", {"123"}),
         ("123,456", {"123", "456"}),
@@ -527,6 +550,8 @@ def verify_trace_filters():
     enter_at_screen_position("Channel filter", "1")
     assert_ids({"456"})
     click_at_screen_position("Active filters: 2", "button")
+    find("Clear CAN ID filter", "button")
+    find("Clear Channel filter", "button")
     click_at_screen_position("Clear CAN ID filter", "button")
     assert_ids({"123", "456"})
     click_at_screen_position("Clear filters", "button")
