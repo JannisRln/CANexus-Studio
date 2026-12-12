@@ -134,6 +134,10 @@ def ids(expected):
 
 
 def verify_workflow():
+    # Find is reachable directly, even with no captured frames.
+    click("Find", "toggle button")
+    find("Find in loaded rows", "entry")
+    click("Close search")
     click("Filters", "toggle button")
     # The compact shell hides panel-management controls until requested.
     poll(

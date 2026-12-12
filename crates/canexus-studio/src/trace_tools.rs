@@ -316,7 +316,12 @@ impl TraceTools {
         } else if self.search.open && self.search.is_current(key) {
             Some(StatusKind::Warning.container(visuals).0)
         } else if self.search.open && self.search.is_match(key) {
-            Some(StatusKind::Warning.container(visuals).0.gamma_multiply(0.55))
+            Some(
+                StatusKind::Warning
+                    .container(visuals)
+                    .0
+                    .gamma_multiply(0.55),
+            )
         } else {
             None
         }
@@ -353,7 +358,11 @@ impl TraceTools {
         if button.clicked() {
             self.export.open = true;
         }
-        let name = if comparison { "Comparison Find" } else { "Find" };
+        let name = if comparison {
+            "Comparison Find"
+        } else {
+            "Find"
+        };
         if toolbar_icon(
             ui,
             ToolbarIcon::Search,
@@ -1339,7 +1348,12 @@ mod tests {
             );
             assert_eq!(
                 tools.row_fill(2, visuals),
-                Some(StatusKind::Warning.container(visuals).0.gamma_multiply(0.55))
+                Some(
+                    StatusKind::Warning
+                        .container(visuals)
+                        .0
+                        .gamma_multiply(0.55)
+                )
             );
         }
     }

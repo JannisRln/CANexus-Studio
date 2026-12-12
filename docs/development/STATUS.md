@@ -2,7 +2,7 @@
 
 ## DEV-025 package A — Trace V2 tools (2026-12-12)
 
-- Active branch `feat/DEV-025-trace-v2-tools`, Trace migration session; owned scope: `trace_tools.rs`, `trace_filter_ui.rs`, `trace_bus_events.rs` and package A evidence. Base `72e8e733`; #373 integrated, #374 and #379 remain draft and both own shared `main.rs` paths. Do not edit their shared host or persistence contracts without reconciliation. Independent tools migration first; full native Trace V2, combined-host and persistence acceptance remain open. No requirement or task promoted.
+- [#383](https://github.com/JannisRln/CANexus-Studio/pull/383), branch `feat/DEV-025-trace-v2-tools`: native shared Trace tools, virtual table, frame/DBC/bus row density, direct Find, empty table and Inspector frame selection. Main base `268b8015` includes #373/#379. Compared #374 exact head `908c75f7`: Trace renderer and X11 fixture hunks are disjoint from save changes; [coordination posted](https://github.com/JannisRln/CANexus-Studio/pull/374#issuecomment-7653933938). Own Trace-specific functions in `main.rs`, `trace_tools.rs`, `trace_filter_ui.rs`, `trace_bus_events.rs`, `trace_signals.rs`, its tests and the scoped X11 fixture. No shared persistence/host contract change. Applied CI-reported Rustfmt corrections; exact-head workspace/native/Windows recovery checks, native screenshots and reference performance acceptance remain open. See [migration register](DEV-025-widget-v2-migration.md). DEV-025 remains In Progress; no requirement promoted.
 
 ## DEV-025 Engineering widget V2 — integrated module increment (2026-12-11)
 
