@@ -339,14 +339,26 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
     # the anchor in the requested pane, not whichever is enumerated first.
     anchor = poll(matching_anchor, f"Tab anchor {anchor_name!r} missing in {panel or 'view'}")
     assert anchor.grab_focus(), f"cannot focus Tab anchor {anchor_name!r}"
-    poll(lambda nodes: True if (
-        focused_in_panel(nodes, "button", anchor_name, panel)
-        if panel is not None else ("button", anchor_name) in focused_accessibles(nodes)
-    ) else None, f"Tab anchor {anchor_name!r} did not receive focus", timeout=3)
+    # Wait for the focused anchor to survive another accessibility snapshot.
+    # A live view can publish a replacement tree immediately after grab_focus.
+    # Do not send Tab while the focus change is still being propagated.
+    anchor_observations = 0
+
+    def anchor_settled(nodes):
+        nonlocal anchor_observations
+        focused = (
+            focused_in_panel(nodes, "button", anchor_name, panel)
+            if panel is not None else ("button", anchor_name) in focused_accessibles(nodes)
+        )
+        anchor_observations = anchor_observations + 1 if focused else 0
+        return True if anchor_observations >= 2 else None
+
+    poll(anchor_settled, f"Tab anchor {anchor_name!r} did not retain focus", timeout=3)
     find(target_name, role)
     last_focus = []
+    focus_history = []
     for step in range(1, max_tabs + 1):
-        subprocess.run(["xdotool", "key", "Tab"], check=True, timeout=5)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "Tab"], check=True, timeout=5)
 
         def reached_target(nodes):
             nonlocal last_focus
@@ -364,9 +376,10 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
         except AssertionError:
             if current_app is not None and current_app.poll() is not None:
                 raise
+            focus_history.append((step, last_focus))
     raise AssertionError(
         f"Tab did not reach {target_name!r} after {max_tabs} keys; "
-        f"last focused controls were {last_focus!r}"
+        f"focus history was {focus_history!r}"
     )
 
 
@@ -1169,7 +1182,13 @@ def verify_trace_live():
     poll(lambda nodes: True if trace_follow_checked(nodes, "primary") is False else None,
          "keyboard sort should pause primary Follow")
     wait_unseen("primary", True, "no unseen count after keyboard sort")
-    find("Jump to Live", "button").grab_focus()
+    # AT-SPI focus requests are asynchronous. Sending Space to the old
+    # Sequence header can restore ascending sort without resuming Follow.
+    jump = find("Jump to Live", "button")
+    assert jump.grab_focus(), "cannot request primary Jump to Live focus"
+    poll(lambda nodes: True if focused_in_panel(nodes, "button", "Jump to Live", "primary")
+         else None, "primary Jump to Live did not receive focus", timeout=3)
+    print("Confirmed primary Jump to Live keyboard focus", flush=True)
     subprocess.run(["xdotool", "key", "space"], check=True, timeout=5)
     poll(lambda nodes: True if trace_sort_from_nodes(nodes, "primary") == ("Sequence", "↑") else None,
          "keyboard Jump to Live did not restore chronological ascending order")
