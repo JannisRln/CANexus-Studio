@@ -134,3 +134,19 @@ Current evidence: catalog completeness and 31 PNG/HTML path existence checked ag
 
 - [#376](https://github.com/JannisRln/CANexus-Studio/pull/376) is an isolated Bus Statistics interaction preparation (head `5d86c168ea6a452526047783e1b0596e9ff4e41e`): keep loss, retention, unknown-value legend, errors and counters in the main content; move explanatory methodology into existing native disclosure. A headless regression test checks initial collapse. Shared V2 visual conversion and native qualification remain open. No Rust checks completed at the time of this note.
 - [#373](https://github.com/JannisRln/CANexus-Studio/pull/373) now owns the typed Explorer-to-Graphics/Numeric drop increment in signals.rs and trace_filter_ui.rs. [#374](https://github.com/JannisRln/CANexus-Studio/pull/374) now owns the core unified portable save increment. Coordination comments posted in both PRs and [#371](https://github.com/JannisRln/CANexus-Studio/pull/371#issuecomment-7610550185) for shared component consumer requirements. These messages do not imply approval by the owners. No independent shell or UX qualification agent session is accessible here.
+
+
+### Package G: Recording, Replay and Offline Analysis (2026-12-12)
+
+Branch: `feat/DEV-025-recording-replay-v2`; implementation checkpoint `10a57f812b97c3199b17703756949f2df5a8a85f`. Baseline main `268b8015`. Scope: recording_ui.rs, recording_controller.rs and offline_source.rs; no changes to shared selection, project save or Diagnostics.
+
+| Requirement / contract | Implementation | Evidence / status |
+|---|---|---|
+| REQ-LOG-001, DEV-DEC-022 | Existing PCAPNG/MDF4 recording format contract retained; ASC/BLF import only | Existing capability; no new format qualification |
+| REQ-LOG-006, REQ-TX-027 | Existing passive replay and independent recorder lifecycle preserved | Regression execution pending |
+| REQ-TX-016 (proposed), DEV-031 | Shared replay controls, f64 seek, Stop through existing worker, seek to active range start | replay_stop_rewinds_the_active_range_and_invalidates_the_view; execution pending |
+| DEV-013, DEV-041 | Recording path syntax validation, actual counters and loss provenance, unavailable distinguished from zero | recording_output_path_syntax_requires_no_filesystem_access; recording_status_distinguishes_startup_and_loss; execution pending |
+| ADR-012 / DEV-025 | Shared controls and semantic status, headless theme/density/scale matrix | configuration_renders_across_themes_densities_and_scales; execution pending; not native visual evidence |
+| REQ-PLOT-004, ADR-013/014, DEV-032 | Existing replay data and history contracts retained; bookmark metadata moved to existing index worker | Existing job-to-session test extended; execution pending; full multi-source integration and project persistence open |
+
+No requirement status promoted. No local Cargo, native GUI or benchmark execution available in the agent environment. Desktop CI and workspace CI are required on the exact PR head before integration. Reference PNGs are not native before/after screenshots. Full source inventory/restoration, project-owned recording settings (coordinate with #374), authoritative throughput/queue capacity/duration/storage metrics, timestamped gaps, and full independent offline-source workflows are not complete. Existing bounded data-plane and existing control-channel architecture are unchanged. Native screenshots, long-recording and memory/performance comparisons, Windows/Linux platform and DPI verification remain outstanding. Do not mark DEV-025, DEV-013, DEV-031, DEV-032 or DEV-041 Done based on this increment.
