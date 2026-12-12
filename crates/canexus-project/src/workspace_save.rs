@@ -1306,32 +1306,16 @@ mod project_save_tests {
         let first_path = first.join("canexus.toml");
         let second_path = second.join("canexus.toml");
         fs::write(&first_path, ROOT).unwrap();
-        git(&first, &["init", "-q"]);
+        git(&first, &["init", "-q", "-b", "fixture"]);
+        git(&first, &["config", "core.autocrlf", "false"]);
+        git(&first, &["config", "user.name", "CANexus Test"]);
+        git(&first, &["config", "user.email", "fixture@example.invalid"]);
+        git(&first, &["config", "commit.gpgsign", "false"]);
         git(&first, &["add", "canexus.toml"]);
+        git(&first, &["commit", "--no-verify", "-qm", "fixture"]);
         git(
             &first,
-            &[
-                "-c",
-                "user.name=CANexus Test",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--no-verify",
-                "-qm",
-                "fixture",
-            ],
-        );
-        git(
-            &first,
-            &[
-                "worktree",
-                "add",
-                "-qb",
-                "other",
-                second.to_str().unwrap(),
-            ],
+            &["worktree", "add", "-qb", "other", second.to_str().unwrap()],
         );
         let mut a = WorkspaceEdit::open(&first_path).unwrap();
         let mut b = WorkspaceEdit::open(&second_path).unwrap();
@@ -1360,12 +1344,12 @@ mod project_save_tests {
             (&second, &second_path, &draft_b),
         ] {
             git(root, &["add", "canexus.toml", "canexus/pages/analysis.toml"]);
+            git(root, &["commit", "--no-verify", "-qm", "save"]);
             let mut reopened = WorkspaceEdit::open(path).unwrap();
             assert!(!reopened.dirty_state(draft).unwrap().is_dirty());
-            let before = git(root, &["status", "--porcelain"]);
+            assert!(git(root, &["status", "--porcelain"]).is_empty());
             assert!(reopened.save_project(draft).unwrap().files.is_empty());
-            assert_eq!(git(root, &["status", "--porcelain"]), before);
+            assert!(git(root, &["status", "--porcelain"]).is_empty());
         }
     }
-
 }
