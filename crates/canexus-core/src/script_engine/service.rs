@@ -74,8 +74,8 @@ pub enum ScriptServiceError {
     Activation(GroupActivationError),
 }
 
-// The desktop currently creates a separate AppService for each capture.
-// Keep the exact host-selected measurement identity, without retaining its owner.
+// Track the exact live manual measurement identity, including the desktop's
+// separate capture AppService, without retaining its owner.
 struct ManualMeasurement {
     project: ProjectHandle,
     session: SessionHandle,
@@ -161,10 +161,11 @@ impl ScriptService {
         }
         let session = access.session.ok_or(ScriptServiceError::InvalidScope)?;
         if session.project() != access.project
-            || self
-                .manual_measurement
-                .as_ref()
-                .is_some_and(|bound| !bound.matches(access) && !self.manual_live.is_empty())
+            || (!self.manual_live.is_empty()
+                && self
+                    .manual_measurement
+                    .as_ref()
+                    .is_none_or(|bound| !bound.matches(access)))
         {
             return Err(ScriptServiceError::InvalidScope);
         }
@@ -185,9 +186,26 @@ impl ScriptService {
         Ok(())
     }
 
-    fn validate_manual(&self, id: u64, access: &ScriptAccess) -> Result<bool, ScriptServiceError> {
-        if self.stopped {
+    fn validate_manual(
+        &self,
+        id: u64,
+        access: &ScriptAccess,
+    ) -> Result<Option<ManualMeasurement>, ScriptServiceError> {
+        if self.stopped
+            || (access.session.is_some() && self.active.is_none() && !self.entries.is_empty())
+        {
             return Err(ScriptServiceError::InvalidState);
+        }
+        // A live manual worker reserves its exact scope until its slot is
+        // reclaimed, including after cancellation or measurement stop.
+        if access.session.is_some()
+            && !self.manual_live.is_empty()
+            && self
+                .manual_measurement
+                .as_ref()
+                .is_none_or(|bound| !bound.matches(access))
+        {
+            return Err(ScriptServiceError::InvalidScope);
         }
         let primary = access.project == self.project
             && Arc::ptr_eq(&access.service, &self.application)
@@ -212,7 +230,19 @@ impl ScriptService {
         if self.entries.len() + self.manual.len() >= MAX_SCRIPT_SESSIONS {
             return Err(ScriptServiceError::Capacity);
         }
-        Ok(attached)
+        Ok(access.session.map(|session| ManualMeasurement {
+            project: access.project,
+            session,
+            application: Arc::downgrade(&access.service),
+        }))
+    }
+
+    fn retain_manual(&mut self, id: u64, measurement: Option<ManualMeasurement>) {
+        self.manual.insert(id);
+        if let Some(measurement) = measurement {
+            self.manual_live.insert(id);
+            self.manual_measurement = Some(measurement);
+        }
     }
 
     /// Launch an explicitly approved manual SDK script using the same project
@@ -226,15 +256,12 @@ impl ScriptService {
         approval: LaunchApproval,
         access: ScriptAccess,
     ) -> Result<u32, ScriptServiceError> {
-        let attached = self.validate_manual(id, &access)?;
+        let measurement = self.validate_manual(id, &access)?;
         let pid = self
             .engine
             .start_sdk(id, project, script, interpreter, approval, access)
             .map_err(ScriptServiceError::Worker)?;
-        self.manual.insert(id);
-        if attached {
-            self.manual_live.insert(id);
-        }
+        self.retain_manual(id, measurement);
         Ok(pid)
     }
 
@@ -248,15 +275,12 @@ impl ScriptService {
         approval: LaunchApproval,
         launch: TestLaunch,
     ) -> Result<u32, ScriptServiceError> {
-        let attached = self.validate_manual(id, &launch.access)?;
+        let measurement = self.validate_manual(id, &launch.access)?;
         let pid = self
             .engine
             .start_tests(id, project, script, interpreter, approval, launch)
             .map_err(ScriptServiceError::Worker)?;
-        self.manual.insert(id);
-        if attached {
-            self.manual_live.insert(id);
-        }
+        self.retain_manual(id, measurement);
         Ok(pid)
     }
 
@@ -278,8 +302,7 @@ impl ScriptService {
         }
         self.engine.remove(id).map_err(ScriptServiceError::Worker)?;
         self.manual.remove(&id);
-        self.manual_live.remove(&id);
-        if self.manual_live.is_empty() {
+        if self.manual_live.remove(&id) && self.manual_live.is_empty() {
             self.manual_measurement = None;
         }
         Ok(())
