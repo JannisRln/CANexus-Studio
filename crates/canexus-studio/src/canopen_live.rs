@@ -601,7 +601,11 @@ fn show_contents(
         components::status(
             ui,
             StatusKind::Neutral,
-            if running { "Capture active" } else { "Capture stopped — historical observations" },
+            if running {
+                "Capture active"
+            } else {
+                "Capture stopped — historical observations"
+            },
         );
         components::numeric_field(
             ui,
@@ -613,11 +617,14 @@ fn show_contents(
         components::status(
             ui,
             StatusKind::Warning,
-            &format!("Capture loss: {}; all node presence is uncertain.", snapshot.capture_loss),
+            &format!(
+                "Capture loss: {}; all node presence is uncertain.",
+                snapshot.capture_loss
+            ),
         );
     }
+    ui.label("Passive monitoring — no automatic CANopen transmission.");
     components::tree_branch(ui, "monitor-evidence", "Observation limits", |ui| {
-        ui.label("Passive monitoring — no automatic CANopen transmission.");
         ui.label("Predefined Classic CAN connection set; configure a heartbeat-based CANopen bus. IDs alone do not prove device identity or PDO mapping.");
         ui.label("SDO correlation describes matching observed frames only, never authorization, readback or persistence. Default expedited/segmented transfers, 256-byte bound; disabled after capture uncertainty.");
         ui.label("PDO counts: T = TPDO, R = RPDO, numbered 1–4. RX and local TX are separate; PDO activity does not establish heartbeat presence.");
@@ -628,18 +635,27 @@ fn show_contents(
     let timeout = Duration::from_millis(u64::from(*timeout_ms));
     let filter_id = ui.make_persistent_id("canopen-monitor-filters");
     let mut filter = ui.ctx().data_mut(|data| {
-        data.get_temp::<MonitorFilter>(filter_id).unwrap_or_default()
+        data.get_temp::<MonitorFilter>(filter_id)
+            .unwrap_or_default()
     });
     filter.show(ui);
-    ui.ctx().data_mut(|data| data.insert_temp(filter_id, filter));
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(filter_id, filter));
     if snapshot.channels.is_empty() {
-        components::empty_state(ui, "Start a Vector hardware capture to monitor its selected logical channels.");
+        components::empty_state(
+            ui,
+            "Start a Vector hardware capture to monitor its selected logical channels.",
+        );
         return;
     }
     let matching = matching_nodes(snapshot, filter, timeout);
-    components::tree_branch(ui, "canopen-channel-details", "Channel health / selection", |ui| {
-        for channel in snapshot.channels.iter() {
-            ui.push_id(channel.channel.get(), |ui| {
+    components::tree_branch(
+        ui,
+        "canopen-channel-details",
+        "Channel health / selection",
+        |ui| {
+            for channel in snapshot.channels.iter() {
+                ui.push_id(channel.channel.get(), |ui| {
                 let label = format!("CAN {} — {}", channel.channel.get() + 1, channel.label);
                 if let Some(selection) = selection.as_deref_mut() {
                     if components::toggle_button(ui, selection.channel == Some(channel.channel) && selection.node.is_none(), &label, true).clicked() {
@@ -655,15 +671,31 @@ fn show_contents(
                     components::status(ui, StatusKind::Warning, "Channel uncertain — observations may be incomplete.");
                 }
             });
-        }
-    });
+            }
+        },
+    );
     if snapshot.channels.iter().any(|channel| channel.faulted) {
-        components::status(ui, StatusKind::Error, "Bus-off or capture fault observed. See channel health.");
+        components::status(
+            ui,
+            StatusKind::Error,
+            "Bus-off or capture fault observed. See channel health.",
+        );
     } else if snapshot.channels.iter().any(|channel| channel.uncertain()) {
-        components::status(ui, StatusKind::Warning, "Channel uncertainty observed. See channel health.");
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "Channel uncertainty observed. See channel health.",
+        );
     }
-    let total: usize = snapshot.channels.iter().map(|channel| channel.rows.len()).sum();
-    ui.label(format!("{} / {total} node candidates · grouped by channel", matching.len()));
+    let total: usize = snapshot
+        .channels
+        .iter()
+        .map(|channel| channel.rows.len())
+        .sum();
+    ui.label(format!(
+        "{} / {total} node candidates · grouped by channel",
+        matching.len()
+    ));
     if matching.is_empty() {
         components::empty_state(ui, "No matching observed node candidates.");
         return;
@@ -764,7 +796,9 @@ fn matching_nodes(
     for channel in snapshot.channels.iter() {
         let start = matching.len();
         matching.extend(channel.rows.iter().filter_map(|row| {
-            filter.matches(row.node, presence(snapshot, channel, row, timeout)).then_some((channel, row))
+            filter
+                .matches(row.node, presence(snapshot, channel, row, timeout))
+                .then_some((channel, row))
         }));
         if filter.descending {
             matching[start..].reverse();
