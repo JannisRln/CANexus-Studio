@@ -7,7 +7,11 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 
-use canexus_studio::design_system::{self, Density};
+use canexus_studio::design_system::{
+    self,
+    components::{self as ds, ButtonKind, StatusKind},
+    Density,
+};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -162,13 +166,231 @@ impl Preferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Category {
+    #[default]
+    Appearance,
+    Toolbars,
+    Plugins,
+}
+
+impl Category {
+    const ALL: [Self; 3] = [Self::Appearance, Self::Toolbars, Self::Plugins];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance & density",
+            Self::Toolbars => "Toolbars",
+            Self::Plugins => "Plugin Manager",
+        }
+    }
+
+    fn matches(self, query: &str) -> bool {
+        let terms = match self {
+            Self::Appearance => "appearance density theme light dark system compact comfortable",
+            Self::Toolbars => "toolbar groups visibility order project measurement recording",
+            Self::Plugins => "plugin manager extensions local packages trust",
+        };
+        terms.contains(query) || self.label().to_ascii_lowercase().contains(query)
+    }
+}
+
+/// A draft never mutates appearance, toolbar order or persistence until Apply.
+struct SettingsDraft {
+    baseline: Preferences,
+    value: Preferences,
+    category: Category,
+    query: String,
+}
+
+impl SettingsDraft {
+    fn new(value: Preferences) -> Self {
+        Self {
+            baseline: value,
+            value,
+            category: Category::default(),
+            query: String::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.value = Preferences::default();
+    }
+
+    fn dirty(&self) -> bool {
+        self.baseline != self.value
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SettingsAction {
+    None,
+    Apply,
+    Cancel,
+    OpenPlugins,
+    Reload,
+}
+
+fn render_settings(
+    ui: &mut egui::Ui,
+    draft: &mut SettingsDraft,
+    current: Preferences,
+    error: Option<&str>,
+    saving: bool,
+    plugins_available: bool,
+) -> SettingsAction {
+    ui.set_max_width(620.0);
+    ui.label("Changes are local to this user. Project files are not modified.");
+    ds::search_field(
+        ui,
+        "application-settings-search",
+        "Find settings",
+        &mut draft.query,
+        "Theme, density, toolbar, plugins",
+    );
+    let query = draft.query.trim().to_ascii_lowercase();
+    let categories: Vec<_> = Category::ALL
+        .into_iter()
+        .filter(|category| category.matches(&query))
+        .collect();
+    if let Some(first) = categories.first() {
+        if !categories.contains(&draft.category) {
+            draft.category = *first;
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        for category in &categories {
+            if ds::page_tab(ui, draft.category == *category, category.label()).clicked() {
+                draft.category = *category;
+            }
+        }
+    });
+    ui.separator();
+    let mut action = SettingsAction::None;
+    if categories.is_empty() {
+        ds::empty_state(ui, "No supported settings match the search.");
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("application-settings-content")
+            .max_height(360.0)
+            .show(ui, |ui| match draft.category {
+                Category::Appearance => {
+                    ui.heading("Appearance & density");
+                    ui.label("Color theme");
+                    ui.horizontal_wrapped(|ui| {
+                        for (choice, label) in [
+                            (ThemeChoice::System, "System"),
+                            (ThemeChoice::Light, "Light"),
+                            (ThemeChoice::Dark, "Dark"),
+                        ] {
+                            ds::radio(ui, &mut draft.value.theme, choice, label);
+                        }
+                    });
+                    ui.label("Interface density");
+                    ui.horizontal_wrapped(|ui| {
+                        ds::radio(ui, &mut draft.value.comfortable, false, "Compact");
+                        ds::radio(ui, &mut draft.value.comfortable, true, "Comfortable");
+                    });
+                }
+                Category::Toolbars => {
+                    ui.heading("Toolbar groups");
+                    ui.label("Hidden groups remain available in the overflow menu.");
+                    let mut move_group = None;
+                    for (index, item) in draft.value.groups.iter_mut().enumerate() {
+                        ui.push_id(item.group.index(), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ds::checkbox(ui, &mut item.visible, item.group.label());
+                                if ds::button(ui, ButtonKind::Quiet, "Earlier", index > 0).clicked() {
+                                    move_group = Some((index, index - 1));
+                                }
+                                if ds::button(ui, ButtonKind::Quiet, "Later", index < 2).clicked() {
+                                    move_group = Some((index, index + 1));
+                                }
+                            });
+                        });
+                    }
+                    if let Some((from, to)) = move_group {
+                        draft.value.groups.swap(from, to);
+                    }
+                }
+                Category::Plugins => {
+                    ui.heading("Plugin Manager");
+                    ui.label("Use the existing manager for local packages, trust status and native providers.");
+                    if ds::button(
+                        ui,
+                        ButtonKind::Secondary,
+                        "Open Plugin Manager",
+                        plugins_available && !draft.dirty(),
+                    )
+                    .clicked()
+                    {
+                        action = SettingsAction::OpenPlugins;
+                    }
+                    if !plugins_available {
+                        ds::empty_state(ui, "Open a project before managing its plugin requirements.");
+                    } else if draft.dirty() {
+                        ui.small("Apply or cancel preference changes before opening the manager.");
+                    }
+                }
+            });
+    }
+    let conflict = draft.baseline != current;
+    if conflict {
+        ds::status(
+            ui,
+            StatusKind::Warning,
+            "Preferences changed outside this dialog. Reload before applying.",
+        );
+        if ds::button(
+            ui,
+            ButtonKind::Secondary,
+            "Reload current preferences",
+            true,
+        )
+        .clicked()
+        {
+            action = SettingsAction::Reload;
+        }
+    }
+    if let Some(error) = error {
+        ds::status(ui, StatusKind::Error, error);
+    } else if saving {
+        ds::status(ui, StatusKind::Info, "Saving local preferences");
+    }
+    let valid = draft.value.validate().is_ok();
+    if !valid {
+        ds::status(ui, StatusKind::Error, "Invalid toolbar group configuration");
+    }
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        if ds::button(ui, ButtonKind::Quiet, "Reset defaults", true).clicked() {
+            draft.reset();
+        }
+        if ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
+            action = SettingsAction::Cancel;
+        }
+        if ds::button(
+            ui,
+            ButtonKind::Primary,
+            "Apply",
+            valid && !conflict && (draft.dirty() || (error.is_some() && !saving)),
+        )
+        .clicked()
+        {
+            action = SettingsAction::Apply;
+        }
+    });
+    action
+}
+
 /// At most one background write; changes made meanwhile are coalesced.
 pub(crate) struct ShellPreferences {
     pub(crate) value: Preferences,
-    attempted: Preferences,
+    attempted: Option<Preferences>,
     path: Option<PathBuf>,
     pending: Option<Receiver<Result<(), String>>>,
     error: Option<String>,
+    settings: Option<SettingsDraft>,
 }
 
 impl ShellPreferences {
@@ -180,11 +402,81 @@ impl ShellPreferences {
         };
         Self {
             value,
-            attempted: value,
+            attempted: Some(value),
             path,
             pending: None,
             error,
+            settings: None,
         }
+    }
+
+    pub(crate) fn open_settings(&mut self) {
+        if self.settings.is_none() {
+            self.settings = Some(SettingsDraft::new(self.value));
+        }
+    }
+
+    pub(crate) fn settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Apply only a valid draft based on the current committed preferences.
+    fn apply_settings(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.settings.as_mut() else {
+            return;
+        };
+        if draft.baseline != self.value || draft.value.validate().is_err() {
+            return;
+        }
+        let density_changed = self.value.comfortable != draft.value.comfortable;
+        self.value = draft.value;
+        draft.baseline = self.value;
+        if self.error.is_some() {
+            self.attempted = None;
+        }
+        self.apply_appearance(ctx);
+        if density_changed && !self.value.comfortable {
+            design_system::configure_density(ctx, Density::Compact);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Render once per root frame. Return an explicit request for the existing
+    /// Plugin Manager command; no plugin operation is performed here.
+    pub(crate) fn settings_window(&mut self, ctx: &egui::Context, plugins_available: bool) -> bool {
+        let Some(draft) = self.settings.as_mut() else {
+            return false;
+        };
+        let response = ds::dialog(
+            ctx,
+            egui::Id::unique("application-settings"),
+            "Application Settings",
+            |ui| {
+                design_system::native_scope(ui, |ui| {
+                    render_settings(
+                        ui,
+                        draft,
+                        self.value,
+                        self.error.as_deref(),
+                        self.pending.is_some(),
+                        plugins_available,
+                    )
+                })
+                .inner
+            },
+        );
+        match response.inner {
+            SettingsAction::Apply => self.apply_settings(ctx),
+            SettingsAction::Reload => self.settings = Some(SettingsDraft::new(self.value)),
+            SettingsAction::OpenPlugins => {
+                self.settings = None;
+                return true;
+            }
+            SettingsAction::Cancel => self.settings = None,
+            SettingsAction::None if response.should_close() => self.settings = None,
+            SettingsAction::None => {}
+        }
+        false
     }
 
     pub(crate) fn apply_appearance(&self, ctx: &egui::Context) {
@@ -225,10 +517,10 @@ impl ShellPreferences {
             }
             self.pending = None;
         }
-        if self.value == self.attempted {
+        if Some(self.value) == self.attempted {
             return;
         }
-        self.attempted = self.value;
+        self.attempted = Some(self.value);
         let Some(path) = self.path.clone() else {
             self.error = Some("No user-local shell preference directory".into());
             return;
@@ -283,6 +575,48 @@ mod tests {
         assert_eq!(Preferences::load(&path).unwrap(), Some(preferences));
         preferences.groups[1] = preferences.groups[0];
         assert!(preferences.save(&path).is_err());
+    }
+
+    #[test]
+    fn settings_draft_cancel_reset_and_apply_are_transactional() {
+        let ctx = egui::Context::default();
+        design_system::configure_theme(&ctx);
+        let mut preferences = ShellPreferences::new(None);
+        let baseline = preferences.value;
+        preferences.open_settings();
+        let draft = preferences.settings.as_mut().unwrap();
+        draft.value.theme = ThemeChoice::Dark;
+        draft.value.comfortable = true;
+        draft.value.groups[0].visible = false;
+        assert!(draft.dirty());
+        assert_eq!(preferences.value, baseline);
+        preferences.settings = None;
+        assert_eq!(preferences.value, baseline);
+
+        preferences.open_settings();
+        let draft = preferences.settings.as_mut().unwrap();
+        draft.value.theme = ThemeChoice::Dark;
+        draft.value.comfortable = true;
+        preferences.apply_settings(&ctx);
+        assert_eq!(preferences.value.theme, ThemeChoice::Dark);
+        assert_eq!(design_system::current_density(&ctx), Density::Comfortable);
+        preferences.settings.as_mut().unwrap().reset();
+        assert_ne!(preferences.value, baseline);
+        preferences.apply_settings(&ctx);
+        assert_eq!(preferences.value, baseline);
+        assert_eq!(design_system::current_density(&ctx), Density::Compact);
+    }
+
+    #[test]
+    fn settings_conflict_does_not_overwrite_committed_values() {
+        let ctx = egui::Context::default();
+        let mut preferences = ShellPreferences::new(None);
+        preferences.open_settings();
+        preferences.value.groups[0].visible = false;
+        let current = preferences.value;
+        preferences.settings.as_mut().unwrap().value.theme = ThemeChoice::Light;
+        preferences.apply_settings(&ctx);
+        assert_eq!(preferences.value, current);
     }
 
     #[test]

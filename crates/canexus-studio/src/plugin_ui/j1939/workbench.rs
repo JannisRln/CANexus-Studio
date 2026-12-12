@@ -2,6 +2,7 @@
 
 use super::{List, Row, View};
 use canexus_core::protocol_plugin::j1939::{Claim, Dtc, Message};
+use canexus_studio::design_system::components::{self as ds, ButtonKind, StatusKind};
 use eframe::egui;
 use std::collections::BTreeMap;
 
@@ -194,16 +195,16 @@ fn list_count(list: Option<&List>) -> String {
 
 fn search(ui: &mut egui::Ui, query: &mut String, hint: &str) {
     ui.horizontal_wrapped(|ui| {
-        ui.add(
+        ds::text_field(
+            ui,
+            "Filter",
             egui::TextEdit::singleline(query)
                 .hint_text(hint)
                 .char_limit(64)
                 .desired_width(220.0),
+            false,
         );
-        if ui
-            .add_enabled(!query.is_empty(), egui::Button::new("Clear"))
-            .clicked()
-        {
+        if ds::button(ui, ButtonKind::Quiet, "Clear", !query.is_empty()).clicked() {
             query.clear();
         }
     });
@@ -228,7 +229,11 @@ impl Preferences {
             ui.label(format!("{} PGNs observed", view.messages));
         });
         if view.dropped != 0 || view.gaps != 0 || view.malformed != 0 || view.expired != 0 {
-            ui.label("Incomplete or invalid capture evidence — inspect capture quality below.");
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Incomplete or invalid capture evidence — inspect capture quality below.",
+            );
         }
         ui.collapsing("Capture quality & transport", |ui| {
             ui.label(format!("Malformed: {} · Dropped: {} · Fenced: {} · Gaps: {}", view.malformed, view.dropped, view.fenced, view.gaps));
@@ -238,10 +243,16 @@ impl Preferences {
                 ui.label(format!("Last Cannot Claim: {} · event {} · {}", name_text(Some(claim.name)), claim.observation.id.sequence, claim_label(Some(claim))));
             }
         });
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.page, Page::Diagnostics, "ECUs & diagnostics");
-            ui.selectable_value(&mut self.page, Page::Traffic, "PGN traffic");
-            ui.selectable_value(&mut self.page, Page::Timeline, "Diagnostic history");
+        ui.horizontal_wrapped(|ui| {
+            for (page, label) in [
+                (Page::Diagnostics, "ECUs & diagnostics"),
+                (Page::Traffic, "PGN traffic"),
+                (Page::Timeline, "Diagnostic history"),
+            ] {
+                if ds::page_tab(ui, self.page == page, label).clicked() {
+                    self.page = page;
+                }
+            }
         });
         ui.separator();
         match self.page {
@@ -304,30 +315,28 @@ impl Preferences {
             .id_salt("j1939-ecu-list")
             .max_height(280.0)
             .show(ui, |ui| {
-                egui::Grid::new("j1939-ecu-grid-v2")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for label in ["SA", "Claim / evidence", "DM1", "DM2"] {
-                            ui.strong(label);
+                ds::table(ui, "j1939-ecu-grid-v2", true, |ui| {
+                    for label in ["SA", "Claim / evidence", "DM1", "DM2"] {
+                        ds::table_header(ui, label);
+                    }
+                    ui.end_row();
+                    for (&address, row) in rows {
+                        if ui
+                            .selectable_label(
+                                self.selected == Some(address),
+                                format!("{address} / {address:02X}"),
+                            )
+                            .on_hover_text(name_text(row.claim.map(|claim| claim.name)))
+                            .clicked()
+                        {
+                            self.selected = Some(address);
                         }
+                        ui.label(claim_label(row.claim));
+                        ui.label(list_count(row.active.as_ref()));
+                        ui.label(list_count(row.previous.as_ref()));
                         ui.end_row();
-                        for (&address, row) in rows {
-                            if ui
-                                .selectable_label(
-                                    self.selected == Some(address),
-                                    format!("{address} / {address:02X}"),
-                                )
-                                .on_hover_text(name_text(row.claim.map(|claim| claim.name)))
-                                .clicked()
-                            {
-                                self.selected = Some(address);
-                            }
-                            ui.label(claim_label(row.claim));
-                            ui.label(list_count(row.active.as_ref()));
-                            ui.label(list_count(row.previous.as_ref()));
-                            ui.end_row();
-                        }
-                    });
+                    }
+                });
             });
         ui.small("— not observed · ? uncertain list");
         if self.selected.is_some_and(|address| {
@@ -351,7 +360,7 @@ impl Preferences {
         ui.horizontal_wrapped(|ui| {
             ui.monospace(name_text(row.claim.map(|claim| claim.name)));
             if let Some(claim) = row.claim {
-                if ui.button("Copy NAME").clicked() {
+                if ds::button(ui, ButtonKind::Secondary, "Copy NAME", true).clicked() {
                     ui.ctx().copy_text(name_text(Some(claim.name)));
                 }
             }
@@ -385,11 +394,11 @@ impl Preferences {
             ui.label("No diagnostic list observed. This does not mean there are no faults.");
             return;
         };
-        ui.label(if list.uncertain {
-            "Uncertain evidence"
+        if list.uncertain {
+            ds::status(ui, StatusKind::Warning, "Uncertain evidence");
         } else {
-            "Last observed list"
-        });
+            ds::status(ui, StatusKind::Neutral, "Last observed list");
+        }
         ui.small(format!(
             "Event {} · associated NAME {}",
             list.sequence,
@@ -400,26 +409,24 @@ impl Preferences {
                 "Status 0x{:02X} · flash 0x{:02X}; observed values, not live indicators",
                 list.lamps, list.flash
             ));
-            egui::Grid::new("j1939-lamp-states")
-                .striped(true)
-                .show(ui, |ui| {
-                    for label in ["Lamp", "Status", "Flash code"] {
-                        ui.strong(label);
-                    }
+            ds::table(ui, "j1939-lamp-states", true, |ui| {
+                for label in ["Lamp", "Status", "Flash code"] {
+                    ds::table_header(ui, label);
+                }
+                ui.end_row();
+                for (label, shift) in [
+                    ("Malfunction (MIL)", 6),
+                    ("Red stop (RSL)", 4),
+                    ("Amber warning (AWL)", 2),
+                    ("Protect (PL)", 0),
+                ] {
+                    let (status, flashing) = lamp_fields(list.lamps, list.flash, shift);
+                    ui.label(label);
+                    ui.strong(status);
+                    ui.label(flashing);
                     ui.end_row();
-                    for (label, shift) in [
-                        ("Malfunction (MIL)", 6),
-                        ("Red stop (RSL)", 4),
-                        ("Amber warning (AWL)", 2),
-                        ("Protect (PL)", 0),
-                    ] {
-                        let (status, flashing) = lamp_fields(list.lamps, list.flash, shift);
-                        ui.label(label);
-                        ui.strong(status);
-                        ui.label(flashing);
-                        ui.end_row();
-                    }
-                });
+                }
+            });
         });
         if list.dtcs.is_empty() {
             ui.label("Observed list contains no DTCs.");
@@ -434,9 +441,13 @@ impl Preferences {
             .collect();
         ui.horizontal_wrapped(|ui| {
             ui.small(format!("{} of {} DTCs", dtcs.len(), list.dtcs.len()));
-            if ui
-                .add_enabled(!dtcs.is_empty(), egui::Button::new("Copy filtered DTCs"))
-                .clicked()
+            if ds::button(
+                ui,
+                ButtonKind::Secondary,
+                "Copy filtered DTCs",
+                !dtcs.is_empty(),
+            )
+            .clicked()
             {
                 let mut text = String::from("SPN\tFMI\tOccurrence\n");
                 for dtc in &dtcs {
@@ -457,14 +468,15 @@ impl Preferences {
             ui.add_sized([60.0, 20.0], egui::Label::new("FMI"));
             ui.label("Occurrence");
         });
+        let row_height = ds::table_row_content_height(ui);
         egui::ScrollArea::vertical()
             .id_salt("j1939-dtc-rows")
             .max_height(300.0)
-            .show_rows(ui, 20.0, dtcs.len(), |ui, range| {
+            .show_rows(ui, row_height, dtcs.len(), |ui, range| {
                 for dtc in &dtcs[range] {
                     ui.horizontal(|ui| {
-                        ui.add_sized([90.0, 20.0], egui::Label::new(dtc.spn.to_string()));
-                        ui.add_sized([60.0, 20.0], egui::Label::new(dtc.fmi.to_string()));
+                        ui.add_sized([90.0, row_height], egui::Label::new(dtc.spn.to_string()));
+                        ui.add_sized([60.0, row_height], egui::Label::new(dtc.fmi.to_string()));
                         ui.label(
                             dtc.occurrence_count
                                 .map_or_else(|| "N/A".into(), |count| count.to_string()),
@@ -482,7 +494,7 @@ impl Preferences {
             &mut self.traffic_query,
             "PGN, source or destination (decimal / 0x)",
         );
-        ui.checkbox(&mut self.traffic_latest, "Most recently observed first");
+        ds::checkbox(ui, &mut self.traffic_latest, "Most recently observed first");
         let query = self.traffic_query.trim().to_ascii_lowercase();
         let mut rows: Vec<_> = view
             .traffic
@@ -511,7 +523,11 @@ impl Preferences {
             });
         }
         if view.dropped != 0 || view.gaps != 0 {
-            ui.label("Counts and latest payloads may be incomplete after capture loss.");
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Counts and latest payloads may be incomplete after capture loss.",
+            );
         }
         const WIDTHS: [f32; 7] = [95.0, 44.0, 44.0, 120.0, 55.0, 120.0, 380.0];
         egui::ScrollArea::horizontal()
@@ -534,10 +550,11 @@ impl Preferences {
                     }
                 });
                 ui.separator();
+                let row_height = ds::table_row_content_height(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("j1939-traffic-rows")
                     .max_height(380.0)
-                    .show_rows(ui, 20.0, rows.len(), |ui, range| {
+                    .show_rows(ui, row_height, rows.len(), |ui, range| {
                         for (key, entry) in &rows[range] {
                             let mut prefix = entry.preview[..entry.length.min(PREVIEW_BYTES)]
                                 .iter()
@@ -560,7 +577,7 @@ impl Preferences {
                                 ];
                                 for (width, value) in WIDTHS.into_iter().zip(cells) {
                                     ui.add_sized(
-                                        [width, 20.0],
+                                        [width, row_height],
                                         egui::Label::new(egui::RichText::new(value).monospace()),
                                     )
                                     .on_hover_text(format!(
@@ -586,35 +603,33 @@ fn identity(ui: &mut egui::Ui, claim: Option<Claim>) {
         claim.observation.id.sequence,
         claim_label(Some(claim))
     ));
-    egui::Grid::new("j1939-name-fields")
-        .striped(true)
-        .show(ui, |ui| {
-            for (label, value) in [
-                ("Manufacturer code", name.manufacturer_code().to_string()),
-                ("Identity number", name.identity_number().to_string()),
-                ("Function", name.function().to_string()),
-                ("Function instance", name.function_instance().to_string()),
-                ("ECU instance", name.ecu_instance().to_string()),
-                ("Vehicle system", name.vehicle_system().to_string()),
-                (
-                    "Vehicle system instance",
-                    name.vehicle_system_instance().to_string(),
-                ),
-                ("Industry group", name.industry_group().to_string()),
-                (
-                    "Arbitrary address capable",
-                    if name.arbitrary_address_capable() {
-                        "Yes".into()
-                    } else {
-                        "No".into()
-                    },
-                ),
-            ] {
-                ui.label(label);
-                ui.monospace(value);
-                ui.end_row();
-            }
-        });
+    ds::property_grid(ui, "j1939-name-fields", |ui| {
+        for (label, value) in [
+            ("Manufacturer code", name.manufacturer_code().to_string()),
+            ("Identity number", name.identity_number().to_string()),
+            ("Function", name.function().to_string()),
+            ("Function instance", name.function_instance().to_string()),
+            ("ECU instance", name.ecu_instance().to_string()),
+            ("Vehicle system", name.vehicle_system().to_string()),
+            (
+                "Vehicle system instance",
+                name.vehicle_system_instance().to_string(),
+            ),
+            ("Industry group", name.industry_group().to_string()),
+            (
+                "Arbitrary address capable",
+                if name.arbitrary_address_capable() {
+                    "Yes".into()
+                } else {
+                    "No".into()
+                },
+            ),
+        ] {
+            ui.label(label);
+            ui.monospace(value);
+            ui.end_row();
+        }
+    });
     ui.small("Numeric NAME fields only; no licensed manufacturer or SPN dictionary is included.");
 }
 
@@ -631,6 +646,57 @@ mod tests {
         SourceId,
     };
     use std::time::Duration;
+
+    #[test]
+    fn passive_workbench_renders_all_pages_with_observed_and_missing_data() {
+        use canexus_studio::design_system::{self, Density};
+
+        let ctx = egui::Context::default();
+        design_system::configure_theme(&ctx);
+        let mut preferences = Preferences::default();
+        let mut view = View::default();
+        view.rows.insert(
+            1,
+            Row {
+                active: Some(List {
+                    sequence: 1,
+                    name: None,
+                    uncertain: true,
+                    lamps: 0,
+                    flash: 0,
+                    dtcs: std::sync::Arc::from([Dtc {
+                        spn: 1234,
+                        fmi: 5,
+                        occurrence_count: None,
+                    }]),
+                }),
+                ..Row::default()
+            },
+        );
+        view.dropped = 1;
+        for theme in [
+            egui::ThemePreference::System,
+            egui::ThemePreference::Light,
+            egui::ThemePreference::Dark,
+        ] {
+            ctx.set_theme(theme);
+            for density in [Density::Compact, Density::Comfortable] {
+                design_system::configure_density(&ctx, density);
+                for scale in [1.0, 1.5, 2.0] {
+                    ctx.set_pixels_per_point(scale);
+                    for page in [Page::Diagnostics, Page::Traffic, Page::Timeline] {
+                        preferences.page = page;
+                        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                            preferences.render(ui, &view, false);
+                        });
+                        output.textures_delta.clear();
+                    }
+                }
+            }
+        }
+        assert_eq!(view.dropped, 1);
+        assert_eq!(view.rows[&1].active.as_ref().unwrap().dtcs[0].spn, 1234);
+    }
 
     #[test]
     fn filters_distinguish_missing_empty_active_and_uncertain_lists() {
