@@ -55,7 +55,7 @@ use canexus_core::{
 
 use crate::offline_source::{
     io_error, open_file, Counting, ImportWall, ImportedSource, OpenError, OpenedRecording, Phase,
-    Progress, RecordingSource,
+    Progress, RecordingSource, SourceChannels, SourceMetadata,
 };
 use crate::trace_format::{WallSource, MIN_PLAUSIBLE_UNIX_NS};
 
@@ -528,6 +528,15 @@ pub(crate) fn open_import_in(
         source,
         frames: opened.frames.min(written),
         label: format!("{label} (imported {})", format.name()),
+        metadata: SourceMetadata {
+            path: path.to_path_buf(),
+            format: format.name(),
+            data_bytes: len,
+            data_files: 1,
+            index_points: opened.metadata.index_points,
+            ordered: opened.metadata.ordered,
+            channels: Some(SourceChannels::observed(&interfaces)),
+        },
         warnings,
     })
 }

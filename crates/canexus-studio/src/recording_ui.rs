@@ -749,7 +749,7 @@ impl RecordingUi {
             }
             ui.label(position_text(&status, self.seek_drag));
             ui.label(format!(
-                "{} of {} frames emitted",
+                "{} emitted / {} indexed frames",
                 status.emitted, status.total_frames
             ));
             if components::button(ui, ButtonKind::Quiet, "Close", true).clicked() {
@@ -848,6 +848,54 @@ impl RecordingUi {
         } else if let Some(relative) = seek {
             session.seek(relative);
             seeked = true;
+        }
+        ui.collapsing("Offline source details", |ui| {
+            let metadata = session.metadata();
+            ui.label(format!("Source: {}", metadata.path.display()));
+            ui.label(format!(
+                "{} | {} data file(s) | {:.1} MiB",
+                metadata.format,
+                metadata.data_files,
+                metadata.data_bytes as f64 / 1_048_576.0,
+            ));
+            ui.label(format!(
+                "{} sparse index points | {}",
+                metadata.index_points,
+                if metadata.ordered {
+                    "Ordered timeline"
+                } else {
+                    "Unordered timeline"
+                },
+            ));
+            if let Some(channels) = &metadata.channels {
+                let scope = if channels.observed {
+                    "Observed"
+                } else {
+                    "Indexed declarations"
+                };
+                let limit = if channels.capped { " or more" } else { "" };
+                ui.label(format!(
+                    "{scope}: {}{limit} source/channel pairs",
+                    channels.count
+                ));
+                for (source, channel) in &channels.preview {
+                    ui.label(format!(
+                        "Source {} / channel {}",
+                        source.get(),
+                        channel.get()
+                    ));
+                }
+                if channels.count > channels.preview.len() || channels.capped {
+                    ui.label("Channel preview is limited to eight pairs.");
+                }
+            } else {
+                ui.label("Channel inventory unavailable.");
+            }
+        });
+        if status.state == ReplayState::Failed {
+            if let Some(error) = session.failure() {
+                components::status(ui, StatusKind::Error, &error);
+            }
         }
         for warning in session.warnings() {
             components::status(

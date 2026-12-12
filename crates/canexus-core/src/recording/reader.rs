@@ -255,6 +255,14 @@ pub struct TableSnapshot {
     interfaces: Arc<[InterfaceInfo]>,
 }
 
+impl TableSnapshot {
+    /// Interfaces declared in this indexed PCAPNG table, not a traffic inventory.
+    #[must_use]
+    pub fn interfaces(&self) -> &[InterfaceInfo] {
+        &self.interfaces
+    }
+}
+
 /// A bounded streaming PCAPNG reader.
 pub struct PcapNgReader<R> {
     inner: R,
