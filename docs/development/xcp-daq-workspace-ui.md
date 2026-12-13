@@ -70,3 +70,22 @@ and large-ELF response-time qualification remain separate gates.
   Enter or choose Inspect ELF to start at the first page. Editing the filter
   keeps previous results visible and pauses pagination. Show all clears the
   filter and reloads the first page without clearing the DAQ draft.
+
+## Virtual ECU exercise
+
+The offline draft check points to the first missing input or packing problem.
+A complete draft does not establish a physical connection. Open **Virtual ECU**
+from the check or the widget tabs. No project, ELF or CAN route is required.
+
+1. Choose **Connect virtual ECU**. Confirm that the virtual connection is
+   identified in the toolbar and the virtual MAX_CTO and MAX_DTO are 8 B.
+2. Choose **Read sample**. The built-in read-only example returns 1500 rpm
+   through a single XCP SHORT_UPLOAD. It is a fixed fixture, independent of
+   selected project variables and live DAQ.
+3. Expand **Test connection loss** and choose **Simulate lost reply**. The
+   GET_STATUS response is dropped. Verify the stale sample disappears.
+4. Choose **Reset simulation**, reconnect and read again. **Disconnect**
+   clears the sample. Duplicating or reloading a widget starts disconnected.
+
+This exercise uses the core VirtualLink entirely in memory. It sends no
+CAN traffic and cannot qualify a hardware connection, mapping or timing.

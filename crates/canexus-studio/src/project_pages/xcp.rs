@@ -1,7 +1,9 @@
 //! XCP workspace: portable DAQ selection drafts and a passive packet inspector.
 //!
-//! The UI never opens an ECU connection, invents a DAQ event, or owns a
-//! transport session. Offline ELF work is bounded and runs off the GUI thread.
+//! Only the in-memory simulator opens a session. The UI never connects to a
+//! physical ECU or invents a DAQ event. Offline ELF work is bounded and runs off the GUI thread.
+
+mod simulation;
 
 use std::{
     cell::RefCell,
@@ -278,6 +280,7 @@ enum Tab {
     #[default]
     Setup,
     Packets,
+    Simulation,
 }
 
 /// Runtime state is not persisted. A clone during workspace capture shares
@@ -285,6 +288,7 @@ enum Tab {
 #[derive(Debug, Default)]
 struct Runtime {
     tab: Tab,
+    simulation: simulation::Demo,
     search: String,
     page: Option<Page>,
     job: Option<Job>,
@@ -529,18 +533,27 @@ impl XcpView {
         let runtime = Rc::clone(&self.runtime);
         let mut state = runtime.borrow_mut();
         components::toolbar_group(ui, |ui| {
-            for (tab, label) in [(Tab::Setup, "DAQ setup"), (Tab::Packets, "Packet monitor")] {
+            for (tab, label) in [
+                (Tab::Setup, "DAQ setup"),
+                (Tab::Packets, "Packet monitor"),
+                (Tab::Simulation, "Virtual ECU"),
+            ] {
                 if components::page_tab(ui, state.tab == tab, label).clicked() {
                     state.tab = tab;
                 }
             }
-            components::status(ui, StatusKind::Info, "Offline draft / passive only");
+            if state.simulation.active() {
+                components::status(ui, StatusKind::Info, state.simulation.label());
+            } else if state.tab != Tab::Simulation {
+                components::status(ui, StatusKind::Info, "Offline draft / passive only");
+            }
         });
         ui.separator();
-        self.route_controls(ui, snapshot);
-        ui.separator();
-
         self.poll(&mut state, project);
+        if state.tab != Tab::Simulation {
+            self.route_controls(ui, snapshot);
+            ui.separator();
+        }
         match state.tab {
             Tab::Setup => {
                 egui::ScrollArea::vertical()
@@ -550,6 +563,11 @@ impl XcpView {
                     .inner
             }
             Tab::Packets => self.packets(ui, snapshot),
+            Tab::Simulation => {
+                egui::ScrollArea::vertical()
+                    .id_salt("xcp-demo")
+                    .show(ui, |ui| state.simulation.show(ui));
+            }
         }
     }
 
@@ -1069,12 +1087,40 @@ impl XcpView {
         }
 
         ui.separator();
-        ui.strong("3  ECU readiness");
+        ui.strong("3  Offline draft check");
         let route = self.route().is_ok_and(|(_, _, source)| source.is_some());
         let logical_channel = self
             .logical_channel
             .as_ref()
             .is_some_and(|name| opened.definition.channels.contains_key(name));
+        let next = if !logical_channel {
+            Some("Select a project logical channel under Device and firmware.")
+        } else if !current {
+            Some("Select an available firmware ELF.")
+        } else if self.selected.is_empty() {
+            Some("Inspect the ELF and add at least one measurement.")
+        } else if widths.is_none() {
+            Some("Validate selection and resolve any errors in the ELF facts column.")
+        } else if let Some(Err(message)) = &plan {
+            Some(*message)
+        } else if self.event.parse::<u16>().is_err() {
+            Some("Enter the ECU event channel as a decimal number from 0 to 65535.")
+        } else if self.list.parse::<u16>().is_err() {
+            Some("Enter the DAQ list as a decimal number from 0 to 65535.")
+        } else if !route {
+            Some("Choose an observed source and enter distinct master and slave IDs.")
+        } else {
+            None
+        };
+        if let Some(step) = next {
+            ui.label(format!("Next step: {step}"));
+        } else {
+            components::status(
+                ui,
+                StatusKind::Success,
+                "Offline inputs complete. ECU compatibility remains unverified.",
+            );
+        }
         ui.label(if logical_channel {
             "Project channel: selected, runtime mapping not verified"
         } else {
@@ -1096,7 +1142,10 @@ impl XcpView {
             StatusKind::Warning,
             "ECU connection / identity / protection / DAQ capabilities: not established.",
         );
-        components::status(ui, StatusKind::Neutral, "DAQ configuration and live samples: unavailable until the capture worker is connected to the XCP host and the ECU layout is validated.");
+        ui.label("Physical ECU connection and live DAQ are unavailable. Try a separate sample session without hardware.");
+        if ui.button("Open virtual ECU").clicked() {
+            state.tab = Tab::Simulation;
+        }
         ui.small("Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
     }
 
@@ -1334,6 +1383,8 @@ mod tests {
                 render(&mut view, &project, &ctx);
                 view.request_id = "600".into();
                 view.response_id = "601".into();
+                view.runtime.borrow_mut().tab = Tab::Simulation;
+                render(&mut view, &project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Packets;
                 render(&mut view, &project, &ctx);
             }

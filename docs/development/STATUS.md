@@ -807,3 +807,7 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 
 ### DEV-025 / DEV-029 XCP route feedback
 Codex owns project_pages/xcp.rs on fix/DEV-025-xcp-route-feedback from a0d5717. Uses the existing passive snapshot and offline draft (REQ-XCP-003/007/008). Route hints and ELF search pagination verified by code review and Linux package regression run (cargo test --locked -p canexus-studio, 929 passed, 7 ignored, including 9 XCP tests). Formatting and diff checks passed. Manual desktop acceptance and hardware validation remain open.
+
+### DEV-025 / DEV-029 XCP virtual session
+Codex continues fix/DEV-025-xcp-route-feedback from 0899de7 in project_pages/xcp.rs and its virtual session submodule. Existing in-memory VirtualLink only. No physical transport or write path.
+Offline draft guidance and virtual connect, sample, timeout recovery and disconnect added. Linux cargo test --locked -p canexus-studio passed (931 passed, 7 ignored, including 11 XCP tests). Formatting and diff checks passed. Manual desktop review, real worker binding and hardware qualification remain open.
