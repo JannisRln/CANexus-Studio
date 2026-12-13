@@ -26,6 +26,7 @@ use crate::sequence_host::{SeqId, SeqLogEntry, SeqStatus, SequenceHost};
 
 pub(crate) mod canopen;
 pub(crate) mod nmt;
+pub(crate) mod xcp;
 
 use canexus_core::{
     can::{CanFrame, CanFrameFlags, CanId},
@@ -359,6 +360,8 @@ pub enum TxCommand {
     CanopenSdo(canopen::SdoRequest),
     /// Explicit physical CANopen NMT command; worker admission required.
     CanopenNmt(nmt::Request),
+    /// Explicit physical Classic CAN link check. Requires worker admission.
+    XcpProbe(xcp::Probe),
     /// Measurement-scoped Interactive Generator command, supplied by its widget.
     #[cfg_attr(not(test), allow(dead_code))] // Public integration surface for the renderer PR.
     Interactive(Box<InteractiveRequest>),
@@ -493,6 +496,7 @@ pub struct TxStatus {
     /// Physical CANopen operation owned by this transmit session.
     pub(crate) canopen: canopen::SdoStatus,
     pub(crate) nmt: nmt::Status,
+    pub(crate) xcp: xcp::Status,
     /// Independent Interactive Generator message state in this measurement.
     pub interactive: Option<InteractiveSnapshot>,
 }
@@ -525,6 +529,7 @@ pub struct TxEngine {
     sequences: SequenceHost,
     canopen: canopen::Controller,
     nmt: nmt::Controller,
+    xcp: xcp::Controller,
     /// Whether the registered channels are physical.
     physical: bool,
     /// The target of this engine, for per-row channel refusals.
@@ -602,6 +607,7 @@ impl TxEngine {
             sequences,
             canopen: canopen::Controller::default(),
             nmt: nmt::Controller::default(),
+            xcp: xcp::Controller::default(),
             physical,
             target: target.clone(),
             forced_disarms: 0,
@@ -831,6 +837,9 @@ impl TxEngine {
         let armed = self.is_armed();
         self.canopen
             .observe(frames, &mut self.scheduler, armed, self.now);
+        if let Err(reason) = self.xcp.observe(frames) {
+            self.cancel_probe(reason);
+        }
         self.sequences
             .on_frames(frames, self.now, &mut self.scheduler);
         self.collect_events();
@@ -840,7 +849,31 @@ impl TxEngine {
     pub fn apply(&mut self, command: TxCommand, now: Duration) {
         self.dirty = true;
         self.now = self.now.max(now);
+        if self.probe_status().busy()
+            && !matches!(
+                command,
+                TxCommand::Arm(false)
+                    | TxCommand::StopAll
+                    | TxCommand::Stop(_)
+                    | TxCommand::SeqStop(_)
+            )
+        {
+            let reason = "Exclusive XCP check in progress";
+            match command {
+                TxCommand::Interactive(request) => self.refuse_interactive(
+                    request.serial,
+                    InteractiveError::HostDenied(reason.into()),
+                ),
+                TxCommand::SeqStart { id, .. } => self.refuse_sequence(id, reason),
+                TxCommand::Start { row, .. } => self.refuse_row(row, reason),
+                _ => self.note(reason),
+            }
+            return;
+        }
         match command {
+            TxCommand::XcpProbe(probe) => {
+                self.refuse_probe(probe, "XCP requires capture-worker authorization")
+            }
             TxCommand::Arm(true) => {
                 if self.disposed {
                     self.notice = Some("Capture stopped; start a new capture to transmit".into());
@@ -919,6 +952,7 @@ impl TxEngine {
         self.now = self.now.max(now);
         self.sequences.on_time(self.now, &mut self.scheduler);
         let armed = self.is_armed();
+        self.tick_probe();
         self.canopen.tick(&mut self.scheduler, armed, self.now);
         if let Err(error) = self.scheduler.poll_into(now, &mut self.poll_batch) {
             self.notice = Some(format!("Scheduler: {error:?}"));
@@ -931,9 +965,10 @@ impl TxEngine {
         let count = budget.min(self.outbox.len());
         let mut emissions = Vec::with_capacity(count);
         for request in self.outbox.drain(..count) {
-            if self
-                .canopen
-                .dispatch(&request, &mut self.scheduler, armed, self.now)
+            if self.xcp.dispatch(&request)
+                && self
+                    .canopen
+                    .dispatch(&request, &mut self.scheduler, armed, self.now)
             {
                 emissions.push(TxEmission {
                     request: request.request,
@@ -956,6 +991,17 @@ impl TxEngine {
     /// bus-level result is the Tx-direction echo delivered by the capture
     /// path with a hardware timestamp; no second Tx event is synthesized.
     pub fn confirm_host(&mut self, request: RequestId, at: Duration) {
+        if self.xcp.report(request) {
+            if self
+                .scheduler
+                .confirm(request, at, TimestampOrigin::Host)
+                .is_err()
+            {
+                self.cancel_probe("Stale adapter report");
+            }
+            self.collect_events();
+            return;
+        }
         let armed = self.is_armed();
         if self
             .canopen
@@ -976,6 +1022,11 @@ impl TxEngine {
 
     /// Reports that the adapter could not emit the frame.
     pub fn fail(&mut self, request: RequestId, error: TxFailure) {
+        if self.xcp.report(request) {
+            self.cancel_probe("Adapter rejected XCP request");
+            self.collect_events();
+            return;
+        }
         let armed = self.is_armed();
         if self
             .canopen
@@ -1012,6 +1063,7 @@ impl TxEngine {
 
     /// Stops and disposes every job and refuses further starts (REQ-TX-009).
     pub fn dispose(&mut self, reason: DisposeReason) {
+        self.cancel_probe("Capture ended");
         self.nmt.cancel(
             &mut self.scheduler,
             "Capture stopped before NMT confirmation",
@@ -1076,6 +1128,7 @@ impl TxEngine {
             sequences: self.sequences.status(),
             sequence_log: self.sequences.log(),
             canopen: self.canopen.snapshot(),
+            xcp: self.xcp.status.clone(),
             nmt: self.nmt.status().clone(),
             interactive: self
                 .interactive
@@ -1189,6 +1242,7 @@ impl TxEngine {
     }
 
     fn stop_every_job(&mut self) {
+        self.cancel_probe("XCP stopped or disarmed");
         self.nmt
             .cancel(&mut self.scheduler, "NMT cancelled by Stop all or disarm");
         self.canopen.cancel(&mut self.scheduler);

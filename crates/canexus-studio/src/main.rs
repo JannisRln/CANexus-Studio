@@ -730,8 +730,8 @@ impl DockContent<Panel> for Panels<'_> {
                             binding.render_extra(
                                 ui,
                                 self.raw_snapshot,
-                                self.canopen_live,
-                                self.canopen_capture_active,
+                                (self.canopen_live, self.canopen_capture_active),
+                                self.tx.as_ref(),
                                 self.project,
                                 self.plugins,
                             );

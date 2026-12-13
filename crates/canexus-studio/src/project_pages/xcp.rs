@@ -1,8 +1,8 @@
 //! XCP workspace: portable DAQ selection drafts and a passive packet inspector.
 //!
-//! Only the in-memory simulator opens a session. The UI never connects to a
-//! physical ECU or invents a DAQ event. Offline ELF work is bounded and runs off the GUI thread.
+//! The physical link check is executed only by the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
+mod link_check;
 mod simulation;
 mod trend;
 
@@ -281,6 +281,7 @@ enum Tab {
     #[default]
     Setup,
     Packets,
+    Link,
     Trend,
     Simulation,
 }
@@ -291,6 +292,7 @@ enum Tab {
 struct Runtime {
     tab: Tab,
     simulation: simulation::Demo,
+    check: link_check::Check,
     trend: trend::Preview,
     search: String,
     page: Option<Page>,
@@ -528,16 +530,29 @@ impl XcpView {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, project: &ProjectUi) {
-        design_system::native_scope(ui, |ui| self.show_contents(ui, snapshot, project));
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        project: &ProjectUi,
+        tx: Option<&crate::capture::TxLink>,
+    ) {
+        design_system::native_scope(ui, |ui| self.show_contents(ui, snapshot, project, tx));
     }
 
-    fn show_contents(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, project: &ProjectUi) {
+    fn show_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        project: &ProjectUi,
+        tx: Option<&crate::capture::TxLink>,
+    ) {
         let runtime = Rc::clone(&self.runtime);
         let mut state = runtime.borrow_mut();
         components::toolbar_group(ui, |ui| {
             for (tab, label) in [
                 (Tab::Setup, "DAQ setup"),
+                (Tab::Link, "Connection test"),
                 (Tab::Packets, "Packet monitor"),
                 (Tab::Trend, "Signal preview"),
                 (Tab::Simulation, "Virtual ECU"),
@@ -546,7 +561,14 @@ impl XcpView {
                     state.tab = tab;
                 }
             }
-            if state.simulation.active() {
+            if let Some(link) = tx.filter(|link| link.probe_status().1.busy()) {
+                components::status(ui, StatusKind::Warning, "Physical XCP test running");
+                if ui.button("Stop all transmissions").clicked() {
+                    link.request_stop_all();
+                }
+            } else if state.tab == Tab::Link {
+                components::status(ui, StatusKind::Warning, "Physical CAN");
+            } else if state.simulation.active() {
                 components::status(ui, StatusKind::Info, state.simulation.label());
             } else if state.tab != Tab::Simulation {
                 components::status(ui, StatusKind::Info, "Offline draft / passive only");
@@ -554,6 +576,9 @@ impl XcpView {
         });
         ui.separator();
         self.poll(&mut state, project);
+        if state.tab != Tab::Link {
+            state.check.clear_confirmation();
+        }
         if state.tab != Tab::Simulation {
             self.route_controls(ui, snapshot);
             ui.separator();
@@ -565,6 +590,11 @@ impl XcpView {
                         self.setup(ui, &mut state, project);
                     })
                     .inner
+            }
+            Tab::Link => {
+                egui::ScrollArea::vertical()
+                    .id_salt("xcp-link")
+                    .show(ui, |ui| state.check.show(ui, self, snapshot.epoch, tx));
             }
             Tab::Packets => self.packets(ui, snapshot),
             Tab::Trend => {
@@ -1151,7 +1181,9 @@ impl XcpView {
             StatusKind::Warning,
             "ECU connection / identity / protection / DAQ capabilities: not established.",
         );
-        ui.label("Physical ECU connection and live DAQ are unavailable. Try a separate sample session without hardware.");
+        ui.label(
+            "Use Connection test for a temporary physical link check. Live DAQ is unavailable.",
+        );
         if ui.button("Open virtual ECU").clicked() {
             state.tab = Tab::Simulation;
         }
@@ -1353,7 +1385,7 @@ mod tests {
         let render = |view: &mut XcpView, project: &ProjectUi, ctx: &egui::Context| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(egui::vec2(640.0, 420.0));
-                view.show(ui, &snapshot, project);
+                view.show(ui, &snapshot, project, None);
             });
             output.textures_delta.clear();
         };
@@ -1392,6 +1424,8 @@ mod tests {
                 render(&mut view, &project, &ctx);
                 view.request_id = "600".into();
                 view.response_id = "601".into();
+                view.runtime.borrow_mut().tab = Tab::Link;
+                render(&mut view, &project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Trend;
                 render(&mut view, &project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Simulation;

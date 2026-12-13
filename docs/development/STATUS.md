@@ -815,3 +815,7 @@ Offline draft guidance and virtual connect, sample, timeout recovery and disconn
 ### DEV-025 / DEV-029 XCP passive signal preview
 Codex continues fix/DEV-025-xcp-route-feedback from 29c3031 in project_pages/xcp.rs and its trend submodule. Use the existing CanEndpoint receive contract and page snapshot. No TX, session inference or DAQ configuration.
 Signal preview now plots up to 256 matching RX packets with explicit byte layout. Linux cargo test --locked -p canexus-studio passed (934 passed, 7 ignored), cargo fmt and diff checks passed. Remaining work includes manual desktop and hardware checks and central transport worker integration.
+
+### DEV-025 XCP physical link check
+Codex on fix/DEV-025-xcp-route-feedback from d7bf585 owns the XCP widget, worker admission, service grant and scheduler integration for an explicit Classic CAN CONNECT/DISCONNECT bench check. Mock hardware verification only.
+Classic CAN test implemented with an ephemeral diagnostic operation, explicit bench consent, fresh hardware drain, correlated echo, response and adapter report for both commands. Independent code review identified freshness, revocation and operation cancellation gaps. Fixes reviewed again. Linux cargo test --locked -p canexus-studio passed (941 passed, 7 ignored), Studio Clippy --no-deps --tests --bins with warnings denied, formatting, diff and project state checks passed. No device I/O performed. Pending full CI, manual desktop and authorized bench qualification. Persistent DAQ sessions remain open.

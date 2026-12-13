@@ -1,8 +1,8 @@
-# XCP DAQ workspace — offline draft and packet inspector
+# XCP workspace — DAQ draft, link check and packet inspection
 
 Owner branch: `feat/xcp-daq-workspace-ui`. DEV-025/029, REQ-XCP-003/007/008,
 REQ-XCP-ELF-006, REQ-WORK-002/009 and ADR-007/010/013. This increment
-extends the existing project-owned XCP widget; no active ECU worker binding.
+extends the project-owned XCP widget. Only the explicit physical link check uses the capture worker for XCP transmission.
 
 ## Workflow
 
@@ -38,7 +38,7 @@ extends the existing project-owned XCP widget; no active ECU worker binding.
 
 ## Remaining production gates
 
-Central capture worker / XCP host integration, confirmed ECU identity,
+Persistent multi-ECU capture worker / XCP host integration, confirmed ECU identity,
 negotiated DAQ/event discovery, dynamic allocation and WRITE_DAQ, exact
 predefined layout ownership, verified live sample delivery and shared
 Graphics/Numeric/recording subscriptions are not implemented here.
@@ -109,3 +109,29 @@ The plot uses up to 256 matching packets on the current raw page. Hover for
 the source sequence and raw value. Gaps represent short packets or non-finite
 values. Packet spacing is ordinal. No sample rate, ECU identity, engineering
 unit or negotiated layout is inferred. Preview settings are temporary per widget.
+
+## Physical connection test
+
+**Bench feature awaiting hardware qualification.** The Connection test tab
+requests one temporary Classic CAN session. It sends CONNECT and, after
+a valid positive reply, DISCONNECT. It does not configure DAQ, read memory,
+verify a firmware identity or grant calibration permissions.
+
+- Use a fresh measurement on one exclusive TX-enabled physical channel
+  with controller health reports and hardware TX echo. Choose the exact
+  source, channel, master ID, slave ID and 11-bit or 29-bit format. Confirm
+  exclusive access and check the displayed route before pressing Test.
+  Other active TX jobs or preceding transmissions prevent the check.
+- The capture worker checks the generation and exact diagnostic operation
+  against the application service, waits for 250 ms of route silence and
+  requires a fresh driver drain. Both commands use the central scheduler.
+  Each exchange requires adapter acceptance, the matching hardware TX echo,
+  a single matching RX reply and a drained receive queue. The check times
+  out after two seconds per phase. It never retries.
+- Stop all transmissions also cancels this check. On missing echo, loss,
+  ambiguous traffic, timeout or cancellation the ECU may still be connected.
+  Verify the device state independently before starting another capture.
+  A frame already handed to a driver cannot be recalled.
+- A successful result reports the negotiated protocol and payload limits
+  for the recorded route. The session has ended. The grant, result and
+  confirmation are excluded from project layout persistence.

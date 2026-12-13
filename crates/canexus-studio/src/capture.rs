@@ -524,6 +524,12 @@ impl TxLink {
             .clone()
     }
 
+    /// Live TX readiness and latest XCP link check for this capture.
+    pub(crate) fn probe_status(&self) -> (bool, crate::send_engine::xcp::Status) {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        (status.armed && !status.disposed, status.xcp.clone())
+    }
+
     /// Latest NMT operation without cloning the ordinary Send state.
     pub(crate) fn nmt_status(&self) -> crate::send_engine::nmt::Status {
         self.status
@@ -1953,6 +1959,17 @@ impl CaptureRuntime {
         nmt_ready: bool,
     ) {
         match command {
+            TxCommand::XcpProbe(probe) => {
+                if engine.probe_status().probe.is_some() {
+                    return;
+                }
+                let mut service = self.service.lock();
+                match self.gate.begin_probe(&mut service, probe) {
+                    Ok(()) => engine.begin_probe(probe, now),
+                    Err(reason) => engine.refuse_probe(probe, &reason),
+                }
+                self.gate.reconcile_probe(&mut service, engine, now);
+            }
             TxCommand::CanopenNmt(request) => {
                 if engine.nmt_status().busy() {
                     return;
@@ -2063,6 +2080,7 @@ impl CaptureRuntime {
         self.gate.reconcile(&mut service, engine, now);
         self.gate.reconcile_canopen(&mut service, engine, now);
         self.gate.reconcile_nmt(&mut service, engine);
+        self.gate.reconcile_probe(&mut service, engine, now);
     }
 
     fn stop(&mut self) -> Result<Arc<SessionStatus>, String> {
@@ -2390,7 +2408,7 @@ fn run(
             );
         }
         trigger_runtime.publish(now, false);
-        if runtime.engine.canopen_busy() {
+        if runtime.engine.canopen_busy() || runtime.engine.probe_status().busy() {
             if let Some(hw) = hw.as_deref() {
                 if let [channel] = hw.channels.as_slice() {
                     runtime
@@ -2511,6 +2529,11 @@ fn run(
         capture_runtime
             .gate
             .finish_nmt(&mut capture_runtime.service.lock(), &mut runtime.engine);
+        capture_runtime.gate.reconcile_probe(
+            &mut capture_runtime.service.lock(),
+            &mut runtime.engine,
+            clock.elapsed(),
+        );
         runtime.publish(now, false);
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
@@ -2530,7 +2553,13 @@ fn run(
                 bus_stats.observe(delivery.batch.events());
                 canopen.observe(delivery.batch.events(), clock.elapsed());
                 trigger_runtime.feed(&delivery.batch);
+                let checking = runtime.engine.probe_status().busy();
                 runtime.engine.feed_frames(delivery.batch.events(), now);
+                if checking && !runtime.engine.probe_status().busy() {
+                    if let Some(hw) = hw.as_deref() {
+                        hw.bridge.withdraw_stale(&runtime.engine);
+                    }
+                }
                 append(&mut history, &mut time_origins, delivery.batch)?;
             }
             tap.note_loss(
@@ -2630,6 +2659,12 @@ fn run(
     // drains the relays into the still-live main session) when it stops the
     // session below.
     drop(hw_guard);
+    runtime.engine.cancel_probe("Capture stopped");
+    capture_runtime.gate.reconcile_probe(
+        &mut capture_runtime.service.lock(),
+        &mut runtime.engine,
+        clock.elapsed(),
+    );
     if runtime.engine.canopen_busy() {
         runtime
             .engine
@@ -2775,6 +2810,7 @@ fn apply_safety_flags(
             TxCommand::Start { .. }
                 | TxCommand::SeqStart { .. }
                 | TxCommand::CanopenSdo(_)
+                | TxCommand::XcpProbe(_)
                 | TxCommand::CanopenNmt(_)
                 | TxCommand::Interactive(_)
                 | TxCommand::Arm(true)

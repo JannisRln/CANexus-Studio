@@ -198,16 +198,16 @@ impl Binding {
         &mut self,
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
-        canopen: &crate::canopen_live::Snapshot,
-        active: bool,
+        canopen: (&crate::canopen_live::Snapshot, bool),
+        tx: Option<&crate::capture::TxLink>,
         project: &crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
     ) {
         match &mut self.view {
             View::Monitor(view) => {
-                crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
+                crate::canopen_live::show(ui, canopen.0, canopen.1, &mut view.timeout_ms)
             }
-            View::Xcp(view) => view.show(ui, snapshot, project),
+            View::Xcp(view) => view.show(ui, snapshot, project, tx),
             View::Scripts => project.show_scripts(ui),
             View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {

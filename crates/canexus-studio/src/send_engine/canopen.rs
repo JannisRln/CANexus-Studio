@@ -93,7 +93,7 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    fn healthy(self) -> bool {
+    pub(super) fn healthy(self) -> bool {
         self.health.phase == Phase::Running
             && self.health.fault.is_none()
             && self.health.close_fault.is_none()
@@ -112,7 +112,7 @@ impl Context {
             && self.capture_loss == 0
     }
 
-    fn drained(self, after_poll: u64, delivered: Option<u64>) -> Option<u64> {
+    pub(super) fn drained(self, after_poll: u64, delivered: Option<u64>) -> Option<u64> {
         if !self.healthy() || !self.queue_empty {
             return None;
         }
@@ -161,6 +161,10 @@ impl Default for Controller {
 }
 
 impl Controller {
+    pub(super) fn capture_evidence(&self) -> Option<(Context, Option<u64>, bool)> {
+        Some((self.context?, self.last_sequence, self.loss))
+    }
+
     pub fn update_context(&mut self, context: Context) {
         self.loss |= context.capture_loss != 0
             || context.health.driver_overflow_reports != 0
@@ -1114,5 +1118,140 @@ mod tests {
             fixture.engine.canopen_status().phase,
             SdoPhase::Failed(_)
         ));
+    }
+    fn probe() -> crate::send_engine::xcp::Probe {
+        crate::send_engine::xcp::Probe {
+            source: SOURCE,
+            generation: GENERATION,
+            channel: CHANNEL,
+            master: CanId::standard(0x600).unwrap(),
+            slave: CanId::standard(0x601).unwrap(),
+            exclusive_confirmed: true,
+        }
+    }
+
+    fn probe_fixture() -> Fixture {
+        let mut f = Fixture::new();
+        f.engine.begin_probe(probe(), ms(0));
+        f.tick(249);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        f.empty_poll();
+        f.tick(250);
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+        f
+    }
+
+    #[test]
+    fn xcp_check_uses_bridge_echo_and_drain_for_both_exchanges() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        let mut f = probe_fixture();
+        let connect = f.accept(251);
+        assert_eq!(connect.data(), &[0xff, 0]);
+        f.observe(EventDirection::Tx, connect, 252);
+        f.observe(
+            EventDirection::Rx,
+            frame(0x601, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+            253,
+        );
+        f.tick(254);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        f.empty_poll();
+        f.tick(255);
+        let disconnect = f.accept(256);
+        assert_eq!(disconnect.data(), &[0xfe]);
+        f.observe(EventDirection::Tx, disconnect, 257);
+        f.observe(EventDirection::Rx, frame(0x601, &[0xff]), 258);
+        f.tick(259);
+        assert!(f.engine.probe_status().busy());
+        f.empty_poll();
+        f.tick(260);
+        assert!(
+            matches!(f.engine.probe_status().phase, XcpPhase::Verified(info) if info.max_cto == 8)
+        );
+        assert_eq!(f.engine.snapshot().totals.pending, 0);
+        f.engine.begin_probe(probe(), ms(261));
+        f.tick(600);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn xcp_no_implicit_authority_or_stale_route() {
+        let mut f = Fixture::new();
+        f.engine.apply(TxCommand::XcpProbe(probe()), ms(0));
+        assert!(!f.engine.probe_status().busy());
+        let mut stale = probe();
+        stale.generation += 1;
+        f.engine.begin_probe(stale, ms(0));
+        assert!(!f.engine.probe_status().busy());
+        f.engine.begin_probe(probe(), ms(0));
+        f.observe(EventDirection::Rx, frame(0x600, &[0xff, 0]), 1);
+        f.empty_poll();
+        f.tick(300);
+        assert!(!f.engine.probe_status().busy());
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn xcp_stop_loss_missing_echo_and_timeout_never_retry() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        for case in 0..4 {
+            let mut f = probe_fixture();
+            match case {
+                0 => f.bridge.apply(&mut f.engine, TxCommand::StopAll, ms(251)),
+                1 => {
+                    f.loss = 1;
+                    f.tick(251);
+                }
+                2 => {
+                    f.accept(251);
+                    f.observe(
+                        EventDirection::Rx,
+                        frame(0x601, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                        252,
+                    );
+                }
+                _ => {
+                    f.accept(251);
+                    f.tick(2251);
+                }
+            }
+            f.bridge.reconcile(&mut f.engine, ms(2300));
+            assert!(matches!(f.engine.probe_status().phase, XcpPhase::Failed(_)));
+            f.tick(2500);
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            assert_eq!(f.engine.snapshot().totals.pending, 0);
+        }
+    }
+    #[test]
+    fn xcp_drain_baseline_must_follow_capture_context_refresh() {
+        let mut f = Fixture::new();
+        f.empty_poll(); // happened after startup, before operator confirmation
+        f.engine.begin_probe(probe(), ms(0));
+        f.tick(260);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        f.empty_poll();
+        f.tick(261);
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+    }
+
+    #[test]
+    fn xcp_rejects_duplicate_response_before_dispatching_disconnect() {
+        let mut f = probe_fixture();
+        let connect = f.accept(251);
+        f.observe(EventDirection::Tx, connect, 252);
+        for at in [253, 254] {
+            f.observe(
+                EventDirection::Rx,
+                frame(0x601, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                at,
+            );
+        }
+        f.empty_poll();
+        f.tick(255);
+        assert!(matches!(
+            f.engine.probe_status().phase,
+            crate::send_engine::xcp::Phase::Failed(_)
+        ));
+        assert!(f.bridge.backend().borrow().queued.is_empty());
     }
 }

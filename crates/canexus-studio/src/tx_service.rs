@@ -199,6 +199,12 @@ pub struct TxGate {
     /// Exactly one explicit physical SDO operation, with its independent grant.
     canopen: Option<(ClientHandle, OperationId, Permission)>,
     nmt: Option<(ClientHandle, OperationId, Permission)>,
+    xcp: Option<(
+        ClientHandle,
+        OperationId,
+        Permission,
+        crate::send_engine::xcp::Probe,
+    )>,
 }
 
 impl TxGate {
@@ -245,6 +251,7 @@ impl TxGate {
             armed: false,
             canopen: None,
             nmt: None,
+            xcp: None,
         }
     }
 
@@ -440,8 +447,8 @@ impl TxGate {
         service: &mut AppService,
         request: SdoRequest,
     ) -> Result<(), String> {
-        if self.canopen.is_some() || self.nmt.is_some() {
-            return Err("A CANopen operation is already approved".into());
+        if self.canopen.is_some() || self.nmt.is_some() || self.xcp.is_some() {
+            return Err("A diagnostic operation is already approved".into());
         }
         if !request.exclusive_bench || (request.plan.is_write() && !request.write_confirmed) {
             return Err("Explicit CANopen operation confirmation is missing".into());
@@ -485,18 +492,41 @@ impl TxGate {
         service: &mut AppService,
         request: crate::send_engine::nmt::Request,
     ) -> Result<(), String> {
-        if self.canopen.is_some() || self.nmt.is_some() {
-            return Err("A CANopen operation is already approved".into());
+        if self.canopen.is_some() || self.nmt.is_some() || self.xcp.is_some() {
+            return Err("A diagnostic operation is already approved".into());
         }
         if !request.valid() {
             return Err("Invalid NMT confirmation or heartbeat timeout".into());
         }
-        let channel = request.channel.get();
+        self.nmt = Some(self.begin_diagnostic(service, request.channel.get())?);
+        Ok(())
+    }
+
+    pub(crate) fn begin_probe(
+        &mut self,
+        service: &mut AppService,
+        probe: crate::send_engine::xcp::Probe,
+    ) -> Result<(), String> {
+        if !probe.valid() || self.canopen.is_some() || self.nmt.is_some() || self.xcp.is_some() {
+            return Err(
+                "Missing exclusive confirmation or diagnostic operation already in progress".into(),
+            );
+        }
+        let (client, id, permission) = self.begin_diagnostic(service, probe.channel.get())?;
+        self.xcp = Some((client, id, permission, probe));
+        Ok(())
+    }
+
+    fn begin_diagnostic(
+        &mut self,
+        service: &mut AppService,
+        channel: u32,
+    ) -> Result<(ClientHandle, OperationId, Permission), String> {
         self.check_start(service, &[channel])?;
         let client = self.client().ok_or("No live TX client")?;
         let endpoint = self.endpoint_of(channel).ok_or("No physical TX endpoint")?;
         if !matches!(endpoint, TxEndpoint::Physical(_)) {
-            return Err("Physical NMT requires a physical endpoint".into());
+            return Err("Diagnostic request requires a physical endpoint".into());
         }
         let scope = Scope::Session(self.session);
         let permission = Permission::DiagnosticRequest(endpoint);
@@ -509,15 +539,62 @@ impl TxGate {
             Ok::<_, ServiceError>(id)
         })();
         match admitted {
-            Ok(id) => {
-                self.nmt = Some((client, id, permission));
-                Ok(())
-            }
+            Ok(id) => Ok((client, id, permission)),
             Err(error) => {
                 service.revoke(client, scope, permission);
                 Err(describe(&error))
             }
         }
+    }
+
+    pub(crate) fn reconcile_probe(
+        &mut self,
+        service: &mut AppService,
+        engine: &mut TxEngine,
+        now: Duration,
+    ) {
+        let Some((client, id, permission, probe)) = self.xcp else {
+            if engine.probe_status().busy() {
+                self.stop_all(service);
+                engine.force_disarm("Missing XCP diagnostic operation", now);
+            }
+            return;
+        };
+        let approved = engine.probe_status().probe == Some(probe)
+            && self.armed
+            && service.operation_status(client, id).is_ok_and(|op| {
+                op.state == canexus_core::app_service::OperationState::Running
+                    && op.scope == Scope::Session(self.session)
+                    && op.permission == permission
+            })
+            && service
+                .verify_approval(client, self.session, permission)
+                .is_ok();
+        if !approved {
+            self.stop_all(service);
+            engine.cancel_probe("Diagnostic permission revoked");
+            engine.force_disarm("XCP approval lost", now);
+        }
+        if engine.probe_status().busy() {
+            return;
+        }
+        let scope = Scope::Session(self.session);
+        let verified = matches!(
+            engine.probe_status().phase,
+            crate::send_engine::xcp::Phase::Verified(_)
+        );
+        let result = if approved && verified {
+            service.complete_operation(id, scope, Vec::new())
+        } else {
+            service.fail_operation(id, scope, ErrorKind::ProviderFailure)
+        };
+        if verified && (!approved || result.is_err()) {
+            if let Some(probe) = engine.probe_status().probe {
+                engine.refuse_probe(probe, "Application service rejected the check result");
+            }
+        }
+        self.xcp = None;
+        service.revoke(client, scope, permission);
     }
 
     /// Recheck the operation-specific grant before every scheduler pass.
@@ -2303,6 +2380,106 @@ pub(crate) mod tests {
             heartbeat_timeout: Duration::from_secs(1),
             exclusive_bench: true,
             write_confirmed: write,
+        }
+    }
+
+    #[test]
+    fn xcp_diagnostic_grant_is_explicit_scoped_and_revocable() {
+        use crate::send_engine::{
+            canopen::Context,
+            xcp::{Phase, Probe},
+        };
+        use canexus_hardware::{
+            worker::{Health, Phase as WorkerPhase},
+            BusHealth, BusState, ChannelCaps,
+        };
+        for cancel in [false, true] {
+            let mut rig = physical_rig(&[OpenMode::Transmit]);
+            rig.engine = TxEngine::with_target(&physical_request(&[OpenMode::Transmit]).target());
+            let probe = Probe {
+                generation: 1,
+                source: SOURCE,
+                channel: ChannelId::new(0),
+                master: CanId::standard(0x600).unwrap(),
+                slave: CanId::standard(0x601).unwrap(),
+                exclusive_confirmed: true,
+            };
+            assert!(rig.gate.begin_probe(&mut rig.service, probe).is_err());
+            rig.arm().unwrap();
+            assert!(rig
+                .gate
+                .begin_probe(
+                    &mut rig.service,
+                    Probe {
+                        exclusive_confirmed: false,
+                        ..probe
+                    }
+                )
+                .is_err());
+            let client = rig.gate.client().unwrap();
+            let permission = Permission::DiagnosticRequest(rig.gate.endpoints[0]);
+            assert!(rig
+                .service
+                .verify_approval(client, rig.session, permission)
+                .is_err());
+            rig.gate.begin_probe(&mut rig.service, probe).unwrap();
+            assert!(rig
+                .gate
+                .begin_canopen(&mut rig.service, physical_sdo_request(false))
+                .is_err());
+            assert!(rig
+                .service
+                .verify_approval(client, rig.session, permission)
+                .is_ok());
+            let mut context = Context {
+                source: SOURCE,
+                channel: probe.channel,
+                generation: 1,
+                queue_empty: true,
+                capture_loss: 0,
+                health: Health {
+                    phase: WorkerPhase::Running,
+                    tx_armed: true,
+                    caps: Some(ChannelCaps {
+                        transmit: true,
+                        shared_without_init: false,
+                    }),
+                    bus: BusHealth {
+                        state: BusState::ErrorActive,
+                        chip_state_reports: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            };
+            rig.engine.update_canopen_context(context);
+            rig.engine.begin_probe(probe, Duration::ZERO);
+            assert!(rig.engine.step(Duration::from_millis(250), 1).is_empty());
+            context.health.rx_drain.empty_polls += 1;
+            rig.engine.update_canopen_context(context);
+            let emissions = rig.engine.step(Duration::from_millis(251), 1);
+            assert_eq!(emissions.len(), 1);
+            if cancel {
+                let id = rig.gate.xcp.unwrap().1;
+                rig.service.cancel_operation(client, id).unwrap();
+                assert!(rig
+                    .service
+                    .verify_approval(client, rig.session, permission)
+                    .is_ok());
+            } else {
+                rig.service
+                    .revoke(client, Scope::Session(rig.session), permission);
+            }
+            rig.gate.reconcile_probe(
+                &mut rig.service,
+                &mut rig.engine,
+                Duration::from_millis(252),
+            );
+            assert!(!rig.engine.is_armed());
+            assert!(!rig.ports[0].armed.load(Ordering::SeqCst));
+            assert!(!rig.engine.may_dispatch(emissions[0].request));
+            assert!(matches!(rig.engine.probe_status().phase, Phase::Failed(_)));
+            assert!(rig.gate.xcp.is_none());
         }
     }
 
