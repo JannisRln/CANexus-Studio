@@ -52,6 +52,9 @@ mod service_cli;
 const SOURCE: SourceId = SourceId::new(1);
 const DBC_SOURCE: DbcSourceId = DbcSourceId::new(1);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
+// The offline fixture must also flush and sync its file to durable storage.
+// Keep that bounded I/O budget separate from the capture response deadline.
+const RECORD_FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DBC_BYTES: u64 = 1_048_576;
 type CaptureStatus = std::sync::Arc<canexus_core::session::SessionStatus>;
 type CaptureResult = (TraceHistory<CanFrame>, CaptureStatus);
@@ -483,7 +486,7 @@ fn virtual_record(path: &str) -> Result<(), String> {
     recorder
         .try_submit(batch)
         .map_err(|error| format!("recording `{path}` incomplete during submission: {error:?}"))?;
-    let status = recorder.finish(CAPTURE_TIMEOUT);
+    let status = recorder.finish(RECORD_FINALIZE_TIMEOUT);
     if status.phase != RecordingPhase::Complete || status.written_events != expected {
         return Err(format!(
             "recording `{path}` incomplete: phase={:?}, written={} of {expected}",
