@@ -1424,7 +1424,10 @@ impl ProjectUi {
         if !can_change_project || !ui.is_enabled() {
             return;
         }
-        if close {
+        // History edits keep precedence over close/reload, as before.
+        if matches!(recent, Some(RecentAction::Edit(..))) {
+            self.apply_selection(true, false, false, recent);
+        } else if close {
             self.request_close();
         } else if reload {
             self.request_reload();
@@ -2073,7 +2076,7 @@ fn recent_row(
                         ));
                     }
                     if entry.unavailable {
-                        ds::status(ui, StatusKind::Error, "Not found (retry to open)");
+                        ds::status(ui, StatusKind::Error, "Unavailable (retry to open)");
                     }
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         let name =

@@ -1130,6 +1130,9 @@ fn window_menu(ui: &mut egui::Ui, page: &str, windows: &WindowPlacement) -> Opti
 }
 
 /// Shared page creation form. The originating host owns the transaction.
+/// Bounded height of an inline choice list inside a menu, in logical points.
+const INLINE_CHOICE_HEIGHT: f32 = 160.0;
+
 fn create_page_menu(
     ui: &mut egui::Ui,
     model: Option<&WorkspaceDefinition>,
@@ -2025,7 +2028,7 @@ impl ProjectPages {
                 ui.toggle_value(&mut self.widget_transfer_open, "Move widgets")
                     .on_hover_text("Show drag handles for moving widgets to another page");
             });
-            ui.menu_button("Manage widget", |ui| {
+            ds::form_menu(ui, "Manage widget", |ui| {
                 let page = active_page(&self.model);
                 if !page
                     .widgets
@@ -2041,13 +2044,13 @@ impl ProjectPages {
                     self.target_page = page.id.clone();
                 }
                 let selected_before = self.selected_widget.clone();
-                let selected = page
-                    .widgets
-                    .iter()
-                    .find(|widget| widget.id == self.selected_widget);
-                egui::ComboBox::from_id_salt("page-widget-source")
-                    .selected_text(selected.map_or("Select widget", |widget| widget.title.as_str()))
-                    .show_ui(ui, |ui| {
+                // Inline lists: a ComboBox popup would replace (close) this menu,
+                // because egui keeps a single open popup per viewport.
+                ui.label("Widget");
+                egui::ScrollArea::vertical()
+                    .id_salt("page-widget-source")
+                    .max_height(INLINE_CHOICE_HEIGHT)
+                    .show(ui, |ui| {
                         for widget in &page.widgets {
                             ui.selectable_value(
                                 &mut self.selected_widget,
@@ -2083,10 +2086,12 @@ impl ProjectPages {
                     });
                     ui.close();
                 }
-                let target = self.model.pages().iter().find(|p| p.id == self.target_page);
-                egui::ComboBox::from_id_salt("page-widget-target")
-                    .selected_text(target.map_or("Select page", |p| p.name.as_str()))
-                    .show_ui(ui, |ui| {
+                ui.separator();
+                ui.label("Target page");
+                egui::ScrollArea::vertical()
+                    .id_salt("page-widget-target")
+                    .max_height(INLINE_CHOICE_HEIGHT)
+                    .show(ui, |ui| {
                         for p in self.model.pages() {
                             ui.selectable_value(&mut self.target_page, p.id.clone(), &p.name);
                         }

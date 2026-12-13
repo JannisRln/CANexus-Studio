@@ -30,3 +30,14 @@ Not adopted from the reference: detected-interface card, per-project channel/DBC
 Light-theme inspection found dark text on the selected primary action; fixed by forcing on-primary-container text/icon colour (white on #1D4ED8 in both themes).
 
 Not verified: Windows UIA/keyboard, Wayland, high DPI, Comfortable density screenshots, screen-reader narration, screenshot regression baselines. Exact-head CI is required. No requirement promoted; DEV-025 remains In Progress.
+
+## Independent review follow-up (2026-12-13)
+
+A separate reviewer agent (read-only, different model) reviewed `569c398`. Fixed in the follow-up commit:
+
+- Launcher Ctrl+N/Ctrl+O no longer act while Application Settings or a plugin confirmation is open, or while a text field has focus.
+- "Manage widget" (title field) now uses `form_menu`. Its two ComboBoxes are replaced by bounded inline choice lists: egui keeps one open popup per viewport, so opening a ComboBox inside a menu closed the menu (pre-existing defect, reproduced by a unit test before the change). Regression test `form_menu_keeps_open_while_an_inline_choice_is_selected`.
+- Setup-panel precedence restored: a recent-history edit is applied before close/reload, as before.
+- Recent entries whose manifest is not a readable file are labelled "Unavailable (retry to open)" again (the cause may be permissions or a disconnected drive, not only absence).
+
+Local: fmt, `cargo clippy -p canexus-studio --all-targets -D warnings`, `cargo test -p canexus-studio --all-targets` (943 passed) and project-state validation passed.

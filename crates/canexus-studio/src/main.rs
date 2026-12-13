@@ -3405,7 +3405,13 @@ impl App {
 
     /// Ctrl+N / Ctrl+O on the launcher select the matching start form.
     fn launcher_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.about_open || self.palette_open {
+        // Never act behind a modal or while the user types in a field.
+        if self.about_open
+            || self.palette_open
+            || self.shell_preferences.settings_open()
+            || self.plugins.confirmation_open()
+            || ctx.text_edit_focused()
+        {
             return;
         }
         let (new, open) = ctx.input_mut(|input| {

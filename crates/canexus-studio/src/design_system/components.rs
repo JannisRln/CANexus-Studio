@@ -533,6 +533,37 @@ mod tests {
     }
 
     #[test]
+    fn form_menu_keeps_open_while_an_inline_choice_is_selected() {
+        let ctx = egui::Context::default();
+        let mut choice = 0_u8;
+        let mut button = egui::Rect::NOTHING;
+        let mut option = egui::Rect::NOTHING;
+        let mut open = false;
+        let mut draw = |ui: &mut egui::Ui, button: &mut egui::Rect, option: &mut egui::Rect| {
+            let menu = form_menu(ui, "Manage", |ui| {
+                ui.selectable_value(&mut choice, 0, "zero");
+                *option = ui.selectable_value(&mut choice, 1, "one").rect;
+            });
+            *button = menu.response.rect;
+            menu.inner.is_some()
+        };
+        frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut option));
+        frame_with_click(&ctx, Some(button.center()), |ui| {
+            open = draw(ui, &mut button, &mut option)
+        });
+        for _ in 0..2 {
+            frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut option));
+        }
+        assert!(open);
+        frame_with_click(&ctx, Some(option.center()), |ui| {
+            open = draw(ui, &mut button, &mut option)
+        });
+        frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut option));
+        assert_eq!(choice, 1);
+        assert!(open, "choosing an inline option closed the form menu");
+    }
+
+    #[test]
     fn prominent_buttons_keep_semantic_edges_and_focus_width() {
         let ctx = egui::Context::default();
         configure_theme(&ctx);
