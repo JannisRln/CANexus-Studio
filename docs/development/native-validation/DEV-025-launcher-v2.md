@@ -45,3 +45,13 @@ Local: fmt, `cargo clippy -p canexus-studio --all-targets -D warnings`, `cargo t
 ## Dock tab strip theme (2026-12-13)
 
 With the System theme preference, Craft-next resolved its own System mode to Light while egui resolved Dark (no OS theme under Xvfb), so the dock tab strip was near-white inside the dark shell ([before](DEV-025-launcher-v2/dock-tabs-system-before.png), [after](DEV-025-launcher-v2/dock-tabs-system-after.png)). `craft_next::root_appearance` now receives egui's resolved theme each frame. Test `dock_tab_and_title_fill_follow_dark_and_light_tokens`; `cargo test -p canexus-studio --all-targets` 944 passed. Not verified against a real OS system-theme switch on Windows/Linux desktops.
+
+## Workspace chrome round (2026-12-13)
+
+Compared against `png_live_can_trace_dark` / `png_empty_workspace` (candidate V2):
+
+- Global toolbar (REQ-UX-019/024): Save shows "Save Project" and "Save Project*" when dirty; Start shows icon + "Start" and "Running" while capturing (text cue, not colour only); Record… uses secondary styling, Stop recording destructive; command palette entry right-aligned with Ctrl+K. Accessible names unchanged; widths reserved for state labels so neighbours do not shift ([running](DEV-025-launcher-v2/toolbar-running.png)).
+- Widget chrome: the redundant "Title  Maximize  Close" text row is replaced by one slim row with a drag handle (accessible name = title) and Maximize/Restore and Close icon buttons (names "Maximize <title>", "Restore <title>", "Close widget <title>"). The Craft-next host exposes no tab-strip action slot, so the icons sit directly below the tab strip.
+- Trace (REQ-UX-025): new project-first Trace widgets start with the filter editor collapsed; restored widgets with active filters still open it. With the editor collapsed and filters active, a one-line "N active" chip with Clear filters stays visible. No "Active filters: 0" row ([after](DEV-025-launcher-v2/workspace-trace-after.png)).
+
+Combined local evidence on the integrated branch: workspace Clippy `-D warnings` and fmt passed; `cargo test -p canexus-studio --all-targets` 948 passed; release X11 AT-SPI `--project-start`, `--setup-workflow`, `--floating-panels`, `--trace-filters`, `--trace-live` passed. Not verified: Windows UIA, `test_x11_keyboard.py` (times out waiting for the initial window in this container, also on the unmodified binary), dark/DPI variants of the new chrome, nonzero-loss rendering. Known follow-ups: reserved empty status strip above the Trace header (~28 pt); the page detail row below the page strip ("page | N widgets  Manage page …") has no V2 counterpart; the status bar can still clip long capture diagnostics while running.
