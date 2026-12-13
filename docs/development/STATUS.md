@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
+
+- Codex, `feat/measurement-widget`, base `a0d5717`. Direct CAN FD draft creation, inline name checks, bitrate overview and per-widget selection shared between properties and local mapping rows. All channels restores the full plan. Explicit project save and hardware gates are unchanged.
+- Linux Rust 1.100.0, locked desktop binary tests filtered to project_ui::tests, channel_map_ui::tests and measurement_configuration passed (39). Rustfmt and diff checks passed. Linux Xvfb --craft-next-window-smoke passed (Classic CAN, FD, live Trace and Stop). Native widget interaction and hardware qualification remain open.
+
 ## DEV-010 — Native hardware fault fence (2026-12-12)
 
 - 2026-12-13 integration repair: exact head `d98eafe0` failed two Vector fixture tests ([workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029906007)); `c33755ea` requires persistent bus-off fencing after error-active and terminal disconnect fencing, retaining the nonterminal vendor-error assertion before disconnect. Ubuntu clean-install failure was a runner DNS error ([desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029906122)); no gate changed. Local checkout DNS and Cargo unavailable. Current main incorporated; fresh CI and independent safety review required. No physical TX or acceptance promotion.

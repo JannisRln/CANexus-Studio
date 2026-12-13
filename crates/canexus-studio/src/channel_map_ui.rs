@@ -525,11 +525,18 @@ impl ChannelMapUi {
         ui: &mut egui::Ui,
         project: &LoadedProject,
         devices: &[ChannelRow],
+        selected: Option<&str>,
     ) {
-        design_system::native_scope(ui, |ui| self.mapping_ui(ui, project, devices));
+        design_system::native_scope(ui, |ui| self.mapping_ui(ui, project, devices, selected));
     }
 
-    fn mapping_ui(&mut self, ui: &mut egui::Ui, project: &LoadedProject, devices: &[ChannelRow]) {
+    fn mapping_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+        selected: Option<&str>,
+    ) {
         ui.strong("Local channel mappings");
         ui.label(SAFETY_HINT);
         match &self.store_path {
@@ -556,12 +563,21 @@ impl ChannelMapUi {
             ui.label("The project declares no logical channels.");
         }
         let busy = self.is_busy();
-        self.mapping_summary(ui, project, devices);
+        if let Some(name) = selected {
+            ui.label(format!(
+                "Mapping for {name} · Select All channels for the full capture plan."
+            ));
+        } else {
+            self.mapping_summary(ui, project, devices);
+        }
         let editable = self.loaded && !busy;
         let resolved = editable && self.error.is_none();
         let mut save = None;
         let mut remove = None;
         for row in &self.rows {
+            if selected.is_some_and(|name| name != row.name) {
+                continue;
+            }
             let Some(draft) = self.drafts.get_mut(&row.name) else {
                 continue;
             };
@@ -1274,7 +1290,7 @@ data_bitrate = 2000000
                         });
                         ui.push_id("locked-mapping", |ui| {
                             ui.add_enabled_ui(false, |ui| {
-                                mapping.ui(ui, &project, &[]);
+                                mapping.ui(ui, &project, &[], None);
                             });
                         });
                     });
