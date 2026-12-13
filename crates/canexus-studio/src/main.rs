@@ -3901,6 +3901,11 @@ impl App {
                     ui.colored_label(ui.visuals().warn_fg_color, reason);
                 }
             }
+            ui.label(self.managed_ram_text());
+            ui.label(format!(
+                "Trace evicted {} (history retention, not acquisition loss)",
+                snapshot.evicted
+            ));
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);
             }
@@ -3957,6 +3962,18 @@ impl App {
         );
     }
 
+    /// Managed RAM summary for the project-first tooltip and Diagnostics menu.
+    fn managed_ram_text(&self) -> String {
+        match &self.resource_manager {
+            Ok(manager) => format!(
+                "Managed RAM {:.1}/{:.1} MiB",
+                manager.usage().live_bytes() as f64 / (1024.0 * 1024.0),
+                manager.profile().total_bytes() as f64 / (1024.0 * 1024.0),
+            ),
+            Err(error) => error.to_string(),
+        }
+    }
+
     /// Render the existing runtime snapshot and service state without wrapping the dock area.
     fn measurement_status(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         // Measurement counters must not wrap and move every docked panel.
@@ -3991,23 +4008,50 @@ impl App {
                 // A stray test variable must never silently shrink retention.
                 ui.label(cap);
             }
-            let counters = format!(
-                "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
-                snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
-            );
             let loss = snapshot.rejected != 0 || snapshot.receiver_loss != 0;
-            let counter_response = if loss {
-                ui.colored_label(ui.visuals().warn_fg_color, counters)
+            if self.project_first {
+                // Essential facts only; engineering details live in the tooltip and Diagnostics.
+                let counters = essential_counters_text(snapshot);
+                let mut text = egui::RichText::new(counters).monospace();
+                if loss {
+                    text = text.color(ui.visuals().warn_fg_color);
+                }
+                let counter_response = counter_slot(ui, text);
+                if loss {
+                    // Non-color cue for observable acquisition loss (REQ-UX-024).
+                    ui.colored_label(ui.visuals().warn_fg_color, "Loss detected");
+                }
+                if snapshot.evicted != 0 {
+                    // Eviction is retention, not acquisition loss, but must stay observable.
+                    ui.strong(format!("Trace evicted {}", snapshot.evicted));
+                }
+                let managed = self.managed_ram_text();
+                let area = ui.interact(
+                    counter_response.rect,
+                    counter_response.id.with("open-bus-statistics"),
+                    egui::Sense::click(),
+                );
+                area.clone().on_hover_text(format!(
+                    "{}\n{managed}\nClick to open Bus Statistics.",
+                    secondary_details_text(snapshot)
+                ));
+                if area.clicked() {
+                    self.execute_command(CommandId::ShowBusStatistics);
+                }
             } else {
-                ui.label(counters)
-            };
-            if loss && self.project_first {
-                // Non-color cue for observable acquisition loss (REQ-UX-024).
-                ui.colored_label(ui.visuals().warn_fg_color, "Loss detected");
+                let counters = format!(
+                    "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
+                    snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
+                );
+                let counter_response = if loss {
+                    ui.colored_label(ui.visuals().warn_fg_color, counters)
+                } else {
+                    ui.label(counters)
+                };
+                counter_response.on_hover_text(
+                    "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
+                );
             }
-            counter_response.on_hover_text(
-                "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
-            );
             self.recording.status(ui);
             if self.frozen[0].is_some() {
                 ui.label("View frozen");
@@ -4030,6 +4074,7 @@ impl App {
                 }
             }
             match &self.resource_manager {
+                Ok(_) if self.project_first => {}
                 Ok(manager) => {
                     let usage = manager.usage();
                     ui.label(format!(
@@ -4054,7 +4099,7 @@ impl App {
                             peak + query.state.peak_bytes,
                         )
                     });
-            if held > 0 {
+            if held > 0 && !self.project_first {
                 const MIB: f64 = 1024.0 * 1024.0;
                 ui.label(format!(
                     "Search index {:.1} MiB (scan peak {:.1})",
@@ -4065,7 +4110,7 @@ impl App {
                     "Whole-history Trace search results of both views. Held outside the managed RAM budget.",
                 );
             }
-            if let Some(pressure) = snapshot.pressure {
+            if let Some(pressure) = snapshot.pressure.filter(|_| !self.project_first) {
                 capture_pressure_status(ui, pressure);
             }
             if let Some(spill) = &snapshot.spill {
@@ -6731,15 +6776,63 @@ fn acquisition_loss_status(ui: &mut egui::Ui, snapshot: &Snapshot) {
     response.on_hover_text("Acquisition loss counters; Trace retention eviction is separate.");
 }
 
-fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
-    ui.label(format!(
+/// Essential project-first counters: accepted events and acquisition losses.
+fn essential_counters_text(snapshot: &Snapshot) -> String {
+    format!(
+        "Accepted {}   RAM rejected {}   Queue lost {}",
+        snapshot.accepted, snapshot.rejected, snapshot.receiver_loss
+    )
+}
+
+/// Secondary engineering details shown in the counter tooltip.
+fn secondary_details_text(snapshot: &Snapshot) -> String {
+    let mut text = format!(
+        "RAM rejection and queue loss are acquisition losses. Trace evicted {} is history retention.",
+        snapshot.evicted
+    );
+    if let Some(pressure) = snapshot.pressure {
+        text.push('\n');
+        text.push_str(&capture_pressure_text(pressure));
+    }
+    text.push_str("\nFull details: Diagnostics menu.");
+    text
+}
+
+/// Show a monospace counter label in a slot that only ever grows, so digits changing
+/// never shift the controls after it.
+fn counter_slot(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+    let id = ui.scope_id().with("counter-slot-width");
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+    // Reserve room for "Accepted 0000000   RAM rejected 0000   Queue lost 0000".
+    let minimum = char_width * 56.0;
+    let remembered: f32 = ui.ctx().data(|data| data.get_temp(id)).unwrap_or(minimum);
+    let height = ui.spacing().interact_size.y;
+    let response = ui
+        .allocate_ui_with_layout(
+            egui::vec2(remembered.max(minimum), height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend)),
+        )
+        .inner;
+    let width = response.rect.width().max(remembered).max(minimum);
+    ui.ctx().data_mut(|data| data.insert_temp(id, width));
+    response
+}
+
+fn capture_pressure_text(pressure: CapturePressure) -> String {
+    format!(
         "Receiver queue peak {}/{} batches · shared batch backing peak {:.1} KiB, soft target {:.1} KiB, hard ceiling {:.1} KiB",
         pressure.queue_peak_batches,
         pressure.queue_capacity_batches,
         pressure.shared_batch_peak_bytes as f64 / 1024.0,
         pressure.shared_batch_target_bytes as f64 / 1024.0,
         pressure.shared_batch_limit_bytes as f64 / 1024.0,
-    ));
+    )
+}
+
+fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
+    ui.label(capture_pressure_text(pressure));
 }
 
 fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
@@ -6948,6 +7041,21 @@ mod tests {
         SourceId,
     };
     use craft_ui::docking::Floating;
+
+    #[test]
+    fn essential_and_secondary_status_text_are_split() {
+        let snapshot = Snapshot {
+            accepted: 61,
+            evicted: 3,
+            ..Snapshot::default()
+        };
+        let essential = essential_counters_text(&snapshot);
+        assert_eq!(essential, "Accepted 61   RAM rejected 0   Queue lost 0");
+        assert!(!essential.contains("evicted") && !essential.contains("Receiver"));
+        let secondary = secondary_details_text(&snapshot);
+        assert!(secondary.contains("Trace evicted 3"));
+        assert!(secondary.contains("Diagnostics"));
+    }
 
     fn run_ui_frame(
         context: &egui::Context,
