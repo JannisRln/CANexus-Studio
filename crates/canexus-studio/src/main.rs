@@ -66,6 +66,7 @@ mod trigger_model;
 mod trigger_panel;
 mod tx_service;
 mod workspace_layout;
+mod write_console;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
@@ -552,6 +553,7 @@ struct Panels<'a> {
     plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
+    write_console: &'a mut write_console::Host,
     service: Option<service_link::ServiceLink>,
 }
 
@@ -585,7 +587,7 @@ impl DockContent<Panel> for Panels<'_> {
                 *self.widget_chrome_action = Some(action);
             }
         }
-        match panel {
+        let mut content = |ui: &mut egui::Ui| match panel {
             Panel::Trace | Panel::ComparisonTrace => {
                 let inspector_source = &mut *self.inspector_source;
                 let frozen = self.frozen;
@@ -734,6 +736,7 @@ impl DockContent<Panel> for Panels<'_> {
                                 self.canopen_capture_active,
                                 self.project,
                                 self.plugins,
+                                self.write_console,
                             );
                         }
                     });
@@ -742,6 +745,16 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Inspector => self.show_inspector(ui, *panel),
+        };
+        if matches!(panel, Panel::Trace | Panel::ComparisonTrace) {
+            // Trace toolbars and tables are framed edge to edge by their own chrome.
+            content(ui);
+        } else {
+            // Widget bodies keep a gutter so text never touches the dock edge.
+            let gutter = design_system::Spacing::GutterSm.points() as i8;
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(gutter, gutter / 2))
+                .show(ui, content);
         }
     }
 
@@ -800,6 +813,18 @@ fn comparison_filters_accessible_name(active: usize) -> String {
         0 => "Comparison Filters".to_owned(),
         n => format!("Comparison Filters ({n} active)"),
     }
+}
+
+/// Number of active view filters (columns, signal filter and named groups).
+fn active_view_filter_count(controls: &ModeControls, mode: TraceMode) -> usize {
+    active_filter_columns(controls, mode).len()
+        + usize::from(controls.signal_filter_active())
+        + controls.groups.active_count()
+}
+
+/// Text of the compact summary chip shown while the editor is collapsed.
+fn active_filter_chip_label(active: usize) -> Option<String> {
+    (active > 0).then(|| format!("{active} active"))
 }
 
 /// Label of the filter toggle; a collapsed view reports its active filter count.
@@ -1270,7 +1295,13 @@ impl Panels<'_> {
         });
     }
 
-    /// A reserved line for warnings and explicit user-action feedback only.
+    /// Transient warnings and explicit user-action feedback.
+    ///
+    /// The feedback floats over the right end of the table header without
+    /// reserving layout space: an idle Trace has no empty band between toolbar
+    /// and table, and appearing or disappearing status never moves controls or
+    /// rows. Loss and overflow indications stay visible on an opaque backdrop.
+    /// The overlay is display-only: clicks reach the header underneath.
     fn trace_status(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -1279,16 +1310,50 @@ impl Panels<'_> {
         trace: &mut Trace,
         panel: Panel,
     ) {
-        stable_status_strip(ui, "trace-status", |ui| {
-            ui.set_min_height(ui.spacing().interact_size.y);
-            trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
-            if let Some(text) = &trace.unseen_label {
-                ui.label(text);
-            }
-            Self::page_status(ui, snapshot, trace, index, frozen);
-            trace.tools.status(ui);
-            trace.bookmarks.borrow_mut().status(ui, panel);
-        });
+        let id = ui.scope_id().with(("trace-status-overlay", panel));
+        let anchor = egui::pos2(ui.max_rect().right(), ui.cursor().top());
+        let max_width = ui.available_width();
+        let fill = ui.visuals().panel_fill;
+        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(anchor)
+            // Pointer input passes through to the header below, so sorting and
+            // column resizing keep working while feedback is shown.
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_max_width(max_width);
+                let backdrop = ui.painter().add(egui::Shape::Noop);
+                let inner = egui::ScrollArea::horizontal()
+                    .id_salt("trace-status")
+                    .max_width(max_width)
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
+                            if let Some(text) = &trace.unseen_label {
+                                ui.label(text);
+                            }
+                            Self::page_status(ui, snapshot, trace, index, frozen);
+                            trace.tools.status(ui);
+                            trace.bookmarks.borrow_mut().status(ui, panel);
+                        })
+                    });
+                let rect = inner.inner.response.rect;
+                if rect.width() > 1.0 {
+                    ui.painter().set(
+                        backdrop,
+                        egui::epaint::RectShape::new(
+                            inner.inner.response.rect.expand(2.0),
+                            2.0,
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Outside,
+                        ),
+                    );
+                }
+            });
     }
 
     fn trace_view(
@@ -1301,6 +1366,30 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
     ) {
         let dbc = preset_ui.dbc;
+        if !trace.filters_open {
+            // Collapsed editor: never hide that the view is filtered.
+            let controls = trace.controls.get_mut(mode);
+            let active = active_view_filter_count(controls, mode);
+            if let Some(label) = active_filter_chip_label(active) {
+                ui.horizontal(|ui| {
+                    if toolbar_icon(
+                        ui,
+                        ToolbarIcon::ClearFilter,
+                        "Clear filters",
+                        "Clear column and text signal filters; named Pass/Stop groups are retained.",
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        controls.clear_filters();
+                        ui.ctx().request_repaint();
+                    }
+                    ui.label(egui::RichText::new(label).strong())
+                        .on_hover_text("This view is filtered; capture is unchanged.");
+                });
+            }
+        }
         let side_width = trace_side_width(trace.side_tools, ui.available_width());
         if let Some(width) = side_width.filter(|_| trace.filters_open || trace.columns_open) {
             let height = ui.available_height();
@@ -2646,6 +2735,8 @@ struct App {
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
+    /// Chronological status message log (GUI-thread events only).
+    write_console: write_console::Host,
     shell_preferences: shell_preferences::ShellPreferences,
     column_presets: Vec<workspace_layout::ColumnPreset>,
     preset_name: String,
@@ -2752,6 +2843,29 @@ enum SourceChoice {
     Virtual,
     /// Vector XL hardware channel.
     Vector,
+}
+
+/// Widest Save label; reserved so the dirty marker never shifts the toolbar.
+const TOOLBAR_SAVE_DIRTY_LABEL: &str = "Save Project*";
+/// Widest Start label; reserved so the capture state never shifts the toolbar.
+const TOOLBAR_RUNNING_LABEL: &str = "Running";
+
+/// Visible Save label; the asterisk is a non-color unsaved-changes cue.
+fn toolbar_save_label(dirty: bool) -> &'static str {
+    if dirty {
+        TOOLBAR_SAVE_DIRTY_LABEL
+    } else {
+        "Save Project"
+    }
+}
+
+/// Visible Start label; "Running" is a non-color capture-state cue.
+fn toolbar_start_label(capture_running: bool) -> &'static str {
+    if capture_running {
+        TOOLBAR_RUNNING_LABEL
+    } else {
+        "Start"
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3126,6 +3240,7 @@ impl App {
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
+            write_console: write_console::Host::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
             column_presets,
             preset_name: String::new(),
@@ -3326,7 +3441,7 @@ impl App {
                 );
                 if self.project_first {
                     ui.separator();
-                    self.source_control(ui);
+                    self.source_control(ui, true);
                 }
             });
             if let Some(pages) = &self.project_pages {
@@ -3372,6 +3487,74 @@ impl App {
         page_action
     }
 
+    /// Launcher menu: only project selection, appearance and About are meaningful
+    /// before a project is open; nothing here starts measurement.
+    fn launcher_menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                self.menu_command(ui, CommandId::NewProject, "New project…");
+                self.menu_command(ui, CommandId::OpenProject, "Open project…");
+            });
+            ui.menu_button("View", |ui| {
+                self.theme_menu(ui);
+                ds::menu(ui, "Density", |ui| {
+                    if design_system::density_choices(ui) {
+                        self.shell_preferences.remember_appearance(ui.ctx());
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ds::button(ui, ButtonKind::Quiet, "Application Settings…", true).clicked() {
+                    self.shell_preferences.open_settings();
+                    ui.close();
+                }
+            });
+            let help = ui.menu_button("Help", |ui| {
+                self.menu_command(ui, CommandId::About, "About CANexus Studio");
+            });
+            if std::mem::take(&mut self.about_restore_focus) {
+                help.response.request_focus();
+            }
+        });
+    }
+
+    /// Ctrl+N / Ctrl+O on the launcher select the matching start form.
+    fn launcher_shortcuts(&mut self, ctx: &egui::Context) {
+        // Never act behind a modal or while the user types in a field.
+        if self.about_open
+            || self.palette_open
+            || self.shell_preferences.settings_open()
+            || self.plugins.confirmation_open()
+            || ctx.text_edit_focused()
+        {
+            return;
+        }
+        let (new, open) = ctx.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+            )
+        });
+        if new {
+            self.execute_command(CommandId::NewProject);
+        } else if open {
+            self.execute_command(CommandId::OpenProject);
+        }
+    }
+
+    /// Launcher status: project operation state and the active appearance profile.
+    fn launcher_status(&self, ui: &mut egui::Ui) {
+        if self.project.is_loading() {
+            ui.spinner();
+            ui.label("Opening project…");
+        } else {
+            ui.label("Ready");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.weak(Self::theme_density_label(ui));
+        });
+    }
+
     /// Invoke an existing checked command with the shared accessible vector icon.
     fn toolbar_command(
         &mut self,
@@ -3382,6 +3565,36 @@ impl App {
     ) {
         let unavailable = self.command_availability(id);
         let response = toolbar_icon(ui, icon, label, label, None, unavailable.is_none());
+        if let Some(reason) = unavailable {
+            response.on_disabled_hover_text(reason);
+        } else if response.clicked() {
+            self.execute_command(id);
+        }
+    }
+
+    /// Invoke an existing checked command as an icon plus visible text label.
+    /// The accessible name stays `name`; state is carried by the label text.
+    /// `action` is the toolbar entry (command, icon, accessible name).
+    fn toolbar_labeled_command(
+        &mut self,
+        ui: &mut egui::Ui,
+        (id, icon, name): (CommandId, ToolbarIcon, &str),
+        label: &str,
+        reserve: &[&str],
+        accent: Option<toolbar_icons::ToolbarAccent>,
+    ) {
+        let unavailable = self.command_availability(id);
+        let response = toolbar_icons::toolbar_labeled(
+            ui,
+            icon,
+            label,
+            reserve,
+            None,
+            name,
+            name,
+            accent,
+            unavailable.is_none(),
+        );
         if let Some(reason) = unavailable {
             response.on_disabled_hover_text(reason);
         } else if response.clicked() {
@@ -3421,6 +3634,7 @@ impl App {
         group: ToolbarGroup,
         capture_running: bool,
         recorder_budget: Option<canexus_core::ingest::BatchBudget>,
+        project_dirty: bool,
         overflow: bool,
     ) {
         let actions: &[(CommandId, ToolbarIcon, &str)] = match group {
@@ -3450,6 +3664,25 @@ impl App {
         for &(id, icon, label) in actions {
             if overflow {
                 self.menu_command(ui, id, label);
+            } else if id == CommandId::SaveLayout {
+                self.toolbar_labeled_command(
+                    ui,
+                    (id, icon, label),
+                    toolbar_save_label(project_dirty),
+                    &[TOOLBAR_SAVE_DIRTY_LABEL],
+                    None,
+                );
+            } else if id == CommandId::StartCapture {
+                let accent = capture_running.then(|| toolbar_icons::ToolbarAccent {
+                    color: design_system::success_color(ui.visuals()),
+                });
+                self.toolbar_labeled_command(
+                    ui,
+                    (id, icon, label),
+                    toolbar_start_label(capture_running),
+                    &[TOOLBAR_RUNNING_LABEL],
+                    accent,
+                );
             } else {
                 self.toolbar_command(ui, id, icon, label);
             }
@@ -3478,8 +3711,17 @@ impl App {
                 .x
         });
         let recording_width = text_width + 2.0 * ui.spacing().button_padding.x + 2.0 * gap;
-        let widths = [3.0 * button + gap, 2.0 * button + gap, recording_width];
-        let available = ui.available_width() - 3.0 * button;
+        let save_width = toolbar_icons::labeled_width(ui, TOOLBAR_SAVE_DIRTY_LABEL, None);
+        let start_width = toolbar_icons::labeled_width(ui, TOOLBAR_RUNNING_LABEL, None);
+        let palette_width = toolbar_icons::labeled_width(ui, "Command Palette…", Some("Ctrl+K"));
+        let widths = [
+            2.0 * button + save_width + 3.0 * gap,
+            button + start_width + 2.0 * gap,
+            recording_width,
+        ];
+        // Reserve the palette entry and the overflow menu on the right.
+        let available = ui.available_width() - palette_width - 3.0 * button;
+        let project_dirty = self.project_workspace_dirty();
         let (visible, overflow) = self.shell_preferences.value.partition(available, widths);
         for group in visible {
             ui.push_id(group.index(), |ui| {
@@ -3489,6 +3731,7 @@ impl App {
                         group,
                         capture_running,
                         recorder_budget.clone(),
+                        project_dirty,
                         false,
                     );
                 });
@@ -3499,30 +3742,54 @@ impl App {
         if restore_focus {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        let response = toolbar_icon(
-            ui,
-            ToolbarIcon::Search,
-            "Commands (Ctrl+K)",
-            "Open the command palette",
-            None,
-            true,
-        );
-        if restore_focus {
-            response.request_focus();
-        }
-        if response.clicked() {
-            response.request_focus();
-            if self.palette_open {
-                self.close_command_palette(ui.ctx());
-            } else {
-                request_command_palette(
-                    &mut self.palette_open,
-                    &mut self.palette_focus_pending,
-                    &mut self.palette_return_focus,
-                    Some(response.id),
-                );
+        // Right-aligned; the palette is created first so keyboard order is unchanged.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let response = toolbar_icons::toolbar_labeled(
+                ui,
+                ToolbarIcon::Search,
+                "Command Palette…",
+                &[],
+                Some("Ctrl+K"),
+                "Commands (Ctrl+K)",
+                "Open the command palette",
+                None,
+                true,
+            );
+            if restore_focus {
+                response.request_focus();
             }
-        }
+            if response.clicked() {
+                response.request_focus();
+                if self.palette_open {
+                    self.close_command_palette(ui.ctx());
+                } else {
+                    request_command_palette(
+                        &mut self.palette_open,
+                        &mut self.palette_focus_pending,
+                        &mut self.palette_return_focus,
+                        Some(response.id),
+                    );
+                }
+            }
+            self.toolbar_more_menu(
+                ui,
+                overflow,
+                capture_running,
+                recorder_budget,
+                project_dirty,
+            );
+        });
+    }
+
+    /// Overflow menu for toolbar groups that do not fit, plus local group settings.
+    fn toolbar_more_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        overflow: Vec<ToolbarGroup>,
+        capture_running: bool,
+        recorder_budget: Option<canexus_core::ingest::BatchBudget>,
+        project_dirty: bool,
+    ) {
         ds::menu(ui, "More", |ui| {
             for group in overflow {
                 ui.strong(group.label());
@@ -3531,6 +3798,7 @@ impl App {
                     group,
                     capture_running,
                     recorder_budget.clone(),
+                    project_dirty,
                     true,
                 );
                 ui.separator();
@@ -3540,26 +3808,33 @@ impl App {
     }
 
     /// The frame source is an explicit next-measurement configuration choice.
-    fn source_control(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// Inside a menu the choices are inline items: egui keeps one open popup
+    /// per viewport, so a ComboBox there would close the menu on open.
+    fn source_control(&mut self, ui: &mut egui::Ui, in_menu: bool) {
         let selectable = self.capture.is_none();
         let before = self.source_choice;
+        const CHOICES: [(SourceChoice, &str); 2] = [
+            (SourceChoice::Virtual, "Virtual CAN / CAN FD (demo)"),
+            (SourceChoice::Vector, "Vector (XL)"),
+        ];
         ui.add_enabled_ui(selectable, |ui| {
+            if in_menu {
+                ui.weak("Frame source of the next capture");
+                for (choice, label) in CHOICES {
+                    ui.selectable_value(&mut self.source_choice, choice, label);
+                }
+                return;
+            }
             egui::ComboBox::from_id_salt("capture-source")
                 .selected_text(match self.source_choice {
-                    SourceChoice::Virtual => "Virtual CAN / CAN FD (demo)",
-                    SourceChoice::Vector => "Vector (XL)",
+                    SourceChoice::Virtual => CHOICES[0].1,
+                    SourceChoice::Vector => CHOICES[1].1,
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.source_choice,
-                        SourceChoice::Virtual,
-                        "Virtual CAN / CAN FD (demo)",
-                    );
-                    ui.selectable_value(
-                        &mut self.source_choice,
-                        SourceChoice::Vector,
-                        "Vector (XL)",
-                    );
+                    for (choice, label) in CHOICES {
+                        ui.selectable_value(&mut self.source_choice, choice, label);
+                    }
                 })
                 .response
                 .on_hover_text("Frame source of the next capture");
@@ -3649,6 +3924,11 @@ impl App {
                     ui.colored_label(ui.visuals().warn_fg_color, reason);
                 }
             }
+            ui.label(self.managed_ram_text());
+            ui.label(format!(
+                "Trace evicted {} (history retention, not acquisition loss)",
+                snapshot.evicted
+            ));
             if let Some(pressure) = snapshot.pressure {
                 capture_pressure_status(ui, pressure);
             }
@@ -3659,7 +3939,62 @@ impl App {
                 ui.label("Waiting for previous capture memory release");
             }
         });
-        acquisition_loss_status(ui, snapshot);
+    }
+
+    /// Theme and density label shared by the launcher and the application status bar.
+    fn theme_density_label(ui: &egui::Ui) -> String {
+        let density = match design_system::current_density(ui.ctx()) {
+            design_system::Density::Compact => "Compact",
+            design_system::Density::Comfortable => "Comfortable",
+        };
+        let theme = match ui.ctx().theme() {
+            egui::Theme::Dark => "Dark",
+            egui::Theme::Light => "Light",
+        };
+        format!("{theme} · {density}")
+    }
+
+    /// Project-first status bar: measurement state and counters at the left,
+    /// theme/density and diagnostics in a fixed-width right group.
+    fn application_status_bar(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        /// Width reserved for the right group so the left strip never overlaps it.
+        const RIGHT_WIDTH: f32 = 200.0;
+        let full = ui.available_rect_before_wrap();
+        let split = (full.right() - RIGHT_WIDTH).max(full.left());
+        let left = egui::Rect::from_min_max(full.min, egui::pos2(split, full.max.y));
+        let right = egui::Rect::from_min_max(egui::pos2(split, full.min.y), full.max);
+        let used = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+                self.measurement_status(ui, snapshot);
+            })
+            .response
+            .rect;
+        let height = used.height().max(ui.spacing().interact_size.y);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(
+                    right.min,
+                    egui::vec2(right.width(), height),
+                ))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                ui.weak(Self::theme_density_label(ui));
+                ui.separator();
+                self.shell_diagnostics(ui, snapshot);
+            },
+        );
+    }
+
+    /// Managed RAM summary for the project-first tooltip and Diagnostics menu.
+    fn managed_ram_text(&self) -> String {
+        match &self.resource_manager {
+            Ok(manager) => format!(
+                "Managed RAM {:.1}/{:.1} MiB",
+                manager.usage().live_bytes() as f64 / (1024.0 * 1024.0),
+                manager.profile().total_bytes() as f64 / (1024.0 * 1024.0),
+            ),
+            Err(error) => error.to_string(),
+        }
     }
 
     /// Render the existing runtime snapshot and service state without wrapping the dock area.
@@ -3696,18 +4031,50 @@ impl App {
                 // A stray test variable must never silently shrink retention.
                 ui.label(cap);
             }
-            let counters = format!(
-                "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
-                snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
-            );
-            let counter_response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
-                ui.colored_label(ui.visuals().warn_fg_color, counters)
+            let loss = snapshot.rejected != 0 || snapshot.receiver_loss != 0;
+            if self.project_first {
+                // Essential facts only; engineering details live in the tooltip and Diagnostics.
+                let counters = essential_counters_text(snapshot);
+                let mut text = egui::RichText::new(counters).monospace();
+                if loss {
+                    text = text.color(ui.visuals().warn_fg_color);
+                }
+                let counter_response = counter_slot(ui, text);
+                if loss {
+                    // Non-color cue for observable acquisition loss (REQ-UX-024).
+                    ui.colored_label(ui.visuals().warn_fg_color, "Loss detected");
+                }
+                if snapshot.evicted != 0 {
+                    // Eviction is retention, not acquisition loss, but must stay observable.
+                    ui.strong(format!("Trace evicted {}", snapshot.evicted));
+                }
+                let managed = self.managed_ram_text();
+                let area = ui.interact(
+                    counter_response.rect,
+                    counter_response.id.with("open-bus-statistics"),
+                    egui::Sense::click(),
+                );
+                area.clone().on_hover_text(format!(
+                    "{}\n{managed}\nClick to open Bus Statistics.",
+                    secondary_details_text(snapshot)
+                ));
+                if area.clicked() {
+                    self.execute_command(CommandId::ShowBusStatistics);
+                }
             } else {
-                ui.label(counters)
-            };
-            counter_response.on_hover_text(
-                "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
-            );
+                let counters = format!(
+                    "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
+                    snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
+                );
+                let counter_response = if loss {
+                    ui.colored_label(ui.visuals().warn_fg_color, counters)
+                } else {
+                    ui.label(counters)
+                };
+                counter_response.on_hover_text(
+                    "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
+                );
+            }
             self.recording.status(ui);
             if self.frozen[0].is_some() {
                 ui.label("View frozen");
@@ -3730,6 +4097,7 @@ impl App {
                 }
             }
             match &self.resource_manager {
+                Ok(_) if self.project_first => {}
                 Ok(manager) => {
                     let usage = manager.usage();
                     ui.label(format!(
@@ -3754,7 +4122,7 @@ impl App {
                             peak + query.state.peak_bytes,
                         )
                     });
-            if held > 0 {
+            if held > 0 && !self.project_first {
                 const MIB: f64 = 1024.0 * 1024.0;
                 ui.label(format!(
                     "Search index {:.1} MiB (scan peak {:.1})",
@@ -3765,7 +4133,7 @@ impl App {
                     "Whole-history Trace search results of both views. Held outside the managed RAM budget.",
                 );
             }
-            if let Some(pressure) = snapshot.pressure {
+            if let Some(pressure) = snapshot.pressure.filter(|_| !self.project_first) {
                 capture_pressure_status(ui, pressure);
             }
             if let Some(spill) = &snapshot.spill {
@@ -4559,6 +4927,59 @@ impl App {
             ),
             None => self.hardware.request(),
         }
+    }
+
+    /// Feeds status changes of this frame into the Write Console.
+    fn observe_write_console(&mut self) {
+        let (loss, capture_error) = self
+            .output
+            .lock()
+            .map(|snapshot| {
+                (
+                    snapshot.rejected != 0 || snapshot.receiver_loss != 0,
+                    snapshot.error.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let recording = self.recording.recording_view();
+        let stage = match recording.phase {
+            recording_controller::RecordingPhaseView::Idle => write_console::RecordingStage::Idle,
+            recording_controller::RecordingPhaseView::Starting
+            | recording_controller::RecordingPhaseView::Recording => {
+                write_console::RecordingStage::Active
+            }
+            recording_controller::RecordingPhaseView::Finalizing => {
+                write_console::RecordingStage::Finalizing
+            }
+            recording_controller::RecordingPhaseView::Complete => {
+                write_console::RecordingStage::Complete
+            }
+            recording_controller::RecordingPhaseView::Failed => {
+                write_console::RecordingStage::Failed
+            }
+        };
+        let workspace = self.project.workspace_message().map(|message| {
+            match self.project.workspace_message_kind() {
+                StatusKind::Error => (message, write_console::Severity::Error),
+                StatusKind::Warning => (message, write_console::Severity::Warning),
+                _ => (message, write_console::Severity::Info),
+            }
+        });
+        self.write_console.observe(write_console::Observed {
+            layout_message: self.layout_message.as_deref(),
+            error: self.error.as_deref().or(capture_error.as_deref()),
+            workspace_message: workspace,
+            project_error: self.project.error(),
+            measurement_active: self.capture.is_some(),
+            recording: stage,
+            recording_error: recording.error.as_deref(),
+            project: self
+                .project
+                .open_project()
+                .and_then(|project| project.instance.project_file().file_name())
+                .and_then(|name| name.to_str()),
+            loss,
+        });
     }
 
     fn start(&mut self) {
@@ -5576,15 +5997,29 @@ impl eframe::App for App {
             self.capture.is_some(),
             ui.ctx(),
         );
+        self.observe_write_console();
+        self.project
+            .set_script_console_mirror(self.write_console.view.mirror_scripts);
+        let console = &mut self.write_console.console;
+        self.project
+            .drain_script_console(&mut |severity, source, text| {
+                console.push(severity, source, text)
+            });
         if self.project_first && self.project.open_project().is_none() {
-            if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true).clicked() {
-                self.shell_preferences.open_settings();
+            self.launcher_shortcuts(ui.ctx());
+            design_system::native_scope(ui, |ui| {
+                ds::chrome(ui, ChromeKind::Menu, |ui| self.launcher_menu_bar(ui));
+            });
+            egui::Panel::bottom("launcher-status").show(ui, |ui| {
+                design_system::native_scope(ui, |ui| {
+                    ds::chrome(ui, ChromeKind::StatusBar, |ui| self.launcher_status(ui));
+                });
+            });
+            match self.project.welcome(ui) {
+                Some(project_ui::WelcomeAction::Settings) => self.shell_preferences.open_settings(),
+                Some(project_ui::WelcomeAction::About) => self.execute_command(CommandId::About),
+                None => {}
             }
-            if ui.button("About").clicked() {
-                self.about_open = true;
-                self.about_focus_pending = true;
-            }
-            self.project.welcome(ui);
             self.about_dialog(ui.ctx());
             if self.project.is_loading() {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
@@ -5786,7 +6221,7 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Measurement");
                 ui.separator();
-                self.source_control(ui);
+                self.source_control(ui, false);
                 let start_reason = self.command_availability(CommandId::StartCapture);
                 let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
                 if let Some(reason) = start_reason {
@@ -5889,9 +6324,7 @@ impl eframe::App for App {
             egui::Panel::bottom("application-status").show(ui, |ui| {
                 design_system::native_scope(ui, |ui| {
                     ds::chrome(ui, ChromeKind::StatusBar, |ui| {
-                        self.shell_diagnostics(ui, &snapshot);
-                        ui.separator();
-                        self.measurement_status(ui, &snapshot);
+                        self.application_status_bar(ui, &snapshot);
                     });
                 });
             });
@@ -6051,11 +6484,17 @@ impl eframe::App for App {
                     plot_jump: &mut plot_jump,
                     bus_stats: &self.bus_stats,
                     bus_stats_capture_active: capture_running,
+                    write_console: &mut self.write_console,
                     service: service_link.clone(),
                 }
             };
         }
 
+        let empty_work_area_hint = self
+            .project_pages
+            .as_ref()
+            .filter(|_| self.project_first)
+            .and_then(project_pages::ProjectPages::root_empty_hint);
         let next_layout = {
             let mut panels = make_panels!(
                 self.project_pages
@@ -6071,14 +6510,27 @@ impl eframe::App for App {
                 ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
                 None
             } else {
-                match self.next_dock.show(
+                let work_area = ui.available_rect_before_wrap();
+                let drawn = self.next_dock.show(
                     ui,
                     dock_id,
                     &self.layout,
                     &mut panels,
                     &monitor_update.monitors,
                     monitor_update.waiting,
-                ) {
+                );
+                if let Some(hint) = empty_work_area_hint {
+                    // Painted after the dock so its background cannot cover the hint.
+                    let tokens = design_system::theme_for(ui.visuals());
+                    ui.painter().text(
+                        work_area.center(),
+                        egui::Align2::CENTER_CENTER,
+                        hint,
+                        design_system::TypographyRole::BodyMd.font(),
+                        tokens.on_surface_variant,
+                    );
+                }
+                match drawn {
                     Ok(drawn) => {
                         if let Some(error) = drawn.error {
                             self.layout_message = Some(error);
@@ -6409,15 +6861,63 @@ fn acquisition_loss_status(ui: &mut egui::Ui, snapshot: &Snapshot) {
     response.on_hover_text("Acquisition loss counters; Trace retention eviction is separate.");
 }
 
-fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
-    ui.label(format!(
+/// Essential project-first counters: accepted events and acquisition losses.
+fn essential_counters_text(snapshot: &Snapshot) -> String {
+    format!(
+        "Accepted {}   RAM rejected {}   Queue lost {}",
+        snapshot.accepted, snapshot.rejected, snapshot.receiver_loss
+    )
+}
+
+/// Secondary engineering details shown in the counter tooltip.
+fn secondary_details_text(snapshot: &Snapshot) -> String {
+    let mut text = format!(
+        "RAM rejection and queue loss are acquisition losses. Trace evicted {} is history retention.",
+        snapshot.evicted
+    );
+    if let Some(pressure) = snapshot.pressure {
+        text.push('\n');
+        text.push_str(&capture_pressure_text(pressure));
+    }
+    text.push_str("\nFull details: Diagnostics menu.");
+    text
+}
+
+/// Show a monospace counter label in a slot that only ever grows, so digits changing
+/// never shift the controls after it.
+fn counter_slot(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+    let id = ui.scope_id().with("counter-slot-width");
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+    // Reserve room for "Accepted 0000000   RAM rejected 0000   Queue lost 0000".
+    let minimum = char_width * 56.0;
+    let remembered: f32 = ui.ctx().data(|data| data.get_temp(id)).unwrap_or(minimum);
+    let height = ui.spacing().interact_size.y;
+    let response = ui
+        .allocate_ui_with_layout(
+            egui::vec2(remembered.max(minimum), height),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend)),
+        )
+        .inner;
+    let width = response.rect.width().max(remembered).max(minimum);
+    ui.ctx().data_mut(|data| data.insert_temp(id, width));
+    response
+}
+
+fn capture_pressure_text(pressure: CapturePressure) -> String {
+    format!(
         "Receiver queue peak {}/{} batches · shared batch backing peak {:.1} KiB, soft target {:.1} KiB, hard ceiling {:.1} KiB",
         pressure.queue_peak_batches,
         pressure.queue_capacity_batches,
         pressure.shared_batch_peak_bytes as f64 / 1024.0,
         pressure.shared_batch_target_bytes as f64 / 1024.0,
         pressure.shared_batch_limit_bytes as f64 / 1024.0,
-    ));
+    )
+}
+
+fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
+    ui.label(capture_pressure_text(pressure));
 }
 
 fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
@@ -6627,6 +7127,21 @@ mod tests {
     };
     use craft_ui::docking::Floating;
 
+    #[test]
+    fn essential_and_secondary_status_text_are_split() {
+        let snapshot = Snapshot {
+            accepted: 61,
+            evicted: 3,
+            ..Snapshot::default()
+        };
+        let essential = essential_counters_text(&snapshot);
+        assert_eq!(essential, "Accepted 61   RAM rejected 0   Queue lost 0");
+        assert!(!essential.contains("evicted") && !essential.contains("Receiver"));
+        let secondary = secondary_details_text(&snapshot);
+        assert!(secondary.contains("Trace evicted 3"));
+        assert!(secondary.contains("Diagnostics"));
+    }
+
     fn run_ui_frame(
         context: &egui::Context,
         input: egui::RawInput,
@@ -6671,6 +7186,54 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn trace_status_overlay_lets_header_clicks_through() {
+        let context = egui::Context::default();
+        let mut trace = Trace {
+            unseen_label: Some("123456789 new since pause".to_owned()),
+            ..Default::default()
+        };
+        let snapshot = Snapshot::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let header = std::cell::Cell::new(egui::Rect::NOTHING);
+        let clicked = std::cell::Cell::new(false);
+        let mut frame = |events: Vec<egui::Event>| {
+            run_ui_frame(
+                &context,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: events.clone(),
+                    ..Default::default()
+                },
+                |ui| {
+                    Panels::trace_status(ui, &snapshot, 0, false, &mut trace, Panel::Trace);
+                    let response =
+                        ui.add_sized([ui.available_width(), 24.0], egui::Button::new("Header"));
+                    header.set(response.rect);
+                    clicked.set(clicked.get() || response.clicked());
+                },
+            );
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        // Right end of the header, where the status overlay is drawn.
+        let point = egui::pos2(header.get().right() - 10.0, header.get().center().y);
+        frame(vec![egui::Event::PointerMoved(point)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        frame(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(clicked.get(), "status overlay swallowed a header click");
     }
 
     #[test]
@@ -6719,6 +7282,11 @@ mod tests {
                         let toolbar_end = ui.label("Toolbar anchor").rect;
                         Panels::trace_status(ui, &snapshot, 0, false, &mut trace, Panel::Trace);
                         let table_start = ui.label("Table anchor").rect;
+                        let spacing = ui.spacing().item_spacing.y;
+                        assert!(
+                            (table_start.min.y - toolbar_end.max.y - spacing).abs() < 0.5,
+                            "idle or live status reserved a band at width {width}, step {step}"
+                        );
                         anchors = Some((toolbar_end, table_start));
                     },
                 );
@@ -8215,6 +8783,37 @@ mod tests {
     }
 
     #[test]
+    fn new_project_trace_widget_starts_with_filters_collapsed() {
+        let mut trace = Trace {
+            filters_open: true,
+            ..Trace::default()
+        };
+        project_pages::TraceView::default().restore(&mut trace, false);
+        assert!(!trace.filters_open, "new widget starts collapsed");
+        let mut source = Trace::default();
+        source.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        project_pages::TraceView::from_trace(&source).restore(&mut trace, false);
+        assert!(trace.filters_open, "saved active filters stay visible");
+    }
+
+    #[test]
+    fn active_filter_summary_is_visible_only_when_filtering() {
+        assert_eq!(active_filter_chip_label(0), None);
+        assert_eq!(active_filter_chip_label(2).as_deref(), Some("2 active"));
+        let mut trace = Trace::default();
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        assert_eq!(
+            active_view_filter_count(controls, TraceMode::Chronological),
+            0
+        );
+        controls.id = "123".into();
+        assert_eq!(
+            active_view_filter_count(controls, TraceMode::Chronological),
+            1
+        );
+    }
+
+    #[test]
     fn restored_active_filters_expand_the_filter_row_and_none_leaves_it_collapsed() {
         let mut primary = Trace::default();
         let mut comparison = Trace {
@@ -8937,6 +9536,14 @@ mod tests {
         assert_eq!(old.time_mode, TimeMode::Relative);
         assert_eq!(old.number_base, NumberBase::Hex);
         assert_eq!(old.chronological.id, "123");
+    }
+
+    #[test]
+    fn toolbar_labels_carry_state_without_color() {
+        assert_eq!(toolbar_save_label(false), "Save Project");
+        assert_eq!(toolbar_save_label(true), "Save Project*");
+        assert_eq!(toolbar_start_label(false), "Start");
+        assert_eq!(toolbar_start_label(true), "Running");
     }
 
     #[test]

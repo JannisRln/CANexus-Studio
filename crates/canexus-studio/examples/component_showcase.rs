@@ -770,7 +770,7 @@ impl eframe::App for App {
         embed::before_input(ctx, |_| {
             FrameInput::new(design_system::craft_next::root_appearance(
                 RootEnv::new(),
-                self.theme,
+                ctx.theme(),
                 design_system::current_density(ctx),
             ))
         });

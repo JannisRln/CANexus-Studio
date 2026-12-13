@@ -473,6 +473,12 @@ pub(crate) struct FolderPicker {
     path: PathInput,
     listing: Option<FolderListing>,
     job: Option<mpsc::Receiver<io::Result<FolderListing>>>,
+    /// Location text shown when the running scan started; a scan result only
+    /// replaces the field if the user has not edited it since.
+    scanned_text: String,
+    /// Navigation requested while a scan was running; started once it ends,
+    /// so at most one folder worker runs at a time.
+    pending: Option<PathBuf>,
     error: Option<String>,
 }
 
@@ -497,9 +503,11 @@ impl FolderPicker {
 
     fn scan(&mut self, path: PathBuf) {
         if self.job.is_some() {
+            self.pending = Some(path);
             return;
         }
         self.path.set_path(&path);
+        self.scanned_text = self.path.text.clone();
         self.error = None;
         self.listing = None;
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -517,7 +525,10 @@ impl FolderPicker {
         if let Some(job) = &self.job {
             match job.try_recv() {
                 Ok(Ok(listing)) => {
-                    self.path.set_path(&listing.directory);
+                    // Typing during a scan must survive its completion.
+                    if self.path.text == self.scanned_text {
+                        self.path.set_path(&listing.directory);
+                    }
                     self.listing = Some(listing);
                     self.job = None;
                 }
@@ -532,6 +543,11 @@ impl FolderPicker {
                 }
             }
         }
+        if self.job.is_none() {
+            if let Some(path) = self.pending.take() {
+                self.scan(path);
+            }
+        }
     }
 
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
@@ -542,17 +558,17 @@ impl FolderPicker {
         let mut selected = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(self.job.is_none(), |ui| {
-                    ds::text_field(
-                        ui,
-                        "Location",
-                        egui::TextEdit::singleline(&mut self.path.text)
-                            .desired_width(240.0)
-                            .char_limit(MAX_PATH_BYTES),
-                        false,
-                    );
-                });
-                if ds::button(ui, ButtonKind::Primary, "Go", self.job.is_none()).clicked() {
+                // Location stays editable while a folder is read; Go during a
+                // scan is queued until that scan ends.
+                ds::text_field(
+                    ui,
+                    "Location",
+                    egui::TextEdit::singleline(&mut self.path.text)
+                        .desired_width(240.0)
+                        .char_limit(MAX_PATH_BYTES),
+                    false,
+                );
+                if ds::button(ui, ButtonKind::Primary, "Go", true).clicked() {
                     navigate = Some(PathBuf::from(self.path.value().trim()));
                 }
                 if ds::button(ui, ButtonKind::Quiet, "Cancel", true).clicked() {
@@ -616,6 +632,62 @@ impl FolderPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Waits until the picker's folder worker has delivered its result.
+    fn settle(picker: &mut FolderPicker) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while picker.is_loading() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "folder scan did not finish"
+            );
+            picker.poll();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn typing_during_a_folder_scan_survives_and_go_is_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let mut picker = FolderPicker::default();
+        // A scan whose result has not been polled yet.
+        let (sender, receiver) = mpsc::sync_channel(1);
+        picker.path.set_path(root.path());
+        picker.scanned_text = picker.path.text.clone();
+        picker.job = Some(receiver);
+        // The user types a new location and presses Go while it runs.
+        picker.path.text = target.display().to_string();
+        picker.scan(target.clone());
+        assert!(picker.pending.is_some());
+        sender
+            .send(Ok(FolderListing {
+                directory: root.path().to_path_buf(),
+                children: Vec::new(),
+                truncated: false,
+            }))
+            .unwrap();
+        picker.poll();
+        // The finished scan did not overwrite the typed text; Go now runs.
+        assert_eq!(picker.path.value(), target.display().to_string());
+        settle(&mut picker);
+        let listing = picker.listing.as_ref().expect("queued navigation listed");
+        assert_eq!(listing.directory, fs::canonicalize(&target).unwrap());
+        assert!(picker.pending.is_none());
+    }
+
+    #[test]
+    fn an_unedited_location_follows_the_scanned_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut picker = FolderPicker::default();
+        picker.scan(root.path().to_path_buf());
+        settle(&mut picker);
+        assert_eq!(
+            picker.path.value(),
+            fs::canonicalize(root.path()).unwrap().display().to_string()
+        );
+    }
 
     #[test]
     fn new_project_is_root_only_and_never_overwrites_existing_manifest() {

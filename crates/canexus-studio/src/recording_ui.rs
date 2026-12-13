@@ -369,7 +369,7 @@ impl RecordingUi {
         recorder_budget: Option<BatchBudget>,
     ) {
         if self.controller.is_recording() || self.controller.is_starting() {
-            if components::button(ui, ButtonKind::Secondary, "Stop recording", true).clicked() {
+            if components::button(ui, ButtonKind::Destructive, "Stop recording", true).clicked() {
                 self.controller.stop();
             }
         } else {
@@ -386,7 +386,8 @@ impl RecordingUi {
             } else {
                 None
             };
-            let response = components::button(ui, ButtonKind::Primary, "Record…", reason.is_none());
+            let response =
+                components::button(ui, ButtonKind::Secondary, "Record…", reason.is_none());
             if let Some(reason) = reason {
                 response.on_disabled_hover_text(reason);
             } else if response.clicked() {
@@ -731,22 +732,30 @@ impl RecordingUi {
         }
     }
 
+    /// Current recording lifecycle view (read-only; used by the Write Console).
+    #[must_use]
+    pub fn recording_view(&self) -> RecordingView {
+        self.controller.view()
+    }
+
     /// Status text for recording and offline playback (one wrapped row).
     pub fn status(&self, ui: &mut egui::Ui) {
         let view = self.controller.view();
         if view.phase != RecordingPhaseView::Idle {
+            // The status bar shows the essentials; full counters, telemetry
+            // and the destination are in the hover text.
             components::status(
                 ui,
                 recording_status_kind(&view),
-                &recording_status_text(&view),
-            );
-        }
-        if view.phase != RecordingPhaseView::Idle {
-            ui.label(recording_telemetry_text(&view)).on_hover_text(
-                "Active time excludes startup, pre-trigger history and finalization. \
+                &recording_status_compact(&view),
+            )
+            .on_hover_text(format!(
+                "{}\n{}\n\nActive time excludes startup, pre-trigger history and finalization. \
                  Encoded rate is sampled from format counters, not disk throughput. \
                  Queue occupancy excludes the in-flight batch.",
-            );
+                recording_status_text(&view),
+                recording_telemetry_text(&view),
+            ));
         }
         if let Some(error) = &view.error {
             components::status(ui, StatusKind::Error, &format!("Recording: {error}"));
@@ -1227,6 +1236,31 @@ fn recording_telemetry_text(view: &RecordingView) -> String {
 
 /// One-line recording status: state, frames, bytes, segments and loss.
 #[must_use]
+/// Short status-bar form: state, frames and size; losses only when nonzero.
+pub fn recording_status_compact(view: &RecordingView) -> String {
+    let state = match view.phase {
+        RecordingPhaseView::Idle => "Not recording",
+        RecordingPhaseView::Starting => "Recording starting",
+        RecordingPhaseView::Recording => "Recording",
+        RecordingPhaseView::Finalizing => "Recording finalizing",
+        RecordingPhaseView::Complete => "Recording complete",
+        RecordingPhaseView::Failed => "Recording FAILED",
+    };
+    if !view.counters_known {
+        return format!("{state}: counters unavailable");
+    }
+    let counters = view.counters;
+    let mut text = format!(
+        "{state}: {} frames · {:.1} KiB",
+        counters.frames,
+        counters.bytes as f64 / 1024.0
+    );
+    if counters.lost != 0 {
+        text.push_str(&format!(" · {} lost", counters.lost));
+    }
+    text
+}
+
 pub fn recording_status_text(view: &RecordingView) -> String {
     let state = match view.phase {
         RecordingPhaseView::Idle => "Not recording",
@@ -1439,6 +1473,11 @@ mod tests {
         view.counters.upstream_lost = 1;
         view.counters.rejected = 2;
         assert!(recording_status_text(&view).contains("3 lost (1 upstream, 2 rejected)"));
+        let compact = recording_status_compact(&view);
+        assert!(
+            compact.contains(" frames · ") && compact.ends_with(" · 3 lost"),
+            "{compact}"
+        );
         assert_eq!(recording_status_kind(&view), StatusKind::Warning);
         view.error = Some("write failed".into());
         assert_eq!(recording_status_kind(&view), StatusKind::Error);

@@ -14,6 +14,7 @@ use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
 };
+use canexus_studio::toolbar_icons::{toolbar_icon, ToolbarIcon};
 use craft_ui::{
     docking::{Floating, Layout, Node},
     layout::{SplitAxis, SplitSize},
@@ -57,6 +58,7 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.bus_statistics", "Bus Statistics"),
     ("builtin.access_audit", "Access & Audit"),
     ("builtin.scripts", "Script Manager"),
+    ("builtin.write_console", "Write Console"),
 ];
 
 fn catalog_matches(kind: &str, label: &str, query: &str) -> bool {
@@ -102,7 +104,7 @@ impl TraceView {
         workspace_layout::validate_preferences(&self.preferences).map_err(|error| error.to_string())
     }
 
-    pub(crate) fn restore(self, trace: &mut Trace, comparison: bool) {
+    pub(crate) fn restore(self, trace: &mut Trace, _comparison: bool) {
         let bookmarks = std::rc::Rc::clone(&trace.bookmarks);
         trace.query.reset();
         *trace = Trace {
@@ -113,7 +115,9 @@ impl TraceView {
                 TraceMode::Chronological
             },
             side_tools: self.side_tools,
-            filters_open: !comparison,
+            // A new widget starts with the filter editor collapsed (REQ-UX-025);
+            // active filters re-open it below so filtering is never hidden.
+            filters_open: false,
             bookmarks,
             ..Trace::default()
         };
@@ -161,6 +165,7 @@ enum View {
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
     Scripts,
+    WriteConsole,
     Native(NativeWidget),
     Unavailable(String),
 }
@@ -194,6 +199,7 @@ impl Binding {
         matches!(self.view, View::MeasurementConfiguration)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_extra(
         &mut self,
         ui: &mut egui::Ui,
@@ -202,8 +208,10 @@ impl Binding {
         active: bool,
         project: &crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
+        console: &mut crate::write_console::Host,
     ) {
         match &mut self.view {
+            View::WriteConsole => console.show(ui),
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
             }
@@ -371,6 +379,8 @@ fn read_view(
         }
         "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
         "builtin.scripts" => Err("Unsupported Script Manager configuration".into()),
+        "builtin.write_console" if config.is_empty() => Ok(View::WriteConsole),
+        "builtin.write_console" => Err("Write Console does not accept instance settings".into()),
         _ if slot.is_some() && config.is_empty() => Ok(View::Stateless),
         _ if slot.is_some() => Err("This renderer does not support the saved configuration".into()),
         _ if CATALOG.iter().any(|(kind, _)| *kind == instance.kind) => Err(
@@ -412,6 +422,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
         View::Scripts
+        | View::WriteConsole
         | View::Stateless
         | View::Inspector
         | View::MeasurementConfiguration
@@ -473,6 +484,7 @@ fn projected_binding(
         | View::Inspector
         | View::Xcp(_)
         | View::Scripts
+        | View::WriteConsole
         | View::Native(_)
         | View::Trace(_)
         | View::Plot(_)
@@ -1130,6 +1142,101 @@ fn window_menu(ui: &mut egui::Ui, page: &str, windows: &WindowPlacement) -> Opti
 }
 
 /// Shared page creation form. The originating host owns the transaction.
+/// Bounded height of an inline choice list inside a menu, in logical points.
+const INLINE_CHOICE_HEIGHT: f32 = 160.0;
+
+/// Minimum width kept for page tabs before the page actions collapse.
+const MIN_TAB_WIDTH: f32 = 240.0;
+/// Width reserved for the collapsed `Page` overflow button.
+const OVERFLOW_WIDTH: f32 = 84.0;
+
+/// Width split of a page strip row between tabs and right-aligned actions.
+struct ActionBudget {
+    id: egui::Id,
+    collapsed: bool,
+    measure: bool,
+    tabs_width: f32,
+}
+
+impl ActionBudget {
+    /// Plan the row from the previously measured width of the full action group.
+    fn new(ui: &egui::Ui, id: egui::Id, collapsible: bool) -> Self {
+        let spacing = ui.spacing().item_spacing.x;
+        let plus = ui.spacing().interact_size.y + spacing;
+        let available = ui.available_width();
+        let full = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(520.0);
+        let collapsed = collapsible && available - plus - full - spacing < MIN_TAB_WIDTH;
+        let actions = if !collapsible {
+            0.0
+        } else if collapsed {
+            OVERFLOW_WIDTH
+        } else {
+            full
+        };
+        Self {
+            id,
+            collapsed,
+            measure: collapsible && !collapsed,
+            tabs_width: (available - plus - actions - spacing).max(0.0),
+        }
+    }
+
+    /// Render the actions right-aligned in the remaining row width.
+    fn show(self, ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+        // A scope with an explicit rectangle never triggers the wrapping of the
+        // chrome row, unlike a nested allocation spanning the remaining width.
+        let start = ui.cursor().min;
+        let rect = egui::Rect::from_min_max(
+            start,
+            egui::pos2(
+                ui.max_rect().right().max(start.x),
+                start.y + ui.spacing().interact_size.y,
+            ),
+        );
+        let width = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
+                    contents(ui);
+                    ui.min_rect().width()
+                },
+            )
+            .inner;
+        if self.measure {
+            let width = width + ui.spacing().item_spacing.x;
+            ui.ctx().data_mut(|d| d.insert_temp(self.id, width));
+        }
+    }
+}
+
+/// Per-widget move entries of a detached window page.
+fn detached_move_contents(
+    ui: &mut egui::Ui,
+    page: &WorkspacePage,
+    model: &WorkspaceDefinition,
+    action: &mut Option<PageAction>,
+) {
+    for widget in &page.widgets {
+        ui.menu_button(&widget.title, |ui| {
+            for target in model.pages().iter().filter(|target| target.id != page.id) {
+                if ui
+                    .add_enabled(widget_room(widget, target), egui::Button::new(&target.name))
+                    .clicked()
+                {
+                    *action = Some(PageAction::Workspace(WorkspaceCommand::MoveWidget {
+                        widget: widget.id.clone(),
+                        page: target.id.clone(),
+                        tabs: target_tabs(target),
+                    }));
+                    ui.close();
+                }
+            }
+        });
+    }
+}
+
 fn create_page_menu(
     ui: &mut egui::Ui,
     model: Option<&WorkspaceDefinition>,
@@ -1137,8 +1244,10 @@ fn create_page_menu(
     new_page_title: &mut String,
 ) -> Option<(String, String)> {
     let mut command = None;
-    let menu = ds::menu(ui, "+", |ui| {
-        ds::text_field(
+    let focus_id = ui.make_persistent_id("page-create-initial-focus");
+    let menu = ds::form_menu(ui, "+", |ui| {
+        ui.strong("New page");
+        let name_field = ds::text_field(
             ui,
             "Page file name (required)",
             egui::TextEdit::singleline(&mut *new_page_name)
@@ -1146,7 +1255,16 @@ fn create_page_menu(
                 .hint_text("engine-analysis"),
             false,
         );
-        ds::text_field(
+        // Type immediately after opening; focus is requested once per opening.
+        let focused_once = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(focus_id))
+            .is_some();
+        if !focused_once {
+            name_field.request_focus();
+            ui.ctx().data_mut(|data| data.insert_temp(focus_id, true));
+        }
+        let title_field = ds::text_field(
             ui,
             "Display title (optional)",
             egui::TextEdit::singleline(&mut *new_page_title)
@@ -1167,13 +1285,11 @@ fn create_page_menu(
                 "Use lowercase letters, digits, - and _. Start with a letter.",
             );
         }
-        if ds::button(
-            ui,
-            ButtonKind::Primary,
-            "Create page",
-            valid && !duplicate && page_count < MAX_WORKSPACE_PAGES,
-        )
-        .clicked()
+        let can_create = valid && !duplicate && page_count < MAX_WORKSPACE_PAGES;
+        let submitted = (name_field.lost_focus() || title_field.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if ds::button(ui, ButtonKind::Primary, "Create page", can_create).clicked()
+            || (submitted && can_create)
         {
             let id = new_page_name.to_owned();
             let name = if new_page_title.trim().is_empty() {
@@ -1187,6 +1303,10 @@ fn create_page_menu(
             ui.close();
         }
     });
+    if menu.inner.is_none() {
+        // Closed: the next opening focuses the name field again.
+        ui.ctx().data_mut(|data| data.remove::<bool>(focus_id));
+    }
     menu.response.on_hover_text("Create page");
     command
 }
@@ -1361,6 +1481,16 @@ pub(crate) enum WidgetChromeAction {
     Close(String),
 }
 
+/// Side length of one square chrome icon button (matches `toolbar_icon`).
+fn widget_chrome_icon_side(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y.max(24.0)
+}
+
+/// Width reserved for the two icon actions at the right edge of the chrome.
+fn widget_chrome_actions_width(ui: &egui::Ui) -> f32 {
+    2.0 * widget_chrome_icon_side(ui) + 2.0 * ui.spacing().item_spacing.x
+}
+
 pub(crate) fn widget_chrome(
     ui: &mut egui::Ui,
     binding: &Binding,
@@ -1368,32 +1498,46 @@ pub(crate) fn widget_chrome(
     maximized: bool,
 ) -> Option<WidgetChromeAction> {
     let mut action = None;
+    // The dock tab strip already names the widget, so the chrome is one slim
+    // row: an unlabelled drag handle on the left and compact icon actions on
+    // the right.
     ui.horizontal(|ui| {
-        let handle = ui
-            .add(
-                egui::Button::new(binding.title())
-                    .truncate()
-                    .frame(false)
-                    .sense(egui::Sense::drag()),
-            )
-            .on_hover_text("Drag to another page tab to move this widget");
+        let side = widget_chrome_icon_side(ui);
+        let handle_width = (ui.available_width() - widget_chrome_actions_width(ui)).max(0.0);
+        let (_, handle) =
+            ui.allocate_exact_size(egui::vec2(handle_width, side), egui::Sense::drag());
+        handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, binding.title()));
+        let handle = handle.on_hover_text("Drag to another page tab to move this widget");
         handle.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
             source: page.to_owned(),
             widget: binding.instance.id.clone(),
         }));
-        let label = if maximized { "Restore" } else { "Maximize" };
-        if ui
-            .small_button(label)
-            .accessible_name(format!("{label} {}", binding.title()))
-            .clicked()
+        let (icon, label) = if maximized {
+            (ToolbarIcon::Restore, "Restore")
+        } else {
+            (ToolbarIcon::Maximize, "Maximize")
+        };
+        if toolbar_icon(
+            ui,
+            icon,
+            &format!("{label} {}", binding.title()),
+            &format!("{label} this widget"),
+            None,
+            true,
+        )
+        .clicked()
         {
             action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
         }
-        if ui
-            .small_button("Close")
-            .accessible_name(format!("Close widget {}", binding.title()))
-            .on_hover_text("Close this widget; measurement continues")
-            .clicked()
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Close,
+            &format!("Close widget {}", binding.title()),
+            "Close this widget; measurement continues",
+            None,
+            true,
+        )
+        .clicked()
         {
             action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
         }
@@ -1576,6 +1720,21 @@ impl ProjectPages {
 
     pub(crate) fn has_root_pages(&self) -> bool {
         self.has_pages() && WindowPlacement::root_has_pages(&self.model)
+    }
+
+    /// Guidance for an empty main work area, or `None` when widgets are shown.
+    /// Text only: the page strip and Widgets menu remain the single entry points.
+    pub(crate) fn root_empty_hint(&self) -> Option<String> {
+        if !self.has_pages() {
+            return Some("Create a page with + in the page strip to start.".into());
+        }
+        if !self.has_root_pages() {
+            return Some("All pages are in detached windows.".into());
+        }
+        let page = active_page(&self.model);
+        page.widgets
+            .is_empty()
+            .then(|| format!("{} is empty. Add widgets from the Widgets menu.", page.name))
     }
 
     pub(crate) fn contains_visible_panel(&self, root: &Layout<Panel>, panel: Panel) -> bool {
@@ -1879,6 +2038,219 @@ impl ProjectPages {
         widgets_menu(ui, &self.model, page, native, busy).map(PageAction::Workspace)
     }
 
+    /// Body of the "Manage widget" form: rename, move or duplicate a widget.
+    fn manage_widget_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        command: &mut Option<WorkspaceCommand>,
+    ) {
+        let page = active_page(&self.model);
+        if !page
+            .widgets
+            .iter()
+            .any(|widget| widget.id == self.selected_widget)
+        {
+            self.selected_widget = page
+                .widgets
+                .first()
+                .map_or_else(String::new, |widget| widget.id.clone());
+        }
+        if !self.model.pages().iter().any(|p| p.id == self.target_page) {
+            self.target_page = page.id.clone();
+        }
+        let selected_before = self.selected_widget.clone();
+        // Inline lists: a ComboBox popup would replace (close) this menu,
+        // because egui keeps a single open popup per viewport.
+        ui.label("Widget");
+        egui::ScrollArea::vertical()
+            .id_salt("page-widget-source")
+            .max_height(INLINE_CHOICE_HEIGHT)
+            .show(ui, |ui| {
+                for widget in &page.widgets {
+                    ui.selectable_value(
+                        &mut self.selected_widget,
+                        widget.id.clone(),
+                        &widget.title,
+                    );
+                }
+            });
+        if self.widget_title.is_empty() || selected_before != self.selected_widget {
+            self.widget_title = page
+                .widgets
+                .iter()
+                .find(|widget| widget.id == self.selected_widget)
+                .map_or_else(String::new, |widget| widget.title.clone());
+        }
+        let title_label = ui.label("Widget title");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.widget_title)
+                .char_limit(128)
+                .hint_text("Widget title"),
+        )
+        .labelled_by(title_label.id);
+        if ui
+            .add_enabled(
+                !self.selected_widget.is_empty(),
+                egui::Button::new("Rename widget"),
+            )
+            .clicked()
+        {
+            *command = Some(WorkspaceCommand::RenameWidget {
+                widget: self.selected_widget.clone(),
+                title: self.widget_title.clone(),
+            });
+            ui.close();
+        }
+        ui.separator();
+        ui.label("Target page");
+        egui::ScrollArea::vertical()
+            .id_salt("page-widget-target")
+            .max_height(INLINE_CHOICE_HEIGHT)
+            .show(ui, |ui| {
+                for p in self.model.pages() {
+                    ui.selectable_value(&mut self.target_page, p.id.clone(), &p.name);
+                }
+            });
+        let selected = page
+            .widgets
+            .iter()
+            .find(|widget| widget.id == self.selected_widget);
+        let target = self.model.pages().iter().find(|p| p.id == self.target_page);
+        if let (Some(widget), Some(target)) = (selected, target) {
+            let room = widget_room(widget, target);
+            if ui
+                .add_enabled(
+                    room && target.id != page.id,
+                    egui::Button::new("Move widget"),
+                )
+                .clicked()
+            {
+                *command = Some(WorkspaceCommand::MoveWidget {
+                    widget: widget.id.clone(),
+                    page: target.id.clone(),
+                    tabs: target_tabs(target),
+                });
+                ui.close();
+            }
+            if ui
+                .add_enabled(room, egui::Button::new("Duplicate widget"))
+                .clicked()
+            {
+                let new_id = match fresh_id() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        ui.label(error);
+                        return;
+                    }
+                };
+                *command = Some(WorkspaceCommand::DuplicateWidget {
+                    widget: widget.id.clone(),
+                    new_id,
+                    title: format!("{} copy", widget.title),
+                    page: target.id.clone(),
+                    tabs: target_tabs(target),
+                });
+                ui.close();
+            }
+        }
+    }
+
+    /// Return-to-main entries for detached windows.
+    fn detached_windows_contents(&self, ui: &mut egui::Ui, action: &mut Option<PageAction>) {
+        for window in self.windows.groups() {
+            ui.label(format!("Window {}: {}", window.id, window.pages.join(", ")));
+            if ui
+                .button(format!("Return window {} pages to main", window.id))
+                .clicked()
+            {
+                *action = Some(PageAction::Window(WindowCommand::Close(window.id)));
+                ui.close();
+            }
+        }
+    }
+
+    /// Compact, right-aligned page actions living on the page strip row.
+    ///
+    /// Widgets are added right to left; `collapsed` folds every entry into one
+    /// `Page` overflow form so the tabs keep priority at narrow widths.
+    fn page_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        collapsed: bool,
+        window_action: &mut Option<PageAction>,
+        command: &mut Option<WorkspaceCommand>,
+    ) {
+        let detached = !self.windows.groups().is_empty();
+        if !self.has_root_pages() {
+            if !self.has_pages() {
+                ui.add(
+                    egui::Label::new(
+                        "Create your first page to add Trace, Graphics or other widgets.",
+                    )
+                    .truncate(),
+                );
+                ui.strong("No project pages yet");
+            } else {
+                if detached {
+                    ui.menu_button("Detached windows", |ui| {
+                        self.detached_windows_contents(ui, window_action);
+                    });
+                }
+                ui.strong("No pages in the main window");
+            }
+            return;
+        }
+        let summary = format!(
+            "{} | {} widgets",
+            active_page(&self.model).name,
+            active_page(&self.model).widgets.len()
+        );
+        let can_move = self.model.pages().len() > 1;
+        if collapsed {
+            ds::form_menu(ui, "Page", |ui| {
+                ui.strong(&summary);
+                ui.collapsing("Manage page", |ui| {
+                    let page = active_page(&self.model);
+                    if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
+                        *window_action = Some(action);
+                    }
+                });
+                ui.add_enabled_ui(can_move, |ui| {
+                    ui.toggle_value(&mut self.widget_transfer_open, "Move widgets")
+                        .on_hover_text("Show drag handles for moving widgets to another page");
+                });
+                ui.collapsing("Manage widget", |ui| {
+                    self.manage_widget_contents(ui, command)
+                });
+                if detached {
+                    ui.collapsing("Detached windows", |ui| {
+                        self.detached_windows_contents(ui, window_action);
+                    });
+                }
+            });
+            return;
+        }
+        ds::form_menu(ui, "Manage widget", |ui| {
+            self.manage_widget_contents(ui, command)
+        });
+        ui.add_enabled_ui(can_move, |ui| {
+            ui.toggle_value(&mut self.widget_transfer_open, "Move widgets")
+                .on_hover_text("Show drag handles for moving widgets to another page");
+        });
+        ds::form_menu(ui, "Manage page", |ui| {
+            let page = active_page(&self.model);
+            if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
+                *window_action = Some(action);
+            }
+        });
+        if detached {
+            ui.menu_button("Detached windows", |ui| {
+                self.detached_windows_contents(ui, window_action);
+            });
+        }
+        ui.strong(summary);
+    }
+
     pub(crate) fn controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -1887,14 +2259,17 @@ impl ProjectPages {
         let mut command = None;
         let mut window_action = None;
         // Page creation belongs to the page tab strip, including empty projects.
-        // Widget management remains a separate row.
+        // Page actions share the strip row; only the explicit move mode adds a row.
         design_system::native_scope(ui, |ui| {
             ds::chrome(ui, ChromeKind::PageStrip, |ui| {
-                let reserve = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
-                let width = (ui.available_width() - reserve).max(0.0);
+                let budget = ActionBudget::new(
+                    ui,
+                    ui.make_persistent_id("workspace-page-actions-width"),
+                    self.has_root_pages(),
+                );
                 egui::ScrollArea::horizontal()
                     .id_salt("workspace-page-tabs")
-                    .max_width(width)
+                    .max_width(budget.tabs_width)
                     .auto_shrink([true, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1931,7 +2306,7 @@ impl ProjectPages {
                                             );
                                         }
                                     }
-                                    ds::context_menu(&tab, |ui| {
+                                    ds::form_context_menu(&tab, |ui| {
                                         if let Some(action) =
                                             page_menu(ui, page, &self.model, &self.windows)
                                         {
@@ -1948,163 +2323,10 @@ impl ProjectPages {
                 {
                     command = Some(WorkspaceCommand::AddPage { id, name });
                 }
-            });
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if self.has_root_pages() {
-                ui.strong(format!(
-                    "{} | {} widgets",
-                    active_page(&self.model).name,
-                    active_page(&self.model).widgets.len()
-                ));
-                ui.separator();
-            } else if self.has_pages() {
-                ui.strong("No pages in the main window");
-            } else {
-                ui.strong("No project pages yet");
-            }
-            if !self.windows.groups().is_empty() {
-                ui.menu_button("Detached windows", |ui| {
-                    for window in self.windows.groups() {
-                        ui.label(format!("Window {}: {}", window.id, window.pages.join(", ")));
-                        if ui
-                            .button(format!("Return window {} pages to main", window.id))
-                            .clicked()
-                        {
-                            window_action =
-                                Some(PageAction::Window(WindowCommand::Close(window.id)));
-                            ui.close();
-                        }
-                    }
+                let collapsed = budget.collapsed;
+                budget.show(ui, |ui| {
+                    self.page_actions(ui, collapsed, &mut window_action, &mut command);
                 });
-            }
-            if !self.has_root_pages() {
-                if !self.has_pages() {
-                    ui.label("Create your first page to add Trace, Graphics or other widgets.");
-                }
-                return;
-            }
-            design_system::native_scope(ui, |ui| {
-                ds::menu(ui, "Manage page", |ui| {
-                    let page = active_page(&self.model);
-                    if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
-                        window_action = Some(action);
-                    }
-                });
-            });
-            ui.add_enabled_ui(self.model.pages().len() > 1, |ui| {
-                ui.toggle_value(&mut self.widget_transfer_open, "Move widgets")
-                    .on_hover_text("Show drag handles for moving widgets to another page");
-            });
-            ui.menu_button("Manage widget", |ui| {
-                let page = active_page(&self.model);
-                if !page
-                    .widgets
-                    .iter()
-                    .any(|widget| widget.id == self.selected_widget)
-                {
-                    self.selected_widget = page
-                        .widgets
-                        .first()
-                        .map_or_else(String::new, |widget| widget.id.clone());
-                }
-                if !self.model.pages().iter().any(|p| p.id == self.target_page) {
-                    self.target_page = page.id.clone();
-                }
-                let selected_before = self.selected_widget.clone();
-                let selected = page
-                    .widgets
-                    .iter()
-                    .find(|widget| widget.id == self.selected_widget);
-                egui::ComboBox::from_id_salt("page-widget-source")
-                    .selected_text(selected.map_or("Select widget", |widget| widget.title.as_str()))
-                    .show_ui(ui, |ui| {
-                        for widget in &page.widgets {
-                            ui.selectable_value(
-                                &mut self.selected_widget,
-                                widget.id.clone(),
-                                &widget.title,
-                            );
-                        }
-                    });
-                if self.widget_title.is_empty() || selected_before != self.selected_widget {
-                    self.widget_title = page
-                        .widgets
-                        .iter()
-                        .find(|widget| widget.id == self.selected_widget)
-                        .map_or_else(String::new, |widget| widget.title.clone());
-                }
-                let title_label = ui.label("Widget title");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.widget_title)
-                        .char_limit(128)
-                        .hint_text("Widget title"),
-                )
-                .labelled_by(title_label.id);
-                if ui
-                    .add_enabled(
-                        !self.selected_widget.is_empty(),
-                        egui::Button::new("Rename widget"),
-                    )
-                    .clicked()
-                {
-                    command = Some(WorkspaceCommand::RenameWidget {
-                        widget: self.selected_widget.clone(),
-                        title: self.widget_title.clone(),
-                    });
-                    ui.close();
-                }
-                let target = self.model.pages().iter().find(|p| p.id == self.target_page);
-                egui::ComboBox::from_id_salt("page-widget-target")
-                    .selected_text(target.map_or("Select page", |p| p.name.as_str()))
-                    .show_ui(ui, |ui| {
-                        for p in self.model.pages() {
-                            ui.selectable_value(&mut self.target_page, p.id.clone(), &p.name);
-                        }
-                    });
-                let selected = page
-                    .widgets
-                    .iter()
-                    .find(|widget| widget.id == self.selected_widget);
-                let target = self.model.pages().iter().find(|p| p.id == self.target_page);
-                if let (Some(widget), Some(target)) = (selected, target) {
-                    let room = widget_room(widget, target);
-                    if ui
-                        .add_enabled(
-                            room && target.id != page.id,
-                            egui::Button::new("Move widget"),
-                        )
-                        .clicked()
-                    {
-                        command = Some(WorkspaceCommand::MoveWidget {
-                            widget: widget.id.clone(),
-                            page: target.id.clone(),
-                            tabs: target_tabs(target),
-                        });
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(room, egui::Button::new("Duplicate widget"))
-                        .clicked()
-                    {
-                        let new_id = match fresh_id() {
-                            Ok(id) => id,
-                            Err(error) => {
-                                ui.label(error);
-                                return;
-                            }
-                        };
-                        command = Some(WorkspaceCommand::DuplicateWidget {
-                            widget: widget.id.clone(),
-                            new_id,
-                            title: format!("{} copy", widget.title),
-                            page: target.id.clone(),
-                            tabs: target_tabs(target),
-                        });
-                        ui.close();
-                    }
-                }
             });
         });
         if self.has_root_pages() && self.widget_transfer_open && self.model.pages().len() > 1 {
@@ -2157,7 +2379,7 @@ fn widgets_menu(
         return None;
     }
     let mut command = None;
-    ds::menu(ui, "Widgets", |ui| {
+    ds::form_menu(ui, "Widgets", |ui| {
         ui.label(format!("Insert into {}", page.name));
         ui.separator();
         let query_id = ui.make_persistent_id("widget-catalog-query");
@@ -2328,11 +2550,14 @@ impl DetachedPage {
             .find(|page| page.id == self.window.active)?;
         design_system::native_scope(ui, |ui| {
             ds::chrome(ui, ChromeKind::PageStrip, |ui| {
-                let reserve = ui.spacing().interact_size.y + ui.spacing().item_spacing.x;
-                let width = (ui.available_width() - reserve).max(0.0);
+                let budget = ActionBudget::new(
+                    ui,
+                    ui.make_persistent_id(("native-page-actions-width", self.window.id)),
+                    true,
+                );
                 egui::ScrollArea::horizontal()
                     .id_salt(("native-page-tabs", self.window.id))
-                    .max_width(width)
+                    .max_width(budget.tabs_width)
                     .auto_shrink([true, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -2363,7 +2588,7 @@ impl DetachedPage {
                                                 drop_on_page(model, windows, source.as_ref(), id);
                                         }
                                     }
-                                    ds::context_menu(&tab, |ui| {
+                                    ds::form_context_menu(&tab, |ui| {
                                         if let Some(command) =
                                             page_menu(ui, tab_page, model, windows)
                                         {
@@ -2386,43 +2611,41 @@ impl DetachedPage {
                         name,
                     }));
                 }
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Window {} | {}", self.window.id, page.name));
-            design_system::native_scope(ui, |ui| {
-                ds::menu(ui, "Manage page", |ui| {
-                    if let Some(command) = page_menu(ui, page, model, windows) {
-                        action = Some(command);
-                    }
-                });
-            });
-            ui.menu_button("Move widget", |ui| {
-                for widget in &page.widgets {
-                    ui.menu_button(&widget.title, |ui| {
-                        for target in model.pages().iter().filter(|target| target.id != page.id) {
-                            if ui
-                                .add_enabled(
-                                    widget_room(widget, target),
-                                    egui::Button::new(&target.name),
-                                )
-                                .clicked()
-                            {
-                                action =
-                                    Some(PageAction::Workspace(WorkspaceCommand::MoveWidget {
-                                        widget: widget.id.clone(),
-                                        page: target.id.clone(),
-                                        tabs: target_tabs(target),
-                                    }));
+                let collapsed = budget.collapsed;
+                let window_id = self.window.id;
+                budget.show(ui, |ui| {
+                    if collapsed {
+                        ds::form_menu(ui, "Page", |ui| {
+                            ui.strong(format!("Window {window_id} | {}", page.name));
+                            ui.collapsing("Manage page", |ui| {
+                                if let Some(command) = page_menu(ui, page, model, windows) {
+                                    action = Some(command);
+                                }
+                            });
+                            ui.collapsing("Move widget", |ui| {
+                                detached_move_contents(ui, page, model, &mut action);
+                            });
+                            if ui.button("Return all pages to main").clicked() {
+                                action = Some(PageAction::Window(WindowCommand::Close(window_id)));
                                 ui.close();
                             }
+                        });
+                        return;
+                    }
+                    if ui.button("Return all pages to main").clicked() {
+                        action = Some(PageAction::Window(WindowCommand::Close(window_id)));
+                    }
+                    ui.menu_button("Move widget", |ui| {
+                        detached_move_contents(ui, page, model, &mut action);
+                    });
+                    ds::form_menu(ui, "Manage page", |ui| {
+                        if let Some(command) = page_menu(ui, page, model, windows) {
+                            action = Some(command);
                         }
                     });
-                }
+                    ui.label(format!("Window {window_id} | {}", page.name));
+                });
             });
-            if ui.button("Return all pages to main").clicked() {
-                action = Some(PageAction::Window(WindowCommand::Close(self.window.id)));
-            }
         });
         action
     }
@@ -2831,6 +3054,44 @@ mod tests {
     }
 
     #[test]
+    fn widget_chrome_is_one_slim_icon_row_without_text_buttons() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let binding = pages.bindings.first().unwrap().clone();
+        let context = egui::Context::default();
+        for density in [
+            design_system::Density::Compact,
+            design_system::Density::Comfortable,
+        ] {
+            design_system::configure_density(&context, density);
+            for maximized in [false, true] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 300.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut height = 0.0;
+                let mut width_reserved = 0.0;
+                let mut output = context.run_ui(input, |ui| {
+                    let top = ui.cursor().top();
+                    width_reserved = widget_chrome_actions_width(ui);
+                    assert!(widget_chrome(ui, &binding, "analysis", maximized).is_none());
+                    height = ui.cursor().top() - top;
+                });
+                output.textures_delta.clear();
+                assert!((24.0..40.0).contains(&height), "chrome row height {height}");
+                assert!(width_reserved >= 48.0);
+            }
+        }
+    }
+
+    #[test]
     fn sample_workspace_has_editable_pages_and_round_trips_without_changes() {
         let directory = tempfile::tempdir().unwrap();
         let (mut pages, layout, views) = ProjectPages::open(
@@ -2847,6 +3108,34 @@ mod tests {
         pages.capture(&layout, &views).unwrap();
         assert_eq!(pages.model(), &original);
         assert!(!pages.dirty(Some(&original)));
+    }
+
+    #[test]
+    fn empty_work_area_hint_follows_pages_and_widgets() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        assert_eq!(
+            pages.root_empty_hint().as_deref(),
+            Some("Create a page with + in the page strip to start.")
+        );
+        pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "engine".into(),
+                name: "Engine".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            pages.root_empty_hint().as_deref(),
+            Some("Engine is empty. Add widgets from the Widgets menu.")
+        );
+        pages
+            .apply(WorkspaceCommand::AddWidget {
+                page: "engine".into(),
+                tabs: "root".into(),
+                widget: widget("trace", "builtin.trace", "Trace"),
+            })
+            .unwrap();
+        assert_eq!(pages.root_empty_hint(), None);
     }
 
     #[test]

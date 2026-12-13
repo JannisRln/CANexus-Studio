@@ -37,6 +37,9 @@ pub enum ToolbarIcon {
     Tree,
     Properties,
     Plugin,
+    Pin,
+    Maximize,
+    Restore,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -70,8 +73,126 @@ pub fn toolbar_icon(
     if !enabled && ui.is_enabled() {
         color = color.gamma_multiply(ui.visuals().disabled_alpha);
     }
-    let stroke = egui::Stroke::new(1.5, color);
-    let painter = ui.painter();
+    paint_icon(
+        ui.painter(),
+        icon,
+        center,
+        icon_scale,
+        egui::Stroke::new(1.5, color),
+    );
+    response
+        .on_hover_text(tooltip)
+        .on_disabled_hover_text(tooltip)
+}
+
+/// Optional semantic accent for a labelled toolbar button.
+#[derive(Clone, Copy)]
+pub struct ToolbarAccent {
+    /// Foreground and border colour; always paired with a text label.
+    pub color: egui::Color32,
+}
+
+/// Width reserved by [`toolbar_labeled`] for `label` and an optional shortcut hint.
+#[must_use]
+pub fn labeled_width(ui: &egui::Ui, label: &str, shortcut: Option<&str>) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let text = ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), font.clone(), color)
+            .size()
+            .x
+    });
+    let hint = shortcut.map_or(0.0, |hint| {
+        ui.fonts_mut(|fonts| fonts.layout_no_wrap(hint.to_owned(), font, color).size().x)
+            + 2.0 * ui.spacing().item_spacing.x
+    });
+    let pad = ui.spacing().button_padding.x;
+    let icon = ui.spacing().icon_width.max(16.0);
+    2.0 * pad + icon + ui.spacing().icon_spacing + text + hint
+}
+
+/// A toolbar button with a vector icon followed by a visible text label and an
+/// optional right-aligned shortcut hint. `reserve` lists alternative labels whose
+/// widest member fixes the geometry so state changes never shift neighbours.
+/// The accessible name is `name`, independent of the visible label.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_labeled(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    label: &str,
+    reserve: &[&str],
+    shortcut: Option<&str>,
+    name: &str,
+    tooltip: &str,
+    accent: Option<ToolbarAccent>,
+    enabled: bool,
+) -> egui::Response {
+    let height = ui.spacing().interact_size.y.max(24.0);
+    let width = reserve
+        .iter()
+        .chain(std::iter::once(&label))
+        .map(|candidate| labeled_width(ui, candidate, shortcut))
+        .fold(0.0_f32, f32::max);
+    let mut button = egui::Button::new("").min_size(egui::vec2(width, height));
+    if let Some(accent) = accent {
+        button = button
+            .fill(accent.color.gamma_multiply(0.18))
+            .stroke(egui::Stroke::new(1.0, accent.color));
+    }
+    let response = ui.add_enabled(enabled, button);
+    response.clone().accessible_name(name.to_owned());
+    let mut color = accent
+        .map(|accent| accent.color)
+        .unwrap_or_else(|| ui.style().interact(&response).fg_stroke.color);
+    if !enabled && ui.is_enabled() && accent.is_none() {
+        color = color.gamma_multiply(ui.visuals().disabled_alpha);
+    }
+    let pad = ui.spacing().button_padding.x;
+    let icon_width = ui.spacing().icon_width.max(16.0);
+    let icon_scale = icon_width / 16.0;
+    let rect = response.rect;
+    paint_icon(
+        ui.painter(),
+        icon,
+        egui::pos2(rect.left() + pad + icon_width / 2.0, rect.center().y),
+        icon_scale,
+        egui::Stroke::new(1.5, color),
+    );
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.painter().text(
+        egui::pos2(
+            rect.left() + pad + icon_width + ui.spacing().icon_spacing,
+            rect.center().y,
+        ),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        color,
+    );
+    if let Some(hint) = shortcut {
+        ui.painter().text(
+            egui::pos2(rect.right() - pad, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            hint,
+            font,
+            ui.visuals().weak_text_color(),
+        );
+    }
+    response
+        .on_hover_text(tooltip)
+        .on_disabled_hover_text(tooltip)
+}
+
+/// Paints one shared vector icon centred at `center`; `scale` 1.0 fits 16 points.
+pub fn paint_icon(
+    painter: &egui::Painter,
+    icon: ToolbarIcon,
+    center: egui::Pos2,
+    scale: f32,
+    stroke: egui::Stroke,
+) {
+    let icon_scale = scale;
     let point = |(x, y): (f32, f32)| center + egui::vec2(x, y) * icon_scale;
     let line = |points: &[(f32, f32)]| {
         for pair in points.windows(2) {
@@ -273,6 +394,38 @@ pub fn toolbar_icon(
                 (-5.0, -5.0),
             ]);
         }
+        ToolbarIcon::Maximize => {
+            line(&[
+                (-6.0, -6.0),
+                (6.0, -6.0),
+                (6.0, 6.0),
+                (-6.0, 6.0),
+                (-6.0, -6.0),
+            ]);
+        }
+        ToolbarIcon::Restore => {
+            line(&[
+                (-6.0, -2.0),
+                (2.0, -2.0),
+                (2.0, 6.0),
+                (-6.0, 6.0),
+                (-6.0, -2.0),
+            ]);
+            line(&[
+                (-2.0, -2.0),
+                (-2.0, -6.0),
+                (6.0, -6.0),
+                (6.0, 2.0),
+                (2.0, 2.0),
+            ]);
+        }
+        ToolbarIcon::Pin => {
+            line(&[(-4.0, -7.0), (4.0, -7.0)]);
+            line(&[(-3.0, -7.0), (-3.0, -1.0)]);
+            line(&[(3.0, -7.0), (3.0, -1.0)]);
+            line(&[(-6.0, -1.0), (6.0, -1.0)]);
+            line(&[(0.0, -1.0), (0.0, 7.0)]);
+        }
         ToolbarIcon::ClearFilter => {
             line(&[
                 (-7.0, -6.0),
@@ -287,9 +440,82 @@ pub fn toolbar_icon(
             line(&[(8.0, 1.0), (4.0, 5.0)]);
         }
     }
+}
+
+/// A full-width labelled action with a leading shared icon and an optional
+/// trailing shortcut hint. The label is the accessible name; the caller owns
+/// the command. `selected` renders the native selectable state.
+pub fn icon_action(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    label: &str,
+    shortcut: Option<&str>,
+    selected: Option<bool>,
+    enabled: bool,
+) -> egui::Response {
+    let height = (ui.spacing().interact_size.y + 12.0).max(32.0);
+    let indent = 34.0;
+    // A trailing grow atom left-aligns the label without changing its accessible name.
+    let atoms = (label, egui::Atom::grow());
+    let button = match selected {
+        Some(selected) => egui::Button::selectable(selected, atoms),
+        None => egui::Button::new(atoms),
+    }
+    .min_size(egui::vec2(ui.available_width(), height));
+    let tokens = crate::design_system::theme_for(ui.visuals());
+    let emphasized = selected == Some(true);
+    let (response, mut color) = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding.x = indent;
+            let v = ui.visuals_mut();
+            if emphasized {
+                // The chosen start action reads as the primary action.
+                v.selection.bg_fill = tokens.primary_container;
+                v.selection.stroke.color = tokens.on_primary_container;
+                // Hosts may override text colour (Light); keep on-primary contrast.
+                v.override_text_color = Some(tokens.on_primary_container);
+                v.widgets.hovered.bg_stroke.color = tokens.primary;
+            } else {
+                // Unselected and plain actions are quiet until hovered.
+                v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            }
+            let response = ui.add_enabled(enabled, button);
+            let color = if emphasized {
+                tokens.on_primary_container
+            } else {
+                ui.style()
+                    .interact_selectable(&response, emphasized)
+                    .fg_stroke
+                    .color
+            };
+            (response, color)
+        })
+        .inner;
+    if !enabled && ui.is_enabled() {
+        color = color.gamma_multiply(ui.visuals().disabled_alpha);
+    }
+    let center = egui::pos2(
+        response.rect.left() + indent / 2.0 + 2.0,
+        response.rect.center().y,
+    );
+    paint_icon(
+        ui.painter(),
+        icon,
+        center,
+        1.0,
+        egui::Stroke::new(1.5, color),
+    );
+    if let Some(shortcut) = shortcut {
+        ui.painter().text(
+            egui::pos2(response.rect.right() - 12.0, response.rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            crate::design_system::TypographyRole::MonoSm.font(),
+            color.gamma_multiply(0.75),
+        );
+    }
     response
-        .on_hover_text(tooltip)
-        .on_disabled_hover_text(tooltip)
 }
 
 #[cfg(test)]
@@ -333,5 +559,42 @@ mod tests {
             });
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn icon_actions_fill_the_column_with_stable_height_in_every_state() {
+        let context = egui::Context::default();
+        crate::design_system::configure_theme(&context);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            context.set_theme(theme);
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(320.0);
+                let width = ui.available_width();
+                let selected = icon_action(
+                    ui,
+                    ToolbarIcon::NewProject,
+                    "New project",
+                    Some("Ctrl+N"),
+                    Some(true),
+                    true,
+                );
+                let unselected = icon_action(
+                    ui,
+                    ToolbarIcon::OpenProject,
+                    "Open project",
+                    Some("Ctrl+O"),
+                    Some(false),
+                    true,
+                );
+                let plain = icon_action(ui, ToolbarIcon::Info, "About", None, None, false);
+                for response in [&selected, &unselected, &plain] {
+                    assert!((response.rect.width() - width).abs() < 0.5);
+                    assert_eq!(response.rect.height(), selected.rect.height());
+                    assert!(response.rect.height() >= 32.0);
+                }
+                assert!(!plain.enabled());
+            });
+            output.textures_delta.clear();
+        }
     }
 }

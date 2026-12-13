@@ -530,14 +530,28 @@ impl ChannelMapUi {
     }
 
     fn mapping_ui(&mut self, ui: &mut egui::Ui, project: &LoadedProject, devices: &[ChannelRow]) {
-        ui.strong("Local channel mappings");
-        ui.label(SAFETY_HINT);
+        crate::project_ui::section_label(ui, "Hardware / local assignments");
+        ui.label(
+            egui::RichText::new(format!(
+                "{SAFETY_HINT} A valid plan does not establish hardware availability, \
+                 reservation or TX readiness."
+            ))
+            .font(TypographyRole::BodySm.font())
+            .weak(),
+        );
         match &self.store_path {
             Some(path) => {
-                ui.label(format!(
-                    "Store (per user, outside the project): {}",
-                    path.display()
-                ));
+                let text = path.display().to_string();
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Store").font(TypographyRole::LabelSm.font()));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&text).font(TypographyRole::MonoSm.font()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("Store (per user, outside the project): {text}"));
+                });
             }
             None => {
                 ui.label("No per-user state directory: mappings are unavailable.");
@@ -551,9 +565,6 @@ impl ChannelMapUi {
         }
         if let Some(error) = &self.error {
             components::status(ui, StatusKind::Error, &format!("Error: {error}"));
-        }
-        if self.rows.is_empty() && !self.is_busy() && self.error.is_none() {
-            ui.label("The project declares no logical channels.");
         }
         let busy = self.is_busy();
         self.mapping_summary(ui, project, devices);
@@ -707,15 +718,40 @@ impl ChannelMapUi {
                     } else {
                         kind
                     };
-                    components::status(ui, kind, &format!("{count} {name}"));
+                    status_chip(ui, kind, &format!("{count} {name}"));
                 }
+                status_chip(
+                    ui,
+                    StatusKind::Neutral,
+                    &format!(
+                        "Last supplied Vector discovery: {} channel(s)",
+                        devices.len()
+                    ),
+                );
             });
+        } else {
+            ui.label(format!(
+                "Last supplied Vector discovery: {} channel(s)",
+                devices.len()
+            ));
         }
-        ui.label(format!(
-            "Last supplied Vector discovery: {} channel(s)",
-            devices.len()
-        ));
-        ui.strong("Vector capture plan (saved configuration)");
+        // The channel list already shows the single empty state.
+        if !(resolved && self.rows.is_empty()) {
+            self.vector_plan(ui, project, devices, resolved);
+        }
+        self.discovery_and_topology(ui, project, devices, resolved);
+    }
+
+    /// Saved Vector capture-plan evidence.
+    fn vector_plan(
+        &self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+        resolved: bool,
+    ) {
+        ui.add_space(Spacing::GutterXs.points());
+        crate::project_ui::section_label(ui, "Vector capture plan (saved configuration)");
         if resolved {
             match vector_plan_evidence(project, &self.rows, devices) {
                 VectorPlanEvidence::NoChannels => {
@@ -750,9 +786,16 @@ impl ChannelMapUi {
         } else {
             components::status(ui, StatusKind::Neutral, "Assignment resolution unavailable");
         }
-        ui.label(
-            "A valid plan does not establish hardware availability, reservation or TX readiness.",
-        );
+    }
+
+    /// Last discovery snapshot and read-only saved topology.
+    fn discovery_and_topology(
+        &self,
+        ui: &mut egui::Ui,
+        project: &LoadedProject,
+        devices: &[ChannelRow],
+        resolved: bool,
+    ) {
         egui::CollapsingHeader::new("Discovered Vector channels")
             .id_salt("vector-discovery-snapshot")
             .show(ui, |ui| {
@@ -771,6 +814,26 @@ impl ChannelMapUi {
                 saved_topology(ui, project, rows, self.generation);
             });
     }
+}
+
+/// Compact status chip: tonal container colors plus a text label.
+fn status_chip(ui: &mut egui::Ui, kind: StatusKind, text: &str) -> egui::Response {
+    let (fill, on) = kind.container(ui.visuals());
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(Radius::Sm.corner())
+        .inner_margin(egui::Margin::symmetric(
+            Spacing::GutterXs.points() as i8,
+            Spacing::Gutter2xs.points() as i8,
+        ))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .font(TypographyRole::LabelSm.font())
+                    .color(on),
+            )
+        })
+        .response
 }
 
 /// Displays the actual timing generated by the existing Vector capture planner.

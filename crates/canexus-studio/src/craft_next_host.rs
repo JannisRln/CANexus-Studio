@@ -464,11 +464,11 @@ impl Host {
 }
 
 pub(crate) fn before_input(ctx: &egui::Context) {
-    let preference = ctx.options(|options| options.theme_preference);
+    let theme = ctx.theme();
     embed::before_input(ctx, |_| {
         FrameInput::new(root_appearance(
             RootEnv::new(),
-            preference,
+            theme,
             canexus_studio::design_system::current_density(ctx),
         ))
     });
