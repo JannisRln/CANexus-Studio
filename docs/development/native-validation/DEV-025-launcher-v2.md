@@ -128,3 +128,12 @@ Every file input needed a hand-typed path. New dependency-free `file_picker.rs` 
 - Signal Explorer: the decoder counter line is a compact row, "Decoded N" with the full counters on hover, plus a warning chip "N decoder issues" only when queue drops, decode errors, out-of-order or clock-mismatch counts are nonzero (normal ring eviction is not an issue). Test: `decoder_issues_exclude_normal_ring_eviction`.
 - Graphics: in Overlay mode the cue "independent Y scales" was drawn as two lines in the 58 pt Y-axis gutter and overflowed into the plot. It is now drawn vertically and centered along the Y axis, with "indep. Y" as the fallback for short plots; it is omitted when even that does not fit. Screenshot (release build, Xvfb, light, compact, demo DBC, Throttle live): [graphics-overlay-y-cue.png](DEV-025-launcher-v2/graphics-overlay-y-cue.png).
 - Checks: workspace Clippy `-D warnings`; `cargo test -p canexus-studio --all-targets plot` (24 passed, 1 ignored). Not verified: dark theme, DPI scaling, Windows.
+
+## Live-to-offline walkthrough: last recording and replay slider (2026-12-13)
+
+Walkthrough on the release build (Xvfb, light, compact, virtual demo source): load demo DBC → plot Throttle → Start → Record… → Stop recording → stop capture → File › Open recording setup → Open recording… → Replay → Graphics shows the replayed signal.
+
+- Measurement setup › Recording: after a successful run a "Last recording" button fills "Recording path" with that run's segment directory (hover shows the path). Failed or still running runs are not offered. The path field is 200 pt wide so "Open recording…" no longer wraps in the default setup window. Test: `only_a_completed_run_is_offered_as_the_last_recording`.
+- The replay position slider and the Vector sample-point sliders use the new `components::slider`: egui paints the rail with the inactive widget fill, which equals the `surface-container` fill of the replay bar, so the rail was invisible (only the handle showed, like an unlabeled checkbox). The rail now uses the control outline and the played part the primary color. Test: `slider_rail_contrasts_with_chrome_rows_in_both_themes`.
+- Screenshots: [recording-open-last.png](DEV-025-launcher-v2/recording-open-last.png), [replay-graphics.png](DEV-025-launcher-v2/replay-graphics.png).
+- Checks: workspace Clippy `-D warnings`; `cargo test --locked -p canexus-studio --all-targets` (938 passed, 8 ignored in the main binary). Not verified: dark theme on screen, Windows, DPI scaling, MDF4 recordings in this flow.

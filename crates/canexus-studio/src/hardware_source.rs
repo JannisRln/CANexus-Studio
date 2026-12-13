@@ -1662,7 +1662,9 @@ fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetu
                 },
             );
             if setup.bitrate.fd {
-                ui.add(
+                canexus_studio::design_system::components::slider(
+                    ui,
+                    true,
                     egui::Slider::new(&mut setup.bitrate.nominal_sample, 60.0..=90.0)
                         .suffix(" %")
                         .text("sample"),
@@ -1674,7 +1676,9 @@ fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetu
                     &mut setup.bitrate.data,
                     &FD_DATA_BITRATES,
                 );
-                ui.add(
+                canexus_studio::design_system::components::slider(
+                    ui,
+                    true,
                     egui::Slider::new(&mut setup.bitrate.data_sample, 60.0..=90.0)
                         .suffix(" %")
                         .text("sample"),

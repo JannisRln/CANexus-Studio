@@ -449,7 +449,7 @@ impl RecordingUi {
                 ui,
                 "Recording path",
                 egui::TextEdit::singleline(&mut self.open_path)
-                    .desired_width(260.0)
+                    .desired_width(200.0)
                     .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
                 false,
             );
@@ -460,6 +460,15 @@ impl RecordingUi {
                     &self.open_path,
                     None,
                 );
+            }
+            if let Some(last) = last_completed_recording(&self.controller.view()) {
+                let response =
+                    components::button(ui, ButtonKind::Secondary, "Last recording", true)
+                        .on_hover_text(format!("Use {}", last.display()));
+                if response.clicked() {
+                    self.open_path =
+                        crate::project_start::display_path(&last.display().to_string());
+                }
             }
             // Opening another recording cancels a running open or import.
             if components::button(
@@ -859,14 +868,14 @@ impl RecordingUi {
             let mut position = self
                 .seek_drag
                 .unwrap_or(fraction(status.position_ns, status.duration_ns));
-            let slider = ui
-                .add_enabled(
-                    replay_can_control(status.state) && status.duration_ns != 0,
-                    egui::Slider::new(&mut position, 0.0..=1.0)
-                        .show_value(false)
-                        .smart_aim(false),
-                )
-                .accessible_name("Replay position");
+            let slider = components::slider(
+                ui,
+                replay_can_control(status.state) && status.duration_ns != 0,
+                egui::Slider::new(&mut position, 0.0..=1.0)
+                    .show_value(false)
+                    .smart_aim(false),
+            )
+            .accessible_name("Replay position");
             if stop_requested {
                 self.seek_drag = None;
             } else if slider.dragged() {
@@ -1312,6 +1321,14 @@ pub fn recording_status_text(view: &RecordingView) -> String {
     )
 }
 
+/// Directory of the run that just finished successfully, offered as the
+/// recording to open. Failed or still running runs are not offered.
+fn last_completed_recording(view: &RecordingView) -> Option<&Path> {
+    (view.phase == RecordingPhaseView::Complete)
+        .then_some(view.directory.as_deref())
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,6 +1456,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_a_completed_run_is_offered_as_the_last_recording() {
+        let mut view = RecordingUi::new().controller.view();
+        view.directory = Some(PathBuf::from("/data/recording-1-1"));
+        for phase in [
+            RecordingPhaseView::Idle,
+            RecordingPhaseView::Starting,
+            RecordingPhaseView::Recording,
+            RecordingPhaseView::Finalizing,
+            RecordingPhaseView::Failed,
+        ] {
+            view.phase = phase;
+            assert!(last_completed_recording(&view).is_none());
+        }
+        view.phase = RecordingPhaseView::Complete;
+        assert_eq!(
+            last_completed_recording(&view),
+            Some(Path::new("/data/recording-1-1"))
+        );
+        view.directory = None;
+        assert!(last_completed_recording(&view).is_none());
     }
 
     #[test]
