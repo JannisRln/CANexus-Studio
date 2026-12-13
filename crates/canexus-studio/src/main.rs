@@ -3441,7 +3441,7 @@ impl App {
                 );
                 if self.project_first {
                     ui.separator();
-                    self.source_control(ui);
+                    self.source_control(ui, true);
                 }
             });
             if let Some(pages) = &self.project_pages {
@@ -3808,26 +3808,33 @@ impl App {
     }
 
     /// The frame source is an explicit next-measurement configuration choice.
-    fn source_control(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// Inside a menu the choices are inline items: egui keeps one open popup
+    /// per viewport, so a ComboBox there would close the menu on open.
+    fn source_control(&mut self, ui: &mut egui::Ui, in_menu: bool) {
         let selectable = self.capture.is_none();
         let before = self.source_choice;
+        const CHOICES: [(SourceChoice, &str); 2] = [
+            (SourceChoice::Virtual, "Virtual CAN / CAN FD (demo)"),
+            (SourceChoice::Vector, "Vector (XL)"),
+        ];
         ui.add_enabled_ui(selectable, |ui| {
+            if in_menu {
+                ui.weak("Frame source of the next capture");
+                for (choice, label) in CHOICES {
+                    ui.selectable_value(&mut self.source_choice, choice, label);
+                }
+                return;
+            }
             egui::ComboBox::from_id_salt("capture-source")
                 .selected_text(match self.source_choice {
-                    SourceChoice::Virtual => "Virtual CAN / CAN FD (demo)",
-                    SourceChoice::Vector => "Vector (XL)",
+                    SourceChoice::Virtual => CHOICES[0].1,
+                    SourceChoice::Vector => CHOICES[1].1,
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.source_choice,
-                        SourceChoice::Virtual,
-                        "Virtual CAN / CAN FD (demo)",
-                    );
-                    ui.selectable_value(
-                        &mut self.source_choice,
-                        SourceChoice::Vector,
-                        "Vector (XL)",
-                    );
+                    for (choice, label) in CHOICES {
+                        ui.selectable_value(&mut self.source_choice, choice, label);
+                    }
                 })
                 .response
                 .on_hover_text("Frame source of the next capture");
@@ -6214,7 +6221,7 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Measurement");
                 ui.separator();
-                self.source_control(ui);
+                self.source_control(ui, false);
                 let start_reason = self.command_availability(CommandId::StartCapture);
                 let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
                 if let Some(reason) = start_reason {
