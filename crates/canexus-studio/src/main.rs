@@ -587,7 +587,7 @@ impl DockContent<Panel> for Panels<'_> {
                 *self.widget_chrome_action = Some(action);
             }
         }
-        match panel {
+        let mut content = |ui: &mut egui::Ui| match panel {
             Panel::Trace | Panel::ComparisonTrace => {
                 let inspector_source = &mut *self.inspector_source;
                 let frozen = self.frozen;
@@ -745,6 +745,16 @@ impl DockContent<Panel> for Panels<'_> {
                 }
             }
             Panel::Inspector => self.show_inspector(ui, *panel),
+        };
+        if matches!(panel, Panel::Trace | Panel::ComparisonTrace) {
+            // Trace toolbars and tables are framed edge to edge by their own chrome.
+            content(ui);
+        } else {
+            // Widget bodies keep a gutter so text never touches the dock edge.
+            let gutter = design_system::Spacing::GutterSm.points() as i8;
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(gutter, gutter / 2))
+                .show(ui, content);
         }
     }
 
