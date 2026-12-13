@@ -254,8 +254,11 @@ fn rect([x, y, width, height]: [f32; 4]) -> egui::Rect {
 }
 
 fn bar_reachable(window: [f32; 4], monitors: &[Monitor]) -> bool {
-    let [x, y, width, _] = window;
-    let bar = rect([x, y, width, BAR_HEIGHT]);
+    let [x, y, width, height] = window;
+    if !window.iter().all(|value| value.is_finite()) || width <= 0.0 || height <= 0.0 {
+        return false;
+    }
+    let bar = rect([x, y, width, BAR_HEIGHT.min(height)]);
     monitors.iter().any(|monitor| {
         let overlap = bar.intersect(rect(monitor.rect));
         overlap.width() >= REACHABLE_WIDTH.min(width) && overlap.height() >= BAR_HEIGHT / 2.0
@@ -280,9 +283,25 @@ pub(crate) fn page_position_reachable(
 }
 
 pub(crate) fn recover_page_position(size: [u32; 2], monitors: &[Monitor]) -> Option<[i32; 2]> {
+    if size.contains(&0) {
+        return None;
+    }
+    let usable = |monitor: &&Monitor| monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT;
+    // Prefer a display that fits the saved window. Otherwise maximize the
+    // visible area without silently resizing the saved layout.
+    let visible_area = |monitor: &Monitor| {
+        monitor.rect[2].min(size[0] as f32) * monitor.rect[3].min(size[1] as f32)
+    };
     let monitor = monitors
         .iter()
-        .find(|monitor| monitor.rect[2] >= MIN_WIDTH && monitor.rect[3] >= MIN_HEIGHT)?;
+        .filter(usable)
+        .find(|monitor| monitor.rect[2] >= size[0] as f32 && monitor.rect[3] >= size[1] as f32)
+        .or_else(|| {
+            monitors
+                .iter()
+                .filter(usable)
+                .max_by(|a, b| visible_area(a).total_cmp(&visible_area(b)))
+        })?;
     let [x, y, width, height] = monitor.rect;
     let offset_x = ((width - size[0] as f32) / 2.0).max(0.0);
     let offset_y = ((height - size[1] as f32) / 2.0).max(0.0);
@@ -360,6 +379,20 @@ mod tests {
         let position = recover_page_position(size, &monitors).unwrap();
         assert!(page_position_reachable(position, size, &monitors));
         assert!(recover_page_position(size, &[]).is_none());
+    }
+
+    #[test]
+    fn recovery_prefers_a_display_that_fits_the_saved_window() {
+        let monitors = logical_monitors(
+            &[physical(-800, 800, 1.0), physical(0, 1920, 1.0)],
+            1.0,
+            1.0,
+        );
+        let size = [1200, 600];
+        assert_eq!(recover_page_position(size, &monitors), Some([360, 240]));
+        assert_eq!(recover_page_position([2000, 1200], &monitors), Some([0, 0]));
+        assert!(recover_page_position([0, 600], &monitors).is_none());
+        assert!(!page_position_reachable([0, 0], [0, 600], &monitors));
     }
 
     #[test]

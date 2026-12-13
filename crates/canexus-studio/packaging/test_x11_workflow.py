@@ -1732,8 +1732,11 @@ def verify_setup_workflow(binary):
     print("Passed compact shell, setup tabs, background project load and recording continuity")
 
 
-def verify_missing_monitor_recovery(app, root_window):
-    """Restore a v2 layout saved on a now-absent display, on a real X11 window."""
+def verify_missing_monitor_recovery(app, root_window, restart=False):
+    """Recover a missing display, then verify the saved placement in a fresh process."""
+    state_path = Path(os.environ["XDG_STATE_HOME"])
+    layout_path = state_path / "canexus-studio" / "workspace-layout.json"
+    baseline = json.loads(layout_path.read_text(encoding="utf-8"))["floating"][0]
     screen_width, screen_height = map(
         int, subprocess.check_output(["xdotool", "getdisplaygeometry"], text=True, timeout=5).split()
     )
@@ -1778,7 +1781,6 @@ def verify_missing_monitor_recovery(app, root_window):
                   "capture did not advance with the recovered native Inspector")
     click("Save layout")
     find("Layout saved", "label")
-    layout_path = Path(os.environ["XDG_STATE_HOME"]) / "canexus-studio" / "workspace-layout.json"
     saved = json.loads(layout_path.read_text(encoding="utf-8"))
     floating = saved["floating"][0]
     assert floating["id"] == 72831, "recovery changed the floating window identity"
@@ -1791,6 +1793,23 @@ def verify_missing_monitor_recovery(app, root_window):
     x, y, width, height = floating["native"]
     assert x >= 0 and y >= 0 and x + width <= logical_width and y + height <= logical_height, floating
     assert abs(width - 480) <= 2 / scale and abs(height - 360) <= 2 / scale, floating
+    if restart:
+        assert baseline["monitor"]["name"] != "removed-display", baseline
+        assert floating["root"] == baseline["root"], "restart changed the floating tree"
+        assert all(abs(a - b) <= 2 / scale for a, b in zip(
+            floating["native"], baseline["native"], strict=True
+        )), (baseline["native"], floating["native"])
+    else:
+        # Preserve the explicit save before redock in a separate state directory.
+        restart_layout = state_path / "restart" / "canexus-studio" / layout_path.name
+        restart_layout.parent.mkdir(parents=True)
+        shutil.copyfile(layout_path, restart_layout)
+    evidence_dir = os.environ.get("CANEXUS_DOCKING_EVIDENCE_DIR")
+    if evidence_dir:
+        from screenshot_evidence import capture_recovery
+
+        capture_recovery(app.args[0], child, Path(evidence_dir), scale,
+                         [screen_width, screen_height], floating, restart)
     click("Dock floating panels", "button")
     poll(lambda _nodes: True if child not in visible_x11_windows(app.pid) else None,
          "recovered native window did not redock", process=app)
@@ -1818,7 +1837,8 @@ def verify_missing_monitor_recovery(app, root_window):
         ) else None,
         "redocked Inspector did not show the selected Trace sequence",
     )
-    print(f"Passed native X11 missing-monitor restore at {scale:g}x DPI, "
+    phase = "restart" if restart else "missing-monitor restore"
+    print(f"Passed native X11 {phase} at {scale:g}x DPI, "
           "monitor metadata, redock and capture continuity")
 
 
@@ -2119,8 +2139,9 @@ def run_on_display(binary, phase):
                 verify_floating_panels(app)
             elif phase == "setup-workflow":
                 verify_setup_workflow(binary)
-            elif phase == "monitor-recovery":
-                verify_missing_monitor_recovery(app, windows[0])
+            elif phase in ("monitor-recovery", "monitor-recovery-restart"):
+                verify_missing_monitor_recovery(app, windows[0],
+                                                restart=phase == "monitor-recovery-restart")
             elif phase == "trace-live":
                 verify_trace_live()
             elif phase == "trace-loss":
@@ -2240,7 +2261,8 @@ def main():
     parser.add_argument("--phase", choices=("workflow", "restart", "corruption",
                                              "trace-columns", "trace-columns-restart", "trace-filters",
                                              "trace-preferences", "trace-preferences-restart",
-                                             "floating-panels", "monitor-recovery", "setup-workflow", "trace-live", "trace-loss", "canopen-descriptions",
+                                             "floating-panels", "monitor-recovery", "monitor-recovery-restart",
+                                             "setup-workflow", "trace-live", "trace-loss", "canopen-descriptions",
                                              "project-start", "project-start-restart"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
@@ -2335,6 +2357,8 @@ def main():
                 }],
             }), encoding="utf-8")
             run_isolated(binary, "monitor-recovery", state_path, scale=args.monitor_scale)
+            run_isolated(binary, "monitor-recovery-restart", state_path / "restart",
+                         scale=args.monitor_scale)
         return
 
     if args.floating_panels:

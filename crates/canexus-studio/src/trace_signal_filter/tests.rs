@@ -565,3 +565,39 @@ fn explicit_dbc_filter_rejects_multiple_typed_message_ids() {
         .unwrap_err()
         .contains("multiple CAN IDs"));
 }
+
+#[test]
+fn exact_filter_never_matches_another_typed_id_with_the_same_names() {
+    let mut slots = collision_slots();
+    slots[0].entry = Arc::new(
+        import_text(
+            DbcSourceId::new(1),
+            "primary.dbc".into(),
+            None,
+            "BO_ 291 Collision: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n\
+             BO_ 292 Collision: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n\
+             BO_ 2147483939 Collision: 1 ECU\n SG_ Value : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+            false,
+        )
+        .unwrap(),
+    );
+    let filter =
+        SignalFilter::exact(&slots[0], CanId::standard(291).unwrap(), "Value", "= 10").unwrap();
+    let raw = frame_event(291, CanFrameFlags::CLASSIC, &[10]);
+    let other = frame_event(292, CanFrameFlags::CLASSIC, &[10]);
+    let mut extended = raw;
+    extended.value = CanFrame::new(
+        CanId::extended(291).unwrap(),
+        CanFrameFlags::CLASSIC,
+        1,
+        &[10],
+    )
+    .unwrap();
+    assert!(filter.matches(&slots, &raw));
+    assert!(!filter.matches(&slots, &other));
+    assert!(!filter.matches(&slots, &extended));
+    assert_eq!(filter.undecodable(), 0);
+
+    slots[0] = collision_slots().remove(0);
+    assert!(!filter.matches(&slots, &raw));
+}
