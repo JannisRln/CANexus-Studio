@@ -103,7 +103,7 @@ impl TraceView {
         workspace_layout::validate_preferences(&self.preferences).map_err(|error| error.to_string())
     }
 
-    pub(crate) fn restore(self, trace: &mut Trace, comparison: bool) {
+    pub(crate) fn restore(self, trace: &mut Trace, _comparison: bool) {
         let bookmarks = std::rc::Rc::clone(&trace.bookmarks);
         trace.query.reset();
         *trace = Trace {
@@ -114,7 +114,9 @@ impl TraceView {
                 TraceMode::Chronological
             },
             side_tools: self.side_tools,
-            filters_open: !comparison,
+            // A new widget starts with the filter editor collapsed (REQ-UX-025);
+            // active filters re-open it below so filtering is never hidden.
+            filters_open: false,
             bookmarks,
             ..Trace::default()
         };

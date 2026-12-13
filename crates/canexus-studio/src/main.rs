@@ -802,6 +802,18 @@ fn comparison_filters_accessible_name(active: usize) -> String {
     }
 }
 
+/// Number of active view filters (columns, signal filter and named groups).
+fn active_view_filter_count(controls: &ModeControls, mode: TraceMode) -> usize {
+    active_filter_columns(controls, mode).len()
+        + usize::from(controls.signal_filter_active())
+        + controls.groups.active_count()
+}
+
+/// Text of the compact summary chip shown while the editor is collapsed.
+fn active_filter_chip_label(active: usize) -> Option<String> {
+    (active > 0).then(|| format!("{active} active"))
+}
+
 /// Label of the filter toggle; a collapsed view reports its active filter count.
 fn filters_toggle_label(open: bool, active: usize) -> String {
     match (open, active) {
@@ -1301,6 +1313,30 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
     ) {
         let dbc = preset_ui.dbc;
+        if !trace.filters_open {
+            // Collapsed editor: never hide that the view is filtered.
+            let controls = trace.controls.get_mut(mode);
+            let active = active_view_filter_count(controls, mode);
+            if let Some(label) = active_filter_chip_label(active) {
+                ui.horizontal(|ui| {
+                    if toolbar_icon(
+                        ui,
+                        ToolbarIcon::ClearFilter,
+                        "Clear filters",
+                        "Clear column and text signal filters; named Pass/Stop groups are retained.",
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        controls.clear_filters();
+                        ui.ctx().request_repaint();
+                    }
+                    ui.label(egui::RichText::new(label).strong())
+                        .on_hover_text("This view is filtered; capture is unchanged.");
+                });
+            }
+        }
         let side_width = trace_side_width(trace.side_tools, ui.available_width());
         if let Some(width) = side_width.filter(|_| trace.filters_open || trace.columns_open) {
             let height = ui.available_height();
@@ -8458,6 +8494,37 @@ mod tests {
             .is_empty());
         let fixed = collapsed.controls.get(TraceMode::Fixed);
         assert!(active_filter_columns(fixed, TraceMode::Fixed).is_empty());
+    }
+
+    #[test]
+    fn new_project_trace_widget_starts_with_filters_collapsed() {
+        let mut trace = Trace {
+            filters_open: true,
+            ..Trace::default()
+        };
+        project_pages::TraceView::default().restore(&mut trace, false);
+        assert!(!trace.filters_open, "new widget starts collapsed");
+        let mut source = Trace::default();
+        source.controls.get_mut(TraceMode::Chronological).id = "123".into();
+        project_pages::TraceView::from_trace(&source).restore(&mut trace, false);
+        assert!(trace.filters_open, "saved active filters stay visible");
+    }
+
+    #[test]
+    fn active_filter_summary_is_visible_only_when_filtering() {
+        assert_eq!(active_filter_chip_label(0), None);
+        assert_eq!(active_filter_chip_label(2).as_deref(), Some("2 active"));
+        let mut trace = Trace::default();
+        let controls = trace.controls.get_mut(TraceMode::Chronological);
+        assert_eq!(
+            active_view_filter_count(controls, TraceMode::Chronological),
+            0
+        );
+        controls.id = "123".into();
+        assert_eq!(
+            active_view_filter_count(controls, TraceMode::Chronological),
+            1
+        );
     }
 
     #[test]
