@@ -2754,6 +2754,29 @@ enum SourceChoice {
     Vector,
 }
 
+/// Widest Save label; reserved so the dirty marker never shifts the toolbar.
+const TOOLBAR_SAVE_DIRTY_LABEL: &str = "Save Project*";
+/// Widest Start label; reserved so the capture state never shifts the toolbar.
+const TOOLBAR_RUNNING_LABEL: &str = "Running";
+
+/// Visible Save label; the asterisk is a non-color unsaved-changes cue.
+fn toolbar_save_label(dirty: bool) -> &'static str {
+    if dirty {
+        TOOLBAR_SAVE_DIRTY_LABEL
+    } else {
+        "Save Project"
+    }
+}
+
+/// Visible Start label; "Running" is a non-color capture-state cue.
+fn toolbar_start_label(capture_running: bool) -> &'static str {
+    if capture_running {
+        TOOLBAR_RUNNING_LABEL
+    } else {
+        "Start"
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommandId {
     StartCapture,
@@ -3457,6 +3480,37 @@ impl App {
         }
     }
 
+    /// Invoke an existing checked command as an icon plus visible text label.
+    /// The accessible name stays `name`; state is carried by the label text.
+    fn toolbar_labeled_command(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: CommandId,
+        icon: ToolbarIcon,
+        label: &str,
+        reserve: &[&str],
+        name: &str,
+        accent: Option<toolbar_icons::ToolbarAccent>,
+    ) {
+        let unavailable = self.command_availability(id);
+        let response = toolbar_icons::toolbar_labeled(
+            ui,
+            icon,
+            label,
+            reserve,
+            None,
+            name,
+            name,
+            accent,
+            unavailable.is_none(),
+        );
+        if let Some(reason) = unavailable {
+            response.on_disabled_hover_text(reason);
+        } else if response.clicked() {
+            self.execute_command(id);
+        }
+    }
+
     /// Edit only local visibility and ordering, never project or measurement state.
     fn toolbar_settings(&mut self, ui: &mut egui::Ui) {
         let groups = &mut self.shell_preferences.value.groups;
@@ -3489,6 +3543,7 @@ impl App {
         group: ToolbarGroup,
         capture_running: bool,
         recorder_budget: Option<canexus_core::ingest::BatchBudget>,
+        project_dirty: bool,
         overflow: bool,
     ) {
         let actions: &[(CommandId, ToolbarIcon, &str)] = match group {
@@ -3518,6 +3573,29 @@ impl App {
         for &(id, icon, label) in actions {
             if overflow {
                 self.menu_command(ui, id, label);
+            } else if id == CommandId::SaveLayout {
+                self.toolbar_labeled_command(
+                    ui,
+                    id,
+                    icon,
+                    toolbar_save_label(project_dirty),
+                    &[TOOLBAR_SAVE_DIRTY_LABEL],
+                    label,
+                    None,
+                );
+            } else if id == CommandId::StartCapture {
+                let accent = capture_running.then(|| toolbar_icons::ToolbarAccent {
+                    color: design_system::success_color(ui.visuals()),
+                });
+                self.toolbar_labeled_command(
+                    ui,
+                    id,
+                    icon,
+                    toolbar_start_label(capture_running),
+                    &[TOOLBAR_RUNNING_LABEL],
+                    label,
+                    accent,
+                );
             } else {
                 self.toolbar_command(ui, id, icon, label);
             }
@@ -3546,8 +3624,17 @@ impl App {
                 .x
         });
         let recording_width = text_width + 2.0 * ui.spacing().button_padding.x + 2.0 * gap;
-        let widths = [3.0 * button + gap, 2.0 * button + gap, recording_width];
-        let available = ui.available_width() - 3.0 * button;
+        let save_width = toolbar_icons::labeled_width(ui, TOOLBAR_SAVE_DIRTY_LABEL, None);
+        let start_width = toolbar_icons::labeled_width(ui, TOOLBAR_RUNNING_LABEL, None);
+        let palette_width = toolbar_icons::labeled_width(ui, "Command Palette…", Some("Ctrl+K"));
+        let widths = [
+            2.0 * button + save_width + 3.0 * gap,
+            button + start_width + 2.0 * gap,
+            recording_width,
+        ];
+        // Reserve the palette entry and the overflow menu on the right.
+        let available = ui.available_width() - palette_width - 3.0 * button;
+        let project_dirty = self.project_workspace_dirty();
         let (visible, overflow) = self.shell_preferences.value.partition(available, widths);
         for group in visible {
             ui.push_id(group.index(), |ui| {
@@ -3557,6 +3644,7 @@ impl App {
                         group,
                         capture_running,
                         recorder_budget.clone(),
+                        project_dirty,
                         false,
                     );
                 });
@@ -3567,30 +3655,54 @@ impl App {
         if restore_focus {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        let response = toolbar_icon(
-            ui,
-            ToolbarIcon::Search,
-            "Commands (Ctrl+K)",
-            "Open the command palette",
-            None,
-            true,
-        );
-        if restore_focus {
-            response.request_focus();
-        }
-        if response.clicked() {
-            response.request_focus();
-            if self.palette_open {
-                self.close_command_palette(ui.ctx());
-            } else {
-                request_command_palette(
-                    &mut self.palette_open,
-                    &mut self.palette_focus_pending,
-                    &mut self.palette_return_focus,
-                    Some(response.id),
-                );
+        // Right-aligned; the palette is created first so keyboard order is unchanged.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let response = toolbar_icons::toolbar_labeled(
+                ui,
+                ToolbarIcon::Search,
+                "Command Palette…",
+                &[],
+                Some("Ctrl+K"),
+                "Commands (Ctrl+K)",
+                "Open the command palette",
+                None,
+                true,
+            );
+            if restore_focus {
+                response.request_focus();
             }
-        }
+            if response.clicked() {
+                response.request_focus();
+                if self.palette_open {
+                    self.close_command_palette(ui.ctx());
+                } else {
+                    request_command_palette(
+                        &mut self.palette_open,
+                        &mut self.palette_focus_pending,
+                        &mut self.palette_return_focus,
+                        Some(response.id),
+                    );
+                }
+            }
+            self.toolbar_more_menu(
+                ui,
+                overflow,
+                capture_running,
+                recorder_budget,
+                project_dirty,
+            );
+        });
+    }
+
+    /// Overflow menu for toolbar groups that do not fit, plus local group settings.
+    fn toolbar_more_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        overflow: Vec<ToolbarGroup>,
+        capture_running: bool,
+        recorder_budget: Option<canexus_core::ingest::BatchBudget>,
+        project_dirty: bool,
+    ) {
         ds::menu(ui, "More", |ui| {
             for group in overflow {
                 ui.strong(group.label());
@@ -3599,6 +3711,7 @@ impl App {
                     group,
                     capture_running,
                     recorder_budget.clone(),
+                    project_dirty,
                     true,
                 );
                 ui.separator();
@@ -9075,6 +9188,14 @@ mod tests {
         assert_eq!(old.time_mode, TimeMode::Relative);
         assert_eq!(old.number_base, NumberBase::Hex);
         assert_eq!(old.chronological.id, "123");
+    }
+
+    #[test]
+    fn toolbar_labels_carry_state_without_color() {
+        assert_eq!(toolbar_save_label(false), "Save Project");
+        assert_eq!(toolbar_save_label(true), "Save Project*");
+        assert_eq!(toolbar_start_label(false), "Start");
+        assert_eq!(toolbar_start_label(true), "Running");
     }
 
     #[test]

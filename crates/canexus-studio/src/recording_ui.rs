@@ -369,7 +369,7 @@ impl RecordingUi {
         recorder_budget: Option<BatchBudget>,
     ) {
         if self.controller.is_recording() || self.controller.is_starting() {
-            if components::button(ui, ButtonKind::Secondary, "Stop recording", true).clicked() {
+            if components::button(ui, ButtonKind::Destructive, "Stop recording", true).clicked() {
                 self.controller.stop();
             }
         } else {
@@ -386,7 +386,8 @@ impl RecordingUi {
             } else {
                 None
             };
-            let response = components::button(ui, ButtonKind::Primary, "Record…", reason.is_none());
+            let response =
+                components::button(ui, ButtonKind::Secondary, "Record…", reason.is_none());
             if let Some(reason) = reason {
                 response.on_disabled_hover_text(reason);
             } else if response.clicked() {

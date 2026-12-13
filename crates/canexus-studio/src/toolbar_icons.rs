@@ -83,6 +83,105 @@ pub fn toolbar_icon(
         .on_disabled_hover_text(tooltip)
 }
 
+/// Optional semantic accent for a labelled toolbar button.
+#[derive(Clone, Copy)]
+pub struct ToolbarAccent {
+    /// Foreground and border colour; always paired with a text label.
+    pub color: egui::Color32,
+}
+
+/// Width reserved by [`toolbar_labeled`] for `label` and an optional shortcut hint.
+#[must_use]
+pub fn labeled_width(ui: &egui::Ui, label: &str, shortcut: Option<&str>) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let text = ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), font.clone(), color)
+            .size()
+            .x
+    });
+    let hint = shortcut.map_or(0.0, |hint| {
+        ui.fonts_mut(|fonts| fonts.layout_no_wrap(hint.to_owned(), font, color).size().x)
+            + 2.0 * ui.spacing().item_spacing.x
+    });
+    let pad = ui.spacing().button_padding.x;
+    let icon = ui.spacing().icon_width.max(16.0);
+    2.0 * pad + icon + ui.spacing().icon_spacing + text + hint
+}
+
+/// A toolbar button with a vector icon followed by a visible text label and an
+/// optional right-aligned shortcut hint. `reserve` lists alternative labels whose
+/// widest member fixes the geometry so state changes never shift neighbours.
+/// The accessible name is `name`, independent of the visible label.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_labeled(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    label: &str,
+    reserve: &[&str],
+    shortcut: Option<&str>,
+    name: &str,
+    tooltip: &str,
+    accent: Option<ToolbarAccent>,
+    enabled: bool,
+) -> egui::Response {
+    let height = ui.spacing().interact_size.y.max(24.0);
+    let width = reserve
+        .iter()
+        .chain(std::iter::once(&label))
+        .map(|candidate| labeled_width(ui, candidate, shortcut))
+        .fold(0.0_f32, f32::max);
+    let mut button = egui::Button::new("").min_size(egui::vec2(width, height));
+    if let Some(accent) = accent {
+        button = button
+            .fill(accent.color.gamma_multiply(0.18))
+            .stroke(egui::Stroke::new(1.0, accent.color));
+    }
+    let response = ui.add_enabled(enabled, button);
+    response.clone().accessible_name(name.to_owned());
+    let mut color = accent
+        .map(|accent| accent.color)
+        .unwrap_or_else(|| ui.style().interact(&response).fg_stroke.color);
+    if !enabled && ui.is_enabled() && accent.is_none() {
+        color = color.gamma_multiply(ui.visuals().disabled_alpha);
+    }
+    let pad = ui.spacing().button_padding.x;
+    let icon_width = ui.spacing().icon_width.max(16.0);
+    let icon_scale = icon_width / 16.0;
+    let rect = response.rect;
+    paint_icon(
+        ui.painter(),
+        icon,
+        egui::pos2(rect.left() + pad + icon_width / 2.0, rect.center().y),
+        icon_scale,
+        egui::Stroke::new(1.5, color),
+    );
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.painter().text(
+        egui::pos2(
+            rect.left() + pad + icon_width + ui.spacing().icon_spacing,
+            rect.center().y,
+        ),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        color,
+    );
+    if let Some(hint) = shortcut {
+        ui.painter().text(
+            egui::pos2(rect.right() - pad, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            hint,
+            font,
+            ui.visuals().weak_text_color(),
+        );
+    }
+    response
+        .on_hover_text(tooltip)
+        .on_disabled_hover_text(tooltip)
+}
+
 /// Paints one shared vector icon centred at `center`; `scale` 1.0 fits 16 points.
 pub fn paint_icon(
     painter: &egui::Painter,
