@@ -2200,10 +2200,11 @@ impl ProjectPages {
             }
             return;
         }
+        let count = active_page(&self.model).widgets.len();
         let summary = format!(
-            "{} | {} widgets",
+            "{} | {count} {}",
             active_page(&self.model).name,
-            active_page(&self.model).widgets.len()
+            if count == 1 { "widget" } else { "widgets" }
         );
         let can_move = self.model.pages().len() > 1;
         if collapsed {

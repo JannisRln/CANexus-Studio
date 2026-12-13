@@ -26,6 +26,7 @@ use eframe::egui;
 
 use crate::{
     capture::{PageRequests, Snapshot},
+    file_picker::{browse_button, FileFilter, FilePicker},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{
         parse_recording_id, validate_output_path_syntax, DestinationRequest, DestinationStatus,
@@ -36,6 +37,12 @@ use crate::{
 };
 
 /// Speed menu entries: label and milli-units (`None` is unbounded "Max").
+/// Recording files and segment directories accepted by offline open.
+const RECORDING_FILTER: FileFilter = FileFilter {
+    extensions: &["pcapng", "asc", "blf", "mf4"],
+    allow_folder: true,
+};
+
 const SPEEDS: [(&str, Option<u32>); 9] = [
     ("0.1x", Some(100)),
     ("0.25x", Some(250)),
@@ -149,6 +156,8 @@ pub struct RecordingUi {
     preferences_message: Option<String>,
     destination_probe: DestinationProbe,
     open_path: String,
+    /// In-app file picker for the recording path field.
+    file_picker: FilePicker,
     open_job: Option<OpenJob>,
     open_message: Option<(StatusKind, String)>,
     offline: Option<OfflineSession>,
@@ -199,6 +208,7 @@ impl RecordingUi {
             destination_probe: DestinationProbe::default(),
             tap,
             open_path: String::new(),
+            file_picker: FilePicker::default(),
             open_job: None,
             open_message: None,
             offline: None,
@@ -439,10 +449,27 @@ impl RecordingUi {
                 ui,
                 "Recording path",
                 egui::TextEdit::singleline(&mut self.open_path)
-                    .desired_width(260.0)
+                    .desired_width(200.0)
                     .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
                 false,
             );
+            if browse_button(ui, "Browse recordings…") {
+                self.file_picker.open(
+                    "Choose a recording file or segment folder",
+                    RECORDING_FILTER,
+                    &self.open_path,
+                    None,
+                );
+            }
+            if let Some(last) = last_completed_recording(&self.controller.view()) {
+                let response =
+                    components::button(ui, ButtonKind::Secondary, "Last recording", true)
+                        .on_hover_text(format!("Use {}", last.display()));
+                if response.clicked() {
+                    self.open_path =
+                        crate::project_start::display_path(&last.display().to_string());
+                }
+            }
             // Opening another recording cancels a running open or import.
             if components::button(
                 ui,
@@ -455,6 +482,9 @@ impl RecordingUi {
                 self.begin_open();
             }
         });
+        if let Some(path) = self.file_picker.ui(ui) {
+            self.open_path = crate::project_start::display_path(&path.display().to_string());
+        }
     }
 
     /// Opening progress and cancellation remain available when setup is closed.
@@ -838,14 +868,14 @@ impl RecordingUi {
             let mut position = self
                 .seek_drag
                 .unwrap_or(fraction(status.position_ns, status.duration_ns));
-            let slider = ui
-                .add_enabled(
-                    replay_can_control(status.state) && status.duration_ns != 0,
-                    egui::Slider::new(&mut position, 0.0..=1.0)
-                        .show_value(false)
-                        .smart_aim(false),
-                )
-                .accessible_name("Replay position");
+            let slider = components::slider(
+                ui,
+                replay_can_control(status.state) && status.duration_ns != 0,
+                egui::Slider::new(&mut position, 0.0..=1.0)
+                    .show_value(false)
+                    .smart_aim(false),
+            )
+            .accessible_name("Replay position");
             if stop_requested {
                 self.seek_drag = None;
             } else if slider.dragged() {
@@ -1291,6 +1321,14 @@ pub fn recording_status_text(view: &RecordingView) -> String {
     )
 }
 
+/// Directory of the run that just finished successfully, offered as the
+/// recording to open. Failed or still running runs are not offered.
+fn last_completed_recording(view: &RecordingView) -> Option<&Path> {
+    (view.phase == RecordingPhaseView::Complete)
+        .then_some(view.directory.as_deref())
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1418,6 +1456,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_a_completed_run_is_offered_as_the_last_recording() {
+        let mut view = RecordingUi::new().controller.view();
+        view.directory = Some(PathBuf::from("/data/recording-1-1"));
+        for phase in [
+            RecordingPhaseView::Idle,
+            RecordingPhaseView::Starting,
+            RecordingPhaseView::Recording,
+            RecordingPhaseView::Finalizing,
+            RecordingPhaseView::Failed,
+        ] {
+            view.phase = phase;
+            assert!(last_completed_recording(&view).is_none());
+        }
+        view.phase = RecordingPhaseView::Complete;
+        assert_eq!(
+            last_completed_recording(&view),
+            Some(Path::new("/data/recording-1-1"))
+        );
+        view.directory = None;
+        assert!(last_completed_recording(&view).is_none());
     }
 
     #[test]

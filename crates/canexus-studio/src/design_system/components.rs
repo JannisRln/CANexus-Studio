@@ -75,6 +75,23 @@ pub fn toggle_button(
     ui.add_enabled(enabled, egui::Button::selectable(selected, label))
 }
 
+/// A slider whose rail stays visible on every surface container.
+///
+/// egui paints the rail with the inactive widget fill, which equals the
+/// `surface-container` fill of toolbars and chrome rows, so the rail would
+/// vanish there. The rail uses the control outline and the covered part the
+/// primary color instead.
+pub fn slider(ui: &mut egui::Ui, enabled: bool, slider: egui::Slider<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let t = theme_for(ui.visuals());
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill = control_outline_for(visuals);
+        visuals.selection.bg_fill = t.primary;
+        ui.add_enabled(enabled, slider.trailing_fill(true))
+    })
+    .inner
+}
+
 /// A visible field label linked to its native accessibility node.
 pub fn text_field(
     ui: &mut egui::Ui,
@@ -477,6 +494,29 @@ pub fn drop_area<P: Any + Send + Sync, R>(
 mod tests {
     use super::*;
     use crate::design_system::{configure_density, configure_theme, Density};
+
+    #[test]
+    fn slider_rail_contrasts_with_chrome_rows_in_both_themes() {
+        let ctx = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            configure_theme(&ctx);
+            ctx.set_theme(theme);
+            let mut value = 0.5_f32;
+            let mut rail = None;
+            frame_with_click(&ctx, None, |ui| {
+                slider(ui, true, egui::Slider::new(&mut value, 0.0..=1.0));
+                // The override is scoped to the slider.
+                assert_eq!(
+                    ui.visuals().widgets.inactive.bg_fill,
+                    ui.visuals().faint_bg_color
+                );
+                rail = Some(control_outline_for(ui.visuals()));
+                assert_ne!(rail, Some(ui.visuals().faint_bg_color));
+                assert_ne!(rail, Some(ui.visuals().panel_fill));
+            });
+            assert!(rail.is_some(), "{theme:?}");
+        }
+    }
 
     /// Runs one frame with an optional primary click at `click`.
     fn frame_with_click(

@@ -33,6 +33,10 @@ const MIN_SPAN_S: f64 = 1e-3;
 const MAX_SPAN_S: f64 = 1e6;
 const DEFAULT_FOLLOW_WINDOW_S: f64 = 30.0;
 const LEFT_MARGIN: f32 = 58.0;
+/// Overlay-mode cue drawn vertically in the Y-axis gutter.
+const OVERLAY_Y_CUE: &str = "independent Y scales";
+/// Fallback cue when the plot is too short for [`OVERLAY_Y_CUE`].
+const OVERLAY_Y_CUE_SHORT: &str = "indep. Y";
 const BOTTOM_MARGIN: f32 = 20.0;
 const MIN_PLOT_HEIGHT: f32 = 120.0;
 
@@ -1374,13 +1378,20 @@ fn paint(
         }
     }
     if state.lanes == LaneMode::Overlay {
-        painter.text(
-            Pos2::new(outer.left() + 2.0, plot.top()),
-            Align2::LEFT_TOP,
-            "independent\nY scales",
-            font.clone(),
-            text_color,
-        );
+        // The gutter is narrower than the cue, so it runs vertically along the
+        // Y axis and falls back to a short form when the plot is short.
+        let galley = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), text_color);
+        let mut cue = galley(OVERLAY_Y_CUE);
+        if cue.size().x > plot.height() {
+            cue = galley(OVERLAY_Y_CUE_SHORT);
+        }
+        if cue.size().x <= plot.height() {
+            let pos = Pos2::new(outer.left() + 2.0, plot.center().y + cue.size().x / 2.0);
+            painter.add(
+                egui::epaint::TextShape::new(pos, cue, text_color)
+                    .with_angle(-std::f32::consts::FRAC_PI_2),
+            );
+        }
     }
     if let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) {
         let x = x_of(t);
