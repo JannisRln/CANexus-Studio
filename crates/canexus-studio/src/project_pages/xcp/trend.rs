@@ -50,6 +50,80 @@ struct Sample {
 }
 
 impl Preview {
+    pub(super) fn select_classic_pid(&mut self, pid: u8) {
+        self.pid = format!("{pid:02X}");
+        self.fd = false;
+    }
+
+    fn codec(&self) -> Codec {
+        Codec::new(
+            TYPES[self.kind].0,
+            if self.big_endian {
+                ByteOrder::BigEndian
+            } else {
+                ByteOrder::LittleEndian
+            },
+        )
+    }
+
+    fn field_controls(&mut self, ui: &mut egui::Ui, min: usize, max: usize) {
+        components::numeric_field(
+            ui,
+            "Byte offset",
+            egui::DragValue::new(&mut self.offset).range(min..=max),
+        );
+        egui::ComboBox::from_id_salt("preview-type")
+            .selected_text(TYPES[self.kind].1)
+            .show_ui(ui, |ui| {
+                for (i, (_, name)) in TYPES.iter().enumerate() {
+                    ui.selectable_value(&mut self.kind, i, *name);
+                }
+            });
+        components::checkbox(ui, &mut self.big_endian, "Big-endian");
+    }
+
+    fn decode(&self, sequence: u64, bytes: &[u8], codec: Codec) -> Sample {
+        let value = bytes
+            .get(self.offset..self.offset + codec.kind().bytes())
+            .and_then(|field| codec.decode(field).ok())
+            .and_then(|raw| codec.exact_number(raw).ok())
+            .filter(|value| value.is_finite());
+        Sample { sequence, value }
+    }
+
+    pub(super) fn show_live(
+        &mut self,
+        ui: &mut egui::Ui,
+        first: usize,
+        samples: &[(u64, canexus_core::can::CanFrame)],
+    ) {
+        if !(1..8).contains(&first) {
+            ui.label("No usable Classic CAN data offset.");
+            return;
+        }
+        self.offset = self.offset.clamp(first, 7);
+        ui.small(format!("Raw field · data starts at byte {first}. Choose the type and byte order from the ECU layout."));
+        ui.horizontal_wrapped(|ui| self.field_controls(ui, first, 7));
+        let codec = self.codec();
+        if self.offset + codec.kind().bytes() > 8 {
+            components::status(
+                ui,
+                StatusKind::Warning,
+                "The selected field exceeds the Classic CAN payload.",
+            );
+            return;
+        }
+        if samples.is_empty() {
+            ui.label("Waiting for first PID data…");
+            return;
+        }
+        let points: Vec<_> = samples
+            .iter()
+            .map(|(seq, frame)| self.decode(*seq, frame.data(), codec))
+            .collect();
+        plot(ui, &points);
+    }
+
     fn samples(&self, view: &XcpView, snapshot: &Snapshot) -> Result<Vec<Sample>, &'static str> {
         let (master, slave, source) = view.route()?;
         let source = source
@@ -83,14 +157,7 @@ impl Preview {
             padding: TxPadding::Minimal { byte: 0 },
         })
         .map_err(|_| "Check the CAN endpoint settings.")?;
-        let codec = Codec::new(
-            TYPES[self.kind].0,
-            if self.big_endian {
-                ByteOrder::BigEndian
-            } else {
-                ByteOrder::LittleEndian
-            },
-        );
+        let codec = self.codec();
         let end = self.offset + codec.kind().bytes();
         if end > usize::from(endpoint.limits().max_dto) {
             return Err("The field exceeds the selected frame capacity. Check the offset, type and CAN FD setting.");
@@ -104,15 +171,7 @@ impl Preview {
                 if bytes.first() != Some(&pid) {
                     return None;
                 }
-                let value = bytes
-                    .get(self.offset..end)
-                    .and_then(|field| codec.decode(field).ok())
-                    .and_then(|raw| codec.exact_number(raw).ok())
-                    .filter(|value| value.is_finite());
-                Some(Sample {
-                    sequence: row.id.sequence,
-                    value,
-                })
+                Some(self.decode(row.id.sequence, bytes, codec))
             })
             .take(LIMIT)
             .collect();
@@ -133,19 +192,7 @@ impl Preview {
                     .hint_text("00–FB"),
                 false,
             );
-            components::numeric_field(
-                ui,
-                "Byte offset",
-                egui::DragValue::new(&mut self.offset).range(1..=63),
-            );
-            egui::ComboBox::from_id_salt("preview-type")
-                .selected_text(TYPES[self.kind].1)
-                .show_ui(ui, |ui| {
-                    for (i, (_, name)) in TYPES.iter().enumerate() {
-                        ui.selectable_value(&mut self.kind, i, *name);
-                    }
-                });
-            components::checkbox(ui, &mut self.big_endian, "Big-endian");
+            self.field_controls(ui, 1, 63);
             components::checkbox(ui, &mut self.fd, "CAN FD");
         });
         if snapshot.receiver_loss != 0 {
@@ -395,5 +442,23 @@ mod tests {
         assert_eq!(points.len(), LIMIT);
         assert_eq!(points[0].sequence, 10);
         assert_eq!(points[LIMIT - 1].sequence, LIMIT as u64 + 9);
+    }
+    #[test]
+    fn live_plot_skips_timestamp_and_uses_selected_byte_order() {
+        let sample = row(&[3, 0x42, 1, 2], CanFormat::Classic);
+        let mut live = Preview {
+            kind: 2,
+            big_endian: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            live.show_live(ui, 2, &[(9, sample.value)]);
+        });
+        output.textures_delta.clear();
+        assert_eq!(live.offset, 2);
+        let result = live.decode(9, sample.value.data(), live.codec());
+        assert_eq!(result.sequence, 9);
+        assert_eq!(result.value, Some(258.0));
     }
 }

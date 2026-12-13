@@ -583,7 +583,7 @@ impl TxGate {
             engine.probe_status().phase,
             crate::send_engine::xcp::Phase::Verified(_)
         );
-        let result = if approved && verified {
+        let result = if approved && verified && engine.probe_status().reason.is_none() {
             service.complete_operation(id, scope, Vec::new())
         } else {
             service.fail_operation(id, scope, ErrorKind::ProviderFailure)
@@ -2400,6 +2400,8 @@ pub(crate) mod tests {
                 generation: 1,
                 source: SOURCE,
                 channel: ChannelId::new(0),
+                mode: crate::send_engine::xcp::Mode::Check,
+                identity: None,
                 master: CanId::standard(0x600).unwrap(),
                 slave: CanId::standard(0x601).unwrap(),
                 exclusive_confirmed: true,

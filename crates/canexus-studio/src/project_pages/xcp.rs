@@ -1,6 +1,6 @@
-//! XCP workspace: portable DAQ selection drafts and a passive packet inspector.
+//! XCP workspace with offline drafts, passive analysis and authorized sessions.
 //!
-//! The physical link check is executed only by the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
+//! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
 mod link_check;
 mod simulation;
@@ -137,7 +137,7 @@ struct Request {
 #[derive(Debug)]
 struct Page {
     request: Request,
-    build_id: String,
+    build_id: Option<Vec<u8>>,
     total: usize,
     candidates: Vec<Candidate>,
     checked: Vec<Result<ScalarFacts, String>>,
@@ -175,7 +175,7 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
     }
     let build_id = elf_build_id(artifact.bytes())
         .map_err(|error| format!("ELF build identity: {error:?}"))?
-        .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex);
+        .map(<[u8]>::to_vec);
     let mut candidates = Vec::new();
     let mut total = 0usize;
     for node in catalog.nodes().iter().filter(|node| {
@@ -296,6 +296,7 @@ struct Runtime {
     trend: trend::Preview,
     search: String,
     page: Option<Page>,
+    elf_generation: u64,
     job: Option<Job>,
     message: Option<String>,
     focus: Option<usize>,
@@ -552,7 +553,7 @@ impl XcpView {
         components::toolbar_group(ui, |ui| {
             for (tab, label) in [
                 (Tab::Setup, "DAQ setup"),
-                (Tab::Link, "Connection test"),
+                (Tab::Link, "ECU session"),
                 (Tab::Packets, "Packet monitor"),
                 (Tab::Trend, "Signal preview"),
                 (Tab::Simulation, "Virtual ECU"),
@@ -561,11 +562,15 @@ impl XcpView {
                     state.tab = tab;
                 }
             }
-            if let Some(link) = tx.filter(|link| link.probe_status().1.busy()) {
-                components::status(ui, StatusKind::Warning, "Physical XCP test running");
-                if ui.button("Stop all transmissions").clicked() {
-                    link.request_stop_all();
+            if let Some((link, status)) = tx
+                .map(|link| (link, link.probe_status().1))
+                .filter(|(_, status)| status.busy())
+            {
+                components::status(ui, StatusKind::Warning, "Physical XCP session active");
+                if state.tab != Tab::Link && ui.button("Manage session").clicked() {
+                    state.tab = Tab::Link;
                 }
+                state.check.toolbar(ui, link, &status);
             } else if state.tab == Tab::Link {
                 components::status(ui, StatusKind::Warning, "Physical CAN");
             } else if state.simulation.active() {
@@ -592,9 +597,16 @@ impl XcpView {
                     .inner
             }
             Tab::Link => {
-                egui::ScrollArea::vertical()
+                let Runtime { check, page, .. } = &mut *state;
+                let build_id = page.as_ref().and_then(|page| page.build_id.as_deref());
+                if let Some(pid) = egui::ScrollArea::vertical()
                     .id_salt("xcp-link")
-                    .show(ui, |ui| state.check.show(ui, self, snapshot.epoch, tx));
+                    .show(ui, |ui| check.show(ui, self, snapshot.epoch, tx, build_id))
+                    .inner
+                {
+                    state.trend.select_classic_pid(pid);
+                    state.tab = Tab::Trend;
+                }
             }
             Tab::Packets => self.packets(ui, snapshot),
             Tab::Trend => {
@@ -617,7 +629,8 @@ impl XcpView {
     }
 
     fn poll(&self, state: &mut Runtime, project: &ProjectUi) {
-        let current = self.current_artifact(project).is_some();
+        let current = self.current_artifact(project).is_some()
+            && state.elf_generation == project.elf_generation();
         if state
             .page
             .as_ref()
@@ -661,6 +674,7 @@ impl XcpView {
             state.message = Some("Search exceeds 512 UTF-8 bytes".into());
             return;
         }
+        let generation = project.elf_generation();
         let Some((project, artifact)) = project.open_project().zip(self.artifact.clone()) else {
             return;
         };
@@ -672,6 +686,10 @@ impl XcpView {
         };
         match Job::start(project.clone(), request, ctx.clone()) {
             Ok(job) => {
+                if state.elf_generation != generation {
+                    state.page = None;
+                }
+                state.elf_generation = generation;
                 state.job = Some(job);
                 state.message = None;
             }
@@ -801,7 +819,11 @@ impl XcpView {
         let mut navigate = None;
         let mut add = None;
         if let Some(page) = &state.page {
-            ui.small(format!("Offline build ID: {}", page.build_id));
+            let id = page
+                .build_id
+                .as_deref()
+                .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex);
+            ui.small(format!("Offline build ID: {id}"));
             let applied = page.request.filter == state.search;
             if !applied {
                 ui.label("Previous results. Press Enter in the search field or select Inspect ELF to update.");
@@ -1176,17 +1198,15 @@ impl XcpView {
         } else {
             "List/event: not specified"
         });
-        components::status(
-            ui,
-            StatusKind::Warning,
-            "ECU connection / identity / protection / DAQ capabilities: not established.",
-        );
-        ui.label(
-            "Use Connection test for a temporary physical link check. Live DAQ is unavailable.",
-        );
-        if ui.button("Open virtual ECU").clicked() {
-            state.tab = Tab::Simulation;
-        }
+        ui.label("The offline draft does not configure the ECU. Use an existing predefined DAQ list for live measurements.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Open ECU session").clicked() {
+                state.tab = Tab::Link;
+            }
+            if ui.button("Open virtual ECU").clicked() {
+                state.tab = Tab::Simulation;
+            }
+        });
         ui.small("Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
     }
 

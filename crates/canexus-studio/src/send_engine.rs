@@ -362,6 +362,8 @@ pub enum TxCommand {
     CanopenNmt(nmt::Request),
     /// Explicit physical Classic CAN link check. Requires worker admission.
     XcpProbe(xcp::Probe),
+    /// Graceful stop bound to the exact active operation.
+    XcpEnd(xcp::Probe),
     /// Measurement-scoped Interactive Generator command, supplied by its widget.
     #[cfg_attr(not(test), allow(dead_code))] // Public integration surface for the renderer PR.
     Interactive(Box<InteractiveRequest>),
@@ -853,6 +855,7 @@ impl TxEngine {
             && !matches!(
                 command,
                 TxCommand::Arm(false)
+                    | TxCommand::XcpEnd(_)
                     | TxCommand::StopAll
                     | TxCommand::Stop(_)
                     | TxCommand::SeqStop(_)
@@ -871,6 +874,7 @@ impl TxEngine {
             return;
         }
         match command {
+            TxCommand::XcpEnd(probe) => self.xcp.end(probe),
             TxCommand::XcpProbe(probe) => {
                 self.refuse_probe(probe, "XCP requires capture-worker authorization")
             }
@@ -1128,7 +1132,7 @@ impl TxEngine {
             sequences: self.sequences.status(),
             sequence_log: self.sequences.log(),
             canopen: self.canopen.snapshot(),
-            xcp: self.xcp.status.clone(),
+            xcp: self.xcp.snapshot(),
             nmt: self.nmt.status().clone(),
             interactive: self
                 .interactive

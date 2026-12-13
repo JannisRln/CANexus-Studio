@@ -2,7 +2,7 @@
 
 Owner branch: `feat/xcp-daq-workspace-ui`. DEV-025/029, REQ-XCP-003/007/008,
 REQ-XCP-ELF-006, REQ-WORK-002/009 and ADR-007/010/013. This increment
-extends the project-owned XCP widget. Only the explicit physical link check uses the capture worker for XCP transmission.
+extends the project-owned XCP widget. Only the explicitly confirmed physical session uses the capture worker for XCP transmission.
 
 ## Workflow
 
@@ -38,9 +38,9 @@ extends the project-owned XCP widget. Only the explicit physical link check uses
 
 ## Remaining production gates
 
-Persistent multi-ECU capture worker / XCP host integration, confirmed ECU identity,
-negotiated DAQ/event discovery, dynamic allocation and WRITE_DAQ, exact
-predefined layout ownership, verified live sample delivery and shared
+Concurrent multi-ECU sessions, continuous artifact validity monitoring,
+automatic event enumeration, dynamic allocation and WRITE_DAQ, exact
+complete predefined layout decoding, scaled multi-signal delivery and shared
 Graphics/Numeric/recording subscriptions are not implemented here.
 Nested member/array selection, optional A2L, shared per-ECU configuration
 and physical ECU qualification remain open. No new requirement status.
@@ -110,28 +110,57 @@ the source sequence and raw value. Gaps represent short packets or non-finite
 values. Packet spacing is ordinal. No sample rate, ECU identity, engineering
 unit or negotiated layout is inferred. Preview settings are temporary per widget.
 
-## Physical connection test
+## Physical ECU session
 
-**Bench feature awaiting hardware qualification.** The Connection test tab
-requests one temporary Classic CAN session. It sends CONNECT and, after
-a valid positive reply, DISCONNECT. It does not configure DAQ, read memory,
-verify a firmware identity or grant calibration permissions.
+**Bench feature awaiting hardware qualification.** Start a fresh measurement on
+one exclusive TX-enabled Classic CAN channel with controller health reports and
+hardware TX echo. Open **ECU session**. Enter the exact capture source, channel,
+master ID, slave ID and 11-bit or 29-bit format. Confirm the selected operation
+only on an authorized bench. One operation owns the capture across XCP widgets.
+Previous local transmissions or competing jobs prevent admission.
 
-- Use a fresh measurement on one exclusive TX-enabled physical channel
-  with controller health reports and hardware TX echo. Choose the exact
-  source, channel, master ID, slave ID and 11-bit or 29-bit format. Confirm
-  exclusive access and check the displayed route before pressing Test.
-  Other active TX jobs or preceding transmissions prevent the check.
-- The capture worker checks the generation and exact diagnostic operation
-  against the application service, waits for 250 ms of route silence and
-  requires a fresh driver drain. Both commands use the central scheduler.
-  Each exchange requires adapter acceptance, the matching hardware TX echo,
-  a single matching RX reply and a drained receive queue. The check times
-  out after two seconds per phase. It never retries.
-- Stop all transmissions also cancels this check. On missing echo, loss,
-  ambiguous traffic, timeout or cancellation the ECU may still be connected.
-  Verify the device state independently before starting another capture.
-  A frame already handed to a driver cannot be recalled.
-- A successful result reports the negotiated protocol and payload limits
-  for the recorded route. The session has ended. The grant, result and
-  confirmation are excluded from project layout persistence.
+| Mode | Behavior |
+| --- | --- |
+| Connection test | CONNECT and automatic DISCONNECT after the optional identity check |
+| Stay connected | CONNECT and remain idle until an explicit disconnect |
+| Predefined DAQ | Check GET_STATUS, processor capabilities, resolution and list mode before starting an existing absolute-PID acquisition list |
+
+Use the list number, event channel, prescaler and timestamp flag specified by
+the ECU. Copy draft settings transfers those inputs only. An offline symbol
+selection cannot establish the ECU's ODT layout. The worker refuses to start
+a protected, already active, unsupported or mismatched list. It sends no
+memory writes and never allocates or rewrites lists.
+
+### Optional identity comparison
+
+Inspect a firmware ELF in DAQ setup. Select comparison and supply a vendor
+GET_ID type (128–255) explicitly defined to return the GNU build ID as ASCII
+hex. The selected ID snapshot is limited to 64 binary bytes. The worker
+collects the full reply including deferred UPLOAD chunks. A mismatch or
+inconclusive result blocks acquisition. The immutable submitted bytes remain
+the comparison reference for this operation. This neither authenticates the
+ECU nor binds any memory access to an ELF. A project reload invalidates the
+inspection result. Confirm again in a fresh capture for a different build.
+
+### Measuring and stopping
+
+The live view keeps the latest 256 frames for the first PID acknowledged by
+START. Choose the raw field type, byte order and offset from the ECU layout.
+The initial data offset accounts for PID and negotiated timestamp width.
+Hover for sequence and value. Spacing represents packet order. The separate
+passive preview includes all matching frames from the raw page, potentially
+including older sessions.
+
+Use the normal DAQ stop to request STOP for the same list followed by
+DISCONNECT. Idle sessions use DISCONNECT directly. Wait for confirmation
+before ending capture. Each command requires an active diagnostic operation,
+scheduler admission, adapter confirmation, a matching TX echo, a single
+matching response and fresh receive drain evidence. The initial quiet
+window is 250 ms. Each command and closing drain has a two-second timeout.
+An idle session has no pending command deadline. There are no automatic retries.
+
+**Stop all transmissions** cancels local work immediately. It cannot recall
+frames handed to a driver. On cancellation, ambiguous traffic, overload,
+capture loss, missing echo or timeout the ECU may remain connected or continue
+sending data. Check its state independently before starting another capture.
+No approval, live packet or session state is saved in the project.

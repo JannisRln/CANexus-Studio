@@ -390,6 +390,11 @@ impl ProjectUi {
             .show(ui, edit_allowed, self.script_draft.as_deref());
     }
 
+    /// Identifies the project watch scope even when a reload keeps the same ELF path.
+    pub(crate) fn elf_generation(&self) -> u64 {
+        self.watch_generation
+    }
+
     /// True only while the project resource watcher has not reported a change.
     /// A worker must still verify snapshot contents before publishing results.
     pub(crate) fn elf_snapshot_current(&self, index: usize) -> bool {
