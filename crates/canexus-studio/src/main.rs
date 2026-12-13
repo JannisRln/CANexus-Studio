@@ -2126,6 +2126,10 @@ impl Panels<'_> {
                                     trace_bookmarks::paint_marker(ui, response.rect);
                                 }
                                 response
+                            } else if column == Column::Data || column == Column::Name {
+                                // Byte and name columns read left to right, so
+                                // short and truncated values share one edge.
+                                left_aligned_cell(ui, width, line_height, text)
                             } else {
                                 ui.add_sized(
                                     [width, line_height],
@@ -2526,6 +2530,35 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             .cycle_ticks
             .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string()),
     }
+}
+
+/// A clickable, truncated cell whose text starts at the left edge.
+///
+/// `add_sized` centers a label's text-sized rect inside the cell, which made
+/// short payloads float in the middle of the column while long ones started
+/// at the edge.
+fn left_aligned_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    text: egui::RichText,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::CLICK);
+    let inset = design_system::Spacing::GutterXs.points().min(width / 4.0);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (width - inset).max(0.0),
+        egui::TextStyle::Body,
+    );
+    let accessible = galley.text().to_owned();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &accessible));
+    if ui.is_rect_visible(rect) {
+        let pos = egui::pos2(rect.left() + inset, rect.center().y - galley.size().y / 2.0);
+        let color = ui.style().interact(&response).text_color();
+        ui.painter().galley(pos, galley, color);
+    }
+    response
 }
 
 fn trace_row_tsv(
@@ -7187,6 +7220,32 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn short_and_long_payload_cells_start_at_the_same_edge() {
+        let context = egui::Context::default();
+        let mut cells = Vec::new();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            for text in ["12 34", "A5 A5 F7 AF 10 00 CF A5 A5 A5 A5 A5 A5 A5 A5"] {
+                let response =
+                    left_aligned_cell(ui, 120.0, 20.0, egui::RichText::new(text).monospace());
+                cells.push(response.rect);
+            }
+        });
+        output.textures_delta.clear();
+        let mut starts = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                starts.push(text.pos.x);
+            }
+        }
+        assert_eq!(cells.len(), 2);
+        // The whole cell stays the click target.
+        assert!(cells.iter().all(|rect| (rect.width() - 120.0).abs() < 0.5));
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert!((starts[0] - starts[1]).abs() < 0.5, "{starts:?}");
+        assert!(starts[0] >= cells[0].left() && starts[0] < cells[0].left() + 8.0);
     }
 
     #[test]
