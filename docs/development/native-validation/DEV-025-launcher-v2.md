@@ -41,3 +41,7 @@ A separate reviewer agent (read-only, different model) reviewed `569c398`. Fixed
 - Recent entries whose manifest is not a readable file are labelled "Unavailable (retry to open)" again (the cause may be permissions or a disconnected drive, not only absence).
 
 Local: fmt, `cargo clippy -p canexus-studio --all-targets -D warnings`, `cargo test -p canexus-studio --all-targets` (943 passed) and project-state validation passed.
+
+## Dock tab strip theme (2026-12-13)
+
+With the System theme preference, Craft-next resolved its own System mode to Light while egui resolved Dark (no OS theme under Xvfb), so the dock tab strip was near-white inside the dark shell ([before](DEV-025-launcher-v2/dock-tabs-system-before.png), [after](DEV-025-launcher-v2/dock-tabs-system-after.png)). `craft_next::root_appearance` now receives egui's resolved theme each frame. Test `dock_tab_and_title_fill_follow_dark_and_light_tokens`; `cargo test -p canexus-studio --all-targets` 944 passed. Not verified against a real OS system-theme switch on Windows/Linux desktops.
