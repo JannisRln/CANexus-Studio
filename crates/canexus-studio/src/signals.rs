@@ -1095,8 +1095,9 @@ impl SignalWorkspace {
             ui.monospace(format!("{selected}/{MAX_SELECTED} signals bound"));
         });
         if let Some(hub) = &self.hub {
+            // Decoder counters stay one compact line; details are in the hover.
             let c = hub.counters();
-            ui.weak(format!(
+            let details = format!(
                 "Decoded {}   ring evicted {}   queue dropped {}   decode errors {}   out of order {}   clock mismatch {}",
                 c.decoded_samples,
                 c.evicted_samples,
@@ -1104,7 +1105,16 @@ impl SignalWorkspace {
                 c.decode_errors,
                 c.out_of_order,
                 c.clock_mismatch
-            ));
+            );
+            let issues = decoder_issue_count(&c);
+            ui.horizontal(|ui| {
+                ui.weak(format!("Decoded {}", c.decoded_samples))
+                    .on_hover_text(&details);
+                if issues != 0 {
+                    ds::status(ui, StatusKind::Warning, &format!("{issues} decoder issues"))
+                        .on_hover_text(&details);
+                }
+            });
         }
         if let Some(message) = &self.message {
             ui.label(message);
@@ -2136,6 +2146,16 @@ fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
     )
 }
 
+/// Decoder problems worth a visible cue. Ring eviction is normal retention in
+/// long measurements and stays in the hover details only.
+fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
+    counters
+        .queue_dropped_frames
+        .saturating_add(counters.decode_errors)
+        .saturating_add(counters.out_of_order)
+        .saturating_add(counters.clock_mismatch)
+}
+
 #[cfg(test)]
 impl SignalWorkspace {
     /// Imports the demo DBC synchronously.
@@ -2197,6 +2217,20 @@ impl SignalWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_issues_exclude_normal_ring_eviction() {
+        let mut counters = crate::signal_store::Counters {
+            decoded_samples: 10,
+            evicted_samples: 5,
+            ..Default::default()
+        };
+        assert_eq!(decoder_issue_count(&counters), 0);
+        counters.decode_errors = 2;
+        counters.clock_mismatch = 1;
+        counters.queue_dropped_frames = u64::MAX;
+        assert_eq!(decoder_issue_count(&counters), u64::MAX);
+    }
     use crate::dbc_library::{import_text, DEMO_DBC};
 
     fn demo_library() -> DbcLibrary {
