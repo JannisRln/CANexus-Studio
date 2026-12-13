@@ -648,6 +648,24 @@ fn show_contents(ui: &mut egui::Ui, console: &mut WriteConsole, view: &mut Conso
         });
 }
 
+/// Width of the severity column in logical points.
+const SEVERITY_COLUMN: f32 = 84.0;
+/// Width of the source column in logical points; longer sources truncate.
+const SOURCE_COLUMN: f32 = 140.0;
+
+/// A left-aligned, truncating label in a fixed-width cell.
+fn column(ui: &mut egui::Ui, width: f32, height: f32, label: egui::Label) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.add(label.truncate())
+        },
+    )
+    .inner
+}
+
 fn draw_row(ui: &mut egui::Ui, entry: &Entry) {
     ui.horizontal(|ui| {
         ui.add_space(design_system::Spacing::GutterSm.points());
@@ -657,15 +675,22 @@ fn draw_row(ui: &mut egui::Ui, entry: &Entry) {
         )
         .on_hover_text(format!("+{:.3} s since start", entry.elapsed.as_secs_f64()));
         let color = entry.severity.status_kind().foreground(ui.visuals());
-        ui.label(
-            egui::RichText::new(format!(
-                "{} {}",
-                entry.severity.cue(),
-                entry.severity.label()
-            ))
-            .color(color),
-        );
-        ui.label(egui::RichText::new(entry.source.as_ref()).strong());
+        let height = ui.spacing().interact_size.y;
+        // Fixed severity and source columns keep messages aligned across rows.
+        let severity = egui::RichText::new(format!(
+            "{} {}",
+            entry.severity.cue(),
+            entry.severity.label()
+        ))
+        .color(color);
+        column(ui, SEVERITY_COLUMN, height, egui::Label::new(severity));
+        column(
+            ui,
+            SOURCE_COLUMN,
+            height,
+            egui::Label::new(egui::RichText::new(entry.source.as_ref()).strong()),
+        )
+        .on_hover_text(entry.source.as_ref());
         ui.add(egui::Label::new(entry.text.as_str()).truncate());
     });
 }
