@@ -339,6 +339,34 @@ impl Default for XcpView {
 
 const DTO_SIZES: [u8; 8] = [8, 12, 16, 20, 24, 32, 48, 64];
 
+#[derive(Default)]
+struct PacketScan {
+    frames: bool,
+    route: bool,
+    format: bool,
+}
+
+impl PacketScan {
+    fn accepts(&mut self, route: bool, format: bool, identifier: bool) -> bool {
+        self.frames = true;
+        self.route |= route;
+        self.format |= route && format;
+        route && format && identifier
+    }
+
+    fn empty_hint(&self) -> &'static str {
+        if !self.frames {
+            "No frames on this page. Start a capture or open a recorded CAN page."
+        } else if !self.route {
+            "No frames on this channel and source. Choose a pair from Observed routes."
+        } else if !self.format {
+            "Only the other CAN ID format appears on this route. Check Extended ID (29-bit)."
+        } else {
+            "Neither CAN ID appears on this route in the selected format. Check the hex IDs or browse another page."
+        }
+    }
+}
+
 impl XcpView {
     pub(super) fn valid(&self) -> bool {
         self.request_id.len() <= 8
@@ -367,12 +395,23 @@ impl XcpView {
     }
 
     fn route(&self) -> Result<(u32, u32, Option<u64>), &'static str> {
+        if self.request_id.is_empty() && self.response_id.is_empty() {
+            return Err("Enter master and slave CAN IDs in hex to monitor packets.");
+        }
         let parse = |value: &str| {
             let id = u32::from_str_radix(value.trim(), 16).ok()?;
             (id <= if self.extended { 0x1fff_ffff } else { 0x7ff }).then_some(id)
         };
-        let request = parse(&self.request_id).ok_or("Enter a valid master CAN ID")?;
-        let response = parse(&self.response_id).ok_or("Enter a valid slave CAN ID")?;
+        let request = parse(&self.request_id).ok_or(if self.extended {
+            "Master ID must be hex from 0 to 1FFFFFFF"
+        } else {
+            "Master ID must be hex from 0 to 7FF"
+        })?;
+        let response = parse(&self.response_id).ok_or(if self.extended {
+            "Slave ID must be hex from 0 to 1FFFFFFF"
+        } else {
+            "Slave ID must be hex from 0 to 7FF"
+        })?;
         if request == response {
             return Err("Master and slave identifiers must differ");
         }
@@ -415,12 +454,12 @@ impl XcpView {
                     .desired_width(80.0),
                 false,
             );
-            components::checkbox(ui, &mut self.extended, "Extended ID");
+            components::checkbox(ui, &mut self.extended, "Extended ID (29-bit)");
         });
         ui.horizontal_wrapped(|ui| {
             components::text_field(
                 ui,
-                "Capture source ID",
+                "Capture source ID (decimal)",
                 egui::TextEdit::singleline(&mut self.source)
                     .char_limit(20)
                     .hint_text("Any (monitor only)")
@@ -454,7 +493,12 @@ impl XcpView {
                     }
                 });
             if let Err(message) = self.route() {
-                components::status(ui, StatusKind::Warning, message);
+                let kind = if self.request_id.is_empty() && self.response_id.is_empty() {
+                    StatusKind::Info
+                } else {
+                    StatusKind::Warning
+                };
+                components::status(ui, kind, message);
             }
         });
         if (
@@ -612,6 +656,13 @@ impl XcpView {
                 Some("Logical channel exceeds the portable configuration limit.".into());
         }
         ui.small("Logical channel is a portable draft reference. The observed route above is not a verified mapping.");
+        let has_elf = opened
+            .resources
+            .iter()
+            .any(|resource| resource.kind == ResourceKind::Elf);
+        if !has_elf {
+            components::empty_state(ui, "Add a firmware ELF with DWARF debug information to the project resources and reload the project. Packet monitor works without an ELF.");
+        }
         let before = self.artifact.clone();
         egui::ComboBox::from_id_salt("xcp-elf")
             .selected_text(self.artifact.as_deref().unwrap_or("Select a project ELF"))
@@ -637,7 +688,7 @@ impl XcpView {
             }
         }
         let current = self.current_artifact(project).is_some();
-        if self.artifact.is_some() && !current {
+        if has_elf && self.artifact.is_some() && !current {
             components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
         }
         ui.small("ELF/DWARF first. No A2L file required for offline symbol inspection. ECU identity is not verified.");
@@ -649,7 +700,7 @@ impl XcpView {
                 egui::TextEdit::singleline(&mut state.search)
                     .char_limit(MAX_SEARCH_BYTES)
                     .desired_width(200.0)
-                    .hint_text("Exact name substring"),
+                    .hint_text("Case-sensitive substring"),
                 false,
             );
             search = components::button(
@@ -663,6 +714,22 @@ impl XcpView {
                     && state.job.is_none()
                     && input.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            if ui
+                .add_enabled(
+                    current
+                        && state.job.is_none()
+                        && (!state.search.is_empty()
+                            || state
+                                .page
+                                .as_ref()
+                                .is_some_and(|page| !page.request.filter.is_empty())),
+                    egui::Button::new("Show all"),
+                )
+                .clicked()
+            {
+                state.search.clear();
+                search = true;
+            }
             if state.job.is_some() {
                 ui.spinner();
                 ui.label("Inspecting ELF on resource worker");
@@ -678,13 +745,14 @@ impl XcpView {
         let mut add = None;
         if let Some(page) = &state.page {
             ui.small(format!("Offline build ID: {}", page.build_id));
-            if page.request.filter != state.search {
-                ui.label("Showing previous search; Inspect ELF to apply the new filter.");
+            let applied = page.request.filter == state.search;
+            if !applied {
+                ui.label("Previous results. Press Enter in the search field or select Inspect ELF to update.");
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
-                        state.job.is_none() && page.request.offset > 0,
+                        applied && state.job.is_none() && page.request.offset > 0,
                         egui::Button::new("Previous"),
                     )
                     .clicked()
@@ -707,7 +775,9 @@ impl XcpView {
                 ));
                 if ui
                     .add_enabled(
-                        state.job.is_none() && page.request.offset + PAGE_SIZE < page.total,
+                        applied
+                            && state.job.is_none()
+                            && page.request.offset + PAGE_SIZE < page.total,
                         egui::Button::new("Next"),
                     )
                     .clicked()
@@ -716,7 +786,11 @@ impl XcpView {
                 }
             });
             if page.candidates.is_empty() {
-                ui.label("No matching named DWARF variables.");
+                if applied && !state.search.is_empty() {
+                    ui.label("No matches. Check capitalization or select Show all.");
+                } else {
+                    ui.label("No matching named DWARF variables.");
+                }
             } else {
                 egui::ScrollArea::both()
                     .id_salt("xcp-symbol-results")
@@ -1030,10 +1104,6 @@ impl XcpView {
         components::status(ui, StatusKind::Info, "Passive CAN / CAN FD packet monitor");
         ui.small("Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
         let Ok((request, response, source)) = self.route() else {
-            components::empty_state(
-                ui,
-                "Enter the two configured XCP CAN identifiers to display matching packets.",
-            );
             return;
         };
         ui.label(format!(
@@ -1049,21 +1119,24 @@ impl XcpView {
                 "Capture loss present: this packet view cannot prove complete ECU state.",
             );
         }
+        let mut scan = PacketScan::default();
         let matching: Vec<_> = snapshot
             .rows
             .iter()
             .rev()
             .filter(|event| {
                 let id = event.value.id();
-                event.channel.get() == self.channel
-                    && source.is_none_or(|source| event.id.source.get() == source)
-                    && id.is_extended() == self.extended
-                    && (id.raw() == request || id.raw() == response)
+                scan.accepts(
+                    event.channel.get() == self.channel
+                        && source.is_none_or(|source| event.id.source.get() == source),
+                    id.is_extended() == self.extended,
+                    id.raw() == request || id.raw() == response,
+                )
             })
             .take(128)
             .collect();
         if matching.is_empty() {
-            components::empty_state(ui, "No matching packets in the current page.");
+            components::empty_state(ui, scan.empty_hint());
             return;
         }
         ui.small(format!("{} matching packets (latest first, max 128). Raw timestamps are source-local; no clock synchronization claimed.", matching.len()));
@@ -1353,6 +1426,20 @@ mod tests {
         assert_eq!(view.route(), Ok((0x600, 0x601, None)));
         assert_eq!(view.prescaler, 1);
         assert!(view.selected.is_empty());
+    }
+
+    #[test]
+    fn monitor_explains_the_closest_match_on_the_same_route() {
+        let mut scan = PacketScan::default();
+        assert!(scan.empty_hint().contains("No frames on this page"));
+        assert!(!scan.accepts(false, true, true));
+        assert!(scan.empty_hint().contains("Observed routes"));
+        assert!(!scan.accepts(true, false, true));
+        assert!(scan.empty_hint().contains("Extended ID"));
+        assert!(!scan.accepts(true, true, false));
+        assert!(!scan.accepts(false, false, false));
+        assert!(scan.empty_hint().contains("hex IDs"));
+        assert!(scan.accepts(true, true, true));
     }
 
     #[test]

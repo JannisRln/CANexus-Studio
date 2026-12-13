@@ -56,3 +56,17 @@ loaded and packet states in both themes with the actual resource worker.
 Windows/Linux workspace and
 native desktop CI required. Manual/native feature-specific accessibility
 and large-ELF response-time qualification remain separate gates.
+
+## Troubleshooting the offline workspace
+
+- Packet monitor works without firmware. Enter distinct hexadecimal master and
+  slave IDs (0–7FF or 0–1FFFFFFF with Extended ID). Capture source is decimal.
+  A blank source includes all sources on the selected channel.
+- If the table is empty, check the current raw page first. Observed routes
+  selects a source and channel together. The monitor checks ID format and then
+  the two identifiers within that selection. These hints describe the page
+  only and cannot establish whether the ECU is online.
+- In DAQ setup, search for a case-sensitive part of a variable name. Press
+  Enter or choose Inspect ELF to start at the first page. Editing the filter
+  keeps previous results visible and pauses pagination. Show all clears the
+  filter and reloads the first page without clearing the DAQ draft.

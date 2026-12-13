@@ -804,3 +804,6 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 ## Runtime batch refresh after #411 (2026-12-13)
 
 - #411 was squash-merged as `0e7ff265`; its integrated tree matches the tested #411 head `d047469d`. #412 prior exact head `211b6a27` passed all six workflows (workspace, native desktop, hardware ABI, Native SDK, Script engine, Python runtime qualification). Reconcile both additive STATUS histories and preserve all 17 runtime non-STATUS blobs byte-for-byte; no code or CI changes. Fresh exact-head combined CI, applicable post-merge main evidence (not yet visible at inspection), and independent security/safety reviews remain required. Original branches/history retained; no DEV/REQ promotion.
+
+### DEV-025 / DEV-029 XCP route feedback
+Codex owns project_pages/xcp.rs on fix/DEV-025-xcp-route-feedback from a0d5717. Uses the existing passive snapshot and offline draft (REQ-XCP-003/007/008). Route hints and ELF search pagination verified by code review and Linux package regression run (cargo test --locked -p canexus-studio, 929 passed, 7 ignored, including 9 XCP tests). Formatting and diff checks passed. Manual desktop acceptance and hardware validation remain open.
