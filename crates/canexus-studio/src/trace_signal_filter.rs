@@ -17,7 +17,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use canexus_core::{can::CanFrame, event::Observed};
+use canexus_core::{
+    can::{CanFrame, CanId},
+    event::Observed,
+};
 
 use crate::{
     dbc_library::{set_key, shadowed_by, ChannelScope, DbcSlot},
@@ -256,6 +259,8 @@ fn text_condition(op: Option<Op>, text: String) -> Result<Condition, String> {
 pub(crate) struct Resolved {
     /// Exact loaded revision of an explicitly selected DBC, if any.
     source_generation: Option<u64>,
+    /// Typed message identity for a source-qualified or exact selection.
+    exact_id: Option<CanId>,
     /// Name of the one message that carries the signal.
     message: String,
     /// Signal name as declared in the DBC.
@@ -360,22 +365,21 @@ pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<Resolved, Str
         ));
     }
     let (message, signal) = found.remove(0);
-    if source_generation.is_some()
-        && slots[0]
-            .entry
-            .messages
-            .iter()
-            .filter(|candidate| {
-                candidate.message.name == message
-                    && candidate.message.signals.iter().any(|s| s.name == signal)
-            })
-            .count()
-            > 1
-    {
-        return Err(format!(
-            "Signal '{message}.{signal}' has multiple CAN IDs in the selected DBC"
-        ));
-    }
+    let exact_id = if source_generation.is_some() {
+        let mut candidates = slots[0].entry.messages.iter().filter(|candidate| {
+            candidate.message.name == message
+                && candidate.message.signals.iter().any(|s| s.name == signal)
+        });
+        let id = candidates.next().map(|candidate| candidate.can_id);
+        if candidates.next().is_some() {
+            return Err(format!(
+                "Signal '{message}.{signal}' has multiple CAN IDs in the selected DBC"
+            ));
+        }
+        id
+    } else {
+        None
+    };
     if let Condition::Text { text, .. } = &syntax.condition {
         let has_text = slots.iter().filter(|slot| slot.enabled).any(|slot| {
             slot.entry.messages.iter().any(|candidate| {
@@ -398,6 +402,7 @@ pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<Resolved, Str
     let note = visibility_note(slots, &message);
     Ok(Resolved {
         source_generation,
+        exact_id,
         message,
         signal,
         condition: syntax.condition,
@@ -516,7 +521,7 @@ impl SignalFilter {
     /// Bind an exact DBC signal without resolving a possibly ambiguous label.
     pub(crate) fn exact(
         slot: &DbcSlot,
-        id: canexus_core::can::CanId,
+        id: CanId,
         name: &str,
         predicate: &str,
     ) -> Result<Self, String> {
@@ -551,6 +556,7 @@ impl SignalFilter {
         Ok(Self {
             resolved: Resolved {
                 source_generation: Some(slot.entry.generation),
+                exact_id: Some(id),
                 message: message.message.name.clone(),
                 signal: name.to_owned(),
                 condition,
@@ -571,6 +577,9 @@ impl SignalFilter {
     /// counted.
     pub(crate) fn matches(&self, slots: &[DbcSlot], event: &Observed<CanFrame>) -> bool {
         let this = &self.resolved;
+        if this.exact_id.is_some_and(|id| id != event.value.id()) {
+            return false;
+        }
         let found = match this.source_generation {
             Some(generation) => slots
                 .iter()

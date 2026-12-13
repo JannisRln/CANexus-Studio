@@ -176,20 +176,25 @@ fn comparative_publication_report() {
             ..can_examples[index % can_examples.len()]
         })
         .collect();
-    let mut bytes = [0x5a; 1514];
-    bytes[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
-    let ethernet_script: Vec<_> = (0..EVENTS)
-        .map(|index| EthernetFixture {
-            at_tick: index as u64,
-            channel: ChannelId::new(3),
-            direction: EventDirection::Rx,
-            bytes: &bytes,
-        })
-        .collect();
-
-    for mixed in [false, true] {
+    // Keep the original 1514-byte comparison and exercise both extremes of
+    // the existing fixture's supported payload range without changing CAN.
+    for (mixed, frame_bytes, scenario) in [
+        (false, 1514, "can-only"),
+        (true, 1514, "mixed"),
+        (true, 60, "mixed-60"),
+        (true, 9014, "mixed-9014"),
+    ] {
+        let mut bytes = vec![0x5a; frame_bytes];
+        bytes[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+        let ethernet_script: Vec<_> = (0..EVENTS)
+            .map(|index| EthernetFixture {
+                at_tick: index as u64,
+                channel: ChannelId::new(3),
+                direction: EventDirection::Rx,
+                bytes: &bytes,
+            })
+            .collect();
         let result = measure(mixed, &can_script, &ethernet_script);
-        let scenario = if mixed { "mixed" } else { "can-only" };
         let total = if mixed { EVENTS * 2 } else { EVENTS };
         let seconds = result.elapsed.as_secs_f64();
         println!(
@@ -197,6 +202,10 @@ fn comparative_publication_report() {
             EVENTS as f64 / seconds,
             total as f64 / seconds,
             result.managed_peak
+        );
+        println!(
+            "{scenario}: ethernet_payload_bytes={} events_per_batch={BATCH}",
+            if mixed { EVENTS * frame_bytes } else { 0 }
         );
         print_latency("CAN", &result.can_latency);
         if let Some(latency) = &result.ethernet_latency {
