@@ -1794,19 +1794,19 @@ impl ProjectUi {
             ui.spinner();
             ui.label(format!("Opening {}", job.label));
         } else if let Some(project) = &self.open {
-            ui.label(format!(
-                "Project: {} | {} diagnostics | {project_dbcs} DBC loaded",
-                project.definition.name,
-                project.diagnostics.len(),
-            ))
-            .on_hover_text(
-                project
-                    .instance
-                    .context()
-                    .project_dir()
-                    .display()
-                    .to_string(),
-            );
+            // Compact status: zero counts are omitted; the hover shows all details.
+            let diagnostics = project.diagnostics.len();
+            let mut text = format!("Project: {}", project.definition.name);
+            if diagnostics > 0 {
+                text.push_str(&format!(" · {diagnostics} diagnostics"));
+            }
+            if project_dbcs > 0 {
+                text.push_str(&format!(" · {project_dbcs} DBC"));
+            }
+            ui.label(text).on_hover_text(format!(
+                "{}\n{diagnostics} diagnostics, {project_dbcs} DBC loaded",
+                project.instance.context().project_dir().display()
+            ));
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
