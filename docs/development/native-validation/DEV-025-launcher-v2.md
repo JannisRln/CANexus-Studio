@@ -121,3 +121,10 @@ Every file input needed a hand-typed path. New dependency-free `file_picker.rs` 
 - Tests (`file_picker::tests`): extension filtering, bounded listing, directory+file mode, start-location fallback, relative-path conversion inside/outside, queued navigation during a scan, missing-folder error, headless render.
 - Screenshot (release build, Xvfb, light, compact): [file-picker.png](DEV-025-launcher-v2/file-picker.png) (DBC picker, `engine.dbc` selected).
 - Not verified: Windows, the recording and script pickers on screen, double-click confirm in the real app, screen reader output of the overridden accessible names.
+
+## Device setup, Signal Explorer counters and Graphics overlay cue (2026-12-13)
+
+- Device setup: a failed Vector discovery is shown once; the per-channel mapping section shows "Available after a successful Discover." instead of repeating the driver error.
+- Signal Explorer: the decoder counter line is a compact row, "Decoded N" with the full counters on hover, plus a warning chip "N decoder issues" only when queue drops, decode errors, out-of-order or clock-mismatch counts are nonzero (normal ring eviction is not an issue). Test: `decoder_issues_exclude_normal_ring_eviction`.
+- Graphics: in Overlay mode the cue "independent Y scales" was drawn as two lines in the 58 pt Y-axis gutter and overflowed into the plot. It is now drawn vertically and centered along the Y axis, with "indep. Y" as the fallback for short plots; it is omitted when even that does not fit. Screenshot (release build, Xvfb, light, compact, demo DBC, Throttle live): [graphics-overlay-y-cue.png](DEV-025-launcher-v2/graphics-overlay-y-cue.png).
+- Checks: workspace Clippy `-D warnings`; `cargo test -p canexus-studio --all-targets plot` (24 passed, 1 ignored). Not verified: dark theme, DPI scaling, Windows.
