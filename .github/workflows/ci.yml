@@ -29,6 +29,8 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_project_state_graph.py' -v
       - name: Verify the egui-only workspace
         run: python -m unittest discover -s tests -p 'test_workspace_gui.py' -v
+      - name: Test startup diagnostic metrics
+        run: python -m unittest discover -s crates/canexus-studio/packaging -p 'test_startup_metrics.py' -v
       - name: Test Rust pre-commit hook
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tests -p 'test_git_hooks.py' -v
@@ -64,6 +66,38 @@ jobs:
         with:
           key: workspace-debug-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Capture locked framework dependency evidence
+        if: steps.workspace.outputs.present == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          report=framework-evidence
+          mkdir -p "$report"
+          rustc -vV > "$report/rustc.txt"
+          cargo --version > "$report/cargo.txt"
+          target=$(sed -n 's/^host: //p' "$report/rustc.txt" | tr -d '\r')
+          test -n "$target"
+          printf '%s\n' "$target" > "$report/target.txt"
+          git rev-parse HEAD > "$report/revision.txt"
+          git hash-object Cargo.lock > "$report/lockfile-blob.txt"
+          cp Cargo.lock "$report/Cargo.lock"
+          cargo metadata --locked --format-version 1 --filter-platform "$target" > "$report/metadata.json"
+          cargo tree --locked -p canexus-studio --target "$target" --edges normal,build --format '{p} features=[{f}]' > "$report/desktop-tree.txt"
+          cargo tree --locked -p canexus-studio --target "$target" --edges features > "$report/desktop-features.txt"
+          cargo tree --locked -p canexus-studio --target "$target" --duplicates > "$report/desktop-duplicates.txt"
+          cargo tree --locked -p canexus-studio --target "$target" --no-default-features --edges normal,build --format '{p} features=[{f}]' > "$report/desktop-no-default-features.txt"
+          for member in canexus-core canexus-cli canexus-project canexus-hardware canexus-plugin-canopen canexus-plugin-isotp canexus-plugin-native; do
+            cargo tree --locked -p "$member" --target "$target" --edges normal,build --format '{p} features=[{f}]' > "$report/$member-tree.txt"
+          done
+          test -s "$report/metadata.json"
+          test -s "$report/desktop-tree.txt"
+      - name: Upload framework dependency evidence
+        if: steps.workspace.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: framework-evidence-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          path: framework-evidence/
+          if-no-files-found: error
       - name: Formatting
         if: steps.workspace.outputs.present == 'true'
         run: cargo fmt --all -- --check
