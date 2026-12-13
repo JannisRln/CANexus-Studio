@@ -3482,14 +3482,13 @@ impl App {
 
     /// Invoke an existing checked command as an icon plus visible text label.
     /// The accessible name stays `name`; state is carried by the label text.
+    /// `action` is the toolbar entry (command, icon, accessible name).
     fn toolbar_labeled_command(
         &mut self,
         ui: &mut egui::Ui,
-        id: CommandId,
-        icon: ToolbarIcon,
+        (id, icon, name): (CommandId, ToolbarIcon, &str),
         label: &str,
         reserve: &[&str],
-        name: &str,
         accent: Option<toolbar_icons::ToolbarAccent>,
     ) {
         let unavailable = self.command_availability(id);
@@ -3576,11 +3575,9 @@ impl App {
             } else if id == CommandId::SaveLayout {
                 self.toolbar_labeled_command(
                     ui,
-                    id,
-                    icon,
+                    (id, icon, label),
                     toolbar_save_label(project_dirty),
                     &[TOOLBAR_SAVE_DIRTY_LABEL],
-                    label,
                     None,
                 );
             } else if id == CommandId::StartCapture {
@@ -3589,11 +3586,9 @@ impl App {
                 });
                 self.toolbar_labeled_command(
                     ui,
-                    id,
-                    icon,
+                    (id, icon, label),
                     toolbar_start_label(capture_running),
                     &[TOOLBAR_RUNNING_LABEL],
-                    label,
                     accent,
                 );
             } else {
