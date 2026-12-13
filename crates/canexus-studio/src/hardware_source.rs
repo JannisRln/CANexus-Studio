@@ -1475,7 +1475,12 @@ impl HardwareUi {
             Ok(request) => request,
             Err(error) => {
                 self.clear_project_modes();
-                ui.label(error);
+                if matches!(self.discovery, Discovery::Failed(_)) {
+                    // The discovery row above already shows this failure.
+                    ui.weak("Available after a successful Discover.");
+                } else {
+                    ui.label(error);
+                }
                 return;
             }
         };
