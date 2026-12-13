@@ -14,6 +14,7 @@ use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
 };
+use canexus_studio::toolbar_icons::{toolbar_icon, ToolbarIcon};
 use craft_ui::{
     docking::{Floating, Layout, Node},
     layout::{SplitAxis, SplitSize},
@@ -1377,6 +1378,16 @@ pub(crate) enum WidgetChromeAction {
     Close(String),
 }
 
+/// Side length of one square chrome icon button (matches `toolbar_icon`).
+fn widget_chrome_icon_side(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y.max(24.0)
+}
+
+/// Width reserved for the two icon actions at the right edge of the chrome.
+fn widget_chrome_actions_width(ui: &egui::Ui) -> f32 {
+    2.0 * widget_chrome_icon_side(ui) + 2.0 * ui.spacing().item_spacing.x
+}
+
 pub(crate) fn widget_chrome(
     ui: &mut egui::Ui,
     binding: &Binding,
@@ -1384,32 +1395,46 @@ pub(crate) fn widget_chrome(
     maximized: bool,
 ) -> Option<WidgetChromeAction> {
     let mut action = None;
+    // The dock tab strip already names the widget, so the chrome is one slim
+    // row: an unlabelled drag handle on the left and compact icon actions on
+    // the right.
     ui.horizontal(|ui| {
-        let handle = ui
-            .add(
-                egui::Button::new(binding.title())
-                    .truncate()
-                    .frame(false)
-                    .sense(egui::Sense::drag()),
-            )
-            .on_hover_text("Drag to another page tab to move this widget");
+        let side = widget_chrome_icon_side(ui);
+        let handle_width = (ui.available_width() - widget_chrome_actions_width(ui)).max(0.0);
+        let (_, handle) =
+            ui.allocate_exact_size(egui::vec2(handle_width, side), egui::Sense::drag());
+        handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, binding.title()));
+        let handle = handle.on_hover_text("Drag to another page tab to move this widget");
         handle.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
             source: page.to_owned(),
             widget: binding.instance.id.clone(),
         }));
-        let label = if maximized { "Restore" } else { "Maximize" };
-        if ui
-            .small_button(label)
-            .accessible_name(format!("{label} {}", binding.title()))
-            .clicked()
+        let (icon, label) = if maximized {
+            (ToolbarIcon::Restore, "Restore")
+        } else {
+            (ToolbarIcon::Maximize, "Maximize")
+        };
+        if toolbar_icon(
+            ui,
+            icon,
+            &format!("{label} {}", binding.title()),
+            &format!("{label} this widget"),
+            None,
+            true,
+        )
+        .clicked()
         {
             action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
         }
-        if ui
-            .small_button("Close")
-            .accessible_name(format!("Close widget {}", binding.title()))
-            .on_hover_text("Close this widget; measurement continues")
-            .clicked()
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Close,
+            &format!("Close widget {}", binding.title()),
+            "Close this widget; measurement continues",
+            None,
+            true,
+        )
+        .clicked()
         {
             action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
         }
@@ -2859,6 +2884,44 @@ mod tests {
                     output.textures_delta.clear();
                     assert_eq!(pages.model(), &original);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn widget_chrome_is_one_slim_icon_row_without_text_buttons() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let binding = pages.bindings.first().unwrap().clone();
+        let context = egui::Context::default();
+        for density in [
+            design_system::Density::Compact,
+            design_system::Density::Comfortable,
+        ] {
+            design_system::configure_density(&context, density);
+            for maximized in [false, true] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600.0, 300.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut height = 0.0;
+                let mut width_reserved = 0.0;
+                let mut output = context.run_ui(input, |ui| {
+                    let top = ui.cursor().top();
+                    width_reserved = widget_chrome_actions_width(ui);
+                    assert!(widget_chrome(ui, &binding, "analysis", maximized).is_none());
+                    height = ui.cursor().top() - top;
+                });
+                output.textures_delta.clear();
+                assert!((24.0..40.0).contains(&height), "chrome row height {height}");
+                assert!(width_reserved >= 48.0);
             }
         }
     }
