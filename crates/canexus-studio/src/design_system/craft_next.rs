@@ -195,15 +195,15 @@ pub fn resolved_tokens(theme: egui::Theme, density: Density) -> UiTokens {
 
 /// Configures the new Craft host's root appearance from CANexus settings.
 /// The host must install the Craft runtime before its first UI pass.
-pub fn root_appearance(
-    root: RootEnv,
-    preference: egui::ThemePreference,
-    density: Density,
-) -> RootEnv {
-    let mode = match preference {
-        egui::ThemePreference::Light => ModeChoice::Light,
-        egui::ThemePreference::Dark => ModeChoice::Dark,
-        egui::ThemePreference::System => ModeChoice::System,
+///
+/// `effective` is egui's resolved theme (`Context::theme`), never the raw
+/// preference: Craft's own `System` mode can disagree with egui's resolution
+/// (for example when the OS theme is unavailable), which painted light dock
+/// chrome inside a dark shell. Pinning the resolved mode keeps both in step.
+pub fn root_appearance(root: RootEnv, effective: egui::Theme, density: Density) -> RootEnv {
+    let mode = match effective {
+        egui::Theme::Light => ModeChoice::Light,
+        egui::Theme::Dark => ModeChoice::Dark,
     };
     let mut root = root
         .library_theme(theme_definition())
@@ -270,12 +270,32 @@ mod tests {
                 assert_eq!(resolved.shape.radius.control, Radius::Default.points());
             }
         }
-        let root = root_appearance(
-            RootEnv::new(),
-            egui::ThemePreference::System,
-            Density::Comfortable,
-        );
-        assert_eq!(root.mode, ModeChoice::System);
+        let root = root_appearance(RootEnv::new(), egui::Theme::Dark, Density::Comfortable);
+        assert_eq!(root.mode, ModeChoice::Dark);
         assert_eq!(root.density, Size::Comfortable);
+    }
+
+    #[test]
+    fn dock_tab_and_title_fill_follow_dark_and_light_tokens() {
+        let light = resolved_tokens(egui::Theme::Light, Density::Compact);
+        let dark = resolved_tokens(egui::Theme::Dark, Density::Compact);
+        for (resolved, theme) in [(&light, egui::Theme::Light), (&dark, egui::Theme::Dark)] {
+            let t = theme_tokens(theme);
+            assert_eq!(
+                resolved.color.surface.chrome,
+                Rgba(t.surface_container.to_array())
+            );
+        }
+        assert_ne!(light.color.surface.chrome, dark.color.surface.chrome);
+        // The effective theme, not the preference, selects the root mode.
+        for (theme, mode) in [
+            (egui::Theme::Light, ModeChoice::Light),
+            (egui::Theme::Dark, ModeChoice::Dark),
+        ] {
+            assert_eq!(
+                root_appearance(RootEnv::new(), theme, Density::Compact).mode,
+                mode
+            );
+        }
     }
 }
