@@ -1284,6 +1284,54 @@ fn disarm_and_stop_all_are_always_permitted_and_never_throttled() {
 }
 
 #[test]
+fn stale_disarm_does_not_notify_reopened_endpoint() {
+    let mut f = fixture();
+    let client = connect(&mut f.host, f.project, Origin::Gui);
+    approve_arm(&mut f, client, VCH);
+    run(&mut f.host, client, arm(f.session, VCH)).unwrap();
+    let stale = f.session;
+    f.host.stop_capture(stale).unwrap();
+    f.host
+        .grant(
+            client,
+            Scope::Project(f.project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    f.session = start(&mut f.host, client, f.project, ProviderId::VirtualCan);
+    approve_arm(&mut f, client, VCH);
+    run(&mut f.host, client, arm(f.session, VCH)).unwrap();
+    let before = f.log.lock().unwrap().len();
+    assert!(matches!(
+        run(
+            &mut f.host,
+            client,
+            Command::DisarmTransmit {
+                session: stale,
+                endpoint: VCH,
+            },
+        )
+        .unwrap(),
+        Reply::TxDisarmed { count: 0 }
+    ));
+    assert_eq!(f.log.lock().unwrap().len(), before);
+    assert_eq!(f.host.armed_endpoints(f.session), vec![VCH]);
+    // The same safety command against the live generation is still effective.
+    assert!(matches!(
+        run(
+            &mut f.host,
+            client,
+            Command::DisarmTransmit {
+                session: f.session,
+                endpoint: VCH,
+            },
+        )
+        .unwrap(),
+        Reply::TxDisarmed { count: 1 }
+    ));
+}
+
+#[test]
 fn approvals_are_revoked_on_stop_close_expiry_and_stale_generation() {
     // Session stop.
     let mut f = fixture();
@@ -1470,6 +1518,73 @@ fn stale_async_results_are_rejected_at_delivery() {
     assert!(f.host.audit().any(|e| e.action
         == AuditAction::Operation(id, OperationEvent::RejectResult)
         && e.outcome.is_err()));
+}
+
+#[test]
+fn readiness_owner_revocation_fences_other_clients_across_rearm() {
+    let (mut f, owner) = transmit_op_fixture();
+    let client = connect(&mut f.host, f.project, Origin::Script);
+    let scope = Scope::Session(f.session);
+    let permission = Permission::Transmit(VCH);
+    f.host.grant(client, scope, permission).unwrap();
+    run(&mut f.host, owner, arm(f.session, VCH)).unwrap();
+    let begin = |host: &mut AppService| {
+        host.begin_operation(client, SERVICE_VERSION, scope, permission)
+            .unwrap()
+    };
+    let pending = begin(&mut f.host);
+    let running = begin(&mut f.host);
+    f.host.start_operation(client, running).unwrap();
+    let done = begin(&mut f.host);
+    f.host.start_operation(client, done).unwrap();
+    f.host.complete_operation(done, scope, vec![7]).unwrap();
+
+    f.host.revoke(owner, scope, Permission::ArmTransmit(VCH));
+    for id in [pending, running] {
+        assert_eq!(
+            f.host.operation_status(client, id).unwrap().state,
+            OperationState::Cancelled
+        );
+    }
+    assert!(f
+        .host
+        .operation_status(client, done)
+        .unwrap()
+        .result
+        .is_none());
+
+    // A new readiness transition permits new work, not old tickets.
+    approve_arm(&mut f, owner, VCH);
+    run(&mut f.host, owner, arm(f.session, VCH)).unwrap();
+    assert_eq!(
+        f.host.start_operation(client, pending).unwrap_err().kind(),
+        ErrorKind::StaleHandle
+    );
+    assert_eq!(
+        f.host
+            .complete_operation(running, scope, vec![8])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleHandle
+    );
+    assert!(f
+        .host
+        .operation_status(client, done)
+        .unwrap()
+        .result
+        .is_none());
+    let fresh = begin(&mut f.host);
+    f.host.start_operation(client, fresh).unwrap();
+    f.host.complete_operation(fresh, scope, vec![9]).unwrap();
+    assert_eq!(
+        f.host
+            .operation_status(client, fresh)
+            .unwrap()
+            .result
+            .unwrap()
+            .bytes,
+        vec![9]
+    );
 }
 
 #[test]
@@ -2095,6 +2210,41 @@ fn panicking_hook_cannot_leave_state_half_closed() {
 }
 
 #[test]
+fn physical_session_rejects_all_virtual_active_permissions() {
+    let (mut host, _) = physical_host(false);
+    let project = host.open_project(&[SOURCE]).unwrap();
+    let client = connect(&mut host, project, Origin::Gui);
+    let physical = endpoint(1, 0, true);
+    host.grant(
+        client,
+        Scope::Project(project),
+        Permission::StartPhysical(physical),
+    )
+    .unwrap();
+    let session = start_physical_session(&mut host, client, project, physical);
+    let scope = Scope::Session(session);
+    let virtual_endpoint = TxEndpoint::Virtual(0);
+    for permission in [
+        Permission::ArmTransmit(virtual_endpoint),
+        Permission::Transmit(virtual_endpoint),
+        Permission::DiagnosticRequest(virtual_endpoint),
+        Permission::CalibrationWrite(virtual_endpoint),
+    ] {
+        assert_eq!(
+            host.grant(client, scope, permission).unwrap_err().kind(),
+            ErrorKind::InvalidScope
+        );
+    }
+    assert!(host.active_approvals().is_empty());
+    host.grant(
+        client,
+        scope,
+        Permission::Transmit(TxEndpoint::Physical(physical)),
+    )
+    .unwrap();
+}
+
+#[test]
 fn physical_approval_requires_an_endpoint_the_session_opened() {
     let (mut host, _) = physical_host(false);
     let project = host.open_project(&[SOURCE]).unwrap();
@@ -2181,6 +2331,61 @@ fn safety_and_operation_floods_cannot_evict_owner_records() {
     assert!(actions
         .iter()
         .any(|a| matches!(a, AuditAction::Command(Command::ArmTransmit { .. }))));
+}
+
+#[test]
+fn session_stop_drops_completed_read_results_without_affecting_other_sessions() {
+    let mut f = fixture();
+    let client = connect(&mut f.host, f.project, Origin::Gui);
+    f.host
+        .grant(
+            client,
+            Scope::Project(f.project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+    let other = start(&mut f.host, client, f.project, ProviderId::VirtualCan);
+    let complete = |host: &mut AppService, session: SessionHandle| {
+        let scope = Scope::Session(session);
+        host.grant(client, scope, Permission::ReadHealth).unwrap();
+        let id = host
+            .begin_operation(client, SERVICE_VERSION, scope, Permission::ReadHealth)
+            .unwrap();
+        host.start_operation(client, id).unwrap();
+        host.complete_operation(id, scope, vec![1]).unwrap();
+        id
+    };
+    let stopped_result = complete(&mut f.host, f.session);
+    let live_result = complete(&mut f.host, other);
+    assert!(f
+        .host
+        .operation_status(client, stopped_result)
+        .unwrap()
+        .result
+        .is_some());
+    f.host.stop_capture(f.session).unwrap();
+    let stopped = f.host.operation_status(client, stopped_result).unwrap();
+    assert_eq!(stopped.state, OperationState::Done);
+    assert!(stopped.result.is_none());
+    assert!(f
+        .host
+        .operation_status(client, live_result)
+        .unwrap()
+        .result
+        .is_some());
+    assert_eq!(
+        f.host
+            .complete_operation(stopped_result, Scope::Session(f.session), vec![2])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidScope
+    );
+    assert!(f
+        .host
+        .operation_status(client, stopped_result)
+        .unwrap()
+        .result
+        .is_none());
 }
 
 #[test]

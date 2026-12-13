@@ -2293,6 +2293,125 @@ def test_unselected():
     }
 
     #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn script_service_manual_live_scope_cannot_bypass_preparation_or_reclamation() {
+        use crate::app_service::{Command, Origin, Permission, Reply, Scope, SERVICE_VERSION};
+        use crate::session::provider::ProviderId;
+        use service::{ScriptPolicy, ScriptService, ScriptServiceError};
+
+        let application = service();
+        let source = crate::SourceId::new(1);
+        let project = application.lock().unwrap().open_project(&[source]).unwrap();
+        let owner = {
+            let mut host = application.lock().unwrap();
+            let owner = host
+                .connect(
+                    project,
+                    Origin::Gui,
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            owner
+        };
+        let start = || {
+            let Reply::Started(session) = application
+                .lock()
+                .unwrap()
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual capture");
+            };
+            session
+        };
+        let access = |session| {
+            let mut access = test_access(&application, project);
+            access.session = Some(session);
+            access
+        };
+        let session = start();
+        let fixture = Fixture::new();
+        fixture.write("idle.py", "import time\nwhile True: time.sleep(0.1)\n");
+        let interpreter = python();
+        let mut scripts = ScriptService::new(project, Arc::clone(&application));
+        let launch = |scripts: &mut ScriptService, id, access, approval| {
+            scripts.start_sdk(
+                id,
+                &fixture.project(),
+                "idle.py",
+                &interpreter,
+                approval,
+                access,
+            )
+        };
+
+        scripts.register(1, ScriptPolicy::Required).unwrap();
+        assert!(matches!(
+            launch(
+                &mut scripts,
+                2,
+                access(session),
+                LaunchApproval::TrustedScript
+            ),
+            Err(ScriptServiceError::InvalidState)
+        ));
+        assert!(matches!(
+            launch(
+                &mut scripts,
+                2,
+                test_access(&application, project),
+                LaunchApproval::Denied
+            ),
+            Err(ScriptServiceError::Worker(ScriptError::NotApproved))
+        ));
+        assert!(scripts.stop_all().is_empty());
+        scripts.reset().unwrap();
+
+        launch(
+            &mut scripts,
+            2,
+            access(session),
+            LaunchApproval::TrustedScript,
+        )
+        .unwrap();
+        assert!(matches!(
+            scripts.register(1, ScriptPolicy::Required),
+            Err(ScriptServiceError::InvalidState)
+        ));
+        application.lock().unwrap().stop_capture(session).unwrap();
+        assert_eq!(scripts.poll(2).unwrap(), ScriptState::Cancelled);
+        let next = start();
+        assert_ne!(session, next);
+        assert!(matches!(
+            launch(&mut scripts, 3, access(next), LaunchApproval::Denied),
+            Err(ScriptServiceError::InvalidScope)
+        ));
+        wait_until(|| match scripts.remove_manual(2) {
+            Ok(()) => true,
+            Err(ScriptServiceError::Worker(ScriptError::StillActive)) => false,
+            Err(error) => panic!("unexpected removal failure: {error:?}"),
+        });
+        assert!(matches!(
+            launch(&mut scripts, 3, access(next), LaunchApproval::Denied),
+            Err(ScriptServiceError::Worker(ScriptError::NotApproved))
+        ));
+        application.lock().unwrap().stop_capture(next).unwrap();
+    }
+
+    #[test]
     fn project_script_service_denies_wrong_scope_and_reserves_capacity() {
         use service::{Readiness, ScriptPolicy, ScriptService, ScriptServiceError};
 

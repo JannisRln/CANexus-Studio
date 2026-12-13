@@ -365,3 +365,76 @@ Still outside this task and not claimed: DEV-018 (MCP stdio transport and
 authentication), DEV-019 and DEV-020 (AI project and dashboard edits), DEV-021,
 a real script or macro runner (documented contract only), and owner real-bus
 verification. No full requirement is marked Verified.
+
+
+## Endpoint and operation-result fencing (2026-12-12)
+
+The accepted DEV-DEC-027 / REQ-TX-020 supersedes the manual TX arming
+clauses in the historical increments above. Measurement Start establishes
+ordinary trusted application TX readiness for opened transmit-capable
+endpoints, without sending or granting protected operations. Exact client,
+session and endpoint authorization, fault/stop fences and the external
+client restrictions in DEV-DEC-021 remain mandatory.
+
+This narrow hardening increment leaves the existing service and scheduler
+architecture unchanged:
+
+- Physical CAN captures reject all virtual active-operation permissions
+  before inserting grants; the exact opened physical endpoint remains the
+  only physical target. Synthetic Ethernet remains capture-only.
+- Stopping a session clears retained result payloads of all operations
+  scoped to that generation (including completed read operations). Terminal
+  status remains inspectable by the live owning client; operations of
+  another live session are unaffected.
+
+Regression fixtures in `crates/canexus-core/tests/app_service.rs`:
+`physical_session_rejects_all_virtual_active_permissions` and
+`session_stop_drops_completed_read_results_without_affecting_other_sessions`.
+These are additions to the DEV-017 authorization evidence, not full
+REQ-TX-020, REQ-NET-014 or REQ-SCR-030 acceptance. Local Rust verification is
+unavailable; exact-revision CI and review are pending.
+
+Broader migration remains coordinated with DEV-012 (measurement readiness
+and owner-scoped TX), DEV-033 (transport-neutral capabilities and identity),
+DEV-039 (protected diagnostics) and DEV-042 (isolated script-session
+adapters). No new public contract, MCP operation or permission class is
+introduced; no requirement status is promoted.
+
+### Readiness-owner and stale safety-command follow-up
+
+- An expired readiness owner fences every dependent active operation even
+  before the worker sweeps its clients. Read-only result status retains
+  metadata but suppresses unauthorized payloads.
+- Revoking the readiness owner's arm grant cancels all clients' pending and
+  running active operations on the affected endpoint and drops their stored
+  results. Other clients' independent grants are not expanded or inherited;
+  a later authorized readiness transition cannot resurrect old operation IDs.
+- A stale generation's disarm remains a successful idempotent no-op, without
+  notifying the host hook for an endpoint that may have been reopened. Live
+  disarm and project Stop all retain their unconditional safety behavior.
+
+New regression tests: `expired_readiness_owner_fences_other_client_before_sweep`
+(Core unit test with deterministic expiry),
+`readiness_owner_revocation_fences_other_clients_across_rearm`, and
+`stale_disarm_does_not_notify_reopened_endpoint` (service fixtures).
+No new user-visible arm action, capability, permission class or external
+operation is introduced. Exact-revision CI and review remain required.
+
+### Windows mock capture publication regression
+
+PR revision `262ff2c` passed Linux workspace CI, project-state on both
+platforms, Script engine and Native SDK, but Windows mock ABI capture
+failed in `two_channels_round_trip_with_measurement_readiness` with
+"timed out waiting for an echo on each channel" ([job 150806304331](https://github.com/JannisRln/CANexus-Studio/actions/runs/49028397901/job/150806304331)).
+The inspected worker scheduled publication from driver health progress;
+relay and main-session flush timers can deliver after that deadline has
+already drained an empty queue. With no subsequent driver progress the
+late batch could remain unpublished. The existing hardware status tick
+now also observes pending main subscription deliveries and schedules the
+same bounded publication deadline without resetting an existing deadline.
+This changes no TX grant, queue capacity, timeout or test acceptance gate.
+The deterministic `late_relay_delivery_reschedules_publication_without_driver_progress`
+fixture covers the empty initial publication, late batch, unchanged
+existing deadline and idle queue after consumption. The actual Windows
+mock test must pass again on the current revision; causal diagnosis is
+source-based and has not been reproduced locally.

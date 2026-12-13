@@ -2491,10 +2491,9 @@ fn run(
                 if let Some(channel) = bus_off {
                     hw.bridge.bus_off(&mut runtime.engine, channel, now);
                 }
-                if received != hw.seen_total {
-                    hw.seen_total = received;
-                    publish_at.get_or_insert(now + PUBLISH_DELAY);
-                }
+                let received_changed = received != hw.seen_total;
+                hw.seen_total = received;
+                schedule_hardware_publish(&receiver, received_changed, now, &mut publish_at);
                 *hardware_status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = statuses;
@@ -2808,6 +2807,25 @@ fn submit_signals(
 ) {
     if let Some(feed) = signals {
         feed.submit(batch.events());
+    }
+}
+
+/// Schedule a publication on hardware progress or actual queued delivery.
+/// A driver counter can advance before a relay or main-session timer
+/// publishes its batch. If the first deadline drains an empty queue, the
+/// next status tick must notice late data even without further bus traffic.
+fn schedule_hardware_publish(
+    receiver: &Subscription,
+    received_changed: bool,
+    now: Duration,
+    publish_at: &mut Option<Duration>,
+) {
+    if received_changed
+        || receiver
+            .status()
+            .is_some_and(|status| status.pending_events > 0)
+    {
+        publish_at.get_or_insert(now + PUBLISH_DELAY);
     }
 }
 
@@ -5412,6 +5430,46 @@ mod tests {
         let rest = merge.drain_all();
         assert_eq!(early.len() + rest.len(), total);
         assert_eq!(early[0].timestamp.ticks, 1);
+    }
+
+    #[test]
+    fn late_relay_delivery_reschedules_publication_without_driver_progress() {
+        let config = SessionConfig {
+            ingest: IngestConfig::new(1, 4, 1).unwrap(),
+            flush_after: Duration::from_millis(15),
+            stop_grace: Duration::ZERO,
+            clock: FlushClock::Manual,
+        };
+        let session = CaptureSession::start(config, BatchBudget::new(4096), &[SOURCE]).unwrap();
+        let receiver = session.subscribe(SOURCE, 4).unwrap();
+        let input = session.input();
+        let mut publish_at = None;
+
+        // Driver health changes before the relay publishes to the main queue.
+        schedule_hardware_publish(&receiver, true, Duration::ZERO, &mut publish_at);
+        assert_eq!(publish_at.take(), Some(PUBLISH_DELAY));
+        assert!(receiver.recv_timeout(Duration::ZERO).is_err());
+        let later = PUBLISH_DELAY + STATUS_INTERVAL;
+        schedule_hardware_publish(&receiver, false, later, &mut publish_at);
+        assert_eq!(publish_at, None);
+
+        // A late relay batch arrives after the original publication. No new
+        // driver receive count is needed to schedule another publication.
+        let mut sequence = 0;
+        assert_eq!(
+            submit_relayed(&input, &mut sequence, vec![relayed(1, 100)]).unwrap(),
+            0
+        );
+        schedule_hardware_publish(&receiver, false, later, &mut publish_at);
+        let deadline = later + PUBLISH_DELAY;
+        assert_eq!(publish_at, Some(deadline));
+        schedule_hardware_publish(&receiver, false, later + STATUS_INTERVAL, &mut publish_at);
+        assert_eq!(publish_at.take(), Some(deadline));
+
+        let delivery = receiver.recv_timeout(Duration::ZERO).unwrap();
+        assert_eq!(delivery.batch.events()[0].channel, ChannelId::new(1));
+        schedule_hardware_publish(&receiver, false, deadline, &mut publish_at);
+        assert_eq!(publish_at, None);
     }
 
     #[test]

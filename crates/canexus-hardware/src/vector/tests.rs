@@ -692,14 +692,23 @@ fn classic_bus_off_chip_state_blocks_transmit_and_other_events_pass() {
         Err(Error::Driver(status::BUS_OFF))
     ));
     assert!(fake().tx_v3.is_empty());
-    // Error-active again clears the block.
+    // Error-active updates health but cannot clear the measurement TX latch.
     let mut recovered = XLevent::zeroed();
     recovered.tag = XL_CHIP_STATE;
     // SAFETY: as above.
     recovered.tagData.chipState.busStatus = 8;
     fake().rx_v3.push_back(recovered);
     assert!(matches!(channel.poll(), Ok(Poll::BusStatus(8))));
-    assert_eq!(channel.transmit(&sample).unwrap(), TxOutcome::Accepted);
+    assert!(!channel.is_tx_armed());
+    assert!(matches!(
+        channel.arm_tx(),
+        Err(Error::Driver(status::BUS_OFF))
+    ));
+    assert!(matches!(
+        channel.transmit(&sample),
+        Err(Error::Driver(status::BUS_OFF))
+    ));
+    assert!(fake().tx_v3.is_empty());
 }
 
 fn v3_chip(bus: u8, tec: u8, rec: u8, ts: u64) -> XLevent {
@@ -1012,13 +1021,18 @@ fn transmit_queue_full_is_non_blocking_and_disconnect_is_reported() {
     let sample = frame(CanId::standard(1).unwrap(), classic(), 0, &[]);
     fake().tx_result = XL_ERR_QUEUE_IS_FULL;
     assert_eq!(channel.transmit(&sample).unwrap(), TxOutcome::QueueFull);
+    fake().tx_result = 255;
+    assert!(matches!(channel.transmit(&sample), Err(Error::Driver(255))));
     fake().tx_result = XL_ERR_HW_NOT_PRESENT;
     assert!(matches!(
         channel.transmit(&sample),
         Err(Error::Driver(status::DISCONNECTED))
     ));
-    fake().tx_result = 255;
-    assert!(matches!(channel.transmit(&sample), Err(Error::Driver(255))));
+    fake().tx_result = XL_SUCCESS;
+    assert!(!channel.is_tx_armed());
+    assert!(matches!(channel.arm_tx(), Err(Error::Faulted)));
+    assert!(matches!(channel.transmit(&sample), Err(Error::Faulted)));
+    assert!(matches!(channel.poll(), Err(Error::Faulted)));
     assert!(fake().tx_v3.is_empty());
 }
 
