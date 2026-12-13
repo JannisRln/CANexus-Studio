@@ -1924,6 +1924,19 @@ mod tests {
 
         let external = format!("{}# external edit\n", fs::read_to_string(&file).unwrap());
         fs::write(&file, &external).unwrap();
+        ui.request_workspace_save(model.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.workspace_busy() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ui.workspace_message(), Some("Project unchanged"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), external);
+
+        let semantic = external.replace("name = 'ECU'", "name = 'External ECU'");
+        assert_ne!(semantic, external);
+        fs::write(&file, &semantic).unwrap();
         ui.request_workspace_save(model).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while ui.workspace_busy() {
@@ -1932,7 +1945,7 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(ui.workspace_message().unwrap().contains("changed on disk"));
-        assert_eq!(fs::read_to_string(&file).unwrap(), external);
+        assert_eq!(fs::read_to_string(&file).unwrap(), semantic);
     }
 
     #[test]
