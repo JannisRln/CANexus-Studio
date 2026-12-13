@@ -26,6 +26,7 @@ use eframe::egui;
 
 use crate::{
     capture::{PageRequests, Snapshot},
+    file_picker::{browse_button, FileFilter, FilePicker},
     offline_source::{range_error_text, OfflineSession, OpenError, OpenJob, Phase, PlayerStatus},
     recording_controller::{
         parse_recording_id, validate_output_path_syntax, DestinationRequest, DestinationStatus,
@@ -36,6 +37,12 @@ use crate::{
 };
 
 /// Speed menu entries: label and milli-units (`None` is unbounded "Max").
+/// Recording files and segment directories accepted by offline open.
+const RECORDING_FILTER: FileFilter = FileFilter {
+    extensions: &["pcapng", "asc", "blf", "mf4"],
+    allow_folder: true,
+};
+
 const SPEEDS: [(&str, Option<u32>); 9] = [
     ("0.1x", Some(100)),
     ("0.25x", Some(250)),
@@ -149,6 +156,8 @@ pub struct RecordingUi {
     preferences_message: Option<String>,
     destination_probe: DestinationProbe,
     open_path: String,
+    /// In-app file picker for the recording path field.
+    file_picker: FilePicker,
     open_job: Option<OpenJob>,
     open_message: Option<(StatusKind, String)>,
     offline: Option<OfflineSession>,
@@ -199,6 +208,7 @@ impl RecordingUi {
             destination_probe: DestinationProbe::default(),
             tap,
             open_path: String::new(),
+            file_picker: FilePicker::default(),
             open_job: None,
             open_message: None,
             offline: None,
@@ -443,6 +453,14 @@ impl RecordingUi {
                     .hint_text("segment directory, .pcapng, .asc, .blf or .mf4"),
                 false,
             );
+            if browse_button(ui, "Browse recordings…") {
+                self.file_picker.open(
+                    "Choose a recording file or segment folder",
+                    RECORDING_FILTER,
+                    &self.open_path,
+                    None,
+                );
+            }
             // Opening another recording cancels a running open or import.
             if components::button(
                 ui,
@@ -455,6 +473,9 @@ impl RecordingUi {
                 self.begin_open();
             }
         });
+        if let Some(path) = self.file_picker.ui(ui) {
+            self.open_path = crate::project_start::display_path(&path.display().to_string());
+        }
     }
 
     /// Opening progress and cancellation remain available when setup is closed.

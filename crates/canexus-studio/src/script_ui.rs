@@ -26,7 +26,7 @@ use canexus_studio::design_system::{
 use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -36,11 +36,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::file_picker::{browse_button, project_relative, FileFilter, FilePicker};
 use crate::service_link::LiveService;
 use crate::write_console::{RunLines, Severity};
 
 mod preferences;
 use preferences::Preferences;
+
+/// Python scripts only; the chosen file must lie inside the project folder.
+const PYTHON_FILTER: FileFilter = FileFilter {
+    extensions: &["py"],
+    allow_folder: false,
+};
 
 const QUEUE: usize = 16;
 const LOG_BYTES: usize = 32 * 1024;
@@ -723,6 +730,9 @@ pub(crate) struct ScriptUi {
     selected: Option<usize>,
     filter: String,
     new_reference: String,
+    /// In-app file picker for the Python source field.
+    file_picker: FilePicker,
+    browse_error: Option<String>,
     pending_references: Option<Vec<String>>,
     saving_references: bool,
     measurement_active: bool,
@@ -755,6 +765,8 @@ impl ScriptUi {
         self.saving_references = false;
         self.filter.clear();
         self.new_reference.clear();
+        self.file_picker.visible = false;
+        self.browse_error = None;
         self.blocked_live = self.live.take().or(self.blocked_live.take());
         self.approved = false;
         self.use_live = false;
@@ -1142,6 +1154,16 @@ impl ScriptUi {
                     .hint_text("scripts/my_test.py"),
                 false,
             );
+            if browse_button(ui, "Browse Python files…") {
+                self.browse_error = None;
+                let project_dir = self.context.as_ref().map(|c| c.project_dir().to_path_buf());
+                self.file_picker.open(
+                    "Choose a Python file inside the project",
+                    PYTHON_FILTER,
+                    &self.new_reference,
+                    project_dir.as_deref(),
+                );
+            }
             let expression = self.new_reference.trim();
             let valid = !expression.is_empty()
                 && expression.len() <= MAX_RESOURCE_LEN
@@ -1187,6 +1209,24 @@ impl ScriptUi {
                 }
             }
         });
+        if let Some(file) = self.file_picker.ui(ui) {
+            // The text field is filled only; Add reference keeps its validation.
+            let anchor = self.file_picker.anchor().map(Path::to_path_buf);
+            match anchor
+                .as_deref()
+                .ok_or_else(|| "Open a project first.".to_owned())
+                .and_then(|dir| project_relative(dir, &file))
+            {
+                Ok(relative) => {
+                    self.new_reference = relative;
+                    self.browse_error = None;
+                }
+                Err(error) => self.browse_error = Some(error),
+            }
+        }
+        if let Some(error) = &self.browse_error {
+            components::status(ui, StatusKind::Error, error);
+        }
         if draft_references.is_some() || edited {
             components::status(
                 ui,

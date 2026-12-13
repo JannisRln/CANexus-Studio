@@ -14,6 +14,7 @@ mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
 mod extra_trace;
+mod file_picker;
 mod hardware_source;
 mod import;
 mod inspector_diff;

@@ -11,7 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use canexus_core::{
@@ -32,6 +32,7 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
+    file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
         format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay,
     },
@@ -516,6 +517,9 @@ pub struct SignalWorkspace {
     /// Per-file failures of the current project's DBC imports.
     project_notes: Vec<String>,
     path_text: String,
+    /// In-app file picker for the DBC path field and its start folder.
+    file_picker: FilePicker,
+    dbc_start_dir: Option<PathBuf>,
     load_scope: ChannelScope,
     message: Option<String>,
     search: String,
@@ -557,6 +561,8 @@ impl SignalWorkspace {
             job_generation: None,
             project_notes: Vec::new(),
             path_text: String::new(),
+            file_picker: FilePicker::default(),
+            dbc_start_dir: None,
             load_scope: ChannelScope::All,
             message: None,
             search: String::new(),
@@ -622,6 +628,10 @@ impl SignalWorkspace {
     /// failing file is reported in [`Self::project_notes`] and does not stop
     /// the others (REQ-PATH-012).
     pub fn apply_project_dbcs(&mut self, inputs: Vec<RevisionedInput>) {
+        self.dbc_start_dir = inputs
+            .first()
+            .and_then(|input| input.path().parent())
+            .map(Path::to_path_buf);
         let old = std::mem::take(&mut self.project_ids);
         // Project widgets already own their portable bindings, including unresolved ones.
         // Standalone selections must not be polluted with project subscriptions.
@@ -1208,6 +1218,14 @@ impl SignalWorkspace {
             if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 load_file = true;
             }
+            if browse_button(ui, "Browse DBC files…") {
+                self.file_picker.open(
+                    "Choose a DBC file",
+                    DBC_FILTER,
+                    &self.path_text,
+                    self.dbc_start_dir.as_deref(),
+                );
+            }
             scope_combo(ui, "load-scope", &mut self.load_scope);
             let can_load = self.load_job.is_none() && !self.path_text.trim().is_empty();
             if ds::button(ui, ButtonKind::Secondary, "Load DBC...", can_load)
@@ -1232,6 +1250,9 @@ impl SignalWorkspace {
                 ui.label(format!("Importing {}", job.label));
             }
         });
+        if let Some(file) = self.file_picker.ui(ui) {
+            self.path_text = crate::project_start::display_path(&file.display().to_string());
+        }
         if load_file && !self.path_text.trim().is_empty() {
             let path = PathBuf::from(self.path_text.trim());
             self.start_load(|id, scope| DbcLoadJob::start_file(id, path, scope));
@@ -1798,6 +1819,12 @@ fn show_numeric(
     })
     .inner
 }
+
+/// Offers `.dbc` files only.
+const DBC_FILTER: FileFilter = FileFilter {
+    extensions: &["dbc"],
+    allow_folder: false,
+};
 
 fn scope_combo(
     ui: &mut egui::Ui,
