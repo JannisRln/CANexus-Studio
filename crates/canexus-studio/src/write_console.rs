@@ -193,18 +193,6 @@ impl WriteConsole {
         self.next_seq += 1;
     }
 
-    /// Appends a structured message written explicitly by a script (shown
-    /// regardless of the output-mirroring toggle). Source is `Script: <name>`.
-    #[allow(dead_code)] // Wired to the Core structured-message drain when it lands.
-    pub(crate) fn push_script_message(
-        &mut self,
-        script: &str,
-        severity: Severity,
-        text: impl Into<String>,
-    ) {
-        self.push(severity, format!("Script: {script}"), text);
-    }
-
     /// Entries from oldest to newest.
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &Entry> + ExactSizeIterator {
         self.entries.iter()
@@ -853,16 +841,6 @@ mod tests {
         let out = collect(&mut lines, 0, &vec![b'x'; MAX_TEXT_BYTES * 2 + 1]);
         assert_eq!(out.len(), 2);
         assert!(lines.partial[0].len() < MAX_TEXT_BYTES);
-    }
-
-    #[test]
-    fn structured_script_messages_use_the_script_source() {
-        let mut console = WriteConsole::default();
-        console.push_script_message("a.py", Severity::Warning, "hi");
-        let entry = console.get(0).unwrap();
-        assert_eq!(entry.source, "Script: a.py");
-        assert_eq!(entry.severity, Severity::Warning);
-        assert!(!ConsoleView::default().mirror_scripts);
     }
 
     #[test]

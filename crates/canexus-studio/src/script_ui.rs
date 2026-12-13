@@ -8,7 +8,8 @@ use canexus_core::{
     script_engine::{
         service::ScriptService,
         test_runner::{TestLimits, TestOutcome, TestReport, TestSelection},
-        LaunchApproval, OutputStream, ScriptEngine, ScriptState, TestLaunch, MAX_SCRIPT_SESSIONS,
+        LaunchApproval, OutputStream, ScriptEngine, ScriptMessage, ScriptMessageLevel, ScriptState,
+        TestLaunch, MAX_SCRIPT_SESSIONS,
     },
     script_ipc::ScriptAccess,
     session::{provider::CaptureProviders, FlushClock, SessionConfig},
@@ -157,6 +158,8 @@ struct Running {
     source: String,
     lines: RunLines,
     end_reported: bool,
+    /// `canexus.write` drops already reported to the Write Console.
+    messages_dropped: u64,
 }
 
 /// Maximum Write Console messages queued between GUI frames.
@@ -355,6 +358,7 @@ fn launch(scope: &mut ControllerScope, start: Start) -> Result<Running, String> 
         source: format!("Script: {name}"),
         lines: RunLines::default(),
         end_reported: false,
+        messages_dropped: 0,
     })
 }
 
@@ -398,6 +402,9 @@ fn drain(engine: &ScriptEngine, id: u64, view: &mut RunView, sink: &mut dyn FnMu
     }
 }
 
+/// Messages drained from `canexus.write` per pass and run; the rest waits.
+const SCRIPT_MESSAGES_PER_PASS: usize = 256;
+
 fn drain_run(engine: &ScriptEngine, id: u64, run: &mut Running, outbox: &ConsoleOutbox) {
     let source = run.source.clone();
     let lines = &mut run.lines;
@@ -410,6 +417,44 @@ fn drain_run(engine: &ScriptEngine, id: u64, run: &mut Running, outbox: &Console
             outbox.push(severity, &source, text, false);
         });
     });
+    // Explicit `canexus.write` messages are shown whatever the mirror toggle.
+    let messages = engine
+        .read_messages(id, SCRIPT_MESSAGES_PER_PASS)
+        .unwrap_or_default();
+    let dropped = engine
+        .message_status(id)
+        .map_or(run.messages_dropped, |status| status.dropped);
+    forward_script_messages(run, messages, dropped, outbox);
+}
+
+/// Queues explicit script messages and one note per newly dropped batch.
+fn forward_script_messages(
+    run: &mut Running,
+    messages: Vec<ScriptMessage>,
+    dropped: u64,
+    outbox: &ConsoleOutbox,
+) {
+    for message in messages {
+        let severity = match message.level {
+            ScriptMessageLevel::Info => Severity::Info,
+            ScriptMessageLevel::Warning => Severity::Warning,
+            ScriptMessageLevel::Error => Severity::Error,
+        };
+        outbox.push(severity, &run.source, message.text, false);
+    }
+    if dropped > run.messages_dropped {
+        let name = run.source.strip_prefix("Script: ").unwrap_or(&run.source);
+        outbox.push(
+            Severity::Warning,
+            &run.source,
+            format!(
+                "{} canexus.write messages from {name} dropped (script message queue full)",
+                dropped - run.messages_dropped
+            ),
+            true,
+        );
+        run.messages_dropped = dropped;
+    }
 }
 
 fn update_run(
@@ -1613,6 +1658,7 @@ mod tests {
             source: format!("Script: {name}"),
             lines: RunLines::default(),
             end_reported: false,
+            messages_dropped: 0,
         }
     }
 
@@ -1647,6 +1693,45 @@ mod tests {
         assert!(messages.iter().all(|m| m.1 == "Script: flood.py"));
         // A second report adds nothing.
         report_end(&mut run, &outbox, Some((Severity::Error, "again".into())));
+        assert!(drained(&outbox).is_empty());
+    }
+
+    #[test]
+    fn explicit_script_messages_ignore_the_mirror_and_report_drops_once() {
+        let outbox = ConsoleOutbox::default();
+        assert!(!outbox.mirroring());
+        let mut run = running("write.py");
+        let message = |level, text: &str, seq| ScriptMessage {
+            level,
+            text: text.into(),
+            seq,
+        };
+        forward_script_messages(
+            &mut run,
+            vec![
+                message(ScriptMessageLevel::Info, "hello", 0),
+                message(ScriptMessageLevel::Warning, "careful", 1),
+                message(ScriptMessageLevel::Error, "broken", 2),
+            ],
+            5,
+            &outbox,
+        );
+        let messages = drained(&outbox);
+        let levels: Vec<_> = messages.iter().map(|m| (m.0, m.2.as_str())).collect();
+        assert_eq!(
+            levels[..3],
+            [
+                (Severity::Info, "hello"),
+                (Severity::Warning, "careful"),
+                (Severity::Error, "broken"),
+            ]
+        );
+        assert!(messages[3]
+            .2
+            .starts_with("5 canexus.write messages from write.py dropped"));
+        assert!(messages.iter().all(|m| m.1 == "Script: write.py"));
+        // An unchanged drop count adds no further note.
+        forward_script_messages(&mut run, Vec::new(), 5, &outbox);
         assert!(drained(&outbox).is_empty());
     }
 
@@ -1810,6 +1895,46 @@ mod tests {
             assert!(Instant::now() < deadline, "worker snapshot unavailable");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    #[ignore = "requires CPython on PATH; exercised by the desktop workflow"]
+    fn real_python_write_reaches_the_console_without_mirroring_print() {
+        let python = Command::new("python")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("CPython is installed in desktop CI");
+        assert!(python.status.success());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"hello.py\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("hello.py"),
+            "import canexus\nprint('plain print')\ncanexus.write('hello console')\ncanexus.write('careful', level='warning')\n",
+        )
+        .unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        ui.interpreter = String::from_utf8(python.stdout).unwrap().trim().into();
+        ui.rows[0].enable(true);
+        ui.approved = true;
+        ui.start(0, None).unwrap();
+        let view = wait_for(ui.rows[0].run.as_ref().unwrap(), |view| !view.busy);
+        assert_eq!(view.state, "Finished", "{view:?}");
+        let messages = drained(&ui.console);
+        let shown: Vec<_> = messages
+            .iter()
+            .map(|(severity, source, text)| (*severity, source.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Severity::Info, "Script: hello.py", "hello console"),
+                (Severity::Warning, "Script: hello.py", "careful"),
+            ]
+        );
+        ui.set_project(None);
     }
 
     #[test]
