@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-013 — Bus event integrity increment (2026-12-12)
+
+- In Progress; owner/session: recording integrity implementation; branch `fix/DEV-013-bus-event-integrity`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Scope: typed bus-event reader, PCAPNG/MDF4 recovery inspection and focused regression tests; no GUI, capture, authorization or shared replay contract changes. Open #396/#398/#399/#400 inspected; preserve DEV-009/017/029 and DEV-030/031 ownership. Local checkout DNS and Cargo unavailable; exact-head hosted CI required. Physical acceptance, original-provenance presentation, synchronized replay and remaining service integration are not closed.
+
+
 ## DEV-029 — unified save regression follow-up (2026-12-12)
 
 - 2026-12-13 integration repair: exact head `de68b372` failed the desktop project save test on Linux/Windows ([CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49030855942)). `f3f1ebb5` updates the GUI regression to require an unchanged save for comment-only external edits and conflict rejection for semantic edits, preserving disk bytes in both cases. Local checkout DNS and Cargo unavailable. Current main incorporated; fresh CI required; no acceptance promotion.

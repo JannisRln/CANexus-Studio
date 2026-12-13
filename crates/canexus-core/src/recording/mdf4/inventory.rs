@@ -369,6 +369,9 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
         }
     }
     if marker_present {
+        let bus_events =
+            crate::recording::bus_events::inspect_companion_count(directory, cancel).ok();
+        cancelled(cancel)?;
         report.state = if report.marker.is_some_and(|marker| {
             marker.segments == report.sealed_segments
                 && marker.recorded == report.sealed_frames
@@ -377,8 +380,7 @@ pub fn inspect_run(directory: &Path, cancel: &AtomicBool) -> io::Result<RunRepor
                 && report.damaged_segments == 0
                 && report.pending_segments == 0
                 && report.unexpected_entries == 0
-                && crate::recording::bus_events::companion_count(directory).ok()
-                    == Some(marker.bus_events)
+                && bus_events == Some(marker.bus_events)
                 && !provenance_pending
                 && marker.provenance == provenance_present
                 && (!marker.provenance
