@@ -2,6 +2,7 @@
 
 ## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
 
+- Bitrate presets follow-up on `feat/measurement-widget` (base `cbff4fb`). Six presets per channel kind, including paired CAN FD nominal and data rates. A selection edits the shared draft through the existing history. Manual entry remains available. Presets do not imply device support. All 40 targeted tests passed, including validation and undo/redo for every preset. Linux Xvfb native capture smoke passed. Manual menu and hardware verification remain open.
 - Codex, `feat/measurement-widget`, base `a0d5717`. Direct CAN FD draft creation, inline name checks, bitrate overview and per-widget selection shared between properties and local mapping rows. All channels restores the full plan. Explicit project save and hardware gates are unchanged.
 - Linux Rust 1.100.0, locked desktop binary tests filtered to project_ui::tests, channel_map_ui::tests and measurement_configuration passed (39). Rustfmt and diff checks passed. Linux Xvfb --craft-next-window-smoke passed (Classic CAN, FD, live Trace and Stop). Native widget interaction and hardware qualification remain open.
 

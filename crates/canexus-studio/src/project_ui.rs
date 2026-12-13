@@ -173,6 +173,50 @@ type WorkspaceSaveResult = (
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type WorkspaceMerge = (Option<WorkspaceDefinition>, Option<WorkspaceDefinition>);
 
+/// Nominal and optional data rates in bit/s. These are draft values, not device capabilities.
+fn bitrate_presets(kind: ChannelKind) -> &'static [(u32, Option<u32>)] {
+    match kind {
+        ChannelKind::Can => &[
+            (50_000, None),
+            (100_000, None),
+            (125_000, None),
+            (250_000, None),
+            (500_000, None),
+            (1_000_000, None),
+        ],
+        ChannelKind::CanFd => &[
+            (250_000, Some(1_000_000)),
+            (500_000, Some(2_000_000)),
+            (500_000, Some(4_000_000)),
+            (500_000, Some(5_000_000)),
+            (1_000_000, Some(5_000_000)),
+            (1_000_000, Some(8_000_000)),
+        ],
+    }
+}
+
+fn bitrate_menu(ui: &mut egui::Ui, channel: &mut ChannelDefinition) {
+    ds::menu(ui, "Bitrate presets", |ui| {
+        ui.strong(match channel.kind {
+            ChannelKind::Can => "Nominal bitrate",
+            ChannelKind::CanFd => "Nominal / data bitrate",
+        });
+        for &(nominal, data) in bitrate_presets(channel.kind) {
+            let label = match data {
+                Some(rate) => format!("{} kbit/s / {} Mbit/s", nominal / 1_000, rate / 1_000_000),
+                None => format!("{} kbit/s", nominal / 1_000),
+            };
+            let current = (channel.bitrate, channel.data_bitrate) == (nominal, data);
+            if ui.selectable_label(current, label).clicked() {
+                (channel.bitrate, channel.data_bitrate) = (nominal, data);
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label("Check device support before capture.");
+    });
+}
+
 /// Bounded shared history of edits to the portable channel draft.
 #[derive(Default)]
 struct ChannelHistory {
@@ -1520,6 +1564,7 @@ impl ProjectUi {
                             channel.data_bitrate =
                                 (channel.kind == ChannelKind::CanFd).then_some(2_000_000);
                         }
+                        bitrate_menu(ui, channel);
                         let nominal = ui.label("Nominal bit/s");
                         ui.add(
                             egui::DragValue::new(&mut channel.bitrate)
@@ -2059,6 +2104,33 @@ mod tests {
             history.record(before, &draft);
         }
         assert_eq!(history.undo.len(), ChannelHistory::LIMIT);
+    }
+
+    #[test]
+    fn measurement_configuration_presets_are_valid_and_undo_as_one_edit() {
+        for kind in [ChannelKind::Can, ChannelKind::CanFd] {
+            let mut project = ProjectUi::with_store_path(None);
+            project.new_channel_name = "Drive".into();
+            project.add_channel(kind).unwrap();
+            let original = project.channel_draft.clone();
+            let presets = bitrate_presets(kind);
+            assert!(!presets.is_empty());
+            for &(nominal, data) in presets {
+                assert_eq!(data.is_some(), kind == ChannelKind::CanFd);
+                let channel = project.channel_draft.get_mut("Drive").unwrap();
+                (channel.bitrate, channel.data_bitrate) = (nominal, data);
+                validate_channel_definitions(&project.channel_draft).unwrap();
+                let edited = project.channel_draft.clone();
+                let mut history = ChannelHistory::default();
+                history.record(original.clone(), &edited);
+                assert_eq!(history.undo.len(), usize::from(original != edited));
+                history.undo(&mut project.channel_draft);
+                assert_eq!(project.channel_draft, original);
+                history.redo(&mut project.channel_draft);
+                assert_eq!(project.channel_draft, edited);
+                history.undo(&mut project.channel_draft);
+            }
+        }
     }
 
     #[test]
