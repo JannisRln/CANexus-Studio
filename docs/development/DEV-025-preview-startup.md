@@ -29,3 +29,14 @@ python3 crates/canexus-studio/packaging/measure_startup.py /path/to/canexus-stud
 ```
 
 Optional bounded settings are `--runs 3`, `--capture-seconds 2.5`, and `--timeout 15`. The script prints per-run JSON and median/range summaries. A useful separate check is the repository's existing [`test_x11_workflow.py`](../../crates/canexus-studio/packaging/test_x11_workflow.py); this startup sample does not replace broader GUI acceptance.
+
+## DEV-024 diagnostic extension (2026-12-12)
+
+The existing opt-in tool now supports up to 100 fresh processes, process-owned AT-SPI readiness/capture controls, nearest-rank p95 and count (alongside median and range), optional quiet CPU/RSS sampling and a binary SHA-256/settings manifest. The historical table above is unchanged. For example:
+
+```sh
+python3 crates/canexus-studio/packaging/measure_startup.py /path/to/canexus-studio --runs 20
+python3 crates/canexus-studio/packaging/measure_startup.py /path/to/canexus-studio --runs 1 --settle-seconds 60 --idle-seconds 300
+```
+
+CPU is the difference of the main process's Linux user/system ticks divided by actual elapsed seconds, ticks per second and logical CPUs; raw inputs and observed RSS peak/end are reported. This excludes child processes, display services and GPU memory. CPU/RSS polling uses one-second intervals. The default retains the short 2-second settle, no CPU interval, and 2.5-second virtual capture. Combined idle/settle duration is bounded; run the long idle profile separately from the fresh-process startup trial. Every successful sample still verifies virtual capture and stop with zero reported loss. The tool forces Xvfb/software rendering, shares caches and does not measure first-present, idle repaint counts, input-to-present or cold OS caches; 20 samples are descriptive, not reference-hardware acceptance. Record renderer/driver, fixture and build provenance independently for the dedicated reference measurements. No native run is claimed for this extension until actual execution evidence is recorded.

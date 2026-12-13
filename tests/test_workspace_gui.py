@@ -12,6 +12,38 @@ def read_toml(path):
         return tomllib.load(stream)
 
 
+def locked_dependency_closure(packages, root):
+    """Walk Cargo.lock identities, including version/source disambiguators."""
+    by_name = {}
+    for package in packages:
+        by_name.setdefault(package["name"], []).append(package)
+
+    def identity(package):
+        return (package["name"], package["version"], package.get("source", ""))
+
+    pending = [root]
+    seen = set()
+    while pending:
+        package = pending.pop()
+        key = identity(package)
+        if key in seen:
+            continue
+        seen.add(key)
+        for dependency in package.get("dependencies", []):
+            name_and_version, separator, source = dependency.partition(" (")
+            name, _, version = name_and_version.partition(" ")
+            candidates = [
+                candidate for candidate in by_name.get(name, [])
+                if (not version or candidate["version"] == version)
+                and (not separator or candidate.get("source", "").split("#", 1)[0]
+                     == source.removesuffix(")"))
+            ]
+            if len(candidates) != 1:
+                raise ValueError(f"Unresolved or ambiguous locked dependency: {dependency}")
+            pending.append(candidates[0])
+    return seen
+
+
 class WorkspaceGuiTests(unittest.TestCase):
     def test_single_desktop_member_and_lockfile(self):
         manifest = read_toml(ROOT / "Cargo.toml")
@@ -23,7 +55,7 @@ class WorkspaceGuiTests(unittest.TestCase):
         self.assertNotIn("workspace", desktop)
         self.assertNotIn("patch", desktop)
         self.assertEqual(desktop["package"]["name"], "canexus-studio")
-        self.assertIn("craft-ui", desktop["dependencies"])
+        self.assertIn("craft-ui-next", desktop["dependencies"])
         for name, dependency in desktop["dependencies"].items():
             if isinstance(dependency, dict) and "path" in dependency:
                 self.assertEqual((DESKTOP / dependency["path"]).resolve(), ROOT / "crates" / name)
@@ -118,6 +150,108 @@ class WorkspaceGuiTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("PBSLINTDOCK_ROOT", workflow)
         self.assertNotIn("pbSlintDock", workflow)
+
+
+    def test_pinned_egui_family_has_one_source_identity(self):
+        manifest = read_toml(ROOT / "Cargo.toml")
+        packages = read_toml(ROOT / "Cargo.lock")["package"]
+        patches = manifest["patch"]["crates-io"]
+        family = ("ecolor", "emath", "epaint", "epaint_default_fonts", "egui",
+                  "egui-winit", "egui-wgpu", "egui_glow", "eframe")
+        egui = patches["egui"]
+        self.assertEqual(egui["git"], "https://github.com/storytold/egui.git")
+        for name in family:
+            with self.subTest(package=name):
+                self.assertEqual(patches[name], egui)
+                matches = [package for package in packages if package["name"] == name]
+                self.assertEqual(len(matches), 1, matches)
+                self.assertEqual(matches[0]["version"], "0.37.0")
+                self.assertEqual(matches[0]["source"],
+                                 f'git+{egui["git"]}?rev={egui["rev"]}#{egui["rev"]}')
+        winit = patches["winit"]
+        self.assertEqual(winit["git"], "https://github.com/storytold/winit.git")
+        matches = [package for package in packages if package["name"] == "winit"]
+        self.assertEqual(len(matches), 1, matches)
+        self.assertEqual(matches[0]["source"],
+                         f'git+{winit["git"]}?rev={winit["rev"]}#{winit["rev"]}')
+
+    def test_craft_legacy_dependency_budget(self):
+        desktop = read_toml(DESKTOP / "Cargo.toml")["dependencies"]
+        packages = read_toml(ROOT / "Cargo.lock")["package"]
+        selected = desktop["craft-ui-next"]
+        self.assertEqual(selected["package"], "craft-ui")
+        git, revision = selected["git"], selected["rev"]
+        self.assertEqual(git, "https://github.com/storytold/craft-libs.git")
+        for name in ("craft-behavior", "craft-host", "craft-theme", "craft-window"):
+            self.assertEqual((desktop[name]["git"], desktop[name]["rev"]), (git, revision))
+        current = f"git+{git}?rev={revision}#{revision}"
+        old_revision = "249a41bd9306a1b34330ac94e596a1a8b881378a"
+        legacy = f"git+{git}?rev={old_revision}#{old_revision}"
+        self.assertNotEqual(current, legacy)
+        # Temporary compatibility budget from the mandatory Craft-next cutover.
+        # Removing entries is allowed; adding another legacy package is not.
+        allowed_legacy = {"craft-ui", "craft-i18n", "craft-fonts-build"}
+        seen = set()
+        for package in packages:
+            name = package["name"]
+            if not name.startswith("craft-"):
+                continue
+            with self.subTest(package=name, source=package.get("source")):
+                source = package.get("source")
+                self.assertIn(source, (current, legacy))
+                if source == legacy:
+                    self.assertIn(name, allowed_legacy)
+                self.assertNotIn((name, source), seen)
+                seen.add((name, source))
+        self.assertIn(("craft-ui", current), seen)
+
+    def test_headless_locked_dependency_closure_excludes_gui(self):
+        manifest = read_toml(ROOT / "Cargo.toml")
+        packages = read_toml(ROOT / "Cargo.lock")["package"]
+        gui_prefixes = ("craft-", "egui", "eframe", "ecolor", "emath", "epaint",
+                        "winit", "wgpu", "glutin", "accesskit", "slint", "pbslint")
+        for member in manifest["workspace"]["members"]:
+            name = read_toml(ROOT / member / "Cargo.toml")["package"]["name"]
+            if name == "canexus-studio":
+                continue
+            with self.subTest(member=name):
+                roots = [package for package in packages
+                         if package["name"] == name and "source" not in package]
+                self.assertEqual(len(roots), 1, roots)
+                closure = locked_dependency_closure(packages, roots[0])
+                forbidden = sorted(key for key in closure
+                                   if key[0].lower().startswith(gui_prefixes)
+                                   or key[0] == "canexus-studio")
+                self.assertEqual(forbidden, [])
+
+    def test_locked_dependency_closure_resolves_source_and_rejects_ambiguity(self):
+        first = {"name": "example", "version": "1.0.0", "source": "git+example?rev=a#a"}
+        second = {"name": "example", "version": "1.0.0", "source": "git+example?rev=b#b"}
+        root = {"name": "root", "version": "1.0.0",
+                "dependencies": ["example 1.0.0 (git+example?rev=b)"]}
+        packages = [root, first, second]
+        self.assertEqual(locked_dependency_closure(packages, root),
+                         {("root", "1.0.0", ""), ("example", "1.0.0", second["source"])})
+        for dependency in ("example", "example 1.0.0", "missing"):
+            with self.subTest(dependency=dependency):
+                root["dependencies"] = [dependency]
+                with self.assertRaisesRegex(ValueError, "Unresolved or ambiguous"):
+                    locked_dependency_closure(packages, root)
+
+    def test_platform_renderer_feature_contract(self):
+        manifest = read_toml(DESKTOP / "Cargo.toml")
+        targets = manifest["target"]
+        linux = targets['cfg(target_os = "linux")']["dependencies"]["eframe"]
+        windows = targets["cfg(windows)"]["dependencies"]["eframe"]
+        common = {"accesskit", "clipboard", "default_fonts"}
+        for dependency in (linux, windows):
+            self.assertEqual(dependency["version"], "=0.37.0")
+            self.assertFalse(dependency["default-features"])
+        self.assertEqual(set(linux["features"]), common | {"glow", "x11", "wayland"})
+        self.assertEqual(set(windows["features"]), common | {"wgpu_no_default_features"})
+        wgpu = targets["cfg(windows)"]["dependencies"]["wgpu"]
+        self.assertFalse(wgpu["default-features"])
+        self.assertEqual(set(wgpu["features"]), {"dx12"})
 
 
 if __name__ == "__main__":
