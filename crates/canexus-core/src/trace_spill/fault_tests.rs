@@ -314,11 +314,11 @@ fn spill_child_fixture() {
         sink.submit(batch(index)).unwrap();
     }
     wait_until(|| spill.stats().written_batches == 3);
-    fs::write(
-        cache.join("ready"),
-        spill.directory().to_string_lossy().as_bytes(),
-    )
-    .unwrap();
+    // Publish readiness only after the complete path is written and closed.
+    // The parent may observe a newly created file before fs::write finishes.
+    let pending = cache.join("ready.pending");
+    fs::write(&pending, spill.directory().to_string_lossy().as_bytes()).unwrap();
+    fs::rename(pending, cache.join("ready")).unwrap();
     // Stay alive without finalizing until the parent kills the process.
     loop {
         thread::sleep(Duration::from_millis(50));
