@@ -6,7 +6,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
     path::Path,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
     time::Duration,
 };
@@ -181,6 +184,7 @@ fn decode(data: [u8; RECORD]) -> io::Result<BusObservation> {
 pub struct BusEventReader {
     input: BufReader<File>,
     remaining: u64,
+    failed: bool,
 }
 
 impl BusEventReader {
@@ -206,6 +210,7 @@ impl BusEventReader {
         Ok(Self {
             input,
             remaining: bytes / RECORD as u64,
+            failed: false,
         })
     }
 
@@ -216,31 +221,75 @@ impl BusEventReader {
     }
 
     /// Reads and validates the next observation.
+    /// After an I/O or decoding failure, this reader cannot resume.
     pub fn next_event(&mut self) -> io::Result<Option<BusObservation>> {
+        if self.failed {
+            return Err(invalid());
+        }
         if self.remaining == 0 {
             return Ok(None);
         }
         let mut data = [0; RECORD];
-        self.input.read_exact(&mut data)?;
-        let event = decode(data)?;
-        self.remaining -= 1;
-        Ok(Some(event))
+        match self.input.read_exact(&mut data).and_then(|()| decode(data)) {
+            Ok(event) => {
+                self.remaining -= 1;
+                Ok(Some(event))
+            }
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
     }
 }
 
-/// Checks a run's bus event companion without allocating per event.
-/// A pending artifact always prevents successful completion.
-pub(crate) fn companion_count(directory: &Path) -> io::Result<Option<u64>> {
+/// Opens the sealed companion if present, rejecting pending artifacts.
+fn open_companion(directory: &Path) -> io::Result<Option<BusEventReader>> {
     match fs::symlink_metadata(directory.join(PENDING)) {
         Ok(_) => return Err(invalid()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     match BusEventReader::open(&directory.join(NAME)) {
-        Ok(reader) => Ok(Some(reader.remaining())),
+        Ok(reader) => Ok(Some(reader)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Checks the header and record count without scanning the payload.
+/// Used for fast indexed opening; individual records remain validated on read.
+pub(crate) fn companion_count(directory: &Path) -> io::Result<Option<u64>> {
+    Ok(open_companion(directory)?.map(|reader| reader.remaining()))
+}
+
+/// Validates every record in an inactive run with bounded memory.
+/// Unlike the fast inventory check, this detects malformed same-size records.
+pub(crate) fn inspect_companion_count(
+    directory: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<Option<u64>> {
+    let check_cancel = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "inspection cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+    let Some(mut reader) = open_companion(directory)? else {
+        return Ok(None);
+    };
+    let count = reader.remaining();
+    while reader.remaining() != 0 {
+        check_cancel()?;
+        let _ = reader.next_event()?;
+    }
+    check_cancel()?;
+    Ok(Some(count))
 }
 
 /// Bounded asynchronous sink for typed events. The producer never performs
@@ -360,6 +409,83 @@ mod tests {
         }
         assert_eq!(reader.next_event().unwrap(), None);
         drop(reader);
+
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            inspect_companion_count(&directory, &cancel).unwrap(),
+            Some(2)
+        );
+        // Both explicit recovery inventories must reject same-size corruption.
+        // An event-only run has no native data segments.
+        let pcapng_marker = directory.join("recording.complete");
+        let mdf4_marker = directory.join("mdf4-recording.complete");
+        let counts = "segments=0\nrecorded=0\nfiltered=0\nbytes=0\nbus_events=2\n";
+        fs::write(&pcapng_marker, format!("canexus-recording-v2\n{counts}")).unwrap();
+        assert_eq!(
+            super::super::recovery::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::recovery::RunState::Committed
+        );
+
+        let path = directory.join(NAME);
+        let mut bytes = fs::read(&path).unwrap();
+        // Keep the header and record count intact, but corrupt a reserved byte.
+        bytes[MAGIC.len() + 59] = 1;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(companion_count(&directory).unwrap(), Some(2));
+        assert_eq!(
+            super::super::recovery::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::recovery::RunState::Inconsistent
+        );
+        fs::remove_file(pcapng_marker).unwrap();
+        fs::write(&mdf4_marker, format!("canexus-mdf4-recording-v4\n{counts}")).unwrap();
+        assert_eq!(
+            super::super::mdf4::inventory::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::mdf4::inventory::RunState::Inconsistent
+        );
+        bytes[MAGIC.len() + 59] = 0;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            super::super::mdf4::inventory::inspect_run(&directory, &cancel)
+                .unwrap()
+                .state,
+            super::super::mdf4::inventory::RunState::Committed
+        );
+        fs::remove_file(mdf4_marker).unwrap();
+        bytes[MAGIC.len() + 59] = 1;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            inspect_companion_count(&directory, &cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut reader = BusEventReader::open(&path).unwrap();
+        assert_eq!(
+            reader.next_event().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // A retry must not consume the valid second record after the corrupt one.
+        assert_eq!(
+            reader.next_event().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader.remaining(), 2);
+        drop(reader);
+
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            inspect_companion_count(&directory, &cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+
         OpenOptions::new()
             .append(true)
             .open(directory.join(NAME))
