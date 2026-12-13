@@ -1,0 +1,3 @@
+# DEV-024 — startup/idle diagnostics
+
+Request the existing full native suite for this revision because the startup measurement harness consumes production X11 AT-SPI controls and the previous main checkpoint is not yet fully verified. No product renderer, layout schema, physical bus, or acceptance threshold change. See [diagnostic method](../DEV-025-preview-startup.md#dev-024-diagnostic-extension-2026-12-12). The deterministic metric unit tests run on both workspace platforms; this native opt-in is regression coverage, not execution of the optional long startup/idle benchmark. Reference hardware, first-present, physical DPI/drag and legacy dependency removal remain open.
