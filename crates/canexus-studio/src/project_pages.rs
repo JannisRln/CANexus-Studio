@@ -1137,8 +1137,10 @@ fn create_page_menu(
     new_page_title: &mut String,
 ) -> Option<(String, String)> {
     let mut command = None;
-    let menu = ds::menu(ui, "+", |ui| {
-        ds::text_field(
+    let focus_id = ui.make_persistent_id("page-create-initial-focus");
+    let menu = ds::form_menu(ui, "+", |ui| {
+        ui.strong("New page");
+        let name_field = ds::text_field(
             ui,
             "Page file name (required)",
             egui::TextEdit::singleline(&mut *new_page_name)
@@ -1146,7 +1148,16 @@ fn create_page_menu(
                 .hint_text("engine-analysis"),
             false,
         );
-        ds::text_field(
+        // Type immediately after opening; focus is requested once per opening.
+        let focused_once = ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(focus_id))
+            .is_some();
+        if !focused_once {
+            name_field.request_focus();
+            ui.ctx().data_mut(|data| data.insert_temp(focus_id, true));
+        }
+        let title_field = ds::text_field(
             ui,
             "Display title (optional)",
             egui::TextEdit::singleline(&mut *new_page_title)
@@ -1167,13 +1178,11 @@ fn create_page_menu(
                 "Use lowercase letters, digits, - and _. Start with a letter.",
             );
         }
-        if ds::button(
-            ui,
-            ButtonKind::Primary,
-            "Create page",
-            valid && !duplicate && page_count < MAX_WORKSPACE_PAGES,
-        )
-        .clicked()
+        let can_create = valid && !duplicate && page_count < MAX_WORKSPACE_PAGES;
+        let submitted = (name_field.lost_focus() || title_field.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if ds::button(ui, ButtonKind::Primary, "Create page", can_create).clicked()
+            || (submitted && can_create)
         {
             let id = new_page_name.to_owned();
             let name = if new_page_title.trim().is_empty() {
@@ -1187,6 +1196,10 @@ fn create_page_menu(
             ui.close();
         }
     });
+    if menu.inner.is_none() {
+        // Closed: the next opening focuses the name field again.
+        ui.ctx().data_mut(|data| data.remove::<bool>(focus_id));
+    }
     menu.response.on_hover_text("Create page");
     command
 }
@@ -1578,6 +1591,21 @@ impl ProjectPages {
         self.has_pages() && WindowPlacement::root_has_pages(&self.model)
     }
 
+    /// Guidance for an empty main work area, or `None` when widgets are shown.
+    /// Text only: the page strip and Widgets menu remain the single entry points.
+    pub(crate) fn root_empty_hint(&self) -> Option<String> {
+        if !self.has_pages() {
+            return Some("Create a page with + in the page strip to start.".into());
+        }
+        if !self.has_root_pages() {
+            return Some("All pages are in detached windows.".into());
+        }
+        let page = active_page(&self.model);
+        page.widgets
+            .is_empty()
+            .then(|| format!("{} is empty. Add widgets from the Widgets menu.", page.name))
+    }
+
     pub(crate) fn contains_visible_panel(&self, root: &Layout<Panel>, panel: Panel) -> bool {
         root.contains(&panel)
             || self
@@ -1931,7 +1959,7 @@ impl ProjectPages {
                                             );
                                         }
                                     }
-                                    ds::context_menu(&tab, |ui| {
+                                    ds::form_context_menu(&tab, |ui| {
                                         if let Some(action) =
                                             page_menu(ui, page, &self.model, &self.windows)
                                         {
@@ -1986,7 +2014,7 @@ impl ProjectPages {
                 return;
             }
             design_system::native_scope(ui, |ui| {
-                ds::menu(ui, "Manage page", |ui| {
+                ds::form_menu(ui, "Manage page", |ui| {
                     let page = active_page(&self.model);
                     if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
                         window_action = Some(action);
@@ -2157,7 +2185,7 @@ fn widgets_menu(
         return None;
     }
     let mut command = None;
-    ds::menu(ui, "Widgets", |ui| {
+    ds::form_menu(ui, "Widgets", |ui| {
         ui.label(format!("Insert into {}", page.name));
         ui.separator();
         let query_id = ui.make_persistent_id("widget-catalog-query");
@@ -2363,7 +2391,7 @@ impl DetachedPage {
                                                 drop_on_page(model, windows, source.as_ref(), id);
                                         }
                                     }
-                                    ds::context_menu(&tab, |ui| {
+                                    ds::form_context_menu(&tab, |ui| {
                                         if let Some(command) =
                                             page_menu(ui, tab_page, model, windows)
                                         {
@@ -2391,7 +2419,7 @@ impl DetachedPage {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Window {} | {}", self.window.id, page.name));
             design_system::native_scope(ui, |ui| {
-                ds::menu(ui, "Manage page", |ui| {
+                ds::form_menu(ui, "Manage page", |ui| {
                     if let Some(command) = page_menu(ui, page, model, windows) {
                         action = Some(command);
                     }
@@ -2847,6 +2875,34 @@ mod tests {
         pages.capture(&layout, &views).unwrap();
         assert_eq!(pages.model(), &original);
         assert!(!pages.dirty(Some(&original)));
+    }
+
+    #[test]
+    fn empty_work_area_hint_follows_pages_and_widgets() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        assert_eq!(
+            pages.root_empty_hint().as_deref(),
+            Some("Create a page with + in the page strip to start.")
+        );
+        pages
+            .apply(WorkspaceCommand::AddPage {
+                id: "engine".into(),
+                name: "Engine".into(),
+            })
+            .unwrap();
+        assert_eq!(
+            pages.root_empty_hint().as_deref(),
+            Some("Engine is empty. Add widgets from the Widgets menu.")
+        );
+        pages
+            .apply(WorkspaceCommand::AddWidget {
+                page: "engine".into(),
+                tabs: "root".into(),
+                widget: widget("trace", "builtin.trace", "Trace"),
+            })
+            .unwrap();
+        assert_eq!(pages.root_empty_hint(), None);
     }
 
     #[test]

@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Launcher V2 layout and form-menu input repair (2026-12-13)
+
+- In Progress; owner/session: UX/UI v1 polish session; branch `claude/festive-brahmagupta-yu6xdv`, base `a0d571796` (#412). Owned scope: launcher (`project_ui.rs` welcome/recent rendering, launcher menu/status/shortcuts in `main.rs`), shared `icon_action`/`paint_icon`/Pin icon in `toolbar_icons.rs`, `form_menu`/`form_context_menu` and chrome inset in `design_system/components.rs`, page/Widgets menu wiring and `root_empty_hint` in `project_pages.rs`. No open PRs at start; no overlap.
+- Fixed a native input defect: page **+**, page context/Manage page and Widgets menus closed when their text fields were clicked, blocking mouse page creation and catalog search (REQ-UX-021/022). Launcher rebuilt to the V2 two-pane reference with menu/status bars and Ctrl+N/Ctrl+O (REQ-UX-018/019/020); centered empty work-area guidance (REQ-UX-025). Local fmt, Clippy, workspace tests (2302 passed) and X11 AT-SPI `--project-start`/`--setup-workflow`/`--floating-panels` (release) passed; screenshots and limits in [validation note](native-validation/DEV-025-launcher-v2.md). Windows, DPI and exact-head CI pending. No requirement promoted.
+
 ## DEV-010 — Native hardware fault fence (2026-12-12)
 
 - 2026-12-13 integration repair: exact head `d98eafe0` failed two Vector fixture tests ([workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029906007)); `c33755ea` requires persistent bus-off fencing after error-active and terminal disconnect fencing, retaining the nonterminal vendor-error assertion before disconnect. Ubuntu clean-install failure was a runner DNS error ([desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029906122)); no gate changed. Local checkout DNS and Cargo unavailable. Current main incorporated; fresh CI and independent safety review required. No physical TX or acceptance promotion.

@@ -29,6 +29,7 @@ use canexus_studio::design_system::{
     components::{self as ds, ButtonKind, StatusKind},
     Spacing, TypographyRole,
 };
+use canexus_studio::toolbar_icons::{icon_action, paint_icon, toolbar_icon, ToolbarIcon};
 use eframe::egui;
 
 #[cfg(test)]
@@ -48,6 +49,75 @@ const RESOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 enum RecentAction {
     Open(String),
     Edit(String, RecentEdit),
+}
+
+/// Application-level requests from the project launcher; the host executes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WelcomeAction {
+    Settings,
+    About,
+}
+
+/// Below this logical width the launcher stacks its start and history panes.
+const WELCOME_TWO_PANE_WIDTH: f32 = 760.0;
+/// Launcher shortcut hints; the host binds the same keys to the checked commands.
+pub(crate) const SHORTCUT_NEW: &str = "Ctrl+N";
+pub(crate) const SHORTCUT_OPEN: &str = "Ctrl+O";
+
+/// Product mark, name, purpose and build version.
+fn welcome_brand(ui: &mut egui::Ui) {
+    let tokens = design_system::theme_for(ui.visuals());
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            design_system::Radius::Md.corner(),
+            tokens.primary_container,
+        );
+        // A small bus topology: one node connected to four participants.
+        let c = rect.center();
+        let stroke = egui::Stroke::new(1.6, tokens.on_primary_container);
+        for offset in [
+            egui::vec2(-9.0, -9.0),
+            egui::vec2(9.0, -9.0),
+            egui::vec2(-9.0, 9.0),
+            egui::vec2(9.0, 9.0),
+        ] {
+            painter.line_segment([c, c + offset], stroke);
+            painter.circle_filled(c + offset, 2.6, tokens.on_primary_container);
+        }
+        painter.circle_filled(c, 4.0, tokens.on_primary_container);
+        ui.add_space(Spacing::GutterSm.points());
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new("CANexus Studio")
+                    .font(TypographyRole::HeadlineMd.font())
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new("Automotive bus analysis, measurement & ECU diagnostics")
+                    .color(tokens.on_surface_variant),
+            );
+            ui.label(
+                egui::RichText::new(format!("Version {}", crate::build_identity::VERSION))
+                    .font(TypographyRole::MonoSm.font())
+                    .color(tokens.on_surface_variant),
+            );
+        });
+    });
+}
+
+/// Uppercase section caption in the shared label role.
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    let tokens = design_system::theme_for(ui.visuals());
+    ui.label(
+        egui::RichText::new(text.to_uppercase())
+            .font(TypographyRole::LabelSm.font())
+            .strong()
+            .color(tokens.on_surface_variant),
+    );
+    ui.add_space(Spacing::GutterXs.points());
 }
 
 /// A project load running on its own thread.
@@ -1001,37 +1071,178 @@ impl ProjectUi {
     }
 
     /// Project-first start screen. Opening a project never starts measurement.
-    pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// Returns an application-level request (settings, About) for the host.
+    pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) -> Option<WelcomeAction> {
+        let mut action = None;
         design_system::native_scope(ui, |ui| {
             let tokens = design_system::theme_for(ui.visuals());
-            egui::Frame::new()
-                .fill(tokens.surface)
-                .inner_margin(egui::Margin::same(Spacing::PageMargin.points() as i8))
-                .show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    egui::ScrollArea::vertical()
-                        .id_salt("project-welcome")
+            let full = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(full, 0.0, tokens.surface);
+            let wide = full.width() >= WELCOME_TWO_PANE_WIDTH;
+            let can_change_project = !self.workspace_busy() && !self.navigation_busy();
+            if wide {
+                let split = (full.width() * 0.34).clamp(360.0, 460.0);
+                let start_rect = egui::Rect::from_min_max(
+                    full.min,
+                    egui::pos2(full.left() + split, full.bottom()),
+                );
+                let recent_rect =
+                    egui::Rect::from_min_max(egui::pos2(full.left() + split, full.top()), full.max);
+                ui.painter()
+                    .rect_filled(start_rect, 0.0, tokens.surface_container_low);
+                ui.painter().vline(
+                    start_rect.right(),
+                    start_rect.y_range(),
+                    egui::Stroke::new(
+                        design_system::chrome_metrics().separator,
+                        tokens.outline_variant,
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(start_rect), |ui| {
+                    action = self.welcome_start_pane(ui, can_change_project, true);
+                });
+                ui.scope_builder(egui::UiBuilder::new().max_rect(recent_rect), |ui| {
+                    self.welcome_recent_pane(ui, can_change_project);
+                });
+                ui.allocate_rect(full, egui::Sense::hover());
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("project-welcome")
+                    .show(ui, |ui| {
+                        action = self.welcome_start_pane(ui, can_change_project, false);
+                        if !self.creating {
+                            self.welcome_recent_pane(ui, can_change_project);
+                        }
+                    });
+            }
+        });
+        action
+    }
+
+    /// Brand, primary start actions, the active form and application links.
+    fn welcome_start_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        can_change_project: bool,
+        fill_height: bool,
+    ) -> Option<WelcomeAction> {
+        let mut action = None;
+        let margin = Spacing::GutterXl.points();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(margin as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if fill_height {
+                    ui.set_min_height(ui.available_height());
+                }
+                welcome_brand(ui);
+                ui.add_space(Spacing::Section.points());
+                section_label(ui, "Start");
+                let can_change_project = can_change_project && !self.recent.is_editing();
+                let mut open = false;
+                let mut create = false;
+                ui.add_enabled_ui(can_change_project, |ui| {
+                    if icon_action(
+                        ui,
+                        ToolbarIcon::NewProject,
+                        "New project",
+                        Some(SHORTCUT_NEW),
+                        Some(self.creating),
+                        true,
+                    )
+                    .on_hover_text("Create a root-only canexus.toml in a project folder")
+                    .clicked()
+                    {
+                        self.show_new_project(true);
+                    }
+                    ui.add_space(Spacing::GutterSm.points());
+                    if icon_action(
+                        ui,
+                        ToolbarIcon::OpenProject,
+                        "Open project",
+                        Some(SHORTCUT_OPEN),
+                        Some(!self.creating),
+                        true,
+                    )
+                    .on_hover_text("Open an existing canexus.toml or project folder")
+                    .clicked()
+                    {
+                        self.show_new_project(false);
+                    }
+                    ui.add_space(Spacing::GutterLg.points());
+                    let tokens = design_system::theme_for(ui.visuals());
+                    egui::Frame::new()
+                        .fill(tokens.surface_container)
+                        .stroke(egui::Stroke::new(
+                            design_system::chrome_metrics().separator,
+                            tokens.outline_variant,
+                        ))
+                        .corner_radius(design_system::Radius::Default.corner())
+                        .inner_margin(egui::Margin::same(Spacing::GutterMd.points() as i8))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("CANexus Studio")
-                                    .font(TypographyRole::HeadlineMd.font())
-                                    .strong(),
-                            );
-                            ui.small(format!("Version {}", crate::build_identity::VERSION));
-                            ui.add_space(Spacing::Section.points());
-                            let can_change_project =
-                                !self.workspace_busy() && !self.navigation_busy();
-                            self.selection_controls(ui, can_change_project, true);
-                            ui.add_space(Spacing::GutterMd.points());
-                            self.status(ui, 0);
+                            ui.set_width(ui.available_width());
+                            (open, create) = self.project_fields(ui);
                         });
                 });
-        });
+                self.apply_selection(can_change_project && ui.is_enabled(), open, create, None);
+                ui.add_space(Spacing::GutterMd.points());
+                self.status(ui, 0);
+                if let Some(warning) = &self.recent.warning {
+                    ds::status(ui, StatusKind::Warning, warning);
+                }
+                let links = |ui: &mut egui::Ui, action: &mut Option<WelcomeAction>| {
+                    ui.separator();
+                    if icon_action(
+                        ui,
+                        ToolbarIcon::Settings,
+                        "Application Settings…",
+                        None,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        *action = Some(WelcomeAction::Settings);
+                    }
+                    if icon_action(ui, ToolbarIcon::Info, "About", None, None, true)
+                        .on_hover_text("Version, build channel and Git commit")
+                        .clicked()
+                    {
+                        *action = Some(WelcomeAction::About);
+                    }
+                };
+                if fill_height {
+                    // Keep application links at the bottom edge of the start pane.
+                    let reserve = 2.0 * (ui.spacing().interact_size.y + 12.0).max(32.0) + 24.0;
+                    ui.add_space((ui.available_height() - reserve).max(Spacing::GutterLg.points()));
+                    links(ui, &mut action);
+                } else {
+                    ui.add_space(Spacing::GutterLg.points());
+                    links(ui, &mut action);
+                }
+            });
+        action
+    }
+
+    /// Searchable pinned and recent history; opening never starts measurement.
+    fn welcome_recent_pane(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
+        let margin = Spacing::GutterXl.points();
+        let mut recent = None;
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(margin as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let can_change_project = can_change_project && !self.recent.is_editing();
+                ui.add_enabled_ui(can_change_project, |ui| {
+                    recent = self.recent_controls(ui);
+                });
+            });
+        let can_change_project = can_change_project && !self.recent.is_editing();
+        self.apply_selection(can_change_project && ui.is_enabled(), false, false, recent);
     }
 
     fn project_form(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
-        let mut open = false;
-        let mut create = false;
         ui.horizontal_wrapped(|ui| {
             if ds::toggle_button(ui, self.creating, "New project", true).clicked() {
                 self.show_new_project(true);
@@ -1041,6 +1252,13 @@ impl ProjectUi {
             }
         });
         ui.add_space(Spacing::GutterMd.points());
+        self.project_fields(ui)
+    }
+
+    /// The create or open fields for the current mode, without the mode switch.
+    fn project_fields(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let mut open = false;
+        let mut create = false;
         if self.creating {
             ds::text_field(
                 ui,
@@ -1110,26 +1328,39 @@ impl ProjectUi {
     }
 
     fn recent_controls(&mut self, ui: &mut egui::Ui) -> Option<RecentAction> {
-        ui.heading("Recent projects");
-        ds::text_field(
-            ui,
-            "Search recent projects",
-            egui::TextEdit::singleline(&mut self.recent_query)
-                .char_limit(128)
-                .desired_width(f32::INFINITY)
-                .hint_text("Name or folder"),
-            false,
-        );
+        let tokens = design_system::theme_for(ui.visuals());
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Recent projects")
+                    .font(TypographyRole::TitleSm.font())
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let width = (ui.available_width() - Spacing::GutterMd.points()).clamp(120.0, 320.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.recent_query)
+                        .id_salt("recent-project-search")
+                        .char_limit(128)
+                        .desired_width(width)
+                        .hint_text("Search by name or path…"),
+                )
+                .accessible_name("Search recent projects");
+            });
+        });
+        ui.add_space(Spacing::GutterMd.points());
         let query = self.recent_query.trim().to_lowercase();
         if self.recent.is_loading() {
             ui.spinner();
         } else if self.recent.entries.is_empty() {
-            ds::empty_state(ui, "No recent projects yet.");
+            ds::empty_state(
+                ui,
+                "No recent projects yet. Create or open a project to see it here.",
+            );
         }
         let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt("recent-projects")
-            .max_height(240.0)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 let mut matches = 0;
                 let mut last_group = None;
@@ -1142,65 +1373,20 @@ impl ProjectUi {
                     }
                     matches += 1;
                     if last_group != Some(entry.pinned) {
-                        ui.add_space(Spacing::GutterSm.points());
-                        ds::table_header(ui, if entry.pinned { "Pinned" } else { "Recent" });
+                        if last_group.is_some() {
+                            ui.add_space(Spacing::GutterMd.points());
+                        }
+                        section_label(ui, if entry.pinned { "Pinned" } else { "All recent" });
                         last_group = Some(entry.pinned);
                     }
                     ui.push_id(&entry.path, |ui| {
-                        let tokens = design_system::theme_for(ui.visuals());
-                        egui::Frame::new()
-                            .fill(tokens.surface_container_lowest)
-                            .stroke(egui::Stroke::new(
-                                design_system::chrome_metrics().separator,
-                                tokens.outline_variant,
-                            ))
-                            .corner_radius(design_system::Radius::Default.corner())
-                            .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                if ds::button(ui, ButtonKind::Quiet, &entry.name, true)
-                                    .on_hover_text(&shown)
-                                    .clicked()
-                                {
-                                    action = Some(RecentAction::Open(entry.path.clone()));
-                                }
-                                ui.small(shown);
-                                if entry.unavailable {
-                                    ds::status(
-                                        ui,
-                                        StatusKind::Warning,
-                                        "Unavailable (retry to open)",
-                                    );
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    let enabled = !self.recent.is_loading();
-                                    let pin_label = if entry.pinned { "Unpin" } else { "Pin" };
-                                    if ds::button(ui, ButtonKind::Quiet, pin_label, enabled)
-                                        .on_hover_text("Keep frequently used projects at the top")
-                                        .clicked()
-                                    {
-                                        action = Some(RecentAction::Edit(
-                                            entry.path.clone(),
-                                            RecentEdit::Pin(!entry.pinned),
-                                        ));
-                                    }
-                                    if ds::button(
-                                        ui,
-                                        ButtonKind::Quiet,
-                                        "Remove from recent",
-                                        enabled,
-                                    )
-                                    .on_hover_text("Remove only the history entry")
-                                    .clicked()
-                                    {
-                                        action = Some(RecentAction::Edit(
-                                            entry.path.clone(),
-                                            RecentEdit::Remove,
-                                        ));
-                                    }
-                                });
-                            });
+                        if let Some(row) =
+                            recent_row(ui, &tokens, entry, &shown, !self.recent.is_loading())
+                        {
+                            action = Some(row);
+                        }
                     });
+                    ui.add_space(Spacing::Gutter2xs.points());
                 }
                 if matches == 0 && !self.recent.entries.is_empty() {
                     ds::empty_state(ui, "No matching projects.");
@@ -1209,7 +1395,8 @@ impl ProjectUi {
         action
     }
 
-    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool, welcome: bool) {
+    /// Project selection embedded in the setup panel (open, create, recent, reload, close).
+    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
         let mut open = false;
         let mut create = false;
         let mut reload = false;
@@ -1217,18 +1404,11 @@ impl ProjectUi {
         let mut recent = None;
         let can_change_project = can_change_project && !self.recent.is_editing();
         ui.add_enabled_ui(can_change_project, |ui| {
-            if welcome && ui.available_width() >= 760.0 {
-                ui.columns(2, |columns| {
-                    (open, create) = self.project_form(&mut columns[0]);
-                    recent = self.recent_controls(&mut columns[1]);
-                });
-            } else {
-                (open, create) = self.project_form(ui);
-                if !self.creating {
-                    ui.add_space(Spacing::GutterXl.points());
-                    ui.separator();
-                    recent = self.recent_controls(ui);
-                }
+            (open, create) = self.project_form(ui);
+            if !self.creating {
+                ui.add_space(Spacing::GutterXl.points());
+                ui.separator();
+                recent = self.recent_controls(ui);
             }
             if self.open.is_some() {
                 ui.horizontal(|ui| {
@@ -1244,12 +1424,28 @@ impl ProjectUi {
         if !can_change_project || !ui.is_enabled() {
             return;
         }
-        if let Some(RecentAction::Edit(path, edit)) = recent {
-            self.recent.edit(path, edit);
-        } else if close {
+        if close {
             self.request_close();
         } else if reload {
             self.request_reload();
+        } else {
+            self.apply_selection(true, open, create, recent);
+        }
+    }
+
+    /// Applies one launcher/setup selection request; history edits take precedence.
+    fn apply_selection(
+        &mut self,
+        enabled: bool,
+        open: bool,
+        create: bool,
+        recent: Option<RecentAction>,
+    ) {
+        if !enabled {
+            return;
+        }
+        if let Some(RecentAction::Edit(path, edit)) = recent {
+            self.recent.edit(path, edit);
         } else if create {
             let directory = self.new_directory.value().to_owned();
             let name = self.new_name.clone();
@@ -1283,7 +1479,7 @@ impl ProjectUi {
             ui.label("Save or discard the project changes before opening, reloading or closing a project.");
         }
         design_system::native_scope(ui, |ui| {
-            self.selection_controls(ui, can_change_project, false);
+            self.selection_controls(ui, can_change_project);
         });
         if self.close_pending {
             return;
@@ -1792,6 +1988,125 @@ fn details(
         });
 }
 
+/// One history entry: open by name, pin and remove only the history entry.
+fn recent_row(
+    ui: &mut egui::Ui,
+    tokens: &design_system::ThemeTokens,
+    entry: &project_start::RecentProject,
+    shown: &str,
+    editable: bool,
+) -> Option<RecentAction> {
+    let mut action = None;
+    let (fill, stroke) = if entry.unavailable {
+        (tokens.error_container.gamma_multiply(0.35), tokens.error)
+    } else {
+        (tokens.surface_container_low, tokens.outline_variant)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(
+            design_system::chrome_metrics().separator,
+            stroke,
+        ))
+        .corner_radius(design_system::Radius::Default.corner())
+        .inner_margin(egui::Margin::symmetric(
+            Spacing::GutterMd.points() as i8,
+            Spacing::GutterSm.points() as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 32.0), egui::Sense::hover());
+                let icon = if entry.unavailable {
+                    ToolbarIcon::Warning
+                } else {
+                    ToolbarIcon::OpenProject
+                };
+                let color = if entry.unavailable {
+                    tokens.error
+                } else {
+                    tokens.on_surface_variant
+                };
+                paint_icon(
+                    ui.painter(),
+                    icon,
+                    rect.center(),
+                    1.0,
+                    egui::Stroke::new(1.5, color),
+                );
+                ui.add_space(Spacing::GutterXs.points());
+                // Trailing actions first so the text column keeps the remaining width.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toolbar_icon(
+                        ui,
+                        ToolbarIcon::Close,
+                        "Remove from recent",
+                        "Remove only the history entry; project files are unchanged",
+                        None,
+                        editable,
+                    )
+                    .clicked()
+                    {
+                        action = Some(RecentAction::Edit(entry.path.clone(), RecentEdit::Remove));
+                    }
+                    let (pin_name, pin_tip) = if entry.pinned {
+                        ("Unpin", "Unpin from the top of the list")
+                    } else {
+                        ("Pin", "Keep frequently used projects at the top")
+                    };
+                    if toolbar_icon(
+                        ui,
+                        ToolbarIcon::Pin,
+                        pin_name,
+                        pin_tip,
+                        // A plain button: the name states the action and the
+                        // section heading states the pinned state.
+                        None,
+                        editable,
+                    )
+                    .clicked()
+                    {
+                        action = Some(RecentAction::Edit(
+                            entry.path.clone(),
+                            RecentEdit::Pin(!entry.pinned),
+                        ));
+                    }
+                    if entry.unavailable {
+                        ds::status(ui, StatusKind::Error, "Not found (retry to open)");
+                    }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        let name =
+                            egui::RichText::new(&entry.name)
+                                .strong()
+                                .color(if entry.unavailable {
+                                    tokens.error
+                                } else {
+                                    tokens.on_surface
+                                });
+                        if ui
+                            .add(egui::Button::new(name).frame(false).truncate())
+                            .on_hover_text(format!("Open {shown}"))
+                            .clicked()
+                        {
+                            action = Some(RecentAction::Open(entry.path.clone()));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(shown)
+                                    .font(TypographyRole::MonoSm.font())
+                                    .color(tokens.on_surface_variant),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(shown);
+                    });
+                });
+            });
+        });
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1861,7 +2176,8 @@ mod tests {
                         )),
                         ..Default::default()
                     };
-                    let mut output = context.run_ui(input, |ui| project.welcome(ui));
+                    let mut output =
+                        context.run_ui(input, |ui| assert!(project.welcome(ui).is_none()));
                     output.textures_delta.clear();
                     assert!(project.open_project().is_none());
                     assert!(project.job.is_none());

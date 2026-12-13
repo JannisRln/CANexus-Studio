@@ -3372,6 +3372,76 @@ impl App {
         page_action
     }
 
+    /// Launcher menu: only project selection, appearance and About are meaningful
+    /// before a project is open; nothing here starts measurement.
+    fn launcher_menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                self.menu_command(ui, CommandId::NewProject, "New project…");
+                self.menu_command(ui, CommandId::OpenProject, "Open project…");
+            });
+            ui.menu_button("View", |ui| {
+                self.theme_menu(ui);
+                ds::menu(ui, "Density", |ui| {
+                    if design_system::density_choices(ui) {
+                        self.shell_preferences.remember_appearance(ui.ctx());
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ds::button(ui, ButtonKind::Quiet, "Application Settings…", true).clicked() {
+                    self.shell_preferences.open_settings();
+                    ui.close();
+                }
+            });
+            let help = ui.menu_button("Help", |ui| {
+                self.menu_command(ui, CommandId::About, "About CANexus Studio");
+            });
+            if std::mem::take(&mut self.about_restore_focus) {
+                help.response.request_focus();
+            }
+        });
+    }
+
+    /// Ctrl+N / Ctrl+O on the launcher select the matching start form.
+    fn launcher_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.about_open || self.palette_open {
+            return;
+        }
+        let (new, open) = ctx.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::N),
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::O),
+            )
+        });
+        if new {
+            self.execute_command(CommandId::NewProject);
+        } else if open {
+            self.execute_command(CommandId::OpenProject);
+        }
+    }
+
+    /// Launcher status: project operation state and the active appearance profile.
+    fn launcher_status(&self, ui: &mut egui::Ui) {
+        if self.project.is_loading() {
+            ui.spinner();
+            ui.label("Opening project…");
+        } else {
+            ui.label("Ready");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let density = match design_system::current_density(ui.ctx()) {
+                design_system::Density::Compact => "Compact",
+                design_system::Density::Comfortable => "Comfortable",
+            };
+            let theme = match ui.ctx().theme() {
+                egui::Theme::Dark => "Dark",
+                egui::Theme::Light => "Light",
+            };
+            ui.weak(format!("{theme} · {density}"));
+        });
+    }
+
     /// Invoke an existing checked command with the shared accessible vector icon.
     fn toolbar_command(
         &mut self,
@@ -5577,14 +5647,20 @@ impl eframe::App for App {
             ui.ctx(),
         );
         if self.project_first && self.project.open_project().is_none() {
-            if ds::button(ui, ButtonKind::Secondary, "Application Settings…", true).clicked() {
-                self.shell_preferences.open_settings();
+            self.launcher_shortcuts(ui.ctx());
+            design_system::native_scope(ui, |ui| {
+                ds::chrome(ui, ChromeKind::Menu, |ui| self.launcher_menu_bar(ui));
+            });
+            egui::Panel::bottom("launcher-status").show(ui, |ui| {
+                design_system::native_scope(ui, |ui| {
+                    ds::chrome(ui, ChromeKind::StatusBar, |ui| self.launcher_status(ui));
+                });
+            });
+            match self.project.welcome(ui) {
+                Some(project_ui::WelcomeAction::Settings) => self.shell_preferences.open_settings(),
+                Some(project_ui::WelcomeAction::About) => self.execute_command(CommandId::About),
+                None => {}
             }
-            if ui.button("About").clicked() {
-                self.about_open = true;
-                self.about_focus_pending = true;
-            }
-            self.project.welcome(ui);
             self.about_dialog(ui.ctx());
             if self.project.is_loading() {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
@@ -6056,6 +6132,11 @@ impl eframe::App for App {
             };
         }
 
+        let empty_work_area_hint = self
+            .project_pages
+            .as_ref()
+            .filter(|_| self.project_first)
+            .and_then(project_pages::ProjectPages::root_empty_hint);
         let next_layout = {
             let mut panels = make_panels!(
                 self.project_pages
@@ -6071,14 +6152,27 @@ impl eframe::App for App {
                 ui.push_id((dock_id, "maximized", panel), |ui| panels.body(ui, &panel));
                 None
             } else {
-                match self.next_dock.show(
+                let work_area = ui.available_rect_before_wrap();
+                let drawn = self.next_dock.show(
                     ui,
                     dock_id,
                     &self.layout,
                     &mut panels,
                     &monitor_update.monitors,
                     monitor_update.waiting,
-                ) {
+                );
+                if let Some(hint) = empty_work_area_hint {
+                    // Painted after the dock so its background cannot cover the hint.
+                    let tokens = design_system::theme_for(ui.visuals());
+                    ui.painter().text(
+                        work_area.center(),
+                        egui::Align2::CENTER_CENTER,
+                        hint,
+                        design_system::TypographyRole::BodyMd.font(),
+                        tokens.on_surface_variant,
+                    );
+                }
+                match drawn {
                     Ok(drawn) => {
                         if let Some(error) = drawn.error {
                             self.layout_message = Some(error);
