@@ -4,6 +4,7 @@
 //! threads. Process isolation is not a security sandbox: only trusted scripts
 //! and locally selected interpreters may be launched. No device API is exposed.
 
+pub mod messages;
 pub mod native_jobs;
 pub mod preparation;
 mod process_control;
@@ -14,6 +15,7 @@ pub mod test_runner;
 use crate::app_service::ErrorKind;
 use crate::project_path::{ProjectPathContext, ProjectPathError};
 use crate::script_ipc::{Binding, Bridge, ScriptAccess};
+pub use messages::{ScriptMessage, ScriptMessageLevel, ScriptMessageStatus};
 use preparation::{PreparationRevision, PreparationStatus, PrepareLaunch};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -879,6 +881,27 @@ impl ScriptEngine {
             .status())
     }
 
+    /// Drains up to `max` queued `canexus.write` messages in write order.
+    /// Never blocks; plain workers without an SDK binding yield none.
+    pub fn read_messages(&self, id: u64, max: usize) -> Result<Vec<ScriptMessage>, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        Ok(worker
+            .bridge
+            .as_ref()
+            .map(|bridge| bridge.read_messages(max))
+            .unwrap_or_default())
+    }
+
+    /// Returns the pending count and the number of dropped messages.
+    pub fn message_status(&self, id: u64) -> Result<ScriptMessageStatus, ScriptError> {
+        let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
+        Ok(worker
+            .bridge
+            .as_ref()
+            .map(Bridge::message_status)
+            .unwrap_or_default())
+    }
+
     /// Returns a structured test snapshot, or None for an ordinary script.
     pub fn test_report(&self, id: u64) -> Result<Option<TestReport>, ScriptError> {
         let worker = self.sessions.get(&id).ok_or(ScriptError::UnknownSession)?;
@@ -1420,6 +1443,103 @@ print("denial success")
         }));
         host.stop_capture(session).unwrap();
         host.disconnect(owner);
+    }
+
+    #[test]
+    #[ignore = "requires Python; executed by script-engine CI"]
+    fn sdk_write_delivers_bounded_ordered_messages() {
+        use crate::SourceId;
+
+        let service = service();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let project = service
+            .lock()
+            .unwrap()
+            .open_project(&[SourceId::new(1)])
+            .unwrap();
+        let fixture = Fixture::new();
+        fixture.write(
+            "write.py",
+            r#"import canexus
+
+canexus.write("first")
+canexus.write(42, "warning")
+canexus.write("bad", level="error")
+for level in ("INFO", "debug", "", None, 3):
+    try:
+        canexus.write("x", level)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid level accepted")
+canexus.write("é" * 5000)
+for index in range(1100):
+    canexus.write(str(index))
+print("write done")
+"#,
+        );
+        let mut engine = ScriptEngine::default();
+        engine
+            .start_sdk(
+                1,
+                &fixture.project(),
+                "write.py",
+                &python(),
+                LaunchApproval::TrustedScript,
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: None,
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_channels: Vec::new(),
+                },
+            )
+            .unwrap();
+        finished(&mut engine, 1);
+        let mut output = Vec::new();
+        while let Some(chunk) = engine.read_output(1, OutputStream::Stderr).unwrap() {
+            output.extend(chunk);
+        }
+        assert_eq!(
+            engine.poll(1).unwrap(),
+            ScriptState::Exited {
+                success: true,
+                code: Some(0)
+            },
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        // 1024 retained of 3 + 1 + 1100 writes; the newest 80 were dropped.
+        let status = engine.message_status(1).unwrap();
+        assert_eq!(status.pending, messages::MAX_QUEUED_MESSAGES);
+        assert_eq!(status.dropped, 3 + 1 + 1100 - 1024);
+        let head = engine.read_messages(1, 4).unwrap();
+        assert_eq!(
+            head.iter()
+                .map(|m| (m.level, m.text.as_str(), m.seq))
+                .collect::<Vec<_>>(),
+            vec![
+                (ScriptMessageLevel::Info, "first", 0),
+                (ScriptMessageLevel::Warning, "42", 1),
+                (ScriptMessageLevel::Error, "bad", 2),
+                (ScriptMessageLevel::Info, head[3].text.as_str(), 3),
+            ]
+        );
+        assert!(head[3].text.len() <= messages::MAX_MESSAGE_BYTES);
+        assert!(head[3].text.starts_with('é'));
+        assert!(head[3].text.ends_with(messages::TRUNCATION_MARKER));
+        let rest = engine.read_messages(1, usize::MAX).unwrap();
+        assert_eq!(rest.len(), messages::MAX_QUEUED_MESSAGES - 4);
+        assert!(rest.windows(2).all(|w| w[0].seq < w[1].seq));
+        assert_eq!(rest[0].text, "0");
+        assert!(engine.read_messages(1, 10).unwrap().is_empty());
+        assert_eq!(engine.message_status(1).unwrap().pending, 0);
+        assert!(matches!(
+            engine.read_messages(9, 1),
+            Err(ScriptError::UnknownSession)
+        ));
     }
 
     #[test]
