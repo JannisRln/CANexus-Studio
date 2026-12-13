@@ -452,6 +452,19 @@ impl ProjectUi {
         scripts.poll(ctx);
     }
 
+    /// Enables or disables mirroring of script output into the Write Console.
+    pub(crate) fn set_script_console_mirror(&self, on: bool) {
+        self.scripts.borrow().console().set_mirror(on);
+    }
+
+    /// Hands queued script output lines to `emit(severity, source, text)`.
+    pub(crate) fn drain_script_console(
+        &self,
+        emit: &mut dyn FnMut(crate::write_console::Severity, String, String),
+    ) {
+        self.scripts.borrow().console().drain(emit);
+    }
+
     /// Renders a view of the shared manager; closing it never stops scripts.
     pub(crate) fn show_scripts(&self, ui: &mut egui::Ui) {
         let edit_allowed = !self.workspace_busy();

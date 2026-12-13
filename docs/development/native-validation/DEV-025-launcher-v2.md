@@ -70,3 +70,13 @@ Not verified: overlay with real loss/search text on screen, the click-to-Bus-Sta
 The separate detail row below the page strip ("page | N widgets  Manage page  Move widgets  Manage widget") is folded into the page strip row: tabs and "+" on the left, the page summary and actions right-aligned. When the tabs would get less than 240 pt, the actions collapse into one "Page" menu (`form_menu`), so tabs keep priority. Accessible names ("<Page> | N widgets", "No project pages yet", "+") are unchanged ([wide](DEV-025-launcher-v2/page-row-wide.png), [narrow 760 pt with overflow menu open](DEV-025-launcher-v2/page-row-narrow.png); screenshots taken before the status bar change). No new unit test; the existing width-variation render test passes. Not verified: narrow detached-window strip, keyboard/Windows accessibility scripts.
 
 Combined local evidence for this round (Trace overlay, minimal status bar, page strip row): workspace Clippy `-D warnings` and fmt passed; `cargo test -p canexus-studio --all-targets` 950 passed (7 ignored); release X11 AT-SPI `--project-start`, `--setup-workflow`, `--floating-panels`, `--trace-live`, `--trace-filters` passed on the combined build (`--trace-preferences` passed on the build before the page strip change). One of four `--trace-live` runs before the page strip change failed in the keyboard header-sort step (Tab skipped "Sequence ↑"); three reruns passed; not root-caused, recorded as a possible flake to watch in CI.
+
+## Write Console
+
+Owner-directed widget `builtin.write_console` (DEV-DEC-030). Verified on the Linux developer host only; this is not native Windows, accessibility or DPI qualification.
+
+- Model (`write_console.rs`): bounded ring buffer, eviction count, per-severity counts, severity/text filter, clear, copy text; unit tests pass.
+- Renderer: headless `Context::run_ui` tests assert the empty state "No messages yet.", row rendering with a severity text cue in light and dark themes, and filtered/empty-filter states.
+- Feed: layout messages, application/capture errors, project save feedback and errors, project open/close, measurement start/stop, recording start/stop/failure and acquisition-loss transitions, sampled once per GUI frame; no acquisition-thread access.
+- Script output: lines split across chunks, stderr severity, flood summary and bounded outbox covered by unit tests (no real Python run in these tests).
+- Screenshot under Xvfb (software GL, debug build, dark, default density; two Info rows after opening a project): `DEV-025-launcher-v2/write-console.png`.

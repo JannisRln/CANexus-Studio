@@ -732,6 +732,12 @@ impl RecordingUi {
         }
     }
 
+    /// Current recording lifecycle view (read-only; used by the Write Console).
+    #[must_use]
+    pub fn recording_view(&self) -> RecordingView {
+        self.controller.view()
+    }
+
     /// Status text for recording and offline playback (one wrapped row).
     pub fn status(&self, ui: &mut egui::Ui) {
         let view = self.controller.view();

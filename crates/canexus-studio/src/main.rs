@@ -66,6 +66,7 @@ mod trigger_model;
 mod trigger_panel;
 mod tx_service;
 mod workspace_layout;
+mod write_console;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
@@ -552,6 +553,7 @@ struct Panels<'a> {
     plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
+    write_console: &'a mut write_console::Host,
     service: Option<service_link::ServiceLink>,
 }
 
@@ -734,6 +736,7 @@ impl DockContent<Panel> for Panels<'_> {
                                 self.canopen_capture_active,
                                 self.project,
                                 self.plugins,
+                                self.write_console,
                             );
                         }
                     });
@@ -2722,6 +2725,8 @@ struct App {
     native_monitors: native_monitors::MonitorTracker,
     layout_path: Option<PathBuf>,
     layout_message: Option<String>,
+    /// Chronological status message log (GUI-thread events only).
+    write_console: write_console::Host,
     shell_preferences: shell_preferences::ShellPreferences,
     column_presets: Vec<workspace_layout::ColumnPreset>,
     preset_name: String,
@@ -3225,6 +3230,7 @@ impl App {
             native_monitors: native_monitors::MonitorTracker::default(),
             layout_path,
             layout_message,
+            write_console: write_console::Host::default(),
             shell_preferences: shell_preferences::ShellPreferences::new(shell_path),
             column_presets,
             preset_name: String::new(),
@@ -4906,6 +4912,59 @@ impl App {
         }
     }
 
+    /// Feeds status changes of this frame into the Write Console.
+    fn observe_write_console(&mut self) {
+        let (loss, capture_error) = self
+            .output
+            .lock()
+            .map(|snapshot| {
+                (
+                    snapshot.rejected != 0 || snapshot.receiver_loss != 0,
+                    snapshot.error.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let recording = self.recording.recording_view();
+        let stage = match recording.phase {
+            recording_controller::RecordingPhaseView::Idle => write_console::RecordingStage::Idle,
+            recording_controller::RecordingPhaseView::Starting
+            | recording_controller::RecordingPhaseView::Recording => {
+                write_console::RecordingStage::Active
+            }
+            recording_controller::RecordingPhaseView::Finalizing => {
+                write_console::RecordingStage::Finalizing
+            }
+            recording_controller::RecordingPhaseView::Complete => {
+                write_console::RecordingStage::Complete
+            }
+            recording_controller::RecordingPhaseView::Failed => {
+                write_console::RecordingStage::Failed
+            }
+        };
+        let workspace = self.project.workspace_message().map(|message| {
+            match self.project.workspace_message_kind() {
+                StatusKind::Error => (message, write_console::Severity::Error),
+                StatusKind::Warning => (message, write_console::Severity::Warning),
+                _ => (message, write_console::Severity::Info),
+            }
+        });
+        self.write_console.observe(write_console::Observed {
+            layout_message: self.layout_message.as_deref(),
+            error: self.error.as_deref().or(capture_error.as_deref()),
+            workspace_message: workspace,
+            project_error: self.project.error(),
+            measurement_active: self.capture.is_some(),
+            recording: stage,
+            recording_error: recording.error.as_deref(),
+            project: self
+                .project
+                .open_project()
+                .and_then(|project| project.instance.project_file().file_name())
+                .and_then(|name| name.to_str()),
+            loss,
+        });
+    }
+
     fn start(&mut self) {
         if self.project_first
             && (self.project.open_project().is_none() || self.project.workspace_busy())
@@ -5921,6 +5980,14 @@ impl eframe::App for App {
             self.capture.is_some(),
             ui.ctx(),
         );
+        self.observe_write_console();
+        self.project
+            .set_script_console_mirror(self.write_console.view.mirror_scripts);
+        let console = &mut self.write_console.console;
+        self.project
+            .drain_script_console(&mut |severity, source, text| {
+                console.push(severity, source, text)
+            });
         if self.project_first && self.project.open_project().is_none() {
             self.launcher_shortcuts(ui.ctx());
             design_system::native_scope(ui, |ui| {
@@ -6400,6 +6467,7 @@ impl eframe::App for App {
                     plot_jump: &mut plot_jump,
                     bus_stats: &self.bus_stats,
                     bus_stats_capture_active: capture_running,
+                    write_console: &mut self.write_console,
                     service: service_link.clone(),
                 }
             };

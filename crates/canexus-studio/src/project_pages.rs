@@ -58,6 +58,7 @@ pub(crate) const CATALOG: &[(&str, &str)] = &[
     ("builtin.bus_statistics", "Bus Statistics"),
     ("builtin.access_audit", "Access & Audit"),
     ("builtin.scripts", "Script Manager"),
+    ("builtin.write_console", "Write Console"),
 ];
 
 fn catalog_matches(kind: &str, label: &str, query: &str) -> bool {
@@ -164,6 +165,7 @@ enum View {
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
     Scripts,
+    WriteConsole,
     Native(NativeWidget),
     Unavailable(String),
 }
@@ -197,6 +199,7 @@ impl Binding {
         matches!(self.view, View::MeasurementConfiguration)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_extra(
         &mut self,
         ui: &mut egui::Ui,
@@ -205,8 +208,10 @@ impl Binding {
         active: bool,
         project: &crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
+        console: &mut crate::write_console::Host,
     ) {
         match &mut self.view {
+            View::WriteConsole => console.show(ui),
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen, active, &mut view.timeout_ms)
             }
@@ -374,6 +379,8 @@ fn read_view(
         }
         "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
         "builtin.scripts" => Err("Unsupported Script Manager configuration".into()),
+        "builtin.write_console" if config.is_empty() => Ok(View::WriteConsole),
+        "builtin.write_console" => Err("Write Console does not accept instance settings".into()),
         _ if slot.is_some() && config.is_empty() => Ok(View::Stateless),
         _ if slot.is_some() => Err("This renderer does not support the saved configuration".into()),
         _ if CATALOG.iter().any(|(kind, _)| *kind == instance.kind) => Err(
@@ -415,6 +422,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
         View::Scripts
+        | View::WriteConsole
         | View::Stateless
         | View::Inspector
         | View::MeasurementConfiguration
@@ -476,6 +484,7 @@ fn projected_binding(
         | View::Inspector
         | View::Xcp(_)
         | View::Scripts
+        | View::WriteConsole
         | View::Native(_)
         | View::Trace(_)
         | View::Plot(_)
