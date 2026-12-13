@@ -89,3 +89,23 @@ from the check or the widget tabs. No project, ELF or CAN route is required.
 
 This exercise uses the core VirtualLink entirely in memory. It sends no
 CAN traffic and cannot qualify a hardware connection, mapping or timing.
+
+## Passive signal preview
+
+Use **Signal preview** with an existing capture or replay and a known
+absolute-PID layout. Choose a single observed source and channel, enter the
+master and slave IDs and select the correct ID format. Set CAN FD for FD
+traffic. Only received data frames from the slave endpoint are considered.
+The preview sends no commands and does not start DAQ.
+
+Enter the PID (00 through FB), byte offset from the start of the packet,
+scalar representation and byte order. Offset zero is the PID. Include any
+timestamp bytes in the offset. Verify the field against the actual layout
+because padding cannot be distinguished from data. For example, a Classic
+CAN payload of 07 01 02 with PID 07, offset 1 and U16 shows 513 in
+little-endian order and 258 in big-endian order.
+
+The plot uses up to 256 matching packets on the current raw page. Hover for
+the source sequence and raw value. Gaps represent short packets or non-finite
+values. Packet spacing is ordinal. No sample rate, ECU identity, engineering
+unit or negotiated layout is inferred. Preview settings are temporary per widget.

@@ -4,6 +4,7 @@
 //! physical ECU or invents a DAQ event. Offline ELF work is bounded and runs off the GUI thread.
 
 mod simulation;
+mod trend;
 
 use std::{
     cell::RefCell,
@@ -280,6 +281,7 @@ enum Tab {
     #[default]
     Setup,
     Packets,
+    Trend,
     Simulation,
 }
 
@@ -289,6 +291,7 @@ enum Tab {
 struct Runtime {
     tab: Tab,
     simulation: simulation::Demo,
+    trend: trend::Preview,
     search: String,
     page: Option<Page>,
     job: Option<Job>,
@@ -536,6 +539,7 @@ impl XcpView {
             for (tab, label) in [
                 (Tab::Setup, "DAQ setup"),
                 (Tab::Packets, "Packet monitor"),
+                (Tab::Trend, "Signal preview"),
                 (Tab::Simulation, "Virtual ECU"),
             ] {
                 if components::page_tab(ui, state.tab == tab, label).clicked() {
@@ -563,6 +567,11 @@ impl XcpView {
                     .inner
             }
             Tab::Packets => self.packets(ui, snapshot),
+            Tab::Trend => {
+                egui::ScrollArea::vertical()
+                    .id_salt("xcp-trend")
+                    .show(ui, |ui| state.trend.show(ui, self, snapshot));
+            }
             Tab::Simulation => {
                 egui::ScrollArea::vertical()
                     .id_salt("xcp-demo")
@@ -1383,6 +1392,8 @@ mod tests {
                 render(&mut view, &project, &ctx);
                 view.request_id = "600".into();
                 view.response_id = "601".into();
+                view.runtime.borrow_mut().tab = Tab::Trend;
+                render(&mut view, &project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Simulation;
                 render(&mut view, &project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Packets;

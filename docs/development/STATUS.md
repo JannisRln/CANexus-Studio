@@ -811,3 +811,7 @@ Codex owns project_pages/xcp.rs on fix/DEV-025-xcp-route-feedback from a0d5717. 
 ### DEV-025 / DEV-029 XCP virtual session
 Codex continues fix/DEV-025-xcp-route-feedback from 0899de7 in project_pages/xcp.rs and its virtual session submodule. Existing in-memory VirtualLink only. No physical transport or write path.
 Offline draft guidance and virtual connect, sample, timeout recovery and disconnect added. Linux cargo test --locked -p canexus-studio passed (931 passed, 7 ignored, including 11 XCP tests). Formatting and diff checks passed. Manual desktop review, real worker binding and hardware qualification remain open.
+
+### DEV-025 / DEV-029 XCP passive signal preview
+Codex continues fix/DEV-025-xcp-route-feedback from 29c3031 in project_pages/xcp.rs and its trend submodule. Use the existing CanEndpoint receive contract and page snapshot. No TX, session inference or DAQ configuration.
+Signal preview now plots up to 256 matching RX packets with explicit byte layout. Linux cargo test --locked -p canexus-studio passed (934 passed, 7 ignored), cargo fmt and diff checks passed. Remaining work includes manual desktop and hardware checks and central transport worker integration.
