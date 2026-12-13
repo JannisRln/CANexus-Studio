@@ -521,6 +521,7 @@ struct Panels<'a> {
     widget_chrome_action: &'a mut Option<project_pages::WidgetChromeAction>,
     project: &'a mut project_ui::ProjectUi,
     measurement_configuration_locked: bool,
+    measurement_model: Option<&'a canexus_project::WorkspaceDefinition>,
     measurement_devices: &'a [hardware_source::ChannelRow],
     extra_traces: &'a mut HashMap<Panel, extra_trace::ExtraTrace>,
     comparison_snapshot: &'a Snapshot,
@@ -720,6 +721,9 @@ impl DockContent<Panel> for Panels<'_> {
                     ui.push_id(*panel, |ui| {
                         if binding.is_measurement_configuration() {
                             egui::ScrollArea::vertical().show(ui, |ui| {
+                                if let Some(model) = self.measurement_model {
+                                    project_pages::measurement_widget_list(ui, model);
+                                }
                                 self.project.measurement_configuration(
                                     ui,
                                     self.measurement_devices,
@@ -6009,7 +6013,7 @@ impl eframe::App for App {
             .map(|pages| pages.model().active_page().to_owned());
         let mut widget_chrome_action = None;
         macro_rules! make_panels {
-            ($bindings:expr, $page:expr, $max:expr, $chrome:expr, $inspector:expr, $canopen:expr) => {
+            ($bindings:expr, $model:expr, $page:expr, $max:expr, $chrome:expr, $inspector:expr, $canopen:expr) => {
                 Panels {
                     snapshot: shown,
                     extra_traces: &mut self.extra_traces,
@@ -6019,6 +6023,7 @@ impl eframe::App for App {
                     measurement_configuration_locked: self.capture.is_some()
                         || self.recording.is_active()
                         || self.recording.is_offline_open(),
+                    measurement_model: $model,
                     measurement_devices: self.hardware.discovered_channels(),
                     project_bindings: $bindings,
                     project_page: $page,
@@ -6057,10 +6062,14 @@ impl eframe::App for App {
         }
 
         let next_layout = {
+            let (model, bindings) = self
+                .project_pages
+                .as_mut()
+                .map(project_pages::ProjectPages::render_parts)
+                .unzip();
             let mut panels = make_panels!(
-                self.project_pages
-                    .as_mut()
-                    .map(|pages| pages.bindings.as_mut_slice()),
+                bindings,
+                model,
                 project_page.as_deref(),
                 maximized_panel,
                 &mut widget_chrome_action,
@@ -6172,6 +6181,7 @@ impl eframe::App for App {
                         let maximized = window.maximized.filter(|panel| window.layout.contains(panel));
                         let mut panels = make_panels!(
                             Some(window.bindings.as_mut_slice()),
+                            Some(&model),
                             Some(page.as_str()),
                             maximized,
                             &mut chrome,

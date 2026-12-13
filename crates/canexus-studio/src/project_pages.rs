@@ -37,27 +37,84 @@ use crate::{
     Panel, Trace,
 };
 
-/// Built-in catalog. A known type can still be unavailable in the current renderer.
-pub(crate) const CATALOG: &[(&str, &str)] = &[
-    ("builtin.trace", "Trace"),
-    (
+#[derive(Clone, Copy)]
+struct Builtin {
+    kind: &'static str,
+    label: &'static str,
+    measurement: bool,
+}
+
+impl Builtin {
+    const fn new(kind: &'static str, label: &'static str) -> Self {
+        Self {
+            kind,
+            label,
+            measurement: false,
+        }
+    }
+
+    const fn in_measurement(mut self) -> Self {
+        self.measurement = true;
+        self
+    }
+}
+
+/// Display participation is opt-in and does not establish a data route.
+const CATALOG: &[Builtin] = &[
+    Builtin::new("builtin.trace", "Trace").in_measurement(),
+    Builtin::new(
         "builtin.measurement_configuration",
         "Measurement Configuration",
     ),
-    ("builtin.inspector", "Inspector"),
-    ("builtin.graphics", "Graphics"),
-    ("builtin.numeric", "Numeric Display"),
-    ("builtin.signals", "Signal Explorer"),
-    ("builtin.canopen.monitor", "CANopen Monitor"),
-    ("builtin.canopen", "CANopen Network Explorer"),
-    ("builtin.xcp.monitor", "XCP Measurement & Monitor"),
-    ("builtin.diagnostics", "Diagnostics"),
-    ("builtin.send", "Transmit"),
-    ("builtin.trigger", "Trigger"),
-    ("builtin.bus_statistics", "Bus Statistics"),
-    ("builtin.access_audit", "Access & Audit"),
-    ("builtin.scripts", "Script Manager"),
+    Builtin::new("builtin.inspector", "Inspector"),
+    Builtin::new("builtin.graphics", "Graphics").in_measurement(),
+    Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
+    Builtin::new("builtin.signals", "Signal Explorer"),
+    Builtin::new("builtin.canopen.monitor", "CANopen Monitor"),
+    Builtin::new("builtin.canopen", "CANopen Network Explorer"),
+    Builtin::new("builtin.xcp.monitor", "XCP Measurement & Monitor"),
+    Builtin::new("builtin.diagnostics", "Diagnostics"),
+    Builtin::new("builtin.send", "Transmit"),
+    Builtin::new("builtin.trigger", "Trigger"),
+    Builtin::new("builtin.bus_statistics", "Bus Statistics").in_measurement(),
+    Builtin::new("builtin.access_audit", "Access & Audit"),
+    Builtin::new("builtin.scripts", "Script Manager"),
 ];
+
+fn builtin(kind: &str) -> Option<&'static Builtin> {
+    CATALOG.iter().find(|entry| entry.kind == kind)
+}
+
+fn measurement_widgets(
+    model: &WorkspaceDefinition,
+) -> impl Iterator<Item = (&WorkspacePage, &WidgetInstance, &'static str)> {
+    model.pages().iter().flat_map(|page| {
+        page.widgets.iter().filter_map(move |widget| {
+            let entry = builtin(&widget.kind)?;
+            entry.measurement.then_some((page, widget, entry.label))
+        })
+    })
+}
+
+pub(crate) fn measurement_widget_list(ui: &mut egui::Ui, model: &WorkspaceDefinition) {
+    egui::CollapsingHeader::new("Measurement widgets")
+        .id_salt("measurement-widgets")
+        .show(ui, |ui| {
+            let mut widgets = measurement_widgets(model).peekable();
+            if widgets.peek().is_none() {
+                ui.label("Add a measurement widget such as Trace to a project page.");
+                return;
+            }
+            ui.label("Project inventory only. Data routing is not configured here.");
+            for (page, widget, label) in widgets {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&widget.title);
+                    ui.label(label);
+                    ui.label(format!("{} · {}", page.name, widget.id));
+                });
+            }
+        });
+}
 
 fn catalog_matches(kind: &str, label: &str, query: &str) -> bool {
     let label = label.to_ascii_lowercase();
@@ -373,7 +430,7 @@ fn read_view(
         "builtin.scripts" => Err("Unsupported Script Manager configuration".into()),
         _ if slot.is_some() && config.is_empty() => Ok(View::Stateless),
         _ if slot.is_some() => Err("This renderer does not support the saved configuration".into()),
-        _ if CATALOG.iter().any(|(kind, _)| *kind == instance.kind) => Err(
+        _ if builtin(&instance.kind).is_some() => Err(
             "No additional full renderer slot is available on this page. Move the widget to another page.".into()
         ),
         _ => Err("Widget provider is not installed or not supported by this desktop build".into()),
@@ -1028,7 +1085,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.xcp.monitor"
         | "builtin.measurement_configuration"
         | "builtin.scripts" => true,
-        _ => count == 0 || !CATALOG.iter().any(|(kind, _)| *kind == widget.kind),
+        _ => count == 0 || builtin(&widget.kind).is_none(),
     }
 }
 
@@ -1258,8 +1315,7 @@ fn page_menu(
     });
     let supported = page.widgets.iter().all(|widget| {
         widget.configuration_version == 1
-            && (widget.kind == NATIVE_WIDGET_KIND
-                || CATALOG.iter().any(|(kind, _)| *kind == widget.kind))
+            && (widget.kind == NATIVE_WIDGET_KIND || builtin(&widget.kind).is_some())
     });
     let widget_count: usize = model.pages().iter().map(|page| page.widgets.len()).sum();
     ui.add_enabled_ui(
@@ -1557,6 +1613,10 @@ impl ProjectPages {
             self.model.active_page(),
         ))
     }
+    pub(crate) fn render_parts(&mut self) -> (&WorkspaceDefinition, &mut [Binding]) {
+        (&self.model, &mut self.bindings)
+    }
+
     pub(crate) fn model(&self) -> &WorkspaceDefinition {
         &self.model
     }
@@ -1834,7 +1894,7 @@ impl ProjectPages {
         if !self.has_root_pages() {
             return Some("Create or select a page in the main window first.");
         }
-        let Some((_, label)) = CATALOG.iter().find(|(candidate, _)| *candidate == kind) else {
+        let Some(Builtin { label, .. }) = builtin(kind) else {
             return Some("Widget is not registered.");
         };
         let page = active_page(&self.model);
@@ -1855,10 +1915,7 @@ impl ProjectPages {
         if let Some(reason) = self.builtin_widget_unavailable(kind) {
             return Err(reason.into());
         }
-        let (_, label) = CATALOG
-            .iter()
-            .find(|(candidate, _)| *candidate == kind)
-            .expect("catalog availability checked");
+        let Builtin { label, .. } = builtin(kind).expect("catalog availability checked");
         let total = self
             .model
             .pages()
@@ -2181,7 +2238,7 @@ fn widgets_menu(
         });
         let total = model.pages().iter().map(|page| page.widgets.len()).sum();
         let mut matches = 0;
-        for &(kind, label) in CATALOG {
+        for &Builtin { kind, label, .. } in CATALOG {
             if !catalog_matches(kind, label, &query) {
                 continue;
             }
@@ -2431,6 +2488,33 @@ impl DetachedPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurement_inventory_is_opt_in_and_preserves_instances_across_pages() {
+        let model = sample_project_workspace().unwrap();
+        let ids: Vec<_> = measurement_widgets(&model)
+            .map(|(page, widget, _)| (page.id.as_str(), widget.id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("analysis", "trace-1"),
+                ("analysis", "trace-2"),
+                ("analysis", "stats-1"),
+                ("measurement", "graphics-1")
+            ]
+        );
+        assert!(!Builtin::new("example", "Example").measurement);
+        assert!(builtin("builtin.numeric").unwrap().measurement);
+        assert!(
+            !builtin("builtin.measurement_configuration")
+                .unwrap()
+                .measurement
+        );
+        assert!(measurement_widgets(&unconfigured_workspace().unwrap())
+            .next()
+            .is_none());
+    }
 
     #[test]
     fn page_tab_reorder_uses_stable_ids_and_preserves_selection() {
