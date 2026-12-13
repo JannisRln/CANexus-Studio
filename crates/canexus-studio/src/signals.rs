@@ -1068,14 +1068,18 @@ impl SignalWorkspace {
                 .map_or("No measurement widget on this page", |(_, title, _)| {
                     title.as_str()
                 });
-            egui::ComboBox::from_id_salt("graphics-target")
-                .selected_text(title)
-                .show_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ds::combo(ui, "graphics-target", "Plot in", title, |ui| {
                     for (panel, title, _) in &graphics.active {
                         ui.selectable_value(&mut graphics.target, Some(*panel), title);
                     }
-                });
-            ui.weak(format!("Signal checkboxes edit the selected measurement widget. Shared decoder budget: {MAX_SELECTED} distinct signals."));
+                })
+                .response
+                .on_hover_text(format!(
+                    "Signal checkboxes edit the selected measurement widget. \
+                     Shared decoder budget: {MAX_SELECTED} distinct signals."
+                ));
+            });
         } else {
             self.show_pending_bindings(ui);
         }
