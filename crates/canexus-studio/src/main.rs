@@ -1282,7 +1282,13 @@ impl Panels<'_> {
         });
     }
 
-    /// A reserved line for warnings and explicit user-action feedback only.
+    /// Transient warnings and explicit user-action feedback.
+    ///
+    /// The feedback floats over the right end of the table header without
+    /// reserving layout space: an idle Trace has no empty band between toolbar
+    /// and table, and appearing or disappearing status never moves controls or
+    /// rows. Loss and overflow indications stay visible on an opaque backdrop.
+    /// The overlay is display-only: clicks reach the header underneath.
     fn trace_status(
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
@@ -1291,16 +1297,50 @@ impl Panels<'_> {
         trace: &mut Trace,
         panel: Panel,
     ) {
-        stable_status_strip(ui, "trace-status", |ui| {
-            ui.set_min_height(ui.spacing().interact_size.y);
-            trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
-            if let Some(text) = &trace.unseen_label {
-                ui.label(text);
-            }
-            Self::page_status(ui, snapshot, trace, index, frozen);
-            trace.tools.status(ui);
-            trace.bookmarks.borrow_mut().status(ui, panel);
-        });
+        let id = ui.scope_id().with(("trace-status-overlay", panel));
+        let anchor = egui::pos2(ui.max_rect().right(), ui.cursor().top());
+        let max_width = ui.available_width();
+        let fill = ui.visuals().panel_fill;
+        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(anchor)
+            // Pointer input passes through to the header below, so sorting and
+            // column resizing keep working while feedback is shown.
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_max_width(max_width);
+                let backdrop = ui.painter().add(egui::Shape::Noop);
+                let inner = egui::ScrollArea::horizontal()
+                    .id_salt("trace-status")
+                    .max_width(max_width)
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
+                            if let Some(text) = &trace.unseen_label {
+                                ui.label(text);
+                            }
+                            Self::page_status(ui, snapshot, trace, index, frozen);
+                            trace.tools.status(ui);
+                            trace.bookmarks.borrow_mut().status(ui, panel);
+                        })
+                    });
+                let rect = inner.inner.response.rect;
+                if rect.width() > 1.0 {
+                    ui.painter().set(
+                        backdrop,
+                        egui::epaint::RectShape::new(
+                            inner.inner.response.rect.expand(2.0),
+                            2.0,
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Outside,
+                        ),
+                    );
+                }
+            });
     }
 
     fn trace_view(
@@ -6956,6 +6996,54 @@ mod tests {
     }
 
     #[test]
+    fn trace_status_overlay_lets_header_clicks_through() {
+        let context = egui::Context::default();
+        let mut trace = Trace {
+            unseen_label: Some("123456789 new since pause".to_owned()),
+            ..Default::default()
+        };
+        let snapshot = Snapshot::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let header = std::cell::Cell::new(egui::Rect::NOTHING);
+        let clicked = std::cell::Cell::new(false);
+        let mut frame = |events: Vec<egui::Event>| {
+            run_ui_frame(
+                &context,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: events.clone(),
+                    ..Default::default()
+                },
+                |ui| {
+                    Panels::trace_status(ui, &snapshot, 0, false, &mut trace, Panel::Trace);
+                    let response =
+                        ui.add_sized([ui.available_width(), 24.0], egui::Button::new("Header"));
+                    header.set(response.rect);
+                    clicked.set(clicked.get() || response.clicked());
+                },
+            );
+        };
+        frame(Vec::new());
+        frame(Vec::new());
+        // Right end of the header, where the status overlay is drawn.
+        let point = egui::pos2(header.get().right() - 10.0, header.get().center().y);
+        frame(vec![egui::Event::PointerMoved(point)]);
+        frame(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        frame(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(clicked.get(), "status overlay swallowed a header click");
+    }
+
+    #[test]
     fn live_status_changes_do_not_move_trace_controls_or_table() {
         for width in [340.0, 900.0] {
             let context = egui::Context::default();
@@ -7001,6 +7089,11 @@ mod tests {
                         let toolbar_end = ui.label("Toolbar anchor").rect;
                         Panels::trace_status(ui, &snapshot, 0, false, &mut trace, Panel::Trace);
                         let table_start = ui.label("Table anchor").rect;
+                        let spacing = ui.spacing().item_spacing.y;
+                        assert!(
+                            (table_start.min.y - toolbar_end.max.y - spacing).abs() < 0.5,
+                            "idle or live status reserved a band at width {width}, step {step}"
+                        );
                         anchors = Some((toolbar_end, table_start));
                     },
                 );
