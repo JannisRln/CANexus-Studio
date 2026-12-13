@@ -59,3 +59,7 @@ During this increment #360 (worker lifecycle; overlaps supervisor/IPC), #363 (na
 | REQ-SCR-020, REQ-TEST-001/004 | Headless CLI uses ScriptService for existing test runner | Existing CLI fixture CI; GUI adoption and matching outcomes open |
 
 Evidence status: authored only, not verified. All other product requirement statuses remain unchanged.
+
+## Continuation: manual measurement scope fencing (2026-12-12)
+
+The grouped activation and desktop adoption work was integrated in #364; the V2 renderer was integrated in #382. The historical branch descriptions above are not current acceptance claims. This follow-up owns only ScriptService and its supervisor tests. Manual live launches (ordinary scripts and function tests) are refused while a registered preparation plan has not activated. Successful manual live launches reserve the exact project, application-service identity and session generation until their slots are reclaimed, even on the primary application service. Offline workers remain independent; a conflicting live scope cannot replace draining workers. No permission grants, ingress barrier, scheduler or portable schema changes are introduced. REQ-SCR-028/030: partial lifecycle regression only; the virtual CPython fixture checks pending preparation, stop, new generation and reclamation. Exact-head Windows/Linux workspace and script workflow required; local Cargo and checkout unavailable. DEV-042 remains In Progress.
