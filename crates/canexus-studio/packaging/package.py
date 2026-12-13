@@ -1,5 +1,7 @@
 """Stage a release binary and its notices, then build the native package."""
 import argparse
+from collections import Counter
+import hashlib
 import json
 import shutil
 import subprocess
@@ -32,11 +34,23 @@ def notices(destination, target):
     )
     metadata = json.loads(raw)
     active = {node["id"] for node in metadata["resolve"]["nodes"]}
+    packages = [package for package in metadata["packages"]
+                if package["id"] in active and package["source"]]
+    counts = Counter((package["name"], package["version"]) for package in packages)
     lines = ["CANexus Studio third-party license notices", ""]
-    for package in sorted(metadata["packages"], key=lambda item: (item["name"], item["version"])):
-        if package["id"] not in active or not package["source"]:
-            continue
+    staged_names = set()
+    for package in sorted(packages, key=lambda item: (item["name"], item["version"], item["source"])):
         name = f"{package['name']}-{package['version']}"
+        # Different Git revisions can publish the same crate name and version.
+        # Keep the existing directory names for unambiguous packages, but never
+        # let one Cargo source identity overwrite another's notices.
+        directory = name
+        if counts[(package["name"], package["version"])] > 1:
+            source_digest = hashlib.sha256(package["source"].encode("utf-8")).hexdigest()
+            directory = f"{name}--source-{source_digest[:16]}"
+        if directory.casefold() in staged_names:
+            raise ValueError(f"colliding license directory: {directory}")
+        staged_names.add(directory.casefold())
         root = Path(package["manifest_path"]).parent
         files = {p for p in root.iterdir() if p.is_file() and
                  p.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE", "ATTRIBUTION"))}
@@ -53,10 +67,14 @@ def notices(destination, target):
         if upstream_dir and package["source"] == "registry+https://github.com/rust-lang/crates.io-index":
             upstream_root = APP / "packaging" / "upstream-notices" / upstream_dir
             files.update(p for p in upstream_root.iterdir() if p.is_file())
-        lines.append(f"{name}: {package['license'] or 'See included license file'}")
+        license_text = package["license"] or ("See included license file" if files else "Undeclared")
+        notice_location = f"licenses/{directory}" if files else "No notice files located; review required"
+        lines.append(f"{name}: {license_text}")
+        lines.append(f"  Source: {package['source']}")
+        lines.append(f"  Notices: {notice_location}")
         for file in sorted(files):
             origin = "package" if file.parent == root else ("fonts" if file.parent.name == "fonts" else "upstream")
-            target_dir = destination / "licenses" / name / origin
+            target_dir = destination / "licenses" / directory / origin
             target_dir.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, target_dir / file.name)
     (destination / "THIRD-PARTY.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
