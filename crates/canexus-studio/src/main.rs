@@ -3436,15 +3436,7 @@ impl App {
             ui.label("Ready");
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let density = match design_system::current_density(ui.ctx()) {
-                design_system::Density::Compact => "Compact",
-                design_system::Density::Comfortable => "Comfortable",
-            };
-            let theme = match ui.ctx().theme() {
-                egui::Theme::Dark => "Dark",
-                egui::Theme::Light => "Light",
-            };
-            ui.weak(format!("{theme} · {density}"));
+            ui.weak(Self::theme_density_label(ui));
         });
     }
 
@@ -3735,7 +3727,50 @@ impl App {
                 ui.label("Waiting for previous capture memory release");
             }
         });
-        acquisition_loss_status(ui, snapshot);
+    }
+
+    /// Theme and density label shared by the launcher and the application status bar.
+    fn theme_density_label(ui: &egui::Ui) -> String {
+        let density = match design_system::current_density(ui.ctx()) {
+            design_system::Density::Compact => "Compact",
+            design_system::Density::Comfortable => "Comfortable",
+        };
+        let theme = match ui.ctx().theme() {
+            egui::Theme::Dark => "Dark",
+            egui::Theme::Light => "Light",
+        };
+        format!("{theme} · {density}")
+    }
+
+    /// Project-first status bar: measurement state and counters at the left,
+    /// theme/density and diagnostics in a fixed-width right group.
+    fn application_status_bar(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        /// Width reserved for the right group so the left strip never overlaps it.
+        const RIGHT_WIDTH: f32 = 200.0;
+        let full = ui.available_rect_before_wrap();
+        let split = (full.right() - RIGHT_WIDTH).max(full.left());
+        let left = egui::Rect::from_min_max(full.min, egui::pos2(split, full.max.y));
+        let right = egui::Rect::from_min_max(egui::pos2(split, full.min.y), full.max);
+        let used = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+                self.measurement_status(ui, snapshot);
+            })
+            .response
+            .rect;
+        let height = used.height().max(ui.spacing().interact_size.y);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_size(
+                    right.min,
+                    egui::vec2(right.width(), height),
+                ))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                ui.weak(Self::theme_density_label(ui));
+                ui.separator();
+                self.shell_diagnostics(ui, snapshot);
+            },
+        );
     }
 
     /// Render the existing runtime snapshot and service state without wrapping the dock area.
@@ -3776,11 +3811,16 @@ impl App {
                 "Accepted {}   RAM rejected {}   Queue lost {}   Trace evicted {}",
                 snapshot.accepted, snapshot.rejected, snapshot.receiver_loss, snapshot.evicted
             );
-            let counter_response = if snapshot.rejected != 0 || snapshot.receiver_loss != 0 {
+            let loss = snapshot.rejected != 0 || snapshot.receiver_loss != 0;
+            let counter_response = if loss {
                 ui.colored_label(ui.visuals().warn_fg_color, counters)
             } else {
                 ui.label(counters)
             };
+            if loss && self.project_first {
+                // Non-color cue for observable acquisition loss (REQ-UX-024).
+                ui.colored_label(ui.visuals().warn_fg_color, "Loss detected");
+            }
             counter_response.on_hover_text(
                 "RAM rejection and queue loss are acquisition losses. Trace eviction is history retention.",
             );
@@ -5971,9 +6011,7 @@ impl eframe::App for App {
             egui::Panel::bottom("application-status").show(ui, |ui| {
                 design_system::native_scope(ui, |ui| {
                     ds::chrome(ui, ChromeKind::StatusBar, |ui| {
-                        self.shell_diagnostics(ui, &snapshot);
-                        ui.separator();
-                        self.measurement_status(ui, &snapshot);
+                        self.application_status_bar(ui, &snapshot);
                     });
                 });
             });
