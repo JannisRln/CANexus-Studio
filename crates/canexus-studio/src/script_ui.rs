@@ -21,6 +21,7 @@ use canexus_project::{
 use canexus_studio::design_system::{
     self,
     components::{self, ButtonKind, ChromeKind, StatusKind},
+    Spacing,
 };
 use eframe::egui;
 use std::{
@@ -1109,12 +1110,12 @@ impl ScriptUi {
         project_edit_allowed: bool,
         draft_references: Option<&[String]>,
     ) {
-        ui.label("Enable selects scripts for explicit execution; project open is passive.");
         components::status(
             ui,
             StatusKind::Warning,
             "Trusted CPython is not an OS sandbox. No application TX, calibration or diagnostic write grants.",
-        );
+        )
+        .on_hover_text("Enable selects scripts for explicit execution; project open is passive.");
         if self.context.is_none() {
             components::empty_state(ui, "Open a project to manage its scripts.");
             return;
@@ -1166,11 +1167,16 @@ impl ScriptUi {
                         .iter()
                         .position(|reference| reference == &row.expression)
                 });
+            let removable = can_edit && selected.is_some();
             if components::button(
                 ui,
-                ButtonKind::Destructive,
+                if removable {
+                    ButtonKind::Destructive
+                } else {
+                    ButtonKind::Quiet
+                },
                 "Remove selected reference",
-                can_edit && selected.is_some(),
+                removable,
             )
             .on_hover_text("Remove from canexus.toml only; the Python file is not deleted")
             .clicked()
@@ -1240,7 +1246,7 @@ impl ScriptUi {
             ui.small("Stop scripts and measurement and finish project saves before changing source references.");
         }
         if self.rows.is_empty() {
-            components::empty_state(ui, "No scripts configured. Add an existing Python file.");
+            show_empty_scripts(ui);
             if !self.notice.is_empty() {
                 ui.label(&self.notice);
             }
@@ -1647,6 +1653,22 @@ impl Drop for ScriptUi {
     }
 }
 
+/// Centered call to action shown when the project references no scripts.
+fn show_empty_scripts(ui: &mut egui::Ui) {
+    ui.add_space(Spacing::GutterLg.points());
+    ui.vertical_centered(|ui| {
+        ui.strong("No scripts configured");
+        components::empty_state(
+            ui,
+            "Add an existing Python file: enter its path relative to canexus.toml in Python source, then choose Add reference.",
+        );
+        components::empty_state(
+            ui,
+            "Referenced files stay where they are and remain externally editable.",
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1837,6 +1859,25 @@ mod tests {
                 assert!(!ticket.stopped());
             }
         }
+    }
+
+    #[test]
+    fn empty_script_state_renders_headless() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Empty\"\n").unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut panel = ScriptUi::default();
+        panel.set_project(Some(&project));
+        assert!(panel.rows.is_empty());
+        let ctx = egui::Context::default();
+        design_system::legacy_host::configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| panel.show(ui, true, None));
+            output.textures_delta.clear();
+        }
+        assert!(panel.worker.is_none());
     }
 
     #[test]

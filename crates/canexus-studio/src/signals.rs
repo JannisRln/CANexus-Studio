@@ -1385,15 +1385,12 @@ impl SignalWorkspace {
         ui: &mut egui::Ui,
         panel: Panel,
     ) -> Option<(u64, RawEventId)> {
-        let payload = design_system::native_scope(ui, |ui| {
-            let (zone, payload) = ds::drop_zone::<DragPayload, _>(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ds::status(
-                    ui,
-                    StatusKind::Neutral,
-                    "Drop selected Explorer signals here",
-                );
+        let (request, payload) = design_system::native_scope(ui, |ui| {
+            let (zone, payload) = ds::drop_area::<DragPayload, _>(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.show_graphics_body(ui, panel)
             });
+            let request = zone.inner;
             if let Some(hovered) = zone.response.dnd_hover_payload::<DragPayload>() {
                 let result = match hovered.as_ref() {
                     DragPayload::Explorer {
@@ -1417,7 +1414,7 @@ impl SignalWorkspace {
                     Err(error) => ds::status(ui, StatusKind::Error, error),
                 };
             }
-            payload
+            (request, payload)
         })
         .inner;
         if let Some(payload) = payload {
@@ -1441,6 +1438,11 @@ impl SignalWorkspace {
                 });
             }
         }
+        request
+    }
+
+    /// Draws notices, unresolved bindings and the plot or numeric view.
+    fn show_graphics_body(&mut self, ui: &mut egui::Ui, panel: Panel) -> Option<(u64, RawEventId)> {
         let graphics = self.project_graphics.as_mut()?;
         let numeric = graphics
             .active

@@ -350,6 +350,15 @@ impl Default for PlotState {
     }
 }
 
+/// Centered call to action shown inside the plot area without bindings.
+fn show_empty_bindings(ui: &mut egui::Ui) {
+    ui.add_space(crate::design_system::Spacing::GutterLg.points());
+    ui.vertical_centered(|ui| {
+        ds::empty_state(ui, "No signal bindings. Add signals in Signal Explorer.");
+        ds::empty_state(ui, "Drop selected Explorer signals here.");
+    });
+}
+
 impl PlotState {
     pub(crate) fn set_selection(&mut self, keys: HashSet<SignalKey>) {
         if self.selection.as_ref() != Some(&keys) {
@@ -857,25 +866,32 @@ impl PlotState {
         let mut removed = Vec::new();
         let mut measure_visible = false;
         ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            let window_id = ui.scope_id().with("plot-window-seconds");
             ds::checkbox(ui, &mut self.follow, "Follow live").on_hover_text(
                 "Keep the right edge at the newest data. Dragging the plot stops following.",
             );
-            if ds::toggle_button(ui, self.lanes == LaneMode::Overlay, "Overlay", true)
-                .on_hover_text("Independent signal scales; no shared physical Y axis")
-                .clicked()
-            {
-                self.lanes = LaneMode::Overlay;
-            }
-            if ds::toggle_button(ui, self.lanes == LaneMode::Lanes, "Lanes", true)
-                .on_hover_text("One independent physical scale per signal and bus")
-                .clicked()
-            {
-                self.lanes = LaneMode::Lanes;
-            }
-            if ds::button(ui, ButtonKind::Secondary, "Fit all", true).clicked() {
+            ui.separator();
+            // Segmented pair: the two lane modes touch each other.
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if ds::toggle_button(ui, self.lanes == LaneMode::Overlay, "Overlay", true)
+                    .on_hover_text("Independent signal scales; no shared physical Y axis")
+                    .clicked()
+                {
+                    self.lanes = LaneMode::Overlay;
+                }
+                if ds::toggle_button(ui, self.lanes == LaneMode::Lanes, "Lanes", true)
+                    .on_hover_text("One independent physical scale per signal and bus")
+                    .clicked()
+                {
+                    self.lanes = LaneMode::Lanes;
+                }
+            });
+            ui.separator();
+            if ds::button(ui, ButtonKind::Quiet, "Fit all", true).clicked() {
                 self.fit();
             }
-            if ds::button(ui, ButtonKind::Secondary, "Fit Y axes", true).clicked() {
+            if ds::button(ui, ButtonKind::Quiet, "Fit Y axes", true).clicked() {
                 self.manual_y.clear();
             }
             if ds::button(ui, ButtonKind::Quiet, "Reset view", true).clicked() {
@@ -896,7 +912,13 @@ impl PlotState {
                 self.pinned_event = None;
                 self.link_status = None;
             }
-            ui.weak("Wheel: zoom · Drag: pan · Click: pin");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The window width is measured below; show the previous frame's value.
+                if let Some(window) = ui.data(|data| data.get_temp::<String>(window_id)) {
+                    ui.monospace(window)
+                        .on_hover_text("Visible time window. Wheel: zoom · Drag: pan · Click: pin");
+                }
+            });
         });
         let width = (ui.available_width() - LEFT_MARGIN).max(1.0);
         if let Some((a, b)) = &mut self.measurement {
@@ -927,10 +949,10 @@ impl PlotState {
             capture(state, self, self.pinned_t.or(self.cursor_t))
         });
         let frame = captured.into_frame(width as usize);
-        ui.monospace(format!(
-            "Window: {} s",
-            format_value(frame.view.1 - frame.view.0)
-        ));
+        let window_text = format!("Window: {} s", format_value(frame.view.1 - frame.view.0));
+        ui.data_mut(|data| {
+            data.insert_temp(ui.scope_id().with("plot-window-seconds"), window_text);
+        });
         if let Some(message) = &self.link_status {
             ui.label(message);
         }
@@ -941,7 +963,7 @@ impl PlotState {
             }
         }
         if frame.legend.is_empty() {
-            ds::empty_state(ui, "No signal bindings. Add signals in Signal Explorer.");
+            show_empty_bindings(ui);
             return removed;
         }
         let legend_height = (ui.available_height() - MIN_PLOT_HEIGHT).clamp(24.0, 160.0);
@@ -1393,6 +1415,25 @@ mod tests {
             raw: StoredRaw::Unsigned(0),
             label: NO_LABEL,
             valid: true,
+        }
+    }
+
+    #[test]
+    fn empty_plot_renders_call_to_action_headless() {
+        let hub = SignalHub::with_capacity(8).unwrap();
+        let mut plot = PlotState::default();
+        let ctx = egui::Context::default();
+        crate::design_system::legacy_host::configure_theme(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            for _ in 0..2 {
+                let mut removed = None;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    removed = Some(plot.show(ui, &hub));
+                });
+                output.textures_delta.clear();
+                assert!(removed.unwrap().is_empty());
+            }
         }
     }
 

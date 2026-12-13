@@ -459,6 +459,20 @@ pub fn drop_zone<P: Any + Send + Sync, R>(
     ui.dnd_drop_zone(frame, contents)
 }
 
+/// Native typed drop target that wraps a whole content area. It stays visually
+/// quiet (hairline outline, no fill) until a drag is in flight, when egui
+/// highlights it; the host must revalidate the payload before any mutation.
+pub fn drop_area<P: Any + Send + Sync, R>(
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::InnerResponse<R>, Option<Arc<P>>) {
+    let t = theme_for(ui.visuals());
+    let frame = egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, t.outline_variant))
+        .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8));
+    ui.dnd_drop_zone(frame, contents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
