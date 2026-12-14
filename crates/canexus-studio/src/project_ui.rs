@@ -529,6 +529,20 @@ impl ProjectUi {
         scripts.poll(ctx);
     }
 
+    /// Script expressions of the open project (for the trigger editor).
+    pub(crate) fn script_expressions(&self) -> Vec<String> {
+        self.scripts.borrow().expressions()
+    }
+
+    /// Starts a project script for a trigger action under the Script
+    /// Manager's own gates.
+    pub(crate) fn start_script_for_trigger(
+        &self,
+        expression: &str,
+    ) -> crate::trigger_host::ScriptOutcome {
+        self.scripts.borrow_mut().start_for_trigger(expression)
+    }
+
     /// Enables or disables mirroring of script output into the Write Console.
     pub(crate) fn set_script_console_mirror(&self, on: bool) {
         self.scripts.borrow().console().set_mirror(on);

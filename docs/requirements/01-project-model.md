@@ -46,7 +46,7 @@ The root filename is decided by DEV-DEC-015; the modular format follows [ADR-014
 | REQ-PROJ-002 | P0 | Proposed | Moving or copying an ECU directory with its existing resources must not require path edits. |
 | REQ-PROJ-003 | P0 | Proposed | An ECU Git checkout/worktree must load resources belonging to that checkout, not another copy. |
 | REQ-PROJ-004 | P0 | Proposed | Only the root manifest is mandatory; optional page files are automatically discovered without a central include list. |
-| REQ-PROJ-005 | P0 | Proposed | CANexus binaries, plugins, caches, logs, trace recordings and personal settings live outside ECU repositories by default. |
+| REQ-PROJ-005 | P0 | Proposed | CANexus binaries, plugins, caches, logs, trace recordings and personal settings live outside ECU repositories by default. Exception (owner change 2026-12-14, DEV-DEC-033): a user-initiated Trace export defaults to the open project's folder; the target is shown and can be changed before writing. |
 | REQ-PROJ-006 | P0 | Proposed | Shared project files are human-readable, independently versioned, deterministic to serialize, and Git-diff-friendly (ADR-014). |
 | REQ-PROJ-007 | P1 | Proposed | Missing files are reported individually with clear path and resolution actions; no fallback to files in other clones. |
 | REQ-PROJ-008 | P1 | Proposed | External file dependencies, when permitted, are explicitly identified as non-portable. |

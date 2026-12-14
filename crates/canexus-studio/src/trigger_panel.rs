@@ -35,14 +35,15 @@ use crate::{
     diagnostics::hex,
     send_engine::RowId,
     trigger_host::{
-        LoggingOutcome, LoggingRequest, TriggerCommand, TriggerRowStatus, TriggerStatus,
-        MAX_BOOKMARKS, MAX_DEFINITIONS, MAX_NOTIFICATIONS, MAX_SNAPSHOTS,
+        LoggingOutcome, LoggingRequest, ScriptOutcome, ScriptRequest, TriggerCommand,
+        TriggerRowStatus, TriggerStatus, MAX_BOOKMARKS, MAX_DEFINITIONS, MAX_NOTIFICATIONS,
+        MAX_SNAPSHOTS,
     },
     trigger_model::{
         buffer_bound, engine_buffer_limit, engine_slot_limit, Combine, DirectionFilter, FrameDraft,
-        LeafDraft, LeafKind, RearmKind, SignalDraft, SignalSource, SignalTestKind, TriggerDraft,
-        TxActionDraft, COMPARE_OPS, MAX_CAPTURE_FRAMES, MAX_GROUP_LEAVES, MAX_TX_ACTIONS,
-        MAX_WINDOW_MS,
+        LeafDraft, LeafKind, RearmKind, ScriptRegistry, SignalDraft, SignalSource, SignalTestKind,
+        TriggerDraft, TxActionDraft, COMPARE_OPS, MAX_CAPTURE_FRAMES, MAX_GROUP_LEAVES,
+        MAX_TX_ACTIONS, MAX_WINDOW_MS,
     },
 };
 
@@ -92,6 +93,14 @@ pub struct TriggerPanel {
     message: Option<String>,
     /// A command was lost; the engine no longer matches the definitions.
     out_of_sync: bool,
+    /// Script references carried by InvokeScript actions.
+    scripts: ScriptRegistry,
+    /// Script expressions of the open project, offered by the editor.
+    project_scripts: Vec<String>,
+    /// Evaluate triggers on replayed frames (opt-in, off by default).
+    replay_enabled: bool,
+    /// The link in use belongs to an offline replay, not a live capture.
+    replay_source: bool,
 }
 
 impl Default for TriggerPanel {
@@ -115,7 +124,39 @@ impl TriggerPanel {
             selected_snapshot: None,
             message: None,
             out_of_sync: false,
+            scripts: ScriptRegistry::default(),
+            project_scripts: Vec::new(),
+            replay_enabled: false,
+            replay_source: false,
         }
+    }
+
+    /// Tells the panel whether the link it gets is an offline replay's.
+    pub fn set_replay_source(&mut self, replay: bool) {
+        self.replay_source = replay;
+    }
+
+    /// Whether triggers are evaluated during an offline replay.
+    #[must_use]
+    pub fn replay_enabled(&self) -> bool {
+        self.replay_enabled
+    }
+
+    /// Sets the project scripts the editor offers for the script action.
+    pub fn set_project_scripts(&mut self, scripts: Vec<String>) {
+        self.project_scripts = scripts;
+    }
+
+    /// The project script expression an InvokeScript action refers to.
+    #[must_use]
+    pub fn script_expression(&self, id: canexus_core::trigger::ScriptId) -> Option<String> {
+        self.scripts.expression(id)
+    }
+
+    /// Reports what the Script Manager did with a forwarded script request,
+    /// so the worker counts it and notifies. Dropped when no session is live.
+    pub fn report_script(&mut self, request: ScriptRequest, outcome: ScriptOutcome) {
+        self.enqueue(TriggerCommand::ScriptOutcome { request, outcome });
     }
 
     /// Number of defined triggers.
@@ -154,7 +195,7 @@ impl TriggerPanel {
         self.defs
             .iter()
             .filter(|def| Some(def.key) != exclude)
-            .filter_map(|def| def.draft.build(def.engine_id).ok())
+            .filter_map(|def| def.draft.build_with(def.engine_id, &self.scripts).ok())
             .fold((0, 0), |(slots, frames), config| {
                 (slots + 1, frames + buffer_bound(&config))
             })
@@ -188,7 +229,7 @@ impl TriggerPanel {
             return Err(format!("At most {MAX_DEFINITIONS} triggers"));
         }
         let engine_id = self.allocate_engine_id();
-        let config = draft.build(engine_id)?;
+        let config = draft.build_with(engine_id, &self.scripts)?;
         self.check_budget(&config, None)?;
         let key = self.next_key;
         self.next_key += 1;
@@ -212,7 +253,7 @@ impl TriggerPanel {
     /// rejected edit keeps the previous version running.
     pub fn update_definition(&mut self, key: u64, draft: TriggerDraft) -> Result<(), String> {
         let new_id = TriggerId(self.next_engine_id);
-        let config = draft.build(new_id)?;
+        let config = draft.build_with(new_id, &self.scripts)?;
         let index = self
             .defs
             .iter()
@@ -295,7 +336,7 @@ impl TriggerPanel {
                 .iter()
                 .filter_map(|def| {
                     def.draft
-                        .build(def.engine_id)
+                        .build_with(def.engine_id, &self.scripts)
                         .ok()
                         .map(|config| TriggerCommand::Add {
                             config,
@@ -422,7 +463,9 @@ impl TriggerPanel {
                     picker_filter: String::new(),
                 });
             }
-            let text = if live {
+            let text = if live && self.replay_source {
+                format!("Replay · {} frame(s) evaluated", self.status.engine.frames)
+            } else if live {
                 format!(
                     "Capture running · {} frame(s) evaluated",
                     self.status.engine.frames
@@ -444,6 +487,14 @@ impl TriggerPanel {
             "Triggers apply per capture session and are not saved. Starting capture again \
              keeps the definitions and resets counters, bookmarks and snapshots.",
         );
+        ui.checkbox(&mut self.replay_enabled, "Evaluate triggers during replay")
+            .on_hover_text(
+                "Off by default. When on, an open offline recording feeds its replayed \
+                 frames to the triggers (live capture takes precedence). Bookmark, Notify \
+                 and Run script run; Start/Stop TX and logging never run in a replay. A \
+                 seek, stop or loop restarts evaluation; time conditions follow the \
+                 recording's timestamps.",
+            );
         let (slots, frames) = self.budget(None);
         ui.label(format!(
             "Engine slots {slots}/{} · capture buffers {frames}/{} frames",
@@ -687,6 +738,7 @@ impl TriggerPanel {
             ui.checkbox(&mut editor.draft.stop_logging, "Stop logging")
                 .on_hover_text("Stops the recorder; ignored if nothing is recording.");
         });
+        script_action_ui(ui, &mut editor.draft.run_script, &self.project_scripts);
         tx_actions_ui(ui, &mut editor.draft.tx_actions, send_rows);
         if editor.draft.rearm == RearmKind::Once
             && (editor.draft.start_logging || editor.draft.tx_actions.iter().any(|a| a.start))
@@ -823,9 +875,10 @@ impl TriggerPanel {
 
     fn unavailable_ui(ui: &mut egui::Ui, status: &TriggerStatus) {
         ui.label(
-            "Not available: Invoke script. Start TX requires measurement TX readiness; \
-             a trigger never enables it. Stop TX is always allowed. Start \
-             logging applies on the next UI frame and does not record earlier frames.",
+            "Start TX requires measurement TX readiness; a trigger never enables it. \
+             Stop TX is always allowed. Start logging and Run script apply on the next UI \
+             frame; logging does not record earlier frames, and a script starts only if it \
+             is enabled and its launch is approved in the Script Manager.",
         );
         let stats = &status.actions;
         let total = stats.tx_started
@@ -836,6 +889,7 @@ impl TriggerPanel {
             + stats.tx_stopped
             + stats.tx_stop_not_running
             + stats.logging_forwarded
+            + stats.scripts_forwarded
             + stats.dropped;
         if total > 0 {
             ui.label(format!(
@@ -858,6 +912,12 @@ impl TriggerPanel {
                 stats.logging_ignored,
                 stats.dropped
             ));
+            if stats.scripts_forwarded > 0 {
+                ui.label(format!(
+                    "Scripts: forwarded {}, started {}, refused {}",
+                    stats.scripts_forwarded, stats.scripts_started, stats.scripts_refused
+                ));
+            }
         }
         if stats.tx_refused_disarmed > 0 {
             ui.colored_label(
@@ -891,6 +951,44 @@ impl TriggerPanel {
 }
 
 /// Editor rows for Start/Stop TX actions on Send rows.
+/// The "Run script" action: a project script chosen from `canexus.toml`.
+fn script_action_ui(ui: &mut egui::Ui, run_script: &mut Option<String>, scripts: &[String]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Script action");
+        let mut enabled = run_script.is_some();
+        if ui
+            .checkbox(&mut enabled, "Run script")
+            .on_hover_text(
+                "Starts a project script on the next UI frame, like the Script Manager's \
+                 Run: the script must be enabled and its launch approved there. Ignored \
+                 while the script is still running.",
+            )
+            .changed()
+        {
+            *run_script = enabled.then(|| scripts.first().cloned().unwrap_or_default());
+        }
+        if let Some(chosen) = run_script {
+            let selected = if chosen.is_empty() {
+                "Choose a script".to_owned()
+            } else {
+                chosen.clone()
+            };
+            egui::ComboBox::from_id_salt("trigger-run-script")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for script in scripts {
+                        ui.selectable_value(chosen, script.clone(), script);
+                    }
+                });
+            if scripts.is_empty() {
+                ui.weak("The project lists no scripts");
+            } else if !chosen.is_empty() && !scripts.contains(chosen) {
+                ui.colored_label(ui.visuals().warn_fg_color, "Not part of the open project");
+            }
+        }
+    });
+}
+
 fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(RowId, String)]) {
     let mut remove = None;
     for (index, action) in actions.iter_mut().enumerate() {
@@ -1550,6 +1648,52 @@ mod tests {
             receiver.try_recv(),
             Ok(TriggerCommand::LoggingOutcome {
                 outcome: LoggingOutcome::NoDirectory,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_script_action_is_sent_with_a_resolvable_reference() {
+        use canexus_core::trigger::TriggerAction;
+        let mut panel = TriggerPanel::new();
+        panel.set_project_scripts(vec!["scripts/check.py".to_owned()]);
+        let (link, receiver) = TriggerLink::detached(1);
+        panel.sync(Some(&link), Some(&link));
+        let mut draft = frame_draft("S", "1");
+        draft.run_script = Some("scripts/check.py".to_owned());
+        panel.add_definition(draft).unwrap();
+        panel.sync(Some(&link), Some(&link));
+        let Ok(TriggerCommand::Add { config, .. }) = receiver.try_recv() else {
+            panic!("the trigger is added");
+        };
+        let id = config
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                TriggerAction::InvokeScript { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("an InvokeScript action");
+        assert_eq!(
+            panel.script_expression(id).as_deref(),
+            Some("scripts/check.py")
+        );
+        // The outcome goes back to the worker.
+        let request = ScriptRequest {
+            origin: crate::trigger_host::ActionOrigin {
+                trigger: config.id,
+                firing: 1,
+                at: std::time::Duration::ZERO,
+            },
+            script: id,
+        };
+        panel.report_script(request, ScriptOutcome::NotFound);
+        panel.sync(Some(&link), Some(&link));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(TriggerCommand::ScriptOutcome {
+                outcome: ScriptOutcome::NotFound,
                 ..
             })
         ));

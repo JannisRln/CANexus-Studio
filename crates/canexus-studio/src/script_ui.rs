@@ -38,6 +38,7 @@ use std::{
 
 use crate::file_picker::{browse_button, project_relative, FileFilter, FilePicker};
 use crate::service_link::LiveService;
+use crate::trigger_host::ScriptOutcome;
 use crate::write_console::{RunLines, Severity};
 
 mod preferences;
@@ -1083,6 +1084,36 @@ impl ScriptUi {
         Ok(())
     }
 
+    /// Script expressions of the open project, in `canexus.toml` order.
+    pub(crate) fn expressions(&self) -> Vec<String> {
+        self.rows.iter().map(|row| row.expression.clone()).collect()
+    }
+
+    /// Starts a project script for a trigger action (DEV-041). Uses exactly
+    /// the gates and run semantics of the manager's own Run: the row must be
+    /// enabled, the launch approved and the interpreter set. A running script
+    /// is not started twice.
+    pub(crate) fn start_for_trigger(&mut self, expression: &str) -> ScriptOutcome {
+        let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.expression == expression)
+        else {
+            return ScriptOutcome::NotFound;
+        };
+        let name = self.rows[index]
+            .relative
+            .clone()
+            .unwrap_or_else(|| expression.to_owned());
+        if self.rows[index].busy() {
+            return ScriptOutcome::AlreadyRunning(name);
+        }
+        match self.start(index, None) {
+            Ok(()) => ScriptOutcome::Started(name),
+            Err(reason) => ScriptOutcome::Refused(name, reason),
+        }
+    }
+
     fn open_editor(&mut self, index: usize) -> Result<(), String> {
         let row = self.rows.get(index).ok_or("Select a script")?;
         let editor = PathBuf::from(self.editor.trim());
@@ -1959,6 +1990,42 @@ mod tests {
         assert!(ui.rows.is_empty());
         assert!(!ui.approved);
         assert!(ui.worker.is_none());
+    }
+
+    #[test]
+    fn trigger_starts_use_the_manager_gates_and_never_launch_unapproved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"test.py\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("test.py"),
+            "raise RuntimeError('must not run')",
+        )
+        .unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        assert_eq!(ui.expressions(), vec!["test.py".to_owned()]);
+        assert_eq!(ui.start_for_trigger("other.py"), ScriptOutcome::NotFound);
+        // Not enabled and not approved: refused, no worker is created.
+        assert!(matches!(
+            ui.start_for_trigger("test.py"),
+            ScriptOutcome::Refused(name, _) if name == "test.py"
+        ));
+        ui.rows[0].enable(true);
+        assert!(matches!(
+            ui.start_for_trigger("test.py"),
+            ScriptOutcome::Refused(..)
+        ));
+        assert!(ui.worker.is_none());
+        // A run still in progress is not started twice.
+        ui.rows[0].run = Some(Ticket::new(false));
+        assert_eq!(
+            ui.start_for_trigger("test.py"),
+            ScriptOutcome::AlreadyRunning("test.py".to_owned())
+        );
+        ui.set_project(None);
+        assert_eq!(ui.start_for_trigger("test.py"), ScriptOutcome::NotFound);
     }
 
     fn wait_for(ticket: &Ticket, predicate: impl Fn(&RunView) -> bool) -> Arc<RunView> {
