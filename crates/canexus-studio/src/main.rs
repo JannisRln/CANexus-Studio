@@ -68,6 +68,9 @@ mod trigger_panel;
 mod tx_service;
 mod workspace_layout;
 mod write_console;
+#[cfg(test)]
+#[path = "project_pages/xcp/tests/fixture.rs"]
+mod xcp_fixture;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},
@@ -737,8 +740,8 @@ impl DockContent<Panel> for Panels<'_> {
                             binding.render_extra(
                                 ui,
                                 self.raw_snapshot,
-                                self.canopen_live,
-                                self.canopen_capture_active,
+                                (self.canopen_live, self.canopen_capture_active),
+                                self.tx.as_ref(),
                                 self.project,
                                 self.plugins,
                                 self.write_console,

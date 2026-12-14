@@ -77,7 +77,7 @@ fn dwarf_unit(address: u32, unit: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (info, abbreviations)
 }
 
-pub(super) fn dwarf_fixture(address: u32) -> Vec<u8> {
+pub(crate) fn dwarf_fixture(address: u32) -> Vec<u8> {
     let (info, abbreviations) = dwarf_unit(address, b"motor.c");
     dwarf_elf(&info, &abbreviations)
 }
@@ -118,4 +118,17 @@ fn append_section(bytes: &mut Vec<u8>, index: usize, name: u64, kind: u64, data:
     put(bytes, at + 16, offset, 4);
     put(bytes, at + 20, data.len() as u64, 4);
     bytes.extend_from_slice(data);
+}
+
+pub(crate) fn identified_fixture(address: u32) -> Vec<u8> {
+    let mut elf = dwarf_fixture(address);
+    // Add an ELF32 PT_NOTE with a two-byte GNU build ID and alignment padding.
+    let header = elf.len();
+    elf[28..32].copy_from_slice(&(header as u32).to_le_bytes());
+    elf[44..46].copy_from_slice(&1u16.to_le_bytes());
+    for word in [4, header as u32 + 32, 0, 0, 20, 20, 0, 4, 4, 2, 3] {
+        elf.extend_from_slice(&word.to_le_bytes());
+    }
+    elf.extend_from_slice(b"GNU\0\xab\xcd\0\0");
+    elf
 }

@@ -1,8 +1,8 @@
-# XCP DAQ workspace — offline draft and packet inspector
+# XCP workspace — DAQ draft, link check and packet inspection
 
 Owner branch: `feat/xcp-daq-workspace-ui`. DEV-025/029, REQ-XCP-003/007/008,
 REQ-XCP-ELF-006, REQ-WORK-002/009 and ADR-007/010/013. This increment
-extends the existing project-owned XCP widget; no active ECU worker binding.
+extends the project-owned XCP widget. Only the explicitly confirmed physical session uses the capture worker for XCP transmission.
 
 ## Workflow
 
@@ -36,11 +36,36 @@ extends the existing project-owned XCP widget; no active ECU worker binding.
    labels possible CTO/event/service/DTO packets without claiming decoded
    samples, and reports capture loss and bounded current-page coverage.
 
+## Dynamic DAQ from ELF symbols
+
+1. Inspect a project ELF with DWARF and a GNU build ID. In DAQ setup select
+   1–32 static scalar roots in measurement order. Use an exclusive Classic
+   CAN bench, a fresh TX-enabled capture and one channel with hardware echo.
+2. In ECU session choose Dynamic DAQ. Set the event, prescaler and timestamp
+   preference. List 0 is fixed. Enter the vendor GET_ID type that returns
+   the complete build ID as ASCII hex. Enter one readable range using hex
+   ELF start, hex ECU start and hex address extension, with decimal length
+   in bytes. Only confirm the floating-point/boolean ABI if documented.
+3. Validate dynamic DAQ mapping. The worker resolves the selectors against
+   a freshly verified artifact. The map and authorization are runtime-only.
+   Confirm exclusive use and separately approve replacement. **FREE_DAQ
+   removes every dynamic list on this ECU. Previous lists are not restored.**
+4. Studio checks the identity, DAQ capabilities, event, protection and
+   negotiated layout before allocation. Each configuration command waits
+   for its response. The session shows latest values by symbol after list
+   readback and START acknowledgement. See [the single-list contract](xcp-dynamic-daq.md).
+5. Use Stop DAQ and disconnect before closing the widget or changing projects.
+   ELF revision checks run periodically. Revocation cancels further local
+   transmission. It cannot recall requests already claimed by hardware.
+   Loss, cancellation or a failed command can leave a partial configuration
+   or a transmitting ECU. Check device state before starting another capture.
+   There is no automatic retry or rollback.
+
 ## Remaining production gates
 
-Central capture worker / XCP host integration, confirmed ECU identity,
-negotiated DAQ/event discovery, dynamic allocation and WRITE_DAQ, exact
-predefined layout ownership, verified live sample delivery and shared
+Concurrent multi-ECU sessions, automatic event enumeration, multiple
+dynamic lists, exact
+complete predefined layout decoding, scaled multi-signal delivery and shared
 Graphics/Numeric/recording subscriptions are not implemented here.
 Nested member/array selection, optional A2L, shared per-ECU configuration
 and physical ECU qualification remain open. No new requirement status.
@@ -56,3 +81,112 @@ loaded and packet states in both themes with the actual resource worker.
 Windows/Linux workspace and
 native desktop CI required. Manual/native feature-specific accessibility
 and large-ELF response-time qualification remain separate gates.
+
+## Troubleshooting the offline workspace
+
+- Packet monitor works without firmware. Enter distinct hexadecimal master and
+  slave IDs (0–7FF or 0–1FFFFFFF with Extended ID). Capture source is decimal.
+  A blank source includes all sources on the selected channel.
+- If the table is empty, check the current raw page first. Observed routes
+  selects a source and channel together. The monitor checks ID format and then
+  the two identifiers within that selection. These hints describe the page
+  only and cannot establish whether the ECU is online.
+- In DAQ setup, search for a case-sensitive part of a variable name. Press
+  Enter or choose Inspect ELF to start at the first page. Editing the filter
+  keeps previous results visible and pauses pagination. Show all clears the
+  filter and reloads the first page without clearing the DAQ draft.
+
+## Virtual ECU exercise
+
+The offline draft check points to the first missing input or packing problem.
+A complete draft does not establish a physical connection. Open **Virtual ECU**
+from the check or the widget tabs. No project, ELF or CAN route is required.
+
+1. Choose **Connect virtual ECU**. Confirm that the virtual connection is
+   identified in the toolbar and the virtual MAX_CTO and MAX_DTO are 8 B.
+2. Choose **Read sample**. The built-in read-only example returns 1500 rpm
+   through a single XCP SHORT_UPLOAD. It is a fixed fixture, independent of
+   selected project variables and live DAQ.
+3. Expand **Test connection loss** and choose **Simulate lost reply**. The
+   GET_STATUS response is dropped. Verify the stale sample disappears.
+4. Choose **Reset simulation**, reconnect and read again. **Disconnect**
+   clears the sample. Duplicating or reloading a widget starts disconnected.
+
+This exercise uses the core VirtualLink entirely in memory. It sends no
+CAN traffic and cannot qualify a hardware connection, mapping or timing.
+
+## Passive signal preview
+
+Use **Signal preview** with an existing capture or replay and a known
+absolute-PID layout. Choose a single observed source and channel, enter the
+master and slave IDs and select the correct ID format. Set CAN FD for FD
+traffic. Only received data frames from the slave endpoint are considered.
+The preview sends no commands and does not start DAQ.
+
+Enter the PID (00 through FB), byte offset from the start of the packet,
+scalar representation and byte order. Offset zero is the PID. Include any
+timestamp bytes in the offset. Verify the field against the actual layout
+because padding cannot be distinguished from data. For example, a Classic
+CAN payload of 07 01 02 with PID 07, offset 1 and U16 shows 513 in
+little-endian order and 258 in big-endian order.
+
+The plot uses up to 256 matching packets on the current raw page. Hover for
+the source sequence and raw value. Gaps represent short packets or non-finite
+values. Packet spacing is ordinal. No sample rate, ECU identity, engineering
+unit or negotiated layout is inferred. Preview settings are temporary per widget.
+
+## Physical ECU session
+
+**Bench feature awaiting hardware qualification.** Start a fresh measurement on
+one exclusive TX-enabled Classic CAN channel with controller health reports and
+hardware TX echo. Open **ECU session**. Enter the exact capture source, channel,
+master ID, slave ID and 11-bit or 29-bit format. Confirm the selected operation
+only on an authorized bench. One operation owns the capture across XCP widgets.
+Previous local transmissions or competing jobs prevent admission.
+
+| Mode | Behavior |
+| --- | --- |
+| Connection test | CONNECT and automatic DISCONNECT after the optional identity check |
+| Stay connected | CONNECT and remain idle until an explicit disconnect |
+| Predefined DAQ | Check GET_STATUS, processor capabilities, resolution and list mode before starting an existing absolute-PID acquisition list |
+| Dynamic DAQ | Require exact build identity, replace dynamic lists after confirmation and acquire the selected ELF scalars on list 0 |
+
+For predefined DAQ, use the list number, event channel, prescaler and timestamp flag specified by
+the ECU. Copy draft settings transfers those inputs only. An offline symbol
+selection cannot establish the ECU's ODT layout. The worker refuses to start
+a protected, already active, unsupported or mismatched list. It sends no
+memory writes and never allocates or rewrites lists.
+
+### Identity comparison (mandatory for dynamic DAQ)
+
+Inspect a firmware ELF in DAQ setup. Select comparison and supply a vendor
+GET_ID type (128–255) explicitly defined to return the GNU build ID as ASCII
+hex. The selected ID snapshot is limited to 64 binary bytes. The worker
+collects the full reply including deferred UPLOAD chunks. A mismatch or
+inconclusive result blocks acquisition. The immutable submitted bytes remain
+the comparison reference for this operation. This neither authenticates the
+ECU nor binds any memory access to an ELF. A project reload invalidates the
+inspection result. Confirm again in a fresh capture for a different build.
+
+### Measuring and stopping
+
+The live view keeps the latest 256 frames for the first PID acknowledged by
+START. Choose the raw field type, byte order and offset from the ECU layout.
+The initial data offset accounts for PID and negotiated timestamp width.
+Hover for sequence and value. Spacing represents packet order. The separate
+passive preview includes all matching frames from the raw page, potentially
+including older sessions.
+
+Use the normal DAQ stop to request STOP for the same list followed by
+DISCONNECT. Idle sessions use DISCONNECT directly. Wait for confirmation
+before ending capture. Each command requires an active diagnostic operation,
+scheduler admission, adapter confirmation, a matching TX echo, a single
+matching response and fresh receive drain evidence. The initial quiet
+window is 250 ms. Each command and closing drain has a two-second timeout.
+An idle session has no pending command deadline. There are no automatic retries.
+
+**Stop all transmissions** cancels local work immediately. It cannot recall
+frames handed to a driver. On cancellation, ambiguous traffic, overload,
+capture loss, missing echo or timeout the ECU may remain connected or continue
+sending data. Check its state independently before starting another capture.
+No approval, live packet or session state is saved in the project.

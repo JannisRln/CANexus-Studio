@@ -1,0 +1,388 @@
+//! Runtime-only, read-only ELF mapping and guarded DAQ preparation.
+use super::{
+    artifact_index, components, egui, ButtonKind, ElfArtifact, LoadedProject, ProjectUi, Selection,
+    StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
+};
+use crate::send_engine::xcp::{DynamicPlan, Probe};
+use canexus_core::xcp::{
+    calibration::{CalibrationSession, Config, MemoryMap},
+    dwarf,
+    dynamic_daq::Signal,
+    identity::{elf_build_id, BuildIdContract},
+    metadata::{Definitions, SymbolRef},
+    scalar::ElementMap,
+    AddressGranularity, Padding,
+};
+use canexus_project::ElfWatchWorker;
+use std::{
+    sync::{mpsc, Arc},
+    thread,
+    time::Duration,
+};
+
+#[derive(Default, Debug)]
+struct Mapping {
+    start: String,
+    length: String,
+    extension: String,
+    address: String,
+    ieee: bool,
+}
+
+impl Mapping {
+    fn show(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Read-only address map · byte addressing");
+        ui.horizontal_wrapped(|ui| {
+            for (name, value) in [
+                ("ELF start (hex)", &mut self.start),
+                ("Length (bytes, decimal)", &mut self.length),
+                ("ECU start (hex)", &mut self.address),
+                ("Extension (hex)", &mut self.extension),
+            ] {
+                components::text_field(
+                    ui,
+                    name,
+                    egui::TextEdit::singleline(value)
+                        .desired_width(100.0)
+                        .char_limit(64),
+                    false,
+                );
+            }
+        });
+        components::checkbox(
+            ui,
+            &mut self.ieee,
+            "Target uses IEEE-754 floats and 0/1 booleans",
+        );
+    }
+
+    fn parse(&self) -> Result<ElementMap, &'static str> {
+        ElementMap::new(
+            u64::from_str_radix(&self.start, 16)
+                .map_err(|_| "Enter a hexadecimal ELF range start.")?,
+            self.length
+                .parse()
+                .map_err(|_| "Enter the decimal byte length of the readable range.")?,
+            u8::from_str_radix(&self.extension, 16)
+                .map_err(|_| "Enter the address extension in hex (00–FF).")?,
+            u32::from_str_radix(&self.address, 16)
+                .map_err(|_| "Enter a hexadecimal ECU range start.")?,
+            AddressGranularity::Byte,
+        )
+        .map_err(|_| "The mapping is empty or overflows the address space.")
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Key {
+    generation: u64,
+    artifact: String,
+    selected: Vec<Selection>,
+    route: Probe,
+    mapping: ElementMap,
+    ieee: bool,
+}
+
+impl Key {
+    fn prepare(&self, project: &LoadedProject) -> Result<Arc<DynamicPlan>, String> {
+        let expected = self.route.identity.ok_or("Missing build ID")?;
+        let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
+        let elf = ElfArtifact::load(project, index, MAX_ELF_BYTES)
+            .map_err(|e| format!("ELF load: {e:?}"))?;
+        if elf_build_id(elf.bytes()).map_err(|e| format!("ELF build ID: {e:?}"))?
+            != Some(expected.bytes())
+        {
+            return Err("ELF build changed. Inspect it again.".into());
+        }
+        let maps = [MemoryMap {
+            mapping: self.mapping,
+            readable: true,
+            writable: false,
+        }];
+        let session = CalibrationSession::new(
+            elf.bytes(),
+            Definitions::default(),
+            Config {
+                endpoint: self.route.generation,
+                maps: &maps,
+                identity_contract: BuildIdContract::new(expected.kind),
+                max_cto: 8,
+                max_dto: 8,
+                padding: Padding::AllowTrailing,
+                dwarf_limits: dwarf::Limits::default(),
+                ieee754_and_canonical_bool: self.ieee,
+            },
+        )
+        .map_err(|e| format!("ELF session: {e:?}"))?;
+        let symbols: Vec<_> = self
+            .selected
+            .iter()
+            .map(|s| SymbolRef::Direct { selector: s.key() })
+            .collect();
+        let signals: Vec<_> = symbols
+            .iter()
+            .enumerate()
+            .map(|(i, symbol)| Signal {
+                id: i as u64 + 1,
+                symbol,
+            })
+            .collect();
+        let prepared = session
+            .prepare_daq(&signals)
+            .map_err(|e| format!("DAQ mapping: {e:?}"))?;
+        let names = self
+            .selected
+            .iter()
+            .map(|s| format!("{} · {}", s.label(), s.unit))
+            .collect();
+        elf.verify_contents()
+            .map_err(|e| format!("ELF verification: {e:?}"))?;
+        Ok(DynamicPlan::new(self.route, prepared, elf.monitor(), names))
+    }
+}
+
+type ResultPlan = Result<Arc<DynamicPlan>, String>;
+
+#[derive(Default)]
+pub(super) struct Setup {
+    mapping: Mapping,
+    key: Option<Key>,
+    pending: Option<mpsc::Receiver<ResultPlan>>,
+    plan: Option<Arc<DynamicPlan>>,
+    watch: Option<ElfWatchWorker>,
+    message: Option<String>,
+}
+
+impl std::fmt::Debug for Setup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicSetup")
+            .field("prepared", &self.plan.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Setup {
+    pub(super) fn clear(&mut self) {
+        self.watch = None;
+        self.pending = None;
+        self.plan = None;
+        self.key = None;
+        self.message = None;
+    }
+
+    pub(super) fn refresh(&mut self, project: &ProjectUi, view: &XcpView) {
+        if self.key.as_ref().is_some_and(|key| {
+            key.generation != project.elf_generation()
+                || view.artifact.as_ref() != Some(&key.artifact)
+                || view.current_artifact(project).is_none()
+        }) || self.plan.as_ref().is_some_and(|p| !p.current())
+        {
+            self.clear();
+        }
+    }
+
+    fn start(&mut self, project: LoadedProject, ctx: egui::Context) -> Result<(), String> {
+        let key = self.key.clone().ok_or("Missing DAQ settings")?;
+        let permit = WorkerPermit::acquire()?;
+        let (send, receive) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("xcp-elf-daq".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = send.send(key.prepare(&project));
+                ctx.request_repaint();
+            })
+            .map_err(|e| format!("ELF worker: {e}"))?;
+        self.pending = Some(receive);
+        Ok(())
+    }
+
+    fn poll(&mut self, project: &ProjectUi) -> Result<(), String> {
+        let Some(receiver) = &self.pending else {
+            return Ok(());
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(_) => Err("ELF preparation stopped unexpectedly".into()),
+        };
+        self.pending = None;
+        let plan = result?;
+        project.track_xcp_elf(plan.monitor.clone());
+        if !plan.current() {
+            return Err(
+                "Cannot monitor this ELF. Reload the project or close unused plans.".into(),
+            );
+        }
+        // The capture worker polls the revocation token every pass.
+        let (wake, _) = mpsc::sync_channel(1);
+        self.watch = Some(
+            ElfWatchWorker::start(
+                vec![plan.monitor.clone()],
+                Duration::from_millis(100),
+                wake,
+                || (),
+            )
+            .map_err(|e| format!("ELF monitor: {e:?}"))?,
+        );
+        self.plan = Some(plan);
+        Ok(())
+    }
+
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, view: &XcpView) {
+        self.mapping.show(ui);
+        ui.label(format!("{} selected signals · list 0", view.selected.len()));
+        ui.collapsing("Review selected symbols", |ui| {
+            for s in &view.selected {
+                ui.monospace(format!("{} · {}", s.label(), s.unit));
+            }
+        });
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "FREE_DAQ clears every dynamic list on this ECU. Previous lists will not be restored.",
+        );
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &XcpView,
+        project: &ProjectUi,
+        route: Probe,
+    ) -> Option<Arc<DynamicPlan>> {
+        if view.selected.is_empty() || view.current_artifact(project).is_none() {
+            self.clear();
+            ui.label("Inspect the firmware and add static scalar measurements in DAQ setup.");
+            return None;
+        }
+        let mapping = match self.mapping.parse() {
+            Ok(map) => map,
+            Err(reason) => {
+                self.clear();
+                ui.label(reason);
+                return None;
+            }
+        };
+        let key = Key {
+            generation: project.elf_generation(),
+            artifact: view.artifact.clone()?,
+            selected: view.selected.clone(),
+            route,
+            mapping,
+            ieee: self.mapping.ieee,
+        };
+        if self.key.as_ref() != Some(&key) {
+            self.clear();
+            self.key = Some(key);
+        }
+        if let Err(message) = self.poll(project) {
+            self.message = Some(message);
+        }
+        if self.pending.is_some() {
+            ui.spinner();
+            ui.label("Verifying ELF and resolving selected signals…");
+        } else if let Some(plan) = self.plan.as_ref().filter(|plan| plan.current()) {
+            components::status(
+                ui,
+                StatusKind::Success,
+                "ELF and read-only mapping validated. ECU checks pending.",
+            );
+            return Some(Arc::clone(plan));
+        } else if components::button(
+            ui,
+            ButtonKind::Secondary,
+            "Validate dynamic DAQ mapping",
+            true,
+        )
+        .clicked()
+        {
+            self.message = self
+                .start(project.open_project()?.clone(), ui.ctx().clone())
+                .err();
+            ui.ctx().request_repaint();
+        }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mapping_requires_explicit_extension_positive_length_and_bounded_target() {
+        let mut map = Mapping {
+            start: "1000".into(),
+            address: "FFFFFFFC".into(),
+            length: "4".into(),
+            ..Default::default()
+        };
+        assert!(map.parse().is_err());
+        map.extension = "00".into();
+        assert!(map.parse().is_ok());
+        map.length = "5".into();
+        assert!(map.parse().is_err());
+        map.length = "0".into();
+        assert!(map.parse().is_err());
+    }
+    #[test]
+    fn preparation_checks_build_and_mapping_and_revokes_on_owner_drop() {
+        use crate::send_engine::xcp::{Expected, Mode};
+        use canexus_core::{can::CanId, event::ChannelId, xcp::daq::ListSpec};
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(&manifest, "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("firmware.elf"),
+            crate::xcp_fixture::identified_fixture(0x2000),
+        )
+        .unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let route = Probe {
+            generation: 1,
+            source: crate::capture::SOURCE,
+            channel: ChannelId::new(0),
+            master: CanId::standard(0x600).unwrap(),
+            slave: CanId::standard(0x601).unwrap(),
+            mode: Mode::Daq(ListSpec {
+                list: 0,
+                event: 3,
+                timestamp: false,
+                prescaler: 1,
+            }),
+            identity: Expected::new(128, &[0xab, 0xcd]),
+            exclusive_confirmed: false,
+            allocation_confirmed: false,
+        };
+        let mut key = Key {
+            generation: 1,
+            artifact: "firmware.elf".into(),
+            route,
+            selected: vec![Selection {
+                root: "speed".into(),
+                unit: "motor.c".into(),
+                scope: Vec::new(),
+            }],
+            mapping: ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap(),
+            ieee: false,
+        };
+        let plan = key.prepare(&project).unwrap();
+        assert!(plan.current());
+        let mut setup = Setup::default();
+        let (send, receive) = mpsc::sync_channel(1);
+        send.send(Ok(plan.clone())).unwrap();
+        setup.pending = Some(receive);
+        let ui = ProjectUi::with_store_path(None);
+        setup.poll(&ui).unwrap();
+        assert!(plan.current());
+        drop(setup);
+        assert!(!plan.current());
+        key.mapping = ElementMap::new(0x3000, 64, 2, 0x100, AddressGranularity::Byte).unwrap();
+        assert!(key.prepare(&project).is_err());
+        key.route.identity = Expected::new(128, &[0]);
+        assert!(key.prepare(&project).unwrap_err().contains("build changed"));
+    }
+}
