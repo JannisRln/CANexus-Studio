@@ -97,6 +97,7 @@ fn show_contents(
                     });
                     health(ui, stats, capture);
                     ui.separator();
+                    crate::project_ui::section_label(ui, "Channels");
 
                     if stats.channels.is_empty() {
                         components::empty_state(
@@ -147,7 +148,7 @@ fn statistics_details(ui: &mut egui::Ui) -> bool {
 }
 
 fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
-    ui.strong("Capture");
+    crate::project_ui::section_label(ui, "Capture");
     ui.label(format!("Accepted events: {}", capture.accepted));
     if let Some(pressure) = capture.pressure {
         ui.label(format!(
@@ -155,10 +156,10 @@ fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
             pressure.queue_peak_batches, pressure.queue_capacity_batches
         ));
         ui.label(format!(
-            "Shared batch backing peak {:.1} KiB (soft target {:.1} KiB, hard ceiling {:.1} KiB)",
-            pressure.shared_batch_peak_bytes as f64 / 1024.0,
-            pressure.shared_batch_target_bytes as f64 / 1024.0,
-            pressure.shared_batch_limit_bytes as f64 / 1024.0,
+            "Shared batch backing peak {} (soft target {}, hard ceiling {})",
+            byte_size(pressure.shared_batch_peak_bytes),
+            byte_size(pressure.shared_batch_target_bytes),
+            byte_size(pressure.shared_batch_limit_bytes),
         ));
     }
     let loss = format!(
@@ -188,6 +189,21 @@ fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
     if let Some(error) = &capture.error {
         components::status(ui, StatusKind::Error, error);
     }
+}
+
+/// Binary byte size with one decimal in the largest fitting unit (B to GiB).
+fn byte_size(bytes: usize) -> String {
+    const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 fn channel_name(row: &ChannelStats) -> String {
@@ -371,6 +387,16 @@ mod tests {
             StatusKind::Warning
         );
         assert_eq!(controller_status(Some(BusState::BusOff)), StatusKind::Error);
+    }
+
+    #[test]
+    fn byte_sizes_use_the_largest_fitting_binary_unit() {
+        assert_eq!(byte_size(0), "0 B");
+        assert_eq!(byte_size(1023), "1023 B");
+        assert_eq!(byte_size(1024), "1.0 KiB");
+        assert_eq!(byte_size(74_854), "73.1 KiB");
+        assert_eq!(byte_size(7_058_288_435), "6.6 GiB");
+        assert_eq!(byte_size(usize::MAX), "17179869184.0 GiB");
     }
 
     #[test]

@@ -123,10 +123,37 @@ def fixed_rows(nodes):
     ]
 
 
+def entry_focused(nodes, label):
+    for role, name, node in nodes:
+        if (role, name) != ("entry", label):
+            continue
+        try:
+            return node.get_state_set().contains(Atspi.StateType.FOCUSED)
+        except (AttributeError, GLib.Error):
+            return False
+    return False
+
+
 def enter(label, value):
-    assert find(label, "entry").grab_focus(), f"cannot focus {label}"
-    subprocess.run(["xdotool", "key", "Ctrl+a", "BackSpace"], check=True, timeout=5)
-    subprocess.run(["xdotool", "type", value], check=True, timeout=5)
+    """Replace an entry's text and confirm it, instead of assuming focus moved.
+
+    AT-SPI focus takes effect in the next egui frame. Keys sent before that
+    went to the previously focused field, leaving the target with only the
+    tail of the typed value (seen as an intermittent folder picker failure).
+    """
+    for attempt in range(3):
+        assert find(label, "entry").grab_focus(), f"cannot focus {label}"
+        poll(lambda nodes: True if entry_focused(nodes, label) else None,
+             f"entry {label!r} did not take focus")
+        subprocess.run(["xdotool", "key", "Ctrl+a", "BackSpace"], check=True, timeout=5)
+        subprocess.run(["xdotool", "type", value], check=True, timeout=5)
+        try:
+            poll(lambda nodes: True if trace_entry_value(nodes, label) == value else None,
+                 f"entry {label!r} does not contain {value!r}", timeout=3)
+            return
+        except AssertionError:
+            if attempt == 2:
+                raise
 
 
 def ids(expected):
@@ -654,7 +681,7 @@ def wait_for_trace_orders(expected_primary, expected_comparison, label, timeout=
     last_error = None
     while time.monotonic() < deadline:
         try:
-            nodes = [(node.get_role_name(), node.get_name() or "", node)
+            nodes = [(normalized_role(node), node.get_name() or "", node)
                      for node in walk(Atspi.get_desktop(0))]
             last_observed = {
                 "primary": trace_order_from_nodes(nodes, "primary")[:6],
@@ -678,18 +705,33 @@ def wait_for_trace_orders(expected_primary, expected_comparison, label, timeout=
     raise AssertionError(details)
 
 
-def trace_spins(panel):
+def trace_spins(panel, attempts=5):
+    """Width spin buttons of one pane in reading order.
+
+    egui rebuilds the accessibility tree while it is walked, so a stale node
+    restarts the query instead of failing the run.
+    """
+    for _ in range(attempts - 1):
+        try:
+            return _trace_spins_once(panel)
+        except GLib.Error:
+            time.sleep(0.1)
+    return _trace_spins_once(panel)
+
+
+def _trace_spins_once(panel):
     result = []
-    for role, _, node in [(n.get_role_name(), n.get_name() or "", n) for n in walk(Atspi.get_desktop(0))]:
-        if role != "spin button":
+    for node in walk(Atspi.get_desktop(0)):
+        if normalized_role(node) != "spin button":
             continue
         try:
             rect = node.get_extents(Atspi.CoordType.SCREEN)
             if trace_panel_contains_y(panel, rect.y):
-                result.append((rect.x, node.get_current_value(), node))
+                result.append((rect.x, node.get_current_value(), node, rect.y))
         except (AttributeError, GLib.Error):
             continue
-    return sorted(result, key=lambda row: row[0])
+    # Reading order: the width editors wrap over several rows in a narrow side editor.
+    return [row[:3] for row in sorted(result, key=lambda row: (row[3] // 8, row[0]))]
 
 
 def trace_panel_contains_y(panel, y):
@@ -1852,6 +1894,23 @@ def trace_drag(source, target):
     time.sleep(.5)
 
 
+def reveal_trace_width_editors():
+    """Scroll each side editor so its column width editors are on screen.
+
+    They are at the end of the editor, below its visible area when two Trace
+    panes share the window, and off-screen spin buttons report coordinates
+    that fall into the other pane.
+    """
+    for toggle in ("Columns", "Comparison Columns"):
+        # The pane's Columns toolbar toggle is always visible; the side editor
+        # starts just below it at the left edge of the pane.
+        rect = find(toggle, "toggle button").get_extents(Atspi.CoordType.SCREEN)
+        subprocess.run(["xdotool", "mousemove", "--sync", "60", str(rect.y + rect.height + 120),
+                        "click", "--repeat", "12", "--delay", "40", "5"],
+                       check=True, timeout=10)
+        time.sleep(.3)
+
+
 def verify_trace_columns(app):
     find("Trace", "page tab")
     find("Comparison Trace", "page tab")
@@ -1862,6 +1921,8 @@ def verify_trace_columns(app):
 
     default = ["Sequence", "Time (s)", "Channel", "CAN ID", "Format", "Data"]
     wait_for_trace_orders(default, default, "initial Trace headers should match defaults")
+
+    reveal_trace_width_editors()
 
     def set_width(panel, index, value):
         spins = trace_spins(panel)
@@ -1880,7 +1941,7 @@ def verify_trace_columns(app):
     assert set_width("comparison", 5, 180) == 180
     assert set_width("comparison", 0, 130) == 130
 
-    primary = trace_headers([(n.get_role_name(), n.get_name() or "", n)
+    primary = trace_headers([(normalized_role(n), n.get_name() or "", n)
                              for n in walk(Atspi.get_desktop(0))], "primary")
     time_header = next(row for row in primary if row[4] == "Time (s)")
     channel_header = next(row for row in primary if row[4] == "Channel")
@@ -1890,7 +1951,7 @@ def verify_trace_columns(app):
     wait_for_trace_orders(expected_primary, expected_comparison,
                           "Trace orders after primary column reorder")
 
-    comparison = trace_headers([(n.get_role_name(), n.get_name() or "", n)
+    comparison = trace_headers([(normalized_role(n), n.get_name() or "", n)
                                 for n in walk(Atspi.get_desktop(0))], "comparison")
     trace_drag(next(row for row in comparison if row[4] == "CAN ID"),
                next(row for row in comparison if row[4] == "Time (s)"))
@@ -1921,6 +1982,7 @@ def verify_trace_columns(app):
     click("Reset columns", "button")
     wait_for_trace_orders(default, expected_comparison,
                           "Trace orders after resetting primary columns")
+    reveal_trace_width_editors()
     assert trace_spins("primary")[0][1] == 112
     assert trace_spins("comparison")[0][1] == 130
     assert trace_spins("comparison")[5][1] == 180
@@ -1938,6 +2000,7 @@ def verify_trace_columns_restart():
     expected_comparison = ["Sequence", "CAN ID", "Channel", "Time (s)", "Format", "Data"]
     wait_for_trace_orders(default, expected_comparison,
                           "saved Trace orders after process restart")
+    reveal_trace_width_editors()
     assert trace_spins("primary")[0][1] == 112
     assert trace_spins("comparison")[0][1] == 130
     assert trace_spins("comparison")[5][1] == 180

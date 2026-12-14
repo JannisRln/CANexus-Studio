@@ -1431,7 +1431,16 @@ impl Panels<'_> {
             if trace.filters_open {
                 trace_filter_action_bar(ui, trace.controls.get_mut(mode), mode);
             }
-            Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
+            // Inline editors scroll within a bounded share of the pane, so the
+            // table header and some rows stay visible however much is open.
+            let editor_limit = inline_editor_limit(ui.available_height());
+            egui::ScrollArea::vertical()
+                .id_salt("trace-inline-tools")
+                .max_height(editor_limit)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
+                });
             Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc);
         }
     }
@@ -1766,6 +1775,8 @@ impl Panels<'_> {
         dbc: &[dbc_library::DbcSlot],
     ) {
         ui.add_space(2.0);
+        // Measured outside the scroll area, whose content may grow without bound.
+        let viewport = ui.available_width();
         egui::ScrollArea::horizontal().show(ui, |ui| {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
@@ -1776,7 +1787,9 @@ impl Panels<'_> {
             ui.horizontal(|ui| {
                 // Aligns the headers with the disclosure cell of each row.
                 ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
-                for (column, label, width) in visible_columns(mode, &trace.columns) {
+                let mut header_columns = visible_columns(mode, &trace.columns);
+                stretch_last_column(&mut header_columns, viewport);
+                for (column, label, width) in header_columns {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
@@ -1930,7 +1943,8 @@ impl Panels<'_> {
                 }
             };
             trace.tools.selection.sync_mode(mode);
-            let row_columns = visible_columns(mode, &trace.columns);
+            let mut row_columns = visible_columns(mode, &trace.columns);
+            stretch_last_column(&mut row_columns, viewport);
             let search_scroll = trace.tools.frame(
                 ui,
                 &trace_tools::FrameInput {
@@ -2537,6 +2551,29 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             .cycle_ticks
             .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string()),
     }
+}
+
+/// Widens the last visible column so the table fills the pane.
+///
+/// Presentation only: the stored width is unchanged and wins whenever the
+/// columns are wider than the pane (then the table scrolls horizontally).
+fn stretch_last_column(columns: &mut [(Column, &'static str, f32)], viewport: f32) {
+    let used =
+        trace_signals::DISCLOSURE_WIDTH + columns.iter().map(|&(_, _, width)| width).sum::<f32>();
+    if let Some(last) = columns.last_mut() {
+        if viewport.is_finite() {
+            last.2 += (viewport - used).max(0.0);
+        }
+    }
+}
+
+/// Height available to inline Trace editors (filters, columns) above the table.
+///
+/// Half of the pane, but never so much that fewer than [`MIN_TABLE_HEIGHT`]
+/// points remain for the header and rows.
+fn inline_editor_limit(available: f32) -> f32 {
+    const MIN_TABLE_HEIGHT: f32 = 96.0;
+    (available * 0.5).min(available - MIN_TABLE_HEIGHT).max(0.0)
 }
 
 /// A clickable, truncated cell whose text starts at the left edge.
@@ -7233,6 +7270,36 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn last_trace_column_fills_the_pane_without_shrinking() {
+        let base = trace_signals::DISCLOSURE_WIDTH;
+        let mut columns = vec![
+            (Column::Sequence, "Sequence", 100.0),
+            (Column::Data, "Data", 82.0),
+        ];
+        stretch_last_column(&mut columns, base + 400.0);
+        assert_eq!(columns[0].2, 100.0);
+        assert_eq!(columns[1].2, 300.0);
+        let mut wide = vec![
+            (Column::Sequence, "Sequence", 100.0),
+            (Column::Data, "Data", 500.0),
+        ];
+        stretch_last_column(&mut wide, base + 300.0);
+        assert_eq!(wide[1].2, 500.0);
+        let mut empty: Vec<(Column, &'static str, f32)> = Vec::new();
+        stretch_last_column(&mut empty, 800.0);
+        stretch_last_column(&mut wide, f32::INFINITY);
+        assert_eq!(wide[1].2, 500.0);
+    }
+
+    #[test]
+    fn inline_trace_editors_leave_room_for_the_table() {
+        assert_eq!(inline_editor_limit(400.0), 200.0);
+        assert_eq!(inline_editor_limit(150.0), 54.0);
+        assert_eq!(inline_editor_limit(60.0), 0.0);
+        assert_eq!(inline_editor_limit(0.0), 0.0);
     }
 
     #[test]
