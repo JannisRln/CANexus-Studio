@@ -2650,12 +2650,21 @@ fn recent_row(
     editable: bool,
 ) -> Option<RecentAction> {
     let mut action = None;
+    // The whole card opens the project. It is registered before its children
+    // (with last frame's rectangle), so Pin and Remove keep priority, and it is
+    // not focusable: keyboard users reach the same action through the name.
+    let card_id = ui.make_persistent_id(("recent-card", &entry.path));
+    let card_rect: Option<egui::Rect> = ui.ctx().data(|data| data.get_temp(card_id));
+    let card = card_rect.map(|rect| ui.interact(rect, card_id, egui::Sense::CLICK));
+    let hovered = card.as_ref().is_some_and(egui::Response::hovered);
     let (fill, stroke) = if entry.unavailable {
         (tokens.error_container.gamma_multiply(0.35), tokens.error)
+    } else if hovered {
+        (tokens.surface_container, tokens.outline)
     } else {
         (tokens.surface_container_low, tokens.outline_variant)
     };
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(fill)
         .stroke(egui::Stroke::new(
             design_system::chrome_metrics().separator,
@@ -2757,6 +2766,16 @@ fn recent_row(
                 });
             });
         });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(card_id, frame.response.rect));
+    if let Some(card) = card {
+        if card.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if card.clicked() && action.is_none() {
+            action = Some(RecentAction::Open(entry.path.clone()));
+        }
+    }
     action
 }
 

@@ -1644,6 +1644,11 @@ def verify_project_start(restart=False):
         poll(lambda nodes: True if not any(n == name for _, n, _ in nodes) else None,
              f"{name!r} unexpectedly visible")
 
+    def absent_tab(name):
+        poll(lambda nodes: True if not any(
+            r == "page tab" and n == name for r, n, _ in nodes) else None,
+             f"{name!r} page tab unexpectedly visible")
+
     find("Open project", "button")
     absent("Start")
     absent("Trace")
@@ -1683,10 +1688,13 @@ def verify_project_start(restart=False):
     enter("Display title (optional)", "Engine")
     click("Create page")
     find("Engine | 0 widgets", "label")
-    absent("Trace")
-    click_at_screen_position("Widgets", "button")
-    click("Trace")
+    # No widget is inserted implicitly; the empty page only offers first actions.
+    absent_tab("Trace")
+    find("Engine is empty", "label")
+    # The empty-page first action uses the same catalog command as Widgets.
+    click_at_screen_position("Trace", "button")
     find("Engine | 1 widget", "label")
+    absent("Engine is empty")
     find("Trace", "page tab")
     click_at_screen_position("Widgets", "button")
     click("Measurement Configuration")

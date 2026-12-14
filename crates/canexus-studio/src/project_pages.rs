@@ -83,6 +83,18 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.write_console", "Write Console"),
 ];
 
+/// Page file name and title used by "Create first page".
+const FIRST_PAGE_ID: &str = "main";
+const FIRST_PAGE_NAME: &str = "Main";
+
+/// Widgets offered directly on an empty page; the first one is the primary action.
+const QUICK_WIDGETS: [&str; 4] = [
+    "builtin.trace",
+    "builtin.graphics",
+    "builtin.signals",
+    "builtin.measurement_configuration",
+];
+
 fn builtin(kind: &str) -> Option<&'static Builtin> {
     CATALOG.iter().find(|entry| entry.kind == kind)
 }
@@ -1791,7 +1803,6 @@ impl ProjectPages {
     }
 
     /// Guidance for an empty main work area, or `None` when widgets are shown.
-    /// Text only: the page strip and Widgets menu remain the single entry points.
     pub(crate) fn root_empty_hint(&self) -> Option<String> {
         if !self.has_pages() {
             return Some("Create a page with + in the page strip to start.".into());
@@ -1803,6 +1814,101 @@ impl ProjectPages {
         page.widgets
             .is_empty()
             .then(|| format!("{} is empty. Add widgets from the Widgets menu.", page.name))
+    }
+
+    /// First page file name not used yet: `main`, then `main-2`, `main-3`, ...
+    fn first_page_id(&self) -> String {
+        let taken = |id: &str| self.model.pages().iter().any(|page| page.id == id);
+        if !taken(FIRST_PAGE_ID) {
+            return FIRST_PAGE_ID.into();
+        }
+        (2..=MAX_WORKSPACE_PAGES + 1)
+            .map(|index| format!("{FIRST_PAGE_ID}-{index}"))
+            .find(|id| !taken(id))
+            .unwrap_or_else(|| FIRST_PAGE_ID.into())
+    }
+
+    /// Command behind "Create first page": a named page the user can rename later.
+    pub(crate) fn first_page_command(&self) -> WorkspaceCommand {
+        WorkspaceCommand::AddPage {
+            id: self.first_page_id(),
+            name: FIRST_PAGE_NAME.into(),
+        }
+    }
+
+    /// Context-specific first actions for an empty main work area (REQ-UX-025).
+    ///
+    /// Shows nothing while the active root page has widgets. Every action reuses
+    /// the page strip and widget catalog commands; there is no second insertion path.
+    pub(crate) fn empty_work_area(&self, ui: &mut egui::Ui, busy: bool) -> Option<PageAction> {
+        let hint = self.root_empty_hint()?;
+        let mut action = None;
+        ui.vertical_centered(|ui| {
+            if !self.has_pages() {
+                ui.heading("No pages yet");
+                ui.label(
+                    "Pages hold Trace, Graphics and other widgets and are saved with the project.",
+                );
+                ui.add_space(8.0);
+                if ds::button(ui, ButtonKind::Primary, "Create first page", !busy)
+                    .on_hover_text("Creates the page \"Main\". Rename it from its tab menu.")
+                    .on_disabled_hover_text("Wait for the project operation to finish.")
+                    .clicked()
+                {
+                    action = Some(PageAction::Workspace(self.first_page_command()));
+                }
+                ui.add_space(4.0);
+                ui.weak("Or use + in the page strip to choose the page name.");
+            } else if !self.has_root_pages() {
+                ui.label(hint);
+                ui.weak("Return them from the page strip's Detached windows menu.");
+            } else {
+                let page = active_page(&self.model);
+                ui.heading(format!("{} is empty", page.name));
+                ui.label("Add a first widget:");
+                ui.add_space(8.0);
+                // Centre the row with the width measured on the previous frame.
+                let width_id = ui.make_persistent_id("empty-page-actions-width");
+                let measured: f32 = ui.ctx().data(|data| data.get_temp(width_id)).unwrap_or(0.0);
+                let row = ui.horizontal_wrapped(|ui| {
+                    ui.add_space(((ui.available_width() - measured) / 2.0).max(0.0));
+                    let start = ui.cursor().left();
+                    for (index, kind) in QUICK_WIDGETS.iter().enumerate() {
+                        let Some(entry) = builtin(kind) else {
+                            continue;
+                        };
+                        let unavailable = self.builtin_widget_unavailable(kind);
+                        let style = if index == 0 {
+                            ButtonKind::Primary
+                        } else {
+                            ButtonKind::Secondary
+                        };
+                        let response =
+                            ds::button(ui, style, entry.label, !busy && unavailable.is_none());
+                        let response = match unavailable {
+                            Some(reason) => response.on_disabled_hover_text(reason),
+                            None => response.on_disabled_hover_text(
+                                "Wait for the project operation to finish.",
+                            ),
+                        };
+                        if response.clicked() {
+                            if let Ok(command) = self.builtin_widget_command(kind) {
+                                action = Some(PageAction::Workspace(command));
+                            }
+                        }
+                    }
+                    ui.cursor().left() - start
+                });
+                let width = row.inner.max(0.0);
+                if (width - measured).abs() > 0.5 {
+                    ui.ctx().data_mut(|data| data.insert_temp(width_id, width));
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(4.0);
+                ui.weak("All widgets, including plugins: Widgets menu.");
+            }
+        });
+        action
     }
 
     pub(crate) fn contains_visible_panel(&self, root: &Layout<Panel>, panel: Panel) -> bool {
@@ -2250,7 +2356,7 @@ impl ProjectPages {
             if !self.has_pages() {
                 ui.add(
                     egui::Label::new(
-                        "Create your first page to add Trace, Graphics or other widgets.",
+                        "· create one with + or Create first page to add Trace, Graphics or other widgets.",
                     )
                     .truncate(),
                 );
@@ -3229,6 +3335,55 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pages.root_empty_hint(), None);
+    }
+
+    fn render_empty_work_area(pages: &ProjectPages) -> Option<PageAction> {
+        let context = egui::Context::default();
+        let mut action = None;
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            action = pages.empty_work_area(ui, false);
+        });
+        output.textures_delta.clear();
+        action
+    }
+
+    #[test]
+    fn first_page_command_uses_a_free_valid_page_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        let WorkspaceCommand::AddPage { id, name } = pages.first_page_command() else {
+            panic!("expected AddPage");
+        };
+        assert_eq!((id.as_str(), name.as_str()), ("main", "Main"));
+        assert!(canexus_project::valid_page_name(&id));
+        pages.apply(pages.first_page_command()).unwrap();
+        let WorkspaceCommand::AddPage { id, .. } = pages.first_page_command() else {
+            panic!("expected AddPage");
+        };
+        assert_eq!(id, "main-2");
+        assert!(canexus_project::valid_page_name(&id));
+        pages.apply(pages.first_page_command()).unwrap();
+        assert_eq!(active_page(pages.model()).id, "main-2");
+    }
+
+    #[test]
+    fn empty_work_area_actions_follow_pages_and_widgets() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(None, directory.path().to_path_buf()).unwrap();
+        // Rendering alone never mutates the project.
+        assert!(render_empty_work_area(&pages).is_none());
+        assert!(!pages.has_pages());
+        pages.apply(pages.first_page_command()).unwrap();
+        assert!(render_empty_work_area(&pages).is_none());
+        // Every quick widget is registered and insertable on an empty page.
+        for kind in QUICK_WIDGETS {
+            assert!(builtin(kind).is_some(), "{kind}");
+            assert_eq!(pages.builtin_widget_unavailable(kind), None, "{kind}");
+        }
+        let command = pages.builtin_widget_command(QUICK_WIDGETS[0]).unwrap();
+        pages.apply(command).unwrap();
+        assert_eq!(pages.root_empty_hint(), None);
+        assert!(render_empty_work_area(&pages).is_none());
     }
 
     #[test]
