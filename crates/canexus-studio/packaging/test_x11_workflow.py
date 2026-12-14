@@ -123,10 +123,37 @@ def fixed_rows(nodes):
     ]
 
 
+def entry_focused(nodes, label):
+    for role, name, node in nodes:
+        if (role, name) != ("entry", label):
+            continue
+        try:
+            return node.get_state_set().contains(Atspi.StateType.FOCUSED)
+        except (AttributeError, GLib.Error):
+            return False
+    return False
+
+
 def enter(label, value):
-    assert find(label, "entry").grab_focus(), f"cannot focus {label}"
-    subprocess.run(["xdotool", "key", "Ctrl+a", "BackSpace"], check=True, timeout=5)
-    subprocess.run(["xdotool", "type", value], check=True, timeout=5)
+    """Replace an entry's text and confirm it, instead of assuming focus moved.
+
+    AT-SPI focus takes effect in the next egui frame. Keys sent before that
+    went to the previously focused field, leaving the target with only the
+    tail of the typed value (seen as an intermittent folder picker failure).
+    """
+    for attempt in range(3):
+        assert find(label, "entry").grab_focus(), f"cannot focus {label}"
+        poll(lambda nodes: True if entry_focused(nodes, label) else None,
+             f"entry {label!r} did not take focus")
+        subprocess.run(["xdotool", "key", "Ctrl+a", "BackSpace"], check=True, timeout=5)
+        subprocess.run(["xdotool", "type", value], check=True, timeout=5)
+        try:
+            poll(lambda nodes: True if trace_entry_value(nodes, label) == value else None,
+                 f"entry {label!r} does not contain {value!r}", timeout=3)
+            return
+        except AssertionError:
+            if attempt == 2:
+                raise
 
 
 def ids(expected):
