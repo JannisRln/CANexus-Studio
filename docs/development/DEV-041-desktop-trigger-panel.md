@@ -11,7 +11,8 @@ A dockable **Trigger** tab (default layout: Inspector / Diagnostics / Send / Tri
 | `trigger_model.rs` | Toolkit-independent form model (`TriggerDraft`) that builds a `TriggerConfig` with `TriggerBuilder` only. No text syntax (open decision). |
 | `trigger_host.rs` | Toolkit-independent host of `TriggerEngine`: bounded commands, action dispatch, published `TriggerStatus` snapshot. |
 | `trigger_panel.rs` | egui panel: editable list, editor form, bookmarks, notifications, snapshots. |
-| `trigger_actions.rs` | Worker-side dispatch of TX effects onto the `TxEngine` and bounded forwarding of logging requests. |
+| `trigger_actions.rs` | Worker-side dispatch of TX effects onto the `TxEngine` and bounded forwarding of logging and script requests. |
+| `replay_triggers.rs` | Opt-in trigger host on the offline replay worker (2026-12-14, DEV-DEC-034). |
 | `capture.rs` | `TriggerLink` (UI handle, like `TxLink`) and `TriggerRuntime` inside the capture worker. |
 
 ### Conditions offered (REQ-TX-011)
@@ -24,7 +25,7 @@ The `TriggerEngine` runs on the capture worker thread, never on the UI thread. I
 
 ### Actions (REQ-TX-012)
 
-Dispatched: **Bookmark** (marker list, at most 256; clicking one pages the primary Trace to `AtOrAfter(sequence)`, time-driven firings have no sequence and are not clickable), **Notify** (log of at most 64), **StartTx / StopTx** and **StartLogging / StopLogging** (below). **Not available:** InvokeScript. The form does not offer it; if one reaches the host it is counted in `undispatched_actions` and never executed.
+Dispatched: **Bookmark** (marker list, at most 256; clicking one pages the primary Trace to `AtOrAfter(sequence)`, time-driven firings have no sequence and are not clickable), **Notify** (log of at most 64), **StartTx / StopTx**, **StartLogging / StopLogging** and **Run script** (InvokeScript, below). `undispatched_actions` now only counts future action kinds the host does not know.
 
 #### Trigger-initiated TX (DEV-DEC-016)
 
@@ -42,9 +43,13 @@ The host turns the action into a bounded `Effect` (at most 64 pending; more are 
 
 The recorder lives on the UI side and uses background threads, so the worker forwards `LoggingRequest`s through a bounded queue (8, the oldest requests stay, newer ones are dropped and counted). The App takes them once per frame and applies them to the `RecordingController`; the outcome goes back as `TriggerCommand::LoggingOutcome` and is counted and notified. **Latency: one UI frame** (plus the recorder's own background start). **Frames before the trigger are not recorded retroactively**; the recording starts when the request is applied. StartLogging is ignored with a note if a recording is active or finalizing, no output directory is set, or no live capture or RAM profile is available. StopLogging is ignored if nothing is recording; a stop that arrives while the recorder is still starting is deferred and applied as soon as it is up. Outcomes report that a start or stop was *requested* (`logging_start_requested`, `logging_stop_requested`): the recorder starts and finalizes on background threads and shows its own status. The logging target is the single desktop recorder (`LoggingTargetId(0)`).
 
+#### Run script (2026-12-14, DEV-DEC-034)
+
+The editor offers **Run script** with a choice of the open project's `canexus.toml` script references. `ScriptRegistry` (panel-owned, at most 256 distinct expressions per session) maps an expression to the `ScriptId` carried by the core action; an id stays valid for the session, so a request in flight still names the same script after an edit. The worker forwards requests through a bounded `ScriptQueue` (8; newer requests are dropped and counted). The App takes them once per frame and calls the Script Manager's `start_for_trigger`, which uses **exactly the gates of a manual Run**: the row must be enabled, the launch approved and an absolute interpreter set; live access follows the manager's "use live measurement" choice. A script that is still running is not started again (`AlreadyRunning`). Outcomes (`scripts_started`, `scripts_refused`) go back as `TriggerCommand::ScriptOutcome` and are notified. Latency: one UI frame plus the worker launch. A trigger never approves a launch.
+
 #### Counters and notifications
 
-`TriggerStatus::actions` (`ActionStats`): `tx_started`, `tx_refused_disarmed`, `tx_refused_stale`, `tx_refused_missing_row`, `tx_rejected`, `tx_stopped`, `tx_stop_not_running`, `logging_forwarded`, `logging_start_requested`, `logging_stop_requested`, `logging_ignored`, `dropped`, `notes_coalesced`. Every outcome adds a notification; a consecutive identical text of the same trigger is merged (counted in `notes_coalesced`) so a trigger firing on every frame cannot flush the log; the counters stay exact. The panel shows the counters and a warning when starts were refused for lack of arming.
+`TriggerStatus::actions` (`ActionStats`): `tx_started`, `tx_refused_disarmed`, `tx_refused_stale`, `tx_refused_missing_row`, `tx_rejected`, `tx_stopped`, `tx_stop_not_running`, `logging_forwarded`, `logging_start_requested`, `logging_stop_requested`, `logging_ignored`, `scripts_forwarded`, `scripts_started`, `scripts_refused`, `replay_suppressed`, `dropped`, `notes_coalesced`. Every outcome adds a notification; a consecutive identical text of the same trigger is merged (counted in `notes_coalesced`) so a trigger firing on every frame cannot flush the log; the counters stay exact. The panel shows the counters and a warning when starts were refused for lack of arming.
 
 ### Snapshots (REQ-TX-013)
 
@@ -54,7 +59,7 @@ The last 16 completed `TriggerSnapshot`s are kept (`Arc`-shared, oldest dropped,
 
 - Definitions are **session-only**: kept in the panel, not persisted, not part of the saved layout. Old saved layouts load without the Trigger tab (test `layouts_saved_before_trigger_load_without_it_and_the_trigger_panel_round_trips`).
 - Each capture session has its own engine (`TriggerLink::session()` differs per `Capture::start`). When the panel sees a new session it clears the previous status and re-sends every definition. **Restarting capture therefore keeps definitions and resets counters, bookmarks, notifications, snapshots and pre-trigger history.** After capture stops, the last status stays visible until the next session starts.
-- Triggers do not apply during offline replay (the engine is hosted by the live capture worker only).
+- **Replay (opt-in, 2026-12-14, DEV-DEC-034).** "Evaluate triggers during replay" (off by default, session-only) lets the open offline recording's worker feed its replayed frames, in replay order, to its own `TriggerHost` behind a regular `TriggerLink` (`TriggerLink::hosted_elsewhere`); a live capture takes precedence. Bookmark, Notify and Run script run; StartTx/StopTx and StartLogging/StopLogging of a replay firing are never run and are counted as `replay_suppressed` with a notification (replay stays virtual, REQ-TX-017/027). The engine clock follows the recording timestamps only (no wall-clock ticks), so time conditions advance with replayed frames, independent of speed, and not while paused. A seek, range change, stop/rewind or loop wrap (a timeline step backwards) restarts evaluation with the same definitions (`TriggerHost::restart_evaluation`): pending snapshots complete as incomplete, Once triggers are armed again and engine counters start over; bookmarks, notifications, snapshots and action counters stay. Bookmarks carry the recording's sequence numbers; paging to them depends on the replay window.
 
 ## Review fixes
 
@@ -82,7 +87,7 @@ Headless tests: `trigger_model` (form validation, bounds, AND rule), `trigger_ho
 | Requirement | Status |
 |---|---|
 | REQ-TX-011 | partial: UI for frame, signal, time, count, AND/OR; no text syntax, no bus error |
-| REQ-TX-012 | partial: Bookmark, Notify, StartTx/StopTx (armed sessions only) and StartLogging/StopLogging dispatched; InvokeScript not available |
+| REQ-TX-012 | partial: Bookmark, Notify, StartTx/StopTx (armed sessions only), StartLogging/StopLogging and Run script (Script Manager gates) dispatched; opt-in replay evaluation (TX/logging suppressed). No native GUI evidence for the script and replay increments yet |
 | REQ-TX-013 | partial: snapshots with flags shown, bounded |
 
 Requirement statuses are unchanged.

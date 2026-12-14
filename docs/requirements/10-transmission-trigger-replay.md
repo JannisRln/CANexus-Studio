@@ -29,7 +29,7 @@ Rationale: ordinary CAN analysis and diagnostics should not require redundant in
 | REQ-TX-009 | P1 | Proposed | TX jobs are stopped or safely disposed on project close, adapter disconnect, script cancellation and ownership loss. |
 | REQ-TX-010 | P1 | Proposed | All send operations emit observable TX request/result/error events for Trace and log; display whether timestamp reflects request or hardware confirmation. |
 | REQ-TX-011 | P1 | Proposed | Trigger builder combines time, frame, signal, bus error and logical AND/OR conditions. |
-| REQ-TX-012 | P1 | Proposed | Trigger actions may bookmark, notify, start/stop logging, start/stop a TX sequence or invoke permitted scripts. |
+| REQ-TX-012 | P1 | Proposed | Trigger actions may bookmark, notify, start/stop logging, start/stop a TX sequence or invoke permitted scripts. Owner change 2026-12-14 (DEV-DEC-034): a trigger may start a project script under the same gates as a manual script start; triggers may also evaluate the frames of an offline replay, but only after the user explicitly enables it (default off), and a replay firing never transmits or records. |
 | REQ-TX-013 | P1 | Proposed | Pre-trigger ring buffers preserve configured history and reveal truncation/drop conditions. |
 | REQ-TX-014 | P1 | Proposed | Logging and display filters have separately visible and independently configured scopes. |
 | REQ-TX-015 | P1 | Proposed | Recorder exposes file path, written events, dropped events, rate and storage errors; writes asynchronously. |

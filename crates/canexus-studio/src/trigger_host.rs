@@ -9,13 +9,15 @@
 //!
 //! [`TriggerAction::Bookmark`] (a marker list) and [`TriggerAction::Notify`]
 //! (a bounded log) are executed by the host itself. The side-effecting
-//! actions StartTx, StopTx, StartLogging and StopLogging become bounded
-//! [`Effect`]s that the capture worker drains with [`TriggerHost::take_effects`]
-//! and applies where the owner of the effect lives (the TX engine on the same
-//! worker, the recorder on the UI thread); the outcome is reported back with
-//! [`TriggerHost::report_tx`] or [`TriggerCommand::LoggingOutcome`] and shows
-//! up in [`ActionStats`] and the notification log. `InvokeScript` is counted
-//! in [`TriggerStatus::undispatched_actions`] and never executed. The host
+//! actions StartTx, StopTx, StartLogging, StopLogging and InvokeScript become
+//! bounded [`Effect`]s that the capture worker drains with
+//! [`TriggerHost::take_effects`] and applies where the owner of the effect
+//! lives (the TX engine on the same worker, the recorder and the Script
+//! Manager on the UI thread); the outcome is reported back with
+//! [`TriggerHost::report_tx`], [`TriggerCommand::LoggingOutcome`] or
+//! [`TriggerCommand::ScriptOutcome`] and shows up in [`ActionStats`] and the
+//! notification log. A script starts only under the Script Manager's own
+//! gates (enabled row, approved launch, owner direction DEV-DEC-034). The host
 //! never arms transmission (DEV-DEC-016).
 //!
 //! A `Once` trigger is spent when it fires, even if its StartTx was refused
@@ -41,8 +43,9 @@ use canexus_core::{
     can::CanFrame,
     event::Observed,
     trigger::{
-        EngineLimits, EngineStats, RearmPolicy, TriggerAction, TriggerConfig, TriggerEngine,
-        TriggerFiring, TriggerId, TriggerOutput, TriggerSnapshot, TriggerStats, TxJobRef,
+        EngineLimits, EngineStats, RearmPolicy, ScriptId, TriggerAction, TriggerConfig,
+        TriggerEngine, TriggerFiring, TriggerId, TriggerOutput, TriggerSnapshot, TriggerStats,
+        TxJobRef,
     },
 };
 
@@ -85,6 +88,8 @@ pub enum EffectKind {
     StartLogging,
     /// Stop the recorder.
     StopLogging,
+    /// Start a project script through the Script Manager.
+    InvokeScript(ScriptId),
 }
 
 /// A side effect requested by a firing, drained by the capture worker.
@@ -133,6 +138,29 @@ pub enum LoggingOutcome {
     Unavailable,
 }
 
+/// A script request forwarded from the worker to the UI thread.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScriptRequest {
+    /// The firing.
+    pub origin: ActionOrigin,
+    /// Host reference of the project script (see the panel's registry).
+    pub script: ScriptId,
+}
+
+/// What the UI thread did with a script request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ScriptOutcome {
+    /// The script run was queued on the Script Manager's worker.
+    Started(String),
+    /// Ignored: the script is still running from an earlier start.
+    AlreadyRunning(String),
+    /// Refused: the reference names no script of the open project.
+    NotFound,
+    /// Refused by the Script Manager's gates (not enabled, launch not
+    /// approved, no interpreter, ...).
+    Refused(String, String),
+}
+
 /// Outcome of a trigger-initiated TX request on the worker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TxOutcome {
@@ -178,6 +206,16 @@ pub struct ActionStats {
     /// Logging requests the UI ignored (already recording, no directory,
     /// not recording, unavailable).
     pub logging_ignored: u64,
+    /// Script requests handed to the UI thread.
+    pub scripts_forwarded: u64,
+    /// Script requests that queued a run.
+    pub scripts_started: u64,
+    /// Script requests that were refused or ignored (already running, not
+    /// found, gated).
+    pub scripts_refused: u64,
+    /// TX and logging actions not run because the firing came from an
+    /// offline replay (replay never transmits or records).
+    pub replay_suppressed: u64,
     /// Actions dropped because a bounded queue was full.
     pub dropped: u64,
     /// Outcome notifications merged into the previous identical one.
@@ -216,6 +254,13 @@ pub enum TriggerCommand {
         request: LoggingRequest,
         /// What the UI did.
         outcome: LoggingOutcome,
+    },
+    /// The UI thread's answer to a forwarded script request.
+    ScriptOutcome {
+        /// The request the outcome answers.
+        request: ScriptRequest,
+        /// What the UI did.
+        outcome: ScriptOutcome,
     },
 }
 
@@ -301,6 +346,8 @@ struct RowInfo {
     disarmed: bool,
     last_fire: Option<Duration>,
     error: Option<String>,
+    /// The accepted definition, kept to rebuild the engine on a restart.
+    config: Option<TriggerConfig>,
 }
 
 /// Engine plus dispatch state owned by the capture worker.
@@ -409,6 +456,9 @@ impl TriggerHost {
             TriggerCommand::LoggingOutcome { request, outcome } => {
                 self.logging_outcome(request, outcome);
             }
+            TriggerCommand::ScriptOutcome { request, outcome } => {
+                self.script_outcome(request, &outcome);
+            }
             TriggerCommand::Rearm(id) => {
                 if self.engine.rearm(id).is_ok() {
                     if let Some(row) = self.rows.get_mut(&id.0) {
@@ -425,8 +475,9 @@ impl TriggerHost {
             return;
         }
         let once = config.rearm == RearmPolicy::Once;
+        let kept = config.clone();
         let result = self.engine.add(config).map(|()| Vec::new());
-        self.settle(id, once, enabled, result);
+        self.settle(id, once, enabled, kept, result);
     }
 
     /// Replaces a live `old` trigger atomically; without a live `old` (it was
@@ -444,11 +495,12 @@ impl TriggerHost {
             return;
         }
         let once = config.rearm == RearmPolicy::Once;
+        let kept = config.clone();
         let result = self.engine.replace(old, config);
         if result.is_ok() {
             self.rows.remove(&old.0);
         }
-        self.settle(id, once, enabled, result);
+        self.settle(id, once, enabled, kept, result);
     }
 
     /// Whether a row for `id` may be created; reports why not.
@@ -470,6 +522,7 @@ impl TriggerHost {
         id: TriggerId,
         once: bool,
         enabled: bool,
+        config: TriggerConfig,
         result: Result<Vec<TriggerOutput>, canexus_core::trigger::TriggerError>,
     ) {
         let error = match result {
@@ -493,6 +546,7 @@ impl TriggerHost {
                 disarmed: false,
                 last_fire: None,
                 error,
+                config: accepted.then_some(config),
             },
         );
         if accepted && !enabled {
@@ -542,6 +596,34 @@ impl TriggerHost {
             self.dirty = true;
             self.handle(output);
         }
+    }
+
+    /// Restarts evaluation from a clean engine with the same definitions and
+    /// enabled states, for a replay position jump (seek, rewind, loop). Pending
+    /// snapshots complete as incomplete; `Once` triggers are armed again and
+    /// the engine counters start over. Bookmarks, notifications, snapshots and
+    /// action counters are kept.
+    pub fn restart_evaluation(&mut self) {
+        self.flush();
+        let mut engine = TriggerEngine::new(EngineLimits::default());
+        for (id, row) in &mut self.rows {
+            let Some(config) = &row.config else {
+                continue;
+            };
+            if let Err(error) = engine.add(config.clone()) {
+                row.error = Some(format!("Rejected by the engine: {error:?}"));
+                row.enabled = false;
+                row.config = None;
+                continue;
+            }
+            row.disarmed = false;
+            if !row.enabled {
+                let _ = engine.set_enabled(TriggerId(*id), false);
+            }
+        }
+        self.engine = engine;
+        self.last_frame = None;
+        self.dirty = true;
     }
 
     /// Completes pending snapshots as incomplete (capture stop).
@@ -622,7 +704,10 @@ impl TriggerHost {
                 TriggerAction::StopLogging { .. } => {
                     self.push_effect(origin, EffectKind::StopLogging);
                 }
-                // InvokeScript (and any future action) is never executed.
+                TriggerAction::InvokeScript { id, .. } => {
+                    self.push_effect(origin, EffectKind::InvokeScript(id));
+                }
+                // Any future action is never executed.
                 _ => self.undispatched += 1,
             }
         }
@@ -722,6 +807,56 @@ impl TriggerHost {
             request.origin,
             "Logging action dropped: the UI has not consumed earlier requests".to_owned(),
         );
+    }
+
+    /// Counts a TX or logging action of a replay firing that is not run and
+    /// notifies once per identical text.
+    pub fn report_replay_suppressed(&mut self, origin: ActionOrigin, action: &str) {
+        self.actions.replay_suppressed += 1;
+        self.push_note(
+            origin,
+            format!("{action} not run: triggers in a replay never transmit or record"),
+        );
+    }
+
+    /// Counts a script request handed to the UI thread.
+    pub fn script_forwarded(&mut self) {
+        self.actions.scripts_forwarded += 1;
+        self.dirty = true;
+    }
+
+    /// Counts a script request that could not be handed over (queue full).
+    pub fn script_dropped(&mut self, request: ScriptRequest) {
+        self.actions.dropped += 1;
+        self.push_note(
+            request.origin,
+            "Script action dropped: the UI has not consumed earlier requests".to_owned(),
+        );
+    }
+
+    fn script_outcome(&mut self, request: ScriptRequest, outcome: &ScriptOutcome) {
+        let text = match outcome {
+            ScriptOutcome::Started(name) => {
+                self.actions.scripts_started += 1;
+                format!("Run script: {name} started")
+            }
+            ScriptOutcome::AlreadyRunning(name) => {
+                self.actions.scripts_refused += 1;
+                format!("Run script ignored: {name} is still running")
+            }
+            ScriptOutcome::NotFound => {
+                self.actions.scripts_refused += 1;
+                format!(
+                    "Run script refused: script #{} is not part of the open project",
+                    request.script.0
+                )
+            }
+            ScriptOutcome::Refused(name, reason) => {
+                self.actions.scripts_refused += 1;
+                format!("Run script refused: {name}: {reason}")
+            }
+        };
+        self.push_note(request.origin, text);
     }
 
     fn logging_outcome(&mut self, request: LoggingRequest, outcome: LoggingOutcome) {
@@ -885,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn side_effect_actions_become_bounded_effects_and_scripts_are_not_run() {
+    fn side_effect_actions_become_bounded_effects() {
         let mut host = TriggerHost::new();
         let config = on_id(1, RearmPolicy::Every)
             .action(TriggerAction::start_tx(TxJobRef(7)))
@@ -899,7 +1034,7 @@ mod tests {
         host.feed(&[frame(0, 0, 1)], Duration::ZERO);
         let status = host.status();
         assert_eq!(status.rows[0].stats.fires, 1);
-        assert_eq!(status.undispatched_actions, 1, "only the script");
+        assert_eq!(status.undispatched_actions, 0);
         assert!(status.bookmarks.is_empty() && status.notifications.is_empty());
         let kinds: Vec<EffectKind> = host.take_effects().iter().map(|e| e.kind).collect();
         assert_eq!(
@@ -907,10 +1042,57 @@ mod tests {
             vec![
                 EffectKind::StartTx(TxJobRef(7)),
                 EffectKind::StopTx(TxJobRef(7)),
-                EffectKind::StartLogging
+                EffectKind::StartLogging,
+                EffectKind::InvokeScript(ScriptId(1)),
             ]
         );
         assert!(host.take_effects().is_empty());
+    }
+
+    #[test]
+    fn script_outcomes_are_counted_and_notified() {
+        let mut host = TriggerHost::new();
+        let request = ScriptRequest {
+            origin: ActionOrigin {
+                trigger: TriggerId(1),
+                firing: 1,
+                at: Duration::ZERO,
+            },
+            script: ScriptId(3),
+        };
+        host.script_forwarded();
+        host.apply(TriggerCommand::ScriptOutcome {
+            request,
+            outcome: ScriptOutcome::Started("check.py".to_owned()),
+        });
+        host.apply(TriggerCommand::ScriptOutcome {
+            request,
+            outcome: ScriptOutcome::Refused("check.py".to_owned(), "approve the launch".to_owned()),
+        });
+        host.apply(TriggerCommand::ScriptOutcome {
+            request,
+            outcome: ScriptOutcome::NotFound,
+        });
+        host.script_dropped(request);
+        let status = host.status();
+        let stats = status.actions;
+        assert_eq!(
+            (
+                stats.scripts_forwarded,
+                stats.scripts_started,
+                stats.scripts_refused,
+                stats.dropped
+            ),
+            (1, 1, 2, 1)
+        );
+        let texts: Vec<&str> = status
+            .notifications
+            .iter()
+            .map(|note| note.text.as_str())
+            .collect();
+        assert_eq!(texts[0], "Run script: check.py started");
+        assert!(texts[1].contains("approve the launch"));
+        assert!(texts[2].contains("script #3"));
     }
 
     #[test]

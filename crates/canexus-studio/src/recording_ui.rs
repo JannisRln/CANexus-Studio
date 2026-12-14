@@ -252,6 +252,15 @@ impl RecordingUi {
         self.offline.as_ref().map(OfflineSession::snapshot)
     }
 
+    /// Trigger link of the open offline recording, with evaluation switched
+    /// to `enabled` (DEV-041 opt-in); `None` without a recording or while
+    /// evaluation is off.
+    pub(crate) fn offline_triggers(&self, enabled: bool) -> Option<crate::capture::TriggerLink> {
+        let offline = self.offline.as_ref()?;
+        offline.set_triggers_enabled(enabled);
+        enabled.then(|| offline.trigger_link())
+    }
+
     /// Page-request slot of the open offline recording.
     #[must_use]
     pub fn offline_pages(&self) -> Option<&Arc<std::sync::Mutex<PageRequests>>> {

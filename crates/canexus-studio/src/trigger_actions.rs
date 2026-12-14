@@ -16,6 +16,10 @@
 //!   threads), so requests are forwarded through a bounded
 //!   [`LoggingQueue`]; the App applies them on its next frame and reports the
 //!   outcome back as a trigger command.
+//! - **Scripts** are owned by the UI thread's Script Manager, so InvokeScript
+//!   requests are forwarded through a bounded [`ScriptQueue`] the same way.
+//!   The Script Manager starts a run only under its own gates (enabled row,
+//!   approved launch); a refusal is reported back and counted.
 //!
 //! A [`TxJobRef`] is the Send panel's row id: the panel is the host that
 //! assigns references.
@@ -30,7 +34,9 @@ use canexus_core::trigger::TxJobRef;
 
 use crate::{
     send_engine::{job_channel, JobRegistry, RowId, TxCommand, TxEngine},
-    trigger_host::{Effect, EffectKind, LoggingKind, LoggingRequest, TriggerHost, TxOutcome},
+    trigger_host::{
+        Effect, EffectKind, LoggingKind, LoggingRequest, ScriptRequest, TriggerHost, TxOutcome,
+    },
     tx_service::StartGate,
 };
 
@@ -39,6 +45,12 @@ pub const LOGGING_QUEUE_LIMIT: usize = 8;
 
 /// Bounded queue of logging requests from the worker to the UI thread.
 pub type LoggingQueue = Arc<Mutex<VecDeque<LoggingRequest>>>;
+
+/// Script requests the UI may leave unconsumed; further ones are dropped.
+pub const SCRIPT_QUEUE_LIMIT: usize = 8;
+
+/// Bounded queue of script requests from the worker to the UI thread.
+pub type ScriptQueue = Arc<Mutex<VecDeque<ScriptRequest>>>;
 
 /// The Send row a job reference names.
 #[must_use]
@@ -52,7 +64,8 @@ pub fn job_ref_of(row: RowId) -> Option<TxJobRef> {
     u32::try_from(row).ok().map(TxJobRef)
 }
 
-/// Applies the drained effects: TX on `engine`, logging into `logging`.
+/// Applies the drained effects: TX on `engine`, logging into `logging`,
+/// script requests into `scripts`.
 ///
 /// With `starts_blocked` (a Stop all or disarm was requested in this worker
 /// pass) StartTx effects are rejected, so nothing transmits after a central
@@ -66,6 +79,7 @@ pub fn dispatch(
     engine: &mut TxEngine,
     registry: &JobRegistry,
     logging: &LoggingQueue,
+    scripts: &ScriptQueue,
     starts_blocked: bool,
     gate: &mut dyn StartGate,
     now: Duration,
@@ -85,6 +99,13 @@ pub fn dispatch(
             EffectKind::StopTx(job) => stop_tx(host, effect, job, engine, registry, now),
             EffectKind::StartLogging => forward(host, effect, LoggingKind::Start, logging),
             EffectKind::StopLogging => forward(host, effect, LoggingKind::Stop, logging),
+            EffectKind::InvokeScript(script) => {
+                let request = ScriptRequest {
+                    origin: effect.origin,
+                    script,
+                };
+                forward_script(host, request, scripts);
+            }
         }
     }
 }
@@ -102,6 +123,18 @@ fn forward(host: &mut TriggerHost, effect: Effect, kind: LoggingKind, logging: &
         queue.push_back(request);
         drop(queue);
         host.logging_forwarded();
+    }
+}
+
+fn forward_script(host: &mut TriggerHost, request: ScriptRequest, scripts: &ScriptQueue) {
+    let mut queue = scripts.lock().unwrap_or_else(PoisonError::into_inner);
+    if queue.len() >= SCRIPT_QUEUE_LIMIT {
+        drop(queue);
+        host.script_dropped(request);
+    } else {
+        queue.push_back(request);
+        drop(queue);
+        host.script_forwarded();
     }
 }
 
@@ -224,7 +257,7 @@ mod tests {
         send_model::SendRow,
         trigger_host::ActionOrigin,
     };
-    use canexus_core::trigger::TriggerId;
+    use canexus_core::trigger::{ScriptId, TriggerId};
     use std::collections::BTreeMap;
 
     fn origin() -> ActionOrigin {
@@ -290,6 +323,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            &ScriptQueue::default(),
             false,
             &mut AllowAll,
             Duration::ZERO,
@@ -312,6 +346,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            &ScriptQueue::default(),
             false,
             &mut DenyAll,
             Duration::ZERO,
@@ -334,6 +369,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            &ScriptQueue::default(),
             false,
             &mut AllowAll,
             Duration::ZERO,
@@ -349,6 +385,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            &ScriptQueue::default(),
             false,
             &mut AllowAll,
             Duration::ZERO,
@@ -372,6 +409,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            &ScriptQueue::default(),
             false,
             &mut AllowAll,
             Duration::ZERO,
@@ -395,6 +433,7 @@ mod tests {
             &mut engine,
             &registry,
             &queue,
+            &ScriptQueue::default(),
             false,
             &mut AllowAll,
             Duration::ZERO,
@@ -403,6 +442,37 @@ mod tests {
         let stats = host.status().actions;
         assert_eq!(stats.logging_forwarded, LOGGING_QUEUE_LIMIT as u64);
         assert_eq!(stats.dropped, 3);
+    }
+
+    #[test]
+    fn script_requests_are_forwarded_with_a_bound() {
+        let mut host = TriggerHost::new();
+        let mut engine = TxEngine::new();
+        let registry = registry_with_row(1);
+        let scripts = ScriptQueue::default();
+        let effects: Vec<Effect> = (0..SCRIPT_QUEUE_LIMIT + 2)
+            .map(|_| effect(EffectKind::InvokeScript(ScriptId(4))))
+            .collect();
+        dispatch(
+            &mut host,
+            effects,
+            &mut engine,
+            &registry,
+            &logging(),
+            &scripts,
+            false,
+            &mut AllowAll,
+            Duration::ZERO,
+        );
+        let queued = scripts.lock().unwrap();
+        assert_eq!(queued.len(), SCRIPT_QUEUE_LIMIT);
+        assert!(queued.iter().all(|request| request.script == ScriptId(4)));
+        drop(queued);
+        let stats = host.status().actions;
+        assert_eq!(stats.scripts_forwarded, SCRIPT_QUEUE_LIMIT as u64);
+        assert_eq!(stats.dropped, 2);
+        // Nothing else ran: no TX started and no logging was forwarded.
+        assert_eq!((stats.tx_started, stats.logging_forwarded), (0, 0));
     }
 
     #[test]
@@ -427,6 +497,7 @@ mod tests {
             &mut engine,
             &registry,
             &logging(),
+            &ScriptQueue::default(),
             false,
             &mut AllowAll,
             Duration::ZERO,
