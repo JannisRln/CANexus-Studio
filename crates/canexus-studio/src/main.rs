@@ -2929,6 +2929,7 @@ struct PendingPlotJump {
 
 struct App {
     layout: Layout<Panel>,
+    native_dialogs: file_picker::NativeDialogs,
     next_dock: craft_next_host::Host,
     next_dock_smoke: Option<Instant>,
     native_monitors: native_monitors::MonitorTracker,
@@ -3434,6 +3435,7 @@ impl App {
             } else {
                 layout
             },
+            native_dialogs: Default::default(),
             next_dock: craft_next_host::Host::default(),
             next_dock_smoke: None,
             native_monitors: native_monitors::MonitorTracker::default(),
@@ -6131,6 +6133,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.native_dialogs.poll();
         self.next_dock.begin_pass(ui.ctx(), frame);
         if self.project_first {
             self.shell_preferences.tick(ui.ctx());
@@ -6231,6 +6234,7 @@ impl eframe::App for App {
             if self.project.is_loading() {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
+            self.native_dialogs.show(ui.ctx(), Some(frame));
             return;
         }
         if !self.workspace_exit_pending
@@ -7056,6 +7060,7 @@ impl eframe::App for App {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+        self.native_dialogs.show(ui.ctx(), Some(frame));
     }
 }
 

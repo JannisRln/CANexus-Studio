@@ -46,7 +46,6 @@ use preferences::Preferences;
 /// Python scripts only; the chosen file must lie inside the project folder.
 const PYTHON_FILTER: FileFilter = FileFilter {
     extensions: &["py"],
-    allow_folder: false,
 };
 
 const QUEUE: usize = 16;
@@ -730,8 +729,9 @@ pub(crate) struct ScriptUi {
     selected: Option<usize>,
     filter: String,
     new_reference: String,
-    /// In-app file picker for the Python source field.
+    /// Native file picker for the Python source field.
     file_picker: FilePicker,
+    interpreter_picker: crate::file_picker::FilePicker,
     browse_error: Option<String>,
     pending_references: Option<Vec<String>>,
     saving_references: bool,
@@ -739,6 +739,7 @@ pub(crate) struct ScriptUi {
     project_open: Arc<AtomicBool>,
     interpreter: String,
     editor: String,
+    editor_picker: crate::file_picker::FilePicker,
     approved: bool,
     use_live: bool,
     live: Option<LiveService>,
@@ -765,7 +766,9 @@ impl ScriptUi {
         self.saving_references = false;
         self.filter.clear();
         self.new_reference.clear();
-        self.file_picker.visible = false;
+        self.file_picker = Default::default();
+        self.interpreter_picker = Default::default();
+        self.editor_picker = Default::default();
         self.browse_error = None;
         self.blocked_live = self.live.take().or(self.blocked_live.take());
         self.approved = false;
@@ -1158,6 +1161,7 @@ impl ScriptUi {
                 self.browse_error = None;
                 let project_dir = self.context.as_ref().map(|c| c.project_dir().to_path_buf());
                 self.file_picker.open(
+                    ui,
                     "Choose a Python file inside the project",
                     PYTHON_FILTER,
                     &self.new_reference,
@@ -1305,6 +1309,14 @@ impl ScriptUi {
             {
                 self.approved = false;
             }
+            if self.interpreter_picker.browse(
+                ui,
+                &mut self.interpreter,
+                "Choose CPython executable",
+                craft_dialogs::FileDialog::open,
+            ) {
+                self.approved = false;
+            }
         });
         components::toolbar_group(ui, |ui| {
             components::text_field(
@@ -1314,6 +1326,12 @@ impl ScriptUi {
                     .char_limit(4096)
                     .hint_text("Absolute path to Code / VS Code"),
                 false,
+            );
+            self.editor_picker.browse(
+                ui,
+                &mut self.editor,
+                "Choose external editor executable",
+                craft_dialogs::FileDialog::open,
             );
         });
         let previous_mode = self.use_live;

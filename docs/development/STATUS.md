@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025 — Native file dialogs
+
+Codex on `feat/DEV-025-native-dialogs` owns Studio file and folder selection using the pinned Craft revision. Native qualification pending.
+
 ## DEV-029 / DEV-035 — Graphical project DBC management (2026-12-14)
 
 - In Progress; owner/session: project DBC management session; branch `claude/sharp-ramanujan-wpcn75`, base `99580f2f`. Owned scope: `canexus-project` (`definition.rs`, `parse.rs`, `workspace_save.rs`, `tests/dbc_channels.rs`), desktop `project_ui.rs`, `signals.rs`, `main.rs` (saved-DBC republish only); DEV-DEC-032 and the project model schema example. No overlap with open PRs.

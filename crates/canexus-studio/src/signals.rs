@@ -516,7 +516,7 @@ pub struct SignalWorkspace {
     /// Per-file failures of the current project's DBC imports.
     project_notes: Vec<String>,
     path_text: String,
-    /// In-app file picker for the DBC path field and its start folder.
+    /// Native file picker for the DBC path field and its start folder.
     file_picker: FilePicker,
     dbc_start_dir: Option<PathBuf>,
     load_scope: ChannelScope,
@@ -1234,6 +1234,7 @@ impl SignalWorkspace {
             }
             if browse_button(ui, "Browse DBC files…") {
                 self.file_picker.open(
+                    ui,
                     "Choose a DBC file",
                     DBC_FILTER,
                     &self.path_text,
@@ -1837,7 +1838,6 @@ fn show_numeric(
 /// Offers `.dbc` files only.
 pub(crate) const DBC_FILTER: FileFilter = FileFilter {
     extensions: &["dbc"],
-    allow_folder: false,
 };
 
 fn scope_combo(

@@ -1,4 +1,4 @@
-//! Explicit project creation, local recent projects and an asynchronous folder picker.
+//! Explicit project creation and local recent projects.
 
 use std::{
     fs,
@@ -8,17 +8,11 @@ use std::{
     thread,
 };
 
-use canexus_studio::design_system::{
-    components::{self as ds, ButtonKind, StatusKind},
-    current_density,
-};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 const MAX_RECENT: usize = 12;
 const MAX_RECENT_BYTES: u64 = 128 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
-const MAX_DIRECTORY_ENTRIES: usize = 512;
 
 /// Formats conventional Windows extended paths for display only.
 /// Other verbatim namespaces remain visible rather than being misrepresented.
@@ -431,263 +425,9 @@ impl RecentProjects {
     }
 }
 
-struct FolderListing {
-    directory: PathBuf,
-    children: Vec<PathBuf>,
-    truncated: bool,
-}
-
-fn scan_folder(path: &Path) -> io::Result<FolderListing> {
-    let directory = fs::canonicalize(path)?;
-    let directory = if directory.is_file() {
-        directory
-            .parent()
-            .ok_or_else(|| invalid("Missing folder"))?
-            .to_path_buf()
-    } else {
-        directory
-    };
-    let mut children = Vec::new();
-    let mut truncated = false;
-    for (index, entry) in fs::read_dir(&directory)?.enumerate() {
-        if index == MAX_DIRECTORY_ENTRIES {
-            truncated = true;
-            break;
-        }
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            children.push(entry.path());
-        }
-    }
-    children.sort();
-    Ok(FolderListing {
-        directory,
-        children,
-        truncated,
-    })
-}
-
-#[derive(Default)]
-pub(crate) struct FolderPicker {
-    pub(crate) visible: bool,
-    path: PathInput,
-    listing: Option<FolderListing>,
-    job: Option<mpsc::Receiver<io::Result<FolderListing>>>,
-    /// Location text shown when the running scan started; a scan result only
-    /// replaces the field if the user has not edited it since.
-    scanned_text: String,
-    /// Navigation requested while a scan was running; started once it ends,
-    /// so at most one folder worker runs at a time.
-    pending: Option<PathBuf>,
-    error: Option<String>,
-}
-
-impl FolderPicker {
-    pub(crate) fn open(&mut self, initial: &str) {
-        self.visible = true;
-        if self.job.is_none() {
-            let path = if initial.trim().is_empty() {
-                std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .map_or_else(|| PathBuf::from("."), PathBuf::from)
-            } else {
-                PathBuf::from(initial.trim())
-            };
-            self.scan(path);
-        }
-    }
-
-    pub(crate) fn is_loading(&self) -> bool {
-        self.job.is_some()
-    }
-
-    fn scan(&mut self, path: PathBuf) {
-        if self.job.is_some() {
-            self.pending = Some(path);
-            return;
-        }
-        self.path.set_path(&path);
-        self.scanned_text = self.path.text.clone();
-        self.error = None;
-        self.listing = None;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        match thread::Builder::new()
-            .name("project-folder-picker".into())
-            .spawn(move || {
-                let _ = sender.send(scan_folder(&path));
-            }) {
-            Ok(_) => self.job = Some(receiver),
-            Err(error) => self.error = Some(error.to_string()),
-        }
-    }
-
-    pub(crate) fn poll(&mut self) {
-        if let Some(job) = &self.job {
-            match job.try_recv() {
-                Ok(Ok(listing)) => {
-                    // Typing during a scan must survive its completion.
-                    if self.path.text == self.scanned_text {
-                        self.path.set_path(&listing.directory);
-                    }
-                    self.listing = Some(listing);
-                    self.job = None;
-                }
-                Ok(Err(error)) => {
-                    self.error = Some(error.to_string());
-                    self.job = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.error = Some("Folder picker worker stopped".into());
-                    self.job = None;
-                }
-            }
-        }
-        if self.job.is_none() {
-            if let Some(path) = self.pending.take() {
-                self.scan(path);
-            }
-        }
-    }
-
-    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) -> Option<PathBuf> {
-        if !self.visible {
-            return None;
-        }
-        let mut navigate = None;
-        let mut selected = None;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                // Location stays editable while a folder is read; Go during a
-                // scan is queued until that scan ends.
-                ds::text_field(
-                    ui,
-                    "Location",
-                    egui::TextEdit::singleline(&mut self.path.text)
-                        .desired_width(240.0)
-                        .char_limit(MAX_PATH_BYTES),
-                    false,
-                );
-                if ds::button(ui, ButtonKind::Primary, "Go", true).clicked() {
-                    navigate = Some(PathBuf::from(self.path.value().trim()));
-                }
-                if ds::button(ui, ButtonKind::Quiet, "Cancel", true).clicked() {
-                    self.visible = false;
-                }
-            });
-            if self.job.is_some() {
-                ui.spinner();
-                ui.label("Reading folders…");
-            }
-            if let Some(error) = &self.error {
-                ds::status(ui, StatusKind::Error, error);
-            }
-            if let Some(listing) = &self.listing {
-                ui.horizontal(|ui| {
-                    if let Some(parent) = listing.directory.parent() {
-                        if ds::button(ui, ButtonKind::Secondary, "Up", true).clicked() {
-                            navigate = Some(parent.to_path_buf());
-                        }
-                    }
-                    if ds::button(ui, ButtonKind::Primary, "Use this folder", true).clicked() {
-                        selected = Some(listing.directory.clone());
-                    }
-                });
-                if listing.truncated {
-                    ui.label("Folder listing limited. Enter a folder path to navigate directly.");
-                }
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("project-folder-list")
-                    .max_height(280.0)
-                    .show(ui, |ui| {
-                        for child in &listing.children {
-                            let label = child.file_name().unwrap_or_default().to_string_lossy();
-                            if ui
-                                .add_sized(
-                                    [
-                                        ui.available_width(),
-                                        current_density(ui.ctx()).metrics().control,
-                                    ],
-                                    egui::Button::new(label.as_ref()),
-                                )
-                                .clicked()
-                            {
-                                navigate = Some(child.clone());
-                            }
-                        }
-                    });
-            }
-        });
-        if let Some(path) = navigate {
-            self.scan(path);
-        }
-        if selected.is_some() {
-            self.visible = false;
-        }
-        selected
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Waits until the picker's folder worker has delivered its result.
-    fn settle(picker: &mut FolderPicker) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while picker.is_loading() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "folder scan did not finish"
-            );
-            picker.poll();
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn typing_during_a_folder_scan_survives_and_go_is_queued() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("target");
-        fs::create_dir(&target).unwrap();
-        let mut picker = FolderPicker::default();
-        // A scan whose result has not been polled yet.
-        let (sender, receiver) = mpsc::sync_channel(1);
-        picker.path.set_path(root.path());
-        picker.scanned_text = picker.path.text.clone();
-        picker.job = Some(receiver);
-        // The user types a new location and presses Go while it runs.
-        picker.path.text = target.display().to_string();
-        picker.scan(target.clone());
-        assert!(picker.pending.is_some());
-        sender
-            .send(Ok(FolderListing {
-                directory: root.path().to_path_buf(),
-                children: Vec::new(),
-                truncated: false,
-            }))
-            .unwrap();
-        picker.poll();
-        // The finished scan did not overwrite the typed text; Go now runs.
-        assert_eq!(picker.path.value(), target.display().to_string());
-        settle(&mut picker);
-        let listing = picker.listing.as_ref().expect("queued navigation listed");
-        assert_eq!(listing.directory, fs::canonicalize(&target).unwrap());
-        assert!(picker.pending.is_none());
-    }
-
-    #[test]
-    fn an_unedited_location_follows_the_scanned_folder() {
-        let root = tempfile::tempdir().unwrap();
-        let mut picker = FolderPicker::default();
-        picker.scan(root.path().to_path_buf());
-        settle(&mut picker);
-        assert_eq!(
-            picker.path.value(),
-            fs::canonicalize(root.path()).unwrap().display().to_string()
-        );
-    }
 
     #[test]
     fn new_project_is_root_only_and_never_overwrites_existing_manifest() {
@@ -817,17 +557,5 @@ mod tests {
         assert!(input.value().is_empty());
         input.set_path(Path::new(unc));
         assert_eq!(input.value(), unc);
-    }
-
-    #[test]
-    fn folder_picker_lists_folders_without_modifying_them() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir(root.path().join("b")).unwrap();
-        fs::create_dir(root.path().join("a")).unwrap();
-        fs::write(root.path().join("canexus.toml"), "").unwrap();
-        let listing = scan_folder(root.path()).unwrap();
-        assert_eq!(listing.children.len(), 2);
-        assert!(listing.children[0].ends_with("a"));
-        assert!(!listing.truncated);
     }
 }

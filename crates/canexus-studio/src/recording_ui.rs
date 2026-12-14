@@ -40,7 +40,6 @@ use crate::{
 /// Recording files and segment directories accepted by offline open.
 const RECORDING_FILTER: FileFilter = FileFilter {
     extensions: &["pcapng", "asc", "blf", "mf4"],
-    allow_folder: true,
 };
 
 const SPEEDS: [(&str, Option<u32>); 9] = [
@@ -156,7 +155,8 @@ pub struct RecordingUi {
     preferences_message: Option<String>,
     destination_probe: DestinationProbe,
     open_path: String,
-    /// In-app file picker for the recording path field.
+    output_picker: crate::file_picker::FilePicker,
+    /// Native file picker for the recording path field.
     file_picker: FilePicker,
     open_job: Option<OpenJob>,
     open_message: Option<(StatusKind, String)>,
@@ -208,6 +208,7 @@ impl RecordingUi {
             destination_probe: DestinationProbe::default(),
             tap,
             open_path: String::new(),
+            output_picker: Default::default(),
             file_picker: FilePicker::default(),
             open_job: None,
             open_message: None,
@@ -429,6 +430,12 @@ impl RecordingUi {
                     "A new recording-* subdirectory is created here for each run. \
                      The default is the OS temp directory; choose a location outside project repositories.",
                 );
+                self.output_picker.browse(
+                    ui,
+                    &mut self.controller.directory_text,
+                    "Choose recording output directory",
+                    craft_dialogs::FileDialog::folder,
+                );
             });
             ui.label(match self.controller.format {
                 RecordingFormat::Pcapng => "Format: PCAPNG",
@@ -455,11 +462,16 @@ impl RecordingUi {
             );
             if browse_button(ui, "Browse recordings…") {
                 self.file_picker.open(
-                    "Choose a recording file or segment folder",
+                    ui,
+                    "Choose a recording file",
                     RECORDING_FILTER,
                     &self.open_path,
                     None,
                 );
+            }
+            if components::button(ui, ButtonKind::Secondary, "Browse folder…", true).clicked() {
+                self.file_picker
+                    .folder(ui, "Choose a segment folder", &self.open_path);
             }
             if let Some(last) = last_completed_recording(&self.controller.view()) {
                 let response =
@@ -670,6 +682,12 @@ impl RecordingUi {
                     egui::TextEdit::singleline(&mut self.controller.directory_text)
                         .desired_width(300.0),
                     invalid,
+                );
+                self.output_picker.browse(
+                    ui,
+                    &mut self.controller.directory_text,
+                    "Choose recording output directory",
+                    craft_dialogs::FileDialog::folder,
                 );
                 let request = self.controller.destination_request();
                 if components::button(
