@@ -61,6 +61,8 @@ An open offline recording (PCAPNG, ASC, BLF, MDF4) feeds the same table when no 
 
 Tests: `offline_source::tests::replayed_frames_are_timed_against_dbc_cycle_times_and_seek_restarts` (real PCAPNG fixture, 256 ms period against a 250 ms cycle time, timeout at the newest channel frame, no republish without change, seek restart), `msg_timing::tests::restart_discards_streams_but_keeps_the_configuration`.
 
+**Copy table** copies every matching row (not only the 200 drawn) as tab-separated text with a header, durations in milliseconds, plus DBC and gap count (`copied_timing_table_holds_every_matching_row_with_a_header`).
+
 Not covered: reader-reported skipped items in replay do not fence the streams (only seek, range and clock regressions do); no native GUI walkthrough.
 
 ## Remaining product gates
