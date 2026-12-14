@@ -88,3 +88,7 @@ qualification with DEV-009; no new TX capability or authorization is introduced.
 ### CI repair — PR #401
 
 Workspace [CI 49029790574](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029790574) at `9207c1a` failed formatting on Windows and Linux (two identical hunks in the exact filter regression); both project-state jobs passed. Clippy/build/workspace tests were skipped. Applied both exact rustfmt hunks in `7d3b05e`; no functional change. Native Linux job passed on the old head; native Windows was still running when inspected. Fresh exact-head workspace and native CI remain mandatory. No local formatter or test execution is claimed.
+
+## Desktop description and line metadata (2026-12-14)
+
+The desktop DBC library keeps, per message, the `BO_` declaration line, the first valid `CM_ BO_` description and the validated cycle time, and per signal the `SG_` line and `CM_ SG_` description (`DbcMessageRef::{line, description, signal_docs}`; shared `Arc<str>`, no per-frame cost). The Signal Explorer shows the first description line inline (60 characters, full text on hover), names the source file and line in the message and signal tooltips, appends the cycle time to the message summary and includes descriptions in the incremental search. The built-in demo DBC carries fabricated example comments. Tests: `signals::tests::dbc_descriptions_lines_and_cycle_times_reach_the_explorer`, `first_line_shortens_long_descriptions_by_characters`. Opening the file at the line (external editor) and node/environment metadata remain open; no native GUI walkthrough.

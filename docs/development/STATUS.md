@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-011 — DBC descriptions and source lines in the Signal Explorer (2026-12-14)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-011-dbc-descriptions`, stacked on #437 (shares `DbcMessageRef`). Owned scope: `dbc_library.rs` (`SignalDoc`, message line/description), `signals.rs` (row text, tooltips, search), demo DBC comments.
+- Consumes the core `CM_`/line metadata in the desktop: inline first description line, file:line tooltips, cycle time in the message summary, descriptions searchable. See [DEV-011 collision/metadata register](DEV-011-dbc-collision-filters.md#desktop-description-and-line-metadata-2026-12-14). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2451 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+
 ## DEV-032 — Live DBC message timing in Bus Statistics (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/blissful-lamport-rxomr4`, base `ebb79139`. Owned scope: new `canexus-studio/src/msg_timing.rs`; `bus_stats.rs` (timing collector and snapshot field), `bus_stats_panel.rs` (Message timing section), `dbc_library.rs` (`DbcMessageRef::cycle_time`), `capture.rs` (timing request handoff and loss fences next to the bus statistics), `main.rs` (timeout choice field and per-frame offer), demo DBC cycle times. Open PRs #432/#435/#436 do not touch these files except `main.rs` (#436, other hunks).

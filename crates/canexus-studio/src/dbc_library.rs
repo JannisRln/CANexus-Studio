@@ -91,6 +91,30 @@ pub struct DbcMessageRef {
     /// Validated `GenMsgCycleTime` period, if the DBC declares one
     /// (DEV-032 message timing).
     pub cycle_time: Option<std::time::Duration>,
+    /// One-based line of the `BO_` declaration; 0 when unknown.
+    pub line: usize,
+    /// Description from the first valid `CM_ BO_` declaration.
+    pub description: Option<Arc<str>>,
+    /// Source line and description per signal, in the order of
+    /// `message.signals`.
+    pub signal_docs: Arc<[SignalDoc]>,
+}
+
+/// Source documentation of one imported signal (DEV-011).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignalDoc {
+    /// One-based line of the `SG_` declaration; 0 when unknown.
+    pub line: usize,
+    /// Description from the first valid `CM_ SG_` declaration.
+    pub description: Option<Arc<str>>,
+}
+
+impl DbcMessageRef {
+    /// Documentation of signal `index`, if any was retained.
+    #[must_use]
+    pub fn signal_doc(&self, index: usize) -> Option<&SignalDoc> {
+        self.signal_docs.get(index)
+    }
 }
 
 /// Immutable result of importing one DBC file.
@@ -287,12 +311,29 @@ pub fn import_text(
     let mut messages: Vec<_> = import
         .source
         .into_messages()
-        .map(|(can_id, message)| DbcMessageRef {
-            can_id,
-            message: Arc::new(message),
-            cycle_time: metadata
-                .get(&can_id)
-                .and_then(|metadata| metadata.cycle_time),
+        .map(|(can_id, message)| {
+            let meta = metadata.get(&can_id);
+            let signal_docs = message
+                .signals
+                .iter()
+                .map(|signal| {
+                    meta.and_then(|meta| meta.signals.get(&signal.name))
+                        .map_or_else(SignalDoc::default, |doc| SignalDoc {
+                            line: doc.line,
+                            description: doc.description.as_deref().map(Arc::from),
+                        })
+                })
+                .collect();
+            DbcMessageRef {
+                can_id,
+                cycle_time: meta.and_then(|meta| meta.cycle_time),
+                line: meta.map_or(0, |meta| meta.line),
+                description: meta
+                    .and_then(|meta| meta.description.as_deref())
+                    .map(Arc::from),
+                signal_docs,
+                message: Arc::new(message),
+            }
         })
         .collect();
     messages.sort_by_key(|message| sort_key(message.can_id));
