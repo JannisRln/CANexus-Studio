@@ -22,11 +22,14 @@
 //! (disarmed, stale or missing row) or its logging request was ignored; it
 //! needs a re-arm to fire again.
 //!
-//! # Core limitation
+//! # Lifecycle
 //!
-//! The engine has no remove operation. A removed or edited trigger is
-//! disabled and hidden (its engine slot stays used until the capture session
-//! ends), and an edit allocates a new engine identifier.
+//! A removed trigger leaves the engine ([`TriggerEngine::remove`]) and frees
+//! its slot and capture budget. An edit is one atomic
+//! [`TriggerEngine::replace`] under a new engine identifier: either the new
+//! definition runs in the old one's place, or the engine rejects it and the
+//! old trigger keeps running. Snapshots a retired trigger was collecting
+//! complete as incomplete.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -51,7 +54,7 @@ pub const MAX_NOTIFICATIONS: usize = 64;
 pub const MAX_SNAPSHOTS: usize = 16;
 /// Trigger definitions the panel keeps live at once.
 pub const MAX_DEFINITIONS: usize = 32;
-/// Engine slots tracked by the host, including removed triggers.
+/// Rows tracked by the host: live triggers plus rejected ones awaiting removal.
 const MAX_ROWS: usize = 128;
 /// Action effects waiting for the worker; further ones are dropped and counted.
 pub const MAX_EFFECTS: usize = 64;
@@ -191,8 +194,8 @@ pub enum TriggerCommand {
         /// Initial enabled state.
         enabled: bool,
     },
-    /// Adds `config`, and only if the engine accepted it disables and hides
-    /// `old`. A rejected replacement leaves `old` running.
+    /// Atomically replaces `old` by `config`. A rejected replacement leaves
+    /// `old` running and reports the reason in the new row.
     Replace {
         /// Slot to retire once the new trigger is accepted.
         old: TriggerId,
@@ -201,7 +204,7 @@ pub enum TriggerCommand {
         /// Initial enabled state of the new trigger.
         enabled: bool,
     },
-    /// Disables and hides a trigger (the engine cannot remove it).
+    /// Removes a trigger and frees its engine slot.
     Remove(TriggerId),
     /// Enables or disables a trigger.
     SetEnabled(TriggerId, bool),
@@ -296,7 +299,6 @@ struct RowInfo {
     enabled: bool,
     once: bool,
     disarmed: bool,
-    removed: bool,
     last_fire: Option<Duration>,
     error: Option<String>,
 }
@@ -377,30 +379,28 @@ impl TriggerHost {
                 old,
                 config,
                 enabled,
-            } => {
-                let new = config.id;
-                self.add(config, enabled);
-                if self.rows.get(&new.0).is_some_and(|row| row.error.is_none()) {
-                    self.apply(TriggerCommand::Remove(old));
-                }
-            }
+            } => self.replace(old, config, enabled),
             TriggerCommand::Remove(id) => {
-                let Some(row) = self.rows.get_mut(&id.0) else {
+                let Some(row) = self.rows.remove(&id.0) else {
                     return;
                 };
                 if row.error.is_some() {
-                    self.rows.remove(&id.0);
                     return;
                 }
-                row.removed = true;
-                row.enabled = false;
-                self.set_enabled_in_engine(id, false);
+                match self.engine.remove(id) {
+                    Ok(outputs) => {
+                        for output in outputs {
+                            self.handle(output);
+                        }
+                    }
+                    Err(error) => self.notice = Some(format!("Trigger {}: {error:?}", id.0)),
+                }
             }
             TriggerCommand::SetEnabled(id, enabled) => {
                 let Some(row) = self.rows.get_mut(&id.0) else {
                     return;
                 };
-                if row.error.is_some() || row.removed {
+                if row.error.is_some() {
                     return;
                 }
                 row.enabled = enabled;
@@ -421,24 +421,69 @@ impl TriggerHost {
 
     fn add(&mut self, config: TriggerConfig, enabled: bool) {
         let id = config.id;
-        if self.rows.contains_key(&id.0) {
-            self.notice = Some(format!("Trigger {} already exists", id.0));
-            return;
-        }
-        if self.rows.len() >= MAX_ROWS {
-            self.notice = Some("Too many triggers in this capture session; restart capture".into());
+        if !self.admit_row(id) {
             return;
         }
         let once = config.rearm == RearmPolicy::Once;
-        let error = self.engine.add(config).err().map(|error| {
-            use canexus_core::trigger::TriggerError::TooManyTriggers;
-            if error == TooManyTriggers {
-                "The engine has no free trigger slot (it cannot remove triggers); restart capture"
-                    .to_owned()
-            } else {
-                format!("Rejected by the engine: {error:?}")
+        let result = self.engine.add(config).map(|()| Vec::new());
+        self.settle(id, once, enabled, result);
+    }
+
+    /// Replaces a live `old` trigger atomically; without a live `old` (it was
+    /// rejected or is unknown) the definition is simply added.
+    fn replace(&mut self, old: TriggerId, config: TriggerConfig, enabled: bool) {
+        let live = self.rows.get(&old.0).is_some_and(|row| row.error.is_none());
+        let id = config.id;
+        if !live || id == old {
+            // The panel always allocates a new identifier; anything else is
+            // added (and a duplicate reported) rather than guessed at.
+            self.add(config, enabled);
+            return;
+        }
+        if !self.admit_row(id) {
+            return;
+        }
+        let once = config.rearm == RearmPolicy::Once;
+        let result = self.engine.replace(old, config);
+        if result.is_ok() {
+            self.rows.remove(&old.0);
+        }
+        self.settle(id, once, enabled, result);
+    }
+
+    /// Whether a row for `id` may be created; reports why not.
+    fn admit_row(&mut self, id: TriggerId) -> bool {
+        if self.rows.contains_key(&id.0) {
+            self.notice = Some(format!("Trigger {} already exists", id.0));
+            return false;
+        }
+        if self.rows.len() >= MAX_ROWS {
+            self.notice = Some("Too many triggers in this capture session".into());
+            return false;
+        }
+        true
+    }
+
+    /// Records the engine's answer to an add or replace as the row of `id`.
+    fn settle(
+        &mut self,
+        id: TriggerId,
+        once: bool,
+        enabled: bool,
+        result: Result<Vec<TriggerOutput>, canexus_core::trigger::TriggerError>,
+    ) {
+        let error = match result {
+            Ok(outputs) => {
+                for output in outputs {
+                    self.handle(output);
+                }
+                None
             }
-        });
+            Err(canexus_core::trigger::TriggerError::TooManyTriggers) => {
+                Some("The engine has no free trigger slot; delete a trigger first".to_owned())
+            }
+            Err(error) => Some(format!("Rejected by the engine: {error:?}")),
+        };
         let accepted = error.is_none();
         self.rows.insert(
             id.0,
@@ -446,7 +491,6 @@ impl TriggerHost {
                 enabled: enabled && accepted,
                 once,
                 disarmed: false,
-                removed: false,
                 last_fire: None,
                 error,
             },
@@ -719,7 +763,6 @@ impl TriggerHost {
         let rows = self
             .rows
             .iter()
-            .filter(|(_, row)| !row.removed)
             .map(|(id, row)| TriggerRowStatus {
                 id: TriggerId(*id),
                 enabled: row.enabled,
@@ -800,6 +843,17 @@ mod tests {
             ),
         )
         .rearm(rearm)
+    }
+
+    /// Trigger `id` firing on every frame with CAN identifier `can_id`.
+    fn on_id_with(id: u32, can_id: u16) -> TriggerConfig {
+        TriggerBuilder::new(
+            TriggerId(id),
+            Condition::frame(
+                FrameCondition::any().with_id(IdMatch::exact(CanId::standard(can_id).unwrap())),
+            ),
+        )
+        .build()
     }
 
     fn add(host: &mut TriggerHost, config: TriggerConfig, enabled: bool) {
@@ -1029,12 +1083,105 @@ mod tests {
         add(&mut host, on_id(2, RearmPolicy::Every).build(), true);
         host.apply(TriggerCommand::Remove(TriggerId(2)));
         host.feed(&[frame(0, 0, 2)], Duration::ZERO);
-        assert!(host.status().rows.is_empty(), "removed triggers are hidden");
+        let status = host.status();
+        assert!(status.rows.is_empty(), "removed triggers are gone");
+        assert!(status.notice.is_none());
         host.apply(TriggerCommand::Remove(TriggerId(99)));
         host.apply(TriggerCommand::SetEnabled(TriggerId(99), true));
-        // Re-adding a used identifier is refused instead of overwriting.
-        add(&mut host, on_id(2, RearmPolicy::Every).build(), true);
+        // Adding a live identifier again is refused instead of overwriting.
+        add(&mut host, on_id(3, RearmPolicy::Every).build(), true);
+        add(&mut host, on_id(3, RearmPolicy::Every).build(), true);
         assert!(host.status().notice.is_some());
+    }
+
+    #[test]
+    fn removals_and_edits_free_engine_slots_within_one_session() {
+        let slots = u32::try_from(EngineLimits::default().max_triggers).unwrap();
+        let mut host = TriggerHost::new();
+        for id in 1..=slots {
+            host.apply(TriggerCommand::Add {
+                config: on_id_with(id, 1),
+                enabled: true,
+            });
+        }
+        host.apply(TriggerCommand::Add {
+            config: on_id_with(slots + 1, 1),
+            enabled: true,
+        });
+        let full = host.status();
+        assert!(full
+            .rows
+            .last()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("no free"));
+        host.apply(TriggerCommand::Remove(TriggerId(slots + 1)));
+        host.apply(TriggerCommand::Remove(TriggerId(1)));
+        host.apply(TriggerCommand::Add {
+            config: on_id_with(slots + 2, 1),
+            enabled: true,
+        });
+        let status = host.status();
+        assert_eq!(status.rows.len(), slots as usize);
+        assert!(status.rows.iter().all(|row| row.error.is_none()));
+        // A full engine still accepts any number of edits.
+        let mut current = 2;
+        for next in 1_000..1_000 + 3 * slots {
+            host.apply(TriggerCommand::Replace {
+                old: TriggerId(current),
+                config: on_id_with(next, 1),
+                enabled: true,
+            });
+            current = next;
+        }
+        let status = host.status();
+        assert_eq!(status.rows.len(), slots as usize);
+        assert!(status.rows.iter().all(|row| row.error.is_none()));
+        host.feed(&[frame(0, 0, 1)], Duration::ZERO);
+        assert!(host.status().rows.iter().all(|row| row.stats.fires == 1));
+    }
+
+    #[test]
+    fn removing_a_collecting_trigger_publishes_its_incomplete_snapshot() {
+        let mut host = TriggerHost::new();
+        let config = on_id(1, RearmPolicy::Every)
+            .capture(CaptureConfig::new(1, 5))
+            .build();
+        add(&mut host, config, true);
+        host.feed(&[frame(0, 0, 1)], Duration::ZERO);
+        assert!(host.status().snapshots.is_empty());
+        host.apply(TriggerCommand::Remove(TriggerId(1)));
+        let status = host.status();
+        assert_eq!(status.snapshots.len(), 1);
+        assert!(status.snapshots[0].flags.post_incomplete);
+        assert!(status.rows.is_empty());
+    }
+
+    #[test]
+    fn an_accepted_replacement_keeps_the_disabled_state_and_order() {
+        let mut host = TriggerHost::new();
+        host.apply(TriggerCommand::Add {
+            config: on_id_with(1, 1),
+            enabled: true,
+        });
+        host.apply(TriggerCommand::Add {
+            config: on_id_with(2, 1),
+            enabled: true,
+        });
+        host.apply(TriggerCommand::Replace {
+            old: TriggerId(1),
+            config: on_id_with(3, 1),
+            enabled: false,
+        });
+        host.feed(&[frame(0, 0, 1)], Duration::ZERO);
+        let status = host.status();
+        let ids: Vec<_> = status.rows.iter().map(|row| row.id.0).collect();
+        assert_eq!(ids, vec![2, 3]);
+        assert!(!status.rows[1].enabled);
+        assert_eq!(status.rows[1].stats.fires, 0, "disabled replacement");
+        assert_eq!(status.rows[0].stats.fires, 1);
     }
 
     #[test]

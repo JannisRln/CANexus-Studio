@@ -29,6 +29,10 @@ Sans-IO: `TriggerEngine::on_frame(&Observed<CanFrame>)` and `on_time(Duration)` 
 
 Requirement statuses are unchanged.
 
+## Lifecycle increment (2026-12-14)
+
+`TriggerEngine::remove` frees a trigger's slot and reserved capture budget and keeps the evaluation order of the others. `TriggerEngine::replace` validates the new definition as if the old one were gone (so a full engine can still replace) and swaps it in place; on error the engine is unchanged. Both complete the retired trigger's collecting snapshots as incomplete. `len`, `is_empty` and `reserved_buffer_frames` expose the occupancy. Tests: `tests/trigger_lifecycle.rs`.
+
 ## Open decisions and follow-ups
 
 - Trigger expression text syntax (builder API only for now).

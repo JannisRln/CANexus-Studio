@@ -24,6 +24,13 @@
 //! heuristic: it counts events missing *from the stream fed to the engine*,
 //! including events the caller filtered out before feeding.
 //!
+//! # Lifecycle
+//!
+//! [`TriggerEngine::add`] takes a slot and reserves the worst-case capture
+//! buffer of the trigger; [`TriggerEngine::remove`] frees both, and
+//! [`TriggerEngine::replace`] swaps a definition atomically in place. Both
+//! complete the retired trigger's collecting snapshots as incomplete.
+//!
 //! # Condition syntax
 //!
 //! Triggers are built from typed values ([`Condition`], [`TriggerBuilder`]).
@@ -337,11 +344,58 @@ impl TriggerEngine {
 
     /// Validates and adds a trigger; evaluation order is insertion order.
     pub fn add(&mut self, config: TriggerConfig) -> Result<(), TriggerError> {
+        let trigger = self.compile(config, None)?;
+        self.triggers.push(trigger);
+        Ok(())
+    }
+
+    /// Removes a trigger and frees its slot and capture budget. Snapshots it
+    /// was still collecting complete as incomplete and are returned, as for
+    /// [`Self::set_enabled`]. The evaluation order of the remaining triggers
+    /// is unchanged.
+    pub fn remove(&mut self, id: TriggerId) -> Result<Vec<TriggerOutput>, TriggerError> {
+        let index = self.position(id)?;
+        let mut removed = self.triggers.remove(index);
+        Ok(finish_pending(&mut removed))
+    }
+
+    /// Atomically replaces trigger `old` by `config` at the same position in
+    /// the evaluation order. The new trigger is validated as if `old` were
+    /// already gone, so a full engine can still replace a trigger, and
+    /// `config.id` may equal `old`. On error the engine is unchanged and
+    /// `old` keeps running. On success the new trigger starts with fresh
+    /// state and counters (enabled, armed, empty history) and the snapshots
+    /// `old` was collecting complete as incomplete and are returned.
+    pub fn replace(
+        &mut self,
+        old: TriggerId,
+        config: TriggerConfig,
+    ) -> Result<Vec<TriggerOutput>, TriggerError> {
+        let index = self.position(old)?;
+        let trigger = self.compile(config, Some(index))?;
+        let mut previous = std::mem::replace(&mut self.triggers[index], trigger);
+        Ok(finish_pending(&mut previous))
+    }
+
+    /// Validates `config` against the limits and the triggers in the engine,
+    /// leaving out the one at `exclude`, and builds its runtime state.
+    fn compile(
+        &self,
+        config: TriggerConfig,
+        exclude: Option<usize>,
+    ) -> Result<Trigger, TriggerError> {
         let lim = self.limits;
-        if self.triggers.len() >= lim.max_triggers {
+        let others = || {
+            self.triggers
+                .iter()
+                .enumerate()
+                .filter(move |(index, _)| Some(*index) != exclude)
+                .map(|(_, t)| t)
+        };
+        if others().count() >= lim.max_triggers {
             return Err(TriggerError::TooManyTriggers);
         }
-        if self.triggers.iter().any(|t| t.id == config.id) {
+        if others().any(|t| t.id == config.id) {
             return Err(TriggerError::DuplicateTrigger(config.id));
         }
         config.condition.validate(lim.max_depth, lim.max_nodes)?;
@@ -373,11 +427,7 @@ impl TriggerEngine {
             }
             buffered = buffer_bound(*c);
         }
-        let used: usize = self
-            .triggers
-            .iter()
-            .map(|t| t.capture.map_or(0, buffer_bound))
-            .sum();
+        let used: usize = others().map(|t| t.capture.map_or(0, buffer_bound)).sum();
         if used.saturating_add(buffered) > lim.max_total_buffered_frames {
             return Err(TriggerError::BufferLimit);
         }
@@ -387,7 +437,7 @@ impl TriggerEngine {
             || Ring::new(0, None),
             |c| Ring::new(c.pre_frames, c.pre_bytes),
         );
-        self.triggers.push(Trigger {
+        Ok(Trigger {
             id: config.id,
             root,
             rearm: config.rearm,
@@ -400,8 +450,30 @@ impl TriggerEngine {
             prev_level: false,
             last_fire: None,
             stats: TriggerStats::default(),
-        });
-        Ok(())
+        })
+    }
+
+    /// Number of triggers in the engine (each holds one slot).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.triggers.len()
+    }
+
+    /// Whether the engine holds no trigger.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.triggers.is_empty()
+    }
+
+    /// Worst-case buffered frames reserved by the triggers' capture
+    /// configurations, the quantity bounded by
+    /// [`EngineLimits::max_total_buffered_frames`].
+    #[must_use]
+    pub fn reserved_buffer_frames(&self) -> usize {
+        self.triggers
+            .iter()
+            .map(|t| t.capture.map_or(0, buffer_bound))
+            .sum()
     }
 
     /// Enables or disables a trigger. Disabled triggers neither evaluate nor
@@ -443,6 +515,13 @@ impl TriggerEngine {
     #[must_use]
     pub const fn stats(&self) -> EngineStats {
         self.stats
+    }
+
+    fn position(&self, id: TriggerId) -> Result<usize, TriggerError> {
+        self.triggers
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or(TriggerError::UnknownTrigger(id))
     }
 
     fn find(&mut self, id: TriggerId) -> Result<&mut Trigger, TriggerError> {
@@ -571,6 +650,17 @@ impl TriggerEngine {
         }
         out
     }
+}
+
+/// Completes the snapshots a retired trigger was collecting as incomplete.
+fn finish_pending(t: &mut Trigger) -> Vec<TriggerOutput> {
+    t.pending
+        .drain(..)
+        .map(|p| {
+            t.stats.snapshots_completed += 1;
+            TriggerOutput::Snapshot(p.finish())
+        })
+        .collect()
 }
 
 /// Worst-case buffered frames: the ring, plus every pending snapshot holding
