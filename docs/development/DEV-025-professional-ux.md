@@ -47,3 +47,7 @@ Renderer-less tests exercise the local style boundary, Light/Dark, Compact/Comfo
 ### Originating-window Page creation
 
 The shared V2 creation form is now available from both root and detached page strips. Detached creation uses one WindowCommand transaction over the existing validated workspace and local window placement: the new user-named empty Page joins and becomes active in the originating window; the main window retains its selection. Redocking preserves it. Invalid name, duplicate identity and stale window requests leave both models unchanged. Added a transaction regression test. The last-page deletion/save gate remains coordinated with #374. Native qualification of detached creation and tab overflow remains pending.
+
+## Launcher V2 layout — 2026-12-13
+
+Two-pane launcher, launcher menu/status bars, Ctrl+N/Ctrl+O, empty work-area guidance and the form-menu text-field input repair are recorded in the [validation note](native-validation/DEV-025-launcher-v2.md). REQ-UX-020 native OS dialogs remain open.

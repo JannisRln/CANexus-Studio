@@ -315,6 +315,41 @@ def project_info():
     return _call("project_info", {})
 
 
+_WRITE_LEVELS = ("info", "warning", "error")
+_WRITE_MAX_BYTES = 1024
+_WRITE_MAX_JSON = 3000
+_WRITE_MARKER = "...[truncated]"
+
+
+def write(text, level="info"):
+    """Send a message to the application's Write Console.
+
+    The text is converted with str() and bounded to 1024 UTF-8 bytes; it is
+    shortened further if its JSON-escaped form would not fit one control-pipe
+    request. Longer text is truncated with a "...[truncated]" marker, never
+    rejected. The level must be "info", "warning" or "error"; anything else
+    raises ValueError. The host drops messages beyond its queue bound and
+    counts them; the call never blocks on the console.
+    """
+    if type(level) is not str or level not in _WRITE_LEVELS:
+        raise ValueError("level must be 'info', 'warning' or 'error'")
+    text = str(text).encode("utf-8", "replace").decode("utf-8")
+    keep = len(text)
+    if len(text.encode("utf-8")) > _WRITE_MAX_BYTES or len(json.dumps(text)) > _WRITE_MAX_JSON:
+        room = _WRITE_MAX_BYTES - len(_WRITE_MARKER)
+        keep = min(keep, room)
+        while True:
+            cut = text[:keep]
+            while len(cut.encode("utf-8")) > room:
+                cut = cut[:-1]
+            candidate = cut + _WRITE_MARKER
+            if len(json.dumps(candidate)) <= _WRITE_MAX_JSON or not cut:
+                break
+            keep = len(cut) * 3 // 4
+        text = candidate
+    _call("write", {"text": text, "level": level})
+
+
 def trace(limit=64, *, after=None):
     """Read a bounded trace page from the host-selected capture generation."""
     if type(limit) is not int or not 1 <= limit <= 64:
@@ -625,6 +660,7 @@ sdk.__doc__ = "Internal CANexus-Studio script API, IPC revision 1."
 sdk.ScriptApiError = ScriptApiError
 sdk.ping = ping
 sdk.project_info = project_info
+sdk.write = write
 sdk.trace = trace
 sdk.channels = channels
 sdk.subscription_stats = subscription_stats
