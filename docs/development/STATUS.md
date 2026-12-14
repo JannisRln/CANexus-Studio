@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-041 — Trigger engine remove and atomic replace (2026-12-14)
+
+- In Progress; owner/session: DEV-041 lifecycle session; branch `claude/sharp-ramanujan-wpcn75`, base `233407c8`. Owned scope: `canexus-core` `trigger.rs` and `tests/trigger_lifecycle.rs`, desktop `trigger_host.rs`, `trigger_panel.rs`, `trigger_model.rs` (docs only) and DEV-041 documents. No open PRs at start; no overlap.
+- `TriggerEngine::remove` and atomic `TriggerEngine::replace` free slots and capture budget within a capture session; the host routes Remove/Replace through them, the panel no longer counts retired slots or asks to restart capture. Partial REQ-TX-011/012/013 lifecycle; no requirement promoted. Script action dispatch and replay triggers remain open.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace --all-targets` (2398 passed, 0 failed, 57 ignored) passed, including the new core `trigger_lifecycle` tests (6) and three host regressions. Windows and exact-head CI pending; no native GUI check of the Trigger panel.
+
 ## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
 
 - Codex, `feat/measurement-widget`, base `f9a2e8b`. Built-in catalog registrations opt into the read-only Measurement widgets list with `.in_measurement()`. Trace, Graphics, Numeric Display and Bus Statistics participate across project pages. Native plugins remain excluded. No routing or persistence changes. Linux locked project_pages and measurement_configuration tests passed (26), including multiple instances, default exclusion and empty projects. Rustfmt and diff checks passed. Linux Xvfb native capture smoke passed. Manual list interaction remains unverified.
