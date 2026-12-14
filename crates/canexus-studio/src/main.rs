@@ -196,6 +196,10 @@ struct Trace {
     bus_events: trace_bus_events::BusEventView,
     jump_to_live_pending: bool,
     page_anchor: SequenceAnchor,
+    /// Display edge to show once a page requested by scrolling past the
+    /// opposite edge has arrived; keeps the rows next to the page boundary
+    /// in view instead of jumping to an arbitrary offset.
+    edge_landing: Option<PageEdge>,
     /// Whether this view's filter row is shown. Per view and transient; the
     /// Comparison Trace starts collapsed to leave rows visible in small windows.
     filters_open: bool,
@@ -234,6 +238,7 @@ impl Default for Trace {
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
+            edge_landing: None,
             filters_open: false,
             columns_open: false,
             side_tools: true,
@@ -259,6 +264,7 @@ impl Trace {
         controls.follow = true;
         self.jump_to_live_pending = true;
         self.page_anchor = SequenceAnchor::Latest;
+        self.edge_landing = None;
     }
 
     /// Applies a header sort. Manual chronological sorting pauses only this
@@ -418,6 +424,86 @@ fn left_vertical_end(
     const END_TOLERANCE: f32 = 1.0;
     let max_offset = content_height - viewport_height;
     was_following && max_offset > END_TOLERANCE && offset < max_offset - END_TOLERANCE
+}
+
+/// Display edge of a Trace table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PageEdge {
+    Top,
+    Bottom,
+}
+
+impl PageEdge {
+    const fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+}
+
+/// Edge a wheel gesture pushes against: the view already rests at that end
+/// and the wheel still scrolls beyond it. Positive `wheel` scrolls up.
+fn pushed_edge(
+    content_height: f32,
+    viewport_height: f32,
+    offset: f32,
+    wheel: f32,
+) -> Option<PageEdge> {
+    const EDGE_TOLERANCE: f32 = 1.0;
+    let max_offset = (content_height - viewport_height).max(0.0);
+    if wheel > 0.0 && offset <= EDGE_TOLERANCE {
+        Some(PageEdge::Top)
+    } else if wheel < 0.0 && offset >= max_offset - EDGE_TOLERANCE {
+        Some(PageEdge::Bottom)
+    } else {
+        None
+    }
+}
+
+/// Anchors of the retained pages before and after the shown sequence page.
+fn adjacent_pages(snapshot: &Snapshot) -> (Option<SequenceAnchor>, Option<SequenceAnchor>) {
+    let first = snapshot.rows.first().map(|event| event.id.sequence);
+    let last = snapshot.rows.last().map(|event| event.id.sequence);
+    let older = first
+        .filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first))
+        .map(SequenceAnchor::Before);
+    let newer = last
+        .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
+        .and_then(|last| last.checked_add(1))
+        .map(SequenceAnchor::AtOrAfter);
+    (older, newer)
+}
+
+/// Page to load when scrolling past `edge`; a descending sequence sort shows
+/// the newest rows at the top.
+fn edge_page(
+    edge: PageEdge,
+    descending: bool,
+    older: Option<SequenceAnchor>,
+    newer: Option<SequenceAnchor>,
+) -> Option<SequenceAnchor> {
+    match (edge, descending) {
+        (PageEdge::Top, false) | (PageEdge::Bottom, true) => older,
+        (PageEdge::Bottom, false) | (PageEdge::Top, true) => newer,
+    }
+}
+
+/// Vertical wheel movement this frame, excluding Shift (horizontal) and
+/// Ctrl/Cmd (zoom) gestures.
+fn vertical_wheel(ctx: &egui::Context) -> f32 {
+    ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } if !modifiers.shift && !modifiers.command && !modifiers.ctrl => Some(delta.y),
+                _ => None,
+            })
+            .sum()
+    })
 }
 
 /// Scroll-state salt per Trace mode, so modes never share a scroll offset.
@@ -985,9 +1071,7 @@ impl Panels<'_> {
             return;
         }
         let pending = snapshot.anchors[index] != trace.page_anchor;
-        let first = snapshot.rows.first().map(|event| event.id.sequence);
-        let last = snapshot.rows.last().map(|event| event.id.sequence);
-        let older = first.filter(|first| snapshot.oldest.is_some_and(|oldest| oldest < *first));
+        let (older, newer) = adjacent_pages(snapshot);
         if toolbar_icon(
             ui,
             ToolbarIcon::Older,
@@ -998,12 +1082,10 @@ impl Panels<'_> {
         )
         .clicked()
         {
-            trace.page_anchor = SequenceAnchor::Before(older.expect("enabled"));
+            trace.page_anchor = older.expect("enabled");
+            trace.edge_landing = None;
             trace.controls.get_mut(trace.mode).follow = false;
         }
-        let newer = last
-            .filter(|last| snapshot.newest.is_some_and(|newest| *last < newest))
-            .and_then(|last| last.checked_add(1));
         if toolbar_icon(
             ui,
             ToolbarIcon::Newer,
@@ -1014,7 +1096,8 @@ impl Panels<'_> {
         )
         .clicked()
         {
-            trace.page_anchor = SequenceAnchor::AtOrAfter(newer.expect("enabled"));
+            trace.page_anchor = newer.expect("enabled");
+            trace.edge_landing = None;
             trace.controls.get_mut(trace.mode).follow = false;
         }
         // Reserve this control in both page paths, even when it is disabled.
@@ -2002,6 +2085,23 @@ impl Panels<'_> {
                 let height = line_height + ui.spacing().item_spacing.y;
                 scroll = scroll.vertical_scroll_offset(trace_signals::live_end_offset(total_lines, height));
             }
+            // Scrolling past either end of a sequence page loads the adjacent
+            // retained page (live history or disk spill), like Older/Newer page.
+            let page_index = usize::from(*panel == Panel::ComparisonTrace);
+            let edge_paging = snapshot.query[page_index].is_none()
+                && mode == TraceMode::Chronological
+                && controls.sort == Column::Sequence;
+            let descending = controls.descending;
+            let page_ready = snapshot.anchors[page_index] == trace.page_anchor;
+            if page_ready && search_scroll.is_none() {
+                if let Some(edge) = trace.edge_landing.take() {
+                    let height = line_height + ui.spacing().item_spacing.y;
+                    scroll = scroll.vertical_scroll_offset(match edge {
+                        PageEdge::Top => 0.0,
+                        PageEdge::Bottom => trace_signals::live_end_offset(total_lines, height),
+                    });
+                }
+            }
             if let Some(frame_index) = search_scroll {
                 // Map row -> merged position -> line (child lines shift rows).
                 let height = line_height + ui.spacing().item_spacing.y;
@@ -2268,6 +2368,27 @@ impl Panels<'_> {
                     }
                 }
             });
+            let wheel = if edge_paging && page_ready && trace.edge_landing.is_none()
+                && ui.rect_contains_pointer(scroll_output.inner_rect)
+            {
+                vertical_wheel(ui.ctx())
+            } else {
+                0.0
+            };
+            if let Some(edge) = pushed_edge(
+                scroll_output.content_size.y,
+                scroll_output.inner_rect.height(),
+                scroll_output.state.clamped_offset().y,
+                wheel,
+            ) {
+                let (older, newer) = adjacent_pages(snapshot);
+                if let Some(anchor) = edge_page(edge, descending, older, newer) {
+                    trace.page_anchor = anchor;
+                    trace.edge_landing = Some(edge.opposite());
+                    trace.controls.get_mut(mode).follow = false;
+                    ui.ctx().request_repaint();
+                }
+            }
             if left_vertical_end(
                 follow,
                 scroll_output.content_size.y,
@@ -5942,7 +6063,9 @@ impl App {
                     trace.reset();
                 }
                 self.trace.page_anchor = SequenceAnchor::Latest;
+                self.trace.edge_landing = None;
                 self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+                self.comparison_trace.edge_landing = None;
                 // The replay window changed; old comparison references are invalid.
                 self.pending_plot_jump = None;
                 self.trace.diff_reference = None;
@@ -5976,7 +6099,9 @@ impl App {
         self.trace.reset_unseen();
         self.comparison_trace.reset_unseen();
         self.trace.page_anchor = SequenceAnchor::Latest;
+        self.trace.edge_landing = None;
         self.comparison_trace.page_anchor = SequenceAnchor::Latest;
+        self.comparison_trace.edge_landing = None;
         self.inspector_source = Panel::Trace;
         self.refresh_project_trace_source();
         self.frozen = [None, None];
@@ -9257,6 +9382,62 @@ mod tests {
         trace.set_sort(Column::Data);
         assert_eq!(trace.controls.get(TraceMode::Fixed).sort, Column::Data);
         assert!(trace.controls.get(TraceMode::Fixed).follow);
+    }
+
+    #[test]
+    fn wheel_past_an_edge_is_detected_only_at_that_edge() {
+        // Up at the top and down at the bottom push past the page.
+        assert_eq!(pushed_edge(1_000.0, 400.0, 0.0, 3.0), Some(PageEdge::Top));
+        assert_eq!(
+            pushed_edge(1_000.0, 400.0, 600.0, -3.0),
+            Some(PageEdge::Bottom)
+        );
+        assert_eq!(
+            pushed_edge(1_000.0, 400.0, 599.5, -3.0),
+            Some(PageEdge::Bottom)
+        );
+        // Scrolling away from an edge or inside the page never pages.
+        assert_eq!(pushed_edge(1_000.0, 400.0, 0.0, -3.0), None);
+        assert_eq!(pushed_edge(1_000.0, 400.0, 600.0, 3.0), None);
+        assert_eq!(pushed_edge(1_000.0, 400.0, 300.0, 3.0), None);
+        assert_eq!(pushed_edge(1_000.0, 400.0, 0.0, 0.0), None);
+        // A page shorter than the viewport rests at both edges.
+        assert_eq!(pushed_edge(300.0, 400.0, 0.0, 3.0), Some(PageEdge::Top));
+        assert_eq!(pushed_edge(300.0, 400.0, 0.0, -3.0), Some(PageEdge::Bottom));
+    }
+
+    #[test]
+    fn edge_paging_follows_the_sequence_sort_direction() {
+        let older = Some(SequenceAnchor::Before(10));
+        let newer = Some(SequenceAnchor::AtOrAfter(20));
+        assert_eq!(edge_page(PageEdge::Top, false, older, newer), older);
+        assert_eq!(edge_page(PageEdge::Bottom, false, older, newer), newer);
+        assert_eq!(edge_page(PageEdge::Top, true, older, newer), newer);
+        assert_eq!(edge_page(PageEdge::Bottom, true, older, newer), older);
+        assert_eq!(edge_page(PageEdge::Top, false, None, newer), None);
+        assert_eq!(PageEdge::Top.opposite(), PageEdge::Bottom);
+    }
+
+    #[test]
+    fn adjacent_pages_exist_only_inside_the_retained_range() {
+        let mut snapshot = captured_fixture();
+        let first = snapshot.rows.first().unwrap().id.sequence;
+        let last = snapshot.rows.last().unwrap().id.sequence;
+        snapshot.oldest = Some(first);
+        snapshot.newest = Some(last);
+        assert_eq!(adjacent_pages(&snapshot), (None, None));
+        // Older retained events exist below the page only past the first row.
+        snapshot.rows = snapshot.rows[1..].into();
+        let first = snapshot.rows.first().unwrap().id.sequence;
+        snapshot.newest = Some(last + 5);
+        assert_eq!(
+            adjacent_pages(&snapshot),
+            (
+                Some(SequenceAnchor::Before(first)),
+                Some(SequenceAnchor::AtOrAfter(last + 1))
+            )
+        );
+        assert_eq!(adjacent_pages(&Snapshot::default()), (None, None));
     }
 
     #[test]

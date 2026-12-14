@@ -1,10 +1,17 @@
 # Implementation status
 
+## DEV-008 / DEV-030 — Trace pages load on scroll (2026-12-14)
+
+- In Progress; owner/session: Trace scroll paging session; branch `claude/sharp-ramanujan-wpcn75`, base `3d9db198`. Owned scope: page navigation in `canexus-studio/src/main.rs` (`trace_table`, `page_controls`). No overlap with open PRs.
+- Owner report: only about 20 s are reachable by scrolling while RAM retention keeps growing. A Trace page holds at most `ROW_LIMIT` (2048) rows, and older retained events were reachable only through Older/Newer page. Scrolling past the top or bottom edge of a chronological sequence page now loads the adjacent retained page (RAM history or disk spill) and keeps the rows next to the page boundary in view; descending sequence sort pages in the opposite direction. Whole-history queries and Fixed mode keep the explicit page buttons. Page size and retention are unchanged; no requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2412 passed, 0 failed, 57 ignored; 3 new helper tests). Wheel paging was not exercised in a native GUI session.
+
 ## DEV-010 / DEV-029 — Project-mode Vector discovery feedback (2026-12-14)
 
 - In Progress; owner/session: Vector discovery UX session; branch `claude/sharp-ramanujan-wpcn75`, base `18676d75`. Owned scope: `canexus-studio/src/hardware_source.rs` (Device tab discovery and project-plan messages). No overlap with open PRs.
 - Owner report: a VN1640A "cannot be found" and Discover does not change the Device tab. In project mode, a successful discovery previously showed nothing (the found channels were never listed) and a project without declared channels only reported "must declare 1 to 8 channels". The Device tab now reports "N Vector channels found", lists the discovered channels while the project plan is incomplete, and directs the user to Project › Measurement configuration (Add channel). Discovery and capture logic are unchanged; no requirement promoted.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2409 passed, 0 failed, 57 ignored; 3 new in `hardware_source`). Not verified with a real VN1640A or on Windows natively.
+- Merged as `3d9db198` (PR [#423](https://github.com/JannisRln/CANexus-Studio/pull/423)) after all 6 PR checks passed on `d3fe881e` (workspace Rust and project-state, native desktop on Windows/Linux). Real VN1640A confirmation by the owner pending.
 
 ## DEV-011 / DEV-032 — Typed DBC attributes and cycle time (2026-12-14)
 
