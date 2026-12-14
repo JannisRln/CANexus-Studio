@@ -565,7 +565,7 @@ fn show_contents(ui: &mut egui::Ui, console: &mut WriteConsole, view: &mut Conso
                         if components::button(
                             ui,
                             ButtonKind::Secondary,
-                            "Clear",
+                            "Clear console",
                             !console.is_empty(),
                         )
                         .clicked()

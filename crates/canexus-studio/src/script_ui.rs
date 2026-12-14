@@ -1466,23 +1466,25 @@ impl ScriptUi {
             );
         }
         ui.separator();
-        components::text_field(
+        components::search_field_with_limit(
             ui,
+            "script-filter",
             "Filter scripts",
-            egui::TextEdit::singleline(&mut self.filter)
-                .char_limit(256)
-                .hint_text("Filter scripts…"),
-            false,
+            &mut self.filter,
+            "Script name or path",
+            256,
         );
         let filter = self.filter.to_lowercase();
         egui::ScrollArea::vertical()
             .id_salt("scripts-list")
             .max_height(240.0)
             .show(ui, |ui| {
+                let mut matched = false;
                 for (index, row) in self.rows.iter_mut().enumerate() {
                     if !row.expression.to_lowercase().contains(&filter) {
                         continue;
                     }
+                    matched = true;
                     ui.push_id(index, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let mut enabled = row.enabled;
@@ -1521,6 +1523,9 @@ impl ScriptUi {
                             }
                         });
                     });
+                }
+                if !matched && !filter.is_empty() {
+                    components::empty_state(ui, "No scripts match the filter.");
                 }
             });
         ui.separator();

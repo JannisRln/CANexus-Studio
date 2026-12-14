@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Widget search controls (2026-12-14)
+
+- In Progress, Codex on `codex/dev-025-widget-search` from `d2b0ceb`. Shared search component, Signal Explorer, plugin manager, script list and Write Console (REQ-UX-007, REQ-UX-014). Existing theme and density tokens.
+- Reset only the query, keep the field focused and distinguish clearing console history. Show unmatched script and plugin queries explicitly. Local project-state check passed. Headless regression and CI pending, native DPI and screen reader checks outstanding.
+
 ## DEV-008 — Trace export defaults to the project folder (2026-12-14)
 
 - In Progress; owner/session: Trace export default session; branch `claude/sharp-ramanujan-wpcn75`, base `167f1707`. Owned scope: `canexus-studio/src/trace_tools.rs` (export dialog), `main.rs` (project folder passed to the Trace views). No overlap with open PRs.
