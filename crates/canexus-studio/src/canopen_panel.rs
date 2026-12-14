@@ -51,7 +51,7 @@ impl Default for ViewPreferences {
             subindex: POSITION.subindex,
             filter: String::new(),
             descriptions: false,
-            live: false,
+            live: true,
             timeout_ms: 1000,
             bindings: Vec::new(),
             project_dir: None,
@@ -73,6 +73,7 @@ pub(crate) struct CanopenPanel {
     network: Result<Network, OperationError>,
     virtual_selection: Selection,
     live_selection: Selection,
+    bound_selection: Selection,
     address: Address,
     write: String,
     fault: Fault,
@@ -97,6 +98,7 @@ impl Default for CanopenPanel {
             network: Network::new(),
             virtual_selection: Selection::default(),
             live_selection: Selection::default(),
+            bound_selection: Selection::default(),
             address: POSITION,
             write: String::new(),
             fault: Fault::None,
@@ -104,7 +106,7 @@ impl Default for CanopenPanel {
             filter: String::new(),
             descriptions: DescriptionWorkbench::default(),
             show_descriptions: false,
-            show_live: false,
+            show_live: true,
             live_timeout_ms: 1000,
             live_read: live_read::Form::default(),
             virtual_nmt: Toolbar::default(),
@@ -172,7 +174,7 @@ impl CanopenPanel {
             .restore_bindings(preferences.project_dir, preferences.bindings);
         self.reset_live_session();
         if let Some(node) = NodeId::new(preferences.node) {
-            self.virtual_selection.toggle_node(ChannelId::new(0), node);
+            self.virtual_selection.select_node(ChannelId::new(0), node);
         }
     }
 
@@ -181,6 +183,7 @@ impl CanopenPanel {
         self.live_read.reset_session();
         self.virtual_selection = Selection::default();
         self.live_selection = Selection::default();
+        self.bound_selection = Selection::default();
         self.virtual_nmt = Toolbar::default();
         self.live_nmt = Toolbar::default();
         self.pending_nmt = None;
@@ -193,6 +196,7 @@ impl CanopenPanel {
         &mut self,
         ui: &mut egui::Ui,
         live: &crate::canopen_live::Snapshot,
+        name: Option<&str>,
         active: bool,
         read_status: &SdoStatus,
         tx: Option<&TxLink>,
@@ -219,10 +223,26 @@ impl CanopenPanel {
         } else {
             "Require a healthy channel and fresh selected-node heartbeat"
         };
-        if let Some((target, command)) =
-            self.live_nmt
-                .show(ui, self.live_selection, active, permitted, reason)
-        {
+        if let Some((target, command)) = self.live_nmt.show(
+            ui,
+            (self.live_selection, name),
+            active,
+            permitted,
+            reason,
+            |ui| {
+                ui.menu_button("Network", |ui| {
+                    if ui.button("Simulation").clicked() {
+                        self.show_live = false;
+                        ui.close();
+                    }
+                    if ui.button("EDS / DCF setup").clicked() {
+                        self.show_live = false;
+                        self.show_descriptions = true;
+                        ui.close();
+                    }
+                });
+            },
+        ) {
             if let (Some(link), Some((channel, _))) = (tx, selection) {
                 self.nmt_serial = self.nmt_serial.wrapping_add(1);
                 let request = nmt::Request {
@@ -279,21 +299,27 @@ impl CanopenPanel {
     pub(crate) fn show(
         &mut self,
         ui: &mut egui::Ui,
-        live: &crate::canopen_live::Snapshot,
+        source: (
+            &crate::canopen_live::Snapshot,
+            Option<&canexus_project::ProjectDefinition>,
+        ),
         active: bool,
         read_status: &SdoStatus,
         tx: Option<&TxLink>,
         service: Option<&crate::service_link::LiveService>,
     ) {
         design_system::native_scope(ui, |ui| {
-            self.show_contents(ui, live, active, read_status, tx, service);
+            self.show_contents(ui, source, active, read_status, tx, service);
         });
     }
 
     fn show_contents(
         &mut self,
         ui: &mut egui::Ui,
-        live: &crate::canopen_live::Snapshot,
+        source: (
+            &crate::canopen_live::Snapshot,
+            Option<&canexus_project::ProjectDefinition>,
+        ),
         active: bool,
         read_status: &SdoStatus,
         tx: Option<&TxLink>,
@@ -317,62 +343,79 @@ impl CanopenPanel {
                 "Measurement stopped before observed driver confirmation".into(),
             );
         }
-        let previous_tab = (self.show_descriptions, self.show_live);
-        components::toolbar_group(ui, |ui| {
-            if components::page_tab(ui, !self.show_descriptions && !self.show_live, "Simulation")
-                .clicked()
-            {
-                self.show_live = false;
-                self.show_descriptions = false;
-            }
-            if components::page_tab(ui, self.show_descriptions, "Device setup").clicked() {
-                self.show_live = false;
-                self.show_descriptions = true;
-            }
-            if components::page_tab(ui, self.show_live, "Live network").clicked() {
-                self.show_descriptions = false;
-                self.show_live = true;
-            }
-        });
-        if previous_tab != (self.show_descriptions, self.show_live) {
-            self.virtual_nmt.cancel();
-            self.live_nmt.cancel();
-        }
+        let (live, project) = source;
         if self.show_live {
+            use crate::canopen_live::Tool;
             if self.live_selection.channel.is_some_and(|selected| {
                 !live.pdo_channels().any(|(channel, _)| channel == selected)
+                    && !project.is_some_and(|p| (selected.get() as usize) < p.channels.len())
             }) {
                 self.live_selection = Selection::default();
             }
-            self.show_physical_nmt(ui, live, active, read_status, tx);
-            ui.separator();
-            self.descriptions.poll();
-            ui.collapsing("Assigned devices", |ui| {
-                self.descriptions.show_bindings(ui);
-                if ui.button("Manage EDS/DCF assignments").clicked() {
-                    self.show_live = false;
-                    self.show_descriptions = true;
+            if self.live_selection != self.bound_selection {
+                self.live_read.reset_session();
+                self.descriptions.reset_live_pdo();
+                self.bound_selection = self.live_selection;
+                if let Some(channel) = self.live_selection.channel {
+                    self.descriptions
+                        .select_target(channel, self.live_selection.node);
                 }
-            });
-            ui.collapsing("Object Dictionary · SDO read / write", |ui| {
-                self.live_read.show(
-                    ui,
-                    tx,
-                    read_status,
-                    &mut self.descriptions,
-                    self.live_timeout_ms,
-                );
-            });
-            ui.collapsing("Process data · PDO inspector", |ui| {
-                self.descriptions.show_live_pdo(ui, live, active);
-            });
-            crate::canopen_live::show_selectable(
+            }
+            let name = self
+                .live_selection
+                .channel
+                .and_then(|ch| project?.channels.keys().nth(ch.get() as usize))
+                .map(String::as_str);
+            self.show_physical_nmt(ui, live, name, active, read_status, tx);
+            if !self.show_live {
+                self.live_nmt.cancel();
+                self.bound_selection = Selection::default();
+                return;
+            }
+            ui.separator();
+            self.descriptions.poll_import(ui);
+            let bindings = self.descriptions.bindings().to_vec();
+            crate::canopen_live::workspace(
                 ui,
                 live,
                 active,
                 &mut self.live_timeout_ms,
-                Some(&mut self.live_selection),
+                &mut self.live_selection,
+                (project, &bindings),
+                |ui, tool, selection, timeout_ms| match (tool, selection.channel, selection.node) {
+                    (Tool::Favorites, Some(channel), Some(node)) => {
+                        self.descriptions.show_favorites(ui, live, (channel, node))
+                    }
+                    (Tool::Dictionary, Some(channel), Some(node)) => {
+                        self.live_read.show(
+                            ui,
+                            tx,
+                            read_status,
+                            &mut self.descriptions,
+                            timeout_ms,
+                            (channel, node),
+                        );
+                    }
+                    (Tool::Pdo, Some(channel), Some(node)) => {
+                        self.descriptions
+                            .show_live_pdo(ui, live, active, (channel, node));
+                    }
+                    (Tool::Descriptions, channel, node) => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("description-workspace")
+                            .show(ui, |ui| self.descriptions.show_for(ui, channel.zip(node)));
+                    }
+                    _ => {
+                        ui.weak("Select a node in the network tree.");
+                    }
+                },
             );
+            return;
+        }
+        if ui.button("Back to network").clicked() {
+            self.virtual_nmt.cancel();
+            self.show_descriptions = false;
+            self.show_live = true;
             return;
         }
         if self.show_descriptions {
@@ -388,6 +431,7 @@ impl CanopenPanel {
             let descriptions = std::mem::take(&mut self.descriptions);
             *self = Self::default();
             self.descriptions = descriptions;
+            self.show_live = false;
         }
         let Ok(network) = &mut self.network else {
             ui.colored_label(
@@ -422,7 +466,7 @@ impl CanopenPanel {
         };
         if let Some((target, command)) = self.virtual_nmt.show(
             ui,
-            self.virtual_selection,
+            (self.virtual_selection, None),
             active,
             available && network.authorized() && reachable,
             if !available {
@@ -434,6 +478,7 @@ impl CanopenPanel {
             } else {
                 "No selected destination is connected"
             },
+            |_| {},
         ) {
             self.message = Some(outcome(network.nmt(target, command), |()| {
                 "NMT delivered to virtual network. Check reported heartbeats.".into()
@@ -465,7 +510,7 @@ impl CanopenPanel {
                         ui.end_row();
                         for row in network.rows() {
                             if ui.selectable_label(self.virtual_selection.node == Some(row.id), format!("Node {}", row.id.get())).clicked() {
-                                self.virtual_selection.toggle_node(ChannelId::new(0), row.id);
+                                self.virtual_selection.select_node(ChannelId::new(0), row.id);
                                 self.message = None;
                                 self.write.clear();
                                 self.fault = Fault::None;

@@ -2,6 +2,14 @@
 
 CANexus-Studio is a cross-platform CAN engineering application in development.
 
+## CANopen Network Explorer
+
+Open **CANopen Network Explorer** and select a measurement channel or a node in the network tree. A channel targets every node on that channel and requires explicit broadcast confirmation. Selecting the same node again keeps it selected. The **Network** menu opens simulation and EDS / DCF setup.
+
+Use **EDS / DCF** to assign a device description. The **Object Dictionary** separates file values, verified readings and editable drafts. Read and Write select the operation. The final confirmation sends a request only on an eligible bench. One physical SDO operation is allowed per capture. **PDO** decodes retained frames using the selected description. Starred objects from the applied mapping show sampled trends in the node overview. **SYNC** counts received candidates. Both views are passive.
+
+**History** retains the latest 256 NMT, heartbeat change, boot-up and emergency events per channel alongside separate SDO and EMCY observations. A broadcast is visible on each node of its channel. Use Trace for continuous traffic.
+
 ## Virtual analyzer preview
 
 **Latest installer:** open the [successful main builds of the desktop workflow](https://github.com/JannisRln/CANexus-Studio/actions/workflows/craft-desktop-proof.yml?query=branch%3Amain+event%3Apush+is%3Asuccess); the top run is the newest installable build. Download `CANexus-Studio-windows-latest` (`*-setup.exe`) or `CANexus-Studio-ubuntu-24.04` (`*.deb`) from its *Artifacts* section (GitHub sign-in required; artifacts are kept 90 days). Documentation-only merges do not rebuild the installer, so that run can be older than the newest main commit; About and `--build-info` show its exact revision.
