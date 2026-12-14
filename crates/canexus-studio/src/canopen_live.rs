@@ -26,6 +26,8 @@ use std::{
 };
 
 mod diagnostic_history;
+mod workspace;
+pub(crate) use workspace::{workspace, Tool};
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CHANNELS: usize = canexus_core::app_service::MAX_PHYSICAL_ENDPOINTS;
@@ -86,6 +88,8 @@ struct ChannelSnapshot {
     bus_state: BusState,
     faulted: bool,
     bus_error_frames: u64,
+    sync_rx: u64,
+    events: Arc<std::collections::VecDeque<diagnostic_history::Change>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -210,6 +214,8 @@ struct ChannelState {
     bus_state: BusState,
     faulted: bool,
     bus_error_frames: u64,
+    sync_rx: u64,
+    events: Arc<std::collections::VecDeque<diagnostic_history::Change>>,
 }
 
 impl ChannelState {
@@ -264,6 +270,8 @@ impl<'a> Collector<'a> {
                 bus_state: BusState::Unknown,
                 faulted: false,
                 bus_error_frames: 0,
+                sync_rx: 0,
+                events: Arc::default(),
             })
             .collect();
         Self {
@@ -300,6 +308,13 @@ impl<'a> Collector<'a> {
                 continue;
             };
             channel.history.observe(event, now);
+            diagnostic_history::record_change(channel, event, now);
+            if event.direction == EventDirection::Rx
+                && frame.id().raw() == 0x80
+                && frame.data().len() <= 1
+            {
+                channel.sync_rx = channel.sync_rx.saturating_add(1);
+            }
             if event.timestamp.quality == TimestampQuality::Discontinuous {
                 channel.malformed = channel.malformed.saturating_add(1);
             }
@@ -468,6 +483,8 @@ impl<'a> Collector<'a> {
                     label: channel.label.clone(),
                     rows,
                     history: channel.history.snapshot(),
+                    sync_rx: channel.sync_rx,
+                    events: Arc::clone(&channel.events),
                     overflow_reports: channel.overflow_reports,
                     rejected_frames: channel.rejected_frames,
                     malformed: channel.malformed,
@@ -721,7 +738,7 @@ fn show_contents(
                                 if let Some(selection) = selection.as_deref_mut() {
                                     let selected = selection.channel == Some(channel.channel) && selection.node == Some(row.node);
                                     if ui.add_sized([MONITOR_COLUMNS[0].0, height], egui::Button::selectable(selected, label)).clicked() {
-                                        selection.toggle_node(channel.channel, row.node);
+                                        selection.select_node(channel.channel, row.node);
                                     }
                                 } else {
                                     monitor_cell(ui, MONITOR_COLUMNS[0].0, height, label, StatusKind::Neutral);
@@ -844,6 +861,98 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    #[test]
+    fn history_excludes_periodic_repeats_and_keeps_broadcasts() {
+        let output = Mutex::new(Snapshot::default());
+        let mut collector = Collector::new(SOURCE, vec![(ChannelId::new(0), "A".into())], &output);
+        collector.observe(
+            &[
+                event(0, 0, 0x701, &[5]),
+                event(0, 1, 0x701, &[5]),
+                event(0, 2, 0, &[2, 0]),
+                event(0, 3, 0x701, &[4]),
+                event(0, 4, 0x702, &[5]),
+            ],
+            ms(1),
+        );
+        drop(collector);
+        let snapshot = output.lock().unwrap();
+        let events = &snapshot.channels[0].events;
+        assert_eq!(events.len(), 4);
+        assert_eq!(events.iter().filter(|e| e.matches(1)).count(), 3);
+        assert_eq!(events.iter().filter(|e| e.matches(2)).count(), 2);
+    }
+
+    #[test]
+    fn sync_candidates_are_receive_only_and_channel_scoped() {
+        let output = Mutex::new(Snapshot::default());
+        let mut collector = Collector::new(
+            SOURCE,
+            vec![
+                (ChannelId::new(0), "A".into()),
+                (ChannelId::new(1), "B".into()),
+            ],
+            &output,
+        );
+        let mut tx = event(0, 3, 0x80, &[]);
+        tx.direction = EventDirection::Tx;
+        collector.observe(
+            &[
+                event(0, 0, 0x80, &[]),
+                event(0, 1, 0x80, &[1]),
+                event(1, 2, 0x80, &[1, 2]),
+                tx,
+            ],
+            ms(1),
+        );
+        drop(collector);
+        let snapshot = output.lock().unwrap();
+        assert_eq!(snapshot.channels[0].sync_rx, 2);
+        assert_eq!(snapshot.channels[1].sync_rx, 0);
+    }
+
+    #[test]
+    fn live_workspace_routes_only_node_tools_to_selected_node() {
+        use crate::canopen_panel::nmt_toolbar::Selection;
+        let output = Mutex::new(Snapshot::default());
+        let ch = ChannelId::new(0);
+        let mut collector = Collector::new(SOURCE, vec![(ch, "A".into())], &output);
+        collector.observe(&[event(0, 0, 0x703, &[5])], ms(1));
+        drop(collector);
+        let snapshot = output.lock().unwrap();
+        let ctx = egui::Context::default();
+        let mut selection = Selection::default();
+        selection.select_node(ch, NodeId::new(3).unwrap());
+        for (tab, expected) in [
+            ("Object Dictionary", Some(Tool::Dictionary)),
+            ("PDO", Some(Tool::Pdo)),
+            ("EDS / DCF", Some(Tool::Descriptions)),
+            ("History", None),
+            ("EMCY", None),
+            ("Overview", Some(Tool::Favorites)),
+        ] {
+            let mut shown = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let id = ui.make_persistent_id(("canopen-workspace-tab", true));
+                ui.ctx().data_mut(|d| d.insert_temp(id, tab));
+                workspace(
+                    ui,
+                    &snapshot,
+                    false,
+                    &mut 1000,
+                    &mut selection,
+                    (None, &[]),
+                    |_, tool, destination, _| {
+                        assert_eq!(destination.node, NodeId::new(3));
+                        shown = Some(tool);
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            assert!(shown == expected, "{tab}");
+        }
     }
 
     #[test]
