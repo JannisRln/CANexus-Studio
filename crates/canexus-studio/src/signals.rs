@@ -1093,9 +1093,6 @@ impl SignalWorkspace {
                 &mut self.search,
                 "name, ID (0x123), unit, value label",
             );
-            if ds::button(ui, ButtonKind::Quiet, "Clear", !self.search.is_empty()).clicked() {
-                self.search.clear();
-            }
             ui.monospace(format!("{selected}/{MAX_SELECTED} signals bound"));
         });
         if let Some(hub) = &self.hub {

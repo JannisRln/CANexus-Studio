@@ -1218,7 +1218,11 @@ impl PluginUi {
             if self.inventory.is_empty() {
                 ds::empty_state(ui, "No local package entries discovered.");
             }
-            for entry in self.inventory.iter().filter(|entry| entry.matches(query)) {
+            let mut entries = self.inventory.iter().filter(|entry| entry.matches(query)).peekable();
+            if !self.inventory.is_empty() && entries.peek().is_none() {
+                ds::empty_state(ui, "No installed packages match the search.");
+            }
+            for entry in entries {
                 ui.push_id(&entry.path, |ui| {
                     let title = entry.manifest.as_ref().map_or_else(
                         || entry.id.clone(),
@@ -1393,12 +1397,18 @@ impl PluginUi {
         self.render_inventory(ui, &query);
         ui.heading("Project requirements");
         let mut selected = self.selected.clone();
+        let mut matches = self
+            .rows
+            .iter()
+            .filter(|row| row.matches(&query))
+            .peekable();
+        let no_matches = !query.is_empty() && matches.peek().is_none();
         ds::table(ui, "project-plugin-list", true, |ui| {
             ds::table_header(ui, "Provider ID");
             ds::table_header(ui, "Metadata");
             ds::table_header(ui, "Runtime");
             ui.end_row();
-            for row in self.rows.iter().filter(|row| row.matches(&query)) {
+            for row in matches {
                 if ui
                     .selectable_label(selected.as_ref() == Some(&row.id), &row.id)
                     .clicked()
@@ -1422,6 +1432,9 @@ impl PluginUi {
                 ui.end_row();
             }
         });
+        if no_matches {
+            ds::empty_state(ui, "No project requirements match the search.");
+        }
         if selected != self.selected {
             self.selected = selected;
             self.consent = false;
