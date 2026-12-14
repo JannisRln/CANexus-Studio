@@ -4,7 +4,9 @@ CANexus-Studio is a cross-platform CAN engineering application in development.
 
 ## Virtual analyzer preview
 
-Install the Windows x64 or Ubuntu 24.04 amd64 package from the [desktop build workflow](https://github.com/JannisRln/CANexus-Studio/actions/workflows/craft-desktop-proof.yml). The preview includes virtual Classic CAN and CAN FD live capture, Start/Stop, a filterable Trace, and a frame inspector. See the [install and build guide](crates/canexus-studio/README.md).
+**Latest installer:** open the [successful main builds of the desktop workflow](https://github.com/JannisRln/CANexus-Studio/actions/workflows/craft-desktop-proof.yml?query=branch%3Amain+event%3Apush+is%3Asuccess); the top run is the newest installable build. Download `CANexus-Studio-windows-latest` (`*-setup.exe`) or `CANexus-Studio-ubuntu-24.04` (`*.deb`) from its *Artifacts* section (GitHub sign-in required; artifacts are kept 90 days). Documentation-only merges do not rebuild the installer, so that run can be older than the newest main commit; About and `--build-info` show its exact revision.
+
+Install the Windows x64 or Ubuntu 24.04 amd64 package from that build. The preview includes virtual Classic CAN and CAN FD live capture, Start/Stop, a filterable Trace, and a frame inspector. See the [install and build guide](crates/canexus-studio/README.md).
 
 ## Build the desktop from source
 

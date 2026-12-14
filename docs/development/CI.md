@@ -10,6 +10,8 @@ The objective is fast pre-release iteration without weakening the locked Windows
 | Push to main touching workspace crates, shared build inputs or CI workflows | Required | Required: native release, packaging and platform fixtures |
 | PR changing a native validation note under `docs/development/native-validation/` | Required | Required: the same full native PR suite; explicit opt-in for a selected revision |
 | Other PR/push to main (e.g. documentation only) | Required | Not automatically triggered |
+
+**Latest installer:** documentation-only main merges do not rebuild the desktop. The newest installable build is the top run of the [successful main builds of the desktop workflow](https://github.com/JannisRln/CANexus-Studio/actions/workflows/craft-desktop-proof.yml?query=branch%3Amain+event%3Apush+is%3Asuccess), even when newer documentation-only commits exist. Its artifacts `CANexus-Studio-windows-latest` and `CANexus-Studio-ubuntu-24.04` are kept 90 days.
 | Manual desktop dispatch on a selected branch | Dispatch workspace CI separately when needed | Full native suite plus standalone desktop fmt, Clippy and tests |
 
 **Merge policy:** do not merge failing or pending applicable checks. A Core-only PR affecting capture/session/Trace, native behavior or distribution must also pass the native desktop workflow at its current revision before merge, either by manual dispatch or an explicit validation-note opt-in. A previous unresolved native failure also requires a fresh native run. Run the full native workflow after integrating Core changes; investigate failures before further integration. This shifts automatic native feedback for isolated Core changes to main, not all Core quality checks. Hardware and manual accessibility acceptance remain separate.
