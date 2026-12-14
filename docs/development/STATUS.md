@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-008 / DEV-030 — Trace pages load on scroll (2026-12-14)
+
+- In Progress; owner/session: Trace scroll paging session; branch `claude/sharp-ramanujan-wpcn75`, base `3d9db198`. Owned scope: page navigation in `canexus-studio/src/main.rs` (`trace_table`, `page_controls`). No overlap with open PRs.
+- Owner report: only about 20 s are reachable by scrolling while RAM retention keeps growing. A Trace page holds at most `ROW_LIMIT` (2048) rows, and older retained events were reachable only through Older/Newer page. Scrolling past the top or bottom edge of a chronological sequence page now loads the adjacent retained page (RAM history or disk spill) and keeps the rows next to the page boundary in view; descending sequence sort pages in the opposite direction. Whole-history queries and Fixed mode keep the explicit page buttons. Page size and retention are unchanged; no requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2412 passed, 0 failed, 57 ignored; 3 new helper tests). Wheel paging was not exercised in a native GUI session.
+
 ## DEV-010 / DEV-029 — Project-mode Vector discovery feedback (2026-12-14)
 
 - In Progress; owner/session: Vector discovery UX session; branch `claude/sharp-ramanujan-wpcn75`, base `18676d75`. Owned scope: `canexus-studio/src/hardware_source.rs` (Device tab discovery and project-plan messages). No overlap with open PRs.
