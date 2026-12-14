@@ -11,6 +11,11 @@
 - Owner report (2026-12-14): first hardware traces with a Vector interface were captured in CANexus Studio; receive/trace only. **Transmission was not tested.** Recorded here as owner evidence for the RX/trace part of `first-hardware-test.md` (discovery, listen-only RX into Trace); the owner did not state the device model, bitrate, channel count, platform or which optional steps (DBC, bus statistics, bus events, export) were covered.
 - Still open: Receive + Transmit, measurement-bound TX readiness and Send/sequence steps (DEV-012), multi-channel and bus-event steps, PCAN TX and Linux VN16xx. DEV-010 stays In Progress; no requirement promoted.
 
+## DEV-025 — Active Trace filter summary
+
+- In Progress, Codex on `codex/dev-025-active-trace-filters` from `ecb74146`. Trace summary and per-field actions in main.rs. REQ-TRACE-059/060 and proposed REQ-TRACE-011. PR #433 passed all post-merge workflows.
+- Collapsed field and group shortcuts open the corresponding editor. Field removal shows the expression, bypass remains visible, and the collapsed clear action only appears for field filters. Linux Rust 1.100.0 desktop build, Clippy, project state and 1,036 tests passed (8 ignored). Focused X11 run with a stopped demo capture passed individual removal, bypass navigation and field retention. Full CI pending.
+
 ## DEV-025 — Trace filter dock (2026-12-14)
 
 - In Progress, Codex on `codex/dev-025-trace-filter-dock` from `c914b54`. REQ-TRACE-059/060, REQ-UX-025. Trace editor placement, icons, rule controls and project widget preferences. No query or capture changes.

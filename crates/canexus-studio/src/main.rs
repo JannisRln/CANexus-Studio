@@ -927,16 +927,85 @@ fn comparison_filters_accessible_name(active: usize) -> String {
     }
 }
 
-/// Number of active view filters (columns, signal filter and named groups).
-fn active_view_filter_count(controls: &ModeControls, mode: TraceMode) -> usize {
-    active_filter_columns(controls, mode).len()
-        + usize::from(controls.signal_filter_active())
-        + controls.groups.active_count()
+/// Field expressions and named groups have independent reset semantics.
+#[derive(Debug, PartialEq, Eq)]
+struct FilterSummary {
+    fields: usize,
+    groups: usize,
+    bypass: bool,
 }
 
-/// Text of the compact summary chip shown while the editor is collapsed.
-fn active_filter_chip_label(active: usize) -> Option<String> {
-    (active > 0).then(|| format!("{active} active"))
+impl FilterSummary {
+    fn new(controls: &ModeControls, mode: TraceMode) -> Self {
+        Self {
+            fields: active_filter_columns(controls, mode).len()
+                + usize::from(controls.signal_filter_active()),
+            groups: controls.groups.active_count(),
+            bypass: controls.groups.bypass,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.fields + self.groups
+    }
+
+    fn group_label(&self) -> Option<String> {
+        if self.bypass {
+            Some("Pass / Stop · Off".into())
+        } else {
+            (self.groups > 0).then(|| format!("Pass / Stop ({})", self.groups))
+        }
+    }
+}
+
+fn collapsed_filters(ui: &mut egui::Ui, trace: &mut Trace, mode: TraceMode) {
+    let summary = FilterSummary::new(trace.controls.get(mode), mode);
+    if summary.total() == 0 && !summary.bypass {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if summary.fields > 0 {
+            if toolbar_icon(
+                ui,
+                ToolbarIcon::ClearFilter,
+                "Clear filters",
+                "Clear field and signal expressions. Pass / Stop groups stay unchanged.",
+                None,
+                true,
+            )
+            .clicked()
+            {
+                trace.controls.get_mut(mode).clear_filters();
+                ui.ctx().request_repaint();
+            }
+            if ui
+                .button(format!("Fields ({})", summary.fields))
+                .on_hover_text("Edit field and signal filters for this Trace")
+                .clicked()
+            {
+                trace.open_filters(false);
+            }
+        }
+        if let Some(label) = summary.group_label() {
+            if ui
+                .button(label)
+                .on_hover_text("Edit Pass / Stop groups and bypass")
+                .clicked()
+            {
+                trace.open_filters(true);
+            }
+        }
+    });
+}
+
+impl Trace {
+    fn open_filters(&mut self, groups: bool) {
+        self.filters_open = true;
+        self.filter_ui.groups_open = groups;
+        if self.tool_edge.is_side() {
+            self.columns_open = false;
+        }
+    }
 }
 
 /// Label of the filter toggle; a collapsed view reports its active filter count.
@@ -1344,9 +1413,7 @@ impl Panels<'_> {
                 }
             }
             let controls = trace.controls.get_mut(mode);
-            let active = active_filter_columns(controls, mode).len()
-                + usize::from(controls.signal_filter_active())
-                + controls.groups.active_count();
+            let active = FilterSummary::new(controls, mode).total();
             let filter_name = filters_toggle_label(trace.filters_open, active);
             let filter_icon = if active > 0 {
                 ToolbarIcon::ActiveFilter
@@ -1370,9 +1437,10 @@ impl Panels<'_> {
                     .accessible_name(comparison_filters_accessible_name(active));
             }
             if toggle.clicked() {
-                trace.filters_open = !trace.filters_open;
-                if trace.tool_edge.is_side() && trace.filters_open {
-                    trace.columns_open = false;
+                if trace.filters_open {
+                    trace.filters_open = false;
+                } else {
+                    trace.open_filters(trace.filter_ui.groups_open);
                 }
             }
             let columns = toolbar_icon(
@@ -1477,28 +1545,7 @@ impl Panels<'_> {
         let dbc = preset_ui.dbc;
         let project_dir = preset_ui.project_dir;
         if !trace.filters_open {
-            // Collapsed editor: never hide that the view is filtered.
-            let controls = trace.controls.get_mut(mode);
-            let active = active_view_filter_count(controls, mode);
-            if let Some(label) = active_filter_chip_label(active) {
-                ui.horizontal(|ui| {
-                    if toolbar_icon(
-                        ui,
-                        ToolbarIcon::ClearFilter,
-                        "Clear filters",
-                        "Clear column and text signal filters; named Pass/Stop groups are retained.",
-                        None,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        controls.clear_filters();
-                        ui.ctx().request_repaint();
-                    }
-                    ui.label(egui::RichText::new(label).strong())
-                        .on_hover_text("This view is filtered; capture is unchanged.");
-                });
-            }
+            collapsed_filters(ui, trace, mode);
         }
         if trace.filters_open || trace.columns_open {
             let edge = trace.tool_edge;
@@ -2542,9 +2589,13 @@ fn trace_filter_action_bar(
                     active_open = false;
                     ui.ctx().request_repaint();
                 }
-                let count = active_filter_columns(controls, mode).len()
-                    + usize::from(controls.signal_filter_active());
-                if ui.button(format!("Active filters: {count}")).clicked() {
+                let count = FilterSummary::new(controls, mode).fields;
+                if ui
+                    .button(format!("Active ({count})"))
+                    .accessible_name(format!("Active filters: {count}"))
+                    .on_hover_text("Show field expressions and remove them individually")
+                    .clicked()
+                {
                     active_open = !active_open;
                     ui.ctx().request_repaint();
                 }
@@ -2558,12 +2609,17 @@ fn trace_filter_action_bar(
                 );
             });
             if active_open {
-                ui.vertical(|ui| {
-                    if active_filter_actions(ui, controls, mode) {
-                        active_open = false;
-                        ui.ctx().request_repaint();
-                    }
-                });
+                // Keep the remaining expressions reachable in short top/bottom docks.
+                egui::ScrollArea::vertical()
+                    .id_salt("active-field-expressions")
+                    .max_height(ui.available_height().min(120.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if active_filter_actions(ui, controls, mode) {
+                            active_open = false;
+                            ui.ctx().request_repaint();
+                        }
+                    });
             }
             ui.ctx()
                 .data_mut(|data| data.insert_temp(active_id, active_open));
@@ -2576,19 +2632,37 @@ fn active_filter_actions(ui: &mut egui::Ui, controls: &mut ModeControls, mode: T
     let active = active_filter_columns(controls, mode);
     let signal = controls.signal_filter_active();
     if active.is_empty() && !signal {
-        ui.label("No active view filters");
+        ui.label("No active field filters");
     }
-    if signal && ui.button("Clear Signal filter").clicked() {
+    if signal && clear_expression_button(ui, "Signal", &controls.signal) {
         controls.signal.clear();
         return true;
     }
     for &&(column, label, _) in &active {
-        if ui.button(format!("Clear {label} filter")).clicked() {
+        let expression = match column {
+            Column::Format => controls.format.map(format_name).unwrap_or_default(),
+            Column::Dir => controls
+                .dir
+                .map(trace_format::direction_name)
+                .unwrap_or_default(),
+            _ => controls
+                .column_filter_text_mut(column)
+                .map(|s| s.as_str())
+                .unwrap_or_default(),
+        };
+        if clear_expression_button(ui, label, expression) {
             controls.clear_column_filter(column);
             return true;
         }
     }
     false
+}
+
+fn clear_expression_button(ui: &mut egui::Ui, label: &str, expression: &str) -> bool {
+    ui.add(egui::Button::new(format!("×  {label}   {expression}")).truncate())
+        .accessible_name(format!("Clear {label} filter"))
+        .on_hover_text(format!("Remove {label} filter: {expression}"))
+        .clicked()
 }
 
 fn column_filter_menu(
@@ -9140,20 +9214,52 @@ mod tests {
     }
 
     #[test]
-    fn active_filter_summary_is_visible_only_when_filtering() {
-        assert_eq!(active_filter_chip_label(0), None);
-        assert_eq!(active_filter_chip_label(2).as_deref(), Some("2 active"));
+    fn field_reset_preserves_named_groups_and_bypass_is_explicit() {
+        let mode = TraceMode::Chronological;
         let mut trace = Trace::default();
-        let controls = trace.controls.get_mut(TraceMode::Chronological);
-        assert_eq!(
-            active_view_filter_count(controls, TraceMode::Chronological),
-            0
-        );
+        let controls = trace.controls.get_mut(mode);
+        assert_eq!(FilterSummary::new(controls, mode).total(), 0);
+        let key = controls.groups.groups[0].key;
+        controls
+            .groups
+            .add_targets(
+                key,
+                &[trace_filter_groups::Target {
+                    id: 0x123,
+                    extended: false,
+                    channel: None,
+                    dbc: None,
+                }],
+            )
+            .unwrap();
+        controls.groups.groups[0].enabled = true;
         controls.id = "123".into();
+        controls.signal = "Speed > 0".into();
+        assert_eq!(FilterSummary::new(controls, mode).total(), 3);
+        controls.clear_filters();
+        let groups_only = FilterSummary::new(controls, mode);
+        assert_eq!(groups_only.fields, 0);
         assert_eq!(
-            active_view_filter_count(controls, TraceMode::Chronological),
-            1
+            groups_only.group_label().as_deref(),
+            Some("Pass / Stop (1)")
         );
+        controls.groups.bypass = true;
+        let bypassed = FilterSummary::new(controls, mode);
+        assert_eq!(bypassed.total(), 0);
+        assert_eq!(bypassed.group_label().as_deref(), Some("Pass / Stop · Off"));
+    }
+
+    #[test]
+    fn opening_filter_summary_selects_the_requested_tab_in_one_view() {
+        let mut trace = Trace {
+            columns_open: true,
+            ..Trace::default()
+        };
+        trace.open_filters(true);
+        assert!(trace.filters_open && trace.filter_ui.groups_open);
+        assert!(!trace.columns_open);
+        trace.open_filters(false);
+        assert!(trace.filters_open && !trace.filter_ui.groups_open);
     }
 
     #[test]

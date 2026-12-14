@@ -617,6 +617,16 @@ def verify_trace_filters():
     click_at_screen_position("Add Stop filter", "button")
     find("Enable Stop filter 2", "check box")
     assert_ids({"123"})
+    # The collapsed shortcuts distinguish field expressions from bypassed groups.
+    click_at_screen_position("Bypass", "check box")
+    click("Filters", "toggle button")
+    find("Fields (1)", "button")
+    click_at_screen_position("Pass / Stop · Off", "button")
+    click_at_screen_position("Bypass", "check box")
+    click("Filters", "toggle button")
+    click_at_screen_position("Fields (1)", "button")
+    assert_ids({"123"})
+    click_at_screen_position("Pass / Stop", "toggle button")
     click_at_screen_position("Fields", "toggle button")
     poll(lambda nodes: True if trace_entry_value(nodes, "CAN ID") == "123" else None,
          "switching from Pass / Stop lost the expression")
