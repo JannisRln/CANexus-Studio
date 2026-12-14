@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-029 / DEV-035 — Graphical project DBC management (2026-12-14)
+
+- In Progress; owner/session: project DBC management session; branch `claude/sharp-ramanujan-wpcn75`, base `99580f2f`. Owned scope: `canexus-project` (`definition.rs`, `parse.rs`, `workspace_save.rs`, `tests/dbc_channels.rs`), desktop `project_ui.rs`, `signals.rs`, `main.rs` (saved-DBC republish only); DEV-DEC-032 and the project model schema example. No overlap with open PRs.
+- Owner request: manage project DBCs graphically, including priority and channel assignment. The Measurement Configuration (legacy editor and page widget) lists the project DBCs in priority order with drag and Up/Down reordering, an All-channels/logical-channel selector per DBC, Add DBC… (project-local `.dbc` only) and Remove. Edits are part of the unified project save; a saved edit re-imports only the project DBCs with their scopes. New optional `[dbc_channels]` table (DEV-DEC-032). Project DBC imports now use the project scope instead of the manual import selector. Partial REQ-DBC-001/006 and REQ-PROJ-012 coverage; no requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2421 passed, 0 failed, 57 ignored; 9 new). No native GUI session: drag reordering and the file picker were exercised only through code paths and synthetic egui rendering.
+
 ## DEV-008 / DEV-030 — Trace pages load on scroll (2026-12-14)
 
 - In Progress; owner/session: Trace scroll paging session; branch `claude/sharp-ramanujan-wpcn75`, base `3d9db198`. Owned scope: page navigation in `canexus-studio/src/main.rs` (`trace_table`, `page_controls`). No overlap with open PRs.

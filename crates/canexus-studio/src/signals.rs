@@ -22,7 +22,6 @@ use canexus_core::{
     },
     event::{Observed, RawEventId},
 };
-use canexus_project::RevisionedInput;
 use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
@@ -509,7 +508,7 @@ pub struct SignalWorkspace {
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
     /// Project DBC files still to be imported, in project order.
-    project_queue: VecDeque<RevisionedInput>,
+    project_queue: VecDeque<crate::project_ui::ProjectDbcInput>,
     /// Incremented per project application; stale project jobs are dropped.
     project_generation: u64,
     /// Project generation of the running job, `None` for a manual load.
@@ -627,10 +626,10 @@ impl SignalWorkspace {
     /// time through the normal [`DbcLoadJob`] path from [`Self::poll`]; a
     /// failing file is reported in [`Self::project_notes`] and does not stop
     /// the others (REQ-PATH-012).
-    pub fn apply_project_dbcs(&mut self, inputs: Vec<RevisionedInput>) {
+    pub fn apply_project_dbcs(&mut self, inputs: Vec<crate::project_ui::ProjectDbcInput>) {
         self.dbc_start_dir = inputs
             .first()
-            .and_then(|input| input.path().parent())
+            .and_then(|(input, _)| input.path().parent())
             .map(Path::to_path_buf);
         let old = std::mem::take(&mut self.project_ids);
         // Project widgets already own their portable bindings, including unresolved ones.
@@ -753,7 +752,7 @@ impl SignalWorkspace {
         if self.load_job.is_some() {
             return;
         }
-        let Some(input) = self.project_queue.pop_front() else {
+        let Some((input, scope)) = self.project_queue.pop_front() else {
             return;
         };
         if self.library.slots().len() >= MAX_DBC_FILES {
@@ -765,7 +764,8 @@ impl SignalWorkspace {
         }
         let id = self.library.allocate_id();
         self.job_generation = Some(self.project_generation);
-        self.load_job = Some(DbcLoadJob::start_project_file(id, input, self.load_scope));
+        // The project's scope, never the manual-import selection.
+        self.load_job = Some(DbcLoadJob::start_project_file(id, input, scope));
     }
 
     fn start_load(&mut self, job: impl FnOnce(DbcSourceId, ChannelScope) -> DbcLoadJob) {
@@ -1835,7 +1835,7 @@ fn show_numeric(
 }
 
 /// Offers `.dbc` files only.
-const DBC_FILTER: FileFilter = FileFilter {
+pub(crate) const DBC_FILTER: FileFilter = FileFilter {
     extensions: &["dbc"],
     allow_folder: false,
 };
