@@ -14,6 +14,10 @@ pub enum ToolbarIcon {
     Filter,
     ActiveFilter,
     Columns,
+    DockLeft,
+    DockRight,
+    DockTop,
+    DockBottom,
     Export,
     Apply,
     Save,
@@ -238,6 +242,29 @@ pub fn paint_icon(
             if matches!(icon, ToolbarIcon::ActiveFilter) {
                 painter.circle_filled(point((7.0, 6.0)), 2.0 * icon_scale, stroke.color);
             }
+        }
+        ToolbarIcon::DockLeft
+        | ToolbarIcon::DockRight
+        | ToolbarIcon::DockTop
+        | ToolbarIcon::DockBottom => {
+            line(&[
+                (-7.0, -6.0),
+                (7.0, -6.0),
+                (7.0, 6.0),
+                (-7.0, 6.0),
+                (-7.0, -6.0),
+            ]);
+            let (a, b) = match icon {
+                ToolbarIcon::DockLeft => ((-6.0, -5.0), (-3.0, 5.0)),
+                ToolbarIcon::DockRight => ((3.0, -5.0), (6.0, 5.0)),
+                ToolbarIcon::DockTop => ((-6.0, -5.0), (6.0, -2.0)),
+                _ => ((-6.0, 2.0), (6.0, 5.0)),
+            };
+            painter.rect_filled(
+                egui::Rect::from_two_pos(point(a), point(b)),
+                0.0,
+                stroke.color,
+            );
         }
         ToolbarIcon::Columns => {
             line(&[
