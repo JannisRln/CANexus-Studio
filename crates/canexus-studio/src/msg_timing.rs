@@ -282,8 +282,9 @@ pub struct TimingSnapshot {
     pub cycle_messages: usize,
     /// Timeout policy of the rows.
     pub policy: Option<TimeoutPolicy>,
-    /// Rows in channel, then identifier order.
-    pub rows: Vec<TimingRow>,
+    /// Rows in channel, then identifier order; shared, so the UI copies a
+    /// snapshot every frame without copying the rows.
+    pub rows: Arc<[TimingRow]>,
     /// More cycle-time messages existed than [`MAX_DBC_TIMING_MESSAGES`].
     pub truncated: bool,
     /// Capture loss events that fenced every stream.
@@ -474,7 +475,7 @@ impl TimingCollector {
             configured: self.setup.is_some(),
             cycle_messages: self.cycle_messages,
             policy: self.setup.as_ref().map(|setup| setup.policy),
-            rows,
+            rows: rows.into(),
             truncated: self.truncated,
             loss_fences: self.loss_fences,
             untimed_channels: self.untimed_channels,

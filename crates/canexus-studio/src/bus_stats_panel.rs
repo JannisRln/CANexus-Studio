@@ -670,7 +670,8 @@ mod tests {
                 row("Fine", 5, TimeoutState::WithinLimit),
                 row("Missing", 0, TimeoutState::Unknown),
                 row("Late", 3, TimeoutState::Exceeded),
-            ],
+            ]
+            .into(),
             truncated: false,
             loss_fences: 1,
             untimed_channels: false,
@@ -699,10 +700,11 @@ mod tests {
     #[test]
     fn copied_timing_table_holds_every_matching_row_with_a_header() {
         let mut timing = timing_fixture();
-        let template = timing.rows[0].clone();
+        let mut rows = timing.rows.to_vec();
         for _ in 0..TIMING_ROW_LIMIT {
-            timing.rows.push(template.clone());
+            rows.push(rows[0].clone());
         }
+        timing.rows = rows.into();
         let text = timing_tsv(&timing, "");
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 1 + 3 + TIMING_ROW_LIMIT, "not truncated");
