@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-009 — Explicit long diagnostic dispatch (2026-12-14)
+
+- In Progress; owner/session: M1 diagnostic qualification; branch `feat/DEV-009-dispatch-long-diagnostics`, base `c914b541`. Scope: existing DEV-009 diagnostic workflow, report-runner evidence validation/tests and DEV-009 benchmark documentation; no desktop or Core changes. PR #429 and the widget-search scope do not overlap; no competing capture implementation.
+- REQ-ARCH-035 / REQ-CORE-005: expose the existing sustained and burst diagnostic profiles as explicit manual Actions choices, preserve PR smoke and improve report evidence. Hosted diagnostics are not dedicated reference-host qualification. Local checkout DNS and Cargo unavailable; no Rust or performance test results claimed.
+
 ## DEV-025 — Widget search controls (2026-12-14)
 
 - In Progress, Codex on `codex/dev-025-widget-search` from `d2b0ceb`. Shared search component, Signal Explorer, plugin manager, script list and Write Console (REQ-UX-007, REQ-UX-014). Existing theme and density tokens.
