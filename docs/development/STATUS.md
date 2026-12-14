@@ -10,7 +10,7 @@
 
 Codex on `feat/DEV-025-native-dialogs`, [PR #427](https://github.com/JannisRln/CANexus-Studio/pull/427), updated to `7516f77`. Studio now uses the pinned craft-dialogs queue for file, folder and save requests. Existing validation and explicit actions remain in each form. This supersedes the inline picker in the historical launcher evidence. Save dialogs use the suggested export path from PR #426.
 
-Local Linux X11 smoke with Zenity verified selecting a TOML file into the launcher and cancelling folder selection without changing the path. Craft override tests exercise file, folder and save routing. The pre-merge branch passed local Studio Clippy and 1,021 tests with eight ignored. Interactive Windows and Linux portal checks remain open.
+Local Linux X11 smoke with Zenity verified selecting a TOML file into the launcher and cancelling folder selection without changing the path. Craft override tests exercise file, folder and save routing. Local Studio Clippy and 1,023 tests passed with eight ignored after integrating #426. The X11 startup and restart test passed with a private D-Bus FileChooser fixture that verifies the parent window and single-directory request. Interactive Windows and Linux portal checks remain open.
 
 ## DEV-029 / DEV-035 — Graphical project DBC management (2026-12-14)
 

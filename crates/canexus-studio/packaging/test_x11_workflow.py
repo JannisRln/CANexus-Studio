@@ -1556,6 +1556,65 @@ def verify_floating_panels(app):
     print("Passed Craft panel float/redock, keyboard commands, layout save/restore, and Inspector selection")
 
 
+def choose_project_folder(directory):
+    """Answer Studio's native folder request on the test's private D-Bus."""
+    from gi.repository import Gio
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    name = "org.freedesktop.portal.Desktop"
+    path = "/org/freedesktop/portal/desktop"
+    interface = Gio.DBusNodeInfo.new_for_xml("""
+        <node><interface name="org.freedesktop.portal.FileChooser">
+          <method name="OpenFile">
+            <arg type="s" direction="in"/><arg type="s" direction="in"/>
+            <arg type="a{sv}" direction="in"/><arg type="o" direction="out"/>
+          </method>
+        </interface></node>
+    """)
+    requests = []
+
+    def respond(connection, sender, _path, _interface, _method, parameters, invocation):
+        parent, title, options = parameters.unpack()
+        requests.append((parent, title, options))
+        client = sender[1:].replace(".", "_")
+        handle = f"{path}/request/{client}/{options['handle_token']}"
+        invocation.return_value(GLib.Variant("(o)", (handle,)))
+        results = {"uris": GLib.Variant("as", [directory.as_uri()])}
+        connection.emit_signal(sender, handle, "org.freedesktop.portal.Request",
+                               "Response", GLib.Variant("(ua{sv})", (0, results)))
+
+    registration = bus.register_object(path, interface.interfaces[0], respond)
+    acquired = []
+    owner = Gio.bus_own_name_on_connection(
+        bus, name, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+        lambda *_: acquired.append(True), lambda *_: acquired.append(False),
+    )
+
+    def dispatch():
+        context = GLib.MainContext.default()
+        while context.pending():
+            context.iteration(False)
+        return acquired or None
+
+    try:
+        assert poll(lambda _: dispatch(), "test portal did not start") == [True]
+        click("Browse folders…")
+
+        def selected(nodes):
+            dispatch()
+            if trace_entry_value(nodes, "Project folder") == str(directory):
+                return True
+
+        poll(selected, "native chooser did not populate Project folder")
+        assert len(requests) == 1, requests
+        parent, title, options = requests[0]
+        assert parent.startswith("x11:") and title == "Choose project folder", requests
+        assert options["directory"] and not options.get("multiple"), requests
+    finally:
+        Gio.bus_unown_name(owner)
+        bus.unregister_object(registration)
+
+
 def verify_project_start(restart=False):
     """Normal desktop startup must require explicit project and page creation."""
     state = Path(os.environ["XDG_STATE_HOME"])
@@ -1591,13 +1650,7 @@ def verify_project_start(restart=False):
     (directory / "firmware.c").write_text("unchanged", encoding="utf-8")
     click("New project", "toggle button")
     enter("Project name", "Startup fixture")
-    click("Browse folders…")
-    enter("Location", str(directory))
-    click("Go")
-    poll(lambda nodes: next((node for _, name, node in nodes
-                             if name == "Use this folder"), None),
-         "folder picker did not resolve the selected folder")
-    click("Use this folder")
+    choose_project_folder(directory)
     click("Create project")
     find("No project pages yet", "label")
     assert not find("Widgets", "button").get_state_set().contains(
