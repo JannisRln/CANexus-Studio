@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-039 — Diagnostics panel authorization hint and readable state (2026-12-14)
+
+- In Progress; owner/session: Diagnostics UX session; branch `claude/dev-039-diagnostics-ux`, base `ebb79138`. Owned scope: `canexus-studio/src/diagnostics_panel.rs`, `diagnostics.rs` (`blocked_reason`, `session_label`, blocked message text). No overlap with open PR #432.
+- UX fixes (REQ-DIAG-006/007, REQ-UX-025): the request editor now warns "Not authorized: …" before sending when the current toggles would block the request, using the same `Authorization::permits` check as the send path; sending still records the blocked attempt without transmitting. History entries no longer read "Blocked: Blocked: …". The session is shown as Default/Programming/Extended/0xNN instead of the Rust debug name. Raw hex input marks unparsable text as invalid and sends on Enter. A blocked attempt is no longer repeated as a red error below the editor; it is selected in the history. Authorization semantics are unchanged; no requirement promoted.
+- Local: `rustfmt` (stable) only; the pinned Rust 1.100.0 toolchain and crates.io are not reachable from this session, so build, Clippy and tests are not run locally. Exact-head CI pending; no native GUI session.
+
 ## DEV-025 — Empty work area first actions, clickable recent projects (2026-12-14)
 
 - In Progress; owner/session: project-first UX session; branch `claude/magical-archimedes-hr5vzr`, base `7516f77b`. Owned scope: `canexus-studio/src/project_pages.rs` (empty work area), `project_ui.rs` (`recent_row` only), `main.rs` (empty-area overlay, status strip spacing, capture pressure units), `bus_stats_panel.rs` (`byte_size` visibility). Open PRs #427/#428 touch `main.rs`/`project_ui.rs` in other hunks; no shared contract changed.
