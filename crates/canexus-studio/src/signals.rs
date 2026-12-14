@@ -30,7 +30,10 @@ use canexus_studio::design_system::{
 use eframe::egui;
 
 use crate::{
-    dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
+    dbc_library::{
+        shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot, SignalDoc,
+        MAX_DBC_FILES,
+    },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
         format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay,
@@ -92,8 +95,15 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn message_fields(can_id: CanId, message: &DbcMessage) -> [String; 2] {
-    [format!("{:#x}", can_id.raw()), message.name.clone()]
+fn message_fields(message: &DbcMessageRef) -> [String; 3] {
+    [
+        format!("{:#x}", message.can_id.raw()),
+        message.message.name.clone(),
+        message
+            .description
+            .as_deref()
+            .map_or_else(String::new, str::to_owned),
+    ]
 }
 
 /// Bit set of the tokens satisfied by any of `fields`.
@@ -111,13 +121,54 @@ fn token_mask<'a>(tokens: &[String], fields: impl IntoIterator<Item = &'a str> +
     mask
 }
 
-fn signal_mask(tokens: &[String], signal: &DbcSignal) -> u8 {
+fn signal_mask(tokens: &[String], signal: &DbcSignal, doc: Option<&SignalDoc>) -> u8 {
     token_mask(
         tokens,
-        [signal.name.as_str(), signal.unit.as_str()]
-            .into_iter()
-            .chain(signal.value_table.iter().map(|entry| entry.label.as_str())),
+        [
+            signal.name.as_str(),
+            signal.unit.as_str(),
+            doc.and_then(|doc| doc.description.as_deref())
+                .unwrap_or_default(),
+        ]
+        .into_iter()
+        .chain(signal.value_table.iter().map(|entry| entry.label.as_str())),
     )
+}
+
+/// Hover text of a message row: source location, cycle time and the DBC
+/// description (DEV-011), without truncating the description.
+#[must_use]
+pub fn message_tooltip(source: &str, message: &DbcMessageRef) -> String {
+    let mut text = location_text(source, message.line);
+    if let Some(cycle) = message.cycle_time {
+        text.push_str(&format!("\nCycle time {} ms", cycle.as_millis()));
+    }
+    if let Some(description) = &message.description {
+        text.push_str("\n\n");
+        text.push_str(description);
+    }
+    text.push_str("\n\nCtrl/Shift to select messages and signals; drag to a Trace filter");
+    text
+}
+
+/// Hover text of a signal row with its source location and description.
+#[must_use]
+pub fn signal_tooltip(source: &str, doc: Option<&SignalDoc>) -> String {
+    let mut text = location_text(source, doc.map_or(0, |doc| doc.line));
+    if let Some(description) = doc.and_then(|doc| doc.description.as_deref()) {
+        text.push_str("\n\n");
+        text.push_str(description);
+    }
+    text.push_str("\n\nCtrl/Shift to select, drag to Graphics, Numeric Display or a Trace filter");
+    text
+}
+
+fn location_text(source: &str, line: usize) -> String {
+    if line == 0 {
+        format!("Defined in {source}")
+    } else {
+        format!("Defined in {source}, line {line}")
+    }
 }
 
 /// Builds the visible rows for the current search and expansion state.
@@ -143,7 +194,7 @@ pub fn build_rows(
         for (message_index, message_ref) in slot.entry.messages.iter().enumerate() {
             let message = &*message_ref.message;
             let message_tokens = if searching {
-                let fields = message_fields(message_ref.can_id, message);
+                let fields = message_fields(message_ref);
                 token_mask(&tokens, fields.iter().map(String::as_str))
             } else {
                 0
@@ -151,7 +202,12 @@ pub fn build_rows(
             let expanded = searching || expanded_messages.contains(&(id, message_ref.can_id));
             let mut signal_rows = Vec::new();
             for (signal_index, signal) in message.signals.iter().enumerate() {
-                if !searching || (message_tokens | signal_mask(&tokens, signal)) & full == full {
+                if !searching
+                    || (message_tokens
+                        | signal_mask(&tokens, signal, message_ref.signal_doc(signal_index)))
+                        & full
+                        == full
+                {
                     signal_rows.push(Row::Signal(slot_index, message_index, signal_index));
                 }
             }
@@ -184,6 +240,43 @@ pub fn build_rows(
         }
     }
     (rows, false)
+}
+
+/// File path of a DBC, or its label for the built-in demo.
+fn dbc_source(slot: &DbcSlot) -> String {
+    slot.entry.path.as_ref().map_or_else(
+        || slot.entry.label.clone(),
+        |path| path.display().to_string(),
+    )
+}
+
+/// Weak summary text of a message row.
+#[must_use]
+pub fn message_summary(message: &DbcMessageRef, scope: ChannelScope) -> String {
+    let mut text = format!(
+        "{} signals, {} bytes, {}",
+        message.message.signals.len(),
+        message.message.length,
+        scope.label()
+    );
+    if let Some(cycle) = message.cycle_time {
+        text.push_str(&format!(", {} ms cycle", cycle.as_millis()));
+    }
+    text
+}
+
+/// Characters of a description shown inline; the full text is on hover.
+const INLINE_DESCRIPTION_CHARS: usize = 60;
+
+/// First line of a description, shortened to an inline length.
+#[must_use]
+pub fn first_line(description: &str) -> String {
+    let line = description.lines().next().unwrap_or_default().trim();
+    let mut short: String = line.chars().take(INLINE_DESCRIPTION_CHARS).collect();
+    if short.len() < line.len() || description.lines().nth(1).is_some() {
+        short.push('\u{2026}');
+    }
+    short
 }
 
 /// Describes the multiplexing role of a signal, if any.
@@ -1946,16 +2039,15 @@ fn row_ui(
                     egui::Button::selectable(selection.contains(index), &message_ref.message.name)
                         .sense(egui::Sense::click_and_drag()),
                 )
-                .on_hover_text("Ctrl/Shift to select messages and signals; drag to a Trace filter");
+                .on_hover_text(message_tooltip(&dbc_source(slot), message_ref));
             selection.respond(ui, &response, index, |index| {
                 filter_target(rows, index, slots)
             });
-            ui.weak(format!(
-                "{} signals, {} bytes, {}",
-                message_ref.message.signals.len(),
-                message_ref.message.length,
-                slot.scope.label()
-            ));
+            ui.weak(message_summary(message_ref, slot.scope));
+            if let Some(description) = &message_ref.description {
+                ui.weak(first_line(description))
+                    .on_hover_text(&**description);
+            }
             if let Some(winner) = shadowed_by(slots, slot_index, message_ref.can_id) {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
@@ -1991,18 +2083,13 @@ fn row_ui(
                     Action::Deselect(key.clone())
                 });
             }
-            let source = slot.entry.path.as_ref().map_or_else(
-                || slot.entry.label.clone(),
-                |path| path.display().to_string(),
-            );
+            let doc = message_ref.signal_doc(signal_index);
             let response = ui
                 .add(
                     egui::Button::selectable(selection.contains(index), &signal.name)
                         .sense(egui::Sense::click_and_drag()),
                 )
-                .on_hover_text(format!(
-                    "Defined in {source}; Ctrl/Shift to select, drag to Graphics, Numeric Display or a Trace filter"
-                ));
+                .on_hover_text(signal_tooltip(&dbc_source(slot), doc));
             selection.respond(ui, &response, index, |index| {
                 filter_target(rows, index, slots)
             });
@@ -2022,6 +2109,9 @@ fn row_ui(
             }
             if let Some(mux) = mux_info(&message_ref.message, signal) {
                 ui.weak(mux);
+            }
+            if let Some(description) = doc.and_then(|doc| doc.description.as_deref()) {
+                ui.weak(first_line(description)).on_hover_text(description);
             }
             if !signal.value_table.is_empty() {
                 let table = signal
@@ -2289,6 +2379,56 @@ mod tests {
         let collapsed = HashSet::from([id]);
         let (rows, _) = build_rows(library.slots(), "", &collapsed, &expanded, &HashSet::new());
         assert_eq!(rows, vec![Row::Dbc(0)]);
+    }
+
+    #[test]
+    fn dbc_descriptions_lines_and_cycle_times_reach_the_explorer() {
+        let library = demo_library();
+        let slot = &library.slots()[0];
+        let engine = slot.entry.message(CanId::standard(0x123).unwrap()).unwrap();
+        assert_eq!(
+            engine.description.as_deref(),
+            Some("Engine status of the demo ECU (fabricated).")
+        );
+        assert!(engine.line > 0);
+        let tooltip = message_tooltip("demo", engine);
+        assert!(tooltip.starts_with(&format!("Defined in demo, line {}", engine.line)));
+        assert!(tooltip.contains("Cycle time 300 ms"));
+        assert!(tooltip.contains("Engine status of the demo ECU"));
+        assert_eq!(
+            message_summary(engine, ChannelScope::All),
+            "2 signals, 2 bytes, all channels, 300 ms cycle"
+        );
+        // Signal docs follow the signal order of the message.
+        let throttle = engine.signal_doc(0).unwrap();
+        assert!(throttle.line > engine.line);
+        let tooltip = signal_tooltip("demo", Some(throttle));
+        assert!(tooltip.contains("Accelerator pedal position.\nDerived from two"));
+        assert_eq!(engine.signal_doc(1).unwrap().description, None);
+        assert_eq!(
+            first_line(throttle.description.as_deref().unwrap()),
+            "Accelerator pedal position.\u{2026}"
+        );
+        // Descriptions are searchable for messages and signals.
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "pedal")),
+            ["Throttle"]
+        );
+        assert_eq!(
+            signal_names(&library, &rows_for(&library, "demo ecu")),
+            ["Throttle", "DriveMode"]
+        );
+        // Without metadata the tooltip still names the source.
+        assert!(signal_tooltip("x.dbc", None).starts_with("Defined in x.dbc\n"));
+    }
+
+    #[test]
+    fn first_line_shortens_long_descriptions_by_characters() {
+        let long = "\u{e4}".repeat(70);
+        let short = first_line(&long);
+        assert_eq!(short.chars().count(), 61);
+        assert!(short.ends_with('\u{2026}'));
+        assert_eq!(first_line("  One line  "), "One line");
     }
 
     #[test]

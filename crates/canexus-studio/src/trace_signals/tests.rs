@@ -461,3 +461,25 @@ fn virtual_trace_rows_keep_constant_pitch_at_different_scroll_positions() {
         }
     }
 }
+
+#[test]
+fn inspector_lists_dbc_cycle_time_and_description() {
+    let entry = import_text(
+        canexus_core::dbc::DbcSourceId::new(7),
+        "demo".into(),
+        None,
+        crate::dbc_library::DEMO_DBC,
+        false,
+    )
+    .unwrap();
+    let engine = entry.message(CanId::standard(0x123).unwrap()).unwrap();
+    assert_eq!(
+        message_doc_lines(engine),
+        [
+            "DBC cycle time 300 ms",
+            "Description: Engine status of the demo ECU (fabricated).",
+        ]
+    );
+    let brake = entry.message(CanId::standard(0x456).unwrap()).unwrap();
+    assert!(message_doc_lines(brake).is_empty());
+}
