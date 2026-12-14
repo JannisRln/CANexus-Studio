@@ -374,7 +374,14 @@ fn message_timing(
     capture_active: bool,
     choice: &mut TimeoutChoice,
 ) {
-    crate::project_ui::section_label(ui, "Message timing");
+    crate::project_ui::section_label(
+        ui,
+        if timing.replay {
+            "Message timing (replay)"
+        } else {
+            "Message timing"
+        },
+    );
     ui.horizontal_wrapped(|ui| {
         let label = ui.label("Timeout:");
         egui::ComboBox::from_id_salt("message-timing-timeout")
@@ -619,6 +626,7 @@ mod tests {
             truncated: false,
             loss_fences: 1,
             untimed_channels: false,
+            replay: false,
         }
     }
 

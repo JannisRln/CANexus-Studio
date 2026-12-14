@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-032 — Replay DBC message timing (2026-12-14)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-timing`, stacked on #437. Owned scope: `offline_source.rs` (player timing collector, session request/output, worker publication), `recording_ui.rs` (accessor), `msg_timing.rs` (replay flag, restart), `bus_stats_panel.rs` (replay heading), `main.rs` (replay table selection).
+- An open recording's replayed frames feed the Message timing table when no measurement runs; seek and range changes restart every stream. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2451 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+
 ## DEV-032 — Live DBC message timing in Bus Statistics (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/blissful-lamport-rxomr4`, base `ebb79139`. Owned scope: new `canexus-studio/src/msg_timing.rs`; `bus_stats.rs` (timing collector and snapshot field), `bus_stats_panel.rs` (Message timing section), `dbc_library.rs` (`DbcMessageRef::cycle_time`), `capture.rs` (timing request handoff and loss fences next to the bus statistics), `main.rs` (timeout choice field and per-frame offer), demo DBC cycle times. Open PRs #432/#435/#436 do not touch these files except `main.rs` (#436, other hunks).

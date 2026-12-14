@@ -290,6 +290,8 @@ pub struct TimingSnapshot {
     pub loss_fences: u64,
     /// Channels seen beyond the timed channel limit.
     pub untimed_channels: bool,
+    /// The rows come from an offline replay, not a live measurement.
+    pub replay: bool,
 }
 
 /// Capture-thread consumer; a new one is created for every session.
@@ -304,6 +306,7 @@ pub struct TimingCollector {
     loss_seen: u64,
     loss_fences: u64,
     untimed_channels: bool,
+    replay: bool,
 }
 
 impl TimingCollector {
@@ -316,13 +319,32 @@ impl TimingCollector {
         }
     }
 
-    /// Applies a newer configuration revision, if any, with new monitors.
-    pub fn refresh(&mut self) {
+    /// Creates a collector for an offline replay that follows `request`.
+    #[must_use]
+    pub fn for_replay(request: TimingRequest) -> Self {
+        Self {
+            replay: true,
+            ..Self::new(request)
+        }
+    }
+
+    /// Discards every stream (replay seek or range change): the next frames
+    /// start new monitors with the current configuration.
+    pub fn restart(&mut self) {
+        self.channels.clear();
+        self.truncated = false;
+        self.untimed_channels = false;
+        self.loss_fences = 0;
+    }
+
+    /// Applies a newer configuration revision, if any, with new monitors;
+    /// returns whether one was applied.
+    pub fn refresh(&mut self) -> bool {
         let Some((revision, setup)) = self.request.as_ref().and_then(TimingRequest::latest) else {
-            return;
+            return false;
         };
         if self.revision == Some(revision) {
-            return;
+            return false;
         }
         self.revision = Some(revision);
         self.cycle_messages = cycle_messages(&setup.dbc);
@@ -332,6 +354,7 @@ impl TimingCollector {
         for index in 0..self.channels.len() {
             budget = self.rebuild(index, budget);
         }
+        true
     }
 
     /// Rebuilds the monitor of channel `index` with at most `budget` keys;
@@ -455,6 +478,7 @@ impl TimingCollector {
             truncated: self.truncated,
             loss_fences: self.loss_fences,
             untimed_channels: self.untimed_channels,
+            replay: self.replay,
         }
     }
 }
@@ -715,6 +739,27 @@ BO_ 256 Other: 8 ECU
             snapshot.policy,
             Some(TimeoutPolicy::CycleMultiple { percent: 300 })
         );
+    }
+
+    #[test]
+    fn restart_discards_streams_but_keeps_the_configuration() {
+        let set = vec![slot(1, CYCLES, ChannelScope::All, true)];
+        let request = TimingRequest::default();
+        request.offer(&set, TimeoutChoice::Cycles150);
+        let mut timing = TimingCollector::for_replay(request);
+        timing.refresh();
+        timing.observe(&[frame(0, 0x100, 0, 0), frame(0, 0x100, 10, 1)]);
+        timing.note_loss(1);
+        timing.restart();
+        let empty = timing.snapshot();
+        assert!(empty.replay && empty.configured && empty.rows.is_empty());
+        assert_eq!(empty.loss_fences, 0);
+        // Jumping back in time after a seek is not a period.
+        timing.observe(&[frame(0, 0x100, 5, 2), frame(0, 0x100, 15, 3)]);
+        let rows = timing.snapshot().rows;
+        assert_eq!(rows[0].observations, 2);
+        assert_eq!(rows[0].periods.unwrap().count, 1);
+        assert_eq!(rows[0].timeout, Some(Duration::from_millis(15)));
     }
 
     #[test]
