@@ -23,6 +23,10 @@ BO_ 2149235934 FdSensorBlock: 64 ECU
  SG_ FdFlag : 40|1@1+ (1,0) [0|1] "" Vector__XXX
  SG_ FdTriangle : 48|8@1+ (1,0) [0|255] "" Vector__XXX
 
+CM_ BO_ 291 "Engine status of the demo ECU (fabricated).";
+CM_ SG_ 291 Throttle "Accelerator pedal position.
+Derived from two redundant sensors.";
+
 BA_DEF_ BO_ "GenMsgCycleTime" INT 0 3600000;
 BA_DEF_DEF_ "GenMsgCycleTime" 0;
 BA_ "GenMsgCycleTime" BO_ 291 300;
