@@ -11,6 +11,12 @@
 - Owner report (2026-12-14): first hardware traces with a Vector interface were captured in CANexus Studio; receive/trace only. **Transmission was not tested.** Recorded here as owner evidence for the RX/trace part of `first-hardware-test.md` (discovery, listen-only RX into Trace); the owner did not state the device model, bitrate, channel count, platform or which optional steps (DBC, bus statistics, bus events, export) were covered.
 - Still open: Receive + Transmit, measurement-bound TX readiness and Send/sequence steps (DEV-012), multi-channel and bus-event steps, PCAN TX and Linux VN16xx. DEV-010 stays In Progress; no requirement promoted.
 
+## DEV-025 — Trace filter dock (2026-12-14)
+
+- In Progress, Codex on `codex/dev-025-trace-filter-dock` from `c914b54`. REQ-TRACE-059/060, REQ-UX-025. Trace editor placement, icons, rule controls and project widget preferences. No query or capture changes.
+- Linux desktop tests with Rust 1.100.0 passed (1,033 passed, 8 ignored). Isolated X11 verified edge changes, Stop creation and returning to Fields with the same CAN ID. The full local live AT-SPI walk timed out under load. Windows/Linux CI and manual DPI verification pending.
+- PR [#433](https://github.com/JannisRln/CANexus-Studio/pull/433) at `ed582786` passed Linux and Windows Rust checks and the full Linux X11 filter workflow (run 49346221151). Integrated main `a712c6aa` after PR #429. Renewed CI pending.
+
 ## DEV-025 — Widget search controls (2026-12-14)
 
 - In Progress, Codex on `codex/dev-025-widget-search` from `d2b0ceb`. Shared search component, Signal Explorer, plugin manager, script list and Write Console (REQ-UX-007, REQ-UX-014). Existing theme and density tokens.
