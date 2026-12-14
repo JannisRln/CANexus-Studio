@@ -1,10 +1,17 @@
 # Implementation status
 
+## DEV-011 / DEV-032 — Typed DBC attributes and cycle time (2026-12-14)
+
+- In Progress; owner/session: DEV-011 attributes session; branch `claude/sharp-ramanujan-wpcn75`, base `5d8e0343`. Owned scope: new `canexus-core/src/dbc/attributes.rs`, attribute wiring in `dbc/import.rs`, `tests/dbc_attributes.rs`, DEV-011/DEV-032 documents. No open PRs at rebase (#419 merged, no overlap).
+- `BA_DEF_`/`BA_DEF_DEF_`/`BA_` are parsed and type-checked (INT, HEX, FLOAT, STRING, ENUM; bounds and defaults; every scope). Message values are retained per message, defaults resolve through `DbcImport::message_attribute` without per-message copies, and `DbcMessageMetadata::cycle_time` carries the validated `GenMsgCycleTime`. Attribute problems are warnings (four new diagnostic kinds), never import errors; single-line statements only. `DbcMessageMetadata` no longer implements `Eq` (attribute values may be floats). Binding the period to the DEV-032 timing consumer and timeout policy remain open. No requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2404 passed, 0 failed, 57 ignored; 6 new in `dbc_attributes`). Windows and exact-head CI pending.
+
 ## DEV-041 — Trigger engine remove and atomic replace (2026-12-14)
 
 - In Progress; owner/session: DEV-041 lifecycle session; branch `claude/sharp-ramanujan-wpcn75`, base `233407c8`. Owned scope: `canexus-core` `trigger.rs` and `tests/trigger_lifecycle.rs`, desktop `trigger_host.rs`, `trigger_panel.rs`, `trigger_model.rs` (docs only) and DEV-041 documents. No open PRs at start; no overlap.
 - `TriggerEngine::remove` and atomic `TriggerEngine::replace` free slots and capture budget within a capture session; the host routes Remove/Replace through them, the panel no longer counts retired slots or asks to restart capture. Partial REQ-TX-011/012/013 lifecycle; no requirement promoted. Script action dispatch and replay triggers remain open.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace --all-targets` (2398 passed, 0 failed, 57 ignored) passed, including the new core `trigger_lifecycle` tests (6) and three host regressions. Windows and exact-head CI pending; no native GUI check of the Trigger panel.
+- Merged as `0804cfc1` (PR [#420](https://github.com/JannisRln/CANexus-Studio/pull/420)) after all 10 PR checks passed on `6852a579` (workspace CI and native desktop on Windows/Linux, script engine, DEV-009 smoke). Manual Trigger panel interaction remains unverified.
 
 ## DEV-025 / DEV-029 — Channel navigation (2026-12-14)
 

@@ -61,7 +61,7 @@ earlier increment. This continuation is based on main `377048b5`.
 | VAL_, VAL_TABLE_ | Signal labels and named tables; bounded entries and labels |
 | CM_ BO_, CM_ SG_ | Source line and message/signal descriptions; global/node/environment descriptions not retained |
 | VERSION, NS_, BS_, BU_ | Header/namespace handling; no complete node or bus metadata model |
-| BA_DEF_, BA_DEF_DEF_, BA_ and related directives | Not implemented as typed attributes |
+| BA_DEF_, BA_DEF_DEF_, BA_ | Typed definitions (INT, HEX, FLOAT, STRING, ENUM) of every scope with bounds and defaults; message (`BO_`) values retained, other scopes type-checked only; `GenMsgCycleTime` becomes the validated expected period (2026-12-14). Malformed attributes are warnings, never import errors; relation attributes (`BA_DEF_REL_`, `BA_REL_`) ignored |
 | SGTYPE_, SIG_GROUP_, EV_, ENVVAR_DATA_, BO_TX_BU_, relationship directives | No full typed semantic support; unrelated directives currently ignored |
 
 See the Core importer and [float/mux register](DEV-011-dbc-mux-float-valtables.md)

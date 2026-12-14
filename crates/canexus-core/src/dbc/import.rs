@@ -3,9 +3,10 @@
 //!
 //! The parser consumes caller-owned UTF-8 text and performs no filesystem access.
 //! It accepts `BO_`, `SG_`, `SIG_VALTYPE_`, `VAL_`, `VAL_TABLE_` and
-//! `SG_MUL_VAL_` declarations and retains message/signal descriptions from
-//! `CM_`. Other directives are ignored because they do not change the supported
-//! signal layout.
+//! `SG_MUL_VAL_` declarations, retains message/signal descriptions from
+//! `CM_` and type-checked message attributes from `BA_DEF_`, `BA_DEF_DEF_` and
+//! `BA_` (see [`super::attributes`]). Other directives are ignored because they
+//! do not change the supported signal layout.
 //!
 //! Syntax errors, duplicate message IDs, duplicate signal names within a
 //! message and exceeded resource limits abort the import with a typed
@@ -15,11 +16,18 @@
 //! usable. A signal with an error-severity diagnostic is excluded from the
 //! imported message rather than decoded ambiguously.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::Duration,
+};
 
 use crate::{
     can::CanId,
     dbc::{
+        attributes::{
+            self, AttributeIssue, AttributeStatement, DbcAttributeDefinition, DbcAttributeScope,
+            DbcAttributeValue, CYCLE_TIME_ATTRIBUTE, MAX_ATTRIBUTE_DEFINITIONS,
+        },
         signal::{
             DbcByteOrder, DbcPhysicalConversion, DbcSignalLayout, DbcSignedness, DbcValueType,
         },
@@ -170,6 +178,16 @@ pub enum DbcDiagnosticKind {
     UnknownCommentTarget,
     /// More than one comment describes the same declaration; the first wins.
     DuplicateComment,
+    /// An attribute statement is malformed, has an unknown type, or its value
+    /// does not match the definition; it is skipped.
+    InvalidAttribute,
+    /// An attribute value names no definition of the target's scope.
+    UndefinedAttribute,
+    /// An attribute assignment targets an undeclared message.
+    UnknownAttributeTarget,
+    /// An attribute definition, default or message assignment repeats an
+    /// earlier one; the first wins.
+    DuplicateAttribute,
 }
 
 /// A non-fatal finding bound to one message (REQ-DBC-004).
@@ -198,8 +216,8 @@ pub struct DbcSignalMetadata {
     pub description: Option<String>,
 }
 
-/// Source location and optional descriptions of a declared message.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Source location, optional descriptions and attributes of a declared message.
+#[derive(Clone, Debug, PartialEq)]
 pub struct DbcMessageMetadata {
     /// One-based line of the message declaration.
     pub line: usize,
@@ -208,6 +226,14 @@ pub struct DbcMessageMetadata {
     /// Signal metadata indexed by its exact declared name, including signals
     /// rejected by semantic diagnostics.
     pub signals: HashMap<String, DbcSignalMetadata>,
+    /// Explicit `BA_ ... BO_` assignments, type-checked against their
+    /// definitions. Defaults are not copied here; use
+    /// [`DbcImport::message_attribute`] to resolve them.
+    pub attributes: BTreeMap<String, DbcAttributeValue>,
+    /// Expected period from `GenMsgCycleTime` (assignment or default), if it
+    /// is a positive integer number of milliseconds within
+    /// [`attributes::MAX_CYCLE_TIME_MS`].
+    pub cycle_time: Option<Duration>,
 }
 
 /// Result of [`import_dbc`].
@@ -225,6 +251,27 @@ pub struct DbcImport {
     pub diagnostics: Vec<DbcDiagnostic>,
     /// Whether additional findings were dropped after reaching the limit.
     pub diagnostics_truncated: bool,
+    /// Valid `BA_DEF_` definitions of every scope, in declaration order.
+    pub attribute_definitions: Vec<DbcAttributeDefinition>,
+}
+
+impl DbcImport {
+    /// Resolves a message attribute: the explicit assignment, otherwise the
+    /// default of its message-scope definition.
+    #[must_use]
+    pub fn message_attribute(&self, id: CanId, name: &str) -> Option<&DbcAttributeValue> {
+        self.metadata
+            .get(&id)
+            .and_then(|metadata| metadata.attributes.get(name))
+            .or_else(|| {
+                self.attribute_definitions
+                    .iter()
+                    .find(|definition| {
+                        definition.scope == DbcAttributeScope::Message && definition.name == name
+                    })
+                    .and_then(|definition| definition.default.as_ref())
+            })
+    }
 }
 
 /// DBC import error with one-based source line.
@@ -402,6 +449,7 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     let mut open: Option<OpenStatement> = None;
     let mut diagnostics = Diagnostics::default();
     let mut in_namespace_symbols = false;
+    let mut attribute_statements: Vec<(usize, AttributeStatement)> = Vec::new();
 
     for (line_index, raw_line) in text.lines().enumerate() {
         let line = line_index + 1;
@@ -501,6 +549,10 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
                     state,
                 });
             }
+            continue;
+        }
+        if is_attribute_directive(trimmed) {
+            collect_attribute(line, raw_line, &mut attribute_statements, &mut diagnostics);
             continue;
         }
         if directive(trimmed, "BO_") {
@@ -742,6 +794,8 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
                     line: message.line,
                     description: None,
                     signals,
+                    attributes: BTreeMap::new(),
+                    cycle_time: None,
                 },
             )
         })
@@ -749,6 +803,8 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
     for (line, text) in comments {
         apply_comment(line, &text, &mut metadata, &mut diagnostics);
     }
+    let attribute_definitions =
+        resolve_attributes(attribute_statements, &mut metadata, &mut diagnostics);
 
     let mut definitions = Vec::with_capacity(messages.len());
     for pending in messages {
@@ -767,6 +823,7 @@ pub fn import_dbc(id: DbcSourceId, enabled: bool, text: &str) -> Result<DbcImpor
         value_tables,
         diagnostics: diagnostics.items,
         diagnostics_truncated: diagnostics.truncated,
+        attribute_definitions,
     })
 }
 
@@ -1028,7 +1085,7 @@ fn parse_value_entries(tokens: &[String]) -> Result<Vec<(i64, String)>, Soft> {
     Ok(entries)
 }
 
-fn unquote(token: &str) -> Option<String> {
+pub(crate) fn unquote(token: &str) -> Option<String> {
     let inner = token.strip_prefix('"')?.strip_suffix('"')?;
     let mut label = String::with_capacity(inner.len());
     let mut escaped = false;
@@ -1601,6 +1658,191 @@ fn parse_value_type(line: &str) -> Option<(u32, &str, u8)> {
     let value_type = value.trim().strip_suffix(';')?.trim().parse::<u8>().ok()?;
     // 0 = integer, 1 = float32, 2 = float64.
     (value_type <= 2).then_some((message_id, signal_name, value_type))
+}
+
+fn is_attribute_directive(line: &str) -> bool {
+    matches!(
+        line.split_whitespace().next(),
+        Some("BA_DEF_" | "BA_DEF_DEF_" | "BA_" | "BA_DEF_REL_" | "BA_REL_" | "BA_DEF_DEF_REL_")
+    )
+}
+
+/// Parses a single-line attribute statement. A statement without its
+/// semicolon on the same line is skipped with a warning rather than read
+/// across lines, so a malformed attribute can never abort the import.
+fn collect_attribute(
+    line: usize,
+    raw_line: &str,
+    statements: &mut Vec<(usize, AttributeStatement)>,
+    diagnostics: &mut Diagnostics,
+) {
+    let parsed = statement_end_index(raw_line)
+        .filter(|end| raw_line[end + 1..].trim().is_empty())
+        .ok_or(AttributeIssue::Invalid)
+        .and_then(|end| tokenize(&raw_line[..end]).map_err(|_| AttributeIssue::Invalid))
+        .and_then(|tokens| attributes::parse_statement(&tokens, decode_dbc_id));
+    match parsed {
+        Ok(AttributeStatement::Ignored) => {}
+        Ok(statement) => statements.push((line, statement)),
+        Err(issue) => report_attribute(line, None, None, issue, diagnostics),
+    }
+}
+
+fn report_attribute(
+    line: usize,
+    message: Option<CanId>,
+    name: Option<&str>,
+    issue: AttributeIssue,
+    diagnostics: &mut Diagnostics,
+) {
+    let kind = match issue {
+        AttributeIssue::Invalid => DbcDiagnosticKind::InvalidAttribute,
+        AttributeIssue::Undefined => DbcDiagnosticKind::UndefinedAttribute,
+        AttributeIssue::UnknownTarget => DbcDiagnosticKind::UnknownAttributeTarget,
+        AttributeIssue::Duplicate => DbcDiagnosticKind::DuplicateAttribute,
+        AttributeIssue::Limit => DbcDiagnosticKind::StatementLimitExceeded,
+    };
+    diagnostics.push(line, message, name, None, DbcSeverity::Warning, kind);
+}
+
+/// Resolves definitions, then defaults, then message assignments, independent
+/// of their order in the file. Returns the valid definitions.
+fn resolve_attributes(
+    statements: Vec<(usize, AttributeStatement)>,
+    metadata: &mut HashMap<CanId, DbcMessageMetadata>,
+    diagnostics: &mut Diagnostics,
+) -> Vec<DbcAttributeDefinition> {
+    let mut definitions: Vec<DbcAttributeDefinition> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut rest = Vec::new();
+    for (line, statement) in statements {
+        let AttributeStatement::Definition { scope, name, kind } = statement else {
+            rest.push((line, statement));
+            continue;
+        };
+        if by_name.contains_key(&name) {
+            report_attribute(
+                line,
+                None,
+                Some(&name),
+                AttributeIssue::Duplicate,
+                diagnostics,
+            );
+        } else if definitions.len() >= MAX_ATTRIBUTE_DEFINITIONS {
+            report_attribute(line, None, Some(&name), AttributeIssue::Limit, diagnostics);
+        } else {
+            by_name.insert(name.clone(), definitions.len());
+            definitions.push(DbcAttributeDefinition {
+                name,
+                scope,
+                kind,
+                default: None,
+                line,
+            });
+        }
+    }
+    let mut defaulted = HashSet::new();
+    let mut assignments = Vec::new();
+    for (line, statement) in rest {
+        match statement {
+            AttributeStatement::Default { name, value } => {
+                let Some(&index) = by_name.get(&name) else {
+                    report_attribute(
+                        line,
+                        None,
+                        Some(&name),
+                        AttributeIssue::Undefined,
+                        diagnostics,
+                    );
+                    continue;
+                };
+                if !defaulted.insert(index) {
+                    report_attribute(
+                        line,
+                        None,
+                        Some(&name),
+                        AttributeIssue::Duplicate,
+                        diagnostics,
+                    );
+                    continue;
+                }
+                match attributes::check_value(&definitions[index].kind, &value) {
+                    Ok(value) => definitions[index].default = Some(value),
+                    Err(issue) => report_attribute(line, None, Some(&name), issue, diagnostics),
+                }
+            }
+            AttributeStatement::Assignment {
+                name,
+                scope,
+                message,
+                value,
+            } => assignments.push((line, name, scope, message, value)),
+            AttributeStatement::Definition { .. } | AttributeStatement::Ignored => {}
+        }
+    }
+    for (line, name, scope, message, value) in assignments {
+        let definition = by_name
+            .get(&name)
+            .map(|&index| &definitions[index])
+            .filter(|definition| definition.scope == scope);
+        let Some(definition) = definition else {
+            report_attribute(
+                line,
+                message,
+                Some(&name),
+                AttributeIssue::Undefined,
+                diagnostics,
+            );
+            continue;
+        };
+        let checked = match attributes::check_value(&definition.kind, &value) {
+            Ok(checked) => checked,
+            Err(issue) => {
+                report_attribute(line, message, Some(&name), issue, diagnostics);
+                continue;
+            }
+        };
+        // Only message values are retained; other scopes are checked only.
+        let Some(id) = message else {
+            continue;
+        };
+        let Some(entry) = metadata.get_mut(&id) else {
+            report_attribute(
+                line,
+                Some(id),
+                Some(&name),
+                AttributeIssue::UnknownTarget,
+                diagnostics,
+            );
+            continue;
+        };
+        if entry.attributes.contains_key(&name) {
+            report_attribute(
+                line,
+                Some(id),
+                Some(&name),
+                AttributeIssue::Duplicate,
+                diagnostics,
+            );
+            continue;
+        }
+        entry.attributes.insert(name, checked);
+    }
+    let default_cycle = definitions
+        .iter()
+        .find(|definition| {
+            definition.scope == DbcAttributeScope::Message
+                && definition.name == CYCLE_TIME_ATTRIBUTE
+        })
+        .and_then(|definition| definition.default.as_ref());
+    for entry in metadata.values_mut() {
+        entry.cycle_time = entry
+            .attributes
+            .get(CYCLE_TIME_ATTRIBUTE)
+            .or(default_cycle)
+            .and_then(attributes::cycle_time);
+    }
+    definitions
 }
 
 fn directive(line: &str, name: &str) -> bool {
