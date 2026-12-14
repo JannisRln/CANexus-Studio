@@ -374,7 +374,14 @@ fn message_timing(
     capture_active: bool,
     choice: &mut TimeoutChoice,
 ) {
-    crate::project_ui::section_label(ui, "Message timing");
+    crate::project_ui::section_label(
+        ui,
+        if timing.replay {
+            "Message timing (replay)"
+        } else {
+            "Message timing"
+        },
+    );
     ui.horizontal_wrapped(|ui| {
         let label = ui.label("Timeout:");
         egui::ComboBox::from_id_salt("message-timing-timeout")
@@ -439,6 +446,10 @@ fn message_timing(
         components::empty_state(ui, "No timed message matches the filter.");
         return;
     }
+    if ds_copy_button(ui) {
+        ui.ctx()
+            .copy_text(timing_tsv(timing, &query_for_copy(ui, filter_id)));
+    }
     if total > rows.len() {
         ui.label(format!(
             "Showing {} of {total} messages; timeouts first, unseen last. Filter to narrow.",
@@ -460,6 +471,50 @@ fn message_timing(
                 }
             });
         });
+}
+
+fn ds_copy_button(ui: &mut egui::Ui) -> bool {
+    components::button(ui, components::ButtonKind::Secondary, "Copy table", true)
+        .on_hover_text("Copy every matching row as tab-separated text, including rows not drawn")
+        .clicked()
+}
+
+fn query_for_copy(ui: &egui::Ui, filter_id: egui::Id) -> String {
+    ui.data(|data| data.get_temp::<String>(filter_id).unwrap_or_default())
+}
+
+/// Every row matching `query`, in display order, as tab-separated text with
+/// a header line; durations in milliseconds.
+fn timing_tsv(timing: &TimingSnapshot, query: &str) -> String {
+    let mut rows: Vec<&TimingRow> = timing
+        .rows
+        .iter()
+        .filter(|row| msg_timing::row_matches(row, query))
+        .collect();
+    rows.sort_by_key(|row| msg_timing::attention_rank(row));
+    let mut text = TIMING_HEADERS.join("\t");
+    text.push_str("\tDBC\tGaps\n");
+    for row in rows {
+        let periods = row.periods;
+        let cells = [
+            msg_timing::channel_text(row.channel),
+            row.name.to_string(),
+            msg_timing::id_text(row.id),
+            msg_timing::ms_text(row.expected.map(|cycle| cycle.as_nanos() as f64)),
+            row.observations.to_string(),
+            msg_timing::ms_text(periods.map(|p| p.mean_ns)),
+            msg_timing::ms_text(periods.map(|p| p.minimum_ns)),
+            msg_timing::ms_text(periods.map(|p| p.maximum_ns)),
+            msg_timing::ms_text(periods.map(|p| p.jitter_stddev_ns())),
+            msg_timing::deviation_text(row.mean_error_ns),
+            msg_timing::state_text(row).to_owned(),
+            row.dbc.to_string(),
+            row.discontinuities.to_string(),
+        ];
+        text.push_str(&cells.join("\t"));
+        text.push('\n');
+    }
+    text
 }
 
 fn timing_row(ui: &mut egui::Ui, row: &TimingRow) {
@@ -615,10 +670,12 @@ mod tests {
                 row("Fine", 5, TimeoutState::WithinLimit),
                 row("Missing", 0, TimeoutState::Unknown),
                 row("Late", 3, TimeoutState::Exceeded),
-            ],
+            ]
+            .into(),
             truncated: false,
             loss_fences: 1,
             untimed_channels: false,
+            replay: false,
         }
     }
 
@@ -638,6 +695,25 @@ mod tests {
                 "2 of 3 messages received, 1 in timeout".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn copied_timing_table_holds_every_matching_row_with_a_header() {
+        let mut timing = timing_fixture();
+        let mut rows = timing.rows.to_vec();
+        for _ in 0..TIMING_ROW_LIMIT {
+            rows.push(rows[0].clone());
+        }
+        timing.rows = rows.into();
+        let text = timing_tsv(&timing, "");
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 1 + 3 + TIMING_ROW_LIMIT, "not truncated");
+        assert!(lines[0].starts_with("Channel\tMessage\tID\t"));
+        assert!(lines[0].ends_with("\tTimeout\tDBC\tGaps"));
+        assert!(lines[1].starts_with("CAN 1\tLate\t0x123\t10.00 ms\t3\t"));
+        assert!(lines[1].ends_with("\tTimeout\tdemo\t0"));
+        assert_eq!(lines[1].split('\t').count(), TIMING_HEADERS.len() + 2);
+        assert_eq!(timing_tsv(&timing, "missing").lines().count(), 2);
     }
 
     #[test]

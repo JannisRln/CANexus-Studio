@@ -6295,6 +6295,18 @@ impl eframe::App for App {
             self.canopen_live = capture.canopen_snapshot();
             self.canopen_read = capture.tx().canopen_status();
         }
+        // Without a live measurement, an open recording's replay timing
+        // takes the Message timing table (DEV-032); closing it clears it.
+        match self
+            .recording
+            .offline_message_timing(self.signals.dbc_library().slots(), self.timing_choice)
+        {
+            Some(timing) if self.capture.is_none() => self.bus_stats.timing = timing,
+            None if self.bus_stats.timing.replay => {
+                self.bus_stats.timing = msg_timing::TimingSnapshot::default();
+            }
+            _ => {}
+        }
         if self.capture.as_ref().is_some_and(Capture::is_finished) {
             // The final snapshot may have been published after the fetch above.
             if let Some(capture) = &self.capture {

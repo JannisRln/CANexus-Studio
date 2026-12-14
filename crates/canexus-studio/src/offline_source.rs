@@ -893,6 +893,9 @@ pub struct OfflinePlayer<S: FrameSource> {
     wall_hint: Option<ImportWall>,
     /// Opt-in trigger evaluation of the replayed frames.
     triggers: Option<crate::replay_triggers::ReplayTriggers>,
+    /// DBC message timing of the replayed frames (DEV-032).
+    timing: crate::msg_timing::TimingCollector,
+    timing_dirty: bool,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
@@ -941,7 +944,25 @@ impl<S: FrameSource> OfflinePlayer<S> {
             time_origins,
             wall_hint,
             triggers: None,
+            timing: crate::msg_timing::TimingCollector::default(),
+            timing_dirty: false,
         })
+    }
+
+    /// Times replayed frames against the DBC cycle times `request` carries.
+    pub(crate) fn set_timing(&mut self, request: crate::msg_timing::TimingRequest) {
+        self.timing = crate::msg_timing::TimingCollector::for_replay(request);
+        self.timing.refresh();
+        self.timing_dirty = true;
+    }
+
+    /// Current timing table when it changed since the last call (frames,
+    /// seek, range or a new configuration revision); clears the flag.
+    pub(crate) fn take_timing(&mut self) -> Option<crate::msg_timing::TimingSnapshot> {
+        if self.timing.refresh() {
+            self.timing_dirty = true;
+        }
+        std::mem::take(&mut self.timing_dirty).then(|| self.timing.snapshot())
     }
 
     /// Attaches trigger evaluation; it sees every emitted frame in replay
@@ -1038,6 +1059,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
         if let Some(triggers) = &mut self.triggers {
             triggers.jumped();
         }
+        self.timing.restart();
+        self.timing_dirty = true;
         if let Err(error) = self.engine.seek(now, target) {
             self.fail(&error);
         }
@@ -1062,6 +1085,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 if let Some(triggers) = &mut self.triggers {
                     triggers.jumped();
                 }
+                self.timing.restart();
+                self.timing_dirty = true;
             }
             Err(ReplayError::Source(error)) => self.fail(&ReplayError::Source(error)),
             Err(error) => self.range_error = Some(error),
@@ -1103,6 +1128,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
             if let Some(triggers) = &mut self.triggers {
                 triggers.feed(&self.scratch);
             }
+            // A configuration offered since the last batch applies first.
+            self.timing.refresh();
+            for frame in &self.scratch {
+                self.timing.observe(std::slice::from_ref(&frame.observed));
+            }
+            self.timing_dirty = true;
             for frame in self.scratch.drain(..) {
                 if self.window.len() == WINDOW_FRAMES {
                     self.window.pop_front();
@@ -1253,6 +1284,9 @@ pub struct OfflineSession {
     output: Arc<Mutex<Snapshot>>,
     pages: Arc<Mutex<PageRequests>>,
     status: Arc<Mutex<PlayerStatus>>,
+    /// DBC message timing configuration and published table (DEV-032).
+    timing: crate::msg_timing::TimingRequest,
+    timing_output: Arc<Mutex<crate::msg_timing::TimingSnapshot>>,
     label: String,
     metadata: SourceMetadata,
     warnings: Vec<String>,
@@ -1285,6 +1319,10 @@ impl OfflineSession {
         let (replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
         player.set_triggers(replay_triggers);
+        let timing = crate::msg_timing::TimingRequest::default();
+        player.set_timing(timing.clone());
+        let timing_output = Arc::new(Mutex::new(crate::msg_timing::TimingSnapshot::default()));
+        let worker_timing = Arc::clone(&timing_output);
         let cancel = player.cancel_token();
         let output = Arc::new(Mutex::new(Snapshot::default()));
         let pages = Arc::new(Mutex::new(PageRequests::default()));
@@ -1301,6 +1339,7 @@ impl OfflineSession {
                     &worker_output,
                     &worker_pages,
                     &worker_status,
+                    &worker_timing,
                 );
             })
             .map_err(|error| format!("Cannot start replay worker: {error}"))?;
@@ -1312,6 +1351,8 @@ impl OfflineSession {
             output,
             pages,
             status,
+            timing,
+            timing_output,
             label,
             metadata,
             warnings,
@@ -1334,6 +1375,22 @@ impl OfflineSession {
                 let _ = worker.join();
             }
         }
+    }
+
+    /// Publishes the DBC set and timeout choice for replay message timing;
+    /// only a change starts new monitors. Cheap per frame.
+    pub fn configure_message_timing(
+        &self,
+        dbc: &[crate::dbc_library::DbcSlot],
+        choice: crate::msg_timing::TimeoutChoice,
+    ) {
+        self.timing.offer(dbc, choice);
+    }
+
+    /// Latest message timing table of the replayed frames.
+    #[must_use]
+    pub fn message_timing(&self) -> crate::msg_timing::TimingSnapshot {
+        lock(&self.timing_output).clone()
     }
 
     /// Display name of the recording.
@@ -1439,6 +1496,7 @@ fn run_worker<S: FrameSource>(
     output: &Mutex<Snapshot>,
     pages: &Mutex<PageRequests>,
     status: &Mutex<PlayerStatus>,
+    timing: &Mutex<crate::msg_timing::TimingSnapshot>,
 ) {
     let origin = Instant::now();
     let mut last_publish = None::<Instant>;
@@ -1470,6 +1528,11 @@ fn run_worker<S: FrameSource>(
             *lock(output) = player.snapshot(anchors);
             last_anchors = Some(anchors);
             last_publish = Some(Instant::now());
+        }
+        if publish_due {
+            if let Some(table) = player.take_timing() {
+                *lock(timing) = table;
+            }
         }
         player.serve_pages();
         wait = match (current.state, next_due) {
@@ -1540,6 +1603,70 @@ mod tests {
         let status = player.status(Duration::ZERO);
         assert_eq!(status.emitted, 100);
         assert!(!status.truncated);
+    }
+
+    #[test]
+    fn replayed_frames_are_timed_against_dbc_cycle_times_and_seek_restarts() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcSlot},
+            msg_timing::{TimeoutChoice, TimingRequest},
+        };
+        // Fixture frame i carries ID 0x100 + i % 256 on channel i % 2 at
+        // i ms, so 0x100 repeats every 256 ms on channel 0.
+        let dbc = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\n\
+                   BO_ 256 Ticker: 3 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n\
+                   BA_DEF_ BO_ \"GenMsgCycleTime\" INT 0 65535;\n\
+                   BA_DEF_DEF_ \"GenMsgCycleTime\" 0;\n\
+                   BA_ \"GenMsgCycleTime\" BO_ 256 250;\n";
+        let slot = DbcSlot {
+            entry: Arc::new(
+                import_text(
+                    canexus_core::dbc::DbcSourceId::new(1),
+                    "ticker".into(),
+                    None,
+                    dbc,
+                    false,
+                )
+                .unwrap(),
+            ),
+            scope: ChannelScope::Channel(0),
+            enabled: true,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 600, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        let request = TimingRequest::default();
+        player.set_timing(request.clone());
+        // Unconfigured until the panel offers a DBC set.
+        let empty = player.take_timing().unwrap();
+        assert!(empty.replay && !empty.configured);
+        request.offer(std::slice::from_ref(&slot), TimeoutChoice::Cycles150);
+        drain(&mut player);
+        let timing = player.take_timing().unwrap();
+        assert!(timing.replay && timing.configured);
+        assert_eq!(timing.rows.len(), 1);
+        let row = &timing.rows[0];
+        assert_eq!((row.channel, &*row.name), (0, "Ticker"));
+        assert_eq!(row.observations, 3, "frames 0, 256 and 512");
+        let periods = row.periods.unwrap();
+        assert!((periods.mean_ns - 256e6).abs() < 1.0);
+        assert!((row.mean_error_ns.unwrap() - 6e6).abs() < 1.0);
+        // The newest channel-0 frame (598 ms) is 86 ms after the last 0x100,
+        // within 1.5 x 250 ms.
+        assert_eq!(
+            row.state,
+            canexus_core::statistics::message_timing::TimeoutState::WithinLimit
+        );
+        assert!(player.take_timing().is_none(), "unchanged");
+        player.seek(Duration::ZERO, 300 * STEP_NS);
+        assert!(
+            player.take_timing().unwrap().rows.is_empty(),
+            "seek restarts"
+        );
+        drain(&mut player);
+        let after = player.take_timing().unwrap();
+        assert_eq!(after.rows[0].observations, 1, "only frame 512 after 300 ms");
+        assert!(after.rows[0].periods.is_none());
     }
 
     #[test]
