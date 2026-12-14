@@ -12,6 +12,7 @@ pub(super) struct View {
     kind: Kind,
     number: u16,
     revision: u64,
+    trends: std::collections::BTreeMap<super::Address, Trend>,
     mapping: Option<Mapping>,
     error: Option<String>,
 }
@@ -23,6 +24,7 @@ impl Default for View {
             kind: Kind::Transmit,
             number: 1,
             revision: 0,
+            trends: Default::default(),
             mapping: None,
             error: None,
         }
@@ -32,6 +34,7 @@ impl Default for View {
 impl View {
     pub(super) fn invalidate(&mut self) {
         self.mapping = None;
+        self.trends.clear();
         self.error = None;
     }
 
@@ -271,5 +274,144 @@ fn show_observation(
                 format!("PDO decode: {error:?}"),
             );
         }
+    }
+}
+
+#[derive(Default)]
+struct Trend {
+    last: Option<u64>,
+    points: std::collections::VecDeque<f64>,
+}
+
+impl Trend {
+    fn observe(&mut self, sequence: u64, value: super::Value) {
+        use super::Value;
+        if self.last == Some(sequence) {
+            return;
+        }
+        self.last = Some(sequence);
+        let point = match value {
+            Value::Boolean(v) => f64::from(u8::from(v)),
+            Value::Unsigned(v) => v as f64,
+            Value::Signed(v) => v as f64,
+            Value::Real32Bits(v) => f64::from(f32::from_bits(v)),
+            Value::Real64Bits(v) => f64::from_bits(v),
+        };
+        if !point.is_finite() {
+            self.points.clear();
+            return;
+        }
+        if self.points.len() == 48 {
+            self.points.pop_front();
+        }
+        self.points.push_back(point);
+    }
+
+    fn paint(&self, ui: &mut egui::Ui) {
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(125., 22.), egui::Sense::hover());
+        response.on_hover_text(format!(
+            "{} sampled observations · independent scale",
+            self.points.len()
+        ));
+        let lo = self.points.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = self
+            .points
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if self.points.len() < 2 || !(hi - lo).is_finite() {
+            return;
+        }
+        let line = self
+            .points
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let y = if hi > lo {
+                    ((v - lo) / (hi - lo)) as f32
+                } else {
+                    0.5
+                };
+                egui::pos2(
+                    rect.left() + rect.width() * i as f32 / (self.points.len() - 1) as f32,
+                    rect.bottom() - 2. - y * (rect.height() - 4.),
+                )
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(
+            line,
+            egui::Stroke::new(1.5, ui.visuals().hyperlink_color),
+        ));
+    }
+}
+
+impl View {
+    pub(super) fn favorites(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        loaded: &Loaded,
+        favorites: &std::collections::BTreeSet<super::Address>,
+    ) {
+        if favorites.is_empty() {
+            return;
+        }
+        ui.strong("Favorites");
+        let Some(mapping) = &self.mapping else {
+            ui.weak("Apply a PDO mapping to see sampled favorite values.");
+            return;
+        };
+        let Ok(Some(decoded)) = snapshot.latest_pdo(mapping) else {
+            ui.weak("No matching PDO observation.");
+            return;
+        };
+        ui.weak(format!(
+            "Sampled PDO observations · 0x{:03X} · {:?} · unverified mapping",
+            decoded.route.id.raw(),
+            decoded.evidence.direction
+        ));
+        self.trends.retain(|a, _| favorites.contains(a));
+        let mut count = 0;
+        egui::Grid::new("favorite-trends")
+            .striped(true)
+            .show(ui, |ui| {
+                for sample in decoded
+                    .samples()
+                    .filter(|s| favorites.contains(&s.entry.address))
+                {
+                    let address = sample.entry.address;
+                    let trend = self.trends.entry(address).or_default();
+                    trend.observe(decoded.evidence.event.sequence, sample.value);
+                    ui.monospace(address_text(address));
+                    ui.label(
+                        loaded
+                            .description
+                            .object(address)
+                            .map_or("", |o| o.name.as_str()),
+                    );
+                    ui.monospace(value_text(sample.value));
+                    trend.paint(ui);
+                    ui.end_row();
+                    count += 1;
+                }
+            });
+        if count == 0 {
+            ui.weak("No favorites in this mapping.");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trend_is_bounded_and_deduplicates_repaints() {
+        let mut trend = Trend::default();
+        for seq in 0..100 {
+            trend.observe(seq, super::super::Value::Unsigned(seq));
+            trend.observe(seq, super::super::Value::Unsigned(seq));
+        }
+        assert_eq!(trend.points.len(), 48);
+        assert_eq!(trend.points.front(), Some(&52.));
     }
 }

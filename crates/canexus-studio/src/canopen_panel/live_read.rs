@@ -193,6 +193,14 @@ impl Form {
             self.value.clear();
             self.described = assigned.is_some() || descriptions.selected_address().is_some();
         }
+        let matches = descriptions.matches_target(target);
+        if !matches {
+            self.described = false;
+            self.write = false;
+            self.write_consent = false;
+            self.value.clear();
+            ui.weak("Assign a matching description in EDS / DCF for typed access.");
+        }
         ui.add_enabled_ui(!status.busy(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!(
@@ -204,8 +212,11 @@ impl Form {
                     .selectable_value(&mut self.described, false, "Raw read")
                     .changed();
                 let typed = ui
-                    .selectable_value(&mut self.described, true, "EDS/DCF object")
-                    .changed();
+                    .add_enabled_ui(matches, |ui| {
+                        ui.selectable_value(&mut self.described, true, "EDS/DCF object")
+                            .changed()
+                    })
+                    .inner;
                 if raw {
                     self.write = false;
                 }
@@ -387,9 +398,9 @@ impl Form {
         if self.write {
             ui.label("Writes require a fresh pre-operational heartbeat and a selected read/write scalar. Acknowledgement is not readback or persistence.");
         }
-        let plan = channel.and_then(|channel| {
+        let plan = channel.map(|channel| {
             let endpoint = TxLink::canopen_endpoint(channel, target.1);
-            Some(if self.write {
+            if self.write {
                 descriptions
                     .selected_write_plan(endpoint, &self.value)
                     .map(Plan::Write)
@@ -403,7 +414,7 @@ impl Form {
                             .map(Plan::Read)
                             .map_err(|error| format!("{error:?}"))
                     })
-            })
+            }
         });
         let current_plan = plan
             .as_ref()

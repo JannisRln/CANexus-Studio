@@ -196,6 +196,7 @@ impl CanopenPanel {
         &mut self,
         ui: &mut egui::Ui,
         live: &crate::canopen_live::Snapshot,
+        name: Option<&str>,
         active: bool,
         read_status: &SdoStatus,
         tx: Option<&TxLink>,
@@ -222,22 +223,26 @@ impl CanopenPanel {
         } else {
             "Require a healthy channel and fresh selected-node heartbeat"
         };
-        if let Some((target, command)) =
-            self.live_nmt
-                .show(ui, self.live_selection, active, permitted, reason, |ui| {
-                    ui.menu_button("Network", |ui| {
-                        if ui.button("Simulation").clicked() {
-                            self.show_live = false;
-                            ui.close();
-                        }
-                        if ui.button("Device setup").clicked() {
-                            self.show_live = false;
-                            self.show_descriptions = true;
-                            ui.close();
-                        }
-                    });
-                })
-        {
+        if let Some((target, command)) = self.live_nmt.show(
+            ui,
+            (self.live_selection, name),
+            active,
+            permitted,
+            reason,
+            |ui| {
+                ui.menu_button("Network", |ui| {
+                    if ui.button("Simulation").clicked() {
+                        self.show_live = false;
+                        ui.close();
+                    }
+                    if ui.button("Device setup").clicked() {
+                        self.show_live = false;
+                        self.show_descriptions = true;
+                        ui.close();
+                    }
+                });
+            },
+        ) {
             if let (Some(link), Some((channel, _))) = (tx, selection) {
                 self.nmt_serial = self.nmt_serial.wrapping_add(1);
                 let request = nmt::Request {
@@ -356,14 +361,19 @@ impl CanopenPanel {
                         .select_target(channel, self.live_selection.node);
                 }
             }
-            self.show_physical_nmt(ui, live, active, read_status, tx);
+            let name = self
+                .live_selection
+                .channel
+                .and_then(|ch| project?.channels.keys().nth(ch.get() as usize))
+                .map(String::as_str);
+            self.show_physical_nmt(ui, live, name, active, read_status, tx);
             if !self.show_live {
                 self.live_nmt.cancel();
                 self.bound_selection = Selection::default();
                 return;
             }
             ui.separator();
-            self.descriptions.poll();
+            self.descriptions.poll_import(ui);
             let bindings = self.descriptions.bindings().to_vec();
             crate::canopen_live::workspace(
                 ui,
@@ -373,6 +383,9 @@ impl CanopenPanel {
                 &mut self.live_selection,
                 (project, &bindings),
                 |ui, tool, selection, timeout_ms| match (tool, selection.channel, selection.node) {
+                    (Tool::Favorites, Some(channel), Some(node)) => {
+                        self.descriptions.show_favorites(ui, live, (channel, node))
+                    }
                     (Tool::Dictionary, Some(channel), Some(node)) => {
                         self.live_read.show(
                             ui,
@@ -387,7 +400,11 @@ impl CanopenPanel {
                         self.descriptions
                             .show_live_pdo(ui, live, active, (channel, node));
                     }
-                    (Tool::Descriptions, _, _) => self.descriptions.show(ui),
+                    (Tool::Descriptions, channel, node) => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("description-workspace")
+                            .show(ui, |ui| self.descriptions.show_for(ui, channel.zip(node)));
+                    }
                     _ => {
                         ui.weak("Select a node in the network tree.");
                     }
@@ -449,7 +466,7 @@ impl CanopenPanel {
         };
         if let Some((target, command)) = self.virtual_nmt.show(
             ui,
-            self.virtual_selection,
+            (self.virtual_selection, None),
             active,
             available && network.authorized() && reachable,
             if !available {

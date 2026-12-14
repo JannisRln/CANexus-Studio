@@ -8,6 +8,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
+    Favorites,
     Dictionary,
     Pdo,
     Descriptions,
@@ -83,12 +84,7 @@ fn tree(
                 });
                 ui.push_id(number, |ui| {
                     let selected = selection.channel == Some(ch);
-                    let fallback = format!("CAN {}", number + 1);
-                    let name = if name.trim().is_empty() {
-                        &fallback
-                    } else {
-                        name
-                    };
+                    let name = crate::canopen_panel::nmt_toolbar::channel_label(ch, Some(name));
                     let label = format!(
                         "{} ({})",
                         name,
@@ -262,7 +258,12 @@ pub(crate) fn workspace(
             if let Some(c) =
                 channel.filter(|c| node.is_none_or(|n| c.rows.iter().any(|r| r.node == n)))
             {
-                overview(ui, snapshot, c, selection, timeout_ms);
+                let ms = *timeout_ms;
+                overview(ui, snapshot, c, selection, timeout_ms, |ui| {
+                    if node.is_some() {
+                        tool(ui, Tool::Favorites, previous, ms);
+                    }
+                });
             } else {
                 components::empty_state(ui,"No observations for this selection. Start a hardware measurement to monitor the channel.");
             }
@@ -276,6 +277,7 @@ fn overview(
     channel: &ChannelSnapshot,
     selection: &mut Selection,
     timeout_ms: &mut u32,
+    favorites: impl FnOnce(&mut egui::Ui),
 ) {
     components::numeric_field(
         ui,
@@ -363,6 +365,8 @@ fn overview(
                 ui.label(super::sdo_text(last));
             }
             ui.label(row.transfer.text().to_string());
+            ui.separator();
+            favorites(ui);
         }
     });
 }

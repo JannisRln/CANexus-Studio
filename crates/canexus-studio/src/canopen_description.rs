@@ -759,6 +759,20 @@ impl DescriptionWorkbench {
         self.live_pdo.invalidate();
     }
 
+    pub(crate) fn show_favorites(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &crate::canopen_live::Snapshot,
+        target: (ChannelId, NodeId),
+    ) {
+        if self.matches_target(target) {
+            if let Some(loaded) = &self.loaded {
+                self.live_pdo
+                    .favorites(ui, snapshot, loaded, &self.favorites);
+            }
+        }
+    }
+
     pub(crate) fn show_live_pdo(
         &mut self,
         ui: &mut egui::Ui,
@@ -1013,7 +1027,24 @@ impl DescriptionWorkbench {
         .map_err(|error| format!("Selected object: {error:?}"))
     }
 
-    pub(crate) fn show_bindings(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn poll_import(&mut self, ui: &egui::Ui) {
+        self.poll();
+        if self.job.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
+    pub(crate) fn matches_target(&self, (channel, node): (ChannelId, NodeId)) -> bool {
+        self.job.is_none()
+            && self.error.is_none()
+            && self.check_endpoint(channel, node).is_ok()
+            && self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.description.node().is_none_or(|bound| bound == node))
+    }
+
+    fn show_bindings(&mut self, ui: &mut egui::Ui, target: Option<(ChannelId, NodeId)>) {
         if self.project_dir.is_none() {
             return;
         }
@@ -1034,6 +1065,11 @@ impl DescriptionWorkbench {
             }
             ui.end_row();
             for binding in &self.bindings {
+                if target.is_some_and(|(ch, node)| {
+                    (ch.get(), node.get()) != (binding.channel, binding.node)
+                }) {
+                    continue;
+                }
                 ui.label(format!("CAN {}", binding.channel + 1));
                 ui.label(binding.node.to_string());
                 ui.label(&binding.path);
@@ -1076,9 +1112,13 @@ impl DescriptionWorkbench {
     }
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
-        self.poll();
+        self.show_for(ui, None);
+    }
+
+    pub(crate) fn show_for(&mut self, ui: &mut egui::Ui, target: Option<(ChannelId, NodeId)>) {
+        self.poll_import(ui);
         ui.heading("EDS / DCF");
-        self.show_bindings(ui);
+        self.show_bindings(ui, target);
         ui.label("Read-only device description. A file is not evidence of a connected device.");
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(if self.project_dir.is_some() {
@@ -1114,28 +1154,34 @@ impl DescriptionWorkbench {
                     self.path = path.display().to_string();
                 }
             }
-            if self.project_dir.is_some() {
-                let label = ui.label("Logical CAN channel");
-                let mut channel = self.binding_channel + 1;
+            if let Some((channel, node)) = target {
+                self.binding_channel = channel.get();
+                self.node = node.get().to_string();
+                ui.strong(format!("CAN {} / Node {}", channel.get() + 1, node.get()));
+            } else {
+                if self.project_dir.is_some() {
+                    let label = ui.label("Logical CAN channel");
+                    let mut channel = self.binding_channel + 1;
+                    ui.add_enabled(
+                        self.job.is_none(),
+                        egui::DragValue::new(&mut channel).range(1..=256),
+                    )
+                    .labelled_by(label.id);
+                    self.binding_channel = channel - 1;
+                }
+                let label = ui.label(if self.project_dir.is_some() {
+                    "Node ID"
+                } else {
+                    "Node ID (optional for DCF)"
+                });
                 ui.add_enabled(
                     self.job.is_none(),
-                    egui::DragValue::new(&mut channel).range(1..=256),
+                    egui::TextEdit::singleline(&mut self.node)
+                        .desired_width(60.0)
+                        .char_limit(3),
                 )
                 .labelled_by(label.id);
-                self.binding_channel = channel - 1;
             }
-            let label = ui.label(if self.project_dir.is_some() {
-                "Node ID"
-            } else {
-                "Node ID (optional for DCF)"
-            });
-            ui.add_enabled(
-                self.job.is_none(),
-                egui::TextEdit::singleline(&mut self.node)
-                    .desired_width(60.0)
-                    .char_limit(3),
-            )
-            .labelled_by(label.id);
             if ui
                 .add_enabled(
                     self.job.is_none(),
@@ -1246,6 +1292,8 @@ mod tests {
         assert!(workbench.error.is_none());
         assert_eq!(workbench.selected_route(), Some((0, 3)));
         assert_eq!(workbench.bindings().len(), 1);
+        assert!(workbench.matches_target((ChannelId::new(0), NodeId::new(3).unwrap())));
+        assert!(!workbench.matches_target((ChannelId::new(0), NodeId::new(4).unwrap())));
         assert!(workbench
             .check_endpoint(ChannelId::new(0), NodeId::new(3).unwrap())
             .is_ok());

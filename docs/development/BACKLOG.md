@@ -49,7 +49,7 @@ Canonical implementation tasks. Statuses: Planned, Ready, In Progress, Blocked, 
 
 ## DEV-025 · CANopen contextual workspace
 
-In Progress on `feat/canopen-context-workspace` for REQ-OPEN-006. Validate tree selection, confirmed broadcast routing, EDS assignment and isolated SDO drafts. Outstanding work includes identity matching, DCF parameter comparison, favorite trends, history export and active PDO/SYNC configuration. Cyclic SDO needs a separate review of the single-operation bench contract.
+In Progress on `feat/canopen-context-workspace` for REQ-OPEN-006. Validate tree selection, confirmed broadcast routing, EDS assignment and isolated SDO drafts. Outstanding work includes identity matching, DCF parameter comparison, history export and active PDO/SYNC configuration. Cyclic SDO needs a separate review of the single-operation bench contract.
 
 ## Integration evidence checkpoint — 2026-12-04
 

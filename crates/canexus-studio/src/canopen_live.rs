@@ -931,10 +931,10 @@ mod tests {
             ("EDS / DCF", Some(Tool::Descriptions)),
             ("History", None),
             ("EMCY", None),
-            ("Overview", None),
+            ("Overview", Some(Tool::Favorites)),
         ] {
             let mut shown = None;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let id = ui.make_persistent_id(("canopen-workspace-tab", true));
                 ui.ctx().data_mut(|d| d.insert_temp(id, tab));
                 workspace(
@@ -950,6 +950,7 @@ mod tests {
                     },
                 );
             });
+            output.textures_delta.clear();
             assert!(shown == expected, "{tab}");
         }
     }
