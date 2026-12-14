@@ -5,6 +5,7 @@
 - In Progress; owner/session: Trace export default session; branch `claude/sharp-ramanujan-wpcn75`, base `167f1707`. Owned scope: `canexus-studio/src/trace_tools.rs` (export dialog), `main.rs` (project folder passed to the Trace views). No overlap with open PRs.
 - Owner request: exports should default to the project folder. With an open project, the export dialog prefills `<project>/trace-YYYYMMDD-HHMMSS.<ext>` and shows the project-write option as ticked (DEV-DEC-033). Typed paths are kept; there is no default without a project. This diverges from Proposed REQ-PROJ-005 for exports only and is recorded for requirement review; no requirement promoted.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2423 passed, 0 failed, 57 ignored; 2 new). No native GUI session.
+- Merged as `7516f777` (PR [#426](https://github.com/JannisRln/CANexus-Studio/pull/426)) after all 7 PR checks passed on `02800191` (workspace Rust and project-state, native desktop on Windows/Linux, Windows layout recovery). Native export dialog confirmation by the owner pending.
 
 ## DEV-029 / DEV-035 — Graphical project DBC management (2026-12-14)
 
