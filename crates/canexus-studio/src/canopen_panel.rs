@@ -235,7 +235,7 @@ impl CanopenPanel {
                         self.show_live = false;
                         ui.close();
                     }
-                    if ui.button("Device setup").clicked() {
+                    if ui.button("EDS / DCF setup").clicked() {
                         self.show_live = false;
                         self.show_descriptions = true;
                         ui.close();

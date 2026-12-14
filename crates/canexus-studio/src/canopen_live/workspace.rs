@@ -174,10 +174,9 @@ pub(crate) fn workspace(
     let timeout = Duration::from_millis(u64::from(*timeout_ms));
     let previous = *selection;
     if snapshot.channels.is_empty() && configured.0.is_none_or(|d| d.channels.is_empty()) {
-        components::empty_state(
-            ui,
-            "Start a hardware measurement to discover CANopen nodes on configured channels.",
-        );
+        // A standalone explorer has no project tree yet. Keep the passive
+        // monitor and its diagnostic filters accessible until capture starts.
+        super::show(ui, snapshot, active, timeout_ms);
         return;
     }
     if !active || snapshot.finished {

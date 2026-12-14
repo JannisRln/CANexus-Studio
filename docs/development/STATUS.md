@@ -6,6 +6,8 @@ Owner Codex, branch `feat/canopen-context-workspace`, base `ebb79138`. REQ-OPEN-
 
 Linux verification for PR [#436](https://github.com/JannisRln/CANexus-Studio/pull/436) after selection review passed with Rust 1.100.0. Desktop Clippy with warnings denied, native binary build and desktop binary tests succeeded (1007 passed, 8 ignored). The 66 CANopen-filtered tests passed. No physical transmission or hardware qualification.
 
+Native Linux X11 checks passed locally using Xvfb with AT-SPI and the debug build. The project-start workflow passed after the initial hosted folder chooser failure. The canopen-descriptions workflow exercised import, PDO decode, virtual NMT/SDO, stop revocation, hardware separation and diagnostic filters.
+
 ## DEV-025 — Empty work area first actions, clickable recent projects (2026-12-14)
 
 - In Progress; owner/session: project-first UX session; branch `claude/magical-archimedes-hr5vzr`, base `7516f77b`. Owned scope: `canexus-studio/src/project_pages.rs` (empty work area), `project_ui.rs` (`recent_row` only), `main.rs` (empty-area overlay, status strip spacing, capture pressure units), `bus_stats_panel.rs` (`byte_size` visibility). Open PRs #427/#428 touch `main.rs`/`project_ui.rs` in other hunks; no shared contract changed.

@@ -834,11 +834,14 @@ impl DescriptionWorkbench {
             return;
         };
         ui.horizontal_wrapped(|ui| {
-            let search = ui.add(
+            let search = components::text_field(
+                ui,
+                "Filter object address/name",
                 egui::TextEdit::singleline(&mut self.filter)
                     .desired_width(205.0)
                     .hint_text("Search index or name")
                     .char_limit(MAX_FILTER),
+                false,
             );
             let changed = ui
                 .toggle_value(&mut self.favorites_only, "Favorites")
@@ -849,7 +852,7 @@ impl DescriptionWorkbench {
                     self.matching.retain(|a| self.favorites.contains(a));
                 }
             }
-            ui.label(format!("{} objects", self.matching.len()));
+            ui.label(format!("{} matching objects", self.matching.len()));
             if ui
                 .selectable_label(!self.hide_details, "Inspector")
                 .clicked()

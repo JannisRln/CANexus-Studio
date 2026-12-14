@@ -4,7 +4,7 @@ CANexus-Studio is a cross-platform CAN engineering application in development.
 
 ## CANopen Network Explorer
 
-Open **CANopen Network Explorer** and select a measurement channel or a node in the network tree. A channel targets every node on that channel and requires explicit broadcast confirmation. Selecting the same node again keeps it selected. The **Network** menu opens simulation and device setup.
+Open **CANopen Network Explorer** and select a measurement channel or a node in the network tree. A channel targets every node on that channel and requires explicit broadcast confirmation. Selecting the same node again keeps it selected. The **Network** menu opens simulation and EDS / DCF setup.
 
 Use **EDS / DCF** to assign a device description. The **Object Dictionary** separates file values, verified readings and editable drafts. Read and Write select the operation. The final confirmation sends a request only on an eligible bench. One physical SDO operation is allowed per capture. **PDO** decodes retained frames using the selected description. Starred objects from the applied mapping show sampled trends in the node overview. **SYNC** counts received candidates. Both views are passive.
 
