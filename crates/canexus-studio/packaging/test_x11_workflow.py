@@ -589,7 +589,7 @@ def verify_trace_filters():
     # filtering must both work; changing tabs may not clear a filter.
     enter("CAN ID", "123")
     assert_ids({"123"})
-    def side_geometry(nodes):
+    def dock_geometry(nodes, edge):
         entry = next((node for role, name, node in nodes
                       if role == "entry" and name == "CAN ID"), None)
         header = next((node for role, name, node in nodes
@@ -600,8 +600,26 @@ def verify_trace_filters():
             return None
         e = entry.get_extents(Atspi.CoordType.SCREEN)
         h = header.get_extents(Atspi.CoordType.SCREEN)
-        return True if e.width > 0 and h.width > 0 and e.x + e.width <= h.x else None
-    poll(side_geometry, "side filter editor is not beside the trace table")
+        placed = {
+            "left": e.x + e.width <= h.x,
+            "right": e.x >= h.x + h.width,
+            "above trace": e.y + e.height <= h.y,
+            "below trace": e.y >= h.y + h.height,
+        }
+        return True if e.width > 0 and h.width > 0 and placed[edge] else None
+    poll(lambda nodes: dock_geometry(nodes, "left"), "initial left filter dock missing")
+    for edge in ("right", "above trace", "below trace", "left"):
+        click_at_screen_position(f"Dock filters {edge}", "toggle button")
+        poll(lambda nodes: dock_geometry(nodes, edge), f"filter dock not {edge}")
+        assert_ids({"123"})
+    click_at_screen_position("Pass / Stop", "toggle button")
+    find("Add Pass filter", "button")
+    click_at_screen_position("Add Stop filter", "button")
+    find("Enable Stop filter 2", "check box")
+    assert_ids({"123"})
+    click_at_screen_position("Fields", "toggle button")
+    poll(lambda nodes: True if trace_entry_value(nodes, "CAN ID") == "123" else None,
+         "switching from Pass / Stop lost the expression")
     # Closing is presentation-only: the active query and marker must survive.
     click("Filters", "toggle button")
     poll(lambda nodes: True if not any(r == "entry" and n == "CAN ID" for r, n, _ in nodes)
@@ -2295,7 +2313,8 @@ def run_isolated(binary, phase, state_path, extra_env=None, scale=1.0):
     environment.update(extra_env or {})
     screen = f"{round(1440 * scale)}x{round(900 * scale)}x24"
     # trace-live and trace-loss wait for capture growth several times.
-    phase_timeout = 150 if phase in ("trace-live", "trace-loss") else 60
+    # Trace filters also drive all four docks and both editor tabs over AT-SPI.
+    phase_timeout = 150 if phase in ("trace-live", "trace-loss", "trace-filters") else 60
     command = [sys.executable, str(Path(__file__).resolve()), str(binary), "--phase", phase]
     xvfb_run = shutil.which("xvfb-run")
     if xvfb_run:

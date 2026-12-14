@@ -154,3 +154,9 @@ DEV-025 and the accepted requirements remain unpromoted; local DNS and Rust tool
 ### Measurement channel overview (DEV-025 / DEV-029)
 
 The native overview uses wrapped egui controls, a named search field, shared secondary action and text status cues alongside the topology reference. Filters affect the overview only. Local assignment does not imply hardware readiness. Native DPI and keyboard qualification remain open.
+
+### Trace filter editor (REQ-TRACE-059/060, REQ-UX-025)
+
+The Trace funnel opens a resizable editor. Fields and Pass / Stop share the same placement. The four split-pane icons select left, right, top or bottom. Project Trace widgets retain the preferred edge. Below 740 logical points, a side editor temporarily moves above the table. The requested placement extends the compact Trace reference. The native showcase includes the new icons.
+
+Use Fields for column expressions. In Pass / Stop, drag frames or signals onto a group, or select source rows and choose Add selection. Turn on the starter Pass group to restrict the view. Stop takes precedence. Bypass suspends both kinds without deleting rules or clearing field expressions. The group menu offers move, duplicate and delete. The display filter never changes recording.

@@ -133,6 +133,9 @@ pub(crate) struct TraceView {
     columns: TraceColumns,
     preferences: TracePreferences,
     side_tools: bool,
+    // Existing projects use side_tools alone for left (true) or top (false).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    tools_far_edge: bool,
 }
 
 impl Default for TraceView {
@@ -142,6 +145,7 @@ impl Default for TraceView {
             columns: TraceColumns::default(),
             preferences: crate::TraceControls::default().preferences(),
             side_tools: false,
+            tools_far_edge: false,
         }
     }
 }
@@ -152,7 +156,8 @@ impl TraceView {
             fixed: trace.mode == TraceMode::Fixed,
             columns: trace.columns.clone(),
             preferences: trace.controls.preferences(),
-            side_tools: trace.side_tools,
+            side_tools: trace.tool_edge.is_side(),
+            tools_far_edge: trace.tool_edge.is_far(),
         }
     }
 
@@ -171,7 +176,10 @@ impl TraceView {
             } else {
                 TraceMode::Chronological
             },
-            side_tools: self.side_tools,
+            tool_edge: crate::trace_filter_ui::Edge::from_axes(
+                self.side_tools,
+                self.tools_far_edge,
+            ),
             // A new widget starts with the filter editor collapsed (REQ-UX-025);
             // active filters re-open it below so filtering is never hidden.
             filters_open: false,
@@ -3408,6 +3416,30 @@ mod tests {
         pages.capture(&layout, &views).unwrap();
         let (_, restored) = pages.restore_saved(Some(pages.model().clone())).unwrap();
         assert_eq!(restored.graphics, views.graphics);
+    }
+
+    #[test]
+    fn trace_editor_edge_round_trips_and_accepts_legacy_placement() {
+        use crate::trace_filter_ui::Edge;
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let trace = Trace {
+                tool_edge: edge,
+                ..Trace::default()
+            };
+            let encoded = serde_json::to_string(&TraceView::from_trace(&trace)).unwrap();
+            let saved: TraceView = serde_json::from_str(&encoded).unwrap();
+            let mut restored = Trace::default();
+            saved.restore(&mut restored, false);
+            assert_eq!(restored.tool_edge, edge);
+            assert_eq!(encoded.contains("tools_far_edge"), edge.is_far());
+        }
+        let mut restored = Trace::default();
+        for (json, edge) in [(r#"{"side_tools":true}"#, Edge::Left), ("{}", Edge::Top)] {
+            serde_json::from_str::<TraceView>(json)
+                .unwrap()
+                .restore(&mut restored, false);
+            assert_eq!(restored.tool_edge, edge);
+        }
     }
 
     #[test]

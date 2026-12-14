@@ -207,7 +207,7 @@ struct Trace {
     /// Whether the column editor is shown; toggled from the paging row.
     columns_open: bool,
     /// Per-view placement preference; narrow panes keep the inline editors.
-    side_tools: bool,
+    tool_edge: trace_filter_ui::Edge,
     /// Unseen-event reference of this view; see `trace_unseen`.
     unseen: trace_unseen::UnseenTracker,
     /// Label of the last report, drawn while the view is not following live.
@@ -242,7 +242,7 @@ impl Default for Trace {
             edge_landing: None,
             filters_open: false,
             columns_open: false,
-            side_tools: true,
+            tool_edge: trace_filter_ui::Edge::Left,
             unseen: trace_unseen::UnseenTracker::default(),
             unseen_label: None,
             delta_scratch: Default::default(),
@@ -1371,7 +1371,7 @@ impl Panels<'_> {
             }
             if toggle.clicked() {
                 trace.filters_open = !trace.filters_open;
-                if trace.side_tools && trace.filters_open {
+                if trace.tool_edge.is_side() && trace.filters_open {
                     trace.columns_open = false;
                 }
             }
@@ -1388,7 +1388,7 @@ impl Panels<'_> {
             }
             if columns.clicked() {
                 trace.columns_open = !trace.columns_open;
-                if trace.side_tools && trace.columns_open {
+                if trace.tool_edge.is_side() && trace.columns_open {
                     trace.filters_open = false;
                 }
             }
@@ -1500,109 +1500,80 @@ impl Panels<'_> {
                 });
             }
         }
-        let side_width = trace_side_width(trace.side_tools, ui.available_width());
-        if let Some(width) = side_width.filter(|_| trace.filters_open || trace.columns_open) {
-            let height = ui.available_height();
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, height),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(width);
-                        if trace.filters_open {
-                            trace_filter_action_bar(ui, trace.controls.get_mut(mode), mode);
-                        }
-                        let editor_height = ui.available_height().max(0.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("trace-side-tools")
-                            .max_height(editor_height)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
-                            });
-                    },
-                );
-                ui.separator();
-                ui.allocate_ui_with_layout(
-                    ui.available_size(),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        Self::trace_table(
-                            ui,
+        if trace.filters_open || trace.columns_open {
+            let edge = trace.tool_edge;
+            edge.show(ui, |ui| {
+                if trace.filters_open {
+                    let groups = &trace.controls.get(mode).groups;
+                    let mut bypass = groups.bypass;
+                    trace
+                        .filter_ui
+                        .toolbar(ui, &mut trace.tool_edge, groups, &mut bypass);
+                    if bypass != groups.bypass {
+                        let mut updated = groups.clone();
+                        updated.bypass = bypass;
+                        trace.controls.set_groups(updated);
+                        ui.ctx().request_repaint();
+                    }
+                    if !trace.filter_ui.groups_open {
+                        let whole_history = whole_history_scope(
                             snapshot,
+                            usize::from(*panel == Panel::ComparisonTrace),
+                        );
+                        trace_filter_action_bar(
+                            ui,
+                            trace.controls.get_mut(mode),
                             mode,
-                            trace,
-                            inspector_source,
-                            panel,
-                            TableResources { dbc, project_dir },
-                        )
-                    },
-                );
+                            whole_history,
+                        );
+                    }
+                    if trace.tool_edge.is_side() {
+                        trace.columns_open = false;
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt(("trace-tools", trace.filter_ui.groups_open))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Self::trace_settings(ui, mode, trace, panel, preset_ui);
+                    });
             });
-        } else {
-            if trace.filters_open {
-                trace_filter_action_bar(ui, trace.controls.get_mut(mode), mode);
-            }
-            // Inline editors scroll within a bounded share of the pane, so the
-            // table header and some rows stay visible however much is open.
-            let editor_limit = inline_editor_limit(ui.available_height());
-            egui::ScrollArea::vertical()
-                .id_salt("trace-inline-tools")
-                .max_height(editor_limit)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
-                });
-            Self::trace_table(
-                ui,
-                snapshot,
-                mode,
-                trace,
-                inspector_source,
-                panel,
-                TableResources { dbc, project_dir },
-            );
         }
+        Self::trace_table(
+            ui,
+            snapshot,
+            mode,
+            trace,
+            inspector_source,
+            panel,
+            TableResources { dbc, project_dir },
+        );
     }
 
     fn trace_settings(
         ui: &mut egui::Ui,
-        snapshot: &Snapshot,
         mode: TraceMode,
         trace: &mut Trace,
         panel: &Panel,
         preset_ui: PresetUi<'_>,
     ) {
         let dbc = preset_ui.dbc;
-        if trace.filters_open {
+        if trace.filters_open && !trace.filter_ui.groups_open {
             let controls = trace.controls.get_mut(mode);
             ui.horizontal_wrapped(|ui| {
-                ui.strong("View filters");
-                let scope = if whole_history_scope(
-                    snapshot,
-                    usize::from(*panel == Panel::ComparisonTrace),
-                ) {
-                    "Whole history"
-                } else {
-                    "Current page"
-                };
-                ui.add_sized(
-                    [100.0, ui.spacing().interact_size.y],
-                    egui::Label::new(scope).truncate(),
-                );
                 for (label, value, hint) in [
-                    ("CAN ID", &mut controls.id, "ID/range/mask"),
+                    ("CAN ID", &mut controls.id, "123..1FF"),
                     (
                         "Sequence filter",
                         &mut controls.sequence,
-                        "Value/range/list",
+                        "1..10",
                     ),
                     (
                         "Time (ms) filter",
                         &mut controls.time_ms,
-                        "Value/range/list",
+                        "1..10",
                     ),
-                    ("Channel filter", &mut controls.channel, "Value/range/list"),
+                    ("Channel filter", &mut controls.channel, "1,2"),
                 ] {
                     if *panel == Panel::ComparisonTrace && label == "CAN ID" {
                         trace_filter_field_with_accessible_name(
@@ -1616,17 +1587,20 @@ impl Panels<'_> {
                         trace_filter_field(ui, label, value, hint);
                     }
                 }
-                trace_filter_field(ui, "Data filter", &mut controls.data, "Hex/??/mask");
-                ui.label("Frame format");
-                ui.selectable_value(&mut controls.format, None, "All");
-                ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
-                ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
+                trace_filter_field(ui, "Data filter", &mut controls.data, "A5 ??");
+                trace_filter_row(ui, |ui| {
+                    ui.label("Format").on_hover_text("Frame format");
+                    ui.selectable_value(&mut controls.format, None, "All");
+                    ui.selectable_value(&mut controls.format, Some(CanFormat::Classic), "Classic");
+                    ui.selectable_value(&mut controls.format, Some(CanFormat::Fd), "FD");
+                });
                 // Filters of optional columns appear with their column, so the
                 // default filter row (and its keyboard order) is unchanged.
                 if trace.columns.visible(Column::Dlc) {
-                    trace_filter_field(ui, "DLC filter", &mut controls.dlc, "Value/range/list");
+                    trace_filter_field(ui, "DLC filter", &mut controls.dlc, "1..10");
                 }
                 if trace.columns.visible(Column::Name) {
+                    trace_filter_row(ui, |ui| {
                     ui.label("Name contains").on_hover_text(
                         "Case-insensitive part of the DBC message name; needs a loaded DBC.",
                     );
@@ -1637,20 +1611,23 @@ impl Panels<'_> {
                             .desired_width(110.0),
                     )
                     .accessible_name("Name contains");
+                    });
                 }
                 if trace.columns.visible(Column::Dir) {
+                    trace_filter_row(ui, |ui| {
                     ui.label("Dir");
                     ui.selectable_value(&mut controls.dir, None, "All");
                     ui.selectable_value(&mut controls.dir, Some(EventDirection::Rx), "Rx");
                     ui.selectable_value(&mut controls.dir, Some(EventDirection::Tx), "Tx");
+                    });
                 }
                 if mode == TraceMode::Fixed {
-                    trace_filter_field(ui, "Count filter", &mut controls.count, "Value/range/list");
+                    trace_filter_field(ui, "Count filter", &mut controls.count, "1..10");
                     trace_filter_field(
                         ui,
                         "Cycle (ms) filter",
                         &mut controls.cycle_ms,
-                        "Value/range/list",
+                        "1..10",
                     );
                 }
                 let response = ui.add_enabled(
@@ -1695,6 +1672,7 @@ impl Panels<'_> {
                     }
                 });
             });
+        } else if trace.filters_open {
             let mut groups = trace.controls.get(mode).groups.clone();
             trace_filter_ui::show(
                 ui,
@@ -2443,7 +2421,7 @@ impl Panels<'_> {
 
 /// The side editor must never displace the entire table in a small viewport.
 fn trace_side_width(enabled: bool, available: f32) -> Option<f32> {
-    (enabled && available >= 740.0).then(|| (available * 0.26).clamp(210.0, 280.0))
+    (enabled && available >= 740.0).then(|| (available * 0.26).clamp(296.0, 384.0))
 }
 
 /// Paint one square table header while preserving the original Button interaction.
@@ -2535,7 +2513,12 @@ fn active_filter_columns(
 
 /// Keep filter commands above the scrolling form so that they remain
 /// reachable even when the Trace dock is too short to show all fields.
-fn trace_filter_action_bar(ui: &mut egui::Ui, controls: &mut ModeControls, mode: TraceMode) {
+fn trace_filter_action_bar(
+    ui: &mut egui::Ui,
+    controls: &mut ModeControls,
+    mode: TraceMode,
+    whole_history: bool,
+) {
     ui.push_id(
         ("trace-filter-action-bar", trace_scroll_id_salt(mode)),
         |ui| {
@@ -2565,6 +2548,14 @@ fn trace_filter_action_bar(ui: &mut egui::Ui, controls: &mut ModeControls, mode:
                     active_open = !active_open;
                     ui.ctx().request_repaint();
                 }
+                let scope = if whole_history {
+                    "Whole history"
+                } else {
+                    "Current page"
+                };
+                ui.weak(scope).on_hover_text(
+                    "Filters affect this view only. Capture and recording continue unchanged.",
+                );
             });
             if active_open {
                 ui.vertical(|ui| {
@@ -2780,27 +2771,18 @@ fn trace_row_tsv(
 const CAN_ID_FILTER_HELP: &str =
     "Hex ID, range 100..1FF, mask 120/7F0, list 123,456. Prefix ! to exclude.";
 
+/// Keep the caption and its control together when the editor wraps.
+fn trace_filter_row(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width().min(210.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        contents,
+    );
+}
+
 fn trace_filter_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
-    let label = if label == "CAN ID" {
-        ui.label(label).on_hover_text(CAN_ID_FILTER_HELP)
-    } else {
-        let response = ui.label(label);
-        if label == "Data filter" {
-            response.on_hover_text("Hex bytes, A? ??, value/mask; = exact length, ! excludes.")
-        } else if label.starts_with("Time") {
-            response.on_hover_text(
-                "Whole milliseconds since the first frame; range 1..10, list 1,2; ! excludes.",
-            )
-        } else {
-            response.on_hover_text("Number, range 1..10, list 1,2; ! excludes.")
-        }
-    };
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(110.0),
-    )
-    .labelled_by(label.id);
+    trace_filter_field_with_accessible_name(ui, label, value, hint, label);
 }
 
 fn trace_filter_field_with_accessible_name(
@@ -2810,17 +2792,30 @@ fn trace_filter_field_with_accessible_name(
     hint: &str,
     accessible_name: &str,
 ) {
-    if label == "CAN ID" {
-        ui.label(label).on_hover_text(CAN_ID_FILTER_HELP);
-    } else {
-        ui.label(label);
-    }
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(110.0),
-    )
-    .accessible_name(accessible_name);
+    let help = match label {
+        "CAN ID" => CAN_ID_FILTER_HELP,
+        "Data filter" => "Hex bytes, A? ??, value/mask; = exact length, ! excludes.",
+        "Time (ms) filter" => {
+            "Milliseconds since the first frame. Range 1..10, list 1,2, ! excludes."
+        }
+        _ => "Number, range 1..10, list 1,2, ! excludes.",
+    };
+    trace_filter_row(ui, |ui| {
+        let short = label.strip_suffix(" filter").unwrap_or(label);
+        ui.add_sized(
+            [72.0, ui.spacing().interact_size.y],
+            egui::Label::new(short).halign(egui::Align::Min),
+        )
+        .on_hover_text(help);
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .font(egui::TextStyle::Monospace)
+                .hint_text(hint)
+                .desired_width(ui.available_width()),
+        )
+        .accessible_name(accessible_name)
+        .on_hover_text(help);
+    });
 }
 
 fn format_name(format: CanFormat) -> &'static str {
@@ -9054,12 +9049,21 @@ mod tests {
     fn side_tools_are_per_view_and_fall_back_in_narrow_panes() {
         let mut primary = Trace::default();
         let comparison = Trace::default();
-        primary.side_tools = true;
+        primary.tool_edge = trace_filter_ui::Edge::Right;
         primary.controls.get_mut(TraceMode::Chronological).id = "123".into();
-        assert_eq!(trace_side_width(primary.side_tools, 1000.0), Some(260.0));
-        assert_eq!(trace_side_width(primary.side_tools, 740.0), Some(210.0));
-        assert_eq!(trace_side_width(primary.side_tools, 739.0), None);
-        assert_eq!(trace_side_width(comparison.side_tools, 1000.0), Some(260.0));
+        assert_eq!(
+            trace_side_width(primary.tool_edge.is_side(), 1000.0),
+            Some(296.0)
+        );
+        assert_eq!(
+            trace_side_width(primary.tool_edge.is_side(), 740.0),
+            Some(296.0)
+        );
+        assert_eq!(trace_side_width(primary.tool_edge.is_side(), 739.0), None);
+        assert_eq!(
+            trace_side_width(comparison.tool_edge.is_side(), 1000.0),
+            Some(296.0)
+        );
         assert!(!comparison.filters_open);
         assert!(!comparison.columns_open);
         assert_eq!(primary.controls.get(TraceMode::Chronological).id, "123");

@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Trace filter dock (2026-12-14)
+
+- In Progress, Codex on `codex/dev-025-trace-filter-dock` from `c914b54`. REQ-TRACE-059/060, REQ-UX-025. Trace editor placement, icons, rule controls and project widget preferences. No query or capture changes.
+- Linux desktop tests with Rust 1.100.0 passed (1,033 passed, 8 ignored). Isolated X11 verified edge changes, Stop creation and returning to Fields with the same CAN ID. The full local live AT-SPI walk timed out under load. Windows/Linux CI and manual DPI verification pending.
+
 ## DEV-025 — Widget search controls (2026-12-14)
 
 - In Progress, Codex on `codex/dev-025-widget-search` from `d2b0ceb`. Shared search component, Signal Explorer, plugin manager, script list and Write Console (REQ-UX-007, REQ-UX-014). Existing theme and density tokens.
