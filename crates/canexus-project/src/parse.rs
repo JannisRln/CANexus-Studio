@@ -152,6 +152,7 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
             "channels",
             "plugins",
             "workspace",
+            "dbc_channels",
         ],
         "",
         &mut diagnostics,
@@ -271,6 +272,14 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
         Some(_) => return Err(schema_error("channels", "must be a table")),
     }
 
+    let dbc_channels = parse_dbc_channels(
+        root.get("dbc_channels"),
+        resources
+            .get(&ResourceKind::Dbc)
+            .map_or(&[][..], Vec::as_slice),
+        &channels,
+        &mut diagnostics,
+    );
     let plugins = crate::plugin_requirements::parse(root.get("plugins"), &mut diagnostics)?;
     if root.contains_key("workspace") {
         return Err(schema_error(
@@ -284,11 +293,65 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
             name,
             resources,
             channels,
+            dbc_channels,
             plugins,
             workspace,
         },
         diagnostics,
     ))
+}
+
+/// Parses `[dbc_channels]`: DBC expression of `resources.dbc` -> declared
+/// logical channel. Invalid or dangling entries are reported and ignored.
+fn parse_dbc_channels(
+    value: Option<&Value>,
+    dbcs: &[String],
+    channels: &BTreeMap<String, ChannelDefinition>,
+    out: &mut Vec<Diagnostic>,
+) -> BTreeMap<String, String> {
+    let mut scopes = BTreeMap::new();
+    let Some(value) = value else {
+        return scopes;
+    };
+    let Value::Table(table) = value else {
+        out.push(Diagnostic::new(
+            Severity::Error,
+            DiagnosticCode::InvalidValue,
+            "dbc_channels",
+            "must be a table of DBC reference to channel name; ignored",
+        ));
+        return scopes;
+    };
+    for (dbc, channel) in table {
+        let path = format!("dbc_channels.{dbc}");
+        let Value::String(channel) = channel else {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidValue,
+                path,
+                "must be a channel name string; entry ignored",
+            ));
+            continue;
+        };
+        if !dbcs.contains(dbc) {
+            out.push(Diagnostic::new(
+                Severity::Warning,
+                DiagnosticCode::InvalidValue,
+                path,
+                "not listed in resources.dbc; entry ignored",
+            ));
+        } else if !channels.contains_key(channel) {
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidValue,
+                path,
+                "names an undeclared channel; entry ignored",
+            ));
+        } else {
+            scopes.insert(dbc.clone(), channel.clone());
+        }
+    }
+    scopes
 }
 
 fn rate(fields: &Table, key: &str, path: &str, out: &mut Vec<Diagnostic>) -> Option<Option<u32>> {

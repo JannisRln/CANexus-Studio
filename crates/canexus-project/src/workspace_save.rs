@@ -12,7 +12,8 @@ use crate::page_storage::{writer_lock, PageStore};
 
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
-    ChannelDefinition, LoadError, LoadedProject, WorkspaceDefinition, MAX_PROJECT_FILE_BYTES,
+    ChannelDefinition, LoadError, LoadedProject, ProjectDbc, WorkspaceDefinition,
+    MAX_PROJECT_FILE_BYTES,
 };
 
 /// Whether the save changed the file.
@@ -68,6 +69,9 @@ pub struct ProjectSaveDraft {
     pub channels: Option<BTreeMap<String, ChannelDefinition>>,
     /// Changed project-local Python source references, if submitted.
     pub scripts: Option<Vec<String>>,
+    /// Changed DBC references in priority order with their channel scope,
+    /// if submitted.
+    pub dbcs: Option<Vec<ProjectDbc>>,
 }
 
 /// Dirty objects relative to the retained save baseline.
@@ -81,13 +85,19 @@ pub struct ProjectDirtyState {
     pub channels: Vec<String>,
     /// Whether the ordered Python reference list changed.
     pub scripts: bool,
+    /// Whether the DBC priority list or a DBC channel scope changed.
+    pub dbcs: bool,
 }
 
 impl ProjectDirtyState {
     /// Whether any submitted portable project object differs from its baseline.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        !self.pages.is_empty() || self.page_order || !self.channels.is_empty() || self.scripts
+        !self.pages.is_empty()
+            || self.page_order
+            || !self.channels.is_empty()
+            || self.scripts
+            || self.dbcs
     }
 }
 
@@ -126,6 +136,8 @@ pub struct ProjectSaveReport {
     /// Prepared resource metadata for submitted script references, if any.
     /// Available even if subsequent page publication fails.
     pub script_project: Option<LoadedProject>,
+    /// Prepared resource metadata after a changed DBC list or scope, if any.
+    pub dbc_project: Option<LoadedProject>,
     /// Outcome of the page publication, including conflicts or partial writes.
     pub pages: Result<WorkspaceSaveOutcome, WorkspaceSaveError>,
 }
@@ -196,6 +208,7 @@ impl WorkspaceEdit {
     /// authorization, monitor positions or other user-local preferences.
     pub fn saved_draft(&self) -> Result<ProjectSaveDraft, LoadError> {
         let (definition, _) = parse_definition(&self.original)?;
+        let dbcs = definition.dbcs();
         Ok(ProjectSaveDraft {
             workspace: self.workspace.clone(),
             channels: Some(definition.channels),
@@ -206,6 +219,7 @@ impl WorkspaceEdit {
                     .cloned()
                     .unwrap_or_default(),
             ),
+            dbcs: Some(dbcs),
         })
     }
 
@@ -273,6 +287,10 @@ impl WorkspaceEdit {
                 .scripts
                 .as_ref()
                 .is_some_and(|scripts| baseline.scripts.as_ref() != Some(scripts)),
+            dbcs: draft
+                .dbcs
+                .as_ref()
+                .is_some_and(|dbcs| baseline.dbcs.as_ref() != Some(dbcs)),
         })
     }
 
@@ -325,6 +343,11 @@ impl WorkspaceEdit {
         {
             edited = Self::prepare_channels(&edited, channels)?;
         }
+        // DBC scopes name logical channels, so validate them against the
+        // channel configuration this save publishes.
+        if let Some(dbcs) = draft.dbcs.as_ref().filter(|_| dirty.dbcs) {
+            edited = self.prepare_dbcs(&edited, dbcs)?;
+        }
         let script_project = if let Some(scripts) = &draft.scripts {
             if dirty.scripts {
                 let (next, loaded) = self.prepare_scripts(&edited, scripts)?;
@@ -337,6 +360,15 @@ impl WorkspaceEdit {
                     self.workspace.clone(),
                 )?)
             }
+        } else {
+            None
+        };
+        let dbc_project = if dirty.dbcs && draft.dbcs.is_some() {
+            Some(load_str_with_pages(
+                &self.path,
+                &edited,
+                self.workspace.clone(),
+            )?)
         } else {
             None
         };
@@ -366,6 +398,7 @@ impl WorkspaceEdit {
             manifest,
             files,
             script_project,
+            dbc_project,
             pages,
         })
     }
@@ -586,6 +619,88 @@ impl WorkspaceEdit {
         Ok((edited, loaded))
     }
 
+    /// Replaces the DBC priority list and the `[dbc_channels]` scopes.
+    /// New references must be existing project-local `.dbc` files; scopes
+    /// must name channels declared in `original`. No DBC file is modified.
+    fn prepare_dbcs(
+        &self,
+        original: &str,
+        dbcs: &[ProjectDbc],
+    ) -> Result<String, WorkspaceSaveError> {
+        use crate::{ProjectInstance, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
+
+        let (current, diagnostics) = parse_definition(original)?;
+        if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| {
+            diagnostic.key_path == "resources"
+                || diagnostic.key_path == "resources.dbc"
+                || diagnostic.key_path.starts_with("resources.dbc[")
+        }) {
+            return Err(WorkspaceSaveError::Edit(format!(
+                "repair the existing DBC reference list first: {diagnostic}"
+            )));
+        }
+        if dbcs.len() > MAX_RESOURCES_PER_KIND {
+            return Err(WorkspaceSaveError::Edit("too many DBC references".into()));
+        }
+        let previous = current
+            .resources
+            .get(&ResourceKind::Dbc)
+            .map_or(&[][..], Vec::as_slice);
+        let instance = ProjectInstance::new(&self.path)?;
+        for (index, dbc) in dbcs.iter().enumerate() {
+            if dbcs[..index].iter().any(|other| other.path == dbc.path) {
+                return Err(WorkspaceSaveError::Edit(format!(
+                    "duplicate DBC reference {}",
+                    dbc.path
+                )));
+            }
+            if let Some(channel) = &dbc.channel {
+                if !current.channels.contains_key(channel) {
+                    return Err(WorkspaceSaveError::Edit(format!(
+                        "{}: channel {channel} is not declared",
+                        dbc.path
+                    )));
+                }
+            }
+            if previous.contains(&dbc.path) {
+                continue;
+            }
+            if dbc.path.is_empty() || dbc.path.len() > MAX_RESOURCE_LEN {
+                return Err(WorkspaceSaveError::Edit("invalid DBC reference".into()));
+            }
+            let input = instance
+                .input(&dbc.path)
+                .map_err(|error| WorkspaceSaveError::Edit(format!("DBC path: {error:?}")))?;
+            if !input
+                .path()
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("dbc"))
+            {
+                return Err(WorkspaceSaveError::Edit(
+                    "expected a project-local .dbc file".into(),
+                ));
+            }
+            input.open()?;
+        }
+        let paths: Vec<String> = dbcs.iter().map(|dbc| dbc.path.clone()).collect();
+        let edited = edit_resource_list(original, "dbc", &paths)?;
+        let edited = edit_dbc_channels(&edited, dbcs)?;
+        if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
+            return Err(LoadError::TooLarge {
+                limit: MAX_PROJECT_FILE_BYTES,
+            }
+            .into());
+        }
+        let (definition, _) = parse_definition(&edited)?;
+        if definition.dbcs() != dbcs || without_dbcs(original)? != without_dbcs(&edited)? {
+            return Err(WorkspaceSaveError::Edit(
+                "DBC round-trip failed or unrelated project data would change".into(),
+            ));
+        }
+        Ok(edited)
+    }
+
     fn persist_edit(&mut self, edited: String) -> Result<(), WorkspaceSaveError> {
         Self::publish_manifest(&self.path, &self.original, &edited)?;
         self.original = edited;
@@ -647,6 +762,60 @@ fn without_scripts(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
 }
 
 fn edit_scripts(original: &str, scripts: &[String]) -> Result<String, WorkspaceSaveError> {
+    edit_resource_list(original, "scripts", scripts)
+}
+
+/// Removes the DBC list and its channel scopes for unrelated-data checks.
+fn without_dbcs(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
+    let mut table = manifest_table(text)?;
+    table.remove("dbc_channels");
+    if let Some(resources) = table
+        .get_mut("resources")
+        .and_then(toml::Value::as_table_mut)
+    {
+        resources.remove("dbc");
+        if resources.is_empty() {
+            table.remove("resources");
+        }
+    }
+    Ok(table)
+}
+
+/// Rewrites `[dbc_channels]` from `dbcs`; removes it when no DBC is scoped.
+fn edit_dbc_channels(original: &str, dbcs: &[ProjectDbc]) -> Result<String, WorkspaceSaveError> {
+    let bom = original.starts_with('\u{feff}');
+    let mut document: DocumentMut = original
+        .strip_prefix('\u{feff}')
+        .unwrap_or(original)
+        .parse()
+        .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
+    let mut table = Table::new();
+    for dbc in dbcs {
+        if let Some(channel) = &dbc.channel {
+            table.insert(&dbc.path, value(channel.as_str()));
+        }
+    }
+    if table.is_empty() {
+        document.as_table_mut().remove("dbc_channels");
+    } else {
+        document
+            .as_table_mut()
+            .insert("dbc_channels", Item::Table(table));
+    }
+    let edited = document.to_string();
+    Ok(if bom {
+        format!("\u{feff}{edited}")
+    } else {
+        edited
+    })
+}
+
+/// Replaces one `[resources]` string list, keeping retained entries' decoration.
+fn edit_resource_list(
+    original: &str,
+    key: &str,
+    scripts: &[String],
+) -> Result<String, WorkspaceSaveError> {
     let bom = original.starts_with('\u{feff}');
     let mut document: DocumentMut = original
         .strip_prefix('\u{feff}')
@@ -662,15 +831,15 @@ fn edit_scripts(original: &str, scripts: &[String]) -> Result<String, WorkspaceS
         .as_table_like_mut()
         .ok_or_else(|| WorkspaceSaveError::Edit("resources must be a table".into()))?;
     if scripts.is_empty() {
-        section.remove("scripts");
+        section.remove(key);
     } else {
-        if section.get("scripts").is_none() {
-            section.insert("scripts", value(toml_edit::Array::new()));
+        if section.get(key).is_none() {
+            section.insert(key, value(toml_edit::Array::new()));
         }
         let array = section
-            .get_mut("scripts")
+            .get_mut(key)
             .and_then(Item::as_array_mut)
-            .ok_or_else(|| WorkspaceSaveError::Edit("scripts must be an array".into()))?;
+            .ok_or_else(|| WorkspaceSaveError::Edit(format!("{key} must be an array")))?;
         for (index, script) in scripts.iter().enumerate() {
             if array.get(index).and_then(toml_edit::Value::as_str) == Some(script.as_str()) {
                 continue;
@@ -1089,6 +1258,7 @@ mod project_save_tests {
             workspace: Some(page("Analysis")),
             channels: Some(channels(500_000)),
             scripts: Some(vec!["test.py".into()]),
+            dbcs: None,
         };
         let dirty = editor.dirty_state(&draft).unwrap();
         assert_eq!(dirty.pages, vec!["analysis"]);
@@ -1131,6 +1301,7 @@ mod project_save_tests {
             workspace: Some(page("Analysis")),
             channels: Some(channels(500_000)),
             scripts: None,
+            dbcs: None,
         };
         let report = editor
             .save_project_with(&draft, |_, _, _| {
@@ -1168,6 +1339,7 @@ mod project_save_tests {
             workspace: None,
             channels: None,
             scripts: None,
+            dbcs: None,
         };
         let report = editor.save_project(&draft).unwrap();
         assert!(report.is_complete());
@@ -1188,6 +1360,7 @@ mod project_save_tests {
             workspace: Some(page("Analysis")),
             channels: Some(channels(0)),
             scripts: None,
+            dbcs: None,
         };
         assert!(editor.save_project(&draft).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), ROOT);
@@ -1215,6 +1388,7 @@ mod project_save_tests {
             workspace: Some(page("Local")),
             channels: Some(channels(500_000)),
             scripts: None,
+            dbcs: None,
         };
         assert!(editor.save_project(&draft).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), ROOT);
@@ -1236,6 +1410,7 @@ mod project_save_tests {
             workspace: Some(page("Local")),
             channels: Some(channels(500_000)),
             scripts: None,
+            dbcs: None,
         };
         let external = ROOT.replace("42", "43");
         fs::write(&path, &external).unwrap();
@@ -1246,6 +1421,96 @@ mod project_save_tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), external);
         assert!(editor.dirty_state(&draft).unwrap().is_dirty());
         assert!(!directory.path().join("canexus").exists());
+    }
+
+    fn dbc(path: &str, channel: Option<&str>) -> ProjectDbc {
+        ProjectDbc {
+            path: path.into(),
+            channel: channel.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn dbc_priority_and_channel_scopes_save_without_touching_other_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        let text = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\ndbc = ['a.dbc', 'b.dbc'] # keep\nscripts = ['t.py']\n[channels.CAN1]\ntype = 'can'\nbitrate = 500000\n[channels.CAN2]\ntype = 'can'\nbitrate = 250000\n";
+        fs::write(&path, text).unwrap();
+        for file in ["a.dbc", "b.dbc", "c.DBC", "t.py"] {
+            fs::write(dir.path().join(file), "VERSION \"\"").unwrap();
+        }
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let mut draft = editor.saved_draft().unwrap();
+        assert_eq!(
+            draft.dbcs.as_deref(),
+            Some(&[dbc("a.dbc", None), dbc("b.dbc", None)][..])
+        );
+        // Reorder, scope and add a project-local DBC in one save.
+        let wanted = vec![
+            dbc("c.DBC", Some("CAN2")),
+            dbc("b.dbc", Some("CAN1")),
+            dbc("a.dbc", None),
+        ];
+        draft.dbcs = Some(wanted.clone());
+        assert!(editor.dirty_state(&draft).unwrap().dbcs);
+        let report = editor.save_project(&draft).unwrap();
+        assert_eq!(report.manifest, WorkspaceSaveOutcome::Updated);
+        let edited = fs::read_to_string(&path).unwrap();
+        let (definition, diagnostics) = parse_definition(&edited).unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(definition.dbcs(), wanted);
+        assert!(edited.contains("[dbc_channels]"));
+        assert!(edited.contains("scripts = ['t.py']"));
+        assert_eq!(without_dbcs(text).unwrap(), without_dbcs(&edited).unwrap());
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+
+        // Removing every scope drops the table again.
+        draft.dbcs = Some(vec![dbc("a.dbc", None)]);
+        editor.save_project(&draft).unwrap();
+        let edited = fs::read_to_string(&path).unwrap();
+        assert!(!edited.contains("dbc_channels"));
+        assert_eq!(
+            parse_definition(&edited).unwrap().0.dbcs(),
+            [dbc("a.dbc", None)]
+        );
+    }
+
+    #[test]
+    fn invalid_dbc_drafts_are_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("canexus.toml");
+        let text = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\ndbc = ['a.dbc']\n[channels.CAN1]\ntype = 'can'\nbitrate = 500000\n";
+        fs::write(&path, text).unwrap();
+        fs::write(dir.path().join("a.dbc"), "").unwrap();
+        fs::write(dir.path().join("notes.txt"), "").unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let base = editor.saved_draft().unwrap();
+        for dbcs in [
+            vec![dbc("a.dbc", Some("CAN9"))],
+            vec![dbc("a.dbc", None), dbc("a.dbc", Some("CAN1"))],
+            vec![dbc("missing.dbc", None)],
+            vec![dbc("notes.txt", None)],
+            vec![dbc("../escape.dbc", None)],
+        ] {
+            let mut draft = base.clone();
+            draft.dbcs = Some(dbcs.clone());
+            assert!(editor.save_project(&draft).is_err(), "{dbcs:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        // A scope may name a channel added in the same save.
+        let mut draft = base;
+        let mut channels = draft.channels.clone().unwrap();
+        channels.insert("CAN2".into(), channels["CAN1"]);
+        draft.channels = Some(channels);
+        draft.dbcs = Some(vec![dbc("a.dbc", Some("CAN2"))]);
+        editor.save_project(&draft).unwrap();
+        assert_eq!(
+            parse_definition(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .0
+                .dbcs(),
+            [dbc("a.dbc", Some("CAN2"))]
+        );
     }
 
     #[test]
@@ -1512,6 +1777,7 @@ mod project_save_tests {
             workspace: Some(page("Analysis")),
             channels: Some(channels(500_000)),
             scripts: None,
+            dbcs: None,
         };
         let report = editor
             .save_project_with(&draft, |_, _, _| {

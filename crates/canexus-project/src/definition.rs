@@ -61,6 +61,15 @@ impl ResourceKind {
     }
 }
 
+/// One project DBC reference with its optional logical channel scope.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct ProjectDbc {
+    /// Portable resource expression as written in `resources.dbc`.
+    pub path: String,
+    /// Logical channel the DBC decodes; `None` applies it to all channels.
+    pub channel: Option<String>,
+}
+
 /// Transport flavour of a logical channel. Other transports are future work
 /// and are reported as diagnostics rather than silently accepted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +117,10 @@ pub struct ProjectDefinition {
     pub resources: BTreeMap<ResourceKind, Vec<String>>,
     /// Logical channels keyed by name.
     pub channels: BTreeMap<String, ChannelDefinition>,
+    /// Optional logical channel per DBC expression of `resources.dbc`
+    /// (`[dbc_channels]`). A DBC without an entry applies to all channels.
+    /// Priority is the order of `resources.dbc`; the first match wins.
+    pub dbc_channels: BTreeMap<String, String>,
     /// Portable external plugin dependencies, without paths or permissions.
     pub plugins: PluginRequirements,
     /// Pages discovered beside the root manifest; not serialized into it.
@@ -144,6 +157,7 @@ impl ProjectDefinition {
             name,
             resources,
             channels,
+            dbc_channels: BTreeMap::new(),
             plugins: PluginRequirements::default(),
             workspace: None,
         }
@@ -202,7 +216,30 @@ impl ProjectDefinition {
                 let _ = writeln!(out, "data_bitrate = {data}");
             }
         }
+        if !self.dbc_channels.is_empty() {
+            out.push_str("\n[dbc_channels]\n");
+            for (dbc, channel) in &self.dbc_channels {
+                quote(&mut out, dbc);
+                out.push_str(" = ");
+                quote(&mut out, channel);
+                out.push('\n');
+            }
+        }
         self.plugins.write_toml(&mut out);
         out
+    }
+
+    /// DBC references in priority order with their optional logical channel.
+    #[must_use]
+    pub fn dbcs(&self) -> Vec<ProjectDbc> {
+        self.resources
+            .get(&ResourceKind::Dbc)
+            .into_iter()
+            .flatten()
+            .map(|path| ProjectDbc {
+                path: path.clone(),
+                channel: self.dbc_channels.get(path).cloned(),
+            })
+            .collect()
     }
 }

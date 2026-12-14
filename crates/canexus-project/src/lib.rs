@@ -37,7 +37,7 @@ pub use channel_map::{
     MAX_MAP_FILE_BYTES, MAX_PROJECT_KEY_LEN,
 };
 pub use definition::{
-    ChannelDefinition, ChannelKind, ProjectDefinition, ResourceKind, MAX_CHANNELS,
+    ChannelDefinition, ChannelKind, ProjectDbc, ProjectDefinition, ResourceKind, MAX_CHANNELS,
     MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};

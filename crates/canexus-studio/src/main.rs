@@ -6192,6 +6192,10 @@ impl eframe::App for App {
                 self.set_setup_section(None);
             }
         }
+        // A saved DBC list or scope edit re-imports the project DBCs only.
+        if let Some(dbcs) = self.project.take_saved_dbcs() {
+            self.signals.apply_project_dbcs(dbcs);
+        }
         self.project.poll_scripts(
             self.capture
                 .as_ref()
