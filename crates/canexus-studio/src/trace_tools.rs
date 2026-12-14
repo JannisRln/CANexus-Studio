@@ -245,6 +245,19 @@ impl Default for ExportUi {
     }
 }
 
+/// Default export file in the project folder: `trace-YYYYMMDD-HHMMSS.<ext>`.
+fn default_export_path(
+    project_dir: &Path,
+    format: ExportFormat,
+    now: chrono::DateTime<chrono::Local>,
+) -> PathBuf {
+    project_dir.join(format!(
+        "trace-{}.{}",
+        now.format("%Y%m%d-%H%M%S"),
+        format.extension()
+    ))
+}
+
 /// Replaces a known export extension of `path` with that of `format`.
 fn retarget_extension(path: &str, format: ExportFormat) -> String {
     let current = Path::new(path);
@@ -285,6 +298,8 @@ pub(crate) struct FrameInput<'a, 'r> {
     pub(crate) view: &'a ViewContext<'a>,
     /// Filters of the view's active mode, for "matching rows only" exports.
     pub(crate) controls: Option<&'a crate::trace_controls::ModeControls>,
+    /// Folder of the open project; exports default to it.
+    pub(crate) project_dir: Option<&'a Path>,
 }
 
 fn active_panel_id() -> egui::Id {
@@ -703,6 +718,17 @@ impl TraceTools {
         if !self.export.open {
             return;
         }
+        if self.export.job.is_none() && self.export.path.trim().is_empty() {
+            if let Some(dir) = input.project_dir {
+                // Owner direction (DEV-DEC-033): exports default to the
+                // project folder, so writing there is the explicit default.
+                self.export.path =
+                    default_export_path(dir, self.export.format, chrono::Local::now())
+                        .to_string_lossy()
+                        .into_owned();
+                self.export.allow_project = true;
+            }
+        }
         let comparison = input.panel == Panel::ComparisonTrace;
         let snapshot = input.snapshot;
         let displayed = input.rows.len();
@@ -829,7 +855,7 @@ impl TraceTools {
                         || craft_dialogs::FileDialog::save().filter("Trace", &[export.format.extension()]),
                     );
                     ui.checkbox(&mut export.overwrite, "Replace existing file");
-                    if export.project_refused {
+                    if export.project_refused || export.allow_project {
                         ui.checkbox(
                             &mut export.allow_project,
                             "Write inside the ECU project directory anyway",
@@ -1117,6 +1143,7 @@ mod tests {
                     columns: &columns,
                     view: &view,
                     controls: None,
+                    project_dir: None,
                 },
             );
         });
@@ -1263,6 +1290,7 @@ mod tests {
                         columns: &columns,
                         view: &ViewContext::default(),
                         controls: None,
+                        project_dir: None,
                     },
                 );
             },
@@ -1308,6 +1336,7 @@ mod tests {
             columns: &[],
             view: &ViewContext::default(),
             controls: None,
+            project_dir: None,
         };
         tools.start_export(&input);
         assert!(tools.export.job.is_none());
@@ -1330,6 +1359,68 @@ mod tests {
         assert!(message.contains("Exported 40 frames"), "{message}");
         let text = std::fs::read_to_string(dir.path().join("view.csv")).unwrap();
         assert_eq!(text.lines().count(), 41);
+    }
+
+    #[test]
+    fn default_export_path_is_a_timestamped_file_in_the_project_folder() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 14, 9, 5, 7)
+            .unwrap();
+        let path = default_export_path(Path::new("/ecu"), ExportFormat::Blf, now);
+        assert_eq!(path, Path::new("/ecu").join("trace-20261214-090507.blf"));
+    }
+
+    #[test]
+    fn open_project_prefills_the_export_into_the_project_folder() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("canexus.toml"), b"").unwrap();
+        let snapshot = Snapshot::default();
+        let events: Vec<_> = (0..5).map(frame).collect();
+        let rows = rows_of(&events);
+        let ctx = egui::Context::default();
+        let mut tools = TraceTools::default();
+        tools.export.open = true;
+        tools.export.format = ExportFormat::Csv;
+        let input = FrameInput {
+            panel: Panel::Trace,
+            snapshot: &snapshot,
+            page_index: 0,
+            rows: &rows,
+            columns: &[],
+            view: &ViewContext::default(),
+            controls: None,
+            project_dir: Some(project.path()),
+        };
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            tools.export_dialog(ui.ctx(), &input)
+        })
+        .textures_delta
+        .clear();
+        let path = PathBuf::from(&tools.export.path);
+        assert_eq!(path.parent(), Some(project.path()));
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("csv"));
+        assert!(tools.export.allow_project);
+        // A path the user already chose is never replaced.
+        tools.export.path = "/elsewhere/x.csv".into();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            tools.export_dialog(ui.ctx(), &input)
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(tools.export.path, "/elsewhere/x.csv");
+        // The default target is accepted without a refusal round trip.
+        tools.export.path = path.display().to_string();
+        tools.export.scope = ExportScope::Displayed;
+        tools.start_export(&input);
+        assert!(tools.export.job.is_some(), "{:?}", tools.export.message);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tools.export.job.is_some() {
+            assert!(Instant::now() < deadline, "export did not finish");
+            run_frame(&ctx, &mut tools, &snapshot, &rows, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.is_file(), "{:?}", tools.export.message);
     }
 
     #[test]

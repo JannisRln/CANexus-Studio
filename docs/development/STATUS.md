@@ -1,16 +1,23 @@
 # Implementation status
 
+## DEV-008 — Trace export defaults to the project folder (2026-12-14)
+
+- In Progress; owner/session: Trace export default session; branch `claude/sharp-ramanujan-wpcn75`, base `167f1707`. Owned scope: `canexus-studio/src/trace_tools.rs` (export dialog), `main.rs` (project folder passed to the Trace views). No overlap with open PRs.
+- Owner request: exports should default to the project folder. With an open project, the export dialog prefills `<project>/trace-YYYYMMDD-HHMMSS.<ext>` and shows the project-write option as ticked (DEV-DEC-033). Typed paths are kept; there is no default without a project. This diverges from Proposed REQ-PROJ-005 for exports only and is recorded for requirement review; no requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2423 passed, 0 failed, 57 ignored; 2 new). No native GUI session.
+
 ## DEV-025 — Native file dialogs
 
-Codex on `feat/DEV-025-native-dialogs`, [PR #427](https://github.com/JannisRln/CANexus-Studio/pull/427), base `167f170`. Studio now uses the pinned craft-dialogs queue for file, folder and save requests. Existing validation and explicit actions remain in each form. This supersedes the inline picker in the historical launcher evidence. PR #426 independently changes the initial Trace export path.
+Codex on `feat/DEV-025-native-dialogs`, [PR #427](https://github.com/JannisRln/CANexus-Studio/pull/427), updated to `7516f77`. Studio now uses the pinned craft-dialogs queue for file, folder and save requests. Existing validation and explicit actions remain in each form. This supersedes the inline picker in the historical launcher evidence. Save dialogs use the suggested export path from PR #426.
 
-Local Linux X11 smoke with Zenity verified selecting a TOML file into the launcher and cancelling folder selection without changing the path. Craft override tests exercise file, folder and save routing. Interactive Windows and Linux portal checks remain open.
+Local Linux X11 smoke with Zenity verified selecting a TOML file into the launcher and cancelling folder selection without changing the path. Craft override tests exercise file, folder and save routing. The pre-merge branch passed local Studio Clippy and 1,021 tests with eight ignored. Interactive Windows and Linux portal checks remain open.
 
 ## DEV-029 / DEV-035 — Graphical project DBC management (2026-12-14)
 
 - In Progress; owner/session: project DBC management session; branch `claude/sharp-ramanujan-wpcn75`, base `99580f2f`. Owned scope: `canexus-project` (`definition.rs`, `parse.rs`, `workspace_save.rs`, `tests/dbc_channels.rs`), desktop `project_ui.rs`, `signals.rs`, `main.rs` (saved-DBC republish only); DEV-DEC-032 and the project model schema example. No overlap with open PRs.
 - Owner request: manage project DBCs graphically, including priority and channel assignment. The Measurement Configuration (legacy editor and page widget) lists the project DBCs in priority order with drag and Up/Down reordering, an All-channels/logical-channel selector per DBC, Add DBC… (project-local `.dbc` only) and Remove. Edits are part of the unified project save; a saved edit re-imports only the project DBCs with their scopes. New optional `[dbc_channels]` table (DEV-DEC-032). Project DBC imports now use the project scope instead of the manual import selector. Partial REQ-DBC-001/006 and REQ-PROJ-012 coverage; no requirement promoted.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2421 passed, 0 failed, 57 ignored; 9 new). No native GUI session: drag reordering and the file picker were exercised only through code paths and synthetic egui rendering.
+- Merged as `167f1707` (PR [#425](https://github.com/JannisRln/CANexus-Studio/pull/425)) after all 9 PR checks passed on `938e29c8` (workspace Rust, project-state and Python workers on Windows/Linux, native desktop on Windows/Linux, Windows layout recovery). Native drag/file-picker confirmation by the owner pending.
 
 ## DEV-008 / DEV-030 — Trace pages load on scroll (2026-12-14)
 
