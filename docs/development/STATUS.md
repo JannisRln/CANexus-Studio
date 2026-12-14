@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-032 — Live DBC message timing in Bus Statistics (2026-12-14)
+
+- In Progress; owner/session: live message timing session; branch `claude/blissful-lamport-rxomr4`, base `ebb79139`. Owned scope: new `canexus-studio/src/msg_timing.rs`; `bus_stats.rs` (timing collector and snapshot field), `bus_stats_panel.rs` (Message timing section), `dbc_library.rs` (`DbcMessageRef::cycle_time`), `capture.rs` (timing request handoff and loss fences next to the bus statistics), `main.rs` (timeout choice field and per-frame offer), demo DBC cycle times. Open PRs #432/#435/#436 do not touch these files except `main.rs` (#436, other hunks).
+- Binds the DEV-032 core monitor and DBC cycle times to the live desktop capture: per received message mean/min/max period, jitter σ, mean deviation from `GenMsgCycleTime` and an explicit timeout (Off by default, 1.5×/2×/3× cycle time) judged at the newest frame of the same channel; capture loss fences every stream; new monitors per session and per configuration change. Details and limitations in [DEV-032 message timing](DEV-032-message-timing.md#live-desktop-binding-2026-12-14). Partial REQ-CAN-013 / REQ-TIME-001–003 coverage; no requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2449 passed, 0 failed, 57 ignored; 11 new including the virtual-capture integration test), `python scripts/check_project_state.py`. Synthetic egui render in both themes and densities only; no native GUI walkthrough, no Windows run, no hardware timing comparison. Replay binding remains open.
+
 ## DEV-025 · CANopen Network Explorer · In Progress
 
 Owner Codex, branch `feat/canopen-context-workspace`, base `ebb79138`. REQ-OPEN-006. Scope covers the native explorer, diagnostic snapshots and device description views. The standalone passive monitor remains available. Check workspace CI and native desktop validation before integration. Physical bench, manual accessibility, cross-platform layout and sustained capture performance remain unqualified.

@@ -40,10 +40,25 @@ canexus-cli message-timing capture.asc 0 0 rx --dbc network.dbc --timeout-percen
 
 prints `messages=N skipped=S` and one line per selected message with name, identifier, format, expected and timeout period, observations, period statistics, mean deviation from the cycle time and the timeout state at the last frame of the route. Exit codes follow the single-message form (1 for skipped input, discontinuities or no observation of any selected message; 2 for usage, DBC or policy errors). Tests: core unit `multiples_are_exact_integer_arithmetic`, integration `tests/dbc_timing.rs` (4) and CLI process tests `dbc_cycle_times_select_messages_with_an_explicit_timeout_policy`, `dbc_form_rejects_bad_policies_and_dbcs_without_cycle_times`.
 
+## Live desktop binding (2026-12-14)
+
+The Bus Statistics panel has a **Message timing** section for the running (and last stopped) live measurement. `canexus-studio/src/msg_timing.rs`:
+
+- The UI offers the current DBC priority set and a timeout choice (Off — default —, 1.5×, 2× or 3× the cycle time) to the capture through a revisioned `TimingRequest`; only a changed set key or choice publishes a new revision, and the capture thread applies it at the next statistics tick with new monitors (no statistics carry across a configuration change).
+- The capture thread's `TimingCollector` (inside `BusStatsCollector`, one per session) builds one fixed-size `MessageTimingMonitor` per observed channel, at most eight channels and `MAX_DBC_TIMING_MESSAGES` keys in total. Selection follows the DEV-035 catalog: per channel, the highest-priority enabled DBC whose scope applies claims an identifier; a claim without a cycle time hides lower-priority cycle times. Keys use the declared payload length (as the core helper); only received frames are timed, transmit echoes are not.
+- Every delivered batch is observed before any view filtering. Cumulative upstream (ingest rejection, delivery drop) and relay loss fences every stream before the next observations and after each publish pass; the affected channel is unknown, so all streams are fenced.
+- The timeout state is evaluated at the newest frame of the same channel (same source clock), never with the host clock. A channel that falls completely silent keeps its last state — documented limitation.
+- The panel shows status (received / in timeout / why nothing is timed), loss fences, truncation, a filter (name, DBC, ID) and at most 200 rows, timeouts first and never-seen rows last.
+- The desktop DBC library now keeps the validated `GenMsgCycleTime` per message (`DbcMessageRef::cycle_time`); the built-in demo DBC declares 300 ms for `EngineStatus` and `FdSensorBlock`, matching the virtual cadence (4 fixtures × 75 ms).
+
+Tests: `msg_timing::tests` (8: period statistics, timeout at the newest channel frame including the equality boundary, loss fences, catalog priority/scope/enable, revisions, unconfigured/TX, demo cycle times, text helpers), `bus_stats_panel` ordering/status tests and the extended both-theme/both-density render, and the capture integration test `virtual_capture_times_demo_dbc_messages_against_their_cycle_time` (virtual capture, demo DBC, 300 ms mean, 600 ms limit, totals after Stop).
+
+Not covered: replay binding, per-message policy overrides, persisted timeout choice, sorting by column, a native GUI walkthrough and real hardware timing comparison.
+
 ## Remaining product gates
 
-- Consumer binding to live and replay data, including loss and generation fencing.
-- DBC cycle-time interpretation: `DbcMessageMetadata::cycle_time` provides the validated `GenMsgCycleTime` period (1 ms – 1 h; 0, missing or out of range gives none) since 2026-12-14; bound to the offline consumer with an explicit timeout policy (above). Live/replay desktop binding, per-message policy overrides, independent display sorting/filtering and native statistics window remain open.
+- Consumer binding to replay data (live binding: see above), including seek and generation fencing.
+- DBC cycle-time interpretation: `DbcMessageMetadata::cycle_time` provides the validated `GenMsgCycleTime` period (1 ms – 1 h; 0, missing or out of range gives none) since 2026-12-14; bound to the offline consumer with an explicit timeout policy (above). Replay desktop binding, per-message policy overrides, independent display sorting/filtering and native statistics window remain open.
 - Native Windows/Linux workflow and real hardware timing comparison; sustained reference-rate benchmark.
 - Rustfmt, Clippy, workspace build/test and exact-head CI must pass before merge.
 

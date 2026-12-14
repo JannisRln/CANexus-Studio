@@ -88,6 +88,9 @@ pub struct DbcMessageRef {
     pub can_id: CanId,
     /// Imported definition, shared with the decoder thread.
     pub message: Arc<DbcMessage>,
+    /// Validated `GenMsgCycleTime` period, if the DBC declares one
+    /// (DEV-032 message timing).
+    pub cycle_time: Option<std::time::Duration>,
 }
 
 /// Immutable result of importing one DBC file.
@@ -278,6 +281,7 @@ pub fn import_text(
     let import = import_dbc(id, true, text).map_err(describe_import_error)?;
     let diagnostics = import.diagnostics;
     let diagnostics_truncated = import.diagnostics_truncated;
+    let metadata = import.metadata;
     // The parser owns declaration recognition and limits. Transfer only the
     // definitions it actually imported, without rescanning or probe frames.
     let mut messages: Vec<_> = import
@@ -286,6 +290,9 @@ pub fn import_text(
         .map(|(can_id, message)| DbcMessageRef {
             can_id,
             message: Arc::new(message),
+            cycle_time: metadata
+                .get(&can_id)
+                .and_then(|metadata| metadata.cycle_time),
         })
         .collect();
     messages.sort_by_key(|message| sort_key(message.can_id));

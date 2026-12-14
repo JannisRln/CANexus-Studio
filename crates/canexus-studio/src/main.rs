@@ -18,6 +18,7 @@ mod file_picker;
 mod hardware_source;
 mod import;
 mod inspector_diff;
+mod msg_timing;
 mod native_monitors;
 mod native_renderer;
 mod offline_source;
@@ -645,6 +646,7 @@ struct Panels<'a> {
     plot_jump: &'a mut Option<(u64, RawEventId)>,
     bus_stats: &'a bus_stats::BusStatsSnapshot,
     bus_stats_capture_active: bool,
+    timing_choice: &'a mut msg_timing::TimeoutChoice,
     write_console: &'a mut write_console::Host,
     service: Option<service_link::ServiceLink>,
 }
@@ -783,6 +785,7 @@ impl DockContent<Panel> for Panels<'_> {
                 self.bus_stats,
                 self.snapshot,
                 self.bus_stats_capture_active,
+                self.timing_choice,
             ),
             Panel::AccessAudit => access_panel::AccessPanel::show(ui, self.service.as_ref()),
             Panel::ProjectWidget(_) => {
@@ -3072,6 +3075,8 @@ struct App {
     /// Latest Bus Statistics of the running or last capture (REQ-CAN-013);
     /// cleared when a new capture starts.
     bus_stats: bus_stats::BusStatsSnapshot,
+    /// Timeout policy of the live message timing table (DEV-032).
+    timing_choice: msg_timing::TimeoutChoice,
     recording: recording_ui::RecordingUi,
     spill: spill_ui::SpillUi,
     spill_pager: spill_pages::SpillPager,
@@ -3580,6 +3585,7 @@ impl App {
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             bus_stats: bus_stats::BusStatsSnapshot::default(),
+            timing_choice: msg_timing::TimeoutChoice::default(),
             recording: recording_ui::RecordingUi::new(),
             spill: spill_ui::SpillUi::new(),
             spill_pager: spill_pages::SpillPager::default(),
@@ -6283,6 +6289,8 @@ impl eframe::App for App {
         }
         if let Some(capture) = &self.capture {
             // Includes the final snapshot published when the capture ends.
+            capture
+                .configure_message_timing(self.signals.dbc_library().slots(), self.timing_choice);
             self.bus_stats = capture.bus_statistics();
             self.canopen_live = capture.canopen_snapshot();
             self.canopen_read = capture.tx().canopen_status();
@@ -6829,6 +6837,7 @@ impl eframe::App for App {
                     plot_jump: &mut plot_jump,
                     bus_stats: &self.bus_stats,
                     bus_stats_capture_active: capture_running,
+                    timing_choice: &mut self.timing_choice,
                     write_console: &mut self.write_console,
                     service: service_link.clone(),
                 }
