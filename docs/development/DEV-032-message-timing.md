@@ -30,10 +30,20 @@ canexus-cli message-timing capture.asc 0 0 123 standard rx classic 10 15
 
 This selects source 0, logical channel 0, standard ID 0x123, RX classic data frames, nominal period 10 ms and timeout 15 ms. The existing streaming readers support ASC, BLF, MDF4 and PCAPNG files. Output gives observation count, valid-period statistics, skipped items, discontinuities and timeout status at the last observed frame on the selected route (not wall clock or file end). No matching frame, skipped input or discontinuity returns nonzero. Reader-visible skipped items fence the monitor; unknown upstream losses cannot be inferred. Three process fixtures cover known timings, skipped input and invalid/missing identity. No input modification or hardware access.
 
+## DBC cycle-time binding (2026-12-14)
+
+`statistics::dbc_timing::dbc_timing_configs` turns every message of a `DbcImport` with a validated `GenMsgCycleTime` into a `TimingConfig` for one route (source, channel) and direction, ordered by identifier (standard before extended), at most 4096 messages. The cycle time is the expected period. The timeout is explicit and never implied by the period (`TimeoutPolicy`): `None` (default), `CycleMultiple { percent }` (100–100 000 % of the cycle time, exact integer nanoseconds) or `Fixed(duration)`. Messages without a cycle time are not selected; a payload length over 8 bytes selects CAN FD, otherwise classic data frames, so a classic-length message sent as FD is not matched. Errors: `NoCycleTimes`, `TooManyMessages`, `InvalidPercent`, `ZeroTimeout`.
+
+```sh
+canexus-cli message-timing capture.asc 0 0 rx --dbc network.dbc --timeout-percent 150
+```
+
+prints `messages=N skipped=S` and one line per selected message with name, identifier, format, expected and timeout period, observations, period statistics, mean deviation from the cycle time and the timeout state at the last frame of the route. Exit codes follow the single-message form (1 for skipped input, discontinuities or no observation of any selected message; 2 for usage, DBC or policy errors). Tests: core unit `multiples_are_exact_integer_arithmetic`, integration `tests/dbc_timing.rs` (4) and CLI process tests `dbc_cycle_times_select_messages_with_an_explicit_timeout_policy`, `dbc_form_rejects_bad_policies_and_dbcs_without_cycle_times`.
+
 ## Remaining product gates
 
 - Consumer binding to live and replay data, including loss and generation fencing.
-- DBC cycle-time interpretation: `DbcMessageMetadata::cycle_time` provides the validated `GenMsgCycleTime` period (1 ms – 1 h; 0, missing or out of range gives none) since 2026-12-14; binding it to the timing consumer and an explicit per-message timeout policy remain open; independent display sorting/filtering and native statistics window.
+- DBC cycle-time interpretation: `DbcMessageMetadata::cycle_time` provides the validated `GenMsgCycleTime` period (1 ms – 1 h; 0, missing or out of range gives none) since 2026-12-14; bound to the offline consumer with an explicit timeout policy (above). Live/replay desktop binding, per-message policy overrides, independent display sorting/filtering and native statistics window remain open.
 - Native Windows/Linux workflow and real hardware timing comparison; sustained reference-rate benchmark.
 - Rustfmt, Clippy, workspace build/test and exact-head CI must pass before merge.
 

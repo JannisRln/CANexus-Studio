@@ -5,6 +5,7 @@
 //! decimated data.
 
 pub mod bus_load;
+pub mod dbc_timing;
 pub mod message_timing;
 pub mod traffic;
 
