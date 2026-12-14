@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Channel navigation (2026-12-14)
+
+Codex on `feat/DEV-025-channel-navigation`, base `233407c8`. In Progress. Measurement overview in project_ui.rs using existing draft and assignment contracts (REQ-PROJ-012, REQ-HAL-008). DEV-041 excluded.
+Overview-only name, CAN FD, unresolved and draft filters preserve the editor target and show hidden selections. New channels clear filters in the initiating view. Tests cover intersections, empty results and independent light/dark egui views. Native OS and assistive technology qualification remain open.
+
+
 ## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
 
 - Codex, `feat/measurement-widget`, base `f9a2e8b`. Built-in catalog registrations opt into the read-only Measurement widgets list with `.in_measurement()`. Trace, Graphics, Numeric Display and Bus Statistics participate across project pages. Native plugins remain excluded. No routing or persistence changes. Linux locked project_pages and measurement_configuration tests passed (26), including multiple instances, default exclusion and empty projects. Rustfmt and diff checks passed. Linux Xvfb native capture smoke passed. Manual list interaction remains unverified.

@@ -243,6 +243,26 @@ type WorkspaceSaveResult = (
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type WorkspaceMerge = (Option<WorkspaceDefinition>, Option<WorkspaceDefinition>);
 
+/// Transient overview controls. Filtering never changes the editor target.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ChannelFilter {
+    query: String,
+    fd_only: bool,
+    unresolved: bool,
+    edited: bool,
+}
+
+impl ChannelFilter {
+    fn matches(&self, name: &str, kind: ChannelKind, assigned: bool, edited: bool) -> bool {
+        (!self.fd_only || kind == ChannelKind::CanFd)
+            && (!self.unresolved || !assigned)
+            && (!self.edited || edited)
+            && name
+                .to_ascii_lowercase()
+                .contains(&self.query.trim().to_ascii_lowercase())
+    }
+}
+
 /// Nominal and optional data rates in bit/s. These are draft values, not device capabilities.
 fn bitrate_presets(kind: ChannelKind) -> &'static [(u32, Option<u32>)] {
     match kind {
@@ -1778,7 +1798,10 @@ impl ProjectUi {
                 ChannelKind::Can
             };
             if let Some(name) = self.add_channel(kind) {
-                ui.data_mut(|data| data.insert_temp(selection_id, name));
+                ui.data_mut(|data| {
+                    data.remove::<ChannelFilter>(selection_id.with("filters"));
+                    data.insert_temp(selection_id, name);
+                });
             }
         } else if let Some(message) = error {
             if !self.new_channel_name.is_empty() || self.channel_draft.len() >= MAX_CHANNELS {
@@ -1806,79 +1829,127 @@ impl ProjectUi {
         }
         ui.add_space(Spacing::GutterSm.points());
         section_label(ui, "Logical channels");
+        let filters_id = id.with("filters");
         if self.channel_draft.is_empty() {
-            // The empty state (drawn by the caller) hosts the add flow.
-            ui.data_mut(|data| data.remove::<String>(id));
+            ui.data_mut(|data| {
+                data.remove::<String>(id);
+                data.remove::<ChannelFilter>(filters_id);
+            });
             return None;
         }
-        if ui
-            .selectable_label(selected.is_none(), "All channels")
-            .clicked()
-        {
-            selected = None;
-        }
-        egui::ScrollArea::horizontal()
-            .id_salt(id.with("channel-scroll"))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ds::table(ui, id.with("assignments"), true, |ui| {
-                    ds::table_header(ui, "Logical channel");
-                    ds::table_header(ui, "Type");
-                    ds::table_header(ui, "Nominal / data (bit/s)");
-                    ds::table_header(ui, "Local assignment");
-                    ui.end_row();
-                    for (name, channel) in &self.channel_draft {
-                        if ui
-                            .selectable_label(selected.as_ref() == Some(name), name)
-                            .clicked()
-                        {
-                            selected = Some(name.clone());
+        let mut filter = ui
+            .data_mut(|data| data.get_temp::<ChannelFilter>(filters_id))
+            .unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut filter.query)
+                .id_salt(filters_id)
+                .char_limit(128)
+                .desired_width(ui.available_width().clamp(90.0, 180.0))
+                .hint_text("Find channel…"))
+                .accessible_name("Filter logical channels by name");
+            ui.checkbox(&mut filter.fd_only, "CAN FD only");
+            ui.checkbox(&mut filter.unresolved, "Unresolved")
+                .on_hover_text("Include every channel without a confirmed local assignment, including unsaved and pending channels.");
+            ui.checkbox(&mut filter.edited, "New or edited");
+            if ds::button(ui, ButtonKind::Secondary, "Clear filters", filter != ChannelFilter::default()).clicked() {
+                filter = ChannelFilter::default();
+            }
+        });
+        let rows: Vec<_> = self
+            .channel_draft
+            .iter()
+            .filter_map(|(name, channel)| {
+                let saved = self
+                    .open
+                    .as_ref()
+                    .and_then(|project| project.definition.channels.get(name));
+                let row = self.channels.rows().iter().find(|row| row.name == *name);
+                let (kind, status, assigned) = if self.channels.is_busy() {
+                    (StatusKind::Neutral, "Resolving assignments", false)
+                } else if self.channels.error().is_some() {
+                    (StatusKind::Error, "Assignment store unavailable", false)
+                } else if saved.map(|c| c.kind) != Some(channel.kind) {
+                    (StatusKind::Neutral, "Save draft before resolving", false)
+                } else {
+                    match row.map(|row| row.label) {
+                        Some(StateLabel::Mapped) => {
+                            (StatusKind::Neutral, "Assigned (not device readiness)", true)
                         }
-                        ui.label(
-                            egui::RichText::new(channel.kind.key())
-                                .font(TypographyRole::MonoSm.font()),
-                        );
-                        ui.label(match channel.data_bitrate {
-                            Some(rate) => format!("{} / {rate}", channel.bitrate),
-                            None => channel.bitrate.to_string(),
-                        });
-                        let row = self.channels.rows().iter().find(|row| row.name == *name);
-                        let saved_kind = self
-                            .open
-                            .as_ref()
-                            .and_then(|project| project.definition.channels.get(name))
-                            .map(|definition| definition.kind);
-                        let status = if self.channels.is_busy() {
-                            "Resolving assignments"
-                        } else if self.channels.error().is_some() {
-                            "Assignment store unavailable"
-                        } else if saved_kind != Some(channel.kind) {
-                            "Save draft before resolving"
-                        } else {
-                            match row.map(|row| row.label) {
-                                Some(StateLabel::Mapped) => "Assigned (not device readiness)",
-                                Some(StateLabel::Ambiguous) => "Ambiguous assignment",
-                                Some(StateLabel::Stale) => "Stale assignment",
-                                Some(StateLabel::Unmapped) => "Unassigned",
-                                None => "Assignment unavailable",
-                            }
-                        };
-                        let kind = match status {
-                            "Assigned (not device readiness)" => StatusKind::Neutral,
-                            "Ambiguous assignment" => StatusKind::Error,
-                            "Stale assignment" | "Unassigned" | "Assignment unavailable" => {
-                                StatusKind::Warning
-                            }
-                            _ => StatusKind::Neutral,
-                        };
-                        let response = ds::status(ui, kind, status);
-                        if let Some(row) = row {
-                            let _ = response.on_hover_text(&row.detail);
+                        Some(StateLabel::Ambiguous) => {
+                            (StatusKind::Error, "Ambiguous assignment", false)
                         }
-                        ui.end_row();
+                        Some(StateLabel::Stale) => (StatusKind::Warning, "Stale assignment", false),
+                        Some(StateLabel::Unmapped) => (StatusKind::Warning, "Unassigned", false),
+                        None => (StatusKind::Warning, "Assignment unavailable", false),
                     }
+                };
+                filter
+                    .matches(name, channel.kind, assigned, saved != Some(channel))
+                    .then_some((name, channel, row, kind, status))
+            })
+            .collect();
+        ui.data_mut(|data| data.insert_temp(filters_id, filter));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{} of {} channels",
+                rows.len(),
+                self.channel_draft.len()
+            ));
+            if ui
+                .selectable_label(selected.is_none(), "All channels")
+                .on_hover_text(
+                    "Show properties and assignments for all channels, including filtered rows.",
+                )
+                .clicked()
+            {
+                selected = None;
+            }
+            if let Some(name) = &selected {
+                if !rows.iter().any(|(key, ..)| *key == name) {
+                    ui.label(format!("Selected: {name} (hidden by filters)"));
+                }
+            }
+        });
+        if rows.is_empty() {
+            ui.label("No matching channels. Clear filters to see all channels.");
+        } else {
+            egui::ScrollArea::horizontal()
+                .id_salt(id.with("channel-scroll"))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ds::table(ui, id.with("assignments"), true, |ui| {
+                        ds::table_header(ui, "Logical channel");
+                        ds::table_header(ui, "Type");
+                        ds::table_header(ui, "Nominal / data (bit/s)");
+                        ds::table_header(ui, "Local assignment");
+                        ui.end_row();
+                        for (name, channel, row, kind, status) in rows {
+                            if ui
+                                .push_id(name, |ui| {
+                                    ui.selectable_label(selected.as_ref() == Some(name), name)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                selected = Some(name.clone());
+                            }
+                            ui.label(
+                                egui::RichText::new(channel.kind.key())
+                                    .font(TypographyRole::MonoSm.font()),
+                            );
+                            ui.label(match channel.data_bitrate {
+                                Some(rate) => format!("{} / {rate}", channel.bitrate),
+                                None => channel.bitrate.to_string(),
+                            });
+                            let response = ds::status(ui, kind, status);
+                            if let Some(row) = row {
+                                let _ = response.on_hover_text(&row.detail);
+                            }
+                            ui.end_row();
+                        }
+                    });
                 });
-            });
+        }
         if let Some(name) = &selected {
             ui.data_mut(|data| data.insert_temp(id, name.clone()));
         } else {
@@ -2643,6 +2714,73 @@ mod tests {
             assert!(project.workspace_save.is_none());
             assert!(project.hardware_setup().is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn measurement_configuration_filters_intersect_without_normalizing_channel_ids() {
+        let filter = ChannelFilter {
+            query: "  dRi  ".into(),
+            fd_only: true,
+            unresolved: true,
+            edited: true,
+        };
+        assert!(filter.matches("Drive", ChannelKind::CanFd, false, true));
+        assert!(!filter.matches("Body", ChannelKind::CanFd, false, true));
+        assert!(!filter.matches("Drive", ChannelKind::Can, false, true));
+        assert!(!filter.matches("Drive", ChannelKind::CanFd, true, true));
+        assert!(!filter.matches("Drive", ChannelKind::CanFd, false, false));
+        assert!(ChannelFilter::default().matches("Body", ChannelKind::Can, true, false));
+    }
+
+    #[test]
+    fn measurement_configuration_hidden_selection_is_local_and_survives_no_matches() {
+        let mut project = ProjectUi::with_store_path(None);
+        let context = egui::Context::default();
+        for dark in [true, false] {
+            context.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                project.channel_draft.insert(
+                    "Drive".into(),
+                    ChannelDefinition {
+                        kind: ChannelKind::Can,
+                        bitrate: 500_000,
+                        data_bitrate: None,
+                    },
+                );
+                let first = egui::Id::new("first");
+                let second = egui::Id::new("second");
+                ui.data_mut(|data| {
+                    data.insert_temp(first, String::from("Drive"));
+                    data.insert_temp(
+                        first.with("filters"),
+                        ChannelFilter {
+                            fd_only: true,
+                            ..Default::default()
+                        },
+                    );
+                });
+                assert_eq!(
+                    project.channel_overview(ui, first).as_deref(),
+                    Some("Drive")
+                );
+                assert_eq!(project.channel_overview(ui, second), None);
+                assert!(
+                    !ui.data_mut(|data| data
+                        .get_temp::<ChannelFilter>(second.with("filters"))
+                        .unwrap())
+                        .fd_only
+                );
+                project.channel_draft.clear();
+                assert_eq!(project.channel_overview(ui, first), None);
+                assert!(ui
+                    .data_mut(|data| data.get_temp::<ChannelFilter>(first.with("filters")))
+                    .is_none());
+            });
         }
     }
 

@@ -150,3 +150,7 @@ All three contain the tnum feature tag; only Chivo Mono had equal default advanc
 Current main `268b8015` still imports `legacy_host::configure_theme` in `crates/canexus-studio/src/main.rs`, invokes it at desktop creation and has an explicit legacy success-color call. The mandatory Craft host already uses the canonical root appearance, while migrated egui subtrees use `native_scope`. Therefore the old projection is still consumed in production and cannot be removed merely because #379 merged. Coordinate root and remaining renderer migration with #374 and the integrator before retiring it; preserve native interaction geometry and qualify the resulting combined host on exact revisions. #390 recording/replay and #389 screenshot QA own separate source scopes. The independent package D #386 reported that same-signal multi-bus traces share one palette slot; keep palette values unchanged and coordinate per-series identity/marker assignment with that owner.
 
 DEV-025 and the accepted requirements remain unpromoted; local DNS and Rust toolchain blockers persist. The new reference sections and parser are authored but not executed or natively verified.
+
+### Measurement channel overview (DEV-025 / DEV-029)
+
+The native overview uses wrapped egui controls, a named search field, shared secondary action and text status cues alongside the topology reference. Filters affect the overview only. Local assignment does not imply hardware readiness. Native DPI and keyboard qualification remain open.
