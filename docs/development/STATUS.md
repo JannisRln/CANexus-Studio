@@ -16,11 +16,15 @@
 
 ## DEV-010 — Native hardware fault fence (2026-12-12)
 
+- 2026-12-14 reconciliation: branch head `9f40fa7a` (#403, closed as superseded) is integrated through #412 (squash `a0d57177`); all five non-STATUS files are byte-identical on main `4554982b`. Branch ownership ended; independent safety review and owner hardware acceptance remain open. DEV-010 stays In Progress.
+
 - 2026-12-13 integration repair: exact head `d98eafe0` failed two Vector fixture tests ([workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029906007)); `c33755ea` requires persistent bus-off fencing after error-active and terminal disconnect fencing, retaining the nonterminal vendor-error assertion before disconnect. Ubuntu clean-install failure was a runner DNS error ([desktop CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029906122)); no gate changed. Local checkout DNS and Cargo unavailable. Current main incorporated; fresh CI and independent safety review required. No physical TX or acceptance promotion.
 
 - In Progress; owner/session: hardware integration; branch `fix/DEV-010-worker-fault-fence`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Scope: `canexus-hardware` worker/channel lifetime and deterministic tests; separate owner hardware acceptance procedure. Keep application-service, project mapping and generator contracts with DEV-017 (#398), DEV-029 (#400) and DEV-012; DEV-009 (#399) remains a dependency. No competing Linux implementation; #168 is closed without merge. Local checkout DNS and Cargo unavailable; physical hardware unavailable. All new CI and owner acceptance evidence pending. No requirement or task promotion.
 
 ## DEV-022 — Native recovery and evidence continuation (2026-12-12)
+
+- 2026-12-14 reconciliation: branch head `0bdbab81` (#406, closed as superseded) is integrated through #411 (squash `0e7ff265`); five non-STATUS files are byte-identical on main `4554982b`, and the `test_x11_workflow.py` changes are contained in its later main version. Branch ownership ended; native Windows/physical monitor acceptance remains open. DEV-022 stays In Progress.
 
 - In Progress; owner/session: DEV-022 native recovery qualification; branch `test/DEV-022-native-recovery-evidence`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Own X11 monitor-recovery acceptance, associated evidence and bounded monitor selection in `native_monitors.rs` (no overlap in #396/#398/#399/#400 changed-file lists), not shared `main.rs`, Craft dependency graph (#396), widget chrome or project storage (#400). Mandatory renderer #379 and unified Save Project #374 are integrated. Local checkout fails DNS; Rust and product binary unavailable. No native acceptance claimed.
 - Implemented comparable-monitor selection and invalid geometry rejection in `native_monitors.rs`; X11 missing-display fixture now verifies explicit saved geometry/identity in a fresh process at 100% and 150%; recovery screenshot metadata and CI artifact upload added. Local byte-identical screenshot metadata unit tests: 6 passed; local Xvfb synthetic window opened but ImageMagick X11 capture unavailable. Rustfmt, Clippy, build, Rust tests and new native product gates pending. Prior Windows UIA failure logs 49016247864/49022821197 both failed the Sequence header traversal, Linux passed; current baseline already includes a traversal timing mitigation, not verified here. See [monitor topology and physical owner procedures](DEV-022-monitor-topology.md#native-recovery-continuation--2026-12-12). DEV-022 remains In Progress; no requirement promoted.
@@ -28,10 +32,14 @@
 
 ## DEV-013 — Bus event integrity increment (2026-12-12)
 
+- 2026-12-14 reconciliation: #404 merged on 2026-12-13 (branch head `59765a6` has no commits outside main). Branch ownership ended; physical acceptance, original-provenance presentation and synchronized replay remain open. DEV-013 stays In Progress.
+
 - In Progress; owner/session: recording integrity implementation; branch `fix/DEV-013-bus-event-integrity`, base `377048b53c8f3af2c5ada03b568abe9877d12931`. Scope: typed bus-event reader, PCAPNG/MDF4 recovery inspection and focused regression tests; no GUI, capture, authorization or shared replay contract changes. Open #396/#398/#399/#400 inspected; preserve DEV-009/017/029 and DEV-030/031 ownership. Local checkout DNS and Cargo unavailable; exact-head hosted CI required. Physical acceptance, original-provenance presentation, synchronized replay and remaining service integration are not closed.
 
 
 ## DEV-029 — unified save regression follow-up (2026-12-12)
+
+- 2026-12-14 reconciliation: #400 merged on 2026-12-13 (branch head `6e03815` has no commits outside main). Branch ownership ended; native, provider and physical acceptance remain open. DEV-029 stays In Progress.
 
 - 2026-12-13 integration repair: exact head `de68b372` failed the desktop project save test on Linux/Windows ([CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49030855942)). `f3f1ebb5` updates the GUI regression to require an unchanged save for comment-only external edits and conflict rejection for semantic edits, preserving disk bytes in both cases. Local checkout DNS and Cargo unavailable. Current main incorporated; fresh CI required; no acceptance promotion.
 
@@ -41,6 +49,8 @@
 - In Progress; owner/session: DEV-029 persistence qualification agent; branch `fix/DEV-029-unified-save-regressions`, base `deb01b783bbacc5f816bb70cc73359b53486f523`. Owns script-reference validation and combined-save regression fixtures in `crates/canexus-project/src/workspace_save.rs`; #374 integrated. No changes to native host, IG provider schema, script execution or measurement runtime. #394/#395 remain separate GUI scopes. Local Git checkout blocked by DNS and Cargo unavailable; exact-head CI required. No task or requirement promoted.
 
 ## DEV-024 — framework dependency qualification (2026-12-12)
+
+- 2026-12-14 reconciliation: startup/idle follow-up #408 merged on 2026-12-13 (branch head `9b82ad1` has no commits outside main). Branch ownership ended; native reference-hardware benchmarks and legacy Craft migration remain open. DEV-024 stays In Progress.
 
 - Follow-up owner/session: DEV-024 performance qualification; branch `feat/DEV-024-startup-idle-evidence`, base `f815afa1e8e3a1218c7f4783baf896cd62eed469` (merged #396). Scope: existing `crates/canexus-studio/packaging/measure_startup.py`, its diagnostic metrics helper and deterministic unit tests, startup evidence documentation, and the workspace CI invocation for those tests. No shared layout/renderer edits while #406 owns native recovery and #399 owns ingest benchmarks. Extend fresh-process Linux diagnostic to 20+ samples, percentile and explicit idle CPU/RSS evidence, process-scoped readiness, bounded sampling and auditable binary identity. Native reference hardware and single-source migration remain open; no acceptance promotion.
 
