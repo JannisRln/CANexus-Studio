@@ -305,3 +305,23 @@ receive-worker ingress, display presentation or reference-host acceptance.
 The new profiles need exact-revision CI and dedicated repeat runs; no new
 throughput measurement, native or hardware result is asserted here. No
 production queue or runtime settings change.
+
+### Manual hosted long diagnostics and sampled memory windows
+
+The existing [DEV-009 diagnostic workflow](../../.github/workflows/dev009-diagnostics.yml)
+keeps its short smoke profile on pull requests. A manual Actions dispatch offers
+`smoke`, `sustained` or `burst` on both Windows and Linux. Long profiles run the
+existing three nominal 30-minute trials, with a 240-minute job timeout to allow
+for the runner's per-trial deadlines and build. Reports use attempt-specific
+artifact names and output directories. Download the artifacts even on a failed
+diagnostic; no rate or loss threshold is relaxed. Shared hosted runners are not
+dedicated reference machines, and the long runs are opt-in, not PR gates.
+
+Each trial report also provides sampled RSS/working-set medians for elapsed
+[300, 600) and [1500, 1800) seconds (minutes 6–10 and 26–30), sample counts and
+first/last timestamps. Signed median growth is reported only when both windows
+have samples within one second of both edges; incomplete windows remain visible.
+Edge coverage does not guarantee uninterrupted samples. This is diagnostic
+main-process memory evidence only: neither the proposed 32 MiB growth target
+nor the 350 MiB product peak target is asserted or gated by this headless runner.
+No native, hardware, recording or reference-host qualification is implied.
