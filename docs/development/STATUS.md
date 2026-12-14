@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-025 — Empty work area first actions, clickable recent projects (2026-12-14)
+
+- In Progress; owner/session: project-first UX session; branch `claude/magical-archimedes-hr5vzr`, base `7516f77b`. Owned scope: `canexus-studio/src/project_pages.rs` (empty work area), `project_ui.rs` (`recent_row` only), `main.rs` (empty-area overlay, status strip spacing, capture pressure units), `bus_stats_panel.rs` (`byte_size` visibility). Open PRs #427/#428 touch `main.rs`/`project_ui.rs` in other hunks; no shared contract changed.
+- Found in a native Xvfb walkthrough (open project, add page, add Trace, start): an empty project showed only the text "Create a page with + in the page strip" with a small + at the bottom edge. Per Accepted REQ-UX-025 ("other empty states offer context-specific first actions"), the empty work area now offers **Create first page** (page `main`/"Main", then `main-2`, …) and, on an empty page, direct Trace (primary), Graphics, Signal Explorer and Measurement Configuration buttons. Both reuse the existing page strip and widget catalog commands (no second insertion path) and are disabled while a project operation runs. Recent project cards open on a click anywhere on the card (Pin/Remove keep priority; the card is not an extra focus stop, the name button stays the keyboard path). The project status strip separates state, counters, project and messages; capture-pressure sizes use KiB/MiB/GiB instead of raw KiB. The Trace column defaults were deliberately not changed (open owner decision, see requirements 03/06).
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2425 passed, 0 failed, 57 ignored; 2 new in `project_pages`), `python scripts/check_project_state.py`. Xvfb (X11, software GL) pointer walkthrough of the new buttons, card click, pin and Trace start; the native `project-start` X11 fixture now asserts no implicit Trace page tab (instead of no "Trace" name, which the new first-action button carries) and adds the first Trace through the empty-page action with real pointer input (passed locally, both phases); no Windows, Wayland, screen-reader or DPI check. No requirement promoted.
+
+## DEV-010 — Owner Vector hardware trace (2026-12-14)
+
+- Owner report (2026-12-14): first hardware traces with a Vector interface were captured in CANexus Studio; receive/trace only. **Transmission was not tested.** Recorded here as owner evidence for the RX/trace part of `first-hardware-test.md` (discovery, listen-only RX into Trace); the owner did not state the device model, bitrate, channel count, platform or which optional steps (DBC, bus statistics, bus events, export) were covered.
+- Still open: Receive + Transmit, measurement-bound TX readiness and Send/sequence steps (DEV-012), multi-channel and bus-event steps, PCAN TX and Linux VN16xx. DEV-010 stays In Progress; no requirement promoted.
+
 ## DEV-025 — Widget search controls (2026-12-14)
 
 - In Progress, Codex on `codex/dev-025-widget-search` from `d2b0ceb`. Shared search component, Signal Explorer, plugin manager, script list and Write Console (REQ-UX-007, REQ-UX-014). Existing theme and density tokens.

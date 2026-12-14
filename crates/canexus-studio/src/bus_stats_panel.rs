@@ -192,7 +192,7 @@ fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
 }
 
 /// Binary byte size with one decimal in the largest fitting unit (B to GiB).
-fn byte_size(bytes: usize) -> String {
+pub(crate) fn byte_size(bytes: usize) -> String {
     const UNITS: [&str; 3] = ["KiB", "MiB", "GiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
