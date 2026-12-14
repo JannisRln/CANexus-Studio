@@ -756,6 +756,19 @@ fn signal_target(
 }
 
 /// Inspector section for a selected frame (REQ-TRACE-014).
+/// DBC cycle time and description of a matched message for the Inspector
+/// (DEV-011/032); empty when the DBC declares neither.
+pub(crate) fn message_doc_lines(message: &DbcMessageRef) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(cycle) = message.cycle_time {
+        lines.push(format!("DBC cycle time {} ms", cycle.as_millis()));
+    }
+    if let Some(description) = &message.description {
+        lines.push(format!("Description: {description}"));
+    }
+    lines
+}
+
 pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, slots: &[DbcSlot]) {
     ui.separator();
     ui.strong("Decoded signals");
@@ -774,6 +787,11 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
         } => {
             ui.label(format!("DBC message {message}"));
             ui.label(format!("DBC origin {origin}"));
+            if let Some((_, message_ref)) = find_message(slots, event.channel, event.value.id()) {
+                for line in message_doc_lines(message_ref) {
+                    ui.add(egui::Label::new(line).wrap());
+                }
+            }
             if let Some(error) = &frame_error {
                 ui.label(format!("Cannot decode: {error}"));
             } else if entries.is_empty() {
