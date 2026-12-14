@@ -67,13 +67,19 @@ pub(super) fn show_tabs(ui: &mut egui::Ui, snapshot: &Snapshot) -> bool {
         } else {
             &mut view.sdo
         };
-        show_history(ui, snapshot, tab, filter);
+        show_history(ui, snapshot, tab, filter, false);
     }
     ui.ctx().data_mut(|data| data.insert_temp(id, view));
     tab != Tab::Nodes
 }
 
-fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut Filter) {
+fn show_history(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    tab: Tab,
+    filter: &mut Filter,
+    scoped: bool,
+) {
     ui.label(
         "Raw observed candidates on default identifiers, not verified device or transfer results.",
     );
@@ -88,24 +94,26 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
         );
     }
     components::toolbar_group(ui, |ui| {
-        egui::ComboBox::from_id_salt(("diagnostic-channel", tab as u8))
-            .selected_text(filter.channel.map_or_else(
-                || "All channels".into(),
-                |channel| format!("CAN {}", channel.get() + 1),
-            ))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut filter.channel, None, "All channels");
-                for (channel, label) in snapshot.pdo_channels() {
-                    ui.selectable_value(
-                        &mut filter.channel,
-                        Some(channel),
-                        format!("CAN {} — {label}", channel.get() + 1),
-                    );
-                }
-            });
-        let label = ui.label("Node (0 = all)");
-        ui.add(egui::DragValue::new(&mut filter.node).range(0..=127))
-            .labelled_by(label.id);
+        if !scoped {
+            egui::ComboBox::from_id_salt(("diagnostic-channel", tab as u8))
+                .selected_text(filter.channel.map_or_else(
+                    || "All channels".into(),
+                    |channel| format!("CAN {}", channel.get() + 1),
+                ))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut filter.channel, None, "All channels");
+                    for (channel, label) in snapshot.pdo_channels() {
+                        ui.selectable_value(
+                            &mut filter.channel,
+                            Some(channel),
+                            format!("CAN {} — {label}", channel.get() + 1),
+                        );
+                    }
+                });
+            let label = ui.label("Node (0 = all)");
+            ui.add(egui::DragValue::new(&mut filter.node).range(0..=127))
+                .labelled_by(label.id);
+        }
         for (direction, label) in [
             (None, "RX + TX"),
             (Some(EventDirection::Rx), "RX"),
@@ -116,7 +124,15 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
         components::checkbox(ui, &mut filter.errors_only, "Errors / aborts only");
         components::checkbox(ui, &mut filter.oldest_first, "Oldest first");
         if components::button(ui, ButtonKind::Quiet, "Reset history filters", true).clicked() {
-            *filter = Filter::default();
+            *filter = if scoped {
+                Filter {
+                    channel: filter.channel,
+                    node: filter.node,
+                    ..Default::default()
+                }
+            } else {
+                Filter::default()
+            };
         }
     });
     if snapshot.channels.is_empty() {
@@ -195,6 +211,161 @@ fn show_history(ui: &mut egui::Ui, snapshot: &Snapshot, tab: Tab, filter: &mut F
                     event.timestamp, event.id.source
                 ));
             }
+        });
+}
+
+pub(super) fn scoped(
+    ui: &mut egui::Ui,
+    snapshot: &Snapshot,
+    channel: ChannelId,
+    node: u8,
+    emcy: bool,
+) {
+    let id = ui.make_persistent_id(("scoped-history", emcy));
+    let mut view = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<View>(id).unwrap_or_default());
+    if emcy {
+        view.tab = Tab::Emergency;
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut view.tab, Tab::Nodes, "Events");
+            ui.selectable_value(&mut view.tab, Tab::Sdo, "SDO");
+            ui.selectable_value(&mut view.tab, Tab::Emergency, "EMCY");
+        });
+    }
+    if view.tab == Tab::Nodes {
+        ui.ctx().data_mut(|d| d.insert_temp(id, view));
+        if let Some(c) = snapshot.channels.iter().find(|c| c.channel == channel) {
+            changes(ui, c, node);
+        } else {
+            components::empty_state(ui, "No events captured.");
+        }
+        return;
+    }
+    let filter = if view.tab == Tab::Emergency {
+        &mut view.emergency
+    } else {
+        &mut view.sdo
+    };
+    filter.channel = Some(channel);
+    filter.node = node;
+    show_history(ui, snapshot, view.tab, filter, true);
+    ui.ctx().data_mut(|d| d.insert_temp(id, view));
+}
+
+use canexus_plugin_canopen::canopen::{self, Message, NmtTarget};
+use std::time::Duration;
+
+const CHANGE_LIMIT: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Change {
+    observed: Duration,
+    sequence: u64,
+    direction: EventDirection,
+    message: Message,
+}
+
+impl Change {
+    fn node(self) -> u8 {
+        match self.message {
+            Message::Nmt(NmtTarget::All, _) => 0,
+            Message::Heartbeat(n, _)
+            | Message::Emergency(n, _)
+            | Message::Nmt(NmtTarget::Node(n), _) => n.get(),
+        }
+    }
+
+    pub(super) fn matches(self, node: u8) -> bool {
+        node == 0 || self.node() == 0 || self.node() == node
+    }
+}
+
+// Compare with the last observation before the monitor consumes this frame.
+pub(super) fn record_change(
+    c: &mut super::ChannelState,
+    event: &super::Observed<super::CanFrame>,
+    now: Duration,
+) {
+    if !matches!(event.value.id().raw(),0|0x81..=0xff|0x701..=0x77f) {
+        return;
+    }
+    let Ok(Some(message)) = canopen::decode(&event.value) else {
+        return;
+    };
+    if event.direction != EventDirection::Rx && !matches!(message, Message::Nmt(..)) {
+        return;
+    }
+    if let Message::Heartbeat(node, state) = message {
+        if state != canopen::Heartbeat::BootUp
+            && c.monitor
+                .node(node)
+                .and_then(|r| r.heartbeat)
+                .is_some_and(|h| h.value == state)
+        {
+            return;
+        }
+    }
+    let events = std::sync::Arc::make_mut(&mut c.events);
+    if events.len() == CHANGE_LIMIT {
+        events.pop_front();
+    }
+    events.push_back(Change {
+        observed: now,
+        sequence: event.id.sequence,
+        direction: event.direction,
+        message,
+    });
+}
+
+fn changes(ui: &mut egui::Ui, c: &super::ChannelSnapshot, node: u8) {
+    ui.weak(
+        "Last 256 channel events · repeated heartbeats omitted · NMT requests do not confirm state",
+    );
+    if !c.events.iter().any(|e| e.matches(node)) {
+        components::empty_state(ui, "No matching events.");
+        return;
+    }
+    egui::ScrollArea::both()
+        .id_salt("network-events")
+        .show(ui, |ui| {
+            egui::Grid::new("network-event-table")
+                .striped(true)
+                .show(ui, |ui| {
+                    for label in [
+                        "Time (ms)",
+                        "Sequence",
+                        "Node",
+                        "Direction",
+                        "Type",
+                        "Details",
+                    ] {
+                        ui.strong(label);
+                    }
+                    ui.end_row();
+                    for e in c.events.iter().rev().filter(|e| e.matches(node)) {
+                        ui.monospace(format!("{:.3}", e.observed.as_secs_f64() * 1000.));
+                        ui.monospace(e.sequence.to_string());
+                        ui.label(if e.node() == 0 {
+                            "All".into()
+                        } else {
+                            format!("{:02}", e.node())
+                        });
+                        ui.label(format!("{:?}", e.direction));
+                        let (kind, detail) = match e.message {
+                            Message::Heartbeat(_, state) => ("Heartbeat", format!("{state:?}")),
+                            Message::Nmt(_, cmd) => ("NMT", format!("{cmd:?}")),
+                            Message::Emergency(_, error) => (
+                                "EMCY",
+                                format!("0x{:04X} · register 0x{:02X}", error.code, error.register),
+                            ),
+                        };
+                        ui.label(kind);
+                        ui.label(detail);
+                        ui.end_row();
+                    }
+                });
         });
 }
 
