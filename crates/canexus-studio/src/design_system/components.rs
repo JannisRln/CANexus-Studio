@@ -121,14 +121,61 @@ pub fn search_field(
     value: &mut String,
     hint: &str,
 ) -> egui::Response {
-    text_field(
-        ui,
-        label,
-        egui::TextEdit::singleline(value)
-            .id_salt(id)
-            .hint_text(hint),
-        false,
+    search_field_with_limit(ui, id, label, value, hint, usize::MAX)
+}
+
+/// Keep the editor and reset action together when a toolbar wraps.
+pub fn search_field_with_limit(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    label: &str,
+    value: &mut String,
+    hint: &str,
+    limit: usize,
+) -> egui::Response {
+    let caption = ui.label(label);
+    let height = ui.spacing().interact_size.y;
+    let gap = ui.spacing().item_spacing.x;
+    // Keep the label inline if at least four control heights remain for typing.
+    let remaining = ui.available_size_before_wrap().x;
+    let available = if remaining >= height * 5.0 + gap {
+        remaining
+    } else {
+        ui.available_width()
+    };
+    let width = available.min(ui.spacing().text_edit_width + gap + height);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let mut field = ui
+                .add(
+                    egui::TextEdit::singleline(value)
+                        .id_salt(id)
+                        .char_limit(limit)
+                        .desired_width((width - gap - height).max(0.0))
+                        .hint_text(hint),
+                )
+                .labelled_by(caption.id)
+                .on_hover_text(hint);
+            let reset = ui
+                .add_enabled(
+                    !value.is_empty(),
+                    egui::Button::new("×")
+                        .frame_when_inactive(false)
+                        .min_size(egui::Vec2::splat(height)),
+                )
+                .accessible_name(format!("Clear {label}"))
+                .on_hover_text("Clear search");
+            if reset.clicked() {
+                value.clear();
+                field.mark_changed();
+                field.request_focus();
+            }
+            field
+        },
     )
+    .inner
 }
 
 /// A labelled numeric editor; the host supplies range, unit and speed.
@@ -547,6 +594,31 @@ mod tests {
         let mut contents = contents;
         let mut output = ctx.run_ui(input, |ui| contents(ui));
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn narrow_search_resets_only_its_query_and_returns_focus() {
+        let ctx = egui::Context::default();
+        let mut query = String::from("engine");
+        let mut target = None;
+        for _ in 0..2 {
+            let click = target;
+            frame_with_click(&ctx, click, |ui| {
+                ui.set_max_width(160.0);
+                let field = search_field(ui, "test", "Find", &mut query, "Name");
+                let center = field.rect.right_center()
+                    + egui::vec2(
+                        ui.spacing().item_spacing.x + ui.spacing().interact_size.y / 2.0,
+                        0.0,
+                    );
+                assert!(ui.max_rect().contains(center));
+                target = Some(center);
+                if click.is_some() {
+                    assert!(field.has_focus());
+                }
+            });
+        }
+        assert!(query.is_empty());
     }
 
     #[test]
