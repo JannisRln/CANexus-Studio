@@ -4238,6 +4238,10 @@ impl App {
     fn measurement_status(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         // Measurement counters must not wrap and move every docked panel.
         stable_status_strip(ui, "measurement-status", |ui| {
+            if self.project_first {
+                // Separate state, counters, project and messages visibly (REQ-UX-024).
+                ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.max(16.0);
+            }
             let state = match &self.capture {
                 Some(capture) if capture.is_stopping() => "Stopping",
                 Some(_) => "Capturing",
@@ -6736,11 +6740,12 @@ impl eframe::App for App {
             };
         }
 
-        let empty_work_area_hint = self
+        let empty_work_area = self
             .project_pages
             .as_ref()
-            .filter(|_| self.project_first)
-            .and_then(project_pages::ProjectPages::root_empty_hint);
+            .filter(|pages| self.project_first && pages.root_empty_hint().is_some())
+            .is_some();
+        let mut empty_work_area_action = None;
         let next_layout = {
             let (model, bindings) = self
                 .project_pages
@@ -6769,16 +6774,19 @@ impl eframe::App for App {
                     &monitor_update.monitors,
                     monitor_update.waiting,
                 );
-                if let Some(hint) = empty_work_area_hint {
-                    // Painted after the dock so its background cannot cover the hint.
-                    let tokens = design_system::theme_for(ui.visuals());
-                    ui.painter().text(
+                if empty_work_area {
+                    // Shown after the dock so its background cannot cover the first actions.
+                    let busy = self.project.workspace_busy();
+                    let card = egui::Rect::from_center_size(
                         work_area.center(),
-                        egui::Align2::CENTER_CENTER,
-                        hint,
-                        design_system::TypographyRole::BodyMd.font(),
-                        tokens.on_surface_variant,
+                        egui::vec2(work_area.width().min(560.0), 160.0),
                     );
+                    empty_work_area_action = self.project_pages.as_ref().and_then(|pages| {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                            pages.empty_work_area(ui, busy)
+                        })
+                        .inner
+                    });
                 }
                 match drawn {
                     Ok(drawn) => {
@@ -7008,7 +7016,7 @@ impl eframe::App for App {
             self.jump_to_live(panel);
             ui.ctx().request_repaint();
         }
-        if let Some(command) = page_command {
+        if let Some(command) = page_command.or(empty_work_area_action) {
             self.apply_page_action(command);
             ui.ctx().request_repaint();
         } else if let Some(action) = widget_chrome_action {
@@ -7158,12 +7166,12 @@ fn counter_slot(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
 
 fn capture_pressure_text(pressure: CapturePressure) -> String {
     format!(
-        "Receiver queue peak {}/{} batches · shared batch backing peak {:.1} KiB, soft target {:.1} KiB, hard ceiling {:.1} KiB",
+        "Receiver queue peak {}/{} batches · shared batch backing peak {}, soft target {}, hard ceiling {}",
         pressure.queue_peak_batches,
         pressure.queue_capacity_batches,
-        pressure.shared_batch_peak_bytes as f64 / 1024.0,
-        pressure.shared_batch_target_bytes as f64 / 1024.0,
-        pressure.shared_batch_limit_bytes as f64 / 1024.0,
+        bus_stats_panel::byte_size(pressure.shared_batch_peak_bytes),
+        bus_stats_panel::byte_size(pressure.shared_batch_target_bytes),
+        bus_stats_panel::byte_size(pressure.shared_batch_limit_bytes),
     )
 }
 
