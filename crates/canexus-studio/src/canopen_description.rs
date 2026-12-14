@@ -575,6 +575,10 @@ pub(crate) struct DescriptionWorkbench {
     loaded: Option<Loaded>,
     error: Option<String>,
     filter: String,
+    favorites: std::collections::BTreeSet<Address>,
+    favorites_only: bool,
+    hide_details: bool,
+    queued_target: Option<(ChannelId, Option<NodeId>)>,
     matching: Vec<Address>,
     selected: Option<Address>,
     pdo: PdoEditor,
@@ -609,6 +613,46 @@ impl DescriptionWorkbench {
             bindings,
             ..Self::default()
         };
+    }
+
+    pub(crate) fn selected_object(&self) -> Option<&canexus_plugin_canopen::canopen::eds::Object> {
+        self.loaded.as_ref()?.description.object(self.selected?)
+    }
+
+    pub(crate) fn selected_address(&self) -> Option<Address> {
+        self.selected
+    }
+
+    /// Follow explicit tree selections. Keep at most one import in flight.
+    pub(crate) fn select_target(&mut self, channel: ChannelId, node: Option<NodeId>) {
+        self.selected = None;
+        self.live_pdo.invalidate();
+        if self.job.is_some() {
+            self.queued_target = Some((channel, node));
+            return;
+        }
+        self.binding_channel = channel.get();
+        self.node = node.map(|n| n.get().to_string()).unwrap_or_default();
+        if self.project_dir.is_none() {
+            return;
+        }
+        let route = node.map(|n| (channel.get(), n.get()));
+        if route.is_some() && self.selected_route() == route {
+            return;
+        }
+        self.loaded_binding = None;
+        self.loaded = None;
+        self.error = None;
+        self.path.clear();
+        if let Some(binding) = self
+            .bindings
+            .iter()
+            .find(|b| Some((b.channel, b.node)) == route)
+            .cloned()
+        {
+            self.path.clone_from(&binding.path);
+            self.start_binding(binding);
+        }
     }
 
     fn start_binding(&mut self, binding: DeviceBinding) {
@@ -695,6 +739,8 @@ impl DescriptionWorkbench {
                         .sort_by_key(|entry| (entry.channel, entry.node));
                     self.loaded_binding = Some(binding);
                 }
+                self.favorites.clear();
+                self.favorites_only = false;
                 self.matching = loaded.filter(&self.filter);
                 self.loaded = Some(loaded);
                 self.selected = None;
@@ -702,6 +748,9 @@ impl DescriptionWorkbench {
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
+        }
+        if let Some((channel, node)) = self.queued_target.take() {
+            self.select_target(channel, node);
         }
     }
 
@@ -715,6 +764,7 @@ impl DescriptionWorkbench {
         ui: &mut egui::Ui,
         snapshot: &crate::canopen_live::Snapshot,
         active: bool,
+        target: (ChannelId, NodeId),
     ) {
         if self.job.is_some() || self.error.is_some() {
             ui.label("Description loading or import failed.");
@@ -728,15 +778,14 @@ impl DescriptionWorkbench {
             ui.label("Resolve description validation errors before decoding.");
             return;
         }
-        if self.project_dir.is_some() && self.loaded_binding.is_none() {
-            ui.label("Load a validated device assignment first.");
+        if loaded.description.node() != Some(target.1)
+            || self.check_endpoint(target.0, target.1).is_err()
+        {
+            ui.label("Load the EDS / DCF for the selected channel and node.");
             return;
         }
-        let channel = self
-            .loaded_binding
-            .as_ref()
-            .map(|binding| ChannelId::new(binding.channel));
-        self.live_pdo.show(ui, loaded, snapshot, active, channel);
+        self.live_pdo
+            .show(ui, loaded, snapshot, active, Some(target.0));
     }
 
     pub(crate) fn selected_route(&self) -> Option<(u32, u8)> {
@@ -755,54 +804,160 @@ impl DescriptionWorkbench {
         Ok(())
     }
 
-    pub(crate) fn object_summary(&self) -> Option<String> {
-        let loaded = self.loaded.as_ref()?;
-        let object = loaded.description.object(self.selected?)?;
-        Some(format!(
-            "{} · {} · {:?} · type 0x{:04X}",
-            address_text(object.address),
-            object.name,
-            object.access,
-            object.type_code
-        ))
+    pub(crate) fn show_object_details(&self, ui: &mut egui::Ui) {
+        if let Some(loaded) = &self.loaded {
+            Self::details(ui, loaded, self.selected);
+        }
     }
 
-    pub(crate) fn show_object_picker(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn inspector_visible(&self) -> bool {
+        !self.hide_details || self.loaded.is_none()
+    }
+
+    pub(crate) fn show_object_picker(&mut self, ui: &mut egui::Ui, live: bool, split: bool) {
         let Some(loaded) = &self.loaded else {
-            ui.label("Import or load an assigned device description first.");
+            ui.label("Assign a device description in EDS / DCF first.");
             return;
         };
-        let label = ui.label("Find object");
-        if ui
-            .add(egui::TextEdit::singleline(&mut self.filter).char_limit(MAX_FILTER))
-            .labelled_by(label.id)
-            .changed()
-        {
-            self.matching = loaded.filter(&self.filter);
-        }
-        let row_height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
-        egui::ScrollArea::vertical()
-            .id_salt("live-sdo-object-picker")
-            .max_height(150.0)
-            .show_rows(ui, row_height, self.matching.len(), |ui, rows| {
-                for &address in &self.matching[rows] {
-                    if let Some(object) = loaded.description.object(address) {
-                        let name: String = object.name.chars().take(100).collect();
-                        if ui
-                            .selectable_label(
-                                self.selected == Some(address),
-                                format!("{} · {name} · {:?}", address_text(address), object.access),
-                            )
-                            .clicked()
-                        {
-                            self.selected = Some(address);
-                        }
-                    }
+        ui.horizontal_wrapped(|ui| {
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .desired_width(205.0)
+                    .hint_text("Search index or name")
+                    .char_limit(MAX_FILTER),
+            );
+            let changed = ui
+                .toggle_value(&mut self.favorites_only, "Favorites")
+                .changed();
+            if changed || search.changed() {
+                self.matching = loaded.filter(&self.filter);
+                if self.favorites_only {
+                    self.matching.retain(|a| self.favorites.contains(a));
                 }
-            });
+            }
+            ui.label(format!("{} objects", self.matching.len()));
+            if ui
+                .selectable_label(!self.hide_details, "Inspector")
+                .clicked()
+            {
+                self.hide_details = !self.hide_details;
+            }
+        });
+        let height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
+        let side = !live && !self.hide_details && ui.available_width() >= 780.0;
+        ui.horizontal_top(|ui| {
+            let max_height = if split || self.hide_details && live {
+                ui.available_height().max(120.0)
+            } else {
+                240.0
+            };
+            let width = (ui.available_width() - if side { 245.0 } else { 0.0 }).max(1.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    let mut changed = false;
+                    egui::ScrollArea::both()
+                        .id_salt("canopen-objects")
+                        .max_height(max_height)
+                        .show_rows(ui, height, self.matching.len(), |ui, visible| {
+                            for &address in &self.matching[visible] {
+                                let Some(object) = loaded.description.object(address) else {
+                                    continue;
+                                };
+                                ui.push_id((address.index, address.subindex), |ui| {
+                                    ui.horizontal(|ui| {
+                                        let mut favorite = self.favorites.contains(&address);
+                                        if ui
+                                            .toggle_value(&mut favorite, "★")
+                                            .on_hover_text("Toggle favorite")
+                                            .changed()
+                                        {
+                                            if favorite {
+                                                self.favorites.insert(address);
+                                            } else {
+                                                self.favorites.remove(&address);
+                                            }
+                                            changed = true;
+                                        }
+                                        let name: String = object.name.chars().take(100).collect();
+                                        if ui
+                                            .add_sized(
+                                                [245.0, height],
+                                                egui::Button::selectable(
+                                                    self.selected == Some(address),
+                                                    format!("{}  {name}", address_text(address)),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected = Some(address);
+                                        }
+                                        ui.monospace(format!(
+                                            "0x{:04X}  {:?}  {:?}",
+                                            object.type_code, object.access, object.pdo
+                                        ));
+                                        if let Ok(Some(value)) = loaded.description.value(address) {
+                                            ui.label(format!("File: {}", value_text(value)))
+                                                .on_hover_text(
+                                                    "EDS / DCF value (not a device reading)",
+                                                );
+                                        }
+                                    })
+                                });
+                            }
+                        });
+                    if changed && self.favorites_only {
+                        self.matching.retain(|a| self.favorites.contains(a));
+                    }
+                },
+            );
+            if side {
+                ui.vertical(|ui| {
+                    ui.set_width(220.0);
+                    Self::details(ui, loaded, self.selected);
+                });
+            }
+        });
+        if !live && !side && !self.hide_details {
+            Self::details(ui, loaded, self.selected);
+        }
     }
 
-    /// Snapshot a readable selected object; metadata is not TX permission.
+    fn details(ui: &mut egui::Ui, loaded: &Loaded, selected: Option<Address>) {
+        let Some(object) = selected.and_then(|a| loaded.description.object(a)) else {
+            ui.label("Select an object to inspect its properties.");
+            return;
+        };
+        ui.strong(address_text(object.address));
+        ui.label(&object.name);
+        ui.label(format!("Access {:?} · PDO {:?}", object.access, object.pdo));
+        ui.label(format!(
+            "Type 0x{:04X} · Line {}",
+            object.type_code, object.line
+        ));
+        if let Err(error) = loaded.description.value(object.address) {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Invalid file value: {:?}", error.problem),
+            );
+        }
+        for (name, property) in [
+            ("Default", &object.default),
+            ("Parameter", &object.parameter),
+            ("Minimum", &object.low_limit),
+            ("Maximum", &object.high_limit),
+        ] {
+            if let Some(property) = property {
+                let text: String = property.value.chars().take(512).collect();
+                ui.label(format!("{name}: {text}"))
+                    .on_hover_text(format!("Line {}", property.line));
+            }
+        }
+    }
+
     pub(crate) fn selected_read_plan(
         &self,
         endpoint: canexus_plugin_canopen::canopen::sdo::client::Endpoint,
@@ -922,7 +1077,7 @@ impl DescriptionWorkbench {
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
-        ui.heading("CANopen device descriptions");
+        ui.heading("EDS / DCF");
         self.show_bindings(ui);
         ui.label("Read-only device description. A file is not evidence of a connected device.");
         ui.horizontal_wrapped(|ui| {
@@ -1025,83 +1180,9 @@ impl DescriptionWorkbench {
                 .show(ui, |ui| self.pdo.show(ui, loaded));
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label("Filter object address/name");
-            if ui
-                .add(egui::TextEdit::singleline(&mut self.filter).char_limit(MAX_FILTER))
-                .labelled_by(label.id)
-                .changed()
-            {
-                self.matching = loaded.filter(&self.filter);
-            }
-            ui.label(format!("{} matching objects", self.matching.len()));
-        });
-        // Only visible rows are formatted/rendered, independent of total OD size.
+        self.show_object_picker(ui, false, false);
+        let Some(loaded) = &self.loaded else { return };
         let row_height = components::table_row_content_height(ui).max(ui.spacing().interact_size.y);
-        egui::ScrollArea::both()
-            .id_salt("canopen-imported-objects")
-            .max_height(220.0)
-            .show_rows(ui, row_height, self.matching.len(), |ui, visible| {
-                for &address in &self.matching[visible] {
-                    let Some(object) = loaded.description.object(address) else {
-                        continue;
-                    };
-                    ui.push_id((address.index, address.subindex), |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_sized(
-                                    [85.0, row_height],
-                                    egui::Button::selectable(
-                                        self.selected == Some(address),
-                                        address_text(address),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                self.selected = Some(address);
-                            }
-                            let name: String = object.name.chars().take(100).collect();
-                            ui.add_sized([240.0, row_height], egui::Label::new(name).truncate());
-                            ui.monospace(format!(
-                                "0x{:04X} {:?} {:?}",
-                                object.type_code, object.access, object.pdo
-                            ));
-                            let value = match loaded.description.value(address) {
-                                Ok(Some(value)) => value_text(value),
-                                Ok(None) => "No value".into(),
-                                Err(error) => format!("Invalid: {:?}", error.problem),
-                            };
-                            ui.label(value);
-                        });
-                    });
-                }
-            });
-        if let Some(object) = self
-            .selected
-            .and_then(|address| loaded.description.object(address))
-        {
-            egui::CollapsingHeader::new("Selected object details")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.label(format!(
-                        "{} · line {} · {}",
-                        address_text(object.address),
-                        object.line,
-                        object.name
-                    ));
-                    for (name, property) in [
-                        ("DefaultValue", &object.default),
-                        ("ParameterValue", &object.parameter),
-                        ("LowLimit", &object.low_limit),
-                        ("HighLimit", &object.high_limit),
-                    ] {
-                        if let Some(property) = property {
-                            let text: String = property.value.chars().take(512).collect();
-                            ui.label(format!("{name} (line {}): {text}", property.line));
-                        }
-                    }
-                });
-        }
         egui::CollapsingHeader::new(format!("Import diagnostics ({})", loaded.diagnostics.len()))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -1186,7 +1267,8 @@ mod tests {
         assert!(workbench.loaded.is_none());
         workbench.restore_bindings(Some(dir.path().to_path_buf()), bindings);
         assert!(workbench.selected_route().is_none());
-        workbench.start_binding(workbench.bindings()[0].clone());
+        workbench.select_target(ChannelId::new(1), NodeId::new(3));
+        workbench.select_target(ChannelId::new(0), NodeId::new(3));
         await_load(&mut workbench);
         assert_eq!(workbench.selected_route(), Some((0, 3)));
         workbench.path = "missing.eds".into();

@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025 · CANopen Network Explorer · In Progress
+
+Owner Codex, branch `feat/canopen-context-workspace`, base `ebb79138`. REQ-OPEN-006. Scope covers the native explorer, diagnostic snapshots and device description views. The standalone passive monitor remains available. Check workspace CI and native desktop validation before integration. Physical bench, manual accessibility, cross-platform layout and sustained capture performance remain unqualified.
+
 ## DEV-025 — Empty work area first actions, clickable recent projects (2026-12-14)
 
 - In Progress; owner/session: project-first UX session; branch `claude/magical-archimedes-hr5vzr`, base `7516f77b`. Owned scope: `canexus-studio/src/project_pages.rs` (empty work area), `project_ui.rs` (`recent_row` only), `main.rs` (empty-area overlay, status strip spacing, capture pressure units), `bus_stats_panel.rs` (`byte_size` visibility). Open PRs #427/#428 touch `main.rs`/`project_ui.rs` in other hunks; no shared contract changed.

@@ -16,13 +16,10 @@ impl Selection {
         self.node = None;
     }
 
-    pub(crate) fn toggle_node(&mut self, channel: ChannelId, node: NodeId) {
-        if self.channel == Some(channel) && self.node == Some(node) {
-            self.node = None;
-        } else {
-            self.channel = Some(channel);
-            self.node = Some(node);
-        }
+    pub(crate) fn select_node(&mut self, channel: ChannelId, node: NodeId) {
+        // A double click must never widen the destination to a broadcast.
+        self.channel = Some(channel);
+        self.node = Some(node);
     }
 
     pub(crate) fn target(self) -> Option<(ChannelId, NmtTarget)> {
@@ -92,21 +89,43 @@ impl Toolbar {
         measuring: bool,
         permitted: bool,
         reason: &str,
+        prefix: impl FnOnce(&mut egui::Ui),
     ) -> Option<(NmtTarget, NmtCommand)> {
         let enabled = self.reconcile(selection, measuring, permitted);
         let target = selection.target().map(|(_, target)| target);
         let mut requested = None;
         ui.horizontal_wrapped(|ui| {
+            prefix(ui);
+            let destination = selection.label();
+            if target == Some(NmtTarget::All) {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{destination} · Broadcast"),
+                );
+            } else {
+                ui.strong(&destination);
+            }
+            ui.separator();
             ui.strong("NMT");
+            let compact = ui.available_width() < 455.0;
             for (command, label, tooltip) in COMMANDS {
                 let button = ui.add_enabled(
                     enabled && target.is_some(),
-                    egui::Button::new(format!("    {label}")),
+                    egui::Button::new(if compact {
+                        String::new()
+                    } else {
+                        format!("    {label}")
+                    })
+                    .min_size(egui::vec2(26.0, 24.0))
+                    .sense(egui::Sense::click()),
                 );
                 let origin = egui::pos2(button.rect.left() + 10.0, button.rect.center().y);
                 let color = ui.style().interact(&button).fg_stroke.color;
                 paint_icon(ui.painter(), origin, color, command);
-                if button.on_hover_text(tooltip).clicked() {
+                if button
+                    .on_hover_text(format!("{tooltip} · {destination}"))
+                    .clicked()
+                {
                     if target == Some(NmtTarget::All) {
                         self.pending = Some((selection, command));
                     } else if let Some(target) = target {
@@ -116,15 +135,11 @@ impl Toolbar {
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Target:");
-            ui.label(selection.label());
-            if !measuring {
-                ui.label("Measurement stopped — start a measurement to send NMT");
-            } else if !enabled {
-                ui.label(reason);
-            }
-        });
+        if !measuring {
+            ui.weak("Measurement stopped — start a measurement to send NMT");
+        } else if !enabled {
+            ui.weak(reason);
+        }
         if let Some((_, command)) = self.pending {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
@@ -232,14 +247,16 @@ mod tests {
         let b = ChannelId::new(1);
         let node = NodeId::new(5).unwrap();
         assert_eq!(selection.target(), None);
-        selection.toggle_node(a, node);
+        selection.select_node(a, node);
         assert_eq!(selection.target(), Some((a, NmtTarget::Node(node))));
-        selection.toggle_node(a, node);
+        selection.select_node(a, node);
+        assert_eq!(selection.target(), Some((a, NmtTarget::Node(node))));
+        selection.select_channel(a);
         assert_eq!(selection.target(), Some((a, NmtTarget::All)));
-        selection.toggle_node(a, node);
+        selection.select_node(a, node);
         selection.select_channel(b);
         assert_eq!(selection.target(), Some((b, NmtTarget::All)));
-        selection.toggle_node(b, node);
+        selection.select_node(b, node);
         assert_eq!(selection.target(), Some((b, NmtTarget::Node(node))));
     }
 }
