@@ -362,6 +362,8 @@ pub enum TxCommand {
     CanopenNmt(nmt::Request),
     /// Explicit physical Classic CAN link check. Requires worker admission.
     XcpProbe(xcp::Probe),
+    /// Explicit exclusive DAQ allocation with a revision-bound symbol plan.
+    XcpDynamic(xcp::Probe, std::sync::Arc<xcp::DynamicPlan>),
     /// Graceful stop bound to the exact active operation.
     XcpEnd(xcp::Probe),
     /// Measurement-scoped Interactive Generator command, supplied by its widget.
@@ -799,7 +801,7 @@ impl TxEngine {
     /// checked independently of the scheduler's bounded notification log.
     #[must_use]
     pub fn may_dispatch(&self, request: RequestId) -> bool {
-        self.is_armed() && self.scheduler.is_request_pending(request)
+        self.is_armed() && self.xcp.current() && self.scheduler.is_request_pending(request)
     }
 
     /// Whether the row currently has a running job.
@@ -875,7 +877,7 @@ impl TxEngine {
         }
         match command {
             TxCommand::XcpEnd(probe) => self.xcp.end(probe),
-            TxCommand::XcpProbe(probe) => {
+            TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _) => {
                 self.refuse_probe(probe, "XCP requires capture-worker authorization")
             }
             TxCommand::Arm(true) => {
@@ -995,6 +997,10 @@ impl TxEngine {
     /// bus-level result is the Tx-direction echo delivered by the capture
     /// path with a hardware timestamp; no second Tx event is synthesized.
     pub fn confirm_host(&mut self, request: RequestId, at: Duration) {
+        if !self.xcp.current() {
+            self.cancel_probe("ELF binding revoked before TX confirmation");
+            return;
+        }
         if self.xcp.report(request) {
             if self
                 .scheduler

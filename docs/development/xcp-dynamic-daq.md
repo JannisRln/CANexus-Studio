@@ -1,8 +1,11 @@
 # XCP CAN/FD dynamic DAQ configuration — single-list profile
 
 Owner branch `feat/xcp-dynamic-daq`; REQ-XCP-003, REQ-XCP-007/008,
-REQ-XCP-ELF-001/006 and REQ-TIME-001. This is a headless CAN host increment,
-not a native capture-worker or desktop ECU integration.
+REQ-XCP-ELF-001/006 and REQ-TIME-001. The [Studio workflow](xcp-daq-workspace-ui.md)
+uses this host contract on Classic CAN. PreparedDaq owns the resolved
+selection across the resource and capture workers. Studio binds the plan
+to the ELF revision, capture generation, route, build ID and list settings.
+Replacement consent is separate from the exclusive diagnostic grant.
 
 ## Contract
 
@@ -61,9 +64,8 @@ No third-party source code copied.
 
 ## Remaining scope
 
-Actual desktop capture-worker attachment and shared sample publication,
-per-ECU project configuration including maps/identity contract, GUI
-command routing/authorization, multi-list and alternate identification
+Shared sample publication, persisted per-ECU project configuration
+including maps/identity contract, multi-list and alternate identification
 modes, event name upload, virtual ECU DAQ implementation, physical ECU
 qualification, synchronized clock and common recording/Graphics/Numeric
 subscriptions remain open. No requirement promoted.

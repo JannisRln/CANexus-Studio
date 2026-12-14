@@ -36,10 +36,35 @@ extends the project-owned XCP widget. Only the explicitly confirmed physical ses
    labels possible CTO/event/service/DTO packets without claiming decoded
    samples, and reports capture loss and bounded current-page coverage.
 
+## Dynamic DAQ from ELF symbols
+
+1. Inspect a project ELF with DWARF and a GNU build ID. In DAQ setup select
+   1–32 static scalar roots in measurement order. Use an exclusive Classic
+   CAN bench, a fresh TX-enabled capture and one channel with hardware echo.
+2. In ECU session choose Dynamic DAQ. Set the event, prescaler and timestamp
+   preference. List 0 is fixed. Enter the vendor GET_ID type that returns
+   the complete build ID as ASCII hex. Enter one readable range using hex
+   ELF start, hex ECU start and hex address extension, with decimal length
+   in bytes. Only confirm the floating-point/boolean ABI if documented.
+3. Validate dynamic DAQ mapping. The worker resolves the selectors against
+   a freshly verified artifact. The map and authorization are runtime-only.
+   Confirm exclusive use and separately approve replacement. **FREE_DAQ
+   removes every dynamic list on this ECU. Previous lists are not restored.**
+4. Studio checks the identity, DAQ capabilities, event, protection and
+   negotiated layout before allocation. Each configuration command waits
+   for its response. The session shows latest values by symbol after list
+   readback and START acknowledgement. See [the single-list contract](xcp-dynamic-daq.md).
+5. Use Stop DAQ and disconnect before closing the widget or changing projects.
+   ELF revision checks run periodically. Revocation cancels further local
+   transmission. It cannot recall requests already claimed by hardware.
+   Loss, cancellation or a failed command can leave a partial configuration
+   or a transmitting ECU. Check device state before starting another capture.
+   There is no automatic retry or rollback.
+
 ## Remaining production gates
 
-Concurrent multi-ECU sessions, continuous artifact validity monitoring,
-automatic event enumeration, dynamic allocation and WRITE_DAQ, exact
+Concurrent multi-ECU sessions, automatic event enumeration, multiple
+dynamic lists, exact
 complete predefined layout decoding, scaled multi-signal delivery and shared
 Graphics/Numeric/recording subscriptions are not implemented here.
 Nested member/array selection, optional A2L, shared per-ECU configuration
@@ -124,14 +149,15 @@ Previous local transmissions or competing jobs prevent admission.
 | Connection test | CONNECT and automatic DISCONNECT after the optional identity check |
 | Stay connected | CONNECT and remain idle until an explicit disconnect |
 | Predefined DAQ | Check GET_STATUS, processor capabilities, resolution and list mode before starting an existing absolute-PID acquisition list |
+| Dynamic DAQ | Require exact build identity, replace dynamic lists after confirmation and acquire the selected ELF scalars on list 0 |
 
-Use the list number, event channel, prescaler and timestamp flag specified by
+For predefined DAQ, use the list number, event channel, prescaler and timestamp flag specified by
 the ECU. Copy draft settings transfers those inputs only. An offline symbol
 selection cannot establish the ECU's ODT layout. The worker refuses to start
 a protected, already active, unsupported or mismatched list. It sends no
 memory writes and never allocates or rewrites lists.
 
-### Optional identity comparison
+### Identity comparison (mandatory for dynamic DAQ)
 
 Inspect a firmware ELF in DAQ setup. Select comparison and supply a vendor
 GET_ID type (128–255) explicitly defined to return the GNU build ID as ASCII

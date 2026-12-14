@@ -560,7 +560,8 @@ impl TxGate {
             }
             return;
         };
-        let approved = engine.probe_status().probe == Some(probe)
+        let approved = engine.probe_current()
+            && engine.probe_status().probe == Some(probe)
             && self.armed
             && service.operation_status(client, id).is_ok_and(|op| {
                 op.state == canexus_core::app_service::OperationState::Running
@@ -2405,6 +2406,7 @@ pub(crate) mod tests {
                 master: CanId::standard(0x600).unwrap(),
                 slave: CanId::standard(0x601).unwrap(),
                 exclusive_confirmed: true,
+                allocation_confirmed: false,
             };
             assert!(rig.gate.begin_probe(&mut rig.service, probe).is_err());
             rig.arm().unwrap();

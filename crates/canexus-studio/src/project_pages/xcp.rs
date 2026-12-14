@@ -2,6 +2,7 @@
 //!
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
+mod dynamic;
 mod link_check;
 mod simulation;
 mod trend;
@@ -550,6 +551,7 @@ impl XcpView {
     ) {
         let runtime = Rc::clone(&self.runtime);
         let mut state = runtime.borrow_mut();
+        let mut dynamic_active = false;
         components::toolbar_group(ui, |ui| {
             for (tab, label) in [
                 (Tab::Setup, "DAQ setup"),
@@ -566,6 +568,9 @@ impl XcpView {
                 .map(|link| (link, link.probe_status().1))
                 .filter(|(_, status)| status.busy())
             {
+                dynamic_active = status
+                    .probe
+                    .is_some_and(|p| matches!(p.mode, crate::send_engine::xcp::Mode::Dynamic(..)));
                 components::status(ui, StatusKind::Warning, "Physical XCP session active");
                 if state.tab != Tab::Link && ui.button("Manage session").clicked() {
                     state.tab = Tab::Link;
@@ -581,6 +586,7 @@ impl XcpView {
         });
         ui.separator();
         self.poll(&mut state, project);
+        state.check.dynamic.refresh(project, self);
         if state.tab != Tab::Link {
             state.check.clear_confirmation();
         }
@@ -592,7 +598,10 @@ impl XcpView {
             Tab::Setup => {
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| {
-                        self.setup(ui, &mut state, project);
+                        if dynamic_active {
+                            ui.label("Stop DAQ and disconnect before changing firmware or symbols. Closing the widget can leave the ECU transmitting.");
+                        }
+                        ui.add_enabled_ui(!dynamic_active, |ui| self.setup(ui, &mut state, project));
                     })
                     .inner
             }
@@ -601,7 +610,9 @@ impl XcpView {
                 let build_id = page.as_ref().and_then(|page| page.build_id.as_deref());
                 if let Some(pid) = egui::ScrollArea::vertical()
                     .id_salt("xcp-link")
-                    .show(ui, |ui| check.show(ui, self, snapshot.epoch, tx, build_id))
+                    .show(ui, |ui| {
+                        check.show(ui, self, snapshot.epoch, tx, build_id, project)
+                    })
                     .inner
                 {
                     state.trend.select_classic_pid(pid);
@@ -1198,7 +1209,7 @@ impl XcpView {
         } else {
             "List/event: not specified"
         });
-        ui.label("The offline draft does not configure the ECU. Use an existing predefined DAQ list for live measurements.");
+        ui.label("The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open ECU session").clicked() {
                 state.tab = Tab::Link;
@@ -1380,7 +1391,7 @@ fn packet_label(master: bool, pid: Option<u8>) -> &'static str {
 mod tests {
     use super::*;
 
-    mod fixture;
+    use crate::xcp_fixture as fixture;
 
     #[test]
     fn native_widget_renders_empty_loaded_and_packet_views_in_both_themes() {

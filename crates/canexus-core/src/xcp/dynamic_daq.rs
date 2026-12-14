@@ -117,7 +117,10 @@ impl Step {
     }
 }
 
-pub(super) fn supports(processor: ProcessorInfo, spec: ListSpec) -> bool {
+/// Whether the processor can allocate this single-list absolute PID profile.
+/// Resolution, event, identity and authorization are checked separately.
+#[must_use]
+pub fn supports(processor: ProcessorInfo, spec: ListSpec) -> bool {
     processor.properties & 1 != 0
         && processor.properties & 0xc0 != 0xc0
         // Restrict to default optimization, unrestricted extension and absolute PID.
@@ -200,6 +203,7 @@ impl Layout {
 /// Private plan. Every step must be positively acknowledged before advancing.
 #[derive(Debug)]
 pub(super) struct Transaction {
+    pub owner: Option<std::sync::Arc<()>>,
     pub connection: ConnectionInfo,
     pub processor: ProcessorInfo,
     pub resolution: ResolutionInfo,
@@ -305,6 +309,7 @@ impl Transaction {
             spec,
             entries,
             steps,
+            owner: None,
             next: 0,
             started: false,
             running: false,

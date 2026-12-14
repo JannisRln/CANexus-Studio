@@ -20,11 +20,14 @@ enum Intent {
     Check,
     Session,
     Daq,
+    Dynamic,
 }
 
 #[derive(Default, Debug)]
 pub(super) struct Check {
     live: super::trend::Preview,
+    pub(super) dynamic: super::dynamic::Setup,
+    destroy: Option<Probe>,
     confirmed: Option<Probe>,
     feedback: Option<String>,
     stop_error: Option<(Probe, String)>,
@@ -40,6 +43,7 @@ pub(super) struct Check {
 impl Check {
     pub(super) fn clear_confirmation(&mut self) {
         self.confirmed = None;
+        self.destroy = None;
         self.feedback = None;
     }
 
@@ -82,6 +86,7 @@ impl Check {
         generation: u64,
         tx: Option<&TxLink>,
         build: Option<&[u8]>,
+        project: &super::ProjectUi,
     ) -> Option<u8> {
         ui.strong("Physical ECU · Classic CAN");
         let Some(link) = tx.filter(|link| link.target().is_physical()) else {
@@ -99,12 +104,20 @@ impl Check {
             return session(ui, view, generation, target, &status, build, &mut self.live);
         }
         self.stop_error = None;
-        ui.small("Use an exclusive, authorized bench with hardware TX echo. One session per capture. No memory writes or DAQ configuration.");
+        ui.small(
+            "Use an exclusive, authorized bench with hardware TX echo. One session per capture.",
+        );
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.intent, Intent::Check, "Connection test");
             ui.selectable_value(&mut self.intent, Intent::Session, "Stay connected");
             ui.selectable_value(&mut self.intent, Intent::Daq, "Predefined DAQ");
+            ui.selectable_value(&mut self.intent, Intent::Dynamic, "Dynamic DAQ");
         });
+        let dynamic = self.intent == Intent::Dynamic;
+        if !dynamic {
+            self.dynamic.clear();
+            self.destroy = None;
+        }
         let action = match self.intent {
             Intent::Check => {
                 ui.label("Connect and disconnect automatically.");
@@ -118,13 +131,22 @@ impl Check {
                 self.list_controls(ui, view);
                 "Connect and start DAQ"
             }
+            Intent::Dynamic => {
+                self.list_controls(ui, view);
+                self.dynamic.controls(ui, view);
+                "Replace lists and start DAQ"
+            }
         };
-        components::checkbox(
-            ui,
-            &mut self.verify,
-            "Compare ECU identity with inspected ELF build ID",
-        );
-        if self.verify {
+        if dynamic {
+            ui.label("An exact build ID match is required before FREE_DAQ.");
+        } else {
+            components::checkbox(
+                ui,
+                &mut self.verify,
+                "Compare ECU identity with inspected ELF build ID",
+            );
+        }
+        if self.verify || dynamic {
             components::text_field(
                 ui,
                 "GET_ID type (128–255)",
@@ -147,13 +169,33 @@ impl Check {
             ui.label("Select the exact live source and channel. Start a fresh TX-enabled measurement with no other transmit jobs.");
             return None;
         };
-        let probe = match self.configure(route, build) {
+        let mut probe = match self.configure(route, build) {
             Ok(p) => p,
             Err(reason) => {
                 self.clear_confirmation();
                 components::status(ui, StatusKind::Warning, reason);
                 return None;
             }
+        };
+        let plan = if dynamic {
+            let Some(plan) = self.dynamic.prepare(ui, view, project, probe) else {
+                self.clear_confirmation();
+                return None;
+            };
+            let Mode::Daq(spec) = probe.mode else {
+                return None;
+            };
+            probe.mode = Mode::Dynamic(spec, plan.id);
+            let mut replace = self.destroy == Some(probe);
+            components::checkbox(
+                ui,
+                &mut replace,
+                "I control all DAQ lists and authorize FREE_DAQ to erase every dynamic list",
+            );
+            self.destroy = replace.then_some(probe);
+            Some(plan)
+        } else {
+            None
         };
         ui.separator();
         let mut checked = self.confirmed == Some(probe);
@@ -170,17 +212,24 @@ impl Check {
             probe.master.raw(),
             probe.slave.raw()
         );
-        if components::button(ui, ButtonKind::Primary, &label, checked).clicked() {
-            self.confirmed = None;
-            self.feedback = Some(
-                match link.send(TxCommand::XcpProbe(Probe {
-                    exclusive_confirmed: checked,
-                    ..probe
-                })) {
-                    Ok(()) => "Request queued for worker checks".into(),
-                    Err(error) => format!("Request not queued: {error:?}"),
-                },
-            );
+        let allowed = checked && (!dynamic || self.destroy == Some(probe));
+        let kind = if dynamic {
+            ButtonKind::Destructive
+        } else {
+            ButtonKind::Primary
+        };
+        if components::button(ui, kind, &label, allowed).clicked() {
+            self.clear_confirmation();
+            probe.exclusive_confirmed = checked;
+            probe.allocation_confirmed = dynamic && allowed;
+            let command = match plan {
+                Some(plan) => TxCommand::XcpDynamic(probe, plan),
+                None => TxCommand::XcpProbe(probe),
+            };
+            self.feedback = Some(match link.send(command) {
+                Ok(()) => "Request queued for worker checks".into(),
+                Err(error) => format!("Request not queued: {error:?}"),
+            });
         }
         if let Some(message) = &self.feedback {
             ui.label(message);
@@ -189,12 +238,15 @@ impl Check {
     }
 
     fn list_controls(&mut self, ui: &mut egui::Ui, view: &XcpView) {
-        ui.label("Start an existing ECU list after checking its settings. The offline symbol selection does not define this list.");
+        let dynamic = self.intent == Intent::Dynamic;
+        if dynamic {
+            ui.label("Configure list 0 from the selected ELF measurements.");
+        } else {
+            ui.label("Start an existing ECU list after checking its settings. The offline symbol selection does not define this list.");
+        }
         ui.horizontal_wrapped(|ui| {
-            for (name, value) in [
-                ("DAQ list", &mut self.list),
-                ("Event channel", &mut self.event),
-            ] {
+            let list = (!dynamic).then_some(("DAQ list", &mut self.list));
+            for (name, value) in list.into_iter().chain([("Event channel", &mut self.event)]) {
                 components::text_field(
                     ui,
                     name,
@@ -224,11 +276,14 @@ impl Check {
         route.mode = match self.intent {
             Intent::Check => Mode::Check,
             Intent::Session => Mode::Session,
-            Intent::Daq => Mode::Daq(ListSpec {
-                list: self
-                    .list
-                    .parse()
-                    .map_err(|_| "Enter a DAQ list number from 0 to 65535.")?,
+            Intent::Daq | Intent::Dynamic => Mode::Daq(ListSpec {
+                list: if self.intent == Intent::Dynamic {
+                    0
+                } else {
+                    self.list
+                        .parse()
+                        .map_err(|_| "Enter a DAQ list number from 0 to 65535.")?
+                },
                 event: self
                     .event
                     .parse()
@@ -237,7 +292,7 @@ impl Check {
                 timestamp: self.timestamp,
             }),
         };
-        route.identity = if self.verify {
+        route.identity = if self.verify || self.intent == Intent::Dynamic {
             let bytes =
                 build.ok_or("Inspect a firmware ELF with a build ID in DAQ setup first.")?;
             Some(
@@ -278,7 +333,7 @@ fn session(
         target.master.raw(),
         target.slave.raw()
     ));
-    if let Mode::Daq(spec) = target.mode {
+    if let Mode::Daq(spec) | Mode::Dynamic(spec, _) = target.mode {
         ui.label(format!(
             "List {} · event {} · prescaler {} · timestamp {}",
             spec.list,
@@ -354,6 +409,25 @@ fn session(
             ui.small(
                 "Observed packets only. Sample freshness and current ECU state are unverified.",
             );
+            if !status.signals.is_empty() {
+                ui.strong("Latest observed values · dynamic list 0");
+                egui::ScrollArea::both()
+                    .id_salt("xcp-live-values")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("xcp-live-grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (name, value) in status.signals.iter() {
+                                    ui.label(name);
+                                    ui.monospace(
+                                        value.map_or_else(|| "—".into(), |v| v.to_string()),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
             live.show_live(ui, status.data_offset, &status.samples);
             if proposal(view, generation).is_some_and(|route| {
                 route.channel == target.channel
@@ -407,6 +481,7 @@ fn proposal(view: &XcpView, generation: u64) -> Option<Probe> {
         master: id(master)?,
         slave: id(slave)?,
         exclusive_confirmed: false,
+        allocation_confirmed: false,
         mode: Mode::Check,
         identity: None,
     };
@@ -514,5 +589,31 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(receiver.try_recv().is_err());
+    }
+    #[test]
+    fn dynamic_requires_identity_and_forces_list_zero_without_inheriting_consent() {
+        let view = XcpView {
+            request_id: "600".into(),
+            response_id: "601".into(),
+            source: crate::capture::SOURCE.get().to_string(),
+            ..Default::default()
+        };
+        let route = proposal(&view, 1).unwrap();
+        let mut check = Check {
+            intent: Intent::Dynamic,
+            list: "4".into(),
+            event: "1".into(),
+            prescaler: 1,
+            kind: "128".into(),
+            ..Default::default()
+        };
+        assert!(check.configure(route, None).is_err());
+        let candidate = check.configure(route, Some(&[1, 2])).unwrap();
+        assert!(candidate.identity.is_some());
+        assert!(matches!(candidate.mode,Mode::Daq(spec) if spec.list==0));
+        check.destroy = Some(candidate);
+        check.confirmed = Some(candidate);
+        check.clear_confirmation();
+        assert!(check.destroy.is_none() && check.confirmed.is_none());
     }
 }

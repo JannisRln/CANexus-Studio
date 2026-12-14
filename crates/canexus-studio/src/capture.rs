@@ -1959,13 +1959,16 @@ impl CaptureRuntime {
         nmt_ready: bool,
     ) {
         match command {
-            TxCommand::XcpProbe(probe) => {
+            TxCommand::XcpProbe(probe) | TxCommand::XcpDynamic(probe, _) => {
                 if engine.probe_status().probe.is_some() {
                     return;
                 }
                 let mut service = self.service.lock();
                 match self.gate.begin_probe(&mut service, probe) {
-                    Ok(()) => engine.begin_probe(probe, now),
+                    Ok(()) => match command {
+                        TxCommand::XcpDynamic(_, plan) => engine.begin_dynamic(probe, plan, now),
+                        _ => engine.begin_probe(probe, now),
+                    },
                     Err(reason) => engine.refuse_probe(probe, &reason),
                 }
                 self.gate.reconcile_probe(&mut service, engine, now);
@@ -2811,6 +2814,7 @@ fn apply_safety_flags(
                 | TxCommand::SeqStart { .. }
                 | TxCommand::CanopenSdo(_)
                 | TxCommand::XcpProbe(_)
+                | TxCommand::XcpDynamic(..)
                 | TxCommand::CanopenNmt(_)
                 | TxCommand::Interactive(_)
                 | TxCommand::Arm(true)

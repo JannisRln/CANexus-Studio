@@ -68,6 +68,9 @@ mod trigger_panel;
 mod tx_service;
 mod workspace_layout;
 mod write_console;
+#[cfg(test)]
+#[path = "project_pages/xcp/tests/fixture.rs"]
+mod xcp_fixture;
 
 use canexus_core::{
     can::{CanFormat, CanFrame},

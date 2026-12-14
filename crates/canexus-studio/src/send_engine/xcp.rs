@@ -1,12 +1,14 @@
-//! Exclusive Classic CAN session with optional build verification and predefined DAQ.
+//! Exclusive Classic CAN session with optional build verification and predefined or dynamic DAQ.
 use super::{canopen::Context, TxEngine};
 use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed},
     transmit::{JobId, RequestId, TxAuthorization, TxRequest, TxScheduler},
     xcp::{
+        calibration::PreparedDaq,
         can_transport::{CanEndpoint, Config, TxPadding},
         daq::{self, Control, ListSpec, Reply},
+        dynamic_daq,
         identity::{BuildIdContract, Compatibility, CompleteIdentity},
         AddressGranularity, ConnectionInfo, Identification, Response, Session,
     },
@@ -15,11 +17,90 @@ use canexus_core::{
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 const HISTORY: usize = 256;
 
+#[derive(Debug)]
+pub(crate) struct DynamicPlan {
+    pub id: u64,
+    route: Probe,
+    pub monitor: canexus_project::ElfRevisionMonitor,
+    prepared: PreparedDaq,
+    names: Vec<String>,
+}
+
+impl DynamicPlan {
+    pub(crate) fn new(
+        route: Probe,
+        prepared: PreparedDaq,
+        monitor: canexus_project::ElfRevisionMonitor,
+        names: Vec<String>,
+    ) -> Arc<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            route,
+            monitor,
+            prepared,
+            names,
+        })
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.monitor.is_current()
+    }
+}
+
+struct Dynamic {
+    plan: Arc<DynamicPlan>,
+    entries: Vec<Vec<daq::Entry>>,
+    values: Vec<Option<f64>>,
+    changed: bool,
+}
+
+impl Dynamic {
+    fn decode(
+        &mut self,
+        pid: u8,
+        first: u8,
+        timestamp: usize,
+        bytes: &[u8],
+    ) -> Result<(), &'static str> {
+        let group = pid
+            .checked_sub(first)
+            .and_then(|n| self.entries.get(usize::from(n)))
+            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+        let mut offset = 1 + if pid == first { timestamp } else { 0 };
+        for entry in group {
+            let end = offset + entry.codec.kind().bytes();
+            let field = bytes
+                .get(offset..end)
+                .ok_or("Truncated dynamic DAQ measurement")?;
+            let metadata = canexus_core::xcp::metadata::Metadata {
+                conversion: entry.conversion,
+                ..Default::default()
+            };
+            let slot = entry
+                .signal
+                .checked_sub(1)
+                .and_then(|i| self.values.get_mut(i as usize))
+                .ok_or("Unknown dynamic DAQ signal")?;
+            *slot = entry
+                .codec
+                .decode(field)
+                .and_then(|v| entry.codec.exact_number(v))
+                .ok()
+                .and_then(|v| metadata.physical(v).ok());
+            self.changed = true;
+            offset = end;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Check,
     Session,
     Daq(ListSpec),
+    Dynamic(ListSpec, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,15 +139,18 @@ pub(crate) struct Probe {
     pub master: CanId,
     pub slave: CanId,
     pub exclusive_confirmed: bool,
+    pub allocation_confirmed: bool,
 }
 
 impl Probe {
     pub(crate) fn valid(self) -> bool {
         self.exclusive_confirmed
+            && self.allocation_confirmed == matches!(self.mode, Mode::Dynamic(..))
             && self
                 .identity
                 .is_none_or(|id| BuildIdContract::new(id.kind).is_some())
             && !matches!(self.mode, Mode::Daq(spec) if spec.prescaler == 0)
+            && !matches!(self.mode, Mode::Dynamic(spec,id) if id==0 || spec.list!=0 || spec.prescaler==0 || self.identity.is_none())
             && self.source == crate::capture::SOURCE
             && self.generation != 0
             && self.master != self.slave
@@ -97,6 +181,7 @@ pub(crate) struct Status {
     pub probe: Option<Probe>,
     pub phase: Phase,
     pub compatibility: Option<Compatibility>,
+    pub signals: Arc<[(String, Option<f64>)]>,
     pub samples: Arc<[(u64, CanFrame)]>,
     pub data_offset: usize,
     pub reason: Option<&'static str>,
@@ -118,6 +203,7 @@ impl Status {
 
 struct Pending {
     probe: Probe,
+    dynamic: Option<Dynamic>,
     end: bool,
     closing: Option<(Duration, u64)>,
     width: usize,
@@ -145,6 +231,9 @@ pub(super) struct Controller {
 }
 
 impl TxEngine {
+    pub(crate) fn probe_current(&self) -> bool {
+        self.xcp.current()
+    }
     pub(crate) fn probe_status(&self) -> &Status {
         &self.xcp.status
     }
@@ -171,6 +260,44 @@ impl TxEngine {
     }
 
     pub(crate) fn begin_probe(&mut self, probe: Probe, now: Duration) {
+        self.admit_probe(probe, None, now);
+    }
+
+    pub(crate) fn begin_dynamic(&mut self, probe: Probe, plan: Arc<DynamicPlan>, now: Duration) {
+        self.admit_probe(probe, Some(plan), now);
+    }
+
+    fn admit_probe(&mut self, probe: Probe, plan: Option<Arc<DynamicPlan>>, now: Duration) {
+        let dynamic = match (probe.mode, plan) {
+            (Mode::Dynamic(spec, id), Some(plan))
+                if plan.current()
+                    && plan.id == id
+                    && probe.allocation_confirmed
+                    && plan.route
+                        == (Probe {
+                            mode: Mode::Daq(spec),
+                            exclusive_confirmed: false,
+                            allocation_confirmed: false,
+                            ..probe
+                        })
+                    && plan
+                        .prepared
+                        .matches_selection(probe.generation, plan.names.len())
+                    && (1..=32).contains(&plan.names.len()) =>
+            {
+                Some(Dynamic {
+                    values: vec![None; plan.names.len()],
+                    entries: Vec::new(),
+                    plan,
+                    changed: false,
+                })
+            }
+            (Mode::Dynamic(..), _) | (_, Some(_)) => {
+                self.refuse_probe(probe, "Missing, changed or invalid ELF plan");
+                return;
+            }
+            _ => None,
+        };
         if self.probe_status().busy() {
             return;
         }
@@ -223,6 +350,7 @@ impl TxEngine {
         };
         self.xcp.pending = Some(Pending {
             probe,
+            dynamic,
             end: false,
             closing: None,
             width: 0,
@@ -252,6 +380,10 @@ impl TxEngine {
             self.cancel_probe("Capture loss or discontinuity");
             return;
         };
+        if !self.xcp.current() {
+            self.cancel_probe("ELF binding revoked. Verify ECU allocation before retrying.");
+            return;
+        }
         if !self.is_armed()
             || !context.healthy()
             || self.xcp.status.probe.is_none_or(|p| {
@@ -266,6 +398,9 @@ impl TxEngine {
         let Some(pending) = self.xcp.pending.as_mut() else {
             return;
         };
+        if let Some(dynamic) = &mut pending.dynamic {
+            self.dirty |= std::mem::take(&mut dynamic.changed);
+        }
         let previous = self.xcp.status.phase.clone();
         let result = pending.tick(
             context,
@@ -295,9 +430,25 @@ fn idle(scheduler: &TxScheduler) -> bool {
 }
 
 impl Controller {
+    pub(super) fn current(&self) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.dynamic.as_ref())
+            .is_none_or(|d| d.plan.current())
+    }
+
     pub(super) fn snapshot(&self) -> Status {
         let mut status = self.status.clone();
-        if matches!(status.phase, Phase::Measuring { .. }) {
+        if self.current() && matches!(status.phase, Phase::Measuring { .. }) {
+            if let Some(d) = self.pending.as_ref().and_then(|p| p.dynamic.as_ref()) {
+                status.signals = d
+                    .plan
+                    .names
+                    .iter()
+                    .cloned()
+                    .zip(d.values.iter().copied())
+                    .collect();
+            }
             if let Some(stream) = self.pending.as_ref().and_then(|p| p.stream.as_ref()) {
                 status.samples = stream.history.iter().copied().collect();
             }
@@ -322,7 +473,10 @@ impl Controller {
         let Some(p) = self.pending.as_mut() else {
             return true;
         };
-        if p.job != Some(request.job) || p.dispatched.is_some() {
+        if p.dynamic.as_ref().is_some_and(|d| !d.plan.current())
+            || p.job != Some(request.job)
+            || p.dispatched.is_some()
+        {
             return false;
         }
         p.dispatched = Some((request.request, request.frame));
@@ -345,6 +499,9 @@ impl Controller {
             return Ok(());
         };
         let route = p.endpoint.config();
+        if p.dynamic.as_ref().is_some_and(|d| !d.plan.current()) {
+            return Err("ELF binding revoked");
+        }
         for event in events {
             if event.id.source != route.source || event.channel != route.channel {
                 return Err("Unexpected capture source");
@@ -382,6 +539,9 @@ impl Controller {
                     let first = bytes[0] == stream.first_pid;
                     if bytes.len() < 1 + p.granularity + if first { p.width } else { 0 } {
                         return Err("Truncated DAQ payload");
+                    }
+                    if let Some(d) = &mut p.dynamic {
+                        d.decode(bytes[0], stream.first_pid, p.width, bytes)?;
                     }
                     if first {
                         if stream.history.len() == HISTORY {
@@ -436,6 +596,7 @@ impl Stream {
 }
 
 enum Next {
+    Configure(canexus_core::xcp::Command),
     Connect,
     Identity(u8),
     Upload,
@@ -469,7 +630,9 @@ impl Pending {
                 return Ok(None);
             }
             let next = match self.probe.mode {
-                Mode::Daq(spec) => Next::Control(Control::StopList(spec.list)),
+                Mode::Daq(spec) | Mode::Dynamic(spec, _) => {
+                    Next::Control(Control::StopList(spec.list))
+                }
                 _ => Next::Disconnect,
             };
             return self.issue(next, context, scheduler, now);
@@ -520,6 +683,10 @@ impl Pending {
         now: Duration,
     ) -> Result<Option<Phase>, &'static str> {
         let (command, phase) = match next {
+            Next::Configure(command) => (
+                Ok(command),
+                Phase::Preparing("Configuring dynamic DAQ · waiting for ECU acknowledgement"),
+            ),
             Next::Connect => (self.session.connect(), Phase::Connecting),
             Next::Identity(kind) => (
                 self.session.get_id(kind),
@@ -536,7 +703,7 @@ impl Pending {
             Next::Control(control) => (
                 self.session.daq_control(control),
                 Phase::Preparing(match control {
-                    Control::StartList(_) => "Starting predefined list",
+                    Control::StartList(_) => "Starting verified DAQ list",
                     Control::StopList(_) => "Stopping acquisition",
                     _ => "Checking ECU capabilities and list mode",
                 }),
@@ -605,6 +772,18 @@ impl Pending {
                 }
             }
             Response::Rejected { command, .. } => {
+                if self.dynamic.is_some()
+                    && matches!(
+                        command,
+                        canexus_core::xcp::CommandKind::Daq(
+                            Control::Configure(_) | Control::StartList(_)
+                        )
+                    )
+                {
+                    return Err(
+                        "Dynamic DAQ rejected. ECU configuration may be incomplete. No retry.",
+                    );
+                }
                 if matches!(
                     command,
                     canexus_core::xcp::CommandKind::Disconnect
@@ -620,6 +799,30 @@ impl Pending {
                         status,
                         "DAQ already running, in resume mode or protected",
                     ));
+                }
+                if let Mode::Dynamic(spec, _) = self.probe.mode {
+                    let d = self.dynamic.as_ref().ok_or("Missing ELF plan")?;
+                    let expected = self.probe.identity.ok_or("Missing build contract")?;
+                    if !d.plan.current() || status.compatibility != Some(Compatibility::Match) {
+                        return Err("ELF binding lost before FREE_DAQ");
+                    }
+                    let identity = CompleteIdentity {
+                        kind: expected.kind,
+                        bytes: &self.identity,
+                    };
+                    let result = d.plan.prepared.begin(
+                        &mut self.session,
+                        spec,
+                        identity,
+                        self.probe.allocation_confirmed,
+                    );
+                    return Ok(match result {
+                        Ok(command) => Next::Configure(command),
+                        Err(_) => refuse(
+                            status,
+                            "ELF plan incompatible with ECU limits. No allocation sent.",
+                        ),
+                    });
                 }
                 return Ok(Next::Control(Control::ProcessorInfo));
             }
@@ -651,24 +854,36 @@ impl Pending {
         Ok(match self.probe.mode {
             Mode::Check => Next::Disconnect,
             Mode::Session => Next::Stay,
-            Mode::Daq(_)
+            Mode::Daq(_) | Mode::Dynamic(..)
                 if self.info.is_some_and(|info| {
                     info.resources & daq::RESOURCE != 0
                         && info.granularity == AddressGranularity::Byte
                 }) =>
             {
-                Next::Status
+                if self.dynamic.is_some() {
+                    Next::Control(Control::ProcessorInfo)
+                } else {
+                    Next::Status
+                }
             }
-            Mode::Daq(_) => refuse(status, "ECU does not support byte-addressed DAQ"),
+            Mode::Daq(_) | Mode::Dynamic(..) => {
+                refuse(status, "ECU does not support byte-addressed DAQ")
+            }
         })
     }
 
     fn daq_reply(&mut self, reply: Reply, status: &mut Status) -> Result<Next, &'static str> {
-        let Mode::Daq(spec) = self.probe.mode else {
+        let (Mode::Daq(spec) | Mode::Dynamic(spec, _)) = self.probe.mode else {
             return Err("No DAQ request");
         };
         Ok(match reply {
-            Reply::Processor(info) if info.supports(spec) => {
+            Reply::Processor(info)
+                if if self.dynamic.is_some() {
+                    dynamic_daq::supports(info, spec)
+                } else {
+                    info.supports(spec)
+                } =>
+            {
                 self.processor = Some(info);
                 Next::Control(Control::ResolutionInfo)
             }
@@ -699,9 +914,54 @@ impl Pending {
                         "Unsupported DAQ resolution or timestamp mode",
                     ));
                 }
-                Next::Control(Control::ListMode(spec.list))
+                if self.dynamic.is_some() {
+                    Next::Control(Control::EventInfo(spec.event))
+                } else {
+                    Next::Control(Control::ListMode(spec.list))
+                }
             }
-            Reply::Mode(mode) if mode.matches(spec) => Next::Control(Control::StartList(spec)),
+            Reply::Event(event)
+                if self.dynamic.is_some() && event.event == spec.event && event.supports_daq() =>
+            {
+                Next::Status
+            }
+            Reply::Configured(_) => {
+                let d = self
+                    .dynamic
+                    .as_mut()
+                    .ok_or("Unexpected configuration reply")?;
+                if !d.plan.current() {
+                    return Err("ELF changed during dynamic allocation");
+                }
+                if let Some(command) = d
+                    .plan
+                    .prepared
+                    .advance(&mut self.session)
+                    .map_err(|_| "Dynamic DAQ transaction lost")?
+                {
+                    Next::Configure(command)
+                } else {
+                    let layout = d
+                        .plan
+                        .prepared
+                        .layout(&self.session, self.endpoint)
+                        .ok_or("Missing acknowledged DAQ layout")?;
+                    d.entries = layout
+                        .odts()
+                        .iter()
+                        .map(|odt| odt.entries.to_vec())
+                        .collect();
+                    Next::Control(Control::ListMode(spec.list))
+                }
+            }
+            Reply::Mode(mode)
+                if mode.matches(spec)
+                    && (self.dynamic.is_none()
+                        || (mode.priority == 0
+                            && mode.flags == if spec.timestamp { 0x10 } else { 0 })) =>
+            {
+                Next::Control(Control::StartList(spec))
+            }
             Reply::Started {
                 first_pid,
                 spec: actual,

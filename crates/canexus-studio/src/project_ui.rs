@@ -314,6 +314,7 @@ pub struct ProjectUi {
     watch: Option<Arc<ResourceWatch>>,
     scan_job: Option<ResourceScanJob>,
     watch_generation: u64,
+    xcp_monitors: RefCell<Vec<canexus_project::ElfRevisionMonitor>>,
     next_scan: Instant,
     changes: BTreeMap<(ResourceKind, usize), ResourceChange>,
     scan_error: Option<String>,
@@ -378,6 +379,7 @@ impl ProjectUi {
             watch: None,
             scan_job: None,
             watch_generation: 0,
+            xcp_monitors: RefCell::default(),
             next_scan: Instant::now(),
             changes: BTreeMap::new(),
             scan_error: None,
@@ -471,6 +473,17 @@ impl ProjectUi {
         self.scripts
             .borrow_mut()
             .show(ui, edit_allowed, self.script_draft.as_deref());
+    }
+
+    /// Revoke prepared sessions on reload even when the owner widget is hidden.
+    pub(crate) fn track_xcp_elf(&self, monitor: canexus_project::ElfRevisionMonitor) {
+        let mut monitors = self.xcp_monitors.borrow_mut();
+        monitors.retain(canexus_project::ElfRevisionMonitor::is_current);
+        if monitors.len() >= 64 {
+            monitor.invalidate();
+        } else {
+            monitors.push(monitor);
+        }
     }
 
     /// Identifies the project watch scope even when a reload keeps the same ELF path.
@@ -675,6 +688,9 @@ impl ProjectUi {
             project
                 .diagnostics
                 .extend(loaded.diagnostics.into_iter().filter(script_diagnostic));
+            for monitor in self.xcp_monitors.get_mut().drain(..) {
+                monitor.invalidate();
+            }
             self.watch_generation += 1;
             self.watch = Some(Arc::new(ResourceWatch::new(project)));
             self.next_scan = Instant::now() + RESOURCE_SCAN_INTERVAL;
@@ -956,6 +972,11 @@ impl ProjectUi {
     /// Polls project loading and metadata scans. Only an explicit open,
     /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<RevisionedInput>> {
+        if self.close_pending || self.job.is_some() {
+            for monitor in self.xcp_monitors.get_mut().drain(..) {
+                monitor.invalidate();
+            }
+        }
         self.recent.poll();
         self.folder_picker.poll();
         self.poll_workspace_save();
@@ -984,6 +1005,9 @@ impl ProjectUi {
             self.path_text.clear();
             self.show_new_project(false);
             self.channels.close_project();
+            for monitor in self.xcp_monitors.get_mut().drain(..) {
+                monitor.invalidate();
+            }
             self.watch_generation += 1;
             self.watch = None;
             self.changes.clear();
@@ -1022,6 +1046,9 @@ impl ProjectUi {
                     self.new_channel_name.clear();
                     self.channel_message = None;
                     let dbcs = present_dbcs(&project);
+                    for monitor in self.xcp_monitors.get_mut().drain(..) {
+                        monitor.invalidate();
+                    }
                     self.watch_generation += 1;
                     self.watch = Some(Arc::new(ResourceWatch::new(&project)));
                     self.next_scan = now + RESOURCE_SCAN_INTERVAL;
