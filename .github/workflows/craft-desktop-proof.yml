@@ -21,17 +21,8 @@ on:
       - '.github/workflows/craft-desktop-proof.yml'
   push:
     branches: [main]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'rust-toolchain'
-      - '.cargo/**'
-      - 'LICENSE'
-      # Every workspace crate can change a distributed desktop build.
-      - 'crates/**'
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/craft-desktop-proof.yml'
+    # No path filter: every main revision, documentation-only merges included,
+    # gets installable Windows/Linux packages and its own build number.
   workflow_dispatch:
 permissions:
   contents: read
