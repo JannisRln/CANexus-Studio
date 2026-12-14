@@ -1573,7 +1573,7 @@ def verify_project_start(restart=False):
     absent("Trace")
     click_at_screen_position("Widgets", "button")
     click("Trace")
-    find("Engine | 1 widgets", "label")
+    find("Engine | 1 widget", "label")
     find("Trace", "page tab")
     click_at_screen_position("Widgets", "button")
     click("Measurement Configuration")

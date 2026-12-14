@@ -26,9 +26,10 @@ use canexus_project::{
 };
 use canexus_studio::design_system::{
     self,
-    components::{self as ds, ButtonKind, StatusKind},
+    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
     Spacing, TypographyRole,
 };
+use canexus_studio::toolbar_icons::{icon_action, paint_icon, toolbar_icon, ToolbarIcon};
 use eframe::egui;
 
 #[cfg(test)]
@@ -48,6 +49,75 @@ const RESOURCE_SCAN_INTERVAL: Duration = Duration::from_secs(2);
 enum RecentAction {
     Open(String),
     Edit(String, RecentEdit),
+}
+
+/// Application-level requests from the project launcher; the host executes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WelcomeAction {
+    Settings,
+    About,
+}
+
+/// Below this logical width the launcher stacks its start and history panes.
+const WELCOME_TWO_PANE_WIDTH: f32 = 760.0;
+/// Launcher shortcut hints; the host binds the same keys to the checked commands.
+pub(crate) const SHORTCUT_NEW: &str = "Ctrl+N";
+pub(crate) const SHORTCUT_OPEN: &str = "Ctrl+O";
+
+/// Product mark, name, purpose and build version.
+fn welcome_brand(ui: &mut egui::Ui) {
+    let tokens = design_system::theme_for(ui.visuals());
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            design_system::Radius::Md.corner(),
+            tokens.primary_container,
+        );
+        // A small bus topology: one node connected to four participants.
+        let c = rect.center();
+        let stroke = egui::Stroke::new(1.6, tokens.on_primary_container);
+        for offset in [
+            egui::vec2(-9.0, -9.0),
+            egui::vec2(9.0, -9.0),
+            egui::vec2(-9.0, 9.0),
+            egui::vec2(9.0, 9.0),
+        ] {
+            painter.line_segment([c, c + offset], stroke);
+            painter.circle_filled(c + offset, 2.6, tokens.on_primary_container);
+        }
+        painter.circle_filled(c, 4.0, tokens.on_primary_container);
+        ui.add_space(Spacing::GutterSm.points());
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new("CANexus Studio")
+                    .font(TypographyRole::HeadlineMd.font())
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new("Automotive bus analysis, measurement & ECU diagnostics")
+                    .color(tokens.on_surface_variant),
+            );
+            ui.label(
+                egui::RichText::new(format!("Version {}", crate::build_identity::VERSION))
+                    .font(TypographyRole::MonoSm.font())
+                    .color(tokens.on_surface_variant),
+            );
+        });
+    });
+}
+
+/// Uppercase section caption in the shared label role.
+pub(crate) fn section_label(ui: &mut egui::Ui, text: &str) {
+    let tokens = design_system::theme_for(ui.visuals());
+    ui.label(
+        egui::RichText::new(text.to_uppercase())
+            .font(TypographyRole::LabelSm.font())
+            .strong()
+            .color(tokens.on_surface_variant),
+    );
+    ui.add_space(Spacing::GutterXs.points());
 }
 
 /// A project load running on its own thread.
@@ -380,6 +450,19 @@ impl ProjectUi {
         scripts.set_live(live);
         scripts.set_measurement_active(measurement_active);
         scripts.poll(ctx);
+    }
+
+    /// Enables or disables mirroring of script output into the Write Console.
+    pub(crate) fn set_script_console_mirror(&self, on: bool) {
+        self.scripts.borrow().console().set_mirror(on);
+    }
+
+    /// Hands queued script output lines to `emit(severity, source, text)`.
+    pub(crate) fn drain_script_console(
+        &self,
+        emit: &mut dyn FnMut(crate::write_console::Severity, String, String),
+    ) {
+        self.scripts.borrow().console().drain(emit);
     }
 
     /// Renders a view of the shared manager; closing it never stops scripts.
@@ -1006,37 +1089,178 @@ impl ProjectUi {
     }
 
     /// Project-first start screen. Opening a project never starts measurement.
-    pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// Returns an application-level request (settings, About) for the host.
+    pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) -> Option<WelcomeAction> {
+        let mut action = None;
         design_system::native_scope(ui, |ui| {
             let tokens = design_system::theme_for(ui.visuals());
-            egui::Frame::new()
-                .fill(tokens.surface)
-                .inner_margin(egui::Margin::same(Spacing::PageMargin.points() as i8))
-                .show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    egui::ScrollArea::vertical()
-                        .id_salt("project-welcome")
+            let full = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(full, 0.0, tokens.surface);
+            let wide = full.width() >= WELCOME_TWO_PANE_WIDTH;
+            let can_change_project = !self.workspace_busy() && !self.navigation_busy();
+            if wide {
+                let split = (full.width() * 0.34).clamp(360.0, 460.0);
+                let start_rect = egui::Rect::from_min_max(
+                    full.min,
+                    egui::pos2(full.left() + split, full.bottom()),
+                );
+                let recent_rect =
+                    egui::Rect::from_min_max(egui::pos2(full.left() + split, full.top()), full.max);
+                ui.painter()
+                    .rect_filled(start_rect, 0.0, tokens.surface_container_low);
+                ui.painter().vline(
+                    start_rect.right(),
+                    start_rect.y_range(),
+                    egui::Stroke::new(
+                        design_system::chrome_metrics().separator,
+                        tokens.outline_variant,
+                    ),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(start_rect), |ui| {
+                    action = self.welcome_start_pane(ui, can_change_project, true);
+                });
+                ui.scope_builder(egui::UiBuilder::new().max_rect(recent_rect), |ui| {
+                    self.welcome_recent_pane(ui, can_change_project);
+                });
+                ui.allocate_rect(full, egui::Sense::hover());
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("project-welcome")
+                    .show(ui, |ui| {
+                        action = self.welcome_start_pane(ui, can_change_project, false);
+                        if !self.creating {
+                            self.welcome_recent_pane(ui, can_change_project);
+                        }
+                    });
+            }
+        });
+        action
+    }
+
+    /// Brand, primary start actions, the active form and application links.
+    fn welcome_start_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        can_change_project: bool,
+        fill_height: bool,
+    ) -> Option<WelcomeAction> {
+        let mut action = None;
+        let margin = Spacing::GutterXl.points();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(margin as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if fill_height {
+                    ui.set_min_height(ui.available_height());
+                }
+                welcome_brand(ui);
+                ui.add_space(Spacing::Section.points());
+                section_label(ui, "Start");
+                let can_change_project = can_change_project && !self.recent.is_editing();
+                let mut open = false;
+                let mut create = false;
+                ui.add_enabled_ui(can_change_project, |ui| {
+                    if icon_action(
+                        ui,
+                        ToolbarIcon::NewProject,
+                        "New project",
+                        Some(SHORTCUT_NEW),
+                        Some(self.creating),
+                        true,
+                    )
+                    .on_hover_text("Create a root-only canexus.toml in a project folder")
+                    .clicked()
+                    {
+                        self.show_new_project(true);
+                    }
+                    ui.add_space(Spacing::GutterSm.points());
+                    if icon_action(
+                        ui,
+                        ToolbarIcon::OpenProject,
+                        "Open project",
+                        Some(SHORTCUT_OPEN),
+                        Some(!self.creating),
+                        true,
+                    )
+                    .on_hover_text("Open an existing canexus.toml or project folder")
+                    .clicked()
+                    {
+                        self.show_new_project(false);
+                    }
+                    ui.add_space(Spacing::GutterLg.points());
+                    let tokens = design_system::theme_for(ui.visuals());
+                    egui::Frame::new()
+                        .fill(tokens.surface_container)
+                        .stroke(egui::Stroke::new(
+                            design_system::chrome_metrics().separator,
+                            tokens.outline_variant,
+                        ))
+                        .corner_radius(design_system::Radius::Default.corner())
+                        .inner_margin(egui::Margin::same(Spacing::GutterMd.points() as i8))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("CANexus Studio")
-                                    .font(TypographyRole::HeadlineMd.font())
-                                    .strong(),
-                            );
-                            ui.small(format!("Version {}", crate::build_identity::VERSION));
-                            ui.add_space(Spacing::Section.points());
-                            let can_change_project =
-                                !self.workspace_busy() && !self.navigation_busy();
-                            self.selection_controls(ui, can_change_project, true);
-                            ui.add_space(Spacing::GutterMd.points());
-                            self.status(ui, 0);
+                            ui.set_width(ui.available_width());
+                            (open, create) = self.project_fields(ui);
                         });
                 });
-        });
+                self.apply_selection(can_change_project && ui.is_enabled(), open, create, None);
+                ui.add_space(Spacing::GutterMd.points());
+                self.status(ui, 0);
+                if let Some(warning) = &self.recent.warning {
+                    ds::status(ui, StatusKind::Warning, warning);
+                }
+                let links = |ui: &mut egui::Ui, action: &mut Option<WelcomeAction>| {
+                    ui.separator();
+                    if icon_action(
+                        ui,
+                        ToolbarIcon::Settings,
+                        "Application Settings…",
+                        None,
+                        None,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        *action = Some(WelcomeAction::Settings);
+                    }
+                    if icon_action(ui, ToolbarIcon::Info, "About", None, None, true)
+                        .on_hover_text("Version, build channel and Git commit")
+                        .clicked()
+                    {
+                        *action = Some(WelcomeAction::About);
+                    }
+                };
+                if fill_height {
+                    // Keep application links at the bottom edge of the start pane.
+                    let reserve = 2.0 * (ui.spacing().interact_size.y + 12.0).max(32.0) + 24.0;
+                    ui.add_space((ui.available_height() - reserve).max(Spacing::GutterLg.points()));
+                    links(ui, &mut action);
+                } else {
+                    ui.add_space(Spacing::GutterLg.points());
+                    links(ui, &mut action);
+                }
+            });
+        action
+    }
+
+    /// Searchable pinned and recent history; opening never starts measurement.
+    fn welcome_recent_pane(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
+        let margin = Spacing::GutterXl.points();
+        let mut recent = None;
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(margin as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let can_change_project = can_change_project && !self.recent.is_editing();
+                ui.add_enabled_ui(can_change_project, |ui| {
+                    recent = self.recent_controls(ui);
+                });
+            });
+        let can_change_project = can_change_project && !self.recent.is_editing();
+        self.apply_selection(can_change_project && ui.is_enabled(), false, false, recent);
     }
 
     fn project_form(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
-        let mut open = false;
-        let mut create = false;
         ui.horizontal_wrapped(|ui| {
             if ds::toggle_button(ui, self.creating, "New project", true).clicked() {
                 self.show_new_project(true);
@@ -1046,6 +1270,13 @@ impl ProjectUi {
             }
         });
         ui.add_space(Spacing::GutterMd.points());
+        self.project_fields(ui)
+    }
+
+    /// The create or open fields for the current mode, without the mode switch.
+    fn project_fields(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
+        let mut open = false;
+        let mut create = false;
         if self.creating {
             ds::text_field(
                 ui,
@@ -1115,26 +1346,39 @@ impl ProjectUi {
     }
 
     fn recent_controls(&mut self, ui: &mut egui::Ui) -> Option<RecentAction> {
-        ui.heading("Recent projects");
-        ds::text_field(
-            ui,
-            "Search recent projects",
-            egui::TextEdit::singleline(&mut self.recent_query)
-                .char_limit(128)
-                .desired_width(f32::INFINITY)
-                .hint_text("Name or folder"),
-            false,
-        );
+        let tokens = design_system::theme_for(ui.visuals());
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Recent projects")
+                    .font(TypographyRole::TitleSm.font())
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let width = (ui.available_width() - Spacing::GutterMd.points()).clamp(120.0, 320.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.recent_query)
+                        .id_salt("recent-project-search")
+                        .char_limit(128)
+                        .desired_width(width)
+                        .hint_text("Search by name or path…"),
+                )
+                .accessible_name("Search recent projects");
+            });
+        });
+        ui.add_space(Spacing::GutterMd.points());
         let query = self.recent_query.trim().to_lowercase();
         if self.recent.is_loading() {
             ui.spinner();
         } else if self.recent.entries.is_empty() {
-            ds::empty_state(ui, "No recent projects yet.");
+            ds::empty_state(
+                ui,
+                "No recent projects yet. Create or open a project to see it here.",
+            );
         }
         let mut action = None;
         egui::ScrollArea::vertical()
             .id_salt("recent-projects")
-            .max_height(240.0)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 let mut matches = 0;
                 let mut last_group = None;
@@ -1147,65 +1391,20 @@ impl ProjectUi {
                     }
                     matches += 1;
                     if last_group != Some(entry.pinned) {
-                        ui.add_space(Spacing::GutterSm.points());
-                        ds::table_header(ui, if entry.pinned { "Pinned" } else { "Recent" });
+                        if last_group.is_some() {
+                            ui.add_space(Spacing::GutterMd.points());
+                        }
+                        section_label(ui, if entry.pinned { "Pinned" } else { "All recent" });
                         last_group = Some(entry.pinned);
                     }
                     ui.push_id(&entry.path, |ui| {
-                        let tokens = design_system::theme_for(ui.visuals());
-                        egui::Frame::new()
-                            .fill(tokens.surface_container_lowest)
-                            .stroke(egui::Stroke::new(
-                                design_system::chrome_metrics().separator,
-                                tokens.outline_variant,
-                            ))
-                            .corner_radius(design_system::Radius::Default.corner())
-                            .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                if ds::button(ui, ButtonKind::Quiet, &entry.name, true)
-                                    .on_hover_text(&shown)
-                                    .clicked()
-                                {
-                                    action = Some(RecentAction::Open(entry.path.clone()));
-                                }
-                                ui.small(shown);
-                                if entry.unavailable {
-                                    ds::status(
-                                        ui,
-                                        StatusKind::Warning,
-                                        "Unavailable (retry to open)",
-                                    );
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    let enabled = !self.recent.is_loading();
-                                    let pin_label = if entry.pinned { "Unpin" } else { "Pin" };
-                                    if ds::button(ui, ButtonKind::Quiet, pin_label, enabled)
-                                        .on_hover_text("Keep frequently used projects at the top")
-                                        .clicked()
-                                    {
-                                        action = Some(RecentAction::Edit(
-                                            entry.path.clone(),
-                                            RecentEdit::Pin(!entry.pinned),
-                                        ));
-                                    }
-                                    if ds::button(
-                                        ui,
-                                        ButtonKind::Quiet,
-                                        "Remove from recent",
-                                        enabled,
-                                    )
-                                    .on_hover_text("Remove only the history entry")
-                                    .clicked()
-                                    {
-                                        action = Some(RecentAction::Edit(
-                                            entry.path.clone(),
-                                            RecentEdit::Remove,
-                                        ));
-                                    }
-                                });
-                            });
+                        if let Some(row) =
+                            recent_row(ui, &tokens, entry, &shown, !self.recent.is_loading())
+                        {
+                            action = Some(row);
+                        }
                     });
+                    ui.add_space(Spacing::Gutter2xs.points());
                 }
                 if matches == 0 && !self.recent.entries.is_empty() {
                     ds::empty_state(ui, "No matching projects.");
@@ -1214,7 +1413,8 @@ impl ProjectUi {
         action
     }
 
-    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool, welcome: bool) {
+    /// Project selection embedded in the setup panel (open, create, recent, reload, close).
+    fn selection_controls(&mut self, ui: &mut egui::Ui, can_change_project: bool) {
         let mut open = false;
         let mut create = false;
         let mut reload = false;
@@ -1222,18 +1422,11 @@ impl ProjectUi {
         let mut recent = None;
         let can_change_project = can_change_project && !self.recent.is_editing();
         ui.add_enabled_ui(can_change_project, |ui| {
-            if welcome && ui.available_width() >= 760.0 {
-                ui.columns(2, |columns| {
-                    (open, create) = self.project_form(&mut columns[0]);
-                    recent = self.recent_controls(&mut columns[1]);
-                });
-            } else {
-                (open, create) = self.project_form(ui);
-                if !self.creating {
-                    ui.add_space(Spacing::GutterXl.points());
-                    ui.separator();
-                    recent = self.recent_controls(ui);
-                }
+            (open, create) = self.project_form(ui);
+            if !self.creating {
+                ui.add_space(Spacing::GutterXl.points());
+                ui.separator();
+                recent = self.recent_controls(ui);
             }
             if self.open.is_some() {
                 ui.horizontal(|ui| {
@@ -1249,12 +1442,31 @@ impl ProjectUi {
         if !can_change_project || !ui.is_enabled() {
             return;
         }
-        if let Some(RecentAction::Edit(path, edit)) = recent {
-            self.recent.edit(path, edit);
+        // History edits keep precedence over close/reload, as before.
+        if matches!(recent, Some(RecentAction::Edit(..))) {
+            self.apply_selection(true, false, false, recent);
         } else if close {
             self.request_close();
         } else if reload {
             self.request_reload();
+        } else {
+            self.apply_selection(true, open, create, recent);
+        }
+    }
+
+    /// Applies one launcher/setup selection request; history edits take precedence.
+    fn apply_selection(
+        &mut self,
+        enabled: bool,
+        open: bool,
+        create: bool,
+        recent: Option<RecentAction>,
+    ) {
+        if !enabled {
+            return;
+        }
+        if let Some(RecentAction::Edit(path, edit)) = recent {
+            self.recent.edit(path, edit);
         } else if create {
             let directory = self.new_directory.value().to_owned();
             let name = self.new_name.clone();
@@ -1288,7 +1500,7 @@ impl ProjectUi {
             ui.label("Save or discard the project changes before opening, reloading or closing a project.");
         }
         design_system::native_scope(ui, |ui| {
-            self.selection_controls(ui, can_change_project, false);
+            self.selection_controls(ui, can_change_project);
         });
         if self.close_pending {
             return;
@@ -1325,22 +1537,148 @@ impl ProjectUi {
             ui.label("Stop measurement and recording, and close replay before editing.");
         }
         design_system::native_scope(ui, |ui| {
+            let diagnostic = self.channel_diagnostic();
+            let editable = !locked
+                && !self.navigation_busy()
+                && diagnostic.is_none()
+                && !self.workspace_busy()
+                && !self.channels.is_busy();
+            let saved = self
+                .open
+                .as_ref()
+                .map(|project| project.definition.channels.clone())
+                .unwrap_or_default();
+            let mut before = self.channel_draft.clone();
+            self.measurement_toolbar(ui, editable, &saved, &mut before);
             let selected = self.channel_overview(ui);
+            if let Some(diagnostic) = diagnostic {
+                ui.colored_label(ui.visuals().error_fg_color, diagnostic);
+                ui.label("Repair the channel section in canexus.toml and reload before editing.");
+            } else {
+                ui.add_enabled_ui(editable, |ui| {
+                    self.measurement_channels(ui, selected.as_deref(), &saved);
+                });
+                self.channel_history.record(before, &self.channel_draft);
+            }
             ui.add_enabled_ui(!locked && !self.navigation_busy(), |ui| {
-                self.measurement_channels(ui, selected.as_deref());
                 let mapping_enabled = !self.channel_draft_dirty() && !self.workspace_busy();
                 if let Some(project) = &self.open {
-                    egui::CollapsingHeader::new("Channel mappings")
-                        .id_salt("project-channel-map")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            ui.add_enabled_ui(mapping_enabled, |ui| {
-                                self.channels.ui(ui, project, devices);
-                            });
-                        });
+                    ui.add_space(Spacing::GutterSm.points());
+                    ui.add_enabled_ui(mapping_enabled, |ui| {
+                        self.channels.ui(ui, project, devices);
+                    });
                 }
             });
         });
+    }
+
+    /// First diagnostic that blocks editing the portable channel section.
+    fn channel_diagnostic(&self) -> Option<String> {
+        self.open.as_ref().and_then(|project| {
+            project
+                .diagnostics
+                .iter()
+                .find(|diagnostic| {
+                    diagnostic.key_path == "channels"
+                        || diagnostic.key_path.starts_with("channels.")
+                })
+                .map(ToString::to_string)
+        })
+    }
+
+    /// One widget toolbar: title and scope cue on the left, channel actions
+    /// (add, undo, redo, discard) next to it. `before` is refreshed after an
+    /// undo or redo so those are not recorded as new edits.
+    fn measurement_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        editable: bool,
+        saved: &ChannelDefinitions,
+        before: &mut ChannelDefinitions,
+    ) {
+        let dirty = self.channel_draft != *saved;
+        let has_channels = !self.channel_draft.is_empty();
+        ds::chrome(ui, ChromeKind::WidgetToolbar, |ui| {
+            ui.label(
+                egui::RichText::new("Measurement configuration")
+                    .font(TypographyRole::TitleSm.font())
+                    .strong(),
+            );
+            if dirty {
+                ds::status(ui, StatusKind::Warning, "Edited configuration · not saved");
+            } else {
+                ds::status(ui, StatusKind::Neutral, "Saved configuration").on_hover_text(
+                    "Saved configuration · not an active runtime snapshot. \
+                     No transmit permission is saved.",
+                );
+            }
+            ui.add_enabled_ui(editable, |ui| {
+                if has_channels {
+                    self.add_channel_row(ui);
+                }
+                let undo = ds::button(
+                    ui,
+                    ButtonKind::Quiet,
+                    "Undo",
+                    !self.channel_history.undo.is_empty(),
+                );
+                undo.clone().accessible_name("Undo channel edit");
+                if undo.on_hover_text("Undo channel edit").clicked() {
+                    self.channel_history.undo(&mut self.channel_draft);
+                    *before = self.channel_draft.clone();
+                }
+                let redo = ds::button(
+                    ui,
+                    ButtonKind::Quiet,
+                    "Redo",
+                    !self.channel_history.redo.is_empty(),
+                );
+                redo.clone().accessible_name("Redo channel edit");
+                if redo.on_hover_text("Redo channel edit").clicked() {
+                    self.channel_history.redo(&mut self.channel_draft);
+                    *before = self.channel_draft.clone();
+                }
+                let discard = ds::button(ui, ButtonKind::Secondary, "Discard", dirty);
+                discard.clone().accessible_name("Discard channel changes");
+                if discard.on_hover_text("Discard channel changes").clicked() {
+                    self.channel_draft = saved.clone();
+                    self.channel_history = ChannelHistory::default();
+                    self.channel_message = None;
+                    *before = self.channel_draft.clone();
+                }
+            });
+        });
+    }
+
+    /// Name field and Add button; creates only a portable draft channel.
+    fn add_channel_row(&mut self, ui: &mut egui::Ui) {
+        let label = ui.label("New logical channel");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.new_channel_name)
+                .char_limit(MAX_CHANNEL_NAME_LEN)
+                .desired_width(140.0),
+        )
+        .labelled_by(label.id);
+        let name = self.new_channel_name.trim();
+        let valid = valid_channel_name(name)
+            && !self.channel_draft.contains_key(name)
+            && self.channel_draft.len() < MAX_CHANNELS;
+        if ds::button(ui, ButtonKind::Primary, "Add channel", valid)
+            .on_disabled_hover_text(
+                "Use a unique name (ASCII letters, digits, _ or -; maximum 32 channels)",
+            )
+            .clicked()
+        {
+            self.channel_draft.insert(
+                name.to_owned(),
+                ChannelDefinition {
+                    kind: ChannelKind::Can,
+                    bitrate: 500_000,
+                    data_bitrate: None,
+                },
+            );
+            self.new_channel_name.clear();
+        }
     }
 
     /// Projects actual draft channels and saved local assignments; no capture
@@ -1358,69 +1696,70 @@ impl ProjectUi {
         {
             selected = None;
         }
-        ui.heading("Measurement configuration");
-        if self.channel_draft_dirty() {
-            ds::status(ui, StatusKind::Warning, "Edited configuration · not saved");
-        } else {
-            ds::status(
-                ui,
-                StatusKind::Neutral,
-                "Saved configuration · not an active runtime snapshot",
-            );
+        ui.add_space(Spacing::GutterSm.points());
+        section_label(ui, "Logical channels");
+        if self.channel_draft.is_empty() {
+            // The empty state (drawn by the caller) hosts the add flow.
+            ui.data_mut(|data| data.remove::<String>(id));
+            return None;
         }
-        ui.label("Logical channels and saved local assignments");
         if ui
             .selectable_label(selected.is_none(), "All channels")
             .clicked()
         {
             selected = None;
         }
-        egui::Grid::new(id.with("assignments"))
-            .striped(true)
-            .show(ui, |ui| {
-                ui.strong("Logical channel");
-                ui.strong("Type");
-                ui.strong("Local assignment");
-                ui.end_row();
-                for (name, channel) in &self.channel_draft {
-                    if ui
-                        .selectable_label(selected.as_ref() == Some(name), name)
-                        .clicked()
-                    {
-                        selected = Some(name.clone());
-                    }
-                    ui.label(channel.kind.key());
-                    let row = self.channels.rows().iter().find(|row| row.name == *name);
-                    let saved_kind = self
-                        .open
-                        .as_ref()
-                        .and_then(|project| project.definition.channels.get(name))
-                        .map(|definition| definition.kind);
-                    let status = if self.channels.is_busy() {
-                        "Resolving assignments"
-                    } else if self.channels.error().is_some() {
-                        "Assignment store unavailable"
-                    } else if saved_kind != Some(channel.kind) {
-                        "Save draft before resolving"
-                    } else {
-                        match row.map(|row| row.label) {
-                            Some(StateLabel::Mapped) => "Assigned (not device readiness)",
-                            Some(StateLabel::Ambiguous) => "Ambiguous assignment",
-                            Some(StateLabel::Stale) => "Stale assignment",
-                            Some(StateLabel::Unmapped) => "Unassigned",
-                            None => "Assignment unavailable",
-                        }
-                    };
-                    let response = ui.label(status);
-                    if let Some(row) = row {
-                        let _ = response.on_hover_text(&row.detail);
-                    }
-                    ui.end_row();
+        ds::table(ui, id.with("assignments"), true, |ui| {
+            ds::table_header(ui, "Logical channel");
+            ds::table_header(ui, "Type");
+            ds::table_header(ui, "Local assignment");
+            ui.end_row();
+            for (name, channel) in &self.channel_draft {
+                if ui
+                    .selectable_label(selected.as_ref() == Some(name), name)
+                    .clicked()
+                {
+                    selected = Some(name.clone());
                 }
-            });
-        if self.channel_draft.is_empty() {
-            ui.label("Add a logical channel below to configure an assignment.");
-        }
+                ui.label(
+                    egui::RichText::new(channel.kind.key()).font(TypographyRole::MonoSm.font()),
+                );
+                let row = self.channels.rows().iter().find(|row| row.name == *name);
+                let saved_kind = self
+                    .open
+                    .as_ref()
+                    .and_then(|project| project.definition.channels.get(name))
+                    .map(|definition| definition.kind);
+                let status = if self.channels.is_busy() {
+                    "Resolving assignments"
+                } else if self.channels.error().is_some() {
+                    "Assignment store unavailable"
+                } else if saved_kind != Some(channel.kind) {
+                    "Save draft before resolving"
+                } else {
+                    match row.map(|row| row.label) {
+                        Some(StateLabel::Mapped) => "Assigned (not device readiness)",
+                        Some(StateLabel::Ambiguous) => "Ambiguous assignment",
+                        Some(StateLabel::Stale) => "Stale assignment",
+                        Some(StateLabel::Unmapped) => "Unassigned",
+                        None => "Assignment unavailable",
+                    }
+                };
+                let kind = match status {
+                    "Assigned (not device readiness)" => StatusKind::Neutral,
+                    "Ambiguous assignment" => StatusKind::Error,
+                    "Stale assignment" | "Unassigned" | "Assignment unavailable" => {
+                        StatusKind::Warning
+                    }
+                    _ => StatusKind::Neutral,
+                };
+                let response = ds::status(ui, kind, status);
+                if let Some(row) = row {
+                    let _ = response.on_hover_text(&row.detail);
+                }
+                ui.end_row();
+            }
+        });
         if let Some(name) = &selected {
             ui.data_mut(|data| data.insert_temp(id, name.clone()));
         } else {
@@ -1429,165 +1768,120 @@ impl ProjectUi {
         selected
     }
 
+    /// Single empty-state message with the add flow.
+    fn channel_empty_state(&mut self, ui: &mut egui::Ui, enabled: bool) {
+        ds::empty_state(
+            ui,
+            "No logical channels yet. Add one to configure its type, bitrate and local assignment.",
+        );
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal_wrapped(|ui| self.add_channel_row(ui));
+        });
+    }
+
     /// Edits the portable draft only. Physical mappings remain in their own
     /// local store and are resolved again after a successful explicit save.
-    fn measurement_channels(&mut self, ui: &mut egui::Ui, selected: Option<&str>) {
-        let Some(project) = &self.open else {
-            return;
-        };
-        if let Some(diagnostic) = project.diagnostics.iter().find(|diagnostic| {
-            diagnostic.key_path == "channels" || diagnostic.key_path.starts_with("channels.")
-        }) {
-            ui.colored_label(ui.visuals().error_fg_color, diagnostic.to_string());
-            ui.label("Repair the channel section in canexus.toml and reload before editing.");
-            return;
+    /// The caller records history around the toolbar and this editor.
+    fn measurement_channels(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected: Option<&str>,
+        saved: &ChannelDefinitions,
+    ) {
+        if self.channel_draft.is_empty() {
+            self.channel_empty_state(ui, true);
         }
-        let saved = project.definition.channels.clone();
-        let enabled = !self.workspace_busy() && !self.channels.is_busy();
-        ui.label("Portable logical CAN channels. Assign physical devices below. No transmit permission is saved.");
-        ui.add_enabled_ui(enabled, |ui| {
-            let before = self.channel_draft.clone();
-            if let Some(name) = selected {
-                ui.strong(format!("Properties: {name}"));
+        let mut remove = None;
+        if let Some(name) = selected {
+            section_label(ui, &format!("Properties: {name}"));
+        }
+        let theme = design_system::theme_for(ui.visuals());
+        for (name, channel) in &mut self.channel_draft {
+            if selected.is_some_and(|selected| selected != name.as_str()) {
+                continue;
             }
-            let mut remove = None;
-            for (name, channel) in &mut self.channel_draft {
-                if selected.is_some_and(|selected| selected != name.as_str()) {
-                    continue;
-                }
-                ui.push_id(name, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(name.as_str());
-                        let previous = channel.kind;
-                        egui::ComboBox::from_id_salt("channel-kind")
-                            .selected_text(channel.kind.key())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut channel.kind, ChannelKind::Can, "CAN");
-                                ui.selectable_value(
-                                    &mut channel.kind,
-                                    ChannelKind::CanFd,
-                                    "CAN FD",
-                                );
-                            });
-                        if channel.kind != previous {
-                            channel.data_bitrate =
-                                (channel.kind == ChannelKind::CanFd).then_some(2_000_000);
-                        }
-                        let nominal = ui.label("Nominal bit/s");
-                        ui.add(
-                            egui::DragValue::new(&mut channel.bitrate)
-                                .range(NOMINAL_BITRATE_RANGE)
-                                .speed(10_000),
-                        )
-                        .labelled_by(nominal.id);
-                        if channel.kind == ChannelKind::CanFd {
-                            if let Some(rate) = &mut channel.data_bitrate {
-                                let data = ui.label("Data bit/s");
-                                ui.add(
-                                    egui::DragValue::new(rate)
-                                        .range(DATA_BITRATE_RANGE)
-                                        .speed(10_000),
-                                )
-                                .labelled_by(data.id);
-                            } else if ui.button("Set data bitrate").clicked() {
-                                channel.data_bitrate = Some(2_000_000);
-                            } else {
-                                ui.label("Data bitrate not configured");
+            ui.push_id(name, |ui| {
+                egui::Frame::new()
+                    .fill(theme.surface_container)
+                    .stroke(egui::Stroke::new(
+                        design_system::chrome_metrics().separator,
+                        theme.outline_variant,
+                    ))
+                    .corner_radius(design_system::Radius::Default.corner())
+                    .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(name.as_str());
+                            let previous = channel.kind;
+                            egui::ComboBox::from_id_salt("channel-kind")
+                                .selected_text(channel.kind.key())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut channel.kind, ChannelKind::Can, "CAN");
+                                    ui.selectable_value(
+                                        &mut channel.kind,
+                                        ChannelKind::CanFd,
+                                        "CAN FD",
+                                    );
+                                });
+                            if channel.kind != previous {
+                                channel.data_bitrate =
+                                    (channel.kind == ChannelKind::CanFd).then_some(2_000_000);
                             }
-                            if channel
-                                .data_bitrate
-                                .is_some_and(|rate| rate < channel.bitrate)
-                            {
-                                ui.colored_label(
-                                    ui.visuals().error_fg_color,
-                                    "Data bitrate below nominal",
-                                );
+                            let nominal = ui.label("Nominal bit/s");
+                            ui.add(
+                                egui::DragValue::new(&mut channel.bitrate)
+                                    .range(NOMINAL_BITRATE_RANGE)
+                                    .speed(10_000),
+                            )
+                            .labelled_by(nominal.id);
+                            if channel.kind == ChannelKind::CanFd {
+                                if let Some(rate) = &mut channel.data_bitrate {
+                                    let data = ui.label("Data bit/s");
+                                    ui.add(
+                                        egui::DragValue::new(rate)
+                                            .range(DATA_BITRATE_RANGE)
+                                            .speed(10_000),
+                                    )
+                                    .labelled_by(data.id);
+                                } else if ui.button("Set data bitrate").clicked() {
+                                    channel.data_bitrate = Some(2_000_000);
+                                } else {
+                                    ui.label("Data bitrate not configured");
+                                }
+                                if channel
+                                    .data_bitrate
+                                    .is_some_and(|rate| rate < channel.bitrate)
+                                {
+                                    ui.colored_label(
+                                        ui.visuals().error_fg_color,
+                                        "Data bitrate below nominal",
+                                    );
+                                }
                             }
-                        }
-                        if ui.button("Remove channel").clicked() {
-                            remove = Some(name.clone());
-                        }
+                            if ds::button(ui, ButtonKind::Quiet, "Remove channel", true).clicked() {
+                                remove = Some(name.clone());
+                            }
+                        });
                     });
-                });
-            }
-            if let Some(name) = remove {
-                self.channel_draft.remove(&name);
-            }
-            ui.horizontal_wrapped(|ui| {
-                let label = ui.label("New logical channel");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_channel_name)
-                        .char_limit(MAX_CHANNEL_NAME_LEN)
-                        .desired_width(140.0),
-                )
-                .labelled_by(label.id);
-                let name = self.new_channel_name.trim();
-                let valid = valid_channel_name(name)
-                    && !self.channel_draft.contains_key(name)
-                    && self.channel_draft.len() < MAX_CHANNELS;
-                if ui
-                    .add_enabled(valid, egui::Button::new("Add channel"))
-                    .on_disabled_hover_text(
-                        "Use a unique name (ASCII letters, digits, _ or -; maximum 32 channels)",
-                    )
-                    .clicked()
-                {
-                    self.channel_draft.insert(
-                        name.to_owned(),
-                        ChannelDefinition {
-                            kind: ChannelKind::Can,
-                            bitrate: 500_000,
-                            data_bitrate: None,
-                        },
-                    );
-                    self.new_channel_name.clear();
-                }
             });
-            self.channel_history.record(before, &self.channel_draft);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.channel_history.undo.is_empty(),
-                        egui::Button::new("Undo channel edit"),
-                    )
-                    .clicked()
-                {
-                    self.channel_history.undo(&mut self.channel_draft);
-                }
-                if ui
-                    .add_enabled(
-                        !self.channel_history.redo.is_empty(),
-                        egui::Button::new("Redo channel edit"),
-                    )
-                    .clicked()
-                {
-                    self.channel_history.redo(&mut self.channel_draft);
-                }
-            });
-            let dirty = self.channel_draft != saved;
-            let validation = validate_channel_definitions(&self.channel_draft);
-            if dirty {
-                ui.label("Unsaved measurement channels; save or discard before physical capture.");
-            }
-            if let Err(error) = &validation {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            ui.horizontal_wrapped(|ui| {
-                if dirty {
-                    ds::status(
-                        ui,
-                        StatusKind::Info,
-                        "Use Save Project (Ctrl+S) to save all project changes.",
-                    );
-                }
-                if ds::button(ui, ButtonKind::Secondary, "Discard channel changes", dirty).clicked()
-                {
-                    self.channel_draft = saved;
-                    self.channel_history = ChannelHistory::default();
-                    self.channel_message = None;
-                }
-            });
-        });
+        }
+        if let Some(name) = remove {
+            self.channel_draft.remove(&name);
+        }
+        let dirty = self.channel_draft != *saved;
+        let validation = validate_channel_definitions(&self.channel_draft);
+        if dirty {
+            ui.label("Unsaved measurement channels; save or discard before physical capture.");
+            ds::status(
+                ui,
+                StatusKind::Info,
+                "Use Save Project (Ctrl+S) to save all project changes.",
+            );
+        }
+        if let Err(error) = &validation {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
         if let Some(message) = &self.channel_message {
             ds::status(ui, StatusKind::Info, message);
         }
@@ -1600,19 +1894,19 @@ impl ProjectUi {
             ui.spinner();
             ui.label(format!("Opening {}", job.label));
         } else if let Some(project) = &self.open {
-            ui.label(format!(
-                "Project: {} | {} diagnostics | {project_dbcs} DBC loaded",
-                project.definition.name,
-                project.diagnostics.len(),
-            ))
-            .on_hover_text(
-                project
-                    .instance
-                    .context()
-                    .project_dir()
-                    .display()
-                    .to_string(),
-            );
+            // Compact status: zero counts are omitted; the hover shows all details.
+            let diagnostics = project.diagnostics.len();
+            let mut text = format!("Project: {}", project.definition.name);
+            if diagnostics > 0 {
+                text.push_str(&format!(" · {diagnostics} diagnostics"));
+            }
+            if project_dbcs > 0 {
+                text.push_str(&format!(" · {project_dbcs} DBC"));
+            }
+            ui.label(text).on_hover_text(format!(
+                "{}\n{diagnostics} diagnostics, {project_dbcs} DBC loaded",
+                project.instance.context().project_dir().display()
+            ));
         }
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, format!("Project: {error}"));
@@ -1797,6 +2091,125 @@ fn details(
         });
 }
 
+/// One history entry: open by name, pin and remove only the history entry.
+fn recent_row(
+    ui: &mut egui::Ui,
+    tokens: &design_system::ThemeTokens,
+    entry: &project_start::RecentProject,
+    shown: &str,
+    editable: bool,
+) -> Option<RecentAction> {
+    let mut action = None;
+    let (fill, stroke) = if entry.unavailable {
+        (tokens.error_container.gamma_multiply(0.35), tokens.error)
+    } else {
+        (tokens.surface_container_low, tokens.outline_variant)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(
+            design_system::chrome_metrics().separator,
+            stroke,
+        ))
+        .corner_radius(design_system::Radius::Default.corner())
+        .inner_margin(egui::Margin::symmetric(
+            Spacing::GutterMd.points() as i8,
+            Spacing::GutterSm.points() as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 32.0), egui::Sense::hover());
+                let icon = if entry.unavailable {
+                    ToolbarIcon::Warning
+                } else {
+                    ToolbarIcon::OpenProject
+                };
+                let color = if entry.unavailable {
+                    tokens.error
+                } else {
+                    tokens.on_surface_variant
+                };
+                paint_icon(
+                    ui.painter(),
+                    icon,
+                    rect.center(),
+                    1.0,
+                    egui::Stroke::new(1.5, color),
+                );
+                ui.add_space(Spacing::GutterXs.points());
+                // Trailing actions first so the text column keeps the remaining width.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toolbar_icon(
+                        ui,
+                        ToolbarIcon::Close,
+                        "Remove from recent",
+                        "Remove only the history entry; project files are unchanged",
+                        None,
+                        editable,
+                    )
+                    .clicked()
+                    {
+                        action = Some(RecentAction::Edit(entry.path.clone(), RecentEdit::Remove));
+                    }
+                    let (pin_name, pin_tip) = if entry.pinned {
+                        ("Unpin", "Unpin from the top of the list")
+                    } else {
+                        ("Pin", "Keep frequently used projects at the top")
+                    };
+                    if toolbar_icon(
+                        ui,
+                        ToolbarIcon::Pin,
+                        pin_name,
+                        pin_tip,
+                        // A plain button: the name states the action and the
+                        // section heading states the pinned state.
+                        None,
+                        editable,
+                    )
+                    .clicked()
+                    {
+                        action = Some(RecentAction::Edit(
+                            entry.path.clone(),
+                            RecentEdit::Pin(!entry.pinned),
+                        ));
+                    }
+                    if entry.unavailable {
+                        ds::status(ui, StatusKind::Error, "Unavailable (retry to open)");
+                    }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        let name =
+                            egui::RichText::new(&entry.name)
+                                .strong()
+                                .color(if entry.unavailable {
+                                    tokens.error
+                                } else {
+                                    tokens.on_surface
+                                });
+                        if ui
+                            .add(egui::Button::new(name).frame(false).truncate())
+                            .on_hover_text(format!("Open {shown}"))
+                            .clicked()
+                        {
+                            action = Some(RecentAction::Open(entry.path.clone()));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(shown)
+                                    .font(TypographyRole::MonoSm.font())
+                                    .color(tokens.on_surface_variant),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(shown);
+                    });
+                });
+            });
+        });
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1866,7 +2279,8 @@ mod tests {
                         )),
                         ..Default::default()
                     };
-                    let mut output = context.run_ui(input, |ui| project.welcome(ui));
+                    let mut output =
+                        context.run_ui(input, |ui| assert!(project.welcome(ui).is_none()));
                     output.textures_delta.clear();
                     assert!(project.open_project().is_none());
                     assert!(project.job.is_none());
@@ -2053,6 +2467,50 @@ mod tests {
             assert!(project.hardware_setup().is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn measurement_configuration_renders_empty_and_populated_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let mut project = ProjectUi::with_store_path(Some(local.path().join("map.toml")));
+        let mut signals = SignalWorkspace::new();
+        open(&mut project, &mut signals, &file);
+        let context = egui::Context::default();
+        let render = |project: &mut ProjectUi| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, |ui| {
+                project.measurement_configuration(ui, &[], false);
+            });
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+        };
+        assert!(project.channel_draft.is_empty());
+        render(&mut project);
+        assert!(project.channel_draft.is_empty());
+        assert!(!project.channel_draft_dirty());
+        for name in ["Drive", "Body"] {
+            project.channel_draft.insert(
+                name.into(),
+                ChannelDefinition {
+                    kind: ChannelKind::CanFd,
+                    bitrate: 500_000,
+                    data_bitrate: Some(2_000_000),
+                },
+            );
+        }
+        let draft = project.channel_draft.clone();
+        render(&mut project);
+        render(&mut project);
+        assert_eq!(project.channel_draft, draft);
+        assert!(project.channel_draft_dirty());
     }
 
     #[test]

@@ -329,6 +329,14 @@ fn execute(options: Options) -> Result<u8, String> {
         .lock()
         .write_all(&logs)
         .map_err(|error| error.to_string())?;
+    let dropped = scripts
+        .engine()
+        .message_status(WORKER)
+        .map_err(debug)?
+        .dropped;
+    if dropped != 0 {
+        eprintln!("canexus-cli: {dropped} script messages dropped (queue full)");
+    }
     if discarded != 0 || !output.finished || output.read_failed {
         eprintln!("\ncanexus-cli: incomplete worker output: {discarded} bytes discarded; finished={}; read_failed={}", output.finished, output.read_failed);
     }
@@ -372,6 +380,13 @@ fn drain_logs(
         let retain = chunk.len().min(MAX_LOG_BYTES.saturating_sub(logs.len()));
         logs.extend_from_slice(&chunk[..retain]);
         *discarded = discarded.saturating_add((chunk.len() - retain) as u64);
+    }
+    // `canexus.write` messages share the log; stdout is reserved for the report.
+    for message in engine.read_messages(WORKER, 64).map_err(debug)? {
+        let line = format!("[{}] {}\n", message.level.label(), message.text);
+        let retain = line.len().min(MAX_LOG_BYTES.saturating_sub(logs.len()));
+        logs.extend_from_slice(&line.as_bytes()[..retain]);
+        *discarded = discarded.saturating_add((line.len() - retain) as u64);
     }
     Ok(())
 }

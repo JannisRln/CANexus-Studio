@@ -16,6 +16,7 @@ use crate::dbc::{
 };
 use crate::event::{ChannelId, EventDirection, Observed};
 use crate::script_engine::{
+    messages::{MessageQueue, ScriptMessage, ScriptMessageLevel, ScriptMessageStatus},
     preparation::{
         source_digest, PreparationPhase, PreparationRevision, PreparationStatus, RuntimeIdentity,
     },
@@ -297,6 +298,7 @@ pub(super) struct Binding {
     requires_channel: bool,
     tests: Option<Arc<Mutex<TestRun>>>,
     prepared: Option<PreparedControl>,
+    messages: Mutex<MessageQueue>,
 }
 
 impl Binding {
@@ -402,6 +404,7 @@ impl Binding {
             requires_channel,
             tests,
             prepared,
+            messages: Mutex::new(MessageQueue::default()),
         })
     }
 
@@ -845,6 +848,16 @@ impl Binding {
                     .map_err(|_| "invalid_params")?;
                 Ok(json!({"ipc_version": IPC_VERSION}))
             }
+            "write" => {
+                let params: WriteParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                let level = ScriptMessageLevel::parse(&params.level).ok_or("invalid_params")?;
+                self.messages
+                    .lock()
+                    .map_err(|_| "unavailable")?
+                    .push(level, &params.text);
+                Ok(json!({}))
+            }
             "project_info" => {
                 serde_json::from_value::<EmptyParams>(request.params.clone())
                     .map_err(|_| "invalid_params")?;
@@ -1265,6 +1278,14 @@ struct Request {
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
 
+/// Untrusted `write` parameters; the host re-validates level and bounds text.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteParams {
+    text: String,
+    level: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubscriptionStatsParams {
@@ -1490,6 +1511,22 @@ impl Bridge {
             data,
             thread,
         })
+    }
+
+    pub(super) fn read_messages(&self, max: usize) -> Vec<ScriptMessage> {
+        self.binding
+            .messages
+            .lock()
+            .map(|mut queue| queue.drain(max))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn message_status(&self) -> ScriptMessageStatus {
+        self.binding
+            .messages
+            .lock()
+            .map(|queue| queue.status())
+            .unwrap_or_default()
     }
 
     pub(super) fn close(&self) {

@@ -1475,7 +1475,12 @@ impl HardwareUi {
             Ok(request) => request,
             Err(error) => {
                 self.clear_project_modes();
-                ui.label(error);
+                if matches!(self.discovery, Discovery::Failed(_)) {
+                    // The discovery row above already shows this failure.
+                    ui.weak("Available after a successful Discover.");
+                } else {
+                    ui.label(error);
+                }
                 return;
             }
         };
@@ -1657,7 +1662,9 @@ fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetu
                 },
             );
             if setup.bitrate.fd {
-                ui.add(
+                canexus_studio::design_system::components::slider(
+                    ui,
+                    true,
                     egui::Slider::new(&mut setup.bitrate.nominal_sample, 60.0..=90.0)
                         .suffix(" %")
                         .text("sample"),
@@ -1669,7 +1676,9 @@ fn channel_setup_ui(ui: &mut egui::Ui, row: &ChannelRow, setup: &mut ChannelSetu
                     &mut setup.bitrate.data,
                     &FD_DATA_BITRATES,
                 );
-                ui.add(
+                canexus_studio::design_system::components::slider(
+                    ui,
+                    true,
                     egui::Slider::new(&mut setup.bitrate.data_sample, 60.0..=90.0)
                         .suffix(" %")
                         .text("sample"),

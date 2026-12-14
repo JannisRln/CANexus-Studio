@@ -11,7 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use canexus_core::{
@@ -32,6 +32,7 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcSlot, MAX_DBC_FILES},
+    file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
         format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay,
     },
@@ -516,6 +517,9 @@ pub struct SignalWorkspace {
     /// Per-file failures of the current project's DBC imports.
     project_notes: Vec<String>,
     path_text: String,
+    /// In-app file picker for the DBC path field and its start folder.
+    file_picker: FilePicker,
+    dbc_start_dir: Option<PathBuf>,
     load_scope: ChannelScope,
     message: Option<String>,
     search: String,
@@ -557,6 +561,8 @@ impl SignalWorkspace {
             job_generation: None,
             project_notes: Vec::new(),
             path_text: String::new(),
+            file_picker: FilePicker::default(),
+            dbc_start_dir: None,
             load_scope: ChannelScope::All,
             message: None,
             search: String::new(),
@@ -622,6 +628,10 @@ impl SignalWorkspace {
     /// failing file is reported in [`Self::project_notes`] and does not stop
     /// the others (REQ-PATH-012).
     pub fn apply_project_dbcs(&mut self, inputs: Vec<RevisionedInput>) {
+        self.dbc_start_dir = inputs
+            .first()
+            .and_then(|input| input.path().parent())
+            .map(Path::to_path_buf);
         let old = std::mem::take(&mut self.project_ids);
         // Project widgets already own their portable bindings, including unresolved ones.
         // Standalone selections must not be polluted with project subscriptions.
@@ -1058,14 +1068,18 @@ impl SignalWorkspace {
                 .map_or("No measurement widget on this page", |(_, title, _)| {
                     title.as_str()
                 });
-            egui::ComboBox::from_id_salt("graphics-target")
-                .selected_text(title)
-                .show_ui(ui, |ui| {
+            ui.horizontal(|ui| {
+                ds::combo(ui, "graphics-target", "Plot in", title, |ui| {
                     for (panel, title, _) in &graphics.active {
                         ui.selectable_value(&mut graphics.target, Some(*panel), title);
                     }
-                });
-            ui.weak(format!("Signal checkboxes edit the selected measurement widget. Shared decoder budget: {MAX_SELECTED} distinct signals."));
+                })
+                .response
+                .on_hover_text(format!(
+                    "Signal checkboxes edit the selected measurement widget. \
+                     Shared decoder budget: {MAX_SELECTED} distinct signals."
+                ));
+            });
         } else {
             self.show_pending_bindings(ui);
         }
@@ -1085,8 +1099,9 @@ impl SignalWorkspace {
             ui.monospace(format!("{selected}/{MAX_SELECTED} signals bound"));
         });
         if let Some(hub) = &self.hub {
+            // Decoder counters stay one compact line; details are in the hover.
             let c = hub.counters();
-            ui.weak(format!(
+            let details = format!(
                 "Decoded {}   ring evicted {}   queue dropped {}   decode errors {}   out of order {}   clock mismatch {}",
                 c.decoded_samples,
                 c.evicted_samples,
@@ -1094,7 +1109,16 @@ impl SignalWorkspace {
                 c.decode_errors,
                 c.out_of_order,
                 c.clock_mismatch
-            ));
+            );
+            let issues = decoder_issue_count(&c);
+            ui.horizontal(|ui| {
+                ui.weak(format!("Decoded {}", c.decoded_samples))
+                    .on_hover_text(&details);
+                if issues != 0 {
+                    ds::status(ui, StatusKind::Warning, &format!("{issues} decoder issues"))
+                        .on_hover_text(&details);
+                }
+            });
         }
         if let Some(message) = &self.message {
             ui.label(message);
@@ -1208,6 +1232,14 @@ impl SignalWorkspace {
             if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 load_file = true;
             }
+            if browse_button(ui, "Browse DBC files…") {
+                self.file_picker.open(
+                    "Choose a DBC file",
+                    DBC_FILTER,
+                    &self.path_text,
+                    self.dbc_start_dir.as_deref(),
+                );
+            }
             scope_combo(ui, "load-scope", &mut self.load_scope);
             let can_load = self.load_job.is_none() && !self.path_text.trim().is_empty();
             if ds::button(ui, ButtonKind::Secondary, "Load DBC...", can_load)
@@ -1232,6 +1264,9 @@ impl SignalWorkspace {
                 ui.label(format!("Importing {}", job.label));
             }
         });
+        if let Some(file) = self.file_picker.ui(ui) {
+            self.path_text = crate::project_start::display_path(&file.display().to_string());
+        }
         if load_file && !self.path_text.trim().is_empty() {
             let path = PathBuf::from(self.path_text.trim());
             self.start_load(|id, scope| DbcLoadJob::start_file(id, path, scope));
@@ -1385,15 +1420,12 @@ impl SignalWorkspace {
         ui: &mut egui::Ui,
         panel: Panel,
     ) -> Option<(u64, RawEventId)> {
-        let payload = design_system::native_scope(ui, |ui| {
-            let (zone, payload) = ds::drop_zone::<DragPayload, _>(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ds::status(
-                    ui,
-                    StatusKind::Neutral,
-                    "Drop selected Explorer signals here",
-                );
+        let (request, payload) = design_system::native_scope(ui, |ui| {
+            let (zone, payload) = ds::drop_area::<DragPayload, _>(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.show_graphics_body(ui, panel)
             });
+            let request = zone.inner;
             if let Some(hovered) = zone.response.dnd_hover_payload::<DragPayload>() {
                 let result = match hovered.as_ref() {
                     DragPayload::Explorer {
@@ -1417,7 +1449,7 @@ impl SignalWorkspace {
                     Err(error) => ds::status(ui, StatusKind::Error, error),
                 };
             }
-            payload
+            (request, payload)
         })
         .inner;
         if let Some(payload) = payload {
@@ -1441,6 +1473,11 @@ impl SignalWorkspace {
                 });
             }
         }
+        request
+    }
+
+    /// Draws notices, unresolved bindings and the plot or numeric view.
+    fn show_graphics_body(&mut self, ui: &mut egui::Ui, panel: Panel) -> Option<(u64, RawEventId)> {
         let graphics = self.project_graphics.as_mut()?;
         let numeric = graphics
             .active
@@ -1797,6 +1834,12 @@ fn show_numeric(
     .inner
 }
 
+/// Offers `.dbc` files only.
+const DBC_FILTER: FileFilter = FileFilter {
+    extensions: &["dbc"],
+    allow_folder: false,
+};
+
 fn scope_combo(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
@@ -2107,6 +2150,16 @@ fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
     )
 }
 
+/// Decoder problems worth a visible cue. Ring eviction is normal retention in
+/// long measurements and stays in the hover details only.
+fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
+    counters
+        .queue_dropped_frames
+        .saturating_add(counters.decode_errors)
+        .saturating_add(counters.out_of_order)
+        .saturating_add(counters.clock_mismatch)
+}
+
 #[cfg(test)]
 impl SignalWorkspace {
     /// Imports the demo DBC synchronously.
@@ -2168,6 +2221,20 @@ impl SignalWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_issues_exclude_normal_ring_eviction() {
+        let mut counters = crate::signal_store::Counters {
+            decoded_samples: 10,
+            evicted_samples: 5,
+            ..Default::default()
+        };
+        assert_eq!(decoder_issue_count(&counters), 0);
+        counters.decode_errors = 2;
+        counters.clock_mismatch = 1;
+        counters.queue_dropped_frames = u64::MAX;
+        assert_eq!(decoder_issue_count(&counters), u64::MAX);
+    }
     use crate::dbc_library::{import_text, DEMO_DBC};
 
     fn demo_library() -> DbcLibrary {

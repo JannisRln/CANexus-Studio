@@ -147,6 +147,20 @@ fn statistics_details(ui: &mut egui::Ui) -> bool {
 }
 
 fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
+    ui.strong("Capture");
+    ui.label(format!("Accepted events: {}", capture.accepted));
+    if let Some(pressure) = capture.pressure {
+        ui.label(format!(
+            "Receiver queue peak {}/{} batches",
+            pressure.queue_peak_batches, pressure.queue_capacity_batches
+        ));
+        ui.label(format!(
+            "Shared batch backing peak {:.1} KiB (soft target {:.1} KiB, hard ceiling {:.1} KiB)",
+            pressure.shared_batch_peak_bytes as f64 / 1024.0,
+            pressure.shared_batch_target_bytes as f64 / 1024.0,
+            pressure.shared_batch_limit_bytes as f64 / 1024.0,
+        ));
+    }
     let loss = format!(
         "Capture loss: upstream {} | rejected {}",
         capture.receiver_loss, capture.rejected

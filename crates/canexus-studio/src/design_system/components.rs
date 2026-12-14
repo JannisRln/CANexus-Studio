@@ -75,6 +75,23 @@ pub fn toggle_button(
     ui.add_enabled(enabled, egui::Button::selectable(selected, label))
 }
 
+/// A slider whose rail stays visible on every surface container.
+///
+/// egui paints the rail with the inactive widget fill, which equals the
+/// `surface-container` fill of toolbars and chrome rows, so the rail would
+/// vanish there. The rail uses the control outline and the covered part the
+/// primary color instead.
+pub fn slider(ui: &mut egui::Ui, enabled: bool, slider: egui::Slider<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let t = theme_for(ui.visuals());
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill = control_outline_for(visuals);
+        visuals.selection.bg_fill = t.primary;
+        ui.add_enabled(enabled, slider.trailing_fill(true))
+    })
+    .inner
+}
+
 /// A visible field label linked to its native accessibility node.
 pub fn text_field(
     ui: &mut egui::Ui,
@@ -160,6 +177,35 @@ pub fn menu<R>(
     ui.menu_button(label, contents)
 }
 
+/// A menu that contains editable fields. Clicking inside keeps it open (a
+/// click into a text field must not dismiss the form); actions close it
+/// explicitly with `ui.close()`, and clicking outside or Escape dismisses it.
+/// Submenus inherit this behavior from the root menu configuration.
+pub fn form_menu<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let (response, inner) = egui::containers::menu::MenuButton::new(label)
+        .config(form_menu_config())
+        .ui(ui, contents);
+    egui::InnerResponse::new(inner.map(|inner| inner.inner), response)
+}
+
+/// Context-menu counterpart of [`form_menu`] for menus with editable fields.
+pub fn form_context_menu(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui)) {
+    // The popup tags its menu configuration from this close behavior, so
+    // submenus inherit it as well.
+    egui::Popup::context_menu(response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(contents);
+}
+
+fn form_menu_config() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
 /// Native context menu attached to the originating response.
 pub fn context_menu(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui)) {
     response.context_menu(contents);
@@ -196,6 +242,8 @@ pub fn chrome<R>(
     egui::Frame::new()
         .fill(chrome_fill(kind, &t))
         .stroke(egui::Stroke::new(fixed.separator, t.outline_variant))
+        // Horizontal inset only: chrome heights stay at their shared minimum.
+        .inner_margin(egui::Margin::symmetric(Spacing::GutterSm.points() as i8, 0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width().max(0.0));
             ui.set_min_height((height - fixed.separator * 2.0).max(0.0));
@@ -428,10 +476,146 @@ pub fn drop_zone<P: Any + Send + Sync, R>(
     ui.dnd_drop_zone(frame, contents)
 }
 
+/// Native typed drop target that wraps a whole content area. It stays visually
+/// quiet (hairline outline, no fill) until a drag is in flight, when egui
+/// highlights it; the host must revalidate the payload before any mutation.
+pub fn drop_area<P: Any + Send + Sync, R>(
+    ui: &mut egui::Ui,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> (egui::InnerResponse<R>, Option<Arc<P>>) {
+    let t = theme_for(ui.visuals());
+    let frame = egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, t.outline_variant))
+        .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8));
+    ui.dnd_drop_zone(frame, contents)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::design_system::{configure_density, configure_theme, Density};
+
+    #[test]
+    fn slider_rail_contrasts_with_chrome_rows_in_both_themes() {
+        let ctx = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            configure_theme(&ctx);
+            ctx.set_theme(theme);
+            let mut value = 0.5_f32;
+            let mut rail = None;
+            frame_with_click(&ctx, None, |ui| {
+                slider(ui, true, egui::Slider::new(&mut value, 0.0..=1.0));
+                // The override is scoped to the slider.
+                assert_eq!(
+                    ui.visuals().widgets.inactive.bg_fill,
+                    ui.visuals().faint_bg_color
+                );
+                rail = Some(control_outline_for(ui.visuals()));
+                assert_ne!(rail, Some(ui.visuals().faint_bg_color));
+                assert_ne!(rail, Some(ui.visuals().panel_fill));
+            });
+            assert!(rail.is_some(), "{theme:?}");
+        }
+    }
+
+    /// Runs one frame with an optional primary click at `click`.
+    fn frame_with_click(
+        ctx: &egui::Context,
+        click: Option<egui::Pos2>,
+        contents: impl FnMut(&mut egui::Ui),
+    ) {
+        let mut events = Vec::new();
+        if let Some(pos) = click {
+            events.push(egui::Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut contents = contents;
+        let mut output = ctx.run_ui(input, |ui| contents(ui));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn form_menu_stays_open_when_its_text_field_is_clicked() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut button = egui::Rect::NOTHING;
+        let mut field = egui::Rect::NOTHING;
+        let mut open = false;
+        let mut draw = |ui: &mut egui::Ui, button: &mut egui::Rect, field: &mut egui::Rect| {
+            let menu = form_menu(ui, "+", |ui| {
+                *field = ui.text_edit_singleline(&mut text).rect;
+            });
+            *button = menu.response.rect;
+            menu.inner.is_some()
+        };
+        frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut field));
+        assert!(!open);
+        frame_with_click(&ctx, Some(button.center()), |ui| {
+            open = draw(ui, &mut button, &mut field)
+        });
+        for _ in 0..2 {
+            frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut field));
+        }
+        assert!(open, "menu did not open");
+        assert!(field.is_positive());
+        frame_with_click(&ctx, Some(field.center()), |ui| {
+            open = draw(ui, &mut button, &mut field)
+        });
+        frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut field));
+        assert!(open, "clicking the text field closed the form menu");
+        // A click outside still dismisses it.
+        frame_with_click(&ctx, Some(egui::pos2(790.0, 590.0)), |ui| {
+            open = draw(ui, &mut button, &mut field)
+        });
+        frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut field));
+        assert!(!open, "clicking outside did not dismiss the form menu");
+    }
+
+    #[test]
+    fn form_menu_keeps_open_while_an_inline_choice_is_selected() {
+        let ctx = egui::Context::default();
+        let mut choice = 0_u8;
+        let mut button = egui::Rect::NOTHING;
+        let mut option = egui::Rect::NOTHING;
+        let mut open = false;
+        let mut draw = |ui: &mut egui::Ui, button: &mut egui::Rect, option: &mut egui::Rect| {
+            let menu = form_menu(ui, "Manage", |ui| {
+                ui.selectable_value(&mut choice, 0, "zero");
+                *option = ui.selectable_value(&mut choice, 1, "one").rect;
+            });
+            *button = menu.response.rect;
+            menu.inner.is_some()
+        };
+        frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut option));
+        frame_with_click(&ctx, Some(button.center()), |ui| {
+            open = draw(ui, &mut button, &mut option)
+        });
+        for _ in 0..2 {
+            frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut option));
+        }
+        assert!(open);
+        frame_with_click(&ctx, Some(option.center()), |ui| {
+            open = draw(ui, &mut button, &mut option)
+        });
+        frame_with_click(&ctx, None, |ui| open = draw(ui, &mut button, &mut option));
+        assert_eq!(choice, 1);
+        assert!(open, "choosing an inline option closed the form menu");
+    }
 
     #[test]
     fn prominent_buttons_keep_semantic_edges_and_focus_width() {
