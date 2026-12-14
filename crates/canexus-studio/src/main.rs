@@ -648,6 +648,15 @@ struct Panels<'a> {
     service: Option<service_link::ServiceLink>,
 }
 
+/// Shared read-only inputs of a Trace table.
+#[derive(Clone, Copy)]
+struct TableResources<'a> {
+    /// DBC slots in priority order.
+    dbc: &'a [dbc_library::DbcSlot],
+    /// Folder of the open project, the default export location.
+    project_dir: Option<&'a Path>,
+}
+
 struct PresetUi<'a> {
     presets: &'a mut Vec<workspace_layout::ColumnPreset>,
     name: &'a mut String,
@@ -656,6 +665,8 @@ struct PresetUi<'a> {
     /// DBC slots in priority order, for the Name column (looked up per visible row).
     dbc: &'a [dbc_library::DbcSlot],
     explorer_scope: (u64, u64),
+    /// Folder of the open project: the default Trace export location.
+    project_dir: Option<&'a Path>,
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -678,6 +689,10 @@ impl DockContent<Panel> for Panels<'_> {
                 *self.widget_chrome_action = Some(action);
             }
         }
+        let project_dir = self
+            .project
+            .open_project()
+            .map(|project| project.instance.context().project_dir().to_path_buf());
         let mut content = |ui: &mut egui::Ui| match panel {
             Panel::Trace | Panel::ComparisonTrace => {
                 let inspector_source = &mut *self.inspector_source;
@@ -694,6 +709,7 @@ impl DockContent<Panel> for Panels<'_> {
                     other_selected_preset,
                     dbc: self.signals.dbc_library().slots(),
                     explorer_scope: self.signals.selection_scope(),
+                    project_dir: project_dir.as_deref(),
                 };
                 if *panel == Panel::ComparisonTrace {
                     ui.scope_builder(
@@ -778,6 +794,7 @@ impl DockContent<Panel> for Panels<'_> {
                         other_selected_preset: &mut self.primary.selected_preset,
                         dbc: self.signals.dbc_library().slots(),
                         explorer_scope: self.signals.selection_scope(),
+                        project_dir: project_dir.as_deref(),
                     };
                     ui.push_id(*panel, |ui| {
                         Self::trace(
@@ -1457,6 +1474,7 @@ impl Panels<'_> {
         preset_ui: PresetUi<'_>,
     ) {
         let dbc = preset_ui.dbc;
+        let project_dir = preset_ui.project_dir;
         if !trace.filters_open {
             // Collapsed editor: never hide that the view is filtered.
             let controls = trace.controls.get_mut(mode);
@@ -1507,7 +1525,17 @@ impl Panels<'_> {
                 ui.allocate_ui_with_layout(
                     ui.available_size(),
                     egui::Layout::top_down(egui::Align::Min),
-                    |ui| Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc),
+                    |ui| {
+                        Self::trace_table(
+                            ui,
+                            snapshot,
+                            mode,
+                            trace,
+                            inspector_source,
+                            panel,
+                            TableResources { dbc, project_dir },
+                        )
+                    },
                 );
             });
         } else {
@@ -1524,7 +1552,15 @@ impl Panels<'_> {
                 .show(ui, |ui| {
                     Self::trace_settings(ui, snapshot, mode, trace, panel, preset_ui);
                 });
-            Self::trace_table(ui, snapshot, mode, trace, inspector_source, panel, dbc);
+            Self::trace_table(
+                ui,
+                snapshot,
+                mode,
+                trace,
+                inspector_source,
+                panel,
+                TableResources { dbc, project_dir },
+            );
         }
     }
 
@@ -1855,8 +1891,9 @@ impl Panels<'_> {
         trace: &mut Trace,
         inspector_source: &mut Panel,
         panel: &Panel,
-        dbc: &[dbc_library::DbcSlot],
+        resources: TableResources<'_>,
     ) {
+        let TableResources { dbc, project_dir } = resources;
         ui.add_space(2.0);
         // Measured outside the scroll area, whose content may grow without bound.
         let viewport = ui.available_width();
@@ -2038,6 +2075,7 @@ impl Panels<'_> {
                     columns: &row_columns,
                     view: &view,
                     controls: Some(trace.controls.get(mode)),
+                    project_dir,
                 },
             );
             {
