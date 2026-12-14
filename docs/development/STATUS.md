@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
+
+- Codex, `feat/measurement-widget`, base `f9a2e8b`. Built-in catalog registrations opt into the read-only Measurement widgets list with `.in_measurement()`. Trace, Graphics, Numeric Display and Bus Statistics participate across project pages. Native plugins remain excluded. No routing or persistence changes. Linux locked project_pages and measurement_configuration tests passed (26), including multiple instances, default exclusion and empty projects. Rustfmt and diff checks passed. Linux Xvfb native capture smoke passed. Manual list interaction remains unverified.
+- Bitrate presets follow-up on `feat/measurement-widget` (base `cbff4fb`). Six presets per channel kind, including paired CAN FD nominal and data rates. A selection edits the shared draft through the existing history. Manual entry remains available. Presets do not imply device support. All 40 targeted tests passed, including validation and undo/redo for every preset. Linux Xvfb native capture smoke passed. Manual menu and hardware verification remain open.
+- Codex, `feat/measurement-widget`, base `a0d5717`. Direct CAN FD draft creation, inline name checks, bitrate overview and per-widget selection shared between properties and local mapping rows. All channels restores the full plan. Explicit project save and hardware gates are unchanged.
+- Linux Rust 1.100.0, locked desktop binary tests filtered to project_ui::tests, channel_map_ui::tests and measurement_configuration passed (39). Rustfmt and diff checks passed. Linux Xvfb --craft-next-window-smoke passed (Classic CAN, FD, live Trace and Stop). Native widget interaction and hardware qualification remain open.
+
 ## DEV-025 — Launcher V2 layout and form-menu input repair (2026-12-13)
 
 - 2026-12-13 continuation (PR [#415](https://github.com/JannisRln/CANexus-Studio/pull/415), session branch `claude/festive-brahmagupta-yu6xdv`): functional-walkthrough fixes. In-app file picker ("Browse…") for DBC, recording and Python reference paths; a failed Vector discovery shown once in Device setup; compact Signal Explorer decoder counters with a decoder-issue chip; vertical overlay Y-scale cue in Graphics, "Last recording" in the recording setup, visible slider rails (`components::slider`), labelled Signal Explorer plot target, left-aligned Trace Data/Name cells. Merged into main as fc859070 after all 7 PR checks passed on d93c1eb8. Local: workspace Clippy `-D warnings`, `canexus-studio` tests (938 passed), release X11 `--trace-live`, `--trace-filters`, `--trace-preferences`, `--project-start`, `--setup-workflow`, `--floating-panels`; `--trace-columns` fails locally also on an earlier build (pre-existing, not in CI). Details in the [validation note](native-validation/DEV-025-launcher-v2.md). XCP route work is owned by another session (PR #414). No requirement promoted.
@@ -811,3 +818,27 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 ## Runtime batch refresh after #411 (2026-12-13)
 
 - #411 was squash-merged as `0e7ff265`; its integrated tree matches the tested #411 head `d047469d`. #412 prior exact head `211b6a27` passed all six workflows (workspace, native desktop, hardware ABI, Native SDK, Script engine, Python runtime qualification). Reconcile both additive STATUS histories and preserve all 17 runtime non-STATUS blobs byte-for-byte; no code or CI changes. Fresh exact-head combined CI, applicable post-merge main evidence (not yet visible at inspection), and independent security/safety reviews remain required. Original branches/history retained; no DEV/REQ promotion.
+
+### DEV-025 / DEV-029 XCP route feedback
+Codex owns project_pages/xcp.rs on fix/DEV-025-xcp-route-feedback from a0d5717. Uses the existing passive snapshot and offline draft (REQ-XCP-003/007/008). Route hints and ELF search pagination verified by code review and Linux package regression run (cargo test --locked -p canexus-studio, 929 passed, 7 ignored, including 9 XCP tests). Formatting and diff checks passed. Manual desktop acceptance and hardware validation remain open.
+
+### DEV-025 / DEV-029 XCP virtual session
+Codex continues fix/DEV-025-xcp-route-feedback from 0899de7 in project_pages/xcp.rs and its virtual session submodule. Existing in-memory VirtualLink only. No physical transport or write path.
+Offline draft guidance and virtual connect, sample, timeout recovery and disconnect added. Linux cargo test --locked -p canexus-studio passed (931 passed, 7 ignored, including 11 XCP tests). Formatting and diff checks passed. Manual desktop review, real worker binding and hardware qualification remain open.
+
+### DEV-025 / DEV-029 XCP passive signal preview
+Codex continues fix/DEV-025-xcp-route-feedback from 29c3031 in project_pages/xcp.rs and its trend submodule. Use the existing CanEndpoint receive contract and page snapshot. No TX, session inference or DAQ configuration.
+Signal preview now plots up to 256 matching RX packets with explicit byte layout. Linux cargo test --locked -p canexus-studio passed (934 passed, 7 ignored), cargo fmt and diff checks passed. Remaining work includes manual desktop and hardware checks and central transport worker integration.
+
+### DEV-025 XCP physical link check
+Codex on fix/DEV-025-xcp-route-feedback from d7bf585 owns the XCP widget, worker admission, service grant and scheduler integration for an explicit Classic CAN CONNECT/DISCONNECT bench check. Mock hardware verification only.
+Classic CAN test implemented with an ephemeral diagnostic operation, explicit bench consent, fresh hardware drain, correlated echo, response and adapter report for both commands. Independent code review identified freshness, revocation and operation cancellation gaps. Fixes reviewed again. Linux cargo test --locked -p canexus-studio passed (941 passed, 7 ignored), Studio Clippy --no-deps --tests --bins with warnings denied, formatting, diff and project state checks passed. No device I/O performed. Pending full CI, manual desktop and authorized bench qualification. Persistent DAQ sessions remain open.
+
+### DEV-025 / DEV-029 XCP persistent session and predefined acquisition
+Codex continues #414 from 7da81af, owning worker control, XCP views and mock adapter tests. Preserve central scheduler authorization and exclude calibration writes.
+PR #414 now includes an explicit persistent Classic CAN session, optional vendor GET_ID snapshot comparison, predefined DAQ list discovery/start/stop and a bounded live first-PID field plot. Linux cargo test --locked -p canexus-studio passed (953 passed including 33 XCP tests, 7 ignored). Studio Clippy --no-deps --tests --bins with warnings denied, formatting, diff and state checks passed. Independent review findings on overload, timestamps, stop boundaries and snapshot scope were addressed and re-reviewed. No device I/O. Remaining gates include exact-head CI and authorized hardware qualification. No multi-ECU, dynamic allocation or calibration write binding in this increment.
+
+### DEV-025 / DEV-029 dynamic DAQ from inspected ELF
+Codex continues #414 on fix/DEV-025-xcp-route-feedback at d79cf9e with the current main integrated. Scope covers bounded ELF preparation, dynamic DAQ scheduler and lifetime checks, widget controls and mock tests. REQ-XCP-003/007 and REQ-XCP-ELF-006. No physical transmission during development.
+
+Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic CAN. Exact build comparison, explicit readable mapping, separate FREE_DAQ consent, revision revocation and acknowledged layout decoding are required. Independent re-review cleared route, consent and lifetime findings. Linux on d79cf9e plus this change passed locked Studio tests (1007 passed, 8 ignored), Core library tests (222 passed, 22 ignored), 42 Core integration tests across xcp_daq, xcp_session, xcp_identity and xcp_elf_symbols, and targeted Studio/Core Clippy with warnings denied. Platform CI and authorized bench qualification remain separate gates. See xcp-daq-workspace-ui.md for workflow and limits.

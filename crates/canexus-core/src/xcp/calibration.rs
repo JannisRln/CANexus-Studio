@@ -178,6 +178,101 @@ struct Target {
     metadata: Metadata,
 }
 
+/// Sealed selection for transfer from an ELF worker to a transport owner.
+/// The host must bind it to its original endpoint and revoke it on project,
+/// artifact or mapping changes. This object carries no transmit permission.
+pub struct PreparedDaq {
+    endpoint: u64,
+    contract: BuildIdContract,
+    artifact_id: Box<[u8]>,
+    targets: Vec<super::dynamic_daq::Target>,
+    token: std::sync::Arc<()>,
+}
+
+impl std::fmt::Debug for PreparedDaq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedDaq")
+            .field("endpoint", &self.endpoint)
+            .field("signals", &self.targets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedDaq {
+    /// Verify the worker handoff against the capture generation and ordered UI slots.
+    #[must_use]
+    pub fn matches_selection(&self, endpoint: u64, count: usize) -> bool {
+        self.endpoint == endpoint
+            && self.targets.len() == count
+            && self
+                .targets
+                .iter()
+                .enumerate()
+                .all(|(index, target)| target.id == index as u64 + 1)
+    }
+
+    /// Start only after receiving the complete identity on this exact session.
+    /// The caller owns live authorization, transport isolation and revocation.
+    pub fn begin(
+        &self,
+        session: &mut Session,
+        spec: super::daq::ListSpec,
+        identity: CompleteIdentity<'_>,
+        exclusive: bool,
+    ) -> Result<Command, Error> {
+        if !exclusive {
+            return Err(Error::DynamicDaqConsentRequired);
+        }
+        if self
+            .contract
+            .compare(Some(&self.artifact_id), Some(identity))
+            != Compatibility::Match
+        {
+            return Err(Error::DynamicDaqIdentityRequired);
+        }
+        for target in &self.targets {
+            target.mapped.check_session(session)?;
+        }
+        let command = session.begin_dynamic_daq(spec, &self.targets)?;
+        let transaction = session
+            .dynamic_daq
+            .as_mut()
+            .ok_or(super::Error::DaqConfigurationUnverified)?;
+        transaction.owner = Some(self.token.clone());
+        Ok(command)
+    }
+
+    fn transaction<'s>(&self, session: &'s Session) -> Option<&'s super::dynamic_daq::Transaction> {
+        let plan = session.dynamic_daq.as_ref()?;
+        std::sync::Arc::ptr_eq(plan.owner.as_ref()?, &self.token).then_some(plan)
+    }
+
+    /// Issue the next command after a positive acknowledgement. None means
+    /// that every configuration command has been acknowledged.
+    pub fn advance(&self, session: &mut Session) -> Result<Option<Command>, Error> {
+        let transaction = self
+            .transaction(session)
+            .ok_or(super::Error::DaqConfigurationUnverified)?;
+        if session.pending_command().is_some() {
+            return Err(super::Error::Busy.into());
+        }
+        if transaction.pending_step().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(session.continue_dynamic_daq()?))
+    }
+
+    /// Obtain the acknowledged layout before starting acquisition.
+    #[must_use]
+    pub fn layout(
+        &self,
+        session: &Session,
+        route: super::can_transport::CanEndpoint,
+    ) -> Option<super::dynamic_daq::Layout> {
+        self.transaction(session)?.layout(self.endpoint, route)
+    }
+}
+
 /// An exclusive calibration owner. Logical references are re-resolved for
 /// every operation; no externally reusable bound address is returned.
 #[derive(Debug)]
@@ -362,6 +457,49 @@ impl<'a> CalibrationSession<'a> {
         Ok(self.session.daq_control(control)?)
     }
 
+    /// Resolve static readable symbols while the ELF snapshot is borrowed.
+    /// The returned plan owns all facts needed for later session checks.
+    pub fn prepare_daq(
+        &self,
+        signals: &[super::dynamic_daq::Signal<'_>],
+    ) -> Result<PreparedDaq, Error> {
+        let contract = self
+            .config
+            .identity_contract
+            .ok_or(Error::NoIdentityContract)?;
+        let artifact_id = self.artifact_id.ok_or(Error::DynamicDaqIdentityRequired)?;
+        Ok(PreparedDaq {
+            endpoint: self.config.endpoint,
+            contract,
+            artifact_id: artifact_id.into(),
+            targets: self.daq_targets(signals, None)?,
+            token: std::sync::Arc::new(()),
+        })
+    }
+
+    fn daq_targets(
+        &self,
+        signals: &[super::dynamic_daq::Signal<'_>],
+        session: Option<&Session>,
+    ) -> Result<Vec<super::dynamic_daq::Target>, Error> {
+        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
+            return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
+        }
+        let mut targets = Vec::with_capacity(signals.len());
+        for signal in signals {
+            let target = self.target(signal.symbol, false)?;
+            if let Some(session) = session {
+                target.mapped.check_session(session)?;
+            }
+            targets.push(super::dynamic_daq::Target {
+                id: signal.id,
+                mapped: target.mapped,
+                conversion: target.metadata.conversion,
+            });
+        }
+        Ok(targets)
+    }
+
     /// Begin a single-list dynamic setup from exact, readable logical symbols.
     /// Exclusive consent covers FREE_DAQ; it never grants TX or memory access.
     pub fn begin_dynamic_daq(
@@ -379,19 +517,7 @@ impl<'a> CalibrationSession<'a> {
         if self.compatibility != Compatibility::Match {
             return Err(Error::DynamicDaqIdentityRequired);
         }
-        if signals.is_empty() || signals.len() > super::dynamic_daq::MAX_SIGNALS {
-            return Err(super::Error::DynamicDaq(super::daq::Error::InvalidLayout).into());
-        }
-        let mut targets = Vec::with_capacity(signals.len());
-        for signal in signals {
-            let target = self.target(signal.symbol, false)?;
-            target.mapped.check_session(&self.session)?;
-            targets.push(super::dynamic_daq::Target {
-                id: signal.id,
-                mapped: target.mapped,
-                conversion: target.metadata.conversion,
-            });
-        }
+        let targets = self.daq_targets(signals, Some(&self.session))?;
         Ok(self.session.begin_dynamic_daq(spec, &targets)?)
     }
 
@@ -679,4 +805,123 @@ fn validate_raw(target: &Target, raw: RawValue) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+    use crate::{
+        can::{CanFormat, CanId},
+        event::ChannelId,
+        xcp::{
+            can_transport::{CanEndpoint, Config as Route, TxPadding},
+            daq::{Control, ListSpec},
+            scalar::{ScalarType, Width},
+            AddressGranularity, ByteOrder,
+        },
+        SourceId,
+    };
+
+    const SPEC: ListSpec = ListSpec {
+        list: 0,
+        event: 3,
+        prescaler: 1,
+        timestamp: false,
+    };
+    const ID: CompleteIdentity<'static> = CompleteIdentity {
+        kind: 128,
+        bytes: b"abcd",
+    };
+
+    fn prepared() -> PreparedDaq {
+        let map = ElementMap::new(0x1000, 4, 2, 0x104, AddressGranularity::Byte).unwrap();
+        let codec = Codec::new(ScalarType::Unsigned(Width::Four), ByteOrder::LittleEndian);
+        PreparedDaq {
+            endpoint: 4,
+            contract: BuildIdContract::new(128).unwrap(),
+            artifact_id: Box::new([0xab, 0xcd]),
+            targets: vec![super::super::dynamic_daq::Target {
+                id: 8,
+                mapped: map.map(0x1000, codec).unwrap(),
+                conversion: Default::default(),
+            }],
+            token: std::sync::Arc::new(()),
+        }
+    }
+
+    fn session() -> Session {
+        let mut session = Session::new(8, 8, Padding::Exact).unwrap();
+        session.connect().unwrap();
+        session.receive(&[0xff, 5, 0, 8, 8, 0, 1, 1]).unwrap();
+        session.daq_control(Control::ProcessorInfo).unwrap();
+        session.receive(&[0xff, 0x11, 0, 0, 4, 0, 0, 0]).unwrap();
+        session.daq_control(Control::ResolutionInfo).unwrap();
+        session.receive(&[0xff, 1, 4, 0, 0, 0x32, 1, 0]).unwrap();
+        session.daq_control(Control::EventInfo(3)).unwrap();
+        session.receive(&[0xff, 4, 1, 0, 10, 6, 0]).unwrap();
+        session.get_status().unwrap();
+        session.receive(&[0xff, 0, 0, 0, 0, 0]).unwrap();
+        session
+    }
+
+    #[test]
+    fn prepared_daq_requires_consent_and_matching_identity_before_free() {
+        let plan = prepared();
+        let mut session = session();
+        assert_eq!(
+            plan.begin(&mut session, SPEC, ID, false).unwrap_err(),
+            Error::DynamicDaqConsentRequired
+        );
+        for id in [
+            CompleteIdentity { kind: 129, ..ID },
+            CompleteIdentity {
+                bytes: b"abcd00",
+                ..ID
+            },
+            CompleteIdentity {
+                bytes: b"zzzz",
+                ..ID
+            },
+        ] {
+            assert_eq!(
+                plan.begin(&mut session, SPEC, id, true).unwrap_err(),
+                Error::DynamicDaqIdentityRequired
+            );
+            assert!(session.pending_command().is_none());
+        }
+        assert!(plan.advance(&mut session).is_err());
+    }
+
+    #[test]
+    fn prepared_daq_owns_transaction_and_requires_all_acknowledgements() {
+        let route = CanEndpoint::new(Route {
+            source: SourceId::new(1),
+            channel: ChannelId::new(2),
+            request_id: CanId::standard(0x700).unwrap(),
+            response_id: CanId::standard(0x701).unwrap(),
+            format: CanFormat::Classic,
+            bit_rate_switch: false,
+            max_dlc: 8,
+            padding: TxPadding::Minimal { byte: 0 },
+        })
+        .unwrap();
+        let plan = prepared();
+        let other = prepared();
+        let mut session = session();
+        let mut command = Some(plan.begin(&mut session, SPEC, ID, true).unwrap());
+        for opcode in [0xd6, 0xd5, 0xd4, 0xd3, 0xe2, 0xe1, 0xe0] {
+            assert_eq!(command.unwrap().as_bytes()[0], opcode);
+            assert!(plan.layout(&session, route).is_none());
+            assert!(plan.advance(&mut session).is_err());
+            session.receive(&[0xff]).unwrap();
+            assert!(other.advance(&mut session).is_err());
+            command = plan.advance(&mut session).unwrap();
+        }
+        assert!(command.is_none());
+        assert_eq!(plan.layout(&session, route).unwrap().spec(), SPEC);
+        assert!(other.layout(&session, route).is_none());
+        session.invalidate();
+        assert!(plan.layout(&session, route).is_none());
+        assert!(plan.advance(&mut session).is_err());
+    }
 }

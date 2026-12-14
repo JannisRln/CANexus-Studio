@@ -93,7 +93,7 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    fn healthy(self) -> bool {
+    pub(super) fn healthy(self) -> bool {
         self.health.phase == Phase::Running
             && self.health.fault.is_none()
             && self.health.close_fault.is_none()
@@ -112,7 +112,7 @@ impl Context {
             && self.capture_loss == 0
     }
 
-    fn drained(self, after_poll: u64, delivered: Option<u64>) -> Option<u64> {
+    pub(super) fn drained(self, after_poll: u64, delivered: Option<u64>) -> Option<u64> {
         if !self.healthy() || !self.queue_empty {
             return None;
         }
@@ -161,6 +161,10 @@ impl Default for Controller {
 }
 
 impl Controller {
+    pub(super) fn capture_evidence(&self) -> Option<(Context, Option<u64>, bool)> {
+        Some((self.context?, self.last_sequence, self.loss))
+    }
+
     pub fn update_context(&mut self, context: Context) {
         self.loss |= context.capture_loss != 0
             || context.health.driver_overflow_reports != 0
@@ -740,7 +744,12 @@ mod tests {
             });
         }
 
-        fn observe(&mut self, direction: EventDirection, value: CanFrame, at: u64) {
+        fn event(
+            &mut self,
+            direction: EventDirection,
+            value: CanFrame,
+            at: u64,
+        ) -> Observed<CanFrame> {
             let event = Observed {
                 id: RawEventId {
                     source: SOURCE,
@@ -761,6 +770,11 @@ mod tests {
             self.next += 1;
             self.health.received_frames = self.next;
             self.health.submitted_frames = self.next;
+            event
+        }
+
+        fn observe(&mut self, direction: EventDirection, value: CanFrame, at: u64) {
+            let event = self.event(direction, value, at);
             self.engine.feed_frames(&[event], ms(at));
         }
 
@@ -1114,5 +1128,600 @@ mod tests {
             fixture.engine.canopen_status().phase,
             SdoPhase::Failed(_)
         ));
+    }
+    fn probe() -> crate::send_engine::xcp::Probe {
+        crate::send_engine::xcp::Probe {
+            mode: crate::send_engine::xcp::Mode::Check,
+            identity: None,
+            source: SOURCE,
+            generation: GENERATION,
+            channel: CHANNEL,
+            master: CanId::standard(0x600).unwrap(),
+            slave: CanId::standard(0x601).unwrap(),
+            exclusive_confirmed: true,
+            allocation_confirmed: false,
+        }
+    }
+
+    fn probe_fixture() -> Fixture {
+        let mut f = Fixture::new();
+        f.engine.begin_probe(probe(), ms(0));
+        f.tick(249);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        f.empty_poll();
+        f.tick(250);
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+        f
+    }
+
+    #[test]
+    fn xcp_check_uses_bridge_echo_and_drain_for_both_exchanges() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        let mut f = probe_fixture();
+        let connect = f.accept(251);
+        assert_eq!(connect.data(), &[0xff, 0]);
+        f.observe(EventDirection::Tx, connect, 252);
+        f.observe(
+            EventDirection::Rx,
+            frame(0x601, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+            253,
+        );
+        f.tick(254);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        f.empty_poll();
+        f.tick(255);
+        let disconnect = f.accept(256);
+        assert_eq!(disconnect.data(), &[0xfe]);
+        f.observe(EventDirection::Tx, disconnect, 257);
+        f.observe(EventDirection::Rx, frame(0x601, &[0xff]), 258);
+        f.tick(259);
+        assert!(f.engine.probe_status().busy());
+        f.empty_poll();
+        f.tick(260);
+        assert!(
+            matches!(f.engine.probe_status().phase, XcpPhase::Verified(info) if info.max_cto == 8)
+        );
+        assert_eq!(f.engine.snapshot().totals.pending, 0);
+        f.engine.begin_probe(probe(), ms(261));
+        f.tick(600);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn xcp_no_implicit_authority_or_stale_route() {
+        let mut f = Fixture::new();
+        f.engine.apply(TxCommand::XcpProbe(probe()), ms(0));
+        assert!(!f.engine.probe_status().busy());
+        let mut stale = probe();
+        stale.generation += 1;
+        f.engine.begin_probe(stale, ms(0));
+        assert!(!f.engine.probe_status().busy());
+        f.engine.begin_probe(probe(), ms(0));
+        f.observe(EventDirection::Rx, frame(0x600, &[0xff, 0]), 1);
+        f.empty_poll();
+        f.tick(300);
+        assert!(!f.engine.probe_status().busy());
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+    }
+
+    #[test]
+    fn xcp_stop_loss_missing_echo_and_timeout_never_retry() {
+        use crate::send_engine::xcp::Phase as XcpPhase;
+        for case in 0..4 {
+            let mut f = probe_fixture();
+            match case {
+                0 => f.bridge.apply(&mut f.engine, TxCommand::StopAll, ms(251)),
+                1 => {
+                    f.loss = 1;
+                    f.tick(251);
+                }
+                2 => {
+                    f.accept(251);
+                    f.observe(
+                        EventDirection::Rx,
+                        frame(0x601, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                        252,
+                    );
+                }
+                _ => {
+                    f.accept(251);
+                    f.tick(2251);
+                }
+            }
+            f.bridge.reconcile(&mut f.engine, ms(2300));
+            assert!(matches!(f.engine.probe_status().phase, XcpPhase::Failed(_)));
+            f.tick(2500);
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            assert_eq!(f.engine.snapshot().totals.pending, 0);
+        }
+    }
+    #[test]
+    fn xcp_drain_baseline_must_follow_capture_context_refresh() {
+        let mut f = Fixture::new();
+        f.empty_poll(); // happened after startup, before operator confirmation
+        f.engine.begin_probe(probe(), ms(0));
+        f.tick(260);
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+        f.empty_poll();
+        f.tick(261);
+        assert_eq!(f.bridge.backend().borrow().queued.len(), 1);
+    }
+
+    #[test]
+    fn xcp_rejects_duplicate_response_before_dispatching_disconnect() {
+        let mut f = probe_fixture();
+        let connect = f.accept(251);
+        f.observe(EventDirection::Tx, connect, 252);
+        for at in [253, 254] {
+            f.observe(
+                EventDirection::Rx,
+                frame(0x601, &[0xff, 1, 0, 8, 8, 0, 1, 1]),
+                at,
+            );
+        }
+        f.empty_poll();
+        f.tick(255);
+        assert!(matches!(
+            f.engine.probe_status().phase,
+            crate::send_engine::xcp::Phase::Failed(_)
+        ));
+        assert!(f.bridge.backend().borrow().queued.is_empty());
+    }
+    mod xcp_sessions {
+        use super::{frame, ms, probe, EventDirection, Fixture, TxCommand};
+        use crate::send_engine::xcp::{Expected, Mode, Phase, Probe};
+        use canexus_core::xcp::{
+            daq::{ListSpec, RESOURCE},
+            identity::Compatibility,
+        };
+
+        const SPEC: ListSpec = ListSpec {
+            list: 1,
+            event: 3,
+            prescaler: 1,
+            timestamp: false,
+        };
+
+        fn connect(target: Probe) -> Fixture {
+            let mut f = Fixture::new();
+            f.engine.begin_probe(target, ms(0));
+            f.tick(1);
+            f.empty_poll();
+            f.tick(250);
+            exchange(&mut f, 251, &[0xff, 0], &[0xff, RESOURCE, 0, 8, 8, 0, 1, 1]);
+            f
+        }
+
+        fn exchange(f: &mut Fixture, at: u64, expected: &[u8], reply: &[u8]) {
+            assert_eq!(
+                f.bridge.backend().borrow().queued.len(),
+                1,
+                "{:?}",
+                f.engine.probe_status()
+            );
+            let request = f.accept(at);
+            assert_eq!(request.data(), expected);
+            f.observe(EventDirection::Tx, request, at + 1);
+            f.observe(EventDirection::Rx, frame(0x601, reply), at + 2);
+            f.empty_poll();
+            f.tick(at + 3);
+        }
+
+        fn end(f: &mut Fixture, target: Probe, at: u64) {
+            f.engine.apply(TxCommand::XcpEnd(target), ms(at));
+            f.tick(at + 1);
+            f.empty_poll();
+            f.tick(at + 2);
+        }
+
+        fn identity() -> Expected {
+            Expected::new(128, &[0xab, 0xcd]).unwrap()
+        }
+
+        #[test]
+        fn xcp_session_admits_matching_identity_and_only_ends_on_exact_request() {
+            let target = Probe {
+                mode: Mode::Session,
+                identity: Some(identity()),
+                ..probe()
+            };
+            let mut f = connect(target);
+            exchange(&mut f, 260, &[0xfa, 128], &[0xff, 0, 0, 0, 4, 0, 0, 0]);
+            exchange(&mut f, 270, &[0xf5, 4], b"\xffAbCd");
+            assert_eq!(
+                f.engine.probe_status().compatibility,
+                Some(Compatibility::Match)
+            );
+            // No pending CTO deadline applies to an established idle session.
+            f.tick(3000);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Online(_)));
+            end(
+                &mut f,
+                Probe {
+                    generation: target.generation + 1,
+                    ..target
+                },
+                3010,
+            );
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            end(&mut f, target, 3020);
+            exchange(&mut f, 3030, &[0xfe], &[0xff]);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Verified(_)));
+            assert!(!f.engine.probe_status().busy());
+        }
+
+        #[test]
+        fn xcp_mismatched_build_disconnects_before_daq() {
+            let target = Probe {
+                mode: Mode::Daq(SPEC),
+                identity: Some(identity()),
+                ..probe()
+            };
+            let mut f = connect(target);
+            exchange(&mut f, 260, &[0xfa, 128], &[0xff, 0, 0, 0, 4, 0, 0, 0]);
+            exchange(&mut f, 270, &[0xf5, 4], b"\xff0000");
+            exchange(&mut f, 280, &[0xfe], &[0xff]);
+            assert_eq!(
+                f.engine.probe_status().compatibility,
+                Some(Compatibility::Mismatch)
+            );
+            assert!(!f.engine.probe_status().busy());
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+        }
+
+        #[test]
+        fn xcp_protected_daq_disconnects_without_a_start_command() {
+            let mut f = connect(Probe {
+                mode: Mode::Daq(SPEC),
+                ..probe()
+            });
+            exchange(&mut f, 260, &[0xfd], &[0xff, 0, RESOURCE, 0, 0, 0]);
+            exchange(&mut f, 270, &[0xfe], &[0xff]);
+            assert!(!f.engine.probe_status().busy());
+            assert!(f.engine.probe_status().reason.is_some());
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+        }
+
+        #[test]
+        fn xcp_daq_unsupported_relative_odt_identification_never_starts() {
+            let mut f = connect(Probe {
+                mode: Mode::Daq(SPEC),
+                ..probe()
+            });
+            exchange(&mut f, 260, &[0xfd], &[0xff, 0, 0, 0, 0, 0]);
+            exchange(&mut f, 270, &[0xda], &[0xff, 0, 4, 0, 8, 0, 2, 0x40]);
+            exchange(&mut f, 280, &[0xfe], &[0xff]);
+            assert!(!f.engine.probe_status().busy());
+            assert!(f.engine.probe_status().reason.is_some());
+        }
+
+        #[test]
+        fn xcp_rejects_dto_before_start_acknowledgement() {
+            let mut f = ready_for_start();
+            let start = f.accept(300);
+            f.observe(EventDirection::Tx, start, 301);
+            f.observe(EventDirection::Rx, frame(0x601, &[0x21, 7]), 302);
+            f.empty_poll();
+            f.tick(303);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Failed(_)));
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+        }
+
+        fn dynamic_fixture() -> (
+            tempfile::TempDir,
+            std::sync::Arc<crate::send_engine::xcp::DynamicPlan>,
+            Probe,
+            Fixture,
+        ) {
+            use canexus_core::xcp::{
+                calibration::{CalibrationSession, Config, MemoryMap},
+                dynamic_daq::Signal,
+                identity::BuildIdContract,
+                metadata::{Definitions, SymbolKey, SymbolRef},
+                scalar::ElementMap,
+                AddressGranularity, Padding,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = dir.path().join("canexus.toml");
+            std::fs::write(&manifest, "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n").unwrap();
+            let elf = crate::xcp_fixture::identified_fixture(0x2000);
+            std::fs::write(dir.path().join("firmware.elf"), elf).unwrap();
+            let project = canexus_project::load(&manifest).unwrap();
+            let artifact =
+                canexus_project::ElfArtifact::load(&project, 0, canexus_project::MAX_ELF_BYTES)
+                    .unwrap();
+            let maps = [MemoryMap {
+                mapping: ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap(),
+                readable: true,
+                writable: false,
+            }];
+            let session = CalibrationSession::new(
+                artifact.bytes(),
+                Definitions::load(&[], Default::default()).unwrap(),
+                Config {
+                    endpoint: probe().generation,
+                    maps: &maps,
+                    identity_contract: BuildIdContract::new(128),
+                    max_cto: 8,
+                    max_dto: 8,
+                    padding: Padding::AllowTrailing,
+                    dwarf_limits: Default::default(),
+                    ieee754_and_canonical_bool: false,
+                },
+            )
+            .unwrap();
+            let symbol = SymbolRef::Direct {
+                selector: SymbolKey {
+                    root: "speed".into(),
+                    unit: Some("motor.c".into()),
+                    scope: Some(vec![]),
+                    steps: vec![],
+                },
+            };
+            let prepared = session
+                .prepare_daq(&[Signal {
+                    id: 1,
+                    symbol: &symbol,
+                }])
+                .unwrap();
+            let route = Probe {
+                mode: Mode::Daq(ListSpec { list: 0, ..SPEC }),
+                identity: Some(identity()),
+                exclusive_confirmed: false,
+                ..probe()
+            };
+            let plan = crate::send_engine::xcp::DynamicPlan::new(
+                route,
+                prepared,
+                artifact.monitor(),
+                vec!["speed".into()],
+            );
+            let target = Probe {
+                mode: Mode::Dynamic(ListSpec { list: 0, ..SPEC }, plan.id),
+                allocation_confirmed: true,
+                identity: Some(identity()),
+                ..probe()
+            };
+            let mut f = Fixture::new();
+            f.engine.begin_dynamic(target, plan.clone(), ms(0));
+            f.tick(1);
+            f.empty_poll();
+            f.tick(250);
+            exchange(&mut f, 251, &[0xff, 0], &[0xff, RESOURCE, 0, 8, 8, 0, 1, 1]);
+            exchange(&mut f, 260, &[0xfa, 128], &[0xff, 0, 0, 0, 4, 0, 0, 0]);
+            (dir, plan, target, f)
+        }
+
+        fn dynamic_discover(f: &mut Fixture) {
+            exchange(f, 270, &[0xf5, 4], b"\xffAbCd");
+            exchange(f, 280, &[0xda], &[0xff, 1, 0, 0, 4, 0, 0, 0]);
+            exchange(f, 290, &[0xd9], &[0xff, 1, 4, 0, 0, 0, 0, 0]);
+            exchange(f, 300, &[0xd7, 0, 3, 0], &[0xff, 4, 1, 0, 10, 6, 0]);
+            exchange(f, 310, &[0xfd], &[0xff, 0, 0, 0, 0, 0]);
+        }
+
+        #[test]
+        fn xcp_dynamic_rejects_retargeting_or_missing_consent() {
+            let (_dir, plan, target, _f) = dynamic_fixture();
+            for changed in [
+                Probe {
+                    master: super::CanId::standard(0x612).unwrap(),
+                    ..target
+                },
+                Probe {
+                    mode: Mode::Dynamic(
+                        ListSpec {
+                            list: 0,
+                            event: 7,
+                            ..SPEC
+                        },
+                        plan.id,
+                    ),
+                    ..target
+                },
+                Probe {
+                    allocation_confirmed: false,
+                    ..target
+                },
+            ] {
+                let mut f = Fixture::new();
+                f.engine.begin_dynamic(changed, plan.clone(), ms(0));
+                assert!(!f.engine.probe_status().busy());
+                assert!(matches!(f.engine.probe_status().phase, Phase::Failed(_)));
+            }
+        }
+        #[test]
+        fn xcp_dynamic_mismatch_disconnects_before_free_daq() {
+            let (_dir, _plan, _, mut f) = dynamic_fixture();
+            exchange(&mut f, 270, &[0xf5, 4], b"\xff0000");
+            exchange(&mut f, 280, &[0xfe], &[0xff]);
+            assert_eq!(
+                f.engine.probe_status().compatibility,
+                Some(Compatibility::Mismatch)
+            );
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+        }
+
+        #[test]
+        fn xcp_dynamic_revocation_withdraws_queued_free_daq() {
+            let (_dir, plan, _, mut f) = dynamic_fixture();
+            dynamic_discover(&mut f);
+            assert_eq!(f.bridge.backend().borrow().queued[0].1.data(), &[0xd6]);
+            plan.monitor.invalidate();
+            f.tick(314);
+            f.bridge.reconcile(&mut f.engine, ms(315));
+            assert!(matches!(f.engine.probe_status().phase, Phase::Failed(_)));
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            assert_eq!(f.engine.snapshot().totals.pending, 0);
+        }
+
+        #[test]
+        fn xcp_dynamic_maps_elf_speed_and_decodes_only_acknowledged_samples() {
+            let (_dir, _plan, target, mut f) = dynamic_fixture();
+            dynamic_discover(&mut f);
+            for (i, request) in [
+                &[0xd6][..],
+                &[0xd5, 0, 1, 0],
+                &[0xd4, 0, 0, 0, 1],
+                &[0xd3, 0, 0, 0, 0, 1],
+                &[0xe2, 0, 0, 0, 0, 0],
+                // speed at 0x2038 maps to extension 2, address 0x138.
+                &[0xe1, 0xff, 4, 2, 0x38, 1, 0, 0],
+                &[0xe0, 0, 0, 0, 3, 0, 1, 0],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                exchange(&mut f, 320 + i as u64 * 10, request, &[0xff]);
+            }
+            exchange(&mut f, 390, &[0xdf, 0, 0, 0], &[0xff, 0, 0, 0, 3, 0, 1, 0]);
+            exchange(&mut f, 400, &[0xde, 1, 0, 0], &[0xff, 0x21]);
+            f.observe(
+                EventDirection::Rx,
+                frame(0x601, &[0x21, 0x34, 0x12, 0, 0]),
+                405,
+            );
+            f.tick(406);
+            assert_eq!(
+                f.engine.snapshot().xcp.signals.as_ref(),
+                &[("speed".to_owned(), Some(4660.0))]
+            );
+            end(&mut f, target, 410);
+            exchange(&mut f, 420, &[0xde, 0, 0, 0], &[0xff, 0x21]);
+            exchange(&mut f, 430, &[0xfe], &[0xff]);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Verified(_)));
+            assert!(f.engine.snapshot().xcp.signals.is_empty());
+        }
+
+        fn ready_for_start() -> Fixture {
+            let mut f = connect(Probe {
+                mode: Mode::Daq(SPEC),
+                ..probe()
+            });
+            exchange(&mut f, 260, &[0xfd], &[0xff, 0, 0, 0, 0, 0]);
+            exchange(&mut f, 270, &[0xda], &[0xff, 0, 4, 0, 8, 0, 2, 0]);
+            exchange(&mut f, 280, &[0xd9], &[0xff, 1, 8, 0, 0, 0, 0, 0]);
+            exchange(&mut f, 290, &[0xdf, 0, 1, 0], &[0xff, 0, 0, 0, 3, 0, 1, 0]);
+            f
+        }
+
+        #[test]
+        fn xcp_daq_routes_interleaved_data_without_consuming_command_replies() {
+            let mut f = ready_for_start();
+            for (at, mode) in [(300, 1), (500, 0)] {
+                let cmd = f.accept(at);
+                assert_eq!(cmd.data(), &[0xde, mode, 1, 0]);
+                f.observe(EventDirection::Tx, cmd, at + 1);
+                let dto = frame(0x601, &[0x21, 7]);
+                let reply = frame(0x601, &[0xff, 0x21]);
+                let [first, second] = if mode == 1 {
+                    [reply, dto]
+                } else {
+                    [dto, reply]
+                };
+                let batch = [
+                    f.event(EventDirection::Rx, first, at + 2),
+                    f.event(EventDirection::Rx, second, at + 3),
+                ];
+                f.engine.feed_frames(&batch, ms(at + 3));
+                f.empty_poll();
+                f.tick(at + 4);
+                if mode == 1 {
+                    assert!(matches!(f.engine.probe_status().phase,
+                        Phase::Measuring { first_pid: 0x21, packets: 1, latest: Some(last) } if last == dto
+                    ));
+                    let dto = frame(0x601, &[0x21, 9]);
+                    f.observe(EventDirection::Rx, dto, 310);
+                    f.tick(311);
+                    assert!(matches!(f.engine.probe_status().phase,
+                        Phase::Measuring { first_pid: 0x21, packets: 2, latest: Some(last) } if last == dto
+                    ));
+                    end(
+                        &mut f,
+                        Probe {
+                            mode: Mode::Daq(SPEC),
+                            ..probe()
+                        },
+                        490,
+                    );
+                }
+            }
+            exchange(&mut f, 510, &[0xfe], &[0xff]);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Verified(_)));
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            assert_eq!(f.engine.snapshot().totals.pending, 0);
+        }
+        #[test]
+        fn xcp_disconnect_waits_for_undelivered_receive_evidence() {
+            let target = Probe {
+                mode: Mode::Session,
+                ..probe()
+            };
+            let mut f = connect(target);
+            let foreign = f.event(EventDirection::Rx, frame(0x600, &[0xff, 0]), 260);
+            end(&mut f, target, 261);
+            assert!(f.bridge.backend().borrow().queued.is_empty());
+            f.engine.feed_frames(&[foreign], ms(264));
+            f.tick(265);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Failed(_)));
+        }
+
+        #[test]
+        fn xcp_live_history_is_bounded_and_excludes_post_stop_data() {
+            let mut f = ready_for_start();
+            exchange(&mut f, 300, &[0xde, 1, 1, 0], &[0xff, 0x21]);
+            for i in 0..300u64 {
+                f.observe(EventDirection::Rx, frame(0x601, &[0x21, i as u8]), 310 + i);
+            }
+            f.tick(640);
+            let samples = f.engine.snapshot().xcp.samples;
+            assert_eq!(samples.len(), 256);
+            assert_eq!(samples[0].1.data(), &[0x21, 44]);
+            end(
+                &mut f,
+                Probe {
+                    mode: Mode::Daq(SPEC),
+                    ..probe()
+                },
+                650,
+            );
+            let stop = f.accept(654);
+            f.observe(EventDirection::Tx, stop, 655);
+            f.observe(EventDirection::Rx, frame(0x601, &[0xff, 0x21]), 656);
+            f.observe(EventDirection::Rx, frame(0x601, &[0x21, 1]), 657);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Failed(_)));
+            assert!(f.engine.snapshot().xcp.samples.is_empty());
+        }
+
+        #[test]
+        fn xcp_overload_and_truncated_timestamp_invalidate_stream() {
+            for pid in [0xa1, 0x21] {
+                let mut f = connect(Probe {
+                    mode: Mode::Daq(ListSpec {
+                        timestamp: true,
+                        ..SPEC
+                    }),
+                    ..probe()
+                });
+                exchange(&mut f, 260, &[0xfd], &[0xff, 0, 0, 0, 0, 0]);
+                exchange(&mut f, 270, &[0xda], &[0xff, 0x50, 4, 0, 8, 0, 2, 0]);
+                exchange(&mut f, 280, &[0xd9], &[0xff, 1, 8, 0, 0, 4, 1, 0]);
+                exchange(
+                    &mut f,
+                    290,
+                    &[0xdf, 0, 1, 0],
+                    &[0xff, 0x10, 0, 0, 3, 0, 1, 0],
+                );
+                exchange(&mut f, 300, &[0xde, 1, 1, 0], &[0xff, 0x21]);
+                assert_eq!(f.engine.probe_status().data_offset, 5);
+                let bytes = [pid, 0, 0, 0, 0, 1];
+                f.observe(
+                    EventDirection::Rx,
+                    frame(0x601, if pid == 0x21 { &bytes[..5] } else { &bytes }),
+                    310,
+                );
+                assert!(matches!(f.engine.probe_status().phase, Phase::Failed(_)));
+            }
+        }
     }
 }

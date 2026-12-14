@@ -1,7 +1,11 @@
-//! XCP workspace: portable DAQ selection drafts and a passive packet inspector.
+//! XCP workspace with offline drafts, passive analysis and authorized sessions.
 //!
-//! The UI never opens an ECU connection, invents a DAQ event, or owns a
-//! transport session. Offline ELF work is bounded and runs off the GUI thread.
+//! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
+
+mod dynamic;
+mod link_check;
+mod simulation;
+mod trend;
 
 use std::{
     cell::RefCell,
@@ -134,7 +138,7 @@ struct Request {
 #[derive(Debug)]
 struct Page {
     request: Request,
-    build_id: String,
+    build_id: Option<Vec<u8>>,
     total: usize,
     candidates: Vec<Candidate>,
     checked: Vec<Result<ScalarFacts, String>>,
@@ -172,7 +176,7 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
     }
     let build_id = elf_build_id(artifact.bytes())
         .map_err(|error| format!("ELF build identity: {error:?}"))?
-        .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex);
+        .map(<[u8]>::to_vec);
     let mut candidates = Vec::new();
     let mut total = 0usize;
     for node in catalog.nodes().iter().filter(|node| {
@@ -278,6 +282,9 @@ enum Tab {
     #[default]
     Setup,
     Packets,
+    Link,
+    Trend,
+    Simulation,
 }
 
 /// Runtime state is not persisted. A clone during workspace capture shares
@@ -285,8 +292,12 @@ enum Tab {
 #[derive(Debug, Default)]
 struct Runtime {
     tab: Tab,
+    simulation: simulation::Demo,
+    check: link_check::Check,
+    trend: trend::Preview,
     search: String,
     page: Option<Page>,
+    elf_generation: u64,
     job: Option<Job>,
     message: Option<String>,
     focus: Option<usize>,
@@ -339,6 +350,34 @@ impl Default for XcpView {
 
 const DTO_SIZES: [u8; 8] = [8, 12, 16, 20, 24, 32, 48, 64];
 
+#[derive(Default)]
+struct PacketScan {
+    frames: bool,
+    route: bool,
+    format: bool,
+}
+
+impl PacketScan {
+    fn accepts(&mut self, route: bool, format: bool, identifier: bool) -> bool {
+        self.frames = true;
+        self.route |= route;
+        self.format |= route && format;
+        route && format && identifier
+    }
+
+    fn empty_hint(&self) -> &'static str {
+        if !self.frames {
+            "No frames on this page. Start a capture or open a recorded CAN page."
+        } else if !self.route {
+            "No frames on this channel and source. Choose a pair from Observed routes."
+        } else if !self.format {
+            "Only the other CAN ID format appears on this route. Check Extended ID (29-bit)."
+        } else {
+            "Neither CAN ID appears on this route in the selected format. Check the hex IDs or browse another page."
+        }
+    }
+}
+
 impl XcpView {
     pub(super) fn valid(&self) -> bool {
         self.request_id.len() <= 8
@@ -367,12 +406,23 @@ impl XcpView {
     }
 
     fn route(&self) -> Result<(u32, u32, Option<u64>), &'static str> {
+        if self.request_id.is_empty() && self.response_id.is_empty() {
+            return Err("Enter master and slave CAN IDs in hex to monitor packets.");
+        }
         let parse = |value: &str| {
             let id = u32::from_str_radix(value.trim(), 16).ok()?;
             (id <= if self.extended { 0x1fff_ffff } else { 0x7ff }).then_some(id)
         };
-        let request = parse(&self.request_id).ok_or("Enter a valid master CAN ID")?;
-        let response = parse(&self.response_id).ok_or("Enter a valid slave CAN ID")?;
+        let request = parse(&self.request_id).ok_or(if self.extended {
+            "Master ID must be hex from 0 to 1FFFFFFF"
+        } else {
+            "Master ID must be hex from 0 to 7FF"
+        })?;
+        let response = parse(&self.response_id).ok_or(if self.extended {
+            "Slave ID must be hex from 0 to 1FFFFFFF"
+        } else {
+            "Slave ID must be hex from 0 to 7FF"
+        })?;
         if request == response {
             return Err("Master and slave identifiers must differ");
         }
@@ -415,12 +465,12 @@ impl XcpView {
                     .desired_width(80.0),
                 false,
             );
-            components::checkbox(ui, &mut self.extended, "Extended ID");
+            components::checkbox(ui, &mut self.extended, "Extended ID (29-bit)");
         });
         ui.horizontal_wrapped(|ui| {
             components::text_field(
                 ui,
-                "Capture source ID",
+                "Capture source ID (decimal)",
                 egui::TextEdit::singleline(&mut self.source)
                     .char_limit(20)
                     .hint_text("Any (monitor only)")
@@ -454,7 +504,12 @@ impl XcpView {
                     }
                 });
             if let Err(message) = self.route() {
-                components::status(ui, StatusKind::Warning, message);
+                let kind = if self.request_id.is_empty() && self.response_id.is_empty() {
+                    StatusKind::Info
+                } else {
+                    StatusKind::Warning
+                };
+                components::status(ui, kind, message);
             }
         });
         if (
@@ -477,35 +532,104 @@ impl XcpView {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, project: &ProjectUi) {
-        design_system::native_scope(ui, |ui| self.show_contents(ui, snapshot, project));
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        project: &ProjectUi,
+        tx: Option<&crate::capture::TxLink>,
+    ) {
+        design_system::native_scope(ui, |ui| self.show_contents(ui, snapshot, project, tx));
     }
 
-    fn show_contents(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot, project: &ProjectUi) {
+    fn show_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &Snapshot,
+        project: &ProjectUi,
+        tx: Option<&crate::capture::TxLink>,
+    ) {
         let runtime = Rc::clone(&self.runtime);
         let mut state = runtime.borrow_mut();
+        let mut dynamic_active = false;
         components::toolbar_group(ui, |ui| {
-            for (tab, label) in [(Tab::Setup, "DAQ setup"), (Tab::Packets, "Packet monitor")] {
+            for (tab, label) in [
+                (Tab::Setup, "DAQ setup"),
+                (Tab::Link, "ECU session"),
+                (Tab::Packets, "Packet monitor"),
+                (Tab::Trend, "Signal preview"),
+                (Tab::Simulation, "Virtual ECU"),
+            ] {
                 if components::page_tab(ui, state.tab == tab, label).clicked() {
                     state.tab = tab;
                 }
             }
-            components::status(ui, StatusKind::Info, "Offline draft / passive only");
+            if let Some((link, status)) = tx
+                .map(|link| (link, link.probe_status().1))
+                .filter(|(_, status)| status.busy())
+            {
+                dynamic_active = status
+                    .probe
+                    .is_some_and(|p| matches!(p.mode, crate::send_engine::xcp::Mode::Dynamic(..)));
+                components::status(ui, StatusKind::Warning, "Physical XCP session active");
+                if state.tab != Tab::Link && ui.button("Manage session").clicked() {
+                    state.tab = Tab::Link;
+                }
+                state.check.toolbar(ui, link, &status);
+            } else if state.tab == Tab::Link {
+                components::status(ui, StatusKind::Warning, "Physical CAN");
+            } else if state.simulation.active() {
+                components::status(ui, StatusKind::Info, state.simulation.label());
+            } else if state.tab != Tab::Simulation {
+                components::status(ui, StatusKind::Info, "Offline draft / passive only");
+            }
         });
         ui.separator();
-        self.route_controls(ui, snapshot);
-        ui.separator();
-
         self.poll(&mut state, project);
+        state.check.dynamic.refresh(project, self);
+        if state.tab != Tab::Link {
+            state.check.clear_confirmation();
+        }
+        if state.tab != Tab::Simulation {
+            self.route_controls(ui, snapshot);
+            ui.separator();
+        }
         match state.tab {
             Tab::Setup => {
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| {
-                        self.setup(ui, &mut state, project);
+                        if dynamic_active {
+                            ui.label("Stop DAQ and disconnect before changing firmware or symbols. Closing the widget can leave the ECU transmitting.");
+                        }
+                        ui.add_enabled_ui(!dynamic_active, |ui| self.setup(ui, &mut state, project));
                     })
                     .inner
             }
+            Tab::Link => {
+                let Runtime { check, page, .. } = &mut *state;
+                let build_id = page.as_ref().and_then(|page| page.build_id.as_deref());
+                if let Some(pid) = egui::ScrollArea::vertical()
+                    .id_salt("xcp-link")
+                    .show(ui, |ui| {
+                        check.show(ui, self, snapshot.epoch, tx, build_id, project)
+                    })
+                    .inner
+                {
+                    state.trend.select_classic_pid(pid);
+                    state.tab = Tab::Trend;
+                }
+            }
             Tab::Packets => self.packets(ui, snapshot),
+            Tab::Trend => {
+                egui::ScrollArea::vertical()
+                    .id_salt("xcp-trend")
+                    .show(ui, |ui| state.trend.show(ui, self, snapshot));
+            }
+            Tab::Simulation => {
+                egui::ScrollArea::vertical()
+                    .id_salt("xcp-demo")
+                    .show(ui, |ui| state.simulation.show(ui));
+            }
         }
     }
 
@@ -516,7 +640,8 @@ impl XcpView {
     }
 
     fn poll(&self, state: &mut Runtime, project: &ProjectUi) {
-        let current = self.current_artifact(project).is_some();
+        let current = self.current_artifact(project).is_some()
+            && state.elf_generation == project.elf_generation();
         if state
             .page
             .as_ref()
@@ -560,6 +685,7 @@ impl XcpView {
             state.message = Some("Search exceeds 512 UTF-8 bytes".into());
             return;
         }
+        let generation = project.elf_generation();
         let Some((project, artifact)) = project.open_project().zip(self.artifact.clone()) else {
             return;
         };
@@ -571,6 +697,10 @@ impl XcpView {
         };
         match Job::start(project.clone(), request, ctx.clone()) {
             Ok(job) => {
+                if state.elf_generation != generation {
+                    state.page = None;
+                }
+                state.elf_generation = generation;
                 state.job = Some(job);
                 state.message = None;
             }
@@ -612,6 +742,13 @@ impl XcpView {
                 Some("Logical channel exceeds the portable configuration limit.".into());
         }
         ui.small("Logical channel is a portable draft reference. The observed route above is not a verified mapping.");
+        let has_elf = opened
+            .resources
+            .iter()
+            .any(|resource| resource.kind == ResourceKind::Elf);
+        if !has_elf {
+            components::empty_state(ui, "Add a firmware ELF with DWARF debug information to the project resources and reload the project. Packet monitor works without an ELF.");
+        }
         let before = self.artifact.clone();
         egui::ComboBox::from_id_salt("xcp-elf")
             .selected_text(self.artifact.as_deref().unwrap_or("Select a project ELF"))
@@ -637,7 +774,7 @@ impl XcpView {
             }
         }
         let current = self.current_artifact(project).is_some();
-        if self.artifact.is_some() && !current {
+        if has_elf && self.artifact.is_some() && !current {
             components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
         }
         ui.small("ELF/DWARF first. No A2L file required for offline symbol inspection. ECU identity is not verified.");
@@ -649,7 +786,7 @@ impl XcpView {
                 egui::TextEdit::singleline(&mut state.search)
                     .char_limit(MAX_SEARCH_BYTES)
                     .desired_width(200.0)
-                    .hint_text("Exact name substring"),
+                    .hint_text("Case-sensitive substring"),
                 false,
             );
             search = components::button(
@@ -663,6 +800,22 @@ impl XcpView {
                     && state.job.is_none()
                     && input.lost_focus()
                     && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            if ui
+                .add_enabled(
+                    current
+                        && state.job.is_none()
+                        && (!state.search.is_empty()
+                            || state
+                                .page
+                                .as_ref()
+                                .is_some_and(|page| !page.request.filter.is_empty())),
+                    egui::Button::new("Show all"),
+                )
+                .clicked()
+            {
+                state.search.clear();
+                search = true;
+            }
             if state.job.is_some() {
                 ui.spinner();
                 ui.label("Inspecting ELF on resource worker");
@@ -677,14 +830,19 @@ impl XcpView {
         let mut navigate = None;
         let mut add = None;
         if let Some(page) = &state.page {
-            ui.small(format!("Offline build ID: {}", page.build_id));
-            if page.request.filter != state.search {
-                ui.label("Showing previous search; Inspect ELF to apply the new filter.");
+            let id = page
+                .build_id
+                .as_deref()
+                .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex);
+            ui.small(format!("Offline build ID: {id}"));
+            let applied = page.request.filter == state.search;
+            if !applied {
+                ui.label("Previous results. Press Enter in the search field or select Inspect ELF to update.");
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
-                        state.job.is_none() && page.request.offset > 0,
+                        applied && state.job.is_none() && page.request.offset > 0,
                         egui::Button::new("Previous"),
                     )
                     .clicked()
@@ -707,7 +865,9 @@ impl XcpView {
                 ));
                 if ui
                     .add_enabled(
-                        state.job.is_none() && page.request.offset + PAGE_SIZE < page.total,
+                        applied
+                            && state.job.is_none()
+                            && page.request.offset + PAGE_SIZE < page.total,
                         egui::Button::new("Next"),
                     )
                     .clicked()
@@ -716,7 +876,11 @@ impl XcpView {
                 }
             });
             if page.candidates.is_empty() {
-                ui.label("No matching named DWARF variables.");
+                if applied && !state.search.is_empty() {
+                    ui.label("No matches. Check capitalization or select Show all.");
+                } else {
+                    ui.label("No matching named DWARF variables.");
+                }
             } else {
                 egui::ScrollArea::both()
                     .id_salt("xcp-symbol-results")
@@ -995,12 +1159,40 @@ impl XcpView {
         }
 
         ui.separator();
-        ui.strong("3  ECU readiness");
+        ui.strong("3  Offline draft check");
         let route = self.route().is_ok_and(|(_, _, source)| source.is_some());
         let logical_channel = self
             .logical_channel
             .as_ref()
             .is_some_and(|name| opened.definition.channels.contains_key(name));
+        let next = if !logical_channel {
+            Some("Select a project logical channel under Device and firmware.")
+        } else if !current {
+            Some("Select an available firmware ELF.")
+        } else if self.selected.is_empty() {
+            Some("Inspect the ELF and add at least one measurement.")
+        } else if widths.is_none() {
+            Some("Validate selection and resolve any errors in the ELF facts column.")
+        } else if let Some(Err(message)) = &plan {
+            Some(*message)
+        } else if self.event.parse::<u16>().is_err() {
+            Some("Enter the ECU event channel as a decimal number from 0 to 65535.")
+        } else if self.list.parse::<u16>().is_err() {
+            Some("Enter the DAQ list as a decimal number from 0 to 65535.")
+        } else if !route {
+            Some("Choose an observed source and enter distinct master and slave IDs.")
+        } else {
+            None
+        };
+        if let Some(step) = next {
+            ui.label(format!("Next step: {step}"));
+        } else {
+            components::status(
+                ui,
+                StatusKind::Success,
+                "Offline inputs complete. ECU compatibility remains unverified.",
+            );
+        }
         ui.label(if logical_channel {
             "Project channel: selected, runtime mapping not verified"
         } else {
@@ -1017,12 +1209,15 @@ impl XcpView {
         } else {
             "List/event: not specified"
         });
-        components::status(
-            ui,
-            StatusKind::Warning,
-            "ECU connection / identity / protection / DAQ capabilities: not established.",
-        );
-        components::status(ui, StatusKind::Neutral, "DAQ configuration and live samples: unavailable until the capture worker is connected to the XCP host and the ECU layout is validated.");
+        ui.label("The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Open ECU session").clicked() {
+                state.tab = Tab::Link;
+            }
+            if ui.button("Open virtual ECU").clicked() {
+                state.tab = Tab::Simulation;
+            }
+        });
         ui.small("Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
     }
 
@@ -1030,10 +1225,6 @@ impl XcpView {
         components::status(ui, StatusKind::Info, "Passive CAN / CAN FD packet monitor");
         ui.small("Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
         let Ok((request, response, source)) = self.route() else {
-            components::empty_state(
-                ui,
-                "Enter the two configured XCP CAN identifiers to display matching packets.",
-            );
             return;
         };
         ui.label(format!(
@@ -1049,21 +1240,24 @@ impl XcpView {
                 "Capture loss present: this packet view cannot prove complete ECU state.",
             );
         }
+        let mut scan = PacketScan::default();
         let matching: Vec<_> = snapshot
             .rows
             .iter()
             .rev()
             .filter(|event| {
                 let id = event.value.id();
-                event.channel.get() == self.channel
-                    && source.is_none_or(|source| event.id.source.get() == source)
-                    && id.is_extended() == self.extended
-                    && (id.raw() == request || id.raw() == response)
+                scan.accepts(
+                    event.channel.get() == self.channel
+                        && source.is_none_or(|source| event.id.source.get() == source),
+                    id.is_extended() == self.extended,
+                    id.raw() == request || id.raw() == response,
+                )
             })
             .take(128)
             .collect();
         if matching.is_empty() {
-            components::empty_state(ui, "No matching packets in the current page.");
+            components::empty_state(ui, scan.empty_hint());
             return;
         }
         ui.small(format!("{} matching packets (latest first, max 128). Raw timestamps are source-local; no clock synchronization claimed.", matching.len()));
@@ -1197,7 +1391,7 @@ fn packet_label(master: bool, pid: Option<u8>) -> &'static str {
 mod tests {
     use super::*;
 
-    mod fixture;
+    use crate::xcp_fixture as fixture;
 
     #[test]
     fn native_widget_renders_empty_loaded_and_packet_views_in_both_themes() {
@@ -1222,7 +1416,7 @@ mod tests {
         let render = |view: &mut XcpView, project: &ProjectUi, ctx: &egui::Context| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(egui::vec2(640.0, 420.0));
-                view.show(ui, &snapshot, project);
+                view.show(ui, &snapshot, project, None);
             });
             output.textures_delta.clear();
         };
@@ -1261,6 +1455,12 @@ mod tests {
                 render(&mut view, &project, &ctx);
                 view.request_id = "600".into();
                 view.response_id = "601".into();
+                view.runtime.borrow_mut().tab = Tab::Link;
+                render(&mut view, &project, &ctx);
+                view.runtime.borrow_mut().tab = Tab::Trend;
+                render(&mut view, &project, &ctx);
+                view.runtime.borrow_mut().tab = Tab::Simulation;
+                render(&mut view, &project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Packets;
                 render(&mut view, &project, &ctx);
             }
@@ -1353,6 +1553,20 @@ mod tests {
         assert_eq!(view.route(), Ok((0x600, 0x601, None)));
         assert_eq!(view.prescaler, 1);
         assert!(view.selected.is_empty());
+    }
+
+    #[test]
+    fn monitor_explains_the_closest_match_on_the_same_route() {
+        let mut scan = PacketScan::default();
+        assert!(scan.empty_hint().contains("No frames on this page"));
+        assert!(!scan.accepts(false, true, true));
+        assert!(scan.empty_hint().contains("Observed routes"));
+        assert!(!scan.accepts(true, false, true));
+        assert!(scan.empty_hint().contains("Extended ID"));
+        assert!(!scan.accepts(true, true, false));
+        assert!(!scan.accepts(false, false, false));
+        assert!(scan.empty_hint().contains("hex IDs"));
+        assert!(scan.accepts(true, true, true));
     }
 
     #[test]
