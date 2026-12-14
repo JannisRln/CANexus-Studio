@@ -90,11 +90,6 @@ pub struct TriggerPanel {
     status: Arc<TriggerStatus>,
     selected_snapshot: Option<(TriggerId, u64)>,
     message: Option<String>,
-    /// Engine slots consumed in the live session (edits and deletions never
-    /// free one before the session ends).
-    session_slots: usize,
-    /// Worst-case buffered frames reserved in the live session.
-    session_buffer: usize,
     /// A command was lost; the engine no longer matches the definitions.
     out_of_sync: bool,
 }
@@ -119,8 +114,6 @@ impl TriggerPanel {
             status: Arc::new(TriggerStatus::default()),
             selected_snapshot: None,
             message: None,
-            session_slots: 0,
-            session_buffer: 0,
             out_of_sync: false,
         }
     }
@@ -154,12 +147,10 @@ impl TriggerPanel {
         self.enqueue(TriggerCommand::LoggingOutcome { request, outcome });
     }
 
-    /// Engine slots and buffer frames in use: the live session's totals, or
-    /// what the definitions would use, leaving out `exclude`.
+    /// Engine slots and buffer frames the definitions use, leaving out
+    /// `exclude`. The engine frees a slot on deletion and swaps it in place
+    /// on an edit, so the definitions are the whole budget.
     fn budget(&self, exclude: Option<u64>) -> (usize, usize) {
-        if self.session.is_some() {
-            return (self.session_slots, self.session_buffer);
-        }
         self.defs
             .iter()
             .filter(|def| Some(def.key) != exclude)
@@ -174,8 +165,7 @@ impl TriggerPanel {
         let (slots, frames) = self.budget(exclude);
         if slots >= engine_slot_limit() {
             return Err(format!(
-                "All {} engine trigger slots of this session are used (edits and deletions \
-                 keep theirs); restart capture to reclaim slots",
+                "All {} engine trigger slots are used; delete a trigger first",
                 engine_slot_limit()
             ));
         }
@@ -183,20 +173,13 @@ impl TriggerPanel {
         if frames.saturating_add(bound) > engine_buffer_limit() {
             return Err(format!(
                 "Pre/post capture buffers would exceed the engine budget ({} of {} frames \
-                 reserved, this trigger needs {bound}); lower the frame counts or restart \
-                 capture to reclaim buffers",
+                 reserved, this trigger needs {bound}); lower the frame counts or delete a \
+                 trigger with capture",
                 frames,
                 engine_buffer_limit()
             ));
         }
         Ok(())
-    }
-
-    fn reserve(&mut self, config: &TriggerConfig) {
-        if self.session.is_some() {
-            self.session_slots += 1;
-            self.session_buffer = self.session_buffer.saturating_add(buffer_bound(config));
-        }
     }
 
     /// Adds a trigger from a draft (enabled), validating it first.
@@ -207,7 +190,6 @@ impl TriggerPanel {
         let engine_id = self.allocate_engine_id();
         let config = draft.build(engine_id)?;
         self.check_budget(&config, None)?;
-        self.reserve(&config);
         let key = self.next_key;
         self.next_key += 1;
         self.defs.push(Definition {
@@ -225,9 +207,9 @@ impl TriggerPanel {
         Ok(key)
     }
 
-    /// Replaces a definition. The engine cannot edit in place: the old slot
-    /// is disabled and a new one added, which resets this trigger's counters
-    /// and history.
+    /// Replaces a definition. The engine swaps the trigger atomically under a
+    /// new identifier, which resets this trigger's counters and history; a
+    /// rejected edit keeps the previous version running.
     pub fn update_definition(&mut self, key: u64, draft: TriggerDraft) -> Result<(), String> {
         let new_id = TriggerId(self.next_engine_id);
         let config = draft.build(new_id)?;
@@ -240,7 +222,6 @@ impl TriggerPanel {
             return Err("The previous edit of this trigger is still being applied".to_owned());
         }
         self.check_budget(&config, Some(key))?;
-        self.reserve(&config);
         self.next_engine_id = self.next_engine_id.saturating_add(1);
         let old_id = self.defs[index].engine_id;
         let enabled = self.defs[index].enabled;
@@ -322,14 +303,6 @@ impl TriggerPanel {
                         })
                 })
                 .collect();
-            self.session_slots = commands.len();
-            self.session_buffer = commands
-                .iter()
-                .map(|command| match command {
-                    TriggerCommand::Add { config, .. } => buffer_bound(config),
-                    _ => 0,
-                })
-                .sum();
             self.outbox.extend(commands);
         }
         while let Some(command) = self.outbox.pop_front() {
@@ -473,8 +446,7 @@ impl TriggerPanel {
         );
         let (slots, frames) = self.budget(None);
         ui.label(format!(
-            "Engine slots {slots}/{} · capture buffers {frames}/{} frames (edits and deletions \
-             keep their slot until capture restarts)",
+            "Engine slots {slots}/{} · capture buffers {frames}/{} frames",
             engine_slot_limit(),
             engine_buffer_limit()
         ));
@@ -1483,45 +1455,41 @@ mod tests {
     }
 
     #[test]
-    fn engine_slots_and_buffer_budget_are_enforced_with_a_clear_message() {
+    fn edits_and_deletions_never_exhaust_the_engine_budget() {
         let mut panel = TriggerPanel::new();
         let (link, _receiver) = TriggerLink::detached(1);
-        panel.sync(Some(&link), Some(&link));
-        let key = panel.add_definition(frame_draft("A", "1")).unwrap();
-        let mut slots = 1;
-        loop {
-            panel.defs[0].pending = None; // as if the engine confirmed it
-            match panel.update_definition(key, frame_draft("A", "1")) {
-                Ok(()) => slots += 1,
-                Err(error) => {
-                    assert!(error.contains("restart capture"), "{error}");
-                    break;
-                }
-            }
-            panel.sync(Some(&link), Some(&link));
-        }
-        assert_eq!(slots, engine_slot_limit(), "every slot is used, none lost");
-        assert!(panel.add_definition(frame_draft("B", "1")).is_err());
-
-        // Buffer budget: large pre/post counts run out before the slots do.
-        let mut panel = TriggerPanel::new();
         panel.sync(Some(&link), Some(&link));
         let mut big = frame_draft("big", "1");
         big.pre_frames = crate::trigger_model::MAX_CAPTURE_FRAMES;
         big.post_frames = crate::trigger_model::MAX_CAPTURE_FRAMES;
+        let bound = buffer_bound(&big.build(TriggerId(1)).unwrap());
         let key = panel.add_definition(big.clone()).unwrap();
-        let mut accepted = 1;
-        while {
-            panel.defs[0].pending = None;
-            panel.update_definition(key, big.clone()).is_ok()
-        } {
-            accepted += 1;
+        // Far more edits than the engine has slots or buffer for.
+        for _ in 0..3 * engine_slot_limit() {
+            panel.defs[0].pending = None; // as if the engine confirmed it
+            panel.update_definition(key, big.clone()).unwrap();
+            panel.sync(Some(&link), Some(&link));
         }
-        assert!(accepted < engine_slot_limit(), "{accepted}");
-        panel.defs[0].pending = None;
-        let error = panel.update_definition(key, big).unwrap_err();
-        assert!(error.contains("budget"), "{error}");
-        assert!(panel.add_definition(frame_draft("small", "1")).is_ok());
+        assert_eq!(panel.budget(None), (1, bound));
+        panel.remove_definition(key);
+        assert_eq!(panel.budget(None), (0, 0));
+
+        // Every allowed definition at its largest capture fits the engine,
+        // so the engine never refuses the panel for slots or buffers.
+        assert!(MAX_DEFINITIONS <= engine_slot_limit());
+        assert!(MAX_DEFINITIONS * bound <= engine_buffer_limit());
+        for index in 0..MAX_DEFINITIONS {
+            panel
+                .add_definition(frame_draft(&format!("T{index}"), "1"))
+                .unwrap();
+        }
+        for def in &mut panel.defs {
+            def.draft = big.clone();
+        }
+        assert_eq!(
+            panel.budget(None),
+            (MAX_DEFINITIONS, MAX_DEFINITIONS * bound)
+        );
     }
 
     #[test]

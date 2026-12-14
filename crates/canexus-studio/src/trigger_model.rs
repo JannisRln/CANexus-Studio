@@ -44,14 +44,15 @@ pub const MAX_TEXT_CHARS: usize = 64;
 /// Concurrently collecting snapshots per trigger.
 pub const SNAPSHOT_PENDING: usize = 2;
 
-/// Frames the engine may buffer across all of its trigger slots, hidden ones
-/// included (the engine cannot free a slot before the session ends).
+/// Frames the engine may buffer across all of its triggers (a deleted
+/// trigger frees its share).
 #[must_use]
 pub fn engine_buffer_limit() -> usize {
     EngineLimits::default().max_total_buffered_frames
 }
 
-/// Trigger slots of one engine (a session's triggers, edits and deletions).
+/// Trigger slots of one engine (one per live trigger; deletions free theirs
+/// and edits swap in place).
 #[must_use]
 pub fn engine_slot_limit() -> usize {
     EngineLimits::default().max_triggers
