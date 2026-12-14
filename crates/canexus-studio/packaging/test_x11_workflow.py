@@ -2099,7 +2099,9 @@ def verify_trace_columns_restart():
 def verify_canopen_virtual_network():
     """Exercise authorization, independent nodes, real virtual SDO, and fault UI."""
     find("CANopen", "page tab")
-    click("Simulation", "toggle button")
+    click("Back to network")
+    click("Network")
+    click("Simulation")
     find("Node 1", "toggle button")
     find("Node 2", "toggle button")
     click("Node 1", "toggle button")
@@ -2194,7 +2196,8 @@ def verify_canopen_virtual_network():
 def verify_canopen_descriptions():
     """Drive the installed CANopen workbench and inspect the real UI output."""
     find("CANopen", "page tab")
-    click("Device setup", "toggle button")
+    click("Network")
+    click("EDS / DCF setup")
     path = Path(os.environ["XDG_STATE_HOME"]) / "device.eds"
     original = path.read_bytes()
     enter("Absolute EDS/DCF file", str(path))
@@ -2224,7 +2227,7 @@ def verify_canopen_descriptions():
     assert path.read_bytes() == original, "read-only workbench changed the EDS"
     print("Passed CANopen native EDS import, filtering, PDO decode, bad-length rejection and read-only input", flush=True)
     verify_canopen_virtual_network()
-    click("Live network", "toggle button")
+    click("Back to network")
     find("Passive monitoring — no automatic CANopen transmission.", "label")
     find("Start a Vector hardware capture to monitor its selected logical channels.", "label")
     print("Passed CANopen live view does not expose virtual fixture nodes as hardware", flush=True)
