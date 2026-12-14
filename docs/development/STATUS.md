@@ -1,16 +1,25 @@
 # Implementation status
 
+## DEV-032 — Replay DBC message timing (2026-12-14)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-timing`, PR [#438](https://github.com/JannisRln/CANexus-Studio/pull/438) (retargeted to main after #437). Owned scope: `offline_source.rs` (player timing collector, session request/output, worker publication), `recording_ui.rs` (accessor), `msg_timing.rs` (replay flag, restart), `bus_stats_panel.rs` (replay heading), `main.rs` (replay table selection).
+- An open recording's replayed frames feed the Message timing table when no measurement runs; seek and range changes restart every stream. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2451 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+- Same PR: **Copy table** (all matching rows as tab-separated text) and shared `Arc` rows, so the per-frame UI snapshot copy no longer duplicates the table. After merging main (#439): 2460 local tests passed.
+
 ## DEV-011 — DBC descriptions and source lines in the Signal Explorer (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-011-dbc-descriptions`, stacked on #437 (shares `DbcMessageRef`). Owned scope: `dbc_library.rs` (`SignalDoc`, message line/description), `signals.rs` (row text, tooltips, search), demo DBC comments.
 - Consumes the core `CM_`/line metadata in the desktop: inline first description line, file:line tooltips, cycle time in the message summary, descriptions searchable. See [DEV-011 collision/metadata register](DEV-011-dbc-collision-filters.md#desktop-description-and-line-metadata-2026-12-14). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2451 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+- Follow-up: the Trace Inspector lists the DBC cycle time and description. Merged as `44af9af3` (PR [#439](https://github.com/JannisRln/CANexus-Studio/pull/439)) after all 6 applicable PR checks passed on `71999ab4` (2457 local tests after merging main).
 
 ## DEV-032 — Live DBC message timing in Bus Statistics (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/blissful-lamport-rxomr4`, base `ebb79139`. Owned scope: new `canexus-studio/src/msg_timing.rs`; `bus_stats.rs` (timing collector and snapshot field), `bus_stats_panel.rs` (Message timing section), `dbc_library.rs` (`DbcMessageRef::cycle_time`), `capture.rs` (timing request handoff and loss fences next to the bus statistics), `main.rs` (timeout choice field and per-frame offer), demo DBC cycle times. Open PRs #432/#435/#436 do not touch these files except `main.rs` (#436, other hunks).
 - Binds the DEV-032 core monitor and DBC cycle times to the live desktop capture: per received message mean/min/max period, jitter σ, mean deviation from `GenMsgCycleTime` and an explicit timeout (Off by default, 1.5×/2×/3× cycle time) judged at the newest frame of the same channel; capture loss fences every stream; new monitors per session and per configuration change. Details and limitations in [DEV-032 message timing](DEV-032-message-timing.md#live-desktop-binding-2026-12-14). Partial REQ-CAN-013 / REQ-TIME-001–003 coverage; no requirement promoted.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2449 passed, 0 failed, 57 ignored; 11 new including the virtual-capture integration test), `python scripts/check_project_state.py`. Synthetic egui render in both themes and densities only; no native GUI walkthrough, no Windows run, no hardware timing comparison. Replay binding remains open.
+- Merged as `5cc2396c` (PR [#437](https://github.com/JannisRln/CANexus-Studio/pull/437)) after all 7 PR checks passed on `8eb10410` (main `4738680` merged in; workspace Rust and project-state, native desktop on Windows/Linux, Windows layout recovery).
 
 ## DEV-025 · CANopen Network Explorer · In Progress
 
