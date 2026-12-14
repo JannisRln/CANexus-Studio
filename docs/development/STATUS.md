@@ -1,10 +1,17 @@
 # Implementation status
 
+## DEV-010 / DEV-029 — Project-mode Vector discovery feedback (2026-12-14)
+
+- In Progress; owner/session: Vector discovery UX session; branch `claude/sharp-ramanujan-wpcn75`, base `18676d75`. Owned scope: `canexus-studio/src/hardware_source.rs` (Device tab discovery and project-plan messages). No overlap with open PRs.
+- Owner report: a VN1640A "cannot be found" and Discover does not change the Device tab. In project mode, a successful discovery previously showed nothing (the found channels were never listed) and a project without declared channels only reported "must declare 1 to 8 channels". The Device tab now reports "N Vector channels found", lists the discovered channels while the project plan is incomplete, and directs the user to Project › Measurement configuration (Add channel). Discovery and capture logic are unchanged; no requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2409 passed, 0 failed, 57 ignored; 3 new in `hardware_source`). Not verified with a real VN1640A or on Windows natively.
+
 ## DEV-011 / DEV-032 — Typed DBC attributes and cycle time (2026-12-14)
 
 - In Progress; owner/session: DEV-011 attributes session; branch `claude/sharp-ramanujan-wpcn75`, base `5d8e0343`. Owned scope: new `canexus-core/src/dbc/attributes.rs`, attribute wiring in `dbc/import.rs`, `tests/dbc_attributes.rs`, DEV-011/DEV-032 documents. No open PRs at rebase (#419 merged, no overlap).
 - `BA_DEF_`/`BA_DEF_DEF_`/`BA_` are parsed and type-checked (INT, HEX, FLOAT, STRING, ENUM; bounds and defaults; every scope). Message values are retained per message, defaults resolve through `DbcImport::message_attribute` without per-message copies, and `DbcMessageMetadata::cycle_time` carries the validated `GenMsgCycleTime`. Attribute problems are warnings (four new diagnostic kinds), never import errors; single-line statements only. `DbcMessageMetadata` no longer implements `Eq` (attribute values may be floats). Binding the period to the DEV-032 timing consumer and timeout policy remain open. No requirement promoted.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2404 passed, 0 failed, 57 ignored; 6 new in `dbc_attributes`). Windows and exact-head CI pending.
+- Merged as `18676d75` (PR [#422](https://github.com/JannisRln/CANexus-Studio/pull/422)) after all 8 PR checks passed on `9228e7fc` (workspace Rust and project-state on Windows/Linux, smoke, Python workers).
 
 ## DEV-041 — Trigger engine remove and atomic replace (2026-12-14)
 

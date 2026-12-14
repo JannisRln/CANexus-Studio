@@ -1214,6 +1214,12 @@ pub(crate) fn vector_channel_timing(
     .map_err(|error| format!("{name}: {error}"))
 }
 
+/// Shown when an open project declares no channel: the discovered hardware is
+/// only used through declared, mapped project channels.
+pub(crate) const NO_PROJECT_CHANNELS: &str =
+    "The project declares no channels yet. Add one under Project \u{203a} Measurement \
+     configuration (Add channel), then map it to a discovered Vector channel.";
+
 /// Builds the complete project capture plan from saved mappings and discovery.
 /// No device is opened or selected by default; all declared channels must resolve.
 /// This pure validation can also be used for configuration-only UI feedback.
@@ -1233,9 +1239,14 @@ pub(crate) fn project_channels(
         ));
     }
     let definitions = &project.definition.channels;
-    if definitions.is_empty() || definitions.len() > MAX_HARDWARE_CHANNELS {
+    if definitions.is_empty() {
+        return Err(NO_PROJECT_CHANNELS.to_owned());
+    }
+    if definitions.len() > MAX_HARDWARE_CHANNELS {
         return Err(format!(
-            "Project must declare 1 to {MAX_HARDWARE_CHANNELS} channels for Vector capture"
+            "The project declares {} channels; Vector capture supports at most \
+             {MAX_HARDWARE_CHANNELS}",
+            definitions.len()
         ));
     }
     let mut channels: Vec<ChannelRequest> = Vec::with_capacity(definitions.len());
@@ -1481,6 +1492,7 @@ impl HardwareUi {
                 } else {
                     ui.label(error);
                 }
+                self.discovered_list_ui(ui);
                 return;
             }
         };
@@ -1542,9 +1554,29 @@ impl HardwareUi {
                 Discovery::Done(found) if found.channels.is_empty() => {
                     ui.label("No Vector channel found.");
                 }
-                _ => {}
+                Discovery::Done(found) => {
+                    ui.label(found_summary(found.channels.len()));
+                }
+                Discovery::Running(..) => {}
             }
         });
+    }
+
+    /// Read-only list of the discovered channels, for project mode where the
+    /// manual channel rows are not shown.
+    fn discovered_list_ui(&self, ui: &mut egui::Ui) {
+        let channels = self.discovered_channels();
+        if channels.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(format!("Discovered Vector channels ({})", channels.len()))
+            .id_salt("project-discovered-vector-channels")
+            .default_open(true)
+            .show(ui, |ui| {
+                for row in channels.iter().take(MAX_DISCOVERED) {
+                    ui.label(row.label());
+                }
+            });
     }
 
     /// Draws the manual setup controls. `locked` disables them during capture.
@@ -1606,6 +1638,15 @@ impl HardwareUi {
     #[cfg(test)]
     pub(crate) fn set_done(&mut self, found: Discovered) {
         self.adopt(found);
+    }
+}
+
+/// Discovery result line, e.g. "4 Vector channels found".
+fn found_summary(count: usize) -> String {
+    if count == 1 {
+        "1 Vector channel found".to_owned()
+    } else {
+        format!("{count} Vector channels found")
     }
 }
 
@@ -2206,6 +2247,94 @@ data_bitrate = 2000000
             ),
             declared: true,
         }
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Text painted by the Device tab in project mode.
+    fn project_device_text(ui_state: &mut HardwareUi, project: &LoadedProject) -> String {
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut draw = |ui: &mut egui::Ui| {
+            ui_state.discovery_ui(ui, false);
+            ui_state.project_setup_ui(ui, project, &[], 1);
+        };
+        // The first passes only load fonts; text shapes appear afterwards.
+        for _ in 0..3 {
+            let mut warmup = context.run_ui(input.clone(), &mut draw);
+            warmup.textures_delta.clear();
+        }
+        let mut output = context.run_ui(input, &mut draw);
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts.join("\n")
+    }
+
+    fn project_without_channels() -> LoadedProject {
+        canexus_project::load_str(
+            &std::env::temp_dir().join("canexus.toml"),
+            "schema_version = 1\n[project]\nname = \"Empty\"\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn project_without_channels_explains_where_to_declare_them() {
+        let project = project_without_channels();
+        let error = project_channels(&project, &[], &discovered(4).channels).unwrap_err();
+        assert_eq!(error, NO_PROJECT_CHANNELS);
+        assert!(error.contains("Measurement") && error.contains("Add channel"));
+    }
+
+    #[test]
+    fn project_mode_shows_the_discovery_result_and_the_found_channels() {
+        let project = project_without_channels();
+        let mut ui_state = HardwareUi::new();
+        let idle = project_device_text(&mut ui_state, &project);
+        assert!(
+            idle.contains("Press Discover to list Vector channels."),
+            "{idle}"
+        );
+
+        let found = discovered(4);
+        let labels: Vec<String> = found.channels.iter().map(ChannelRow::label).collect();
+        ui_state.set_done(found);
+        let text = project_device_text(&mut ui_state, &project);
+        assert!(text.contains("4 Vector channels found"), "{text}");
+        assert!(text.contains("Discovered Vector channels (4)"), "{text}");
+        for label in &labels {
+            assert!(text.contains(label.as_str()), "missing {label}: {text}");
+        }
+        assert!(
+            text.contains("The project declares no channels yet."),
+            "{text}"
+        );
+
+        ui_state.set_done(discovered(0));
+        let none = project_device_text(&mut ui_state, &project);
+        assert!(none.contains("No Vector channel found."), "{none}");
+        assert!(!none.contains("Discovered Vector channels"), "{none}");
+    }
+
+    #[test]
+    fn found_summary_uses_singular_and_plural() {
+        assert_eq!(found_summary(1), "1 Vector channel found");
+        assert_eq!(found_summary(4), "4 Vector channels found");
     }
 
     #[test]
