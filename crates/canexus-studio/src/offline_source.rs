@@ -891,6 +891,8 @@ pub struct OfflinePlayer<S: FrameSource> {
     time_origins: crate::trace_format::TimeOrigins,
     /// Start time of an imported log; `None` uses the PCAPNG packet time.
     wall_hint: Option<ImportWall>,
+    /// Opt-in trigger evaluation of the replayed frames.
+    triggers: Option<crate::replay_triggers::ReplayTriggers>,
 }
 
 impl<S: FrameSource> OfflinePlayer<S> {
@@ -938,7 +940,21 @@ impl<S: FrameSource> OfflinePlayer<S> {
             signals: None,
             time_origins,
             wall_hint,
+            triggers: None,
         })
+    }
+
+    /// Attaches trigger evaluation; it sees every emitted frame in replay
+    /// order while its enable switch is on.
+    pub(crate) fn set_triggers(&mut self, triggers: crate::replay_triggers::ReplayTriggers) {
+        self.triggers = Some(triggers);
+    }
+
+    /// Applies trigger panel commands and publishes the trigger status.
+    fn pump_triggers(&mut self) {
+        if let Some(triggers) = &mut self.triggers {
+            triggers.pump(false);
+        }
     }
 
     /// Delivers every emitted frame to the signal decoder and clears its
@@ -1019,6 +1035,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
         if let Some(feed) = &self.signals {
             feed.reset();
         }
+        if let Some(triggers) = &mut self.triggers {
+            triggers.jumped();
+        }
         if let Err(error) = self.engine.seek(now, target) {
             self.fail(&error);
         }
@@ -1039,6 +1058,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 self.clear_window();
                 if let Some(feed) = &self.signals {
                     feed.reset();
+                }
+                if let Some(triggers) = &mut self.triggers {
+                    triggers.jumped();
                 }
             }
             Err(ReplayError::Source(error)) => self.fail(&ReplayError::Source(error)),
@@ -1077,6 +1099,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
                         .iter()
                         .map(|frame| (frame.observed, frame.timeline_ns.saturating_sub(first))),
                 );
+            }
+            if let Some(triggers) = &mut self.triggers {
+                triggers.feed(&self.scratch);
             }
             for frame in self.scratch.drain(..) {
                 if self.window.len() == WINDOW_FRAMES {
@@ -1220,6 +1245,10 @@ enum Command {
 /// A running offline replay worker.
 pub struct OfflineSession {
     commands: mpsc::Sender<Command>,
+    /// The trigger panel's link to the replay trigger host.
+    triggers: crate::capture::TriggerLink,
+    /// "Evaluate triggers during replay" (off by default).
+    triggers_enabled: Arc<std::sync::atomic::AtomicBool>,
     cancel: CancelToken,
     output: Arc<Mutex<Snapshot>>,
     pages: Arc<Mutex<PageRequests>>,
@@ -1253,6 +1282,9 @@ impl OfflineSession {
         let wall_hint = source.wall_hint();
         let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
         player.set_signal_feed(signals);
+        let (replay_triggers, triggers, triggers_enabled) =
+            crate::replay_triggers::ReplayTriggers::new();
+        player.set_triggers(replay_triggers);
         let cancel = player.cancel_token();
         let output = Arc::new(Mutex::new(Snapshot::default()));
         let pages = Arc::new(Mutex::new(PageRequests::default()));
@@ -1274,6 +1306,8 @@ impl OfflineSession {
             .map_err(|error| format!("Cannot start replay worker: {error}"))?;
         Ok(Self {
             commands,
+            triggers,
+            triggers_enabled,
             cancel,
             output,
             pages,
@@ -1340,6 +1374,17 @@ impl OfflineSession {
     #[must_use]
     pub fn status(&self) -> PlayerStatus {
         *lock(&self.status)
+    }
+
+    /// The trigger panel's link to this replay's trigger host.
+    pub(crate) fn trigger_link(&self) -> crate::capture::TriggerLink {
+        self.triggers.clone()
+    }
+
+    /// Turns trigger evaluation of the replayed frames on or off.
+    pub(crate) fn set_triggers_enabled(&self, enabled: bool) {
+        self.triggers_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     /// Starts or resumes playback.
@@ -1416,6 +1461,7 @@ fn run_worker<S: FrameSource>(
         }
         let now = origin.elapsed();
         let next_due = player.poll(now);
+        player.pump_triggers();
         let current = player.status(now);
         *lock(status) = current;
         let anchors = *lock(pages);
@@ -1494,6 +1540,45 @@ mod tests {
         let status = player.status(Duration::ZERO);
         assert_eq!(status.emitted, 100);
         assert!(!status.truncated);
+    }
+
+    #[test]
+    fn replayed_frames_fire_triggers_only_when_enabled_and_seek_restarts() {
+        use canexus_core::trigger::{
+            Condition, FrameCondition, IdMatch, TriggerAction, TriggerBuilder, TriggerId,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 20, 1 << 20);
+        let mut player = player(open(&set).unwrap());
+        let (triggers, link, enabled) = crate::replay_triggers::ReplayTriggers::new();
+        player.set_triggers(triggers);
+        let config = TriggerBuilder::new(
+            TriggerId(1),
+            Condition::frame(FrameCondition::any().with_id(IdMatch::exact(
+                canexus_core::can::CanId::standard(0x105).unwrap(),
+            ))),
+        )
+        .action(TriggerAction::bookmark("0x105"))
+        .build();
+        link.send(crate::trigger_host::TriggerCommand::Add {
+            config,
+            enabled: true,
+        })
+        .unwrap();
+        player.pump_triggers();
+        drain(&mut player);
+        player.pump_triggers();
+        assert!(link.status().bookmarks.is_empty(), "off by default");
+        enabled.store(true, std::sync::atomic::Ordering::Release);
+        player.seek(Duration::ZERO, 0);
+        drain(&mut player);
+        if let Some(triggers) = &mut player.triggers {
+            triggers.pump(true);
+        }
+        let status = link.status();
+        assert_eq!(status.bookmarks.len(), 1);
+        assert_eq!(status.bookmarks[0].sequence, Some(5));
+        assert_eq!(status.engine.time_regressions, 0);
     }
 
     #[test]

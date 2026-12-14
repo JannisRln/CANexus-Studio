@@ -146,7 +146,9 @@ impl Drop for Job {
 #[derive(Default)]
 pub(super) struct RecoveryUi {
     source: String,
+    source_picker: crate::file_picker::FilePicker,
     destination: String,
+    destination_picker: crate::file_picker::FilePicker,
     confirmed_inactive: bool,
     job: Option<Job>,
     message: Option<(bool, String)>,
@@ -204,6 +206,15 @@ impl RecoveryUi {
                 {
                     self.confirmed_inactive = false;
                 }
+                if self
+                    .source_picker
+                    .browse(ui, &mut self.source, "Choose recovery source", || {
+                        craft_dialogs::FileDialog::open()
+                            .filter("Recording", &["pcapng", "mf4", "partial"])
+                    })
+                {
+                    self.confirmed_inactive = false;
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("New salvage file");
@@ -211,6 +222,12 @@ impl RecoveryUi {
                     egui::TextEdit::singleline(&mut self.destination)
                         .desired_width(280.0)
                         .hint_text("absolute path outside the original directory"),
+                );
+                self.destination_picker.browse(
+                    ui,
+                    &mut self.destination,
+                    "Choose salvage file",
+                    || craft_dialogs::FileDialog::save().filter("Recording", &["pcapng", "mf4"]),
                 );
             });
             ui.checkbox(

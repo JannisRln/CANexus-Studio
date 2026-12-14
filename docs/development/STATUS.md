@@ -14,8 +14,15 @@
 ## DEV-008 — Trace export defaults to the project folder (2026-12-14)
 
 - In Progress; owner/session: Trace export default session; branch `claude/sharp-ramanujan-wpcn75`, base `167f1707`. Owned scope: `canexus-studio/src/trace_tools.rs` (export dialog), `main.rs` (project folder passed to the Trace views). No overlap with open PRs.
-- Owner request: exports should default to the project folder. With an open project, the export dialog prefills `<project>/trace-YYYYMMDD-HHMMSS.<ext>` and shows the project-write option as ticked (DEV-DEC-033). Typed paths are kept; there is no default without a project. This diverges from Proposed REQ-PROJ-005 for exports only and is recorded for requirement review; no requirement promoted.
+- Owner request: exports should default to the project folder. With an open project, the export dialog prefills `<project>/trace-YYYYMMDD-HHMMSS.<ext>` and shows the project-write option as ticked (DEV-DEC-033). Typed paths are kept; there is no default without a project. Owner-approved amendment of REQ-PROJ-005 (export exception; status stays Proposed); no requirement promoted.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2423 passed, 0 failed, 57 ignored; 2 new). No native GUI session.
+- Merged as `7516f777` (PR [#426](https://github.com/JannisRln/CANexus-Studio/pull/426)) after all 7 PR checks passed on `02800191` (workspace Rust and project-state, native desktop on Windows/Linux, Windows layout recovery). Native export dialog confirmation by the owner pending.
+
+## DEV-025 — Native file dialogs
+
+Codex on `feat/DEV-025-native-dialogs`, [PR #427](https://github.com/JannisRln/CANexus-Studio/pull/427), updated to `7516f77`. Studio now uses the pinned craft-dialogs queue for file, folder and save requests. Existing validation and explicit actions remain in each form. This supersedes the inline picker in the historical launcher evidence. Save dialogs use the suggested export path from PR #426.
+
+Local Linux X11 smoke with Zenity verified selecting a TOML file into the launcher and cancelling folder selection without changing the path. Craft override tests exercise file, folder and save routing. Local Studio Clippy and 1,023 tests passed with eight ignored after integrating #426. The X11 startup and restart test passed with a private D-Bus FileChooser fixture that verifies the parent window and single-directory request. Interactive Windows and Linux portal checks remain open.
 
 ## DEV-029 / DEV-035 — Graphical project DBC management (2026-12-14)
 
@@ -44,6 +51,19 @@
 - `BA_DEF_`/`BA_DEF_DEF_`/`BA_` are parsed and type-checked (INT, HEX, FLOAT, STRING, ENUM; bounds and defaults; every scope). Message values are retained per message, defaults resolve through `DbcImport::message_attribute` without per-message copies, and `DbcMessageMetadata::cycle_time` carries the validated `GenMsgCycleTime`. Attribute problems are warnings (four new diagnostic kinds), never import errors; single-line statements only. `DbcMessageMetadata` no longer implements `Eq` (attribute values may be floats). Binding the period to the DEV-032 timing consumer and timeout policy remain open. No requirement promoted.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2404 passed, 0 failed, 57 ignored; 6 new in `dbc_attributes`). Windows and exact-head CI pending.
 - Merged as `18676d75` (PR [#422](https://github.com/JannisRln/CANexus-Studio/pull/422)) after all 8 PR checks passed on `9228e7fc` (workspace Rust and project-state on Windows/Linux, smoke, Python workers).
+
+## DEV-032 — DBC cycle times as message timing periods (2026-12-14)
+
+- In Progress; owner/session: DEV-032 timing session; branch `claude/sharp-ramanujan-wpcn75`, base `d2b0ceb8`. Owned scope: new `canexus-core/src/statistics/dbc_timing.rs` and `tests/dbc_timing.rs`, `canexus-cli/src/message_timing_cli.rs` and `tests/message_timing.rs`, DEV-032 documents. Open PR #429 (DEV-025 desktop start page) does not overlap.
+- `dbc_timing_configs` derives timing configurations from validated `GenMsgCycleTime` (expected period) with an explicit `TimeoutPolicy` (none, percent of cycle, fixed); `canexus-cli message-timing … --dbc FILE [--timeout-percent N | --timeout-ms N]` reports every cyclic message of a recording. REQ-CAN-013/REQ-TIME-001–003 partial; no requirement promoted. Live/replay desktop binding remains open.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2432 passed, 0 failed, 57 ignored; 1 new core unit, 4 integration, 2 CLI process tests) and `python scripts/check_project_state.py` passed. Windows and exact-head CI pending.
+
+## DEV-041 — Run-script action and opt-in replay triggers (2026-12-14)
+
+- In Progress; owner/session: DEV-041 script/replay session; branch `claude/sharp-ramanujan-wpcn75`, base `7516f777`. Owned scope: desktop `trigger_host.rs`, `trigger_actions.rs`, `trigger_model.rs`, `trigger_panel.rs`, new `replay_triggers.rs`, the trigger hooks in `capture.rs`, `offline_source.rs`, `recording_ui.rs`, `script_ui.rs`, `project_ui.rs`, `main.rs`; REQ-TX-012 and REQ-PROJ-005 rows; DEV-041 documents. No open PRs at start; no overlap.
+- Owner direction (DEV-DEC-034): InvokeScript is dispatched to the Script Manager under its own gates (enabled row, approved launch, interpreter; never twice while running). "Evaluate triggers during replay" (off by default) feeds replayed frames to a trigger host on the replay worker; Bookmark/Notify/Run script run, TX and logging are suppressed and counted; a position jump restarts evaluation. REQ-TX-012 amended (stays Proposed); REQ-PROJ-005 export exception from DEV-DEC-033 written into the requirement (stays Proposed). No requirement promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2433 passed, 0 failed, 57 ignored; new host, actions, model, panel, Script Manager, replay-runtime and offline-player tests) and `python scripts/check_project_state.py` passed. Windows and exact-head CI pending; no native GUI check of the new controls and no real-Python trigger-started run.
+- Merged as `947d2469` (PR [#428](https://github.com/JannisRln/CANexus-Studio/pull/428)) after all 7 PR checks passed on `38478ff8` (workspace Rust, project-state and native desktop on Windows/Linux, Windows layout recovery). Native GUI and real-Python trigger runs remain unverified.
 
 ## DEV-041 — Trigger engine remove and atomic replace (2026-12-14)
 

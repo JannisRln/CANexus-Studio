@@ -32,6 +32,7 @@ mod recording_controller;
 #[cfg(test)]
 mod recording_fixtures;
 mod recording_ui;
+mod replay_triggers;
 mod script_ui;
 mod send_engine;
 mod send_list_file;
@@ -2967,6 +2968,7 @@ struct PendingPlotJump {
 
 struct App {
     layout: Layout<Panel>,
+    native_dialogs: file_picker::NativeDialogs,
     next_dock: craft_next_host::Host,
     next_dock_smoke: Option<Instant>,
     native_monitors: native_monitors::MonitorTracker,
@@ -3472,6 +3474,7 @@ impl App {
             } else {
                 layout
             },
+            native_dialogs: Default::default(),
             next_dock: craft_next_host::Host::default(),
             next_dock_smoke: None,
             native_monitors: native_monitors::MonitorTracker::default(),
@@ -6173,6 +6176,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.native_dialogs.poll();
         self.next_dock.begin_pass(ui.ctx(), frame);
         if self.project_first {
             self.shell_preferences.tick(ui.ctx());
@@ -6273,6 +6277,7 @@ impl eframe::App for App {
             if self.project.is_loading() {
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
+            self.native_dialogs.show(ui.ctx(), Some(frame));
             return;
         }
         if !self.workspace_exit_pending
@@ -6607,13 +6612,22 @@ impl eframe::App for App {
         if tx.is_none() {
             self.send.reset_session();
         }
-        let trigger_link = self
+        let live_trigger_link = self
             .capture
             .as_ref()
             .filter(|capture| !capture.is_stopping())
             .map(Capture::triggers);
+        // Opt-in replay evaluation (DEV-041); a live capture takes precedence.
+        let replay_trigger_link = self
+            .recording
+            .offline_triggers(live_trigger_link.is_none() && self.trigger.replay_enabled());
+        self.trigger
+            .set_replay_source(replay_trigger_link.is_some());
+        let trigger_link = live_trigger_link.or(replay_trigger_link);
         if let Some(capture) = &self.capture {
             self.trigger_last = Some(capture.triggers());
+        } else if let Some(link) = &trigger_link {
+            self.trigger_last = Some(link.clone());
         }
         // Trigger actions reach the worker and the recorder even while the
         // Send and Trigger tabs are hidden.
@@ -6633,7 +6647,16 @@ impl eframe::App for App {
                 };
                 self.trigger.report_logging(request, outcome);
             }
+            for request in link.take_scripts() {
+                let outcome = match self.trigger.script_expression(request.script) {
+                    Some(expression) => self.project.start_script_for_trigger(&expression),
+                    None => trigger_host::ScriptOutcome::NotFound,
+                };
+                self.trigger.report_script(request, outcome);
+            }
         }
+        self.trigger
+            .set_project_scripts(self.project.script_expressions());
         // The worker publishes bounded service snapshots only while the panel is visible.
         let service_link = self
             .capture
@@ -7102,6 +7125,7 @@ impl eframe::App for App {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
+        self.native_dialogs.show(ui.ctx(), Some(frame));
     }
 }
 

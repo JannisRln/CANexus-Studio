@@ -569,6 +569,7 @@ impl PdoEditor {
 #[derive(Default)]
 pub(crate) struct DescriptionWorkbench {
     path: String,
+    picker: crate::file_picker::FilePicker,
     node: String,
     job: Option<LoadJob>,
     loaded: Option<Loaded>,
@@ -937,6 +938,27 @@ impl DescriptionWorkbench {
                     .char_limit(MAX_PATH),
             )
             .labelled_by(label.id);
+            if crate::file_picker::browse_button(ui, "Choose EDS/DCF file") {
+                self.picker.open(
+                    ui,
+                    "Choose EDS/DCF file",
+                    crate::file_picker::FileFilter {
+                        extensions: &["eds", "dcf"],
+                    },
+                    &self.path,
+                    self.project_dir.as_deref(),
+                );
+            }
+            if let Some(path) = self.picker.ui(ui) {
+                if let Some(dir) = &self.project_dir {
+                    match crate::file_picker::project_relative(dir, &path) {
+                        Ok(relative) => self.path = relative,
+                        Err(error) => self.error = Some(error),
+                    }
+                } else {
+                    self.path = path.display().to_string();
+                }
+            }
             if self.project_dir.is_some() {
                 let label = ui.label("Logical CAN channel");
                 let mut channel = self.binding_channel + 1;

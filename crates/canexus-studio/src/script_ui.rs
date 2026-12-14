@@ -38,6 +38,7 @@ use std::{
 
 use crate::file_picker::{browse_button, project_relative, FileFilter, FilePicker};
 use crate::service_link::LiveService;
+use crate::trigger_host::ScriptOutcome;
 use crate::write_console::{RunLines, Severity};
 
 mod preferences;
@@ -46,7 +47,6 @@ use preferences::Preferences;
 /// Python scripts only; the chosen file must lie inside the project folder.
 const PYTHON_FILTER: FileFilter = FileFilter {
     extensions: &["py"],
-    allow_folder: false,
 };
 
 const QUEUE: usize = 16;
@@ -730,8 +730,9 @@ pub(crate) struct ScriptUi {
     selected: Option<usize>,
     filter: String,
     new_reference: String,
-    /// In-app file picker for the Python source field.
+    /// Native file picker for the Python source field.
     file_picker: FilePicker,
+    interpreter_picker: crate::file_picker::FilePicker,
     browse_error: Option<String>,
     pending_references: Option<Vec<String>>,
     saving_references: bool,
@@ -739,6 +740,7 @@ pub(crate) struct ScriptUi {
     project_open: Arc<AtomicBool>,
     interpreter: String,
     editor: String,
+    editor_picker: crate::file_picker::FilePicker,
     approved: bool,
     use_live: bool,
     live: Option<LiveService>,
@@ -765,7 +767,9 @@ impl ScriptUi {
         self.saving_references = false;
         self.filter.clear();
         self.new_reference.clear();
-        self.file_picker.visible = false;
+        self.file_picker = Default::default();
+        self.interpreter_picker = Default::default();
+        self.editor_picker = Default::default();
         self.browse_error = None;
         self.blocked_live = self.live.take().or(self.blocked_live.take());
         self.approved = false;
@@ -1083,6 +1087,36 @@ impl ScriptUi {
         Ok(())
     }
 
+    /// Script expressions of the open project, in `canexus.toml` order.
+    pub(crate) fn expressions(&self) -> Vec<String> {
+        self.rows.iter().map(|row| row.expression.clone()).collect()
+    }
+
+    /// Starts a project script for a trigger action (DEV-041). Uses exactly
+    /// the gates and run semantics of the manager's own Run: the row must be
+    /// enabled, the launch approved and the interpreter set. A running script
+    /// is not started twice.
+    pub(crate) fn start_for_trigger(&mut self, expression: &str) -> ScriptOutcome {
+        let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| row.expression == expression)
+        else {
+            return ScriptOutcome::NotFound;
+        };
+        let name = self.rows[index]
+            .relative
+            .clone()
+            .unwrap_or_else(|| expression.to_owned());
+        if self.rows[index].busy() {
+            return ScriptOutcome::AlreadyRunning(name);
+        }
+        match self.start(index, None) {
+            Ok(()) => ScriptOutcome::Started(name),
+            Err(reason) => ScriptOutcome::Refused(name, reason),
+        }
+    }
+
     fn open_editor(&mut self, index: usize) -> Result<(), String> {
         let row = self.rows.get(index).ok_or("Select a script")?;
         let editor = PathBuf::from(self.editor.trim());
@@ -1158,6 +1192,7 @@ impl ScriptUi {
                 self.browse_error = None;
                 let project_dir = self.context.as_ref().map(|c| c.project_dir().to_path_buf());
                 self.file_picker.open(
+                    ui,
                     "Choose a Python file inside the project",
                     PYTHON_FILTER,
                     &self.new_reference,
@@ -1305,6 +1340,14 @@ impl ScriptUi {
             {
                 self.approved = false;
             }
+            if self.interpreter_picker.browse(
+                ui,
+                &mut self.interpreter,
+                "Choose CPython executable",
+                craft_dialogs::FileDialog::open,
+            ) {
+                self.approved = false;
+            }
         });
         components::toolbar_group(ui, |ui| {
             components::text_field(
@@ -1314,6 +1357,12 @@ impl ScriptUi {
                     .char_limit(4096)
                     .hint_text("Absolute path to Code / VS Code"),
                 false,
+            );
+            self.editor_picker.browse(
+                ui,
+                &mut self.editor,
+                "Choose external editor executable",
+                craft_dialogs::FileDialog::open,
             );
         });
         let previous_mode = self.use_live;
@@ -1959,6 +2008,42 @@ mod tests {
         assert!(ui.rows.is_empty());
         assert!(!ui.approved);
         assert!(ui.worker.is_none());
+    }
+
+    #[test]
+    fn trigger_starts_use_the_manager_gates_and_never_launch_unapproved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        std::fs::write(&file, "schema_version = 1\n[project]\nname = \"Scripts\"\n[resources]\nscripts = [\"test.py\"]\n").unwrap();
+        std::fs::write(
+            dir.path().join("test.py"),
+            "raise RuntimeError('must not run')",
+        )
+        .unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let mut ui = ScriptUi::default();
+        ui.set_project(Some(&project));
+        assert_eq!(ui.expressions(), vec!["test.py".to_owned()]);
+        assert_eq!(ui.start_for_trigger("other.py"), ScriptOutcome::NotFound);
+        // Not enabled and not approved: refused, no worker is created.
+        assert!(matches!(
+            ui.start_for_trigger("test.py"),
+            ScriptOutcome::Refused(name, _) if name == "test.py"
+        ));
+        ui.rows[0].enable(true);
+        assert!(matches!(
+            ui.start_for_trigger("test.py"),
+            ScriptOutcome::Refused(..)
+        ));
+        assert!(ui.worker.is_none());
+        // A run still in progress is not started twice.
+        ui.rows[0].run = Some(Ticket::new(false));
+        assert_eq!(
+            ui.start_for_trigger("test.py"),
+            ScriptOutcome::AlreadyRunning("test.py".to_owned())
+        );
+        ui.set_project(None);
+        assert_eq!(ui.start_for_trigger("test.py"), ScriptOutcome::NotFound);
     }
 
     fn wait_for(ticket: &Ticket, predicate: impl Fn(&RunView) -> bool) -> Arc<RunView> {

@@ -15,8 +15,8 @@ use canexus_core::{
     event::{ChannelId, EventDirection},
     trigger::{
         CaptureConfig, CompareOp, Condition, DataMatch, EngineLimits, FrameCondition, IdMatch,
-        RearmPolicy, SignalCondition, SignalTest, TriggerAction, TriggerBuilder, TriggerConfig,
-        TriggerId, MAX_COUNT, MAX_DATA_MATCH_BYTES,
+        RearmPolicy, ScriptId, SignalCondition, SignalTest, TriggerAction, TriggerBuilder,
+        TriggerConfig, TriggerId, MAX_COUNT, MAX_DATA_MATCH_BYTES,
     },
 };
 
@@ -24,6 +24,47 @@ use crate::{
     diagnostics::parse_hex_bytes, send_engine::RowId, trigger_actions::job_ref_of,
     trigger_host::LOGGING_TARGET,
 };
+
+/// Distinct project scripts a panel can reference in one desktop session.
+pub const MAX_SCRIPT_REFERENCES: usize = 256;
+
+/// Maps project script expressions (as listed in `canexus.toml`) to the
+/// [`ScriptId`]s carried by trigger actions. An expression keeps its id for
+/// the registry's lifetime, so a request in flight still names the same
+/// script after the trigger was edited. Bounded by [`MAX_SCRIPT_REFERENCES`].
+#[derive(Debug, Default)]
+pub struct ScriptRegistry {
+    expressions: std::cell::RefCell<Vec<String>>,
+}
+
+impl ScriptRegistry {
+    /// The id of `expression`, assigning the next free one on first use.
+    pub fn intern(&self, expression: &str) -> Result<ScriptId, String> {
+        let mut expressions = self.expressions.borrow_mut();
+        let index = match expressions.iter().position(|known| known == expression) {
+            Some(index) => index,
+            None => {
+                if expressions.len() >= MAX_SCRIPT_REFERENCES {
+                    return Err(format!(
+                        "At most {MAX_SCRIPT_REFERENCES} distinct scripts per session"
+                    ));
+                }
+                expressions.push(expression.to_owned());
+                expressions.len() - 1
+            }
+        };
+        u32::try_from(index)
+            .map(ScriptId)
+            .map_err(|_| "Script reference out of range".to_owned())
+    }
+
+    /// The expression an id was assigned to.
+    #[must_use]
+    pub fn expression(&self, id: ScriptId) -> Option<String> {
+        let index = usize::try_from(id.0).ok()?;
+        self.expressions.borrow().get(index).cloned()
+    }
+}
 
 /// Largest number of conditions combined by one AND/OR (one level only).
 pub const MAX_GROUP_LEAVES: usize = 4;
@@ -552,6 +593,9 @@ pub struct TriggerDraft {
     pub start_logging: bool,
     /// Stop the recorder on each firing (ignored if not recording).
     pub stop_logging: bool,
+    /// Project script (its `canexus.toml` expression) to start on each
+    /// firing; the Script Manager's gates still apply.
+    pub run_script: Option<String>,
 }
 
 impl TriggerDraft {
@@ -575,6 +619,7 @@ impl TriggerDraft {
             tx_actions: Vec::new(),
             start_logging: false,
             stop_logging: false,
+            run_script: None,
         }
     }
 
@@ -623,10 +668,23 @@ impl TriggerDraft {
         }
     }
 
-    /// Validates the form and builds the typed trigger with the builder.
+    /// Validates the form and builds the typed trigger with the builder,
+    /// using a private script registry (script ids are then only meaningful
+    /// within this call; see [`Self::build_with`]).
     ///
     /// The engine validates once more when the trigger is added.
+    #[cfg(test)]
     pub fn build(&self, id: TriggerId) -> Result<TriggerConfig, String> {
+        self.build_with(id, &ScriptRegistry::default())
+    }
+
+    /// Validates the form and builds the typed trigger, resolving a script
+    /// action through `scripts`.
+    pub fn build_with(
+        &self,
+        id: TriggerId,
+        scripts: &ScriptRegistry,
+    ) -> Result<TriggerConfig, String> {
         let expected = match self.combine {
             Combine::Single => 1..=1,
             Combine::And | Combine::Or => MIN_GROUP_LEAVES..=MAX_GROUP_LEAVES,
@@ -718,6 +776,12 @@ impl TriggerDraft {
             builder = builder.action(TriggerAction::StopLogging {
                 target: LOGGING_TARGET,
             });
+        }
+        if let Some(expression) = &self.run_script {
+            if expression.trim().is_empty() {
+                return Err("Choose a project script for the script action".to_owned());
+            }
+            builder = builder.action(TriggerAction::invoke_script(scripts.intern(expression)?));
         }
         Ok(builder.build())
     }
@@ -966,6 +1030,38 @@ mod tests {
             draft.condition_summary(),
             "ANY OF (Frame any ch ID 0x1 OR 50 ms after start)"
         );
+    }
+
+    #[test]
+    fn script_action_resolves_through_the_registry() {
+        let registry = ScriptRegistry::default();
+        let mut draft = TriggerDraft::new("T");
+        draft.run_script = Some("scripts/b.py".to_owned());
+        registry.intern("scripts/a.py").unwrap();
+        let config = draft.build_with(TriggerId(1), &registry).unwrap();
+        assert!(config
+            .actions
+            .contains(&TriggerAction::invoke_script(ScriptId(1))));
+        assert_eq!(
+            registry.expression(ScriptId(1)).as_deref(),
+            Some("scripts/b.py")
+        );
+        // Building again keeps the id; unknown ids resolve to nothing.
+        draft.build_with(TriggerId(2), &registry).unwrap();
+        assert_eq!(registry.intern("scripts/b.py"), Ok(ScriptId(1)));
+        assert_eq!(registry.expression(ScriptId(9)), None);
+        draft.run_script = Some("  ".to_owned());
+        assert!(draft.build_with(TriggerId(3), &registry).is_err());
+    }
+
+    #[test]
+    fn script_registry_is_bounded() {
+        let registry = ScriptRegistry::default();
+        for index in 0..MAX_SCRIPT_REFERENCES {
+            registry.intern(&format!("s{index}.py")).unwrap();
+        }
+        assert!(registry.intern("one-more.py").is_err());
+        assert_eq!(registry.intern("s0.py"), Ok(ScriptId(0)));
     }
 
     #[test]

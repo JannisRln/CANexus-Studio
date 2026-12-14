@@ -311,6 +311,7 @@ pub(crate) struct BookmarkStore {
     persistence_disabled: bool,
     edit: Option<((u64, u64), String)>,
     export_path: String,
+    picker: crate::file_picker::FilePicker,
     export_overwrite: bool,
     export_job: Option<mpsc::Receiver<Result<(), String>>>,
 }
@@ -329,6 +330,7 @@ impl Default for BookmarkStore {
             persistence_disabled: false,
             edit: None,
             export_path: String::new(),
+            picker: Default::default(),
             export_overwrite: false,
             export_job: None,
         }
@@ -1043,6 +1045,10 @@ impl BookmarkStore {
                     .hint_text("Absolute path of the CSV file")
                     .desired_width(220.0),
             );
+            self.picker
+                .browse(ui, &mut self.export_path, "Choose CSV export file", || {
+                    craft_dialogs::FileDialog::save().filter("CSV", &["csv"])
+                });
             ui.checkbox(&mut self.export_overwrite, "Replace");
             let ready = !self.export_path.trim().is_empty() && self.export_job.is_none();
             if ui

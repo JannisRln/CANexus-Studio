@@ -92,6 +92,7 @@ pub struct SendPanel {
     picker_filter: String,
     /// Path typed for the send list file buttons.
     list_path: String,
+    picker: crate::file_picker::FilePicker,
     sequences: SequencePanel,
     generator: generator::GeneratorPanel,
     status: TxStatus,
@@ -133,6 +134,7 @@ impl SendPanel {
             message: None,
             picker_filter: String::new(),
             list_path: String::new(),
+            picker: Default::default(),
             sequences: SequencePanel::new(),
             generator: generator::GeneratorPanel::default(),
             status: TxStatus::default(),
@@ -789,6 +791,21 @@ impl SendPanel {
                  loading never starts anything.",
             )
             .accessible_name("Send list file path");
+            if crate::file_picker::browse_button(ui, "Choose existing send list") {
+                self.picker.open(
+                    ui,
+                    "Choose send list",
+                    crate::file_picker::FileFilter { extensions: &["toml"] },
+                    &self.list_path,
+                    None,
+                );
+            }
+            if ui.button("Save as…").clicked() {
+                self.picker.save(ui, "Choose send list destination", "toml", &self.list_path);
+            }
+            if let Some(path) = self.picker.ui(ui) {
+                self.list_path = path.display().to_string();
+            }
             let has_path = !self.list_path.trim().is_empty();
             if ui
                 .add_enabled(has_path, egui::Button::new("Save list"))

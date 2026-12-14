@@ -12,8 +12,8 @@ use crate::{
         Target,
     },
     signal_store::SignalFeed,
-    trigger_actions::{dispatch, LoggingQueue},
-    trigger_host::{LoggingRequest, TriggerCommand, TriggerHost, TriggerStatus},
+    trigger_actions::{dispatch, LoggingQueue, ScriptQueue},
+    trigger_host::{LoggingRequest, ScriptRequest, TriggerCommand, TriggerHost, TriggerStatus},
     tx_service::{
         project_facts, DesktopProjectInfo, DesktopTraceProvider, DesktopTxAuthority, GateShared,
         ServiceStartGate, TraceView, TxGate,
@@ -598,6 +598,8 @@ pub struct TriggerLink {
     status: Arc<Mutex<Arc<TriggerStatus>>>,
     /// Logging requests for the UI thread.
     logging: LoggingQueue,
+    /// Script requests for the UI thread.
+    scripts: ScriptQueue,
     session: u64,
 }
 
@@ -630,10 +632,44 @@ impl TriggerLink {
             .collect()
     }
 
+    /// Takes the script requests that firing triggers forwarded (at most
+    /// [`crate::trigger_actions::SCRIPT_QUEUE_LIMIT`]); the UI hands them to
+    /// the Script Manager on its next frame.
+    #[must_use]
+    pub fn take_scripts(&self) -> Vec<ScriptRequest> {
+        self.scripts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
+
     /// Identifier of the capture session this link belongs to.
     #[must_use]
     pub const fn session(&self) -> u64 {
         self.session
+    }
+
+    /// A link whose trigger host runs outside the capture worker (offline
+    /// replay, DEV-041). Each call is a new trigger session, so the panel
+    /// re-sends its definitions. Logging requests are never forwarded.
+    pub(crate) fn hosted_elsewhere() -> (Self, TriggerEnds) {
+        let (commands, receiver) = mpsc::sync_channel(TRIGGER_COMMAND_QUEUE);
+        let status = Arc::new(Mutex::new(Arc::new(TriggerStatus::default())));
+        let scripts = ScriptQueue::default();
+        let ends = TriggerEnds {
+            commands: receiver,
+            status: Arc::clone(&status),
+            scripts: Arc::clone(&scripts),
+        };
+        let link = Self {
+            commands,
+            status,
+            logging: LoggingQueue::default(),
+            scripts,
+            session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+        };
+        (link, ends)
     }
 
     /// Replaces the published status, for tests of a detached link.
@@ -650,10 +686,21 @@ impl TriggerLink {
             commands,
             status: Arc::new(Mutex::new(Arc::new(TriggerStatus::default()))),
             logging: LoggingQueue::default(),
+            scripts: ScriptQueue::default(),
             session,
         };
         (link, receiver)
     }
+}
+
+/// Host-side ends of a [`TriggerLink::hosted_elsewhere`] link.
+pub(crate) struct TriggerEnds {
+    /// Commands from the panel.
+    pub commands: mpsc::Receiver<TriggerCommand>,
+    /// Status slot the host publishes into.
+    pub status: Arc<Mutex<Arc<TriggerStatus>>>,
+    /// Script requests for the UI thread.
+    pub scripts: ScriptQueue,
 }
 
 pub struct Capture {
@@ -743,6 +790,8 @@ impl Capture {
         let worker_jobs = Arc::clone(&jobs);
         let logging = LoggingQueue::default();
         let worker_logging = Arc::clone(&logging);
+        let scripts = ScriptQueue::default();
+        let worker_scripts = Arc::clone(&scripts);
         let (service_link, service_ends) = service_channel();
         tap.reset_epoch();
         let thread = thread::Builder::new()
@@ -759,6 +808,7 @@ impl Capture {
                     commands: &trigger_receiver,
                     status: &worker_trigger_status,
                     logging: &worker_logging,
+                    scripts: &worker_scripts,
                 };
                 let result = run(
                     &source,
@@ -804,6 +854,7 @@ impl Capture {
                 commands: trigger_commands,
                 status: trigger_status,
                 logging,
+                scripts,
                 session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             },
         })
@@ -908,6 +959,7 @@ struct TriggerPort<'a> {
     commands: &'a mpsc::Receiver<TriggerCommand>,
     status: &'a Mutex<Arc<TriggerStatus>>,
     logging: &'a LoggingQueue,
+    scripts: &'a ScriptQueue,
 }
 
 /// Owns the trigger host for the worker's lifetime. The host sees the
@@ -2402,6 +2454,7 @@ fn run(
                 &mut runtime.engine,
                 tx.jobs,
                 triggers.logging,
+                triggers.scripts,
                 stop_requested,
                 &mut ServiceStartGate {
                     gate: &capture_runtime.gate,
@@ -4733,6 +4786,7 @@ mod tests {
                 &mut engine,
                 &link.jobs,
                 &LoggingQueue::default(),
+                &ScriptQueue::default(),
                 blocked,
                 &mut Allow,
                 Duration::ZERO,
