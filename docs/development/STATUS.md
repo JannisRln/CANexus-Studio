@@ -1,5 +1,12 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
+
+- Codex, `feat/measurement-widget`, base `f9a2e8b`. Built-in catalog registrations opt into the read-only Measurement widgets list with `.in_measurement()`. Trace, Graphics, Numeric Display and Bus Statistics participate across project pages. Native plugins remain excluded. No routing or persistence changes. Linux locked project_pages and measurement_configuration tests passed (26), including multiple instances, default exclusion and empty projects. Rustfmt and diff checks passed. Linux Xvfb native capture smoke passed. Manual list interaction remains unverified.
+- Bitrate presets follow-up on `feat/measurement-widget` (base `cbff4fb`). Six presets per channel kind, including paired CAN FD nominal and data rates. A selection edits the shared draft through the existing history. Manual entry remains available. Presets do not imply device support. All 40 targeted tests passed, including validation and undo/redo for every preset. Linux Xvfb native capture smoke passed. Manual menu and hardware verification remain open.
+- Codex, `feat/measurement-widget`, base `a0d5717`. Direct CAN FD draft creation, inline name checks, bitrate overview and per-widget selection shared between properties and local mapping rows. All channels restores the full plan. Explicit project save and hardware gates are unchanged.
+- Linux Rust 1.100.0, locked desktop binary tests filtered to project_ui::tests, channel_map_ui::tests and measurement_configuration passed (39). Rustfmt and diff checks passed. Linux Xvfb --craft-next-window-smoke passed (Classic CAN, FD, live Trace and Stop). Native widget interaction and hardware qualification remain open.
+
 ## DEV-025 — Launcher V2 layout and form-menu input repair (2026-12-13)
 
 - 2026-12-13 continuation (PR [#415](https://github.com/JannisRln/CANexus-Studio/pull/415), session branch `claude/festive-brahmagupta-yu6xdv`): functional-walkthrough fixes. In-app file picker ("Browse…") for DBC, recording and Python reference paths; a failed Vector discovery shown once in Device setup; compact Signal Explorer decoder counters with a decoder-issue chip; vertical overlay Y-scale cue in Graphics. Local: workspace Clippy `-D warnings`, affected `canexus-studio` tests; PR CI pending. Details in the [validation note](native-validation/DEV-025-launcher-v2.md). XCP route work is owned by another session (PR #414). No requirement promoted.
