@@ -712,6 +712,8 @@ pub struct Capture {
     triggers: TriggerLink,
     hardware: Arc<Mutex<Vec<HardwareStatus>>>,
     bus_stats: Arc<Mutex<BusStatsSnapshot>>,
+    /// DBC message timing configuration for the capture thread (DEV-032).
+    timing: crate::msg_timing::TimingRequest,
     canopen_live: Arc<Mutex<canopen_live::Snapshot>>,
     service: ServiceLink,
 }
@@ -773,6 +775,8 @@ impl Capture {
         let worker_hardware = Arc::clone(&hardware);
         let bus_stats = Arc::new(Mutex::new(BusStatsSnapshot::default()));
         let worker_bus_stats = Arc::clone(&bus_stats);
+        let timing = crate::msg_timing::TimingRequest::default();
+        let worker_timing = timing.clone();
         let canopen_live = Arc::new(Mutex::new(canopen_live::Snapshot::default()));
         let worker_canopen_live = Arc::clone(&canopen_live);
         let (stop, command) = mpsc::sync_channel(1);
@@ -815,6 +819,7 @@ impl Capture {
                     &worker_target,
                     &worker_hardware,
                     &worker_bus_stats,
+                    &worker_timing,
                     &worker_canopen_live,
                     &command,
                     &worker_stop_flag,
@@ -848,6 +853,7 @@ impl Capture {
             },
             hardware,
             bus_stats,
+            timing,
             canopen_live,
             service: service_link,
             triggers: TriggerLink {
@@ -892,6 +898,16 @@ impl Capture {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Publishes the DBC priority set and timeout choice for live message
+    /// timing (DEV-032); only a change starts new monitors. Cheap per frame.
+    pub fn configure_message_timing(
+        &self,
+        dbc: &[crate::dbc_library::DbcSlot],
+        choice: crate::msg_timing::TimeoutChoice,
+    ) {
+        self.timing.offer(dbc, choice);
     }
 
     /// Passive CANopen snapshot independent of the visible Trace page.
@@ -2181,6 +2197,7 @@ fn run(
     target: &TxTarget,
     hardware_status: &Mutex<Vec<HardwareStatus>>,
     bus_stats_output: &Mutex<BusStatsSnapshot>,
+    timing: &crate::msg_timing::TimingRequest,
     canopen_output: &Mutex<canopen_live::Snapshot>,
     command: &mpsc::Receiver<()>,
     stop_flag: &Arc<AtomicBool>,
@@ -2302,7 +2319,8 @@ fn run(
                     .collect(),
             },
             Duration::ZERO,
-        ),
+        )
+        .with_timing(timing.clone()),
         bus_stats_output,
     );
     let mut canopen = canopen_live::Collector::new(
@@ -2594,6 +2612,13 @@ fn run(
         bus_stats.publish_tick(now);
         if publish_at.is_some_and(|due| now >= due) {
             publish_at = None;
+            // Loss reported so far fences message timing before the next
+            // observations; its exact position in the stream is unknown.
+            bus_stats.note_loss(
+                capture_runtime
+                    .upstream_loss(&receiver)
+                    .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss)),
+            );
             while let Ok(delivery) = receiver.recv_timeout(Duration::ZERO) {
                 if !clock_ready {
                     clock_ready = adopt_hardware_clock(
@@ -2618,12 +2643,11 @@ fn run(
                 }
                 append(&mut history, &mut time_origins, delivery.batch)?;
             }
-            tap.note_loss(
-                input.generation(),
-                capture_runtime
-                    .upstream_loss(&receiver)
-                    .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss)),
-            );
+            let loss = capture_runtime
+                .upstream_loss(&receiver)
+                .saturating_add(hw.as_deref().map_or(0, HardwareRuntime::relay_loss));
+            bus_stats.note_loss(loss);
+            tap.note_loss(input.generation(), loss);
             history
                 .trim_for_headroom(
                     &budget,
@@ -3411,6 +3435,80 @@ mod tests {
         }
         let error = snapshot.lock().unwrap().error.clone().expect("error");
         assert!(error.contains("temporary disk history"), "{error}");
+    }
+
+    #[test]
+    fn virtual_capture_times_demo_dbc_messages_against_their_cycle_time() {
+        use crate::dbc_library::{import_text, ChannelScope, DbcSlot, DEMO_DBC};
+        use crate::msg_timing::TimeoutChoice;
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let mut capture = Capture::start(
+            snapshot,
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            None,
+        )
+        .unwrap();
+        let demo = DbcSlot {
+            entry: Arc::new(
+                import_text(
+                    canexus_core::dbc::DbcSourceId::new(1),
+                    "demo".into(),
+                    None,
+                    DEMO_DBC,
+                    false,
+                )
+                .unwrap(),
+            ),
+            scope: ChannelScope::All,
+            enabled: true,
+        };
+        capture.configure_message_timing(&[demo], TimeoutChoice::Cycles200);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let timed = loop {
+            let timing = capture.bus_statistics().timing;
+            let seen = timing
+                .rows
+                .iter()
+                .filter(|row| row.periods.is_some_and(|periods| periods.count >= 2))
+                .count();
+            if seen == 2 {
+                break timing;
+            }
+            assert!(Instant::now() < deadline, "no message timing: {timing:?}");
+            thread::sleep(Duration::from_millis(50));
+        };
+        // Both demo messages repeat every 4 x 75 ms on the synthetic clock.
+        // The DBC applies to all channels, so each channel lists both; the
+        // message the channel does not carry stays "not seen", never a
+        // timeout.
+        assert_eq!(timed.cycle_messages, 2);
+        assert_eq!(timed.rows.len(), 4);
+        let unseen = canexus_core::statistics::message_timing::TimeoutState::Unknown;
+        for row in timed.rows.iter().filter(|row| row.observations == 0) {
+            assert_eq!(row.state, unseen);
+        }
+        for row in timed.rows.iter().filter(|row| row.observations > 0) {
+            let periods = row.periods.unwrap();
+            assert!((periods.mean_ns - 300e6).abs() < 1.0, "{row:?}");
+            assert!(row.mean_error_ns.unwrap().abs() < 1.0);
+            assert_eq!(row.timeout, Some(Duration::from_millis(600)));
+            assert_ne!(
+                row.state,
+                canexus_core::statistics::message_timing::TimeoutState::Exceeded
+            );
+        }
+        capture.stop();
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let last = capture.bus_statistics().timing;
+        assert_eq!(
+            last.rows.iter().filter(|row| row.observations >= 3).count(),
+            2
+        );
     }
 
     #[test]

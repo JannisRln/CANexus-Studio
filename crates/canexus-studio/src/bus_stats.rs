@@ -24,7 +24,10 @@ use canexus_core::{
 };
 use canexus_hardware::{worker::Health, BusState};
 
-use crate::send_engine::MAX_DESKTOP_CHANNELS;
+use crate::{
+    msg_timing::{TimingCollector, TimingRequest, TimingSnapshot},
+    send_engine::MAX_DESKTOP_CHANNELS,
+};
 
 /// Window length after which rates and load are recomputed (about 2 Hz).
 pub const UPDATE_INTERVAL: Duration = Duration::from_millis(500);
@@ -93,6 +96,8 @@ pub struct BusStatsSnapshot {
     pub channels: Vec<ChannelStats>,
     /// Frames of channels beyond the tracked limit.
     pub unattributed_frames: u64,
+    /// DBC cycle-time statistics of received messages (DEV-032).
+    pub timing: TimingSnapshot,
 }
 
 struct Channel {
@@ -178,6 +183,7 @@ pub struct BusStatsCollector {
     unattributed: u64,
     window_start: Duration,
     stuffing: StuffEstimate,
+    timing: TimingCollector,
 }
 
 impl BusStatsCollector {
@@ -195,12 +201,28 @@ impl BusStatsCollector {
             unattributed: 0,
             window_start: now,
             stuffing: StuffEstimate::default(),
+            timing: TimingCollector::default(),
         }
+    }
+
+    /// Follows the DBC timing configuration the UI publishes in `request`;
+    /// the first revision is applied immediately.
+    #[must_use]
+    pub fn with_timing(mut self, request: TimingRequest) -> Self {
+        self.timing = TimingCollector::new(request);
+        self.timing.refresh();
+        self
+    }
+
+    /// Fences message timing when the cumulative capture loss `total` grew.
+    pub fn note_loss(&mut self, total: u64) {
+        self.timing.note_loss(total);
     }
 
     /// Counts delivered frames; no allocation except the first frame of an
     /// unlisted channel.
     pub fn observe(&mut self, events: &[Observed<CanFrame>]) {
+        self.timing.observe(events);
         for event in events {
             let id = event.channel.get();
             let index = match self.channels.iter().position(|c| c.setup.channel == id) {
@@ -269,6 +291,8 @@ impl BusStatsCollector {
         for channel in &mut self.channels {
             channel.close_window(elapsed);
         }
+        // A configuration change takes effect between batches.
+        self.timing.refresh();
         Some(self.snapshot(true))
     }
 
@@ -286,6 +310,7 @@ impl BusStatsCollector {
             live,
             channels: self.channels.iter().map(|c| c.last.clone()).collect(),
             unattributed_frames: self.unattributed,
+            timing: self.timing.snapshot(),
         }
     }
 }

@@ -14,7 +14,26 @@ use eframe::egui;
 use crate::{
     bus_stats::{fps_text, load_text, state_text, BusStatsSnapshot, ChannelStats},
     capture::Snapshot,
+    msg_timing::{self, TimeoutChoice, TimingRow, TimingSnapshot},
 };
+use canexus_core::statistics::message_timing::TimeoutState;
+
+const TIMING_HEADERS: [&str; 11] = [
+    "Channel",
+    "Message",
+    "ID",
+    "Cycle (DBC)",
+    "Received",
+    "Mean period",
+    "Min",
+    "Max",
+    "Jitter (\u{3c3})",
+    "Mean deviation",
+    "Timeout",
+];
+
+/// Timing rows drawn at once; a filter narrows larger tables.
+const TIMING_ROW_LIMIT: usize = 200;
 
 const HEADERS: [&str; 9] = [
     "Channel",
@@ -58,13 +77,18 @@ fn load_fraction(load: Option<f64>) -> Option<f32> {
 }
 
 /// Draws the panel. `capture` carries the session-level loss counters.
+/// `timing_choice` is the timeout policy of the message timing table; the
+/// host forwards a change to the capture.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     stats: &BusStatsSnapshot,
     capture: &Snapshot,
     capture_active: bool,
+    timing_choice: &mut TimeoutChoice,
 ) {
-    design_system::native_scope(ui, |ui| show_contents(ui, stats, capture, capture_active));
+    design_system::native_scope(ui, |ui| {
+        show_contents(ui, stats, capture, capture_active, timing_choice);
+    });
 }
 
 fn show_contents(
@@ -72,6 +96,7 @@ fn show_contents(
     stats: &BusStatsSnapshot,
     capture: &Snapshot,
     capture_active: bool,
+    timing_choice: &mut TimeoutChoice,
 ) {
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -124,6 +149,8 @@ fn show_contents(
                         ui.label("Final totals are retained; rates are zero after Stop.");
                     }
                     ui.label("\u{2014} = unavailable");
+                    ui.separator();
+                    message_timing(ui, &stats.timing, capture_active, timing_choice);
                     let _ = statistics_details(ui);
                 });
         },
@@ -142,6 +169,12 @@ fn statistics_details(ui: &mut egui::Ui) -> bool {
              (nominal bit stuffing); lost frames are not included.",
         );
         ui.label("TX counts are echoes.");
+        ui.label(
+            "Message timing uses the source timestamps of received frames and the \
+             DBC GenMsgCycleTime of the highest-priority enabled DBC per channel. \
+             The timeout is judged at the newest frame of the same channel; any \
+             capture loss restarts every period, so no period spans a gap.",
+        );
     })
     .body_returned
     .is_some()
@@ -273,6 +306,193 @@ fn compact_channel(ui: &mut egui::Ui, row: &ChannelStats) {
     metric(ui, "Driver overflows:", driver_overflows(row));
 }
 
+/// Status line of the message timing section.
+fn timing_status(timing: &TimingSnapshot, capture_active: bool) -> (StatusKind, String) {
+    if !timing.configured {
+        return (
+            StatusKind::Neutral,
+            if capture_active {
+                "Waiting for the DBC configuration".to_owned()
+            } else {
+                "Start a measurement to time DBC messages".to_owned()
+            },
+        );
+    }
+    if timing.cycle_messages == 0 {
+        return (
+            StatusKind::Neutral,
+            "No enabled DBC declares GenMsgCycleTime".to_owned(),
+        );
+    }
+    if timing.rows.is_empty() {
+        return (
+            StatusKind::Neutral,
+            "No frames on a channel with cycle-time messages yet".to_owned(),
+        );
+    }
+    let timeouts = timing
+        .rows
+        .iter()
+        .filter(|row| row.state == TimeoutState::Exceeded)
+        .count();
+    let seen = timing
+        .rows
+        .iter()
+        .filter(|row| row.observations > 0)
+        .count();
+    let mut text = format!("{seen} of {} messages received", timing.rows.len());
+    if timeouts > 0 {
+        text.push_str(&format!(", {timeouts} in timeout"));
+    }
+    (
+        if timeouts > 0 {
+            StatusKind::Warning
+        } else {
+            StatusKind::Neutral
+        },
+        text,
+    )
+}
+
+/// Rows matching `query` in display order, at most [`TIMING_ROW_LIMIT`],
+/// with the total match count.
+fn visible_timing_rows<'a>(timing: &'a TimingSnapshot, query: &str) -> (Vec<&'a TimingRow>, usize) {
+    let mut rows: Vec<&TimingRow> = timing
+        .rows
+        .iter()
+        .filter(|row| msg_timing::row_matches(row, query))
+        .collect();
+    rows.sort_by_key(|row| msg_timing::attention_rank(row));
+    let total = rows.len();
+    rows.truncate(TIMING_ROW_LIMIT);
+    (rows, total)
+}
+
+fn message_timing(
+    ui: &mut egui::Ui,
+    timing: &TimingSnapshot,
+    capture_active: bool,
+    choice: &mut TimeoutChoice,
+) {
+    crate::project_ui::section_label(ui, "Message timing");
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("Timeout:");
+        egui::ComboBox::from_id_salt("message-timing-timeout")
+            .selected_text(choice.label())
+            .show_ui(ui, |ui| {
+                for option in TimeoutChoice::ALL {
+                    ui.selectable_value(choice, option, option.label());
+                }
+            })
+            .response
+            .labelled_by(label.id)
+            .on_hover_text(
+                "Limit after the last received frame; a change restarts the statistics.",
+            );
+    });
+    let (kind, text) = timing_status(timing, capture_active);
+    components::status(ui, kind, &text);
+    if timing.loss_fences > 0 {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            &format!(
+                "Capture loss restarted the periods {} time(s)",
+                timing.loss_fences
+            ),
+        );
+    }
+    if timing.truncated {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            &format!(
+                "Only the first {} cycle-time messages are timed",
+                canexus_core::statistics::dbc_timing::MAX_DBC_TIMING_MESSAGES
+            ),
+        );
+    }
+    if timing.untimed_channels {
+        components::status(
+            ui,
+            StatusKind::Warning,
+            "Channels beyond the limit are not timed",
+        );
+    }
+    if timing.rows.is_empty() {
+        return;
+    }
+    let filter_id = ui.make_persistent_id("message-timing-filter");
+    let mut query = ui.data_mut(|data| data.get_temp::<String>(filter_id).unwrap_or_default());
+    ui.horizontal_wrapped(|ui| {
+        components::search_field(
+            ui,
+            "message-timing-search",
+            "Filter",
+            &mut query,
+            "Message, DBC or ID",
+        );
+    });
+    let (rows, total) = visible_timing_rows(timing, &query);
+    ui.data_mut(|data| data.insert_temp(filter_id, query));
+    if rows.is_empty() {
+        components::empty_state(ui, "No timed message matches the filter.");
+        return;
+    }
+    if total > rows.len() {
+        ui.label(format!(
+            "Showing {} of {total} messages; timeouts first, unseen last. Filter to narrow.",
+            rows.len()
+        ));
+    }
+    egui::ScrollArea::horizontal()
+        .id_salt("message-timing-table")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            components::table(ui, "message-timing-grid", true, |ui| {
+                for header in TIMING_HEADERS {
+                    components::table_header(ui, header);
+                }
+                ui.end_row();
+                for row in rows {
+                    timing_row(ui, row);
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+fn timing_row(ui: &mut egui::Ui, row: &TimingRow) {
+    ui.label(msg_timing::channel_text(row.channel));
+    ui.label(&*row.name)
+        .on_hover_text(format!("Defined in {}", row.dbc));
+    ui.monospace(msg_timing::id_text(row.id));
+    ui.monospace(msg_timing::ms_text(
+        row.expected.map(|cycle| cycle.as_nanos() as f64),
+    ));
+    ui.monospace(row.observations.to_string());
+    let periods = row.periods;
+    ui.monospace(msg_timing::ms_text(periods.map(|p| p.mean_ns)));
+    ui.monospace(msg_timing::ms_text(periods.map(|p| p.minimum_ns)));
+    ui.monospace(msg_timing::ms_text(periods.map(|p| p.maximum_ns)));
+    ui.monospace(msg_timing::ms_text(periods.map(|p| p.jitter_stddev_ns())));
+    ui.monospace(msg_timing::deviation_text(row.mean_error_ns));
+    let kind = match row.state {
+        TimeoutState::Exceeded => StatusKind::Error,
+        TimeoutState::WithinLimit => StatusKind::Success,
+        TimeoutState::Unknown if row.observations > 0 => StatusKind::Warning,
+        _ => StatusKind::Neutral,
+    };
+    let response = components::status(ui, kind, msg_timing::state_text(row));
+    if let Some(limit) = row.timeout {
+        response.on_hover_text(format!(
+            "Limit {}; {} gap(s) in this stream",
+            msg_timing::ms_text(Some(limit.as_nanos() as f64)),
+            row.discontinuities
+        ));
+    }
+}
+
 fn grid(ui: &mut egui::Ui, stats: &BusStatsSnapshot) {
     components::table(ui, "bus-statistics-grid", true, |ui| {
         for header in HEADERS {
@@ -334,6 +554,7 @@ mod tests {
                 controller: None,
             }],
             unattributed_frames: 2,
+            timing: timing_fixture(),
         };
         let capture = Snapshot {
             receiver_loss: 1,
@@ -356,7 +577,9 @@ mod tests {
                     };
                     let mut output = context.run_ui(input, |ui| {
                         let parent_fill = ui.visuals().panel_fill;
-                        show(ui, &stats, &capture, true);
+                        let mut choice = TimeoutChoice::Cycles150;
+                        show(ui, &stats, &capture, true, &mut choice);
+                        assert_eq!(choice, TimeoutChoice::Cycles150);
                         assert_eq!(ui.visuals().panel_fill, parent_fill);
                     });
                     output.textures_delta.clear();
@@ -365,6 +588,75 @@ mod tests {
         }
         assert_eq!(stats.channels[0].rx_total, 100);
         assert_eq!(capture.receiver_loss, 1);
+    }
+
+    fn timing_fixture() -> TimingSnapshot {
+        use canexus_core::{can::CanId, statistics::dbc_timing::TimeoutPolicy};
+        use std::{sync::Arc, time::Duration};
+        let row = |name: &str, observations, state| TimingRow {
+            channel: 0,
+            name: Arc::from(name),
+            dbc: Arc::from("demo"),
+            id: CanId::standard(0x123).unwrap(),
+            format: canexus_core::can::CanFormat::Classic,
+            expected: Some(Duration::from_millis(10)),
+            timeout: Some(Duration::from_millis(15)),
+            observations,
+            discontinuities: 0,
+            periods: None,
+            mean_error_ns: None,
+            state,
+        };
+        TimingSnapshot {
+            configured: true,
+            cycle_messages: 3,
+            policy: Some(TimeoutPolicy::CycleMultiple { percent: 150 }),
+            rows: vec![
+                row("Fine", 5, TimeoutState::WithinLimit),
+                row("Missing", 0, TimeoutState::Unknown),
+                row("Late", 3, TimeoutState::Exceeded),
+            ],
+            truncated: false,
+            loss_fences: 1,
+            untimed_channels: false,
+        }
+    }
+
+    #[test]
+    fn timing_rows_put_timeouts_first_and_filter_by_name() {
+        let timing = timing_fixture();
+        let (rows, total) = visible_timing_rows(&timing, "");
+        let names: Vec<_> = rows.iter().map(|row| &*row.name).collect();
+        assert_eq!(names, ["Late", "Fine", "Missing"]);
+        assert_eq!(total, 3);
+        let (rows, total) = visible_timing_rows(&timing, "fin");
+        assert_eq!((rows.len(), total), (1, 1));
+        assert_eq!(
+            timing_status(&timing, true),
+            (
+                StatusKind::Warning,
+                "2 of 3 messages received, 1 in timeout".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn timing_status_explains_why_nothing_is_timed() {
+        let mut timing = TimingSnapshot::default();
+        assert_eq!(
+            timing_status(&timing, false).1,
+            "Start a measurement to time DBC messages"
+        );
+        timing.configured = true;
+        assert_eq!(
+            timing_status(&timing, true).1,
+            "No enabled DBC declares GenMsgCycleTime"
+        );
+        timing.cycle_messages = 2;
+        assert_eq!(
+            timing_status(&timing, true).1,
+            "No frames on a channel with cycle-time messages yet"
+        );
     }
 
     #[test]
