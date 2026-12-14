@@ -912,6 +912,7 @@ pub(crate) struct PluginUi {
     scanned: bool,
     consent: bool,
     job: Option<ScanJob>,
+    location_pickers: [crate::file_picker::FilePicker; 3],
     maintenance: maintenance::Maintenance,
     active: BTreeMap<String, ActivePanel>,
     capture: Option<ServiceLink>,
@@ -941,6 +942,7 @@ impl PluginUi {
             scanned: false,
             consent: false,
             job: None,
+            location_pickers: Default::default(),
             maintenance: maintenance::Maintenance::default(),
             active: BTreeMap::new(),
             capture: None,
@@ -1316,14 +1318,23 @@ impl PluginUi {
         let before = self.config.clone();
         ui.collapsing("Local plugin locations", |ui| {
             ui.add_enabled_ui(!active && self.job.is_none(), |ui| {
-                for (label, text) in [
-                    ("Installed package root", &mut self.config.root),
-                    ("Local approval file", &mut self.config.trust),
+                for (picker, (label, text, dialog)) in self.location_pickers.iter_mut().zip([
+                    (
+                        "Installed package root",
+                        &mut self.config.root,
+                        craft_dialogs::FileDialog::folder as fn() -> craft_dialogs::FileDialog,
+                    ),
+                    (
+                        "Local approval file",
+                        &mut self.config.trust,
+                        craft_dialogs::FileDialog::open,
+                    ),
                     (
                         "Private local stage/state directory",
                         &mut self.config.stage,
+                        craft_dialogs::FileDialog::folder,
                     ),
-                ] {
+                ]) {
                     let invalid = text.len() > MAX_PATH || !Path::new(text).is_absolute();
                     ds::text_field(
                         ui,
@@ -1333,6 +1344,7 @@ impl PluginUi {
                             .desired_width(520.0),
                         invalid,
                     );
+                    picker.browse(ui, text, label, dialog);
                 }
             });
         });

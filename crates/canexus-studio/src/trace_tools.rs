@@ -216,6 +216,7 @@ pub(crate) struct ExportUi {
     format: ExportFormat,
     scope: ExportScope,
     path: String,
+    picker: crate::file_picker::FilePicker,
     allow_project: bool,
     overwrite: bool,
     /// All-history export writes only events matching the view's filters.
@@ -233,6 +234,7 @@ impl Default for ExportUi {
             format: ExportFormat::Asc,
             scope: ExportScope::Displayed,
             path: String::new(),
+            picker: Default::default(),
             allow_project: false,
             overwrite: false,
             matching_only: false,
@@ -846,6 +848,12 @@ impl TraceTools {
                             .desired_width(360.0),
                     )
                     .accessible_name("Export file path");
+                    export.picker.browse(
+                        ui,
+                        &mut export.path,
+                        "Choose trace export file",
+                        || craft_dialogs::FileDialog::save().filter("Trace", &[export.format.extension()]),
+                    );
                     ui.checkbox(&mut export.overwrite, "Replace existing file");
                     if export.project_refused || export.allow_project {
                         ui.checkbox(

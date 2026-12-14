@@ -38,9 +38,7 @@ use canexus_project::load;
 use crate::channel_map_ui::ChannelMapUi;
 use crate::dbc_library::ChannelScope;
 use crate::project_navigation::{self, Navigation};
-use crate::project_start::{
-    self, FolderPicker, PathInput, RecentEdit, RecentProject, RecentProjects,
-};
+use crate::project_start::{self, PathInput, RecentEdit, RecentProject, RecentProjects};
 
 /// Longest path accepted from the text field.
 const MAX_PATH_BYTES: usize = 4096;
@@ -348,7 +346,7 @@ pub struct ProjectUi {
     creating: bool,
     new_name: String,
     new_directory: PathInput,
-    folder_picker: FolderPicker,
+    project_picker: crate::file_picker::FilePicker,
     recent: RecentProjects,
     recent_query: String,
     job: Option<ProjectJob>,
@@ -406,7 +404,7 @@ impl ProjectUi {
             creating: false,
             new_name: String::new(),
             new_directory: PathInput::default(),
-            folder_picker: FolderPicker::default(),
+            project_picker: crate::file_picker::FilePicker::default(),
             recent: RecentProjects::new(
                 store_path
                     .as_deref()
@@ -473,7 +471,6 @@ impl ProjectUi {
             || self.channels.is_busy()
             || self.scan_job.is_some()
             || self.recent.is_loading()
-            || self.folder_picker.is_loading()
     }
 
     /// Returns only resolved, saved mappings of the current open project.
@@ -1133,7 +1130,7 @@ impl ProjectUi {
     /// Switches the visible selection form without touching the current project.
     pub(crate) fn show_new_project(&mut self, creating: bool) {
         self.creating = creating;
-        self.folder_picker.visible = false;
+        self.project_picker = Default::default();
     }
 
     /// Explicitly reloads the currently opened project, not the text field.
@@ -1177,7 +1174,6 @@ impl ProjectUi {
             }
         }
         self.recent.poll();
-        self.folder_picker.poll();
         self.poll_workspace_save();
         self.stage_script_references();
         self.poll_navigation_save();
@@ -1187,6 +1183,7 @@ impl ProjectUi {
             self.open = None;
             self.workspace_edit = None;
             self.script_draft = None;
+            self.dbc_picker = Default::default();
             self.dbc_draft.clear();
             self.dbc_message = None;
             self.saved_dbcs = None;
@@ -1244,6 +1241,7 @@ impl ProjectUi {
                     self.save_reload_required = false;
                     self.save_status = StatusKind::Neutral;
                     self.channel_draft = project.definition.channels.clone();
+                    self.dbc_picker = Default::default();
                     self.dbc_draft = project.definition.dbcs();
                     self.dbc_message = None;
                     self.saved_dbcs = None;
@@ -1530,7 +1528,11 @@ impl ProjectUi {
             );
             ui.horizontal_wrapped(|ui| {
                 if ds::button(ui, ButtonKind::Secondary, "Browse folders…", true).clicked() {
-                    self.folder_picker.open(self.new_directory.value());
+                    self.project_picker.folder(
+                        ui,
+                        "Choose project folder",
+                        self.new_directory.value(),
+                    );
                 }
                 create = ds::button(
                     ui,
@@ -1560,16 +1562,30 @@ impl ProjectUi {
             }
             ui.horizontal_wrapped(|ui| {
                 if ds::button(ui, ButtonKind::Secondary, "Browse folders…", true).clicked() {
-                    self.folder_picker.open(self.path_text.value());
+                    self.project_picker
+                        .folder(ui, "Choose project folder", self.path_text.value());
+                }
+                if ds::button(ui, ButtonKind::Secondary, "Browse files…", true).clicked() {
+                    self.project_picker.open(
+                        ui,
+                        "Choose canexus.toml",
+                        crate::file_picker::FileFilter {
+                            extensions: &["toml"],
+                        },
+                        self.path_text.value(),
+                        None,
+                    );
                 }
                 if ds::button(ui, ButtonKind::Primary, "Open project", can_open).clicked() {
                     open = true;
                 }
             });
         }
-        if let Some(folder) = self.folder_picker.ui(ui) {
+        if let Some(folder) = self.project_picker.ui(ui) {
             if self.creating {
                 self.new_directory.set_path(&folder);
+            } else if self.project_picker.selected_file() {
+                self.path_text.set_path(&folder);
             } else {
                 self.path_text.set_path(&folder.join("canexus.toml"));
             }
@@ -1937,6 +1953,7 @@ impl ProjectUi {
                 .clicked()
             {
                 self.dbc_picker.open(
+                    ui,
                     "Choose a project DBC",
                     crate::signals::DBC_FILTER,
                     "",

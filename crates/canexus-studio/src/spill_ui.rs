@@ -218,6 +218,7 @@ type ClearResult = Result<(), String>;
 /// Controls for the Measurement setup row.
 pub(crate) struct SpillUi {
     settings: SpillSettings,
+    picker: crate::file_picker::FilePicker,
     quota_text: String,
     store: Option<PathBuf>,
     default_dir: Option<PathBuf>,
@@ -262,6 +263,7 @@ impl SpillUi {
         };
         Self {
             quota_text: settings.quota_mib.to_string(),
+            picker: Default::default(),
             settings,
             store,
             default_dir,
@@ -516,6 +518,17 @@ impl SpillUi {
             );
             self.edits_pending |= directory.changed();
             commit |= directory.lost_focus();
+            if !capturing
+                && self.picker.browse(
+                    ui,
+                    &mut self.settings.directory,
+                    "Choose disk history directory",
+                    craft_dialogs::FileDialog::folder,
+                )
+            {
+                self.edits_pending = true;
+                commit = true;
+            }
             ui.label("Quota MiB");
             let quota = ui.add_enabled(
                 !capturing,

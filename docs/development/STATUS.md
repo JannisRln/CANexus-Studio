@@ -7,6 +7,12 @@
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --all-targets` (2423 passed, 0 failed, 57 ignored; 2 new). No native GUI session.
 - Merged as `7516f777` (PR [#426](https://github.com/JannisRln/CANexus-Studio/pull/426)) after all 7 PR checks passed on `02800191` (workspace Rust and project-state, native desktop on Windows/Linux, Windows layout recovery). Native export dialog confirmation by the owner pending.
 
+## DEV-025 — Native file dialogs
+
+Codex on `feat/DEV-025-native-dialogs`, [PR #427](https://github.com/JannisRln/CANexus-Studio/pull/427), updated to `7516f77`. Studio now uses the pinned craft-dialogs queue for file, folder and save requests. Existing validation and explicit actions remain in each form. This supersedes the inline picker in the historical launcher evidence. Save dialogs use the suggested export path from PR #426.
+
+Local Linux X11 smoke with Zenity verified selecting a TOML file into the launcher and cancelling folder selection without changing the path. Craft override tests exercise file, folder and save routing. Local Studio Clippy and 1,023 tests passed with eight ignored after integrating #426. The X11 startup and restart test passed with a private D-Bus FileChooser fixture that verifies the parent window and single-directory request. Interactive Windows and Linux portal checks remain open.
+
 ## DEV-029 / DEV-035 — Graphical project DBC management (2026-12-14)
 
 - In Progress; owner/session: project DBC management session; branch `claude/sharp-ramanujan-wpcn75`, base `99580f2f`. Owned scope: `canexus-project` (`definition.rs`, `parse.rs`, `workspace_save.rs`, `tests/dbc_channels.rs`), desktop `project_ui.rs`, `signals.rs`, `main.rs` (saved-DBC republish only); DEV-DEC-032 and the project model schema example. No overlap with open PRs.

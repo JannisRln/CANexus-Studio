@@ -8,6 +8,10 @@ CANexus-Studio is a cross-platform CAN engineering application in development.
 
 Install the Windows x64 or Ubuntu 24.04 amd64 package from that build. The preview includes virtual Classic CAN and CAN FD live capture, Start/Stop, a filterable Trace, and a frame inspector. See the [install and build guide](crates/canexus-studio/README.md).
 
+## Native file dialogs
+
+Studio uses Windows system dialogs and the XDG Desktop Portal on Linux. On Linux, install the file chooser backend for your desktop (for example, `xdg-desktop-portal-gtk` or `xdg-desktop-portal-kde`). Zenity is a fallback. You can also paste paths directly into the fields.
+
 ## Build the desktop from source
 
 ```sh
