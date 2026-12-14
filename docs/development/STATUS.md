@@ -6,6 +6,13 @@
 - `TriggerEngine::remove` and atomic `TriggerEngine::replace` free slots and capture budget within a capture session; the host routes Remove/Replace through them, the panel no longer counts retired slots or asks to restart capture. Partial REQ-TX-011/012/013 lifecycle; no requirement promoted. Script action dispatch and replay triggers remain open.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace --all-targets` (2398 passed, 0 failed, 57 ignored) passed, including the new core `trigger_lifecycle` tests (6) and three host regressions. Windows and exact-head CI pending; no native GUI check of the Trigger panel.
 
+## DEV-025 / DEV-029 — Channel navigation (2026-12-14)
+
+Codex on `feat/DEV-025-channel-navigation`, base `233407c8`. In Progress. Measurement overview in project_ui.rs using existing draft and assignment contracts (REQ-PROJ-012, REQ-HAL-008). DEV-041 excluded.
+Overview-only name, CAN FD, unresolved and draft filters preserve the editor target and show hidden selections. New channels clear filters in the initiating view. Tests cover intersections, empty results and independent light/dark egui views. Native OS and assistive technology qualification remain open.
+PR [#419](https://github.com/JannisRln/CANexus-Studio/pull/419), Linux Rust 1.100.0. After correcting deprecated IDs and releasing synthetic texture deltas, `cargo test --locked -p canexus-studio --bin canexus-studio -- project_ui::tests channel_map_ui::tests` passed (41). Formatting and project-state checks passed.
+Local desktop binary suite on `7b6ee9f2` passed (979, eight ignored), as did desktop build and Clippy. Refreshed against #420 without changing trigger code.
+
 ## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
 
 - Codex, `feat/measurement-widget`, base `f9a2e8b`. Built-in catalog registrations opt into the read-only Measurement widgets list with `.in_measurement()`. Trace, Graphics, Numeric Display and Bus Statistics participate across project pages. Native plugins remain excluded. No routing or persistence changes. Linux locked project_pages and measurement_configuration tests passed (26), including multiple instances, default exclusion and empty projects. Rustfmt and diff checks passed. Linux Xvfb native capture smoke passed. Manual list interaction remains unverified.
