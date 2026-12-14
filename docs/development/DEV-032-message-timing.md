@@ -33,7 +33,7 @@ This selects source 0, logical channel 0, standard ID 0x123, RX classic data fra
 ## Remaining product gates
 
 - Consumer binding to live and replay data, including loss and generation fencing.
-- DBC cycle-time interpretation and explicit per-message timeout policy; independent display sorting/filtering and native statistics window.
+- DBC cycle-time interpretation: `DbcMessageMetadata::cycle_time` provides the validated `GenMsgCycleTime` period (1 ms – 1 h; 0, missing or out of range gives none) since 2026-12-14; binding it to the timing consumer and an explicit per-message timeout policy remain open; independent display sorting/filtering and native statistics window.
 - Native Windows/Linux workflow and real hardware timing comparison; sustained reference-rate benchmark.
 - Rustfmt, Clippy, workspace build/test and exact-head CI must pass before merge.
 
