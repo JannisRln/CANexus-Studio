@@ -12,7 +12,7 @@ type Reply = mpsc::Sender<Answer>;
 type Requests = Vec<(FileDialog, Reply)>;
 
 fn requests_id() -> egui::Id {
-    egui::Id::new("studio-native-dialogs")
+    egui::Id::unique("studio-native-dialogs")
 }
 
 /// All panels share one queue owned by the app and its native window.
@@ -296,7 +296,7 @@ mod tests {
         let mut file = FilePicker::default();
         let mut folder = FilePicker::default();
         let mut save = FilePicker::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             file.open(ui, "DBC", DBC, "old.dbc", Some(root.path()));
             folder.folder(
                 ui,
@@ -310,6 +310,7 @@ mod tests {
                 root.path().join("list.toml").to_str().unwrap(),
             );
         });
+        output.textures_delta.clear();
         native.show(&ctx, None);
         native.poll();
         assert_eq!(folder.poll().as_deref(), Some(root.path()));

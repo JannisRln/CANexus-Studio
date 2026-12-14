@@ -103,6 +103,7 @@ fn apply_package(root: &Path, action: Action) -> Result<String, String> {
 #[derive(Default)]
 pub(super) struct Maintenance {
     source: String,
+    source_picker: crate::file_picker::FilePicker,
     confirmation: Option<Action>,
     confirmed: bool,
     root: String,
@@ -141,6 +142,12 @@ impl Maintenance {
                 "Local package source directory",
                 egui::TextEdit::singleline(&mut self.source).char_limit(MAX_PATH),
                 invalid,
+            );
+            self.source_picker.browse(
+                ui,
+                &mut self.source,
+                "Choose local package source directory",
+                craft_dialogs::FileDialog::folder,
             );
             let source = source_path(&self.source);
             if ds::button(ui, ButtonKind::Secondary, "Install from disk", allowed && source.is_some()).clicked() {
