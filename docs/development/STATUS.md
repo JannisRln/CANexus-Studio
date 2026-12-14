@@ -4,7 +4,7 @@
 
 Codex on `feat/DEV-025-channel-navigation`, base `233407c8`. In Progress. Measurement overview in project_ui.rs using existing draft and assignment contracts (REQ-PROJ-012, REQ-HAL-008). DEV-041 excluded.
 Overview-only name, CAN FD, unresolved and draft filters preserve the editor target and show hidden selections. New channels clear filters in the initiating view. Tests cover intersections, empty results and independent light/dark egui views. Native OS and assistive technology qualification remain open.
-
+PR [#419](https://github.com/JannisRln/CANexus-Studio/pull/419), Linux Rust 1.100.0. After correcting deprecated IDs and releasing synthetic texture deltas, `cargo test --locked -p canexus-studio --bin canexus-studio -- project_ui::tests channel_map_ui::tests` passed (41). Formatting and project-state checks passed.
 
 ## DEV-025 / DEV-029 — Measurement Configuration (2026-12-13)
 

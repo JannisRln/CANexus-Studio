@@ -2743,7 +2743,7 @@ mod tests {
             } else {
                 egui::Visuals::light()
             });
-            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
                 project.channel_draft.insert(
                     "Drive".into(),
                     ChannelDefinition {
@@ -2752,8 +2752,8 @@ mod tests {
                         data_bitrate: None,
                     },
                 );
-                let first = egui::Id::new("first");
-                let second = egui::Id::new("second");
+                let first = ui.scope_id().with("first");
+                let second = ui.scope_id().with("second");
                 ui.data_mut(|data| {
                     data.insert_temp(first, String::from("Drive"));
                     data.insert_temp(
@@ -2781,6 +2781,7 @@ mod tests {
                     .data_mut(|data| data.get_temp::<ChannelFilter>(first.with("filters")))
                     .is_none());
             });
+            output.textures_delta.clear();
         }
     }
 
