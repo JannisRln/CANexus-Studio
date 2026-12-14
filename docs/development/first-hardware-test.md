@@ -171,6 +171,18 @@ until you open it. One row per desktop channel, refreshed about twice a second.
    counters begin at zero.
 7. Virtual source: rates only; bus load, error frames, bus state and driver
    overflows show an em dash.
+8. **Message timing (DEV-032, optional)**: load a DBC whose messages declare
+   `GenMsgCycleTime` (project DBC or Signal Explorer). The **Message timing**
+   section lists every cycle-time message per channel with received count,
+   mean/min/max period, jitter and mean deviation from the DBC cycle time,
+   measured on the adapter timestamps. Choose **Timeout** 1.5x/2x/3x cycle
+   time; unplugging the sending node turns its rows to `Timeout` once other
+   traffic on the same channel continues (a completely silent channel keeps
+   the last state). Compare a known ECU cycle (for example 10 ms) with the
+   mean period and record jitter. **Copy table** copies all matching rows as
+   tab-separated text for the report. Messages of a DBC that applies to all
+   channels are listed per channel; those a channel does not carry stay
+   `Not seen`. Capture loss restarts the periods and is shown as a warning.
 
 ## 2c. Bus errors and state changes in the Trace (REQ-TRACE-019)
 

@@ -6,6 +6,7 @@
 - An open recording's replayed frames feed the Message timing table when no measurement runs; seek and range changes restart every stream. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2451 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
 - Same PR: **Copy table** (all matching rows as tab-separated text) and shared `Arc` rows, so the per-frame UI snapshot copy no longer duplicates the table. After merging main (#439): 2460 local tests passed.
+- Merged as `2693807a` (PR [#438](https://github.com/JannisRln/CANexus-Studio/pull/438)) after all 7 PR checks passed on `dbdf78d9` (contains main `44af9af3`). The [first hardware test](first-hardware-test.md#2b-bus-statistics-panel-req-can-013) now has an optional Message timing step for the owner's Vector session.
 
 ## DEV-011 — DBC descriptions and source lines in the Signal Explorer (2026-12-14)
 
