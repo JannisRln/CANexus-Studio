@@ -149,6 +149,18 @@ Tests: `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_q
 
 Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table, previous/current/delta columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
 
+## Increment 12 — Pinned-reference comparison in the table (2026-12-15)
+
+Branch `claude/dev-025-reference-compare` on main `61aa3d7b` (after #468; REQ-TRACE-069 partial).
+
+- The existing per-Trace comparison reference (`Trace::diff_reference`, a stored copy set in the Inspector) now also drives a **vs Reference** column in both modes and every profile, plugin views included. The column is drawn only while a reference is set (after Change when shown, otherwise last) and disappears when it is cleared; it is not part of saved layouts.
+- Cells: `Reference` for the reference frame itself, `Other message` for a different source/channel/message/direction/format (not compared), otherwise `trace_change::compare` against the reference (same Unknown rules as the Change column: clock change, undecodable, inactive or missing signals are Unknown, never unchanged). The stored copy stays comparable after the reference leaves retained history. Not sortable or filterable.
+- Row context menu: **Set as comparison reference** / **Clear comparison reference**; palette commands "Trace: Set selected frame as comparison reference" and "Trace: Clear comparison reference" for the followed Trace (keyboard path). The reference is cleared with the session, as before.
+
+Tests: `tests::pinned_reference_adds_a_comparison_column_for_its_message` (column presence and position, reference/other/unchanged/changed cells, comparison after eviction, no reference, commands).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.

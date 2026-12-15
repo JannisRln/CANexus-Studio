@@ -214,6 +214,7 @@ fn column_label(column: Column) -> &'static str {
         Column::Age => return "Age (s)",
         Column::Status => return "Status",
         Column::Change => return "Change",
+        Column::Reference => return "vs Reference",
         _ => {}
     }
     COLUMNS
@@ -330,7 +331,7 @@ impl Trace {
         provider: Option<&trace_profile::ProviderView>,
         mode: TraceMode,
     ) -> Vec<(Column, &'static str, f32)> {
-        match provider {
+        let mut columns = match provider {
             Some(provider) => provider
                 .columns(mode)
                 .into_iter()
@@ -342,7 +343,24 @@ impl Trace {
                 &self.columns,
                 &self.controls.layouts,
             ),
+        };
+        // A pinned comparison reference adds its column, after Change when
+        // shown; clearing the reference removes it again (REQ-TRACE-069).
+        if self.diff_reference.is_some() {
+            let at = columns
+                .iter()
+                .position(|(column, _, _)| *column == Column::Change)
+                .map_or(columns.len(), |index| index + 1);
+            columns.insert(
+                at,
+                (
+                    Column::Reference,
+                    column_label(Column::Reference),
+                    self.columns.width(Column::Reference),
+                ),
+            );
         }
+        columns
     }
 
     /// Profile whose row semantics apply: a plugin view uses the semantic
@@ -2609,6 +2627,8 @@ impl Panels<'_> {
                 }
             });
             ui.separator();
+            // Copied (one frame) so the row menus may set or clear it.
+            let reference = trace.diff_reference;
             let view = ViewContext {
                 origins: Some(&snapshot.time_origins),
                 zone: trace_format::Zone::for_view(trace.controls.display.utc),
@@ -2626,6 +2646,7 @@ impl Panels<'_> {
                 newest: None,
                 timing: None,
                 choices: &choices,
+                reference: reference.as_ref(),
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -2980,6 +3001,23 @@ impl Panels<'_> {
                                 {
                                     trace.show_source_frame(*panel, *event);
                                     *inspector_source = *panel;
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Set as comparison reference")
+                                    .on_hover_text(
+                                        "Compare frames of this message with this exact \
+                                         frame in the vs Reference column and the Inspector",
+                                    )
+                                    .clicked()
+                                {
+                                    trace.diff_reference = Some(*event);
+                                    ui.close();
+                                }
+                                if trace.diff_reference.is_some()
+                                    && ui.button("Clear comparison reference").clicked()
+                                {
+                                    trace.diff_reference = None;
                                     ui.close();
                                 }
                                 let base = ViewContext {
@@ -3433,7 +3471,21 @@ fn column_tooltip(column: Column) -> &'static str {
         Column::Change => {
             "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
         }
+        Column::Reference => {
+            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
+        }
         _ => "",
+    }
+}
+
+/// Comparison of `event` with the view's pinned reference: the reference
+/// frame itself, another message (not comparable), or what changed.
+fn reference_cell(view: &ViewContext<'_>, event: &Observed<CanFrame>) -> String {
+    match view.reference {
+        None => "\u{2014}".to_owned(),
+        Some(reference) if reference.id == event.id => "Reference".to_owned(),
+        Some(reference) if !same_identity(reference, event) => "Other message".to_owned(),
+        Some(reference) => trace_change::compare(view.dbc, Some(reference), event).text(),
     }
 }
 
@@ -3459,6 +3511,7 @@ fn column_filter_help(column: Column) -> &'static str {
         Column::Age => "Age has no filter; filter by Time instead.",
         Column::Status => "Status has no filter.",
         Column::Change => "Change has no filter.",
+        Column::Reference => "The reference comparison has no filter.",
     }
 }
 
@@ -3488,6 +3541,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             ),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Change => trace_change::compare(view.dbc, row.previous, event).text(),
+        Column::Reference => reference_cell(view, event),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
         Column::Flags => trace_format::flags_text(event.value.flags()),
@@ -3922,6 +3976,11 @@ enum CommandId {
     TraceShowSourceFrame,
     /// Toggle the Changed-only filter of the followed Trace (REQ-TRACE-069).
     TraceChangedOnly,
+    /// Pin the selected frame of the followed Trace as its comparison
+    /// reference (REQ-TRACE-069).
+    TraceSetReference,
+    /// Clear the comparison reference of the followed Trace.
+    TraceClearReference,
     StartCapture,
     StopCapture,
     SaveLayout,
@@ -4034,6 +4093,16 @@ const COMMANDS: &[Command] = &[
         id: CommandId::TraceChangedOnly,
         label: "Trace: Toggle Changed only",
         keywords: "trace changed only filter changes difference previous fixed",
+    },
+    Command {
+        id: CommandId::TraceSetReference,
+        label: "Trace: Set selected frame as comparison reference",
+        keywords: "trace compare reference pin baseline difference diff selected",
+    },
+    Command {
+        id: CommandId::TraceClearReference,
+        label: "Trace: Clear comparison reference",
+        keywords: "trace compare reference unpin baseline difference diff clear",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -6380,6 +6449,37 @@ impl App {
                     },
                     None => Some("No Trace is selected.".to_owned()),
                 };
+            }
+            CommandId::TraceSetReference => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => match trace.selected {
+                        Some(event) => {
+                            trace.diff_reference = Some(event);
+                            format!(
+                                "{}: comparison reference is frame {}",
+                                panel_label(&source),
+                                event.id.sequence
+                            )
+                        }
+                        None => format!("{}: no frame is selected.", panel_label(&source)),
+                    },
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TraceClearReference => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => match trace.diff_reference.take() {
+                        Some(_) => {
+                            format!("{}: comparison reference cleared", panel_label(&source))
+                        }
+                        None => {
+                            format!("{}: no comparison reference is set.", panel_label(&source))
+                        }
+                    },
+                    None => "No Trace is selected.".to_owned(),
+                });
             }
             CommandId::TraceChangedOnly => {
                 let source = self.inspector_source;
@@ -11131,6 +11231,78 @@ mod tests {
         restored.changed_only = false;
         let json = serde_json::to_string(&restored.preferences()).unwrap();
         assert!(!json.contains("changed_only"), "{json}");
+    }
+
+    #[test]
+    fn pinned_reference_adds_a_comparison_column_for_its_message() {
+        let (snapshot, older, newer) = repeated_message();
+        let dbc = demo_dbc_slots();
+        let mut trace = Trace::default();
+        let columns = |trace: &Trace, mode| {
+            trace
+                .drawn_columns(None, mode)
+                .into_iter()
+                .map(|(column, _, _)| column)
+                .collect::<Vec<_>>()
+        };
+        assert!(!columns(&trace, TraceMode::Chronological).contains(&Column::Reference));
+        trace.diff_reference = Some(older);
+        assert!(columns(&trace, TraceMode::Chronological).contains(&Column::Reference));
+        trace.controls.display.profile = trace_profile::TraceProfile::Semantic;
+        let fixed = columns(&trace, TraceMode::Fixed);
+        let change = fixed.iter().position(|c| *c == Column::Change).unwrap();
+        assert_eq!(fixed[change + 1], Column::Reference);
+
+        let view = ViewContext {
+            dbc: &dbc,
+            reference: Some(&older),
+            ..ViewContext::default()
+        };
+        let rows = project_rows(snapshot.rows.iter(), TraceMode::Chronological);
+        let cell = |event: &Observed<CanFrame>| {
+            let row = rows.iter().find(|row| row.event.id == event.id).unwrap();
+            trace_cell(row, Column::Reference, &view)
+        };
+        assert_eq!(cell(&older), "Reference");
+        assert_eq!(cell(&newer), "Unchanged");
+        let other = rows
+            .iter()
+            .find(|row| !same_identity(row.event, &older))
+            .unwrap();
+        assert_eq!(trace_cell(other, Column::Reference, &view), "Other message");
+        // A changed payload names the difference, and the stored copy keeps
+        // comparing after the reference left the page.
+        let mut changed = newer;
+        let mut data = newer.value.data().to_vec();
+        data[0] ^= 0x01;
+        changed.value = CanFrame::new(
+            newer.value.id(),
+            newer.value.flags(),
+            newer.value.dlc(),
+            &data,
+        )
+        .unwrap();
+        let text = trace_cell(&TraceRow::new(&changed), Column::Reference, &view);
+        assert!(
+            !text.starts_with("Unknown") && text != "Unchanged",
+            "{text}"
+        );
+        // Without a reference the column says nothing is compared.
+        let none = ViewContext::default();
+        assert_eq!(
+            trace_cell(&TraceRow::new(&newer), Column::Reference, &none),
+            "\u{2014}"
+        );
+
+        // Commands set the selected frame and clear it again.
+        let mut app = App::new(false, None);
+        app.execute_command(CommandId::TraceSetReference);
+        assert!(app.trace.diff_reference.is_none(), "nothing selected");
+        app.trace.select(newer);
+        app.execute_command(CommandId::TraceSetReference);
+        assert_eq!(app.trace.diff_reference.map(|e| e.id), Some(newer.id));
+        app.execute_command(CommandId::TraceClearReference);
+        assert!(app.trace.diff_reference.is_none());
     }
 
     #[test]

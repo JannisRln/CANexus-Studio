@@ -365,6 +365,8 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) timing: Option<&'a crate::msg_timing::TimingSnapshot>,
     /// Per-message summary signals chosen in this view (Selected policy).
     pub(crate) choices: &'a [crate::trace_profile::SummaryChoice],
+    /// Pinned comparison reference of the view (REQ-TRACE-069).
+    pub(crate) reference: Option<&'a canexus_core::event::Observed<canexus_core::can::CanFrame>>,
 }
 
 impl Default for ViewContext<'_> {
@@ -381,6 +383,7 @@ impl Default for ViewContext<'_> {
             newest: None,
             timing: None,
             choices: &[],
+            reference: None,
         }
     }
 }
