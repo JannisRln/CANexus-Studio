@@ -32,7 +32,8 @@ def sdk_namespace():
     names = {"ScriptApiError", "_channel_params", "_wait_timeout",
              "_event_timeout", "_byte_budget", "run", "run_can_batches",
              "poll_can", "signal_key", "_signal_keys", "_signal_page_params",
-             "poll_signals", "wait_signals", "SignalCache"}
+             "poll_signals", "wait_signals", "SignalCache", "_channel_set",
+             "wait_can_any", "run_can_channels"}
     declarations = [node for node in tree.body
                     if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                     and node.name in names]
@@ -41,6 +42,104 @@ def sdk_namespace():
     exec(compile(ast.Module(body=declarations, type_ignores=[]),
                  str(source), "exec"), namespace)
     return namespace
+
+
+class MultiChannelCallbackTests(unittest.TestCase):
+    def test_request_validation_and_explicit_rotation(self):
+        namespace = sdk_namespace()
+        data = mock.Mock()
+        namespace["_data"] = data
+        wait = namespace["wait_can_any"]
+        wait(["CAN1", "CAN2"], 3, start_index=1, timeout_ms=None, max_bytes=2560)
+        data.call.assert_called_once_with("wait_can_any", {
+            "channels": ("CAN1", "CAN2"), "start_index": 1, "limit": 3,
+            "timeout_ms": 0, "max_bytes": 2560,
+        })
+        data.reset_mock()
+        for channels in ([], ["CAN1", "CAN1"], [None], [""] * 9, "CAN1"):
+            with self.subTest(channels=channels), self.assertRaises(ValueError):
+                wait(channels)
+        for kwargs in ({"start_index": 2}, {"start_index": True},
+                       {"limit": 33}, {"max_bytes": 2559}, {"timeout_ms": 0}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                wait(["CAN1", "CAN2"], **kwargs)
+        data.call.assert_not_called()
+
+    def test_callback_rotation_and_channel_local_loss(self):
+        namespace = sdk_namespace()
+        pages = [None]
+        for channel, count, next_index in [
+            ("CAN1", 2, 1), ("CAN2", 2, 0), ("CAN1", 2, 1), ("CAN2", 3, 0),
+        ]:
+            pages.append({
+                "logical_channel": channel, "next_start_index": next_index,
+                "overflow_events": count, "frames": [{"logical_channel": channel}],
+            })
+        waiter = mock.Mock(side_effect=pages)
+        namespace["wait_can_any"] = waiter
+        events = []
+        frames = []
+
+        def loss(channel, total):
+            events.append(("loss", channel, total))
+
+        def batch(page):
+            events.append(("batch", page["logical_channel"]))
+
+        def frame(value):
+            frames.append(value["logical_channel"])
+            events.append(("frame", value["logical_channel"]))
+
+        namespace["run_can_channels"](
+            ["CAN1", "CAN2"], on_loss=loss, on_batch=batch, on_frame=frame,
+            stop=lambda: len(frames) == 4, stop_check_ms=20,
+        )
+        self.assertEqual(frames, ["CAN1", "CAN2", "CAN1", "CAN2"])
+        self.assertEqual([call.kwargs["start_index"] for call in waiter.call_args_list],
+                         [0, 0, 1, 0, 1])
+        self.assertEqual(events, [
+            ("loss", "CAN1", 2), ("batch", "CAN1"), ("frame", "CAN1"),
+            ("loss", "CAN2", 2), ("batch", "CAN2"), ("frame", "CAN2"),
+            ("batch", "CAN1"), ("frame", "CAN1"),
+            ("loss", "CAN2", 3), ("batch", "CAN2"), ("frame", "CAN2"),
+        ])
+
+    def test_cancellation_after_wait_or_loss_and_fatal_error(self):
+        for stage in ("wait", "loss"):
+            with self.subTest(stage=stage):
+                namespace = sdk_namespace()
+                stopped = False
+                events = []
+
+                def wait(*args, **kwargs):
+                    nonlocal stopped
+                    if stage == "wait":
+                        stopped = True
+                    return {
+                        "logical_channel": "CAN1", "next_start_index": 0,
+                        "overflow_events": 1, "frames": [{}],
+                    }
+
+                def loss(*args):
+                    nonlocal stopped
+                    stopped = True
+                    events.append("loss")
+
+                namespace["wait_can_any"] = wait
+                namespace["run_can_channels"](
+                    ["CAN1"], on_frame=lambda _: events.append("frame"),
+                    on_batch=lambda _: events.append("batch"), on_loss=loss,
+                    stop=lambda: stopped,
+                )
+                self.assertEqual(events, [] if stage == "wait" else ["loss"])
+
+        namespace = sdk_namespace()
+        error = namespace["ScriptApiError"]("permission_denied")
+        namespace["wait_can_any"] = mock.Mock(side_effect=error)
+        with self.assertRaises(namespace["ScriptApiError"]) as result:
+            namespace["run_can_channels"](["CAN1"], on_frame=mock.Mock())
+        self.assertEqual(result.exception.code, "permission_denied")
+        namespace["wait_can_any"].assert_called_once()
 
 
 class CallbackCancellationTests(unittest.TestCase):
