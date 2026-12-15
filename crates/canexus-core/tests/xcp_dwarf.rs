@@ -188,6 +188,27 @@ fn elf(info: &[u8], ab: &[u8], wide: bool, big: bool, file_type: u16) -> Vec<u8>
 }
 
 #[test]
+fn default_catalog_accepts_more_than_the_former_die_limit() {
+    let mut ab = Vec::new();
+    abbrev(&mut ab, 1, 0x11, true, &[]);
+    abbrev(&mut ab, 2, 0x24, false, &[]);
+    ab.push(0);
+
+    let mut info = vec![0; 4];
+    push(&mut info, 4, 2, false);
+    push(&mut info, 0, 4, false);
+    info.extend_from_slice(&[4, 1]);
+    info.resize(info.len() + 500_001, 2);
+    info.push(0);
+    let length = info.len() as u64 - 4;
+    put(&mut info, 0, length, 4, false);
+
+    let bytes = elf(&info, &ab, true, false, 2);
+    let catalog = Catalog::parse(&bytes, Limits::default()).unwrap();
+    assert_eq!(catalog.nodes().len(), 500_002);
+}
+
+#[test]
 fn dwarf_versions_classes_and_byte_orders_preserve_types_and_layout() {
     for version in [4, 5] {
         for wide in [false, true] {
