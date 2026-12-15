@@ -528,3 +528,7 @@ parallel component system. See [unified save evidence](DEV-029-unified-project-s
 Headless and desktop-controller regression tests added; native GUI,
 resource-resolution actions and conflict UI acceptance remain open.
 No local Rust or native execution in this session; no status promotion.
+
+### Root manifest observation continuation
+
+Reuse the existing project status area and asynchronous resource scan to report external root edits and unavailable root configuration separately from dirty drafts. Root-only projects are observed too. Save, reload and close keep their existing command paths; the root warning does not generate a draft. Changed or unavailable root observations conservatively fence existing tracked XCP artifact snapshots. Explicit reload remains necessary to adopt semantic changes. See the continuation in [unified save evidence](DEV-029-unified-project-save.md). No new design system, dialog, or native visual qualification claimed. Initial PR #469 desktop and layout workflows passed, but workspace formatting failed; revised source requires fresh combined CI.
