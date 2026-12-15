@@ -20,10 +20,10 @@ use std::{
 use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
     LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft,
-    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch,
-    RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError,
-    WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN,
-    NOMINAL_BITRATE_RANGE,
+    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus,
+    ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
+    WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS,
+    MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
     self,
