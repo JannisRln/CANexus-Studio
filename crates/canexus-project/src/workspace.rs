@@ -123,6 +123,10 @@ pub fn valid_page_name(name: &str) -> bool {
     {
         return false;
     }
+    portable_stem(name)
+}
+
+pub(crate) fn portable_stem(name: &str) -> bool {
     if matches!(name, "con" | "prn" | "aux" | "nul") {
         return false;
     }

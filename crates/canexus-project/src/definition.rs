@@ -111,6 +111,7 @@ pub struct ChannelDefinition {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ProjectDefinition {
+    pub discovery: crate::discovery::Discovery,
     /// Human-readable project name.
     pub name: String,
     /// Resource expressions per kind; empty kinds are absent.
@@ -155,6 +156,7 @@ impl ProjectDefinition {
     ) -> Self {
         Self {
             name,
+            discovery: Default::default(),
             resources,
             channels,
             dbc_channels: BTreeMap::new(),
@@ -179,6 +181,7 @@ impl ProjectDefinition {
         out.push_str("name = ");
         quote(&mut out, &self.name);
         out.push('\n');
+        self.discovery.write(&mut out);
         if self.resources.values().any(|v| !v.is_empty()) {
             out.push_str("\n[resources]\n");
             for kind in ResourceKind::ALL {

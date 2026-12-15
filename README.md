@@ -74,7 +74,9 @@ the command returns an error and may leave an incomplete file at that path.
 
 A standalone Windows/Linux desktop application combining CAN/CAN FD monitoring, analysis, diagnostics, calibration, and automation. The target combines a headless Rust Core, egui desktop UI and Craft components behind a workspace adapter, with typed extension contracts. The [GUI migration ADR](docs/requirements/26-adr-012-egui-craft-ui.md) records the direction and the historical prototype baseline in Git history.
 
-An ECU repository needs only one CANexus project configuration file, provisionally named `canexus.toml`, referring to existing ECU resources using paths relative to that file. CANexus-Studio itself and runtime data live outside ECU repositories.
+An ECU repository needs only one CANexus project configuration file, named `canexus.toml`, referring to existing ECU resources using paths relative to that file. CANexus-Studio itself and runtime data live outside ECU repositories.
+
+See [modular project persistence](docs/development/DEV-029-modular-objects.md) for optional page, ECU, symbol, metadata, calibration and measurement files.
 
 ## Specifications
 
