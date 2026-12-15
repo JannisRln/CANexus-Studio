@@ -69,11 +69,13 @@ Same branch (REQ-TRACE-063 partial).
 
 Tests: `trace_profile::tests::chosen_summary_signals_override_defaults_and_report_unavailable_choices`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (choice persistence and validation).
 
-Not yet: Compare, Add to Graphics/Numeric and Filter by Signal context actions; value-change indication.
+**Filter by signal value** (same menu): each signal's decoded physical value becomes the view's signal filter (`Message.Signal = value`) through the existing per-view filter grammar and query path; unavailable signals are disabled. Test: `trace_profile::tests::filter_by_signal_uses_the_decoded_physical_value_and_resolves`.
+
+Not yet: Compare and Add to Graphics/Numeric context actions; value-change indication.
 
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
-2. Remaining row context actions (Compare, Add to Graphics/Numeric, Filter by Signal); pin quality/timing (REQ-TRACE-063/065).
+2. Remaining row context actions (Compare, Add to Graphics/Numeric); pin quality/timing (REQ-TRACE-063/065).
 3. Protocol-provider semantic grouping (UDS transactions, REQ-TRACE-064) with DEV-039.
 4. Extend the Trace View contract (signal/identity fields, hierarchies, settings UI) and qualify reload/over-budget behaviour natively with DEV-026.
