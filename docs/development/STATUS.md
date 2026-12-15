@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace Combined profile (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-combined-profile`, base main `34580409`. Owned scope: `trace_profile.rs` (Combined, `is_semantic`), semantic-profile checks and command list in `main.rs`, [register](DEV-025-semantic-trace.md) increment 5. Depends on the requirement text of docs-only PR #457 (Combined in REQ-TRACE-061/062/065); no requirement status promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2505 passed, 0 failed, 57 ignored; 1 new, 1 extended), project-state check. No native GUI walkthrough or Windows UIA run.
+
 ## DEV-025 — Semantic Trace profiles, inline summary, plugin Trace Views and pinned signals (2026-12-15)
 
 - In Progress; owner/session: live message timing session (owner-assigned 2026-12-15); branch `claude/dev-025-semantic-trace-profiles`, stacked on design PR #450 (`073558c7`). Owned scope: new `trace_profile.rs`; `trace_controls.rs` (`Column::Interpretation`, profile/summary in `ViewDisplay` and `TracePreferences`), `trace_format.rs` (`ViewContext` profile/summary), `workspace_layout.rs` (Interpretation width), `main.rs` (profile columns, toolbar selectors, header guards, Interpretation cell, palette commands, plugin views), `extra_trace.rs` (accessor); increment 2 adds `canexus-core/src/plugin_host/trace_view.rs` and its test, `canexus-plugin-native` `panel_session.rs` and the panel fixture, `plugin_ui.rs` (catalog/action accessors); increment 3 adds `trace_pins.rs`.
