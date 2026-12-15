@@ -309,3 +309,68 @@ Evidence: three `SnapshotBudgetTests` in `tests/test_python_runtime_qualificatio
 Partial REQ-SCR-034 (Proposed), REQ-SCR-040/041 (Accepted), on PR #443. The worker-local benchmark coordinator previously discarded every completed worker report in a candidate if one future failed. It now retains reports in submission order with a one-based `worker_index`. Failed worker entries contain an error and, for an exited child, its return code, but no invented CPU, RSS or wall-time metrics. A timeout, process/launch failure, malformed report or non-finite numeric data is isolated to that worker. Successful reports, including reports with explicit import/kernel diagnostics, retain their measured fields. Any failed worker or diagnostic still produces a nonzero coordinator exit; startup failures before worker submission retain the existing candidate-level error behavior. The smoke workflow writes emitted JSON before propagating the exit code, forwards stderr and attempts artifact upload even when qualification fails. This is additive internal evidence, not a released report API, live-capture qualification or a profile acceptance claim.
 
 Local CPython 3.13.5 verification used copied coordinator functions and the two new regression methods: an eight-worker fixture (two completed reports, process exit, timeout, malformed JSON, invalid shape, NaN and overflowing exponent) plus three success/failure/diagnostic exit-status subcases. Both methods passed; the previous coordinator reproduced a `CalledProcessError` aborting report collection. The exact CI wrapper was executed against a synthetic failing child and retained its JSON with exit status 1. Full checkout and Rust tools remain unavailable locally; fresh exact-head Windows/Linux workspace, Script engine, Python runtime qualification and applicable smoke workflows remain required. No new edits to SDK event registration, callback dispatch, IPC, or native services in this increment; `feat/DEV-042-python-event-decorators` owns the separate decorator work. Reconcile earlier #443 worker deltas and shared STATUS before integrating that branch. No DEV or requirement status promotion.
+
+## Multi-channel raw CAN wait and callbacks (2026-12-15)
+
+Partial REQ-SCR-030/036. This increment stacks the native same-session readiness
+primitive (#451) on the existing callback and byte-budget hardening (#443).
+The data stream accepts `wait_can_any` for one raw JSON page from an explicit
+ordered set of 1–8 distinct authorized logical channels. It shares the existing
+per-channel cursor with `wait_can`, `poll_can` and typed CAN batches.
+
+```python
+import canexus
+
+def on_frame(frame):
+    if frame["can_id"] == 0x123:
+        canexus.write(f"{frame['logical_channel']}: {frame['data']}")
+
+def on_loss(channel, total):
+    canexus.write(f"{channel}: {total} lost observations", level="warning")
+
+canexus.run_can_channels(
+    ["CAN1", "CAN2"],
+    on_frame=on_frame,
+    on_loss=on_loss,
+)
+```
+
+The low-level equivalent is
+`wait_can_any(["CAN1", "CAN2"], start_index=0, timeout_ms=1000)`.
+It returns `None` on an empty deadline or a page with the existing raw
+frame metadata, channel-local overflow/pending counters, and
+`next_start_index`. Pass that index to the next wait using the same ordered
+channel set. `run_can_channels` performs this rotation automatically,
+dispatches loss before batch/frame callbacks, and checks cooperative stop
+after each wait and between callbacks. Callback exceptions and nontransient
+IPC errors propagate. `timeout_ms=None` waits to publication/teardown/lease
+expiry; bounded positive deadlines are supported as before. Stop predicates
+bound the wait with `stop_check_ms`, not periodic polling of all channels.
+
+All requested names and grants are validated before any dequeue. The host
+rechecks the exact session/client/source grants after readiness wakeups.
+Revocation of one selected source fails the entire request, not silent
+removal from the selected set. Previously delivered observations cannot be
+recalled. The existing session condition variable handles wakeups; no
+extra subscription, queue, capture path, or polling thread is introduced.
+A response is one channel's page (up to 32 frames, conservative pre-dequeue
+and final wire byte bounds); ordering is per channel, not a total order
+across unrelated hardware clock domains. Counters describe the selected
+channel, not successful delivery of every Python callback. Timeouts carry
+no channel counters; the independent subscription-stats control API
+remains available. No fixed latency or lossless guarantee is made.
+
+This is the raw CAN path only. Per-channel DBC selectors, typed multi-channel
+binary pages, integrated multi-channel decorators, bus-state/error-frame
+subscriptions and deterministic native engineering jobs remain follow-ups.
+The legacy single-channel callback, polling and batch APIs remain unchanged.
+Do not run competing loops over the same subscription cursor.
+
+Evidence authored: host wire test for rotation, byte bounds, independent
+consumer loss isolation and revoked grants; Python runtime qualification
+regressions for request validation, per-channel loss and callback order,
+stop boundaries and nontransient errors. #451 tests the condition-variable
+wake, detach, stop and drain behavior separately. Exact combined-head
+workspace, Script engine, Python runtime qualification and applicable
+performance smoke CI required. No local Rust toolchain or full checkout,
+no requirement status promotion or physical/performance qualification.
