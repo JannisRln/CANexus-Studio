@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace design contract (2026-12-15)
+
+- In Progress; owner/session: Trace design discussion; branch `feat/DEV-025-semantic-trace-design`; inspected base `eb4c53f3672f2277dc00cf623568bda4fb199fba`. Scope: requirements, ADR/design references, design-only HTML and coordination documentation. No production Rust files; #444 (alternative DBC interpretations), #446/#449 (message timing) and #435 (diagnostics) remain independent.
+- Owner-approved REQ-TRACE-061–068, DEV-DEC-036; [semantic design](../design/TRACE-SEMANTIC.md), [interactive reference](../design/html-reference/semantic_trace/code.html). Existing Classic reference retained. DEV-025/032 native work and DEV-026 provider SDK proof remain open. No implementation/Verified promotion, native capture, Rust checks or browser run claimed. Exact-head project-state checks and review required; coordinate source implementation with current owners.
+
 ## DEV-032 — Sortable Message timing columns (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-timing-sort`, base main `7d256e0b`. Owned scope: `msg_timing.rs` (`TimingColumn`, `TimingSort`, `order_rows`), `bus_stats_panel.rs` (clickable headers, ordered view and copy). Independent of PR #444; touches `bus_stats_panel.rs` in different hunks than PR #446.
