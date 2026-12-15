@@ -1,10 +1,17 @@
 # Implementation status
 
+## DEV-032 — Sortable Message timing columns (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-timing-sort`, base main `7d256e0b`. Owned scope: `msg_timing.rs` (`TimingColumn`, `TimingSort`, `order_rows`), `bus_stats_panel.rs` (clickable headers, ordered view and copy). Independent of PR #444; touches `bus_stats_panel.rs` in different hunks than PR #446.
+- Every Message timing column sorts ascending, descending or back to the default attention order; empty values stay last; Copy table follows the view order. Details in [DEV-032 message timing](DEV-032-message-timing.md#column-sorting-2026-12-15). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+
 ## DEV-032 — Replay message timing fenced at skipped records (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-skip-fence`, base main `7d256e0b`. Owned scope: `canexus-core` `recording/replay.rs` (`ReplayEngine::last_poll_gaps`, additive), `offline_source.rs` (fence before marked frames), `msg_timing.rs` (`note_gap`), `bus_stats_panel.rs` (replay loss wording). No dependency on open PRs.
 - Closes the open DEV-032 replay gap: no timing period spans a record the reader skipped as invalid. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough. PR [#446](https://github.com/JannisRln/CANexus-Studio/pull/446).
+- Merged as `28193f26` (PR [#446](https://github.com/JannisRln/CANexus-Studio/pull/446)) after all 16 PR checks passed on `626e7888` (contains main `45c63bb9`).
 
 ## DEV-011 — Alternative DBC interpretations in the Trace Inspector (2026-12-15)
 

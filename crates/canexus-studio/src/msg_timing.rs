@@ -561,6 +561,150 @@ pub fn channel_text(channel: u32) -> String {
     format!("CAN {}", channel.saturating_add(1))
 }
 
+/// Sortable columns of the timing table, in header order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimingColumn {
+    Channel,
+    Message,
+    Id,
+    Cycle,
+    Received,
+    Mean,
+    Min,
+    Max,
+    Jitter,
+    Deviation,
+    Timeout,
+}
+
+impl TimingColumn {
+    /// Every column, in header order.
+    pub const ALL: [Self; 11] = [
+        Self::Channel,
+        Self::Message,
+        Self::Id,
+        Self::Cycle,
+        Self::Received,
+        Self::Mean,
+        Self::Min,
+        Self::Max,
+        Self::Jitter,
+        Self::Deviation,
+        Self::Timeout,
+    ];
+}
+
+/// Display order of one timing table view. The default (no column) puts
+/// timeouts first and never-seen messages last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimingSort {
+    /// Sorted column, `None` for the default attention order.
+    pub column: Option<TimingColumn>,
+    /// Descending instead of ascending.
+    pub descending: bool,
+}
+
+impl TimingSort {
+    /// Next order after a click on `column`: ascending, then descending,
+    /// then back to the default order.
+    #[must_use]
+    pub fn clicked(self, column: TimingColumn) -> Self {
+        match (self.column == Some(column), self.descending) {
+            (false, _) => Self {
+                column: Some(column),
+                descending: false,
+            },
+            (true, false) => Self {
+                column: Some(column),
+                descending: true,
+            },
+            (true, true) => Self::default(),
+        }
+    }
+}
+
+/// Orders by present values in the requested direction; rows without a
+/// value always follow, whatever the direction.
+fn present_first<T>(
+    a: Option<T>,
+    b: Option<T>,
+    descending: bool,
+    compare: impl FnOnce(&T, &T) -> std::cmp::Ordering,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let order = compare(&a, &b);
+            if descending {
+                order.reverse()
+            } else {
+                order
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|value| value.is_finite())
+}
+
+fn compare_rows(
+    a: &TimingRow,
+    b: &TimingRow,
+    column: TimingColumn,
+    descending: bool,
+) -> std::cmp::Ordering {
+    let float = |value: fn(&TimingRow) -> Option<f64>| {
+        present_first(finite(value(a)), finite(value(b)), descending, |a, b| {
+            a.total_cmp(b)
+        })
+    };
+    match column {
+        TimingColumn::Channel => {
+            present_first(Some(a.channel), Some(b.channel), descending, Ord::cmp)
+        }
+        TimingColumn::Message => present_first(Some(&a.name), Some(&b.name), descending, |a, b| {
+            a.chars()
+                .flat_map(char::to_lowercase)
+                .cmp(b.chars().flat_map(char::to_lowercase))
+        }),
+        TimingColumn::Id => present_first(
+            Some((a.id.raw(), a.id.is_extended())),
+            Some((b.id.raw(), b.id.is_extended())),
+            descending,
+            Ord::cmp,
+        ),
+        TimingColumn::Cycle => present_first(a.expected, b.expected, descending, Ord::cmp),
+        TimingColumn::Received => present_first(
+            Some(a.observations),
+            Some(b.observations),
+            descending,
+            Ord::cmp,
+        ),
+        TimingColumn::Mean => float(|row| row.periods.map(|p| p.mean_ns)),
+        TimingColumn::Min => float(|row| row.periods.map(|p| p.minimum_ns)),
+        TimingColumn::Max => float(|row| row.periods.map(|p| p.maximum_ns)),
+        TimingColumn::Jitter => float(|row| row.periods.map(|p| p.jitter_stddev_ns())),
+        TimingColumn::Deviation => float(|row| row.mean_error_ns),
+        TimingColumn::Timeout => {
+            let rank = |row: &TimingRow| (row.observations > 0).then(|| attention_rank(row));
+            present_first(rank(a), rank(b), descending, Ord::cmp)
+        }
+    }
+}
+
+/// Sorts `rows` (in snapshot order) for display: attention order first, so
+/// equal values of a sorted column keep it, then the sorted column if any.
+pub fn order_rows(rows: &mut [&TimingRow], sort: TimingSort) {
+    rows.sort_by_key(|row| attention_rank(row));
+    if let Some(column) = sort.column {
+        rows.sort_by(|a, b| compare_rows(a, b, column, sort.descending));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
