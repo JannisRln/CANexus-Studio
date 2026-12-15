@@ -71,18 +71,43 @@ pub(crate) struct Selection {
     keys: BTreeSet<u64>,
     anchor: Option<u64>,
     mode: Option<TraceMode>,
+    /// Selection of the mode not shown. Chronological keys are occurrence
+    /// sequences and Fixed keys message rows; they are never translated
+    /// into each other, so each mode keeps its own (REQ-TRACE-072).
+    parked: Option<(TraceMode, BTreeSet<u64>, Option<u64>)>,
     /// Set when an add was refused because of [`MAX_SELECTED`].
     pub(crate) capped: bool,
 }
 
 impl Selection {
-    /// Clears the selection when the view switches between Trace modes: row
-    /// identities differ between Chronological and Fixed.
+    /// Swaps in the selection of `mode` when the view switches between Trace
+    /// modes: row identities differ between Chronological and Fixed, so the
+    /// shown mode's selection is parked and the other's restored unchanged.
     pub(crate) fn sync_mode(&mut self, mode: TraceMode) {
-        if self.mode != Some(mode) {
-            self.clear();
-            self.mode = Some(mode);
+        if self.mode == Some(mode) {
+            return;
         }
+        let current = (std::mem::take(&mut self.keys), self.anchor.take());
+        self.capped = false;
+        let restored = match self.parked.take() {
+            Some((parked, keys, anchor)) if parked == mode => Some((keys, anchor)),
+            _ => None,
+        };
+        if let Some(previous) = self.mode {
+            self.parked = Some((previous, current.0, current.1));
+        }
+        if let Some((keys, anchor)) = restored {
+            self.keys = keys;
+            self.anchor = anchor;
+        }
+        self.mode = Some(mode);
+    }
+
+    /// Forgets the selections of both modes (a new session restarts row
+    /// identities).
+    pub(crate) fn reset(&mut self) {
+        self.clear();
+        self.parked = None;
     }
 
     pub(crate) fn contains(&self, key: u64) -> bool {
@@ -508,7 +533,7 @@ impl TraceTools {
     /// Forgets everything tied to the previous session's row identities
     /// (sequences restart per session): selection, search and notices.
     pub(crate) fn reset_session(&mut self) {
-        self.selection.clear();
+        self.selection.reset();
         self.search.close();
         self.notice = None;
     }
@@ -1050,9 +1075,21 @@ mod tests {
         assert!(selection.contains(1) && selection.contains(2) && selection.contains(3));
         selection.click(8, ClickKind::Plain, &rows);
         assert_eq!(selection.len(), 1);
-        // Switching the mode forgets row identities.
+        // Each mode keeps its own selection; keys are never translated.
         selection.sync_mode(TraceMode::Fixed);
         assert!(selection.is_empty());
+        selection.click(5, ClickKind::Plain, &rows);
+        selection.sync_mode(TraceMode::Chronological);
+        assert!(selection.contains(8) && !selection.contains(5));
+        assert_eq!(selection.len(), 1);
+        // The anchor came back with it: a range extends from 8.
+        selection.click(6, ClickKind::Range, &rows);
+        assert_eq!(selection.len(), 3, "6..=8");
+        selection.sync_mode(TraceMode::Fixed);
+        assert!(selection.contains(5) && selection.len() == 1);
+        selection.reset();
+        selection.sync_mode(TraceMode::Chronological);
+        assert!(selection.is_empty(), "a reset drops both modes");
     }
 
     #[test]
