@@ -86,6 +86,19 @@ Tests: `trace_profile::tests::combined_keeps_semantic_rows_and_adds_separate_raw
 
 Not yet from #457: change highlighting and comparisons (REQ-TRACE-069), DEV-032 timing quality beyond Age/Status (070), legacy interpretation widget inventory/migration (071), occurrence/source navigation across profiles and typed drag targets (072), SDK v2 descriptors (067 refinement), optional trends (073, Proposed).
 
+## Increment 6 — exact occurrence selection and source-frame navigation (2026-12-15)
+
+Branch `claude/dev-025-trace-occurrence-navigation` on main `b3995a14` (REQ-TRACE-072 partial; REQ-TRACE-061 Combined/Raw navigation acceptance partial).
+
+- Selection intent per view (`Trace::selected_in`): a row selected in **Fixed** is the message and follows the frame its row shows; a row selected in **Chronological**, a pinned signal's source frame or a plot jump is one exact occurrence. Previously every selection was replaced by the latest same-identity frame in Fixed; an exact occurrence is now never substituted by a newer or same-named frame.
+- Mode change keeps the intent: a Fixed message selection becomes exactly the frame the row last showed when switching to Chronological; an occurrence stays that occurrence in both modes. Profile changes never touched the selection and still do not.
+- Explicit states in the Inspector: an exact occurrence stays inspectable while the session's RAM history retains it, also outside the displayed page (`Occurrence #N, outside this page`; in Fixed `Occurrence #N; the Fixed row shows a newer frame`); once evicted the Inspector says `Occurrence #N is no longer retained` instead of showing another frame. Native evidence: the Linux AT-SPI check selects FD frame #1 during capture and switches to Fixed; the first CI run on `54d69b8b` failed there because the page no longer held #1, which led to the retained-history rule.
+- **Show source frame** (Fixed row context menu, Inspector button in Fixed, command **Trace: Show source frame** for the followed Trace): switches the view to Chronological, selects that exact frame and pages to its sequence through the existing bookmark jump path (frozen, whole-history filter/sort, eviction and replay-window checks). Filters and sort of both modes are never cleared; a view that cannot page says so with source-frame notices and keeps the selection. Works for the primary, Comparison and project Trace widgets; other views are untouched.
+
+Tests: `tests::selection_intent_survives_mode_changes_without_substitution`, `tests::show_source_frame_opens_the_exact_occurrence_without_clearing_filters`, `trace_bookmarks::tests::source_frame_jumps_use_their_own_notices`; `tests::fixed_overwrite_preserves_tied_order_and_updates_inspector_without_rendering_trace` now states its Fixed selection intent.
+
+Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), multi-row selection across mode changes (row multi-selection is still cleared, the Inspector selection is kept), typed drag/drop to Graphics/Numeric/Pass-Stop/plugin targets, keyboard focus retention evidence, per-profile layouts beyond Classic, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.

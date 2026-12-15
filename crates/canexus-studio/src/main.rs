@@ -226,6 +226,11 @@ struct Trace {
     columns: workspace_layout::TraceColumns,
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
+    /// Mode in which `selected` was chosen. A Fixed selection follows the
+    /// latest frame of its message while the view stays Fixed; any other
+    /// selection is one exact occurrence and is never replaced by a newer
+    /// or same-named frame (REQ-TRACE-072).
+    selected_in: TraceMode,
     /// Immutable user-selected comparison frame, scoped to this view/session.
     diff_reference: Option<Observed<CanFrame>>,
     /// Bus-event display state of this view (REQ-TRACE-019).
@@ -279,6 +284,7 @@ impl Default for Trace {
             columns: workspace_layout::TraceColumns::default(),
             selected_preset: String::new(),
             selected: None,
+            selected_in: TraceMode::Chronological,
             diff_reference: None,
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
@@ -481,21 +487,97 @@ impl Trace {
             return false;
         };
         self.selected = Some(*event);
+        self.selected_in = TraceMode::Chronological;
         self.expansion.clear_signal_focus();
         self.bus_events.selected = None;
         true
     }
 
+    /// Selects `event` for the Inspector with the intent of the current
+    /// mode: the message in Fixed, the exact occurrence otherwise.
+    fn select(&mut self, event: Observed<CanFrame>) {
+        self.selected = Some(event);
+        self.selected_in = self.mode;
+        self.bus_events.selected = None;
+    }
+
+    /// Keeps the selection intent across mode changes (REQ-TRACE-072). While
+    /// Fixed, a message selection tracks the frame its row shows; after a
+    /// switch to Chronological it stays on exactly that last shown frame.
+    /// An exact occurrence is never touched.
+    fn sync_selection(&mut self, rows: &[Observed<CanFrame>]) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        if self.selected_in != TraceMode::Fixed {
+            return;
+        }
+        match self.mode {
+            TraceMode::Fixed => {
+                if let Some(latest) = rows
+                    .iter()
+                    .rev()
+                    .find(|event| same_identity(event, &selected))
+                {
+                    self.selected = Some(*latest);
+                }
+            }
+            TraceMode::Chronological => self.selected_in = TraceMode::Chronological,
+        }
+    }
+
+    /// Sequence of a selected exact occurrence that the Fixed row of its
+    /// message does not show (an older frame, or a message without a row in
+    /// this page). `None` outside Fixed or for a message selection.
+    fn historical_selection(&self, rows: &[Observed<CanFrame>]) -> Option<u64> {
+        let selected = self.selected.as_ref()?;
+        if self.mode != TraceMode::Fixed || self.selected_in == TraceMode::Fixed {
+            return None;
+        }
+        let shown = rows
+            .iter()
+            .rev()
+            .find(|event| same_identity(event, selected));
+        (shown.map(|event| event.id) != Some(selected.id)).then_some(selected.id.sequence)
+    }
+
+    /// Opens the exact source frame `event` in Chronological: selects that
+    /// occurrence and requests a page at its sequence. Filters and sort of
+    /// either mode are left unchanged; a view that cannot page there says so.
+    fn show_source_frame(&mut self, panel: Panel, event: Observed<CanFrame>) {
+        self.mode = TraceMode::Chronological;
+        self.expansion.clear_signal_focus();
+        self.select(event);
+        self.bookmarks
+            .borrow_mut()
+            .request_source_jump(panel, event.id.sequence);
+    }
+
     fn inspected_frame<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Observed<CanFrame>> {
         let selected = self.selected.as_ref()?;
-        if self.mode == TraceMode::Fixed {
+        if self.mode == TraceMode::Fixed && self.selected_in == TraceMode::Fixed {
             snapshot
                 .rows
                 .iter()
                 .rev()
                 .find(|event| same_identity(event, selected))
         } else {
-            snapshot.rows.iter().find(|event| event.id == selected.id)
+            // An exact occurrence stays inspectable while the session's RAM
+            // history retains it, even outside the displayed page; it is the
+            // selected frame itself, never a substitute (REQ-TRACE-072).
+            snapshot
+                .rows
+                .iter()
+                .find(|event| event.id == selected.id)
+                .or_else(|| {
+                    snapshot
+                        .oldest
+                        .zip(snapshot.newest)
+                        .is_some_and(|(oldest, newest)| {
+                            (oldest..=newest).contains(&selected.id.sequence)
+                        })
+                        .then_some(selected)
+                })
         }
     }
 }
@@ -1212,6 +1294,45 @@ impl Panels<'_> {
             }
         } else {
             let selected = trace.inspected_frame(snapshot).copied();
+            // The selected occurrence is never replaced by another frame of
+            // the same message (REQ-TRACE-072); say where it is instead.
+            if let Some(sequence) = trace.historical_selection(&snapshot.rows) {
+                ds::status(
+                    ui,
+                    StatusKind::Info,
+                    &format!("Occurrence #{sequence}; the Fixed row shows a newer frame"),
+                );
+            } else if selected.is_none() {
+                if let Some(event) = trace.selected {
+                    ds::status(
+                        ui,
+                        StatusKind::Warning,
+                        &format!("Occurrence #{} is no longer retained", event.id.sequence),
+                    );
+                }
+            } else if let Some(event) = selected.filter(|event| {
+                !(trace.mode == TraceMode::Fixed && trace.selected_in == TraceMode::Fixed)
+                    && !snapshot.rows.iter().any(|row| row.id == event.id)
+            }) {
+                ds::status(
+                    ui,
+                    StatusKind::Info,
+                    &format!("Occurrence #{}, outside this page", event.id.sequence),
+                );
+            }
+            if trace.mode == TraceMode::Fixed {
+                if let Some(event) = trace.selected {
+                    if ds::button(ui, ButtonKind::Secondary, "Show source frame", true)
+                        .on_hover_text(
+                            "Open the exact frame in Chronological; filters stay unchanged",
+                        )
+                        .clicked()
+                    {
+                        let event = selected.unwrap_or(event);
+                        trace.show_source_frame(source, event);
+                    }
+                }
+            }
             if ds::button(ui, ButtonKind::Secondary, "Pin frame", selected.is_some()).clicked() {
                 if let Some(event) = selected {
                     state.pin = Some(FramePin::new(source, snapshot, &event));
@@ -1491,8 +1612,11 @@ impl Panels<'_> {
                         if let Some(event) = resolved.sequence.and_then(|sequence| {
                             rows.iter().find(|row| row.event.id.sequence == sequence)
                         }) {
+                            // Field-wise: the pin list is borrowed by the loop.
+                            // A pin's source frame is one exact occurrence.
                             trace.expansion.clear_signal_focus();
                             trace.selected = Some(*event.event);
+                            trace.selected_in = TraceMode::Chronological;
                             trace.bus_events.selected = None;
                             *inspector_source = *panel;
                         }
@@ -2216,6 +2340,7 @@ impl Panels<'_> {
             project_dir,
             timing,
         } = resources;
+        trace.sync_selection(&snapshot.rows);
         ui.add_space(2.0);
         // Measured outside the scroll area, whose content may grow without bound.
         let viewport = ui.available_width();
@@ -2537,8 +2662,7 @@ impl Panels<'_> {
                             let key = (row.event.id.source, row.first_sequence);
                             let child = trace_signals::draw_children(ui, item_lines, row.event, key, dbc, &mut trace.expansion);
                             if child.signal_selected {
-                                trace.selected = Some(*row.event);
-                                trace.bus_events.selected = None;
+                                trace.select(*row.event);
                                 *inspector_source = *panel;
                             }
                             if child.layout_changed || child.signal_selected {
@@ -2694,8 +2818,7 @@ impl Panels<'_> {
                             };
                             if response.clicked() {
                                 trace.expansion.clear_signal_focus();
-                                trace.selected = Some(*event);
-                                trace.bus_events.selected = None;
+                                trace.select(*event);
                                 *inspector_source = *panel;
                                 let kind = trace_tools::ClickKind::from_modifiers(
                                     &ui.input(|input| input.modifiers),
@@ -2742,8 +2865,20 @@ impl Panels<'_> {
                                 }
                                 if ui.button("Select for Inspector").clicked() {
                                     trace.expansion.clear_signal_focus();
-                                    trace.selected = Some(*event);
-                                    trace.bus_events.selected = None;
+                                    trace.select(*event);
+                                    *inspector_source = *panel;
+                                    ui.close();
+                                }
+                                if mode == TraceMode::Fixed
+                                    && ui
+                                        .button("Show source frame")
+                                        .on_hover_text(
+                                            "Open this exact frame in Chronological; \
+                                             filters stay unchanged",
+                                        )
+                                        .clicked()
+                                {
+                                    trace.show_source_frame(*panel, *event);
                                     *inspector_source = *panel;
                                     ui.close();
                                 }
@@ -2875,8 +3010,7 @@ impl Panels<'_> {
                     let key = (event.id.source, row.first_sequence);
                     let child = trace_signals::draw_children(ui, item_lines, event, key, dbc, &mut trace.expansion);
                     if child.signal_selected {
-                        trace.selected = Some(*event);
-                        trace.bus_events.selected = None;
+                        trace.select(*event);
                         *inspector_source = *panel;
                     }
                     if child.layout_changed || child.signal_selected {
@@ -3667,6 +3801,9 @@ enum CommandId {
     TracePluginView,
     /// Remove every pinned signal row of the followed Trace.
     TraceClearPins,
+    /// Open the exact selected frame of the followed Trace in Chronological
+    /// (REQ-TRACE-072).
+    TraceShowSourceFrame,
     StartCapture,
     StopCapture,
     SaveLayout,
@@ -3769,6 +3906,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::TraceClearPins,
         label: "Trace: Clear pinned signals",
         keywords: "trace pin unpin signal rows fixed semantic",
+    },
+    Command {
+        id: CommandId::TraceShowSourceFrame,
+        label: "Trace: Show source frame",
+        keywords: "trace source frame occurrence chronological fixed navigate selected",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -6103,6 +6245,19 @@ impl App {
                     None => "No Trace is selected.".to_owned(),
                 });
             }
+            CommandId::TraceShowSourceFrame => {
+                let source = self.inspector_source;
+                self.layout_message = match self.selected_trace_mut() {
+                    Some(trace) => match trace.selected {
+                        Some(event) => {
+                            trace.show_source_frame(source, event);
+                            None
+                        }
+                        None => Some(format!("{}: no frame is selected.", panel_label(&source))),
+                    },
+                    None => Some("No Trace is selected.".to_owned()),
+                };
+            }
             CommandId::TraceClearPins => {
                 let source = self.inspector_source;
                 self.layout_message = Some(match self.selected_trace_mut() {
@@ -6753,7 +6908,7 @@ impl App {
             ) {
                 bookmarks
                     .borrow_mut()
-                    .notify_in(request.panel, "Resume the view to jump to this bookmark.");
+                    .notify_in(request.panel, request.frozen_text());
                 bookmarks.borrow_mut().flush();
                 return;
             }
@@ -6761,10 +6916,9 @@ impl App {
                 || snapshot.query[view].is_some(),
                 extra_trace::ExtraTrace::has_query,
             ) {
-                bookmarks.borrow_mut().notify_in(
-                    request.panel,
-                    "Clear filters/sort to jump to this bookmark.",
-                );
+                bookmarks
+                    .borrow_mut()
+                    .notify_in(request.panel, request.query_text());
                 bookmarks.borrow_mut().flush();
                 return;
             }
@@ -6783,7 +6937,7 @@ impl App {
                     self.show_sequence_in(request.panel, sequence);
                 }
                 other => {
-                    if let Some(text) = other.failure_text() {
+                    if let Some(text) = request.failure_text(other) {
                         bookmarks.borrow_mut().notify_in(request.panel, text);
                     }
                 }
@@ -9413,6 +9567,154 @@ mod tests {
         assert!(!app.trace.controls.get_mut(app.trace.mode).follow);
     }
 
+    /// The captured fixture with its first message repeated at the end;
+    /// returns the snapshot and both frames, older first.
+    fn repeated_message() -> (Snapshot, Observed<CanFrame>, Observed<CanFrame>) {
+        let snapshot = captured_fixture();
+        let older = snapshot.rows[0];
+        let mut newer = older;
+        newer.id.sequence = snapshot.rows.last().unwrap().id.sequence + 1;
+        let rows = snapshot.rows.iter().copied().chain([newer]).collect();
+        (Snapshot { rows, ..snapshot }, older, newer)
+    }
+
+    #[test]
+    fn selection_intent_survives_mode_changes_without_substitution() {
+        let (snapshot, older, newer) = repeated_message();
+        let latest = *snapshot
+            .rows
+            .iter()
+            .rev()
+            .find(|event| same_identity(event, &older))
+            .unwrap();
+        assert_eq!(latest.id, newer.id);
+
+        // A Chronological selection is one exact occurrence: Fixed shows it,
+        // never the newer frame of its row, and says so.
+        let mut trace = Trace::default();
+        trace.select(older);
+        trace.mode = TraceMode::Fixed;
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(
+            trace.inspected_frame(&snapshot).map(|e| e.id),
+            Some(older.id)
+        );
+        assert_eq!(
+            trace.historical_selection(&snapshot.rows),
+            Some(older.id.sequence)
+        );
+        // Back in Chronological it is still that occurrence.
+        trace.mode = TraceMode::Chronological;
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(trace.selected.map(|e| e.id), Some(older.id));
+        assert_eq!(trace.historical_selection(&snapshot.rows), None);
+
+        // A Fixed selection follows its row, and after a switch stays on
+        // exactly the frame the row last showed.
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        trace.select(older);
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(trace.selected.map(|e| e.id), Some(latest.id));
+        assert_eq!(trace.historical_selection(&snapshot.rows), None);
+        trace.mode = TraceMode::Chronological;
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(trace.selected_in, TraceMode::Chronological);
+        assert_eq!(
+            trace.inspected_frame(&snapshot).map(|e| e.id),
+            Some(latest.id)
+        );
+        // The occurrence no longer follows newer frames when back in Fixed.
+        trace.mode = TraceMode::Fixed;
+        let earlier = Snapshot {
+            rows: snapshot.rows[..=snapshot
+                .rows
+                .iter()
+                .position(|event| event.id == older.id)
+                .unwrap()]
+                .into(),
+            ..Snapshot::default()
+        };
+        trace.sync_selection(&earlier.rows);
+        assert_eq!(trace.selected.map(|e| e.id), Some(latest.id));
+        assert_eq!(trace.inspected_frame(&earlier), None, "not retained");
+        // Retained but outside the page: the exact frame itself, not the
+        // row's frame.
+        let retained = Snapshot {
+            oldest: Some(0),
+            newest: Some(latest.id.sequence),
+            ..earlier
+        };
+        assert_eq!(
+            trace.inspected_frame(&retained).map(|e| e.id),
+            Some(latest.id)
+        );
+    }
+
+    #[test]
+    fn show_source_frame_opens_the_exact_occurrence_without_clearing_filters() {
+        let (snapshot, older, _) = repeated_message();
+        let mut app = App::new(false, None);
+        app.trace.mode = TraceMode::Fixed;
+        app.trace.controls.get_mut(TraceMode::Chronological).id = "0x7FF".into();
+        app.trace.show_source_frame(Panel::Trace, older);
+        assert_eq!(app.trace.mode, TraceMode::Chronological);
+        assert_eq!(app.trace.selected.map(|e| e.id), Some(older.id));
+        assert_eq!(app.trace.selected_in, TraceMode::Chronological);
+        let retained = Snapshot {
+            oldest: Some(0),
+            newest: Some(10_000),
+            ..snapshot.clone()
+        };
+        app.apply_bookmark_requests(&retained);
+        assert_eq!(
+            app.trace.page_anchor,
+            SequenceAnchor::AtOrAfter(older.id.sequence)
+        );
+        assert!(!app.trace.controls.get(TraceMode::Chronological).follow);
+        assert_eq!(
+            app.trace.controls.get(TraceMode::Chronological).id,
+            "0x7FF",
+            "filters are not cleared"
+        );
+
+        // Evicted: the selection stays, the notice names the source frame.
+        app.trace.page_anchor = SequenceAnchor::Latest;
+        app.trace.show_source_frame(Panel::Trace, older);
+        let evicted = Snapshot {
+            oldest: Some(older.id.sequence + 1),
+            newest: Some(older.id.sequence + 10),
+            ..Snapshot::default()
+        };
+        app.apply_bookmark_requests(&evicted);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.trace.selected.map(|e| e.id), Some(older.id));
+
+        // Command palette: the followed Trace's selection.
+        let mut app = App::new(false, None);
+        assert!(matching_commands("source frame")
+            .iter()
+            .any(|command| command.id == CommandId::TraceShowSourceFrame));
+        app.inspector_source = Panel::ComparisonTrace;
+        app.execute_command(CommandId::TraceShowSourceFrame);
+        assert!(app
+            .layout_message
+            .as_deref()
+            .is_some_and(|text| text.contains("no frame is selected")));
+        app.comparison_trace.mode = TraceMode::Fixed;
+        app.comparison_trace.select(older);
+        app.execute_command(CommandId::TraceShowSourceFrame);
+        assert_eq!(app.comparison_trace.mode, TraceMode::Chronological);
+        assert_eq!(
+            app.trace.mode,
+            TraceMode::Chronological,
+            "other view untouched"
+        );
+        assert_eq!(app.comparison_trace.selected.map(|e| e.id), Some(older.id));
+    }
+
     #[test]
     fn bookmark_jump_pages_one_view_and_reports_evicted_events() {
         let mut app = App::new(false, None);
@@ -10405,6 +10707,7 @@ mod tests {
         let mut trace = Trace {
             mode: TraceMode::Fixed,
             selected: Some(selected),
+            selected_in: TraceMode::Fixed,
             ..Trace::default()
         };
         trace.controls.get_mut(trace.mode).sort = Column::Format;

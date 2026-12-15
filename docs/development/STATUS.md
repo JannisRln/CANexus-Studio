@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace exact occurrence selection and source-frame navigation (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-trace-occurrence-navigation`, base main `b3995a14`. Owned scope: Trace selection intent and Inspector states in `main.rs`, source-frame jump notices in `trace_bookmarks.rs`, [register](DEV-025-semantic-trace.md) increment 6. REQ-TRACE-072 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2508 passed, 0 failed, 57 ignored; 3 new, 1 adjusted), project-state check. No native GUI walkthrough or Windows UIA run.
+
 ## DEV-025 — Semantic Trace Combined profile (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-025-combined-profile`, base main `34580409`. Owned scope: `trace_profile.rs` (Combined, `is_semantic`), semantic-profile checks and command list in `main.rs`, [register](DEV-025-semantic-trace.md) increment 5. Topic integration: this branch also carries docs-only PR #457 (head `2a6d253b`, refined REQ-TRACE-061–073, SDK design) and #459 (#454 evidence) so the requirement text and its first implementation land together; no requirement status promoted.
