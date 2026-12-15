@@ -12,7 +12,7 @@ Native Windows/Linux, accessibility, high-DPI, theme/density and performance qua
 
 ### Semantic Trace (owner-approved extension, 2026-12-15)
 
-[Semantic Trace design contract](TRACE-SEMANTIC.md) and [interactive HTML reference](html-reference/semantic_trace/code.html) extend revision 2 for Trace only. New Trace widgets default to Semantic; the original Live CAN Trace PNG/HTML below remains the Classic reference. The new reference is self-contained with synthetic data; open the file in a local browser. It is not a native screenshot or implementation evidence. No global palette/token changes.
+[Semantic Trace design contract](TRACE-SEMANTIC.md), [Trace View SDK design](TRACE-VIEW-SDK.md) and [interactive HTML reference](html-reference/semantic_trace/code.html) extend revision 2 for Trace only. New Trace widgets default to Semantic; the original Live CAN Trace PNG/HTML below remains the Classic reference. The new reference is self-contained with synthetic data; open the file in a local browser. It is not a native screenshot or implementation evidence. No global palette/token changes.
 
 ### Screen references
 
