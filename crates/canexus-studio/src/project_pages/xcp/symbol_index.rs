@@ -434,8 +434,10 @@ pub(super) fn inspect_with_budget(
         let (mut index, artifact, names) =
             Index::build(project.ok_or("Missing ELF snapshot")?, &request.artifact)?;
         select_ecu(&mut request, &index.owners);
-        let catalog = &super::Catalog::parse(artifact.bytes(), super::dwarf::Limits::default())
+        let prepared = artifact
+            .prepare_catalog()
             .map_err(|e| format!("DWARF catalog: {e:?}"))?;
+        let catalog = prepared.borrow_dependent();
         if catalog.nodes().is_empty() {
             return Err(
                 "No supported DWARF entries. Select a firmware ELF built with debug information."

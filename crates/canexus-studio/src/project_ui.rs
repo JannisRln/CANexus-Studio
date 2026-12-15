@@ -21,9 +21,9 @@ use canexus_project::{
     discovery::Kind as ObjectKind,
     objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft,
-    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus,
-    ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
+    FileRevision, LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft,
+    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceRevision,
+    ResourceStatus, ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
     WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS,
     MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
@@ -675,6 +675,7 @@ impl ProjectUi {
         if self.job.is_some()
             || self.close_pending
             || self.scan_error.is_some()
+            || self.manifest_stale()
             || self.changes.contains_key(&(ResourceKind::Elf, index))
         {
             return None;
@@ -692,11 +693,15 @@ impl ProjectUi {
     }
 
     pub(crate) fn elf_snapshot_current(&self, index: usize) -> bool {
-        self.job.is_none()
-            && !self.close_pending
-            && self.scan_error.is_none()
-            && !self.manifest_stale()
-            && !self.changes.contains_key(&(ResourceKind::Elf, index))
+        self.elf_revision(index).is_some()
+    }
+
+    pub(crate) fn auto_reload_elf(&self) -> bool {
+        self.auto_reload_elf.get()
+    }
+
+    pub(crate) fn set_auto_reload_elf(&self, enabled: bool) {
+        self.auto_reload_elf.set(enabled);
     }
 
     fn manifest_stale(&self) -> bool {
@@ -1227,15 +1232,16 @@ impl ProjectUi {
                 self.workspace_edit = Some(editor);
                 message
             }
-            Some((editor, submitted, Err(error))) => {
+            Some((editor, submitted, Err(error), _)) => {
                 if matches!(&error, WorkspaceSaveError::Conflict) {
                     // A stale disk baseline is not itself an unsaved edit.
                     // Keep the reload gate, but only require draft recovery
                     // when the rejected submission actually contains changes
                     // (or a previous incomplete save already needs recovery).
-                    self.save_recovery_required |= editor
-                        .dirty_state(&submitted)
-                        .map_or(true, |dirty| dirty.is_dirty());
+                    self.save_recovery_required |= self.symbol_draft.is_some()
+                        || editor
+                            .dirty_state(&submitted)
+                            .map_or(true, |dirty| dirty.is_dirty());
                     self.save_reload_required = true;
                 }
                 self.save_status = StatusKind::Error;
@@ -1464,7 +1470,7 @@ impl ProjectUi {
     // configuration drafts keep their existing explicit reload semantics.
     // No disk access, cache lock or parser work runs on the GUI thread.
     fn apply_elf_scan(&mut self, changes: &mut Vec<ResourceChange>) {
-        if !self.auto_reload_elf.get() {
+        if !self.auto_reload_elf.get() || self.manifest_stale() {
             return;
         }
         let Some(project) = &mut self.open else {
@@ -1508,29 +1514,31 @@ impl ProjectUi {
         // projects: never create an unbounded queue of filesystem workers.
         if let Some(job) = &self.scan_job {
             match job.receiver.try_recv() {
-                Ok(result) => {
+                Ok(mut result) => {
                     if job.generation == self.watch_generation {
-                        self.changes = result
-                            .changes
-                            .into_iter()
-                            .map(|change| ((change.kind, change.index), change))
-                            .collect();
                         self.scan_error = None;
                         // A save may advance the root baseline while this job
                         // is in flight, without changing the resource generation.
-                        if self.workspace_save.is_none()
+                        let same_manifest = self.workspace_save.is_none()
                             && self
                                 .manifest_watch
                                 .as_ref()
-                                .is_some_and(|watch| Arc::ptr_eq(watch, &job.manifest))
-                        {
+                                .is_some_and(|watch| Arc::ptr_eq(watch, &job.manifest));
+                        if same_manifest {
                             self.manifest_changed = result.manifest_changed;
                             if self.manifest_stale() {
                                 for monitor in self.xcp_monitors.get_mut().drain(..) {
                                     monitor.invalidate();
                                 }
+                            } else {
+                                self.apply_elf_scan(&mut result.changes);
                             }
                         }
+                        self.changes = result
+                            .changes
+                            .into_iter()
+                            .map(|change| ((change.kind, change.index), change))
+                            .collect();
                         self.publish_facts();
                     }
                     self.scan_job = None;

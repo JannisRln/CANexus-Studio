@@ -100,22 +100,18 @@ impl Key {
         }
         // A saved type contract must also hold when preparing a live plan,
         // even when the offline explorer has never been opened this session.
-        {
-            let catalog = dwarf::Catalog::parse(elf.bytes(), dwarf::Limits::default())
-                .map_err(|e| format!("{e:?}"))?;
-            for selection in &self.selected {
-                super::scalar_facts(&catalog, selection)?;
-                super::resolution::check_ecu(project, &self.artifact, selection)?;
-            }
+        let catalog = elf
+            .prepare_catalog()
+            .map_err(|e| format!("ELF catalog: {e:?}"))?;
+        for selection in &self.selected {
+            super::scalar_facts(catalog.borrow_dependent(), selection)?;
+            super::resolution::check_ecu(project, &self.artifact, selection)?;
         }
         let maps = [MemoryMap {
             mapping: self.mapping,
             readable: true,
             writable: false,
         }];
-        let catalog = elf
-            .prepare_catalog()
-            .map_err(|e| format!("ELF catalog: {e:?}"))?;
         let session = CalibrationSession::new_prepared(
             elf.bytes(),
             catalog.borrow_dependent(),
