@@ -92,6 +92,7 @@ impl TraceProfile {
                 Column::Channel,
                 Column::Dir,
                 Column::Status,
+                Column::Change,
                 Column::Count,
                 Column::Id,
             ]),
@@ -116,6 +117,7 @@ impl TraceProfile {
                 Column::Channel,
                 Column::Dir,
                 Column::Status,
+                Column::Change,
                 Column::Count,
                 Column::Id,
                 Column::Length,
@@ -146,6 +148,7 @@ impl TraceProfile {
                 Column::Data,
                 Column::Count,
                 Column::Cycle,
+                Column::Change,
             ]),
         }
     }

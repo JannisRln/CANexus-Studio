@@ -23,6 +23,10 @@ pub(crate) struct TraceRow<'a> {
     /// Nanoseconds since the previous frame with the same ID on the same
     /// channel, filled by [`annotate_same_id_deltas`] when a view needs it.
     pub(crate) delta_ns: Option<u64>,
+    /// Fixed: the previous occurrence of the row's message on this page,
+    /// for change comparison (REQ-TRACE-069); `None` when there is none or
+    /// the rows come from another projection.
+    pub(crate) previous: Option<&'a Observed<CanFrame>>,
 }
 
 impl<'a> TraceRow<'a> {
@@ -33,6 +37,7 @@ impl<'a> TraceRow<'a> {
             count: 1,
             cycle_ticks: None,
             delta_ns: None,
+            previous: None,
         }
     }
 }
@@ -86,6 +91,7 @@ pub(crate) fn project_rows<'a>(
             Entry::Occupied(entry) => {
                 let row = &mut rows[*entry.get()];
                 row.cycle_ticks = cycle_ms(row.event, event);
+                row.previous = Some(row.event);
                 row.event = event;
                 row.count = row.count.saturating_add(1);
             }
