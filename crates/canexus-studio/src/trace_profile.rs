@@ -5,6 +5,7 @@
 //! has: which columns it shows and how a row is interpreted. It never
 //! changes capture, recording, event order, filters or another view.
 
+use canexus_core::plugin_host::trace_view::{self, Field};
 use canexus_core::{
     can::CanFrame,
     event::Observed,
@@ -318,6 +319,124 @@ pub(crate) fn timing_status(
     }
 }
 
+/// Host column drawing a plugin descriptor field (REQ-TRACE-067).
+pub(crate) const fn field_column(field: Field) -> Column {
+    match field {
+        Field::Sequence => Column::Sequence,
+        Field::Time => Column::Time,
+        Field::Delta => Column::Delta,
+        Field::Channel => Column::Channel,
+        Field::Direction => Column::Dir,
+        Field::Id => Column::Id,
+        Field::Name => Column::Name,
+        Field::Format => Column::Format,
+        Field::Flags => Column::Flags,
+        Field::Dlc => Column::Dlc,
+        Field::Length => Column::Length,
+        Field::Data => Column::Data,
+        Field::Count => Column::Count,
+        Field::Cycle => Column::Cycle,
+        Field::Interpretation => Column::Interpretation,
+        Field::Age => Column::Age,
+        Field::Status => Column::Status,
+    }
+}
+
+const fn descriptor_mode(mode: TraceMode) -> trace_view::Mode {
+    match mode {
+        TraceMode::Chronological => trace_view::Mode::Chronological,
+        TraceMode::Fixed => trace_view::Mode::Fixed,
+    }
+}
+
+/// A resolved plugin Trace View as the host draws it. The host still owns
+/// rendering, sorting, filtering, selection and persistence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProviderView {
+    pub(crate) plugin_id: String,
+    pub(crate) view: trace_view::View,
+}
+
+impl ProviderView {
+    /// Host columns in `mode`. Sequence always leads, as in the built-in
+    /// profiles, so selection and keyboard navigation keep their anchor. A
+    /// mode the view does not declare shows only the sequence.
+    pub(crate) fn columns(&self, mode: TraceMode) -> Vec<Column> {
+        let mode = descriptor_mode(mode);
+        let mut columns = vec![Column::Sequence];
+        if self.view.supports(mode) {
+            columns.extend(
+                self.view
+                    .columns_in(mode)
+                    .map(|column| field_column(column.field))
+                    .filter(|&column| column != Column::Sequence),
+            );
+        }
+        columns
+    }
+
+    /// Header override of the descriptor, if any.
+    pub(crate) fn title(&self, column: Column) -> Option<&str> {
+        self.view
+            .columns
+            .iter()
+            .find(|candidate| field_column(candidate.field) == column)
+            .and_then(|candidate| candidate.title.as_deref())
+    }
+
+    pub(crate) const fn summary(&self) -> SummaryPolicy {
+        match self.view.summary {
+            trace_view::Summary::None => SummaryPolicy::None,
+            trace_view::Summary::Selected => SummaryPolicy::Selected,
+            trace_view::Summary::All => SummaryPolicy::All,
+        }
+    }
+
+    /// Selector and status text, naming the provider.
+    pub(crate) fn label(&self) -> String {
+        format!("{} ({})", self.view.title, self.plugin_id)
+    }
+}
+
+/// Every view of the live catalogs, in provider then descriptor order.
+pub(crate) fn provider_views(catalogs: &[trace_view::Catalog]) -> Vec<ProviderView> {
+    catalogs
+        .iter()
+        .flat_map(|catalog| {
+            catalog.views().iter().map(|view| ProviderView {
+                plugin_id: catalog.plugin_id().to_owned(),
+                view: view.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Resolution of a saved provider binding, or the reason for the built-in
+/// fallback. The binding itself is never changed here.
+pub(crate) fn resolve_provider(
+    catalogs: &[trace_view::Catalog],
+    binding: &trace_view::Binding,
+) -> Result<ProviderView, String> {
+    match trace_view::resolve(catalogs, binding) {
+        trace_view::Resolution::Ready(view) => Ok(ProviderView {
+            plugin_id: binding.plugin_id.clone(),
+            view: view.clone(),
+        }),
+        trace_view::Resolution::MissingProvider => Err(format!(
+            "Trace View provider {} is not active",
+            binding.plugin_id
+        )),
+        trace_view::Resolution::MissingView => Err(format!(
+            "{} no longer provides the Trace View {}",
+            binding.plugin_id, binding.view_id
+        )),
+        trace_view::Resolution::IncompatibleSettings { saved, current } => Err(format!(
+            "{} Trace View {} expects settings revision {current}, saved revision {saved}",
+            binding.plugin_id, binding.view_id
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +666,72 @@ mod tests {
         let mut other = row(TimeoutState::Exceeded, 3);
         other.channel = 1;
         assert_eq!(timing_status(Some(&snapshot(other)), &event), "\u{2014}");
+    }
+
+    #[test]
+    fn every_descriptor_field_has_a_host_column_and_unresolved_views_explain_why() {
+        use crate::trace_controls::Column;
+        let fields = [
+            Field::Sequence,
+            Field::Time,
+            Field::Delta,
+            Field::Channel,
+            Field::Direction,
+            Field::Id,
+            Field::Name,
+            Field::Format,
+            Field::Flags,
+            Field::Dlc,
+            Field::Length,
+            Field::Data,
+            Field::Count,
+            Field::Cycle,
+            Field::Interpretation,
+            Field::Age,
+            Field::Status,
+        ];
+        let columns: std::collections::BTreeSet<_> = fields
+            .iter()
+            .map(|&field| format!("{:?}", field_column(field)))
+            .collect();
+        assert_eq!(columns.len(), fields.len(), "one distinct column per field");
+        assert_eq!(field_column(Field::Direction), Column::Dir);
+
+        let catalog = trace_view::Catalog::from_reply(
+            "example.views",
+            [1, 0, 0],
+            br#"{"schema_version":1,"views":[{"id":"latest","title":"Latest","settings_version":3,"modes":["fixed"],"columns":[{"field":"id"},{"field":"count"}],"summary":"none"}]}"#,
+            &[],
+        )
+        .unwrap();
+        let catalogs = [catalog];
+        let views = provider_views(&catalogs);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].label(), "Latest (example.views)");
+        assert_eq!(views[0].summary(), SummaryPolicy::None);
+        // An undeclared mode keeps only the host's sequence anchor.
+        assert_eq!(
+            views[0].columns(TraceMode::Chronological),
+            [Column::Sequence]
+        );
+        assert_eq!(
+            views[0].columns(TraceMode::Fixed),
+            [Column::Sequence, Column::Id, Column::Count]
+        );
+        let mut binding = trace_view::Binding::new(&catalogs[0], &catalogs[0].views()[0]);
+        assert!(resolve_provider(&catalogs, &binding).is_ok());
+        binding.settings_version = 2;
+        let reason = resolve_provider(&catalogs, &binding).unwrap_err();
+        assert!(
+            reason.contains("revision 3") && reason.contains("revision 2"),
+            "{reason}"
+        );
+        binding.view_id = "gone".into();
+        assert!(resolve_provider(&catalogs, &binding)
+            .unwrap_err()
+            .contains("no longer provides"));
+        assert!(resolve_provider(&[], &binding)
+            .unwrap_err()
+            .contains("not active"));
     }
 }

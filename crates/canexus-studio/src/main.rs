@@ -79,6 +79,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame},
     event::{EventDirection, Observed, RawEventId},
     ingest::ResourceManager,
+    plugin_host::trace_view,
     trace_history::SequenceAnchor,
 };
 use canexus_studio::{design_system, toolbar_icons};
@@ -258,6 +259,15 @@ struct Trace {
     query_active: bool,
     /// Bookmarks shared by both views (REQ-TRACE-020).
     bookmarks: trace_bookmarks::Shared,
+    /// Trace View descriptors of the active plugins, refreshed by the
+    /// application each frame (REQ-TRACE-067).
+    provider_catalogs: Rc<[trace_view::Catalog]>,
+    /// Requested plugin context action: provider, view and action IDs.
+    provider_request: Option<(String, String, String)>,
+    /// Latest reply or error of this view's plugin context action.
+    provider_reply: Option<String>,
+    /// Provider and view of a submitted action whose reply is outstanding.
+    provider_pending: Option<(String, String)>,
 }
 
 impl Default for Trace {
@@ -285,11 +295,53 @@ impl Default for Trace {
             query: Default::default(),
             query_active: false,
             bookmarks: trace_bookmarks::BookmarkStore::shared(),
+            provider_catalogs: Rc::from(Vec::new()),
+            provider_request: None,
+            provider_reply: None,
+            provider_pending: None,
         }
     }
 }
 
 impl Trace {
+    /// The selected plugin Trace View: `None` for a built-in profile, the
+    /// fallback reason while its provider does not resolve.
+    fn provider_view(&self) -> Option<Result<trace_profile::ProviderView, String>> {
+        self.controls
+            .provider
+            .as_ref()
+            .map(|binding| trace_profile::resolve_provider(&self.provider_catalogs, binding))
+    }
+
+    /// Columns drawn in `mode`: a resolved plugin view, else the built-in
+    /// profile (the stored one also serves as the fallback).
+    fn drawn_columns(
+        &self,
+        provider: Option<&trace_profile::ProviderView>,
+        mode: TraceMode,
+    ) -> Vec<(Column, &'static str, f32)> {
+        match provider {
+            Some(provider) => provider
+                .columns(mode)
+                .into_iter()
+                .map(|column| (column, column_label(column), self.columns.width(column)))
+                .collect(),
+            None => profile_columns(self.controls.display.profile, mode, &self.columns),
+        }
+    }
+
+    /// Profile whose row semantics apply: a plugin view uses the semantic
+    /// name fallback and Age reference; its summary comes from the view.
+    fn effective_display(
+        &self,
+        provider: Option<&trace_profile::ProviderView>,
+    ) -> (trace_profile::TraceProfile, trace_profile::SummaryPolicy) {
+        match provider {
+            Some(provider) => (trace_profile::TraceProfile::Semantic, provider.summary()),
+            None => (self.controls.display.profile, self.controls.display.summary),
+        }
+    }
+
     fn jump_to_live(&mut self) {
         self.mode = TraceMode::Chronological;
         let controls = self.controls.get_mut(self.mode);
@@ -1392,24 +1444,81 @@ impl Panels<'_> {
         } else {
             ""
         };
-        let display = &mut trace.controls.display;
+        let resolved = trace.provider_view();
+        let views = trace_profile::provider_views(&trace.provider_catalogs);
+        let selected_text = match (&resolved, trace.controls.provider.as_ref()) {
+            (Some(Ok(view)), _) => view.label(),
+            (Some(Err(_)), Some(binding)) => format!("{} (unavailable)", binding.view_id),
+            _ => trace.controls.display.profile.label().to_owned(),
+        };
+        let controls = &mut trace.controls;
         let profile = egui::ComboBox::from_id_salt((*panel, "trace-profile"))
-            .selected_text(display.profile.label())
+            .selected_text(selected_text.clone())
             .show_ui(ui, |ui| {
                 for option in trace_profile::TraceProfile::ALL {
-                    ui.selectable_value(&mut display.profile, option, option.label())
-                        .on_hover_text(option.description());
+                    let current = controls.provider.is_none() && controls.display.profile == option;
+                    if ui
+                        .selectable_label(current, option.label())
+                        .on_hover_text(option.description())
+                        .clicked()
+                    {
+                        controls.display.profile = option;
+                        controls.provider = None;
+                    }
+                }
+                if !views.is_empty() {
+                    ui.separator();
+                    ui.label("Plugin views");
+                }
+                for view in &views {
+                    let current = controls.provider.as_ref().is_some_and(|binding| {
+                        binding.plugin_id == view.plugin_id && binding.view_id == view.view.id
+                    });
+                    if ui
+                        .selectable_label(current, view.label())
+                        .on_hover_text(
+                            "Host-rendered Trace View described by an active plugin; \
+                             the plugin cannot change capture or the rows.",
+                        )
+                        .clicked()
+                        && !current
+                    {
+                        controls.provider = Some(trace_view::Binding {
+                            plugin_id: view.plugin_id.clone(),
+                            view_id: view.view.id.clone(),
+                            settings_version: view.view.settings_version,
+                            settings: Vec::new(),
+                        });
+                    }
                 }
             })
             .response;
+        let display = &mut trace.controls.display;
         profile
             .accessible_name(format!("{prefix}Trace profile"))
-            .on_hover_text(format!(
-                "Profile: {}. {}",
-                display.profile.label(),
-                display.profile.description()
+            .on_hover_text(match &resolved {
+                Some(Ok(view)) => format!("Plugin view: {}", view.label()),
+                _ => format!(
+                    "Profile: {}. {}",
+                    display.profile.label(),
+                    display.profile.description()
+                ),
+            });
+        // Recoverable fallback: the binding and its settings stay saved.
+        if let Some(Err(reason)) = &resolved {
+            ds::status(ui, StatusKind::Warning, "Plugin view unavailable").on_hover_text(format!(
+                "{reason}; showing the {} profile. The selection and its settings are kept \
+                 in the project and return when the provider is active again.",
+                display.profile.label()
             ));
-        if display.profile == trace_profile::TraceProfile::Semantic {
+        }
+        if let (Some(Ok(_)), Some(reply)) = (&resolved, trace.provider_reply.as_ref()) {
+            ui.label(egui::RichText::new(reply).small())
+                .on_hover_text("Reply of the last plugin context action of this view.");
+        }
+        let display = &mut trace.controls.display;
+        let resolved_plugin = matches!(resolved, Some(Ok(_)));
+        if !resolved_plugin && display.profile == trace_profile::TraceProfile::Semantic {
             let summary = egui::ComboBox::from_id_salt((*panel, "trace-summary"))
                 .selected_text(format!("Summary: {}", display.summary.label()))
                 .show_ui(ui, |ui| {
@@ -2021,6 +2130,10 @@ impl Panels<'_> {
         ui.add_space(2.0);
         // Measured outside the scroll area, whose content may grow without bound.
         let viewport = ui.available_width();
+        // A plugin view is resolved once per frame; a fallback draws the
+        // stored built-in profile and keeps the binding.
+        let provider = trace.provider_view().and_then(Result::ok);
+        let (profile, summary) = trace.effective_display(provider.as_ref());
         egui::ScrollArea::horizontal().show(ui, |ui| {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
@@ -2031,15 +2144,18 @@ impl Panels<'_> {
             ui.horizontal(|ui| {
                 // Aligns the headers with the disclosure cell of each row.
                 ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
-                let profile = trace.controls.display.profile;
-                let mut header_columns = profile_columns(profile, mode, &trace.columns);
+                let mut header_columns = trace.drawn_columns(provider.as_ref(), mode);
                 stretch_last_column(&mut header_columns, viewport);
                 for (column, label, width) in header_columns {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
                     } else {
-                        label.to_owned()
+                        provider
+                            .as_ref()
+                            .and_then(|provider| provider.title(column))
+                            .unwrap_or(label)
+                            .to_owned()
                     };
                     let (sort, descending) = {
                         let controls = trace.controls.get(mode);
@@ -2081,7 +2197,8 @@ impl Panels<'_> {
                     }
                     // Only a Classic layout can be rearranged; the other
                     // profiles keep their fixed column order.
-                    let reorderable = profile == trace_profile::TraceProfile::Classic;
+                    let reorderable =
+                        provider.is_none() && profile == trace_profile::TraceProfile::Classic;
                     if reorderable {
                         header.dnd_set_drag_payload(TraceColumnDrag {
                             panel: *panel,
@@ -2188,8 +2305,8 @@ impl Panels<'_> {
                 },
                 base: trace.controls.display.base,
                 previous: None,
-                profile: trace.controls.display.profile,
-                summary: trace.controls.display.summary,
+                profile,
+                summary,
                 newest: None,
                 timing: None,
             };
@@ -2203,7 +2320,7 @@ impl Panels<'_> {
             // The Fixed Semantic Age and Status columns read the drawn page
             // and, only at the live page, the current message timing.
             let age_reference = if mode == TraceMode::Fixed
-                && trace.controls.display.profile == trace_profile::TraceProfile::Semantic
+                && profile == trace_profile::TraceProfile::Semantic
             {
                 trace_profile::AgeReference::from_timestamps(
                     rows.iter().map(|row| &row.event.timestamp),
@@ -2217,8 +2334,7 @@ impl Panels<'_> {
                 ..view
             };
             trace.tools.selection.sync_mode(mode);
-            let mut row_columns =
-                profile_columns(trace.controls.display.profile, mode, &trace.columns);
+            let mut row_columns = trace.drawn_columns(provider.as_ref(), mode);
             stretch_last_column(&mut row_columns, viewport);
             let search_scroll = trace.tools.frame(
                 ui,
@@ -2544,6 +2660,25 @@ impl Panels<'_> {
                                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
                                 if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
                                     ui.close();
+                                }
+                                // Checked plugin actions of the drawn view: an explicit
+                                // request only; no row data reaches the provider.
+                                if let Some(provider) = provider.as_ref().filter(|p| !p.view.actions.is_empty()) {
+                                    ui.separator();
+                                    for action in &provider.view.actions {
+                                        if ui
+                                            .button(&action.label)
+                                            .on_hover_text(format!("Runs {} of {}", action.action, provider.plugin_id))
+                                            .clicked()
+                                        {
+                                            trace.provider_request = Some((
+                                                provider.plugin_id.clone(),
+                                                provider.view.id.clone(),
+                                                action.id.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -3351,6 +3486,9 @@ fn toolbar_start_label(capture_running: bool) -> &'static str {
 enum CommandId {
     /// Presentation profile of the Trace the Inspector follows.
     TraceProfile(trace_profile::TraceProfile),
+    /// Cycle the followed Trace through the active plugins' views, then
+    /// back to its built-in profile.
+    TracePluginView,
     StartCapture,
     StopCapture,
     SaveLayout,
@@ -3438,6 +3576,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Raw),
         label: "Trace: Raw profile",
         keywords: "trace view profile raw bytes source frames dlc",
+    },
+    Command {
+        id: CommandId::TracePluginView,
+        label: "Trace: Next plugin view",
+        keywords: "trace view profile plugin extension custom provider",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -5682,6 +5825,58 @@ impl App {
         )
     }
 
+    /// Shares the active plugins' Trace View descriptors with every Trace
+    /// and carries each view's explicit context-action request and reply
+    /// (REQ-TRACE-067). Rebuilds the shared list only when it changed.
+    fn sync_trace_providers(&mut self) {
+        let live = self.plugins.trace_catalogs();
+        let current = &self.trace.provider_catalogs;
+        let shared = if live.len() == current.len()
+            && live.iter().zip(current.iter()).all(|(a, b)| *a == b)
+        {
+            Rc::clone(current)
+        } else {
+            live.into_iter().cloned().collect::<Rc<[_]>>()
+        };
+        let plugins = &mut self.plugins;
+        let traces = [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(
+                self.extra_traces
+                    .values_mut()
+                    .map(extra_trace::ExtraTrace::trace_mut),
+            );
+        for trace in traces {
+            trace.provider_catalogs = Rc::clone(&shared);
+            if let Some((plugin, view, action)) = trace.provider_request.take() {
+                if plugins.invoke_trace_action(&plugin, &view, &action) {
+                    trace.provider_reply = Some("Running…".to_owned());
+                    trace.provider_pending = Some((plugin, view));
+                } else {
+                    trace.provider_reply = Some("Provider busy or not active".to_owned());
+                }
+            }
+            if let Some((plugin, view)) = &trace.provider_pending {
+                if let Some(reply) = plugins.trace_action_reply(plugin, view) {
+                    trace.provider_reply = Some(reply);
+                    trace.provider_pending = None;
+                }
+            }
+        }
+    }
+
+    /// The Trace followed by the Inspector, which the Trace commands act on.
+    fn selected_trace_mut(&mut self) -> Option<&mut Trace> {
+        match self.inspector_source {
+            Panel::Trace => Some(&mut self.trace),
+            Panel::ComparisonTrace => Some(&mut self.comparison_trace),
+            other => self
+                .extra_traces
+                .get_mut(&other)
+                .map(extra_trace::ExtraTrace::trace_mut),
+        }
+    }
+
     fn execute_command(&mut self, id: CommandId) {
         if self.command_availability(id).is_some() {
             return;
@@ -5711,18 +5906,51 @@ impl App {
         match id {
             CommandId::TraceProfile(profile) => {
                 let source = self.inspector_source;
-                let trace = match source {
-                    Panel::Trace => Some(&mut self.trace),
-                    Panel::ComparisonTrace => Some(&mut self.comparison_trace),
-                    other => self
-                        .extra_traces
-                        .get_mut(&other)
-                        .map(extra_trace::ExtraTrace::trace_mut),
-                };
-                self.layout_message = Some(match trace {
+                self.layout_message = Some(match self.selected_trace_mut() {
                     Some(trace) => {
                         trace.controls.display.profile = profile;
+                        trace.controls.provider = None;
                         format!("{}: {} profile", panel_label(&source), profile.label())
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TracePluginView => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        let views = trace_profile::provider_views(&trace.provider_catalogs);
+                        let current = trace.controls.provider.as_ref().and_then(|binding| {
+                            views.iter().position(|view| {
+                                view.plugin_id == binding.plugin_id
+                                    && view.view.id == binding.view_id
+                            })
+                        });
+                        match current
+                            .map_or(Some(0), |index| index.checked_add(1))
+                            .and_then(|next| views.get(next))
+                        {
+                            Some(view) => {
+                                trace.controls.provider = Some(trace_view::Binding {
+                                    plugin_id: view.plugin_id.clone(),
+                                    view_id: view.view.id.clone(),
+                                    settings_version: view.view.settings_version,
+                                    settings: Vec::new(),
+                                });
+                                format!("{}: plugin view {}", panel_label(&source), view.label())
+                            }
+                            None if views.is_empty() => {
+                                "No active plugin describes a Trace View.".to_owned()
+                            }
+                            None => {
+                                trace.controls.provider = None;
+                                format!(
+                                    "{}: {} profile",
+                                    panel_label(&source),
+                                    trace.controls.display.profile.label()
+                                )
+                            }
+                        }
                     }
                     None => "No Trace is selected.".to_owned(),
                 });
@@ -6472,6 +6700,7 @@ impl eframe::App for App {
             self.command_palette(ui.ctx());
         }
         self.plugins.poll(ui.ctx());
+        self.sync_trace_providers();
         self.hardware.poll();
         if self.hardware.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -10192,6 +10421,177 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Trace View descriptor of an independently packaged provider, as the
+    /// native panel fixture describes it (REQ-TRACE-067).
+    fn provider_catalog() -> trace_view::Catalog {
+        const ACTIONS: &[canexus_core::plugin_host::Action<'static>] =
+            &[canexus_core::plugin_host::Action {
+                id: "read",
+                title: "Read",
+                max_request_bytes: 0,
+                max_reply_bytes: 16,
+            }];
+        trace_view::Catalog::from_reply(
+            "example.echo",
+            [1, 0, 0],
+            br#"{"schema_version":1,"views":[{"id":"counter-trace","title":"Counter overview","settings_version":1,"modes":["fixed","chronological"],"columns":[{"field":"name","title":"Message"},{"field":"interpretation"},{"field":"age"},{"field":"id"}],"summary":"all","actions":[{"id":"counter","label":"Show plugin counter","action":"read"}]}]}"#,
+            ACTIONS,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn plugin_views_are_host_rendered_and_fall_back_without_losing_the_binding() {
+        let catalog = provider_catalog();
+        let mut trace = Trace::default();
+        trace.controls.display.profile = trace_profile::TraceProfile::Raw;
+        trace.controls.provider = Some(trace_view::Binding::new(&catalog, &catalog.views()[0]));
+        // No provider is active: the stored built-in profile draws, the binding stays.
+        let fallback = trace.provider_view().unwrap().unwrap_err();
+        assert!(fallback.contains("example.echo"), "{fallback}");
+        assert_eq!(
+            trace.drawn_columns(None, TraceMode::Fixed),
+            profile_columns(
+                trace_profile::TraceProfile::Raw,
+                TraceMode::Fixed,
+                &trace.columns
+            )
+        );
+        trace.provider_catalogs = Rc::from(vec![catalog]);
+        let provider = trace.provider_view().unwrap().unwrap();
+        let fixed: Vec<_> = trace
+            .drawn_columns(Some(&provider), TraceMode::Fixed)
+            .into_iter()
+            .map(|(column, _, _)| column)
+            .collect();
+        let chronological: Vec<_> = trace
+            .drawn_columns(Some(&provider), TraceMode::Chronological)
+            .into_iter()
+            .map(|(column, _, _)| column)
+            .collect();
+        // Sequence stays the host's anchor; fixed-only fields are omitted.
+        assert_eq!(
+            fixed,
+            [
+                Column::Sequence,
+                Column::Name,
+                Column::Interpretation,
+                Column::Age,
+                Column::Id
+            ]
+        );
+        assert_eq!(
+            chronological,
+            [
+                Column::Sequence,
+                Column::Name,
+                Column::Interpretation,
+                Column::Id
+            ]
+        );
+        assert_eq!(provider.title(Column::Name), Some("Message"));
+        assert_eq!(
+            trace.effective_display(Some(&provider)),
+            (
+                trace_profile::TraceProfile::Semantic,
+                trace_profile::SummaryPolicy::All
+            )
+        );
+        // The binding is per instance and persists with the view preferences.
+        let saved = trace.controls.preferences();
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(saved);
+        assert_eq!(restored.provider, trace.controls.provider);
+
+        // Every mode renders, with and without the provider, and keeps the layout.
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let context = egui::Context::default();
+        for live in [true, false] {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                trace.mode = mode;
+                if !live {
+                    trace.provider_catalogs = Rc::from(Vec::new());
+                }
+                let columns_before = trace.columns.clone();
+                let mut source = Panel::Trace;
+                run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                    Panels::profile_controls(ui, &mut trace, &Panel::Trace);
+                    Panels::trace_table(
+                        ui,
+                        &snapshot,
+                        mode,
+                        &mut trace,
+                        &mut source,
+                        &Panel::Trace,
+                        TableResources {
+                            dbc: &dbc,
+                            project_dir: None,
+                            timing: None,
+                        },
+                    );
+                });
+                assert_eq!(trace.columns, columns_before);
+                assert!(trace.controls.provider.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn the_plugin_view_command_cycles_views_and_returns_to_the_profile() {
+        let mut app = App::new(false, None);
+        assert!(matching_commands("plugin view")
+            .iter()
+            .any(|command| command.id == CommandId::TracePluginView));
+        app.execute_command(CommandId::TracePluginView);
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("No active plugin describes a Trace View.")
+        );
+        app.trace.provider_catalogs = Rc::from(vec![provider_catalog()]);
+        app.inspector_source = Panel::Trace;
+        app.execute_command(CommandId::TracePluginView);
+        assert_eq!(
+            app.trace
+                .controls
+                .provider
+                .as_ref()
+                .map(|b| b.view_id.as_str()),
+            Some("counter-trace")
+        );
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Trace: plugin view Counter overview (example.echo)")
+        );
+        // The comparison view is independent.
+        assert!(app.comparison_trace.controls.provider.is_none());
+        app.execute_command(CommandId::TracePluginView);
+        assert!(app.trace.controls.provider.is_none());
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Trace: Classic profile")
+        );
+        // A built-in profile command also leaves the plugin view.
+        app.execute_command(CommandId::TracePluginView);
+        app.execute_command(CommandId::TraceProfile(
+            trace_profile::TraceProfile::Semantic,
+        ));
+        assert!(app.trace.controls.provider.is_none());
+        // A context action request without an active provider reports why.
+        app.trace.provider_request = Some((
+            "example.echo".into(),
+            "counter-trace".into(),
+            "counter".into(),
+        ));
+        app.sync_trace_providers();
+        assert_eq!(
+            app.trace.provider_reply.as_deref(),
+            Some("Provider busy or not active")
+        );
+        // The application refreshes the shared catalogs from the active plugins.
+        assert!(app.trace.provider_catalogs.is_empty());
     }
 
     #[test]

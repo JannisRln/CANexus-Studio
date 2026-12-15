@@ -1,6 +1,6 @@
 use std::ops::RangeInclusive;
 
-use canexus_core::can::CanFormat;
+use canexus_core::{can::CanFormat, plugin_host::trace_view};
 use serde::{Deserialize, Serialize};
 
 use canexus_core::event::EventDirection;
@@ -95,6 +95,9 @@ pub(crate) struct TraceControls {
     chronological: ModeControls,
     fixed: ModeControls,
     pub(crate) display: ViewDisplay,
+    /// Plugin Trace View selected instead of a built-in profile
+    /// (REQ-TRACE-067). Kept verbatim while its provider is unavailable.
+    pub(crate) provider: Option<trace_view::Binding>,
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
@@ -118,6 +121,9 @@ pub(crate) struct TracePreferences {
     pub(crate) profile: TraceProfile,
     /// Collapsed-row signal preview.
     pub(crate) summary: SummaryPolicy,
+    /// Selected plugin Trace View; absent for the built-in profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) provider: Option<trace_view::Binding>,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -137,6 +143,7 @@ impl Default for TracePreferences {
             groups: FilterGroups::starter(),
             profile: TraceProfile::default(),
             summary: SummaryPolicy::default(),
+            provider: None,
         }
     }
 }
@@ -230,6 +237,7 @@ impl TraceControls {
             groups: self.chronological.groups.clone(),
             profile: self.display.profile,
             summary: self.display.summary,
+            provider: self.provider.clone(),
         }
     }
 
@@ -254,6 +262,10 @@ impl TraceControls {
             profile: preferences.profile,
             summary: preferences.summary,
         };
+        // An invalid binding cannot be resolved or saved again; drop it.
+        self.provider = preferences
+            .provider
+            .filter(|binding| binding.validate().is_ok());
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -1629,5 +1641,23 @@ mod tests {
         assert!(!Column::Interpretation.filterable());
         assert!(!Column::Interpretation.sortable());
         assert!(Column::Name.sortable());
+        // A plugin view binding is optional, saved verbatim and dropped only
+        // when it is itself invalid (REQ-TRACE-067/068).
+        assert!(old.provider.is_none());
+        assert!(!json.contains("provider"), "{json}");
+        let bound: TracePreferences = serde_json::from_str(
+            r#"{"provider":{"plugin_id":"example.views","view_id":"latest","settings_version":2,"settings":[1,2]}}"#,
+        )
+        .unwrap();
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(bound.clone());
+        assert_eq!(restored.provider, bound.provider);
+        assert_eq!(restored.preferences().provider, bound.provider);
+        let invalid: TracePreferences = serde_json::from_str(
+            r#"{"provider":{"plugin_id":"Bad Id","view_id":"latest","settings_version":2}}"#,
+        )
+        .unwrap();
+        restored.restore_preferences(invalid);
+        assert!(restored.provider.is_none());
     }
 }
