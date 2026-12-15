@@ -33,7 +33,7 @@ def sdk_namespace():
              "_event_timeout", "_byte_budget", "run", "run_can_batches",
              "poll_can", "signal_key", "_signal_keys", "_signal_page_params",
              "poll_signals", "wait_signals", "SignalCache", "_channel_set",
-             "wait_can_any", "run_can_channels"}
+             "wait_can_any", "run_can_channels", "_EventRegistry"}
     declarations = [node for node in tree.body
                     if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                     and node.name in names]
@@ -45,6 +45,41 @@ def sdk_namespace():
 
 
 class MultiChannelCallbackTests(unittest.TestCase):
+    def test_multi_channel_callbacks_reject_async_or_deferred_execution(self):
+        import inspect
+
+        async def handler(*args):
+            pass
+
+        namespace = sdk_namespace()
+        waiter = mock.Mock()
+        namespace["wait_can_any"] = waiter
+        for name in ("on_frame", "on_batch", "on_loss", "stop"):
+            callbacks = {"on_frame": mock.Mock(), name: handler}
+            with self.subTest(name=name), self.assertRaisesRegex(
+                TypeError, "must be synchronous"
+            ):
+                namespace["run_can_channels"](["CAN1"], **callbacks)
+        waiter.assert_not_called()
+
+        class DeferredCallable:
+            def __init__(self):
+                self.result = None
+
+            def __call__(self, *args):
+                self.result = handler()
+                return self.result
+
+        callback = DeferredCallable()
+        waiter.return_value = {
+            "logical_channel": "CAN1", "next_start_index": 0,
+            "overflow_events": 0, "frames": [{}],
+        }
+        with self.assertRaisesRegex(TypeError, "returned deferred execution"):
+            namespace["run_can_channels"](["CAN1"], on_frame=callback)
+        self.assertEqual(inspect.getcoroutinestate(callback.result), inspect.CORO_CLOSED)
+        waiter.assert_called_once()
+
     def test_request_validation_and_explicit_rotation(self):
         namespace = sdk_namespace()
         data = mock.Mock()
