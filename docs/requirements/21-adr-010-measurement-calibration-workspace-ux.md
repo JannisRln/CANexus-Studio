@@ -273,3 +273,7 @@ Reference hardware, input load, warm/cold conditions and percentile windows rema
 This ADR complements `REQ-PLOT-001`, `REQ-PLOT-004`, `REQ-DASH-001`, ADR-007 and the central measurement-engine design (ADR-008 remains a discussion draft, not yet persisted). It does not claim implementation or validation.
 
 **User-confirmed direction; detailed requirements remain Proposed.**
+
+## Owner refinement (2026-12-15)
+
+[REQ-XCP-UX-001–009, 017–018](xcp-workspace.md) extend the workspace with independently available XCP widgets, shared Measurement/Calibration/Variable tables, collapsible searchable Explorer and explicitly activated bounded Live Tuning. Ordinary edits are local-only; Live Tuning is a narrow explicit interaction exception, not authorization or an automatic write-on-load path. ADR-014 supersedes the earlier root-manifest docking-storage sentence in section 7: shared Pages own their layout. Existing dashboard references, explicit write/readback and staged default remain.
