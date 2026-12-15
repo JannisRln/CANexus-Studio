@@ -483,3 +483,89 @@ fn inspector_lists_dbc_cycle_time_and_description() {
     let brake = entry.message(CanId::standard(0x456).unwrap()).unwrap();
     assert!(message_doc_lines(brake).is_empty());
 }
+
+#[test]
+fn alternative_interpretations_follow_priority_enable_and_scope() {
+    // Three DBCs define 0x100 with different scalings; the first enabled one
+    // covering the channel is the default, the rest are alternatives.
+    let other = |id: u64, name: &str, factor: &str, scope| {
+        let text = format!(
+            "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n\
+             BO_ 256 {name}: 8 ECU\n SG_ Raw : 0|8@1+ ({factor},0) [0|1000] \"\" ECU\n"
+        );
+        DbcSlot {
+            entry: Arc::new(
+                import_text(
+                    DbcSourceId::new(id),
+                    format!("{name}.dbc"),
+                    None,
+                    &text,
+                    false,
+                )
+                .unwrap(),
+            ),
+            scope,
+            enabled: true,
+        }
+    };
+    let mut set = slots(ChannelScope::All, true);
+    set.push(other(2, "Doubled", "2", ChannelScope::All));
+    set.push(other(3, "OnlyCh1", "3", ChannelScope::Channel(1)));
+    set.push(other(4, "Disabled", "4", ChannelScope::All));
+    set[3].enabled = false;
+    let frame = event(0x100, 0, &[5, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(entries(decode_frame(&set, &frame, 8)).0, "Scaled");
+    assert_eq!(alternative_count(&set, &frame), 1);
+    let alternatives = alternative_frames(&set, &frame, 8);
+    assert_eq!(alternatives.len(), 1);
+    let (message, origin, signals) = entries(alternatives.into_iter().next().unwrap());
+    assert_eq!(message, "Doubled");
+    assert_eq!(origin, "Doubled.dbc (slot 2, all channels)");
+    assert_eq!(signals[0].line(), "Raw = 10");
+    // Channel 1 also sees the channel-scoped DBC, in priority order.
+    let frame = event(0x100, 1, &[5, 0, 0, 0, 0, 0, 0, 0]);
+    let names: Vec<_> = alternative_frames(&set, &frame, 8)
+        .into_iter()
+        .map(|alternative| entries(alternative).0)
+        .collect();
+    assert_eq!(names, ["Doubled", "OnlyCh1"]);
+    // Disabling the default promotes the next one and leaves no duplicate.
+    set[0].enabled = false;
+    let frame = event(0x100, 0, &[5, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(entries(decode_frame(&set, &frame, 8)).0, "Doubled");
+    assert_eq!(alternative_count(&set, &frame), 0);
+    assert!(alternative_frames(&set, &frame, 8).is_empty());
+    // An identifier only one DBC defines has no alternatives.
+    assert_eq!(alternative_count(&set, &event(0x200, 0, &[0; 4])), 0);
+}
+
+#[test]
+fn inspector_renders_collapsed_and_open_alternatives() {
+    let text = "VERSION \"t\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n\
+                BO_ 256 Other: 8 ECU\n SG_ Raw : 0|8@1+ (1,0) [0|255] \"\" ECU\n";
+    let mut set = slots(ChannelScope::All, true);
+    set.push(DbcSlot {
+        entry: Arc::new(
+            import_text(DbcSourceId::new(2), "other.dbc".into(), None, text, false).unwrap(),
+        ),
+        scope: ChannelScope::All,
+        enabled: true,
+    });
+    let frame = event(0x100, 0, &[5, 0, 0, 0, 0, 0, 0, 0]);
+    let context = egui::Context::default();
+    for open in [false, true] {
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            if open {
+                let id = ui.make_persistent_id("inspector-dbc-alternatives");
+                egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    true,
+                )
+                .store(ui.ctx());
+            }
+            inspector_section(ui, &frame, &set);
+        });
+        output.textures_delta.clear();
+    }
+}
