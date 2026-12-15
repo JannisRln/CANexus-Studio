@@ -127,6 +127,17 @@ Test: `signals::tests::trace_signal_drop_binds_typed_signals_and_refuses_frames_
 
 Not yet: drop targets of plugin panels; drag from pinned signal rows; native drag walkthrough.
 
+## Increment 10 — Change column and change highlighting (2026-12-15)
+
+Branch `claude/dev-025-change-highlight` on main `1aeb1d63` (REQ-TRACE-069 partial).
+
+- Fixed rows keep a reference to the previous occurrence of their message on the page (`TraceRow::previous`, set by the Fixed projection; whole-history query rows have none). New **Change** column (Fixed; in Semantic, Combined and Raw, hideable through the Columns menu; not in Classic): `trace_change::compare` names decoded signal transitions within the same DBC message (`Speed 10→12.5 km/h (Δ+2.5)`, value-table text for symbolic values such as `Mode Eco→Sport`), or for frames without a definition the length and changed bytes with their bits (`Byte 1 01→05 (bits 2)`); at most three listed, then `+N more` and the number of values that could not be compared. No previous occurrence, a clock change, an undecodable frame or a changed definition is `Unknown: …`; inactive, invalid or missing signals count as unknown, never as unchanged. Presentation only; not sortable or filterable.
+- **Highlight changes** (Fixed, per view, persisted as `change_highlight_s`, Off/1/3/10 s): rows whose newest frame changed from the previous occurrence within that time, measured against the newest drawn frame of the same clock, get a neutral accent (`secondary_container`); selection and search fills keep precedence. No warning color.
+
+Tests: `trace_change::tests::*` (bytes/bits/length, numeric/enum/unknown signals, missing previous and clock change), `tests::fixed_rows_compare_with_the_previous_occurrence_of_their_message`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (highlight persistence/validation); `tests::profiles_choose_columns_and_commands_switch_the_followed_trace` updated for the new Semantic Fixed column.
+
+Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table (the Inspector already compares with an explicit reference), previous/current/delta as separate columns, Changed-only view filter, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.

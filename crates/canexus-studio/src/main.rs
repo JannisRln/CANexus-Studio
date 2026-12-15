@@ -50,6 +50,7 @@ mod spill_pages;
 mod spill_ui;
 mod trace_bookmarks;
 mod trace_bus_events;
+mod trace_change;
 mod trace_controls;
 mod trace_export;
 mod trace_filter_groups;
@@ -212,6 +213,7 @@ fn column_label(column: Column) -> &'static str {
         Column::Interpretation => return "Interpretation",
         Column::Age => return "Age (s)",
         Column::Status => return "Status",
+        Column::Change => return "Change",
         _ => {}
     }
     COLUMNS
@@ -437,6 +439,8 @@ impl Trace {
                     count: stat.count,
                     cycle_ticks: stat.cycle_ticks,
                     delta_ns: stat.delta_ns,
+                    // A whole-history query keeps no previous frame.
+                    previous: None,
                 })
                 .collect());
         }
@@ -1756,6 +1760,28 @@ impl Panels<'_> {
         if !resolved_plugin {
             Self::profile_column_menu(ui, trace, panel, prefix);
         }
+        if trace.mode == TraceMode::Fixed {
+            let highlight = &mut trace.controls.highlight_seconds;
+            let text = highlight.map_or_else(
+                || "Highlight changes: Off".to_owned(),
+                |seconds| format!("Highlight changes: {seconds} s"),
+            );
+            egui::ComboBox::from_id_salt((*panel, "trace-change-highlight"))
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(highlight, None, "Off");
+                    for seconds in trace_controls::HIGHLIGHT_SECONDS {
+                        ui.selectable_value(highlight, Some(seconds), format!("{seconds} s"));
+                    }
+                })
+                .response
+                .accessible_name(format!("{prefix}Highlight changes"))
+                .on_hover_text(
+                    "Tint Fixed rows whose newest frame changed from the previous occurrence \
+                     within this time, measured against the newest drawn frame. The Change \
+                     column names what changed. Changes are not alarms.",
+                );
+        }
     }
 
     /// Show/hide menu of the fixed-column profiles; Classic keeps its own
@@ -3041,8 +3067,19 @@ impl Panels<'_> {
                             });
                         }
                     });
+                    // A recent change tints the row in a neutral accent; it
+                    // is information, not an alarm (REQ-TRACE-069).
+                    let recent_change = mode == TraceMode::Fixed
+                        && trace.controls.highlight_seconds.is_some_and(|seconds| {
+                            view.newest
+                                .and_then(|newest| newest.age_ns(&event.timestamp))
+                                .is_some_and(|age| age <= u64::from(seconds) * 1_000_000_000)
+                                && trace_change::compare(dbc, row.previous, event).is_changed()
+                        });
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
-                        if ui.rect_contains_pointer(scope.response.rect) {
+                        if recent_change {
+                            Some(theme.secondary_container)
+                        } else if ui.rect_contains_pointer(scope.response.rect) {
                             Some(theme.surface_container_high)
                         } else {
                             Some(if this_item % 2 == 1 {
@@ -3368,6 +3405,9 @@ fn column_tooltip(column: Column) -> &'static str {
         Column::Interpretation => {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
         }
+        Column::Change => {
+            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
+        }
         _ => "",
     }
 }
@@ -3393,6 +3433,7 @@ fn column_filter_help(column: Column) -> &'static str {
         }
         Column::Age => "Age has no filter; filter by Time instead.",
         Column::Status => "Status has no filter.",
+        Column::Change => "Change has no filter.",
     }
 }
 
@@ -3421,6 +3462,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
                 |ns| trace_format::format_seconds(i128::from(ns), 3),
             ),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
+        Column::Change => trace_change::compare(view.dbc, row.previous, event).text(),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
         Column::Flags => trace_format::flags_text(event.value.flags()),
@@ -9521,6 +9563,7 @@ mod tests {
                     count: 1,
                     cycle_ticks: None,
                     delta_ns: None,
+                    previous: None,
                 },
                 Column::Channel,
                 &ViewContext::default(),
@@ -10932,6 +10975,52 @@ mod tests {
     }
 
     #[test]
+    fn fixed_rows_compare_with_the_previous_occurrence_of_their_message() {
+        let (snapshot, older, newer) = repeated_message();
+        let dbc = demo_dbc_slots();
+        let rows = trace_projection::project_rows(snapshot.rows.iter(), TraceMode::Fixed);
+        let row = rows
+            .iter()
+            .find(|row| same_identity(row.event, &older))
+            .unwrap();
+        assert_eq!(row.event.id, newer.id);
+        assert_eq!(row.previous.map(|event| event.id), Some(older.id));
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        // The repeat carries the same payload: unchanged, not a change.
+        assert_eq!(trace_cell(row, Column::Change, &view), "Unchanged");
+        let once = rows
+            .iter()
+            .find(|row| row.count == 1)
+            .expect("a message seen once");
+        assert!(trace_cell(once, Column::Change, &view).starts_with("Unknown:"));
+        // A changed payload of the same message names the change.
+        let mut changed = newer;
+        let mut data = newer.value.data().to_vec();
+        data[0] ^= 0x01;
+        changed.value = CanFrame::new(
+            newer.value.id(),
+            newer.value.flags(),
+            newer.value.dlc(),
+            &data,
+        )
+        .unwrap();
+        let text = trace_change::compare(&dbc, Some(&older), &changed).text();
+        assert!(
+            !text.starts_with("Unknown") && text != "Unchanged",
+            "{text}"
+        );
+        // Chronological rows have no previous occurrence.
+        assert!(
+            trace_projection::project_rows(snapshot.rows.iter(), TraceMode::Chronological)
+                .iter()
+                .all(|row| row.previous.is_none())
+        );
+    }
+
+    #[test]
     fn hidden_profile_columns_leave_classic_and_other_views_unchanged() {
         let mut trace = Trace::default();
         trace.controls.display.profile = trace_profile::TraceProfile::Combined;
@@ -11282,6 +11371,7 @@ mod tests {
                 "Channel",
                 "Dir",
                 "Status",
+                "Change",
                 "Count",
                 "CAN ID"
             ]

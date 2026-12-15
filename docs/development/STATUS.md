@@ -1,8 +1,13 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace Change column and highlighting (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-change-highlight`, base main `1aeb1d63` (after #465). Owned scope: new `trace_change.rs`, `TraceRow::previous` in `trace_projection.rs`, `Column::Change` (controls, layout width, labels, profile column sets), highlight setting/persistence and row tint, [register](DEV-025-semantic-trace.md) increment 10. REQ-TRACE-069 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2515 passed, 0 failed, 57 ignored; `python scripts/check_project_state.py` valid (42 tasks). Main CI on `1aeb1d63` (CI, Script engine, Virtual desktop app) passed. PR CI pending.
+
 ## DEV-025 — Semantic Trace typed signal drag to Graphics/Numeric (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-trace-signal-drag`, base main `b80426a4` (after #464). Owned scope: Trace signal drop handling in `signals.rs` (`trace_signal_bindings`, `add_trace_signal_targets`), signal-line hint in `trace_signals.rs`, [register](DEV-025-semantic-trace.md) increment 9. REQ-TRACE-072 partial; no requirement status promoted.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-trace-signal-drag`, base main `b80426a4` (after #464). Integrated: [#465](https://github.com/JannisRln/CANexus-Studio/pull/465) merged as `1aeb1d63` from exact head `de0d609b`; exact-head CI and Virtual desktop app passed; #464's exact-main Windows layout recovery on `b80426a4` also passed. Owned scope: Trace signal drop handling in `signals.rs` (`trace_signal_bindings`, `add_trace_signal_targets`), signal-line hint in `trace_signals.rs`, [register](DEV-025-semantic-trace.md) increment 9. REQ-TRACE-072 partial; no requirement status promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2511 passed, 0 failed, 57 ignored; 1 new), project-state check. No native drag walkthrough or Windows UIA run.
 
 ## DEV-025 — Semantic Trace per-profile column layouts (2026-12-15)
