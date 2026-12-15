@@ -97,7 +97,7 @@ Branch `claude/dev-025-trace-occurrence-navigation` on main `09484544`, merged v
 
 Tests: `tests::selection_intent_survives_mode_changes_without_substitution`, `tests::show_source_frame_opens_the_exact_occurrence_without_clearing_filters`, `trace_bookmarks::tests::source_frame_jumps_use_their_own_notices`; `tests::fixed_overwrite_preserves_tied_order_and_updates_inspector_without_rendering_trace` now states its Fixed selection intent.
 
-Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to Graphics/Numeric/Pass-Stop/plugin targets, keyboard focus retention evidence, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
+Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to plugin targets, keyboard focus retention evidence, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
 
 ## Increment 7 — row selection kept per mode (2026-12-15)
 
@@ -115,6 +115,39 @@ Branch `claude/dev-025-profile-layouts` on main `7198695b` (REQ-TRACE-072 "indep
 - Persisted per view as `profile_columns` in `TracePreferences` (omitted when empty, so existing files keep their saved form); on load unknown profiles, Classic entries, duplicates, Sequence, columns the profile does not have and over-hiding are dropped (`trace_profile::sanitize_layouts`). Column widths stay shared with the view's layout. Column order of these profiles stays fixed.
 
 Tests: `trace_profile::tests::profile_layouts_are_independent_bounded_and_validated`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (layout persistence/validation), `tests::hidden_profile_columns_leave_classic_and_other_views_unchanged` (drawn columns, Classic and other views untouched, menu render for every profile/mode).
+
+## Increment 9 — typed signal drag from Trace to Graphics and Numeric (2026-12-15)
+
+Branch `claude/dev-025-trace-signal-drag` on main `b80426a4` (REQ-TRACE-072 "typed drag/drop", partial).
+
+- Existing: Trace rows drag frame targets and expanded signal lines drag typed DBC signal targets to Pass/Stop filter groups.
+- New: project Graphics and Numeric widgets accept the signal targets of a Trace signal line (single or Ctrl/Shift multi-selection). They name DBC file, message and signal and are validated against the current DBC library by the same `drop_bindings` path as Explorer selections (no Explorer revision fence needed). The binding uses the DBC signal identity and its channel scope, the identity the Signal Explorer offers; for an all-channel DBC the notice says so. Frame targets, empty, unknown or changed signals are refused with a notice and change no binding of any widget; the hover status shows acceptance before release.
+
+Test: `signals::tests::trace_signal_drop_binds_typed_signals_and_refuses_frames_atomically`.
+
+Not yet: drop targets of plugin panels; drag from pinned signal rows; native drag walkthrough.
+
+## Increment 10 — Change column and change highlighting (2026-12-15)
+
+Branch `claude/dev-025-change-highlight` on main `1aeb1d63` (REQ-TRACE-069 partial).
+
+- Fixed rows keep a reference to the previous occurrence of their message on the page (`TraceRow::previous`, set by the Fixed projection; whole-history query rows have none). New **Change** column (Fixed; in Semantic, Combined and Raw, hideable through the Columns menu; not in Classic): `trace_change::compare` names decoded signal transitions within the same DBC message (`Speed 10→12.5 km/h (Δ+2.5)`, value-table text for symbolic values such as `Mode Eco→Sport`), or for frames without a definition the length and changed bytes with their bits (`Byte 1 01→05 (bits 2)`); at most three listed, then `+N more` and the number of values that could not be compared. No previous occurrence, a clock change, an undecodable frame or a changed definition is `Unknown: …`; inactive, invalid or missing signals count as unknown, never as unchanged. Presentation only; not sortable or filterable.
+- **Highlight changes** (Fixed, per view, persisted as `change_highlight_s`, Off/1/3/10 s): rows whose newest frame changed from the previous occurrence within that time, measured against the newest drawn frame of the same clock, get a neutral accent (`secondary_container`); selection and search fills keep precedence. No warning color.
+
+Tests: `trace_change::tests::*` (bytes/bits/length, numeric/enum/unknown signals, missing previous and clock change), `tests::fixed_rows_compare_with_the_previous_occurrence_of_their_message`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (highlight persistence/validation); `tests::profiles_choose_columns_and_commands_switch_the_followed_trace` updated for the new Semantic Fixed column.
+
+Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table (the Inspector already compares with an explicit reference), previous/current/delta as separate columns, Changed-only view filter, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
+## Increment 11 — Changed-only view filter (2026-12-15)
+
+Branch `claude/dev-025-changed-only` on main `d17ee937` (after #467; REQ-TRACE-069 partial).
+
+- **Changed only** (Fixed toolbar checkbox, per view, persisted as `changed_only`, absent when off; command "Trace: Toggle Changed only"): the page projection keeps only Fixed rows whose newest frame differs from the previous occurrence of the same message on the page, using the same `trace_change::compare` as the Change column. Rows without a comparable previous occurrence (first on the page, clock change, undecodable, different definition) are hidden; the tooltip says so. Applied after the column filters and before sorting; Chronological is never narrowed. View-only: acquisition, recording and other views are unaffected. The unseen-event count is marked as an upper bound while it is on.
+- A whole-history query keeps no previous frame, so Changed only cannot apply to it: the view shows an explicit message instead of an empty table (turn off Changed only to see the query result).
+
+Tests: `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries` (unchanged/single rows hidden, a changed occurrence kept alone, Chronological unchanged, query refusal, preference round trip), `tests::changed_only_command_toggles_the_followed_trace`.
+
+Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table, previous/current/delta columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
 
 ### Next increments
 

@@ -74,11 +74,26 @@ pub(crate) struct TraceColumns {
         skip_serializing_if = "is_default_status_width"
     )]
     pub(crate) width_status: f32,
+    #[serde(
+        default = "default_change_width",
+        skip_serializing_if = "is_default_change_width"
+    )]
+    pub(crate) width_change: f32,
 }
 
 const DEFAULT_INTERPRETATION_WIDTH: f32 = 320.0;
 const DEFAULT_AGE_WIDTH: f32 = 80.0;
 const DEFAULT_STATUS_WIDTH: f32 = 110.0;
+const DEFAULT_CHANGE_WIDTH: f32 = 220.0;
+
+fn default_change_width() -> f32 {
+    DEFAULT_CHANGE_WIDTH
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::float_cmp)]
+fn is_default_change_width(width: &f32) -> bool {
+    *width == DEFAULT_CHANGE_WIDTH
+}
 
 fn default_age_width() -> f32 {
     DEFAULT_AGE_WIDTH
@@ -229,6 +244,7 @@ impl Default for TraceColumns {
             width_interpretation: DEFAULT_INTERPRETATION_WIDTH,
             width_age: DEFAULT_AGE_WIDTH,
             width_status: DEFAULT_STATUS_WIDTH,
+            width_change: DEFAULT_CHANGE_WIDTH,
         }
     }
 }
@@ -263,7 +279,7 @@ impl TraceColumns {
             Column::Length => self.length,
             Column::Flags => self.flags,
             // Shown by the Semantic profile, never part of a Classic layout.
-            Column::Interpretation | Column::Age | Column::Status => false,
+            Column::Interpretation | Column::Age | Column::Status | Column::Change => false,
         }
     }
 
@@ -287,7 +303,7 @@ impl TraceColumns {
             Column::Dlc => Some(&mut self.dlc),
             Column::Length => Some(&mut self.length),
             Column::Flags => Some(&mut self.flags),
-            Column::Interpretation | Column::Age | Column::Status => None,
+            Column::Interpretation | Column::Age | Column::Status | Column::Change => None,
         }
     }
 
@@ -310,6 +326,7 @@ impl TraceColumns {
             Column::Interpretation => self.width_interpretation,
             Column::Age => self.width_age,
             Column::Status => self.width_status,
+            Column::Change => self.width_change,
         }
     }
 
@@ -332,6 +349,7 @@ impl TraceColumns {
             Column::Interpretation => &mut self.width_interpretation,
             Column::Age => &mut self.width_age,
             Column::Status => &mut self.width_status,
+            Column::Change => &mut self.width_change,
         }
     }
 
@@ -368,7 +386,12 @@ impl TraceColumns {
         }
         if DEFAULT_COLUMN_ORDER
             .iter()
-            .chain(&[Column::Interpretation, Column::Age, Column::Status])
+            .chain(&[
+                Column::Interpretation,
+                Column::Age,
+                Column::Status,
+                Column::Change,
+            ])
             .any(|&column| {
                 let width = self.width(column);
                 !width.is_finite() || !(MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width)

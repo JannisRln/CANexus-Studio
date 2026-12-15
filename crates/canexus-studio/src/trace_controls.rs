@@ -45,6 +45,9 @@ pub(crate) enum Column {
     /// Fixed Semantic: message timing state from a configured timeout
     /// (DEV-032); never inferred from measured cycles alone.
     Status,
+    /// Fixed: what changed since the previous compatible occurrence of the
+    /// row's message (REQ-TRACE-069); presentation only.
+    Change,
 }
 
 impl Column {
@@ -52,7 +55,9 @@ impl Column {
     /// rows, the same-ID Delta describes individual chronological frames.
     pub(crate) fn applies_in(self, mode: TraceMode) -> bool {
         match self {
-            Self::Count | Self::Cycle | Self::Age | Self::Status => mode == TraceMode::Fixed,
+            Self::Count | Self::Cycle | Self::Age | Self::Status | Self::Change => {
+                mode == TraceMode::Fixed
+            }
             Self::Delta => mode == TraceMode::Chronological,
             _ => true,
         }
@@ -68,13 +73,17 @@ impl Column {
                 | Self::Interpretation
                 | Self::Age
                 | Self::Status
+                | Self::Change
         )
     }
 
     /// Whether the column can order rows. The interpretation is derived per
     /// drawn row and has no total order over the history.
     pub(crate) fn sortable(self) -> bool {
-        !matches!(self, Self::Interpretation | Self::Age | Self::Status)
+        !matches!(
+            self,
+            Self::Interpretation | Self::Age | Self::Status | Self::Change
+        )
     }
 }
 
@@ -105,7 +114,18 @@ pub(crate) struct TraceControls {
     pub(crate) choices: Vec<SummaryChoice>,
     /// Hidden columns of the fixed-column profiles (REQ-TRACE-072).
     pub(crate) layouts: Vec<trace_profile::ProfileLayout>,
+    /// Fixed rows whose newest frame changed within this many seconds are
+    /// tinted (REQ-TRACE-069); `None` turns highlighting off.
+    pub(crate) highlight_seconds: Option<u8>,
+    /// Fixed view keeps only rows whose newest frame changed from the
+    /// previous occurrence on the page (REQ-TRACE-069). View-only: never
+    /// affects acquisition, recording or other views.
+    pub(crate) changed_only: bool,
 }
+
+/// Offered change-highlight durations in seconds; any other stored value is
+/// dropped on load.
+pub(crate) const HIGHLIGHT_SECONDS: [u8; 3] = [1, 3, 10];
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -140,6 +160,12 @@ pub(crate) struct TracePreferences {
     /// Per-profile column layouts of Semantic, Combined and Raw.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) profile_columns: Vec<trace_profile::ProfileLayout>,
+    /// Change highlight duration of Fixed rows; absent when off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) change_highlight_s: Option<u8>,
+    /// Fixed Changed-only filter; absent when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) changed_only: bool,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -163,6 +189,8 @@ impl Default for TracePreferences {
             pins: Vec::new(),
             summary_signals: Vec::new(),
             profile_columns: Vec::new(),
+            change_highlight_s: None,
+            changed_only: false,
         }
     }
 }
@@ -260,6 +288,8 @@ impl TraceControls {
             pins: self.pins.clone(),
             summary_signals: self.choices.clone(),
             profile_columns: self.layouts.clone(),
+            change_highlight_s: self.highlight_seconds,
+            changed_only: self.changed_only,
         }
     }
 
@@ -291,6 +321,10 @@ impl TraceControls {
         self.pins = trace_pins::sanitize(preferences.pins);
         self.choices = trace_profile::sanitize_choices(preferences.summary_signals);
         self.layouts = trace_profile::sanitize_layouts(preferences.profile_columns);
+        self.highlight_seconds = preferences
+            .change_highlight_s
+            .filter(|seconds| HIGHLIGHT_SECONDS.contains(seconds));
+        self.changed_only = preferences.changed_only;
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -548,7 +582,8 @@ impl ModeControls {
             | Column::Flags
             | Column::Interpretation
             | Column::Age
-            | Column::Status => {}
+            | Column::Status
+            | Column::Change => {}
         }
         self.follow = false;
     }
@@ -571,7 +606,8 @@ impl ModeControls {
             | Column::Flags
             | Column::Interpretation
             | Column::Age
-            | Column::Status => {}
+            | Column::Status
+            | Column::Change => {}
         }
     }
 
@@ -593,7 +629,8 @@ impl ModeControls {
             | Column::Flags
             | Column::Interpretation
             | Column::Age
-            | Column::Status => return false,
+            | Column::Status
+            | Column::Change => return false,
         };
         !text.trim().is_empty()
     }
@@ -654,7 +691,8 @@ impl ModeControls {
             | Column::Flags
             | Column::Interpretation
             | Column::Age
-            | Column::Status => return None,
+            | Column::Status
+            | Column::Change => return None,
         })
     }
 
@@ -695,7 +733,8 @@ impl ModeControls {
             | Column::Flags
             | Column::Interpretation
             | Column::Age
-            | Column::Status => None,
+            | Column::Status
+            | Column::Change => None,
         }
     }
 
@@ -842,7 +881,9 @@ pub(crate) fn numeric_sort_key(column: Column, row: &TraceRow<'_>) -> Option<u64
         Column::Flags => Some(flags_bits(event.value.flags())),
         Column::Data | Column::Name => None,
         // Never offered for sorting; a stale value keeps source order.
-        Column::Interpretation | Column::Age | Column::Status => Some(event.id.sequence),
+        Column::Interpretation | Column::Age | Column::Status | Column::Change => {
+            Some(event.id.sequence)
+        }
     }
 }
 
@@ -1707,5 +1748,14 @@ mod tests {
         assert_eq!(restored.layouts.len(), 1);
         assert_eq!(restored.layouts[0].fixed, [Column::Data]);
         assert_eq!(restored.preferences().profile_columns, restored.layouts);
+        // Change highlighting persists per view; unknown durations are dropped.
+        let highlight: TracePreferences =
+            serde_json::from_str(r#"{"change_highlight_s":3}"#).unwrap();
+        restored.restore_preferences(highlight);
+        assert_eq!(restored.highlight_seconds, Some(3));
+        assert_eq!(restored.preferences().change_highlight_s, Some(3));
+        let odd: TracePreferences = serde_json::from_str(r#"{"change_highlight_s":7}"#).unwrap();
+        restored.restore_preferences(odd);
+        assert_eq!(restored.highlight_seconds, None);
     }
 }

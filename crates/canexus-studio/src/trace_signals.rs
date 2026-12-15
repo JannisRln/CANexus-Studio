@@ -749,7 +749,9 @@ pub(crate) fn draw_children(
                         .frame_when_inactive(false)
                         .sense(egui::Sense::click_and_drag()),
                     )
-                    .on_hover_text("Ctrl/Shift to select signals; drag to a Trace filter");
+                    .on_hover_text(
+                        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
+                    );
                 if response.clicked() || response.drag_started() {
                     selection.reset_if_changed(revision);
                     selection.respond(ui, &response, index, target);
@@ -876,7 +878,9 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
                         egui::Button::selectable(selection.contains(index), text)
                             .sense(egui::Sense::click_and_drag()),
                     )
-                    .on_hover_text("Ctrl/Shift to select signals; drag to a Trace filter");
+                    .on_hover_text(
+                        "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
+                    );
                 selection.respond(ui, &response, index, |index| {
                     signal_target(event, slots, entries.get(index)?.name.as_str())
                 });

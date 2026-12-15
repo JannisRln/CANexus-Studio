@@ -484,6 +484,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                 count: agg.count,
                 cycle_ticks: agg.cycle_ticks,
                 delta_ns: None,
+                previous: None,
             };
             let spilled = agg.latest.id.sequence < self.ram_oldest;
             self.offer(&row, agg.cycle_ticks.unwrap_or(NONE), spilled);

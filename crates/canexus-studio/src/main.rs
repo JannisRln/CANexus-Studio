@@ -50,6 +50,7 @@ mod spill_pages;
 mod spill_ui;
 mod trace_bookmarks;
 mod trace_bus_events;
+mod trace_change;
 mod trace_controls;
 mod trace_export;
 mod trace_filter_groups;
@@ -212,6 +213,7 @@ fn column_label(column: Column) -> &'static str {
         Column::Interpretation => return "Interpretation",
         Column::Age => return "Age (s)",
         Column::Status => return "Status",
+        Column::Change => return "Change",
         _ => {}
     }
     COLUMNS
@@ -391,11 +393,16 @@ impl Trace {
     fn refresh_unseen(&mut self, frozen: bool, live: &Snapshot) {
         let paused = self.is_paused(frozen);
         self.unseen.observe(paused, live);
-        let filters = self.controls.get(self.mode).any_filter_active();
+        let filters = self.controls.get(self.mode).any_filter_active() || self.changed_only();
         self.unseen_label = self
             .unseen
             .report(live, filters)
             .map(|report| report.label());
+    }
+
+    /// Whether the Changed-only filter applies to the current mode.
+    fn changed_only(&self) -> bool {
+        self.mode == TraceMode::Fixed && self.controls.changed_only
     }
 
     /// Forgets the unseen-event reference, e.g. on Jump to Live or a new session.
@@ -427,6 +434,11 @@ impl Trace {
         let controls = self.controls.get(self.mode);
         controls.parse_filters()?;
         if let Some(query) = &snapshot.query[index] {
+            if self.changed_only() {
+                // A whole-history query keeps no previous frame, so every
+                // row would be hidden as not comparable.
+                return Err(CHANGED_ONLY_QUERY);
+            }
             return Ok(snapshot
                 .rows
                 .iter()
@@ -437,6 +449,8 @@ impl Trace {
                     count: stat.count,
                     cycle_ticks: stat.cycle_ticks,
                     delta_ns: stat.delta_ns,
+                    // A whole-history query keeps no previous frame.
+                    previous: None,
                 })
                 .collect());
         }
@@ -452,6 +466,9 @@ impl Trace {
         // Page path only: the signal filter decodes at most one page here.
         let filters = controls.parse_filters_with(ctx.dbc)?;
         rows.retain(|row| filters.matches(row, ctx));
+        if self.changed_only() {
+            rows.retain(|row| trace_change::compare(ctx.dbc, row.previous, row.event).is_changed());
+        }
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
                 rows.reverse();
@@ -1088,6 +1105,10 @@ const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 /// The Comparison Trace starts with its filter row collapsed so about six frame
 /// rows stay visible at the default 1260x760 window.
 const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
+
+/// Shown instead of rows when Changed only meets a whole-history query.
+const CHANGED_ONLY_QUERY: &str = "Changed only compares occurrences on the current page and \
+     cannot apply to a whole-history query. Turn off Changed only to see the query result.";
 
 /// Whether filters and Fixed counts of view `index` cover the whole retained
 /// history: a query serves it, or nothing is retained yet (for example right
@@ -1755,6 +1776,36 @@ impl Panels<'_> {
         }
         if !resolved_plugin {
             Self::profile_column_menu(ui, trace, panel, prefix);
+        }
+        if trace.mode == TraceMode::Fixed {
+            let highlight = &mut trace.controls.highlight_seconds;
+            let text = highlight.map_or_else(
+                || "Highlight changes: Off".to_owned(),
+                |seconds| format!("Highlight changes: {seconds} s"),
+            );
+            egui::ComboBox::from_id_salt((*panel, "trace-change-highlight"))
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(highlight, None, "Off");
+                    for seconds in trace_controls::HIGHLIGHT_SECONDS {
+                        ui.selectable_value(highlight, Some(seconds), format!("{seconds} s"));
+                    }
+                })
+                .response
+                .accessible_name(format!("{prefix}Highlight changes"))
+                .on_hover_text(
+                    "Tint Fixed rows whose newest frame changed from the previous occurrence \
+                     within this time, measured against the newest drawn frame. The Change \
+                     column names what changed. Changes are not alarms.",
+                );
+            ui.checkbox(&mut trace.controls.changed_only, "Changed only")
+                .accessible_name(format!("{prefix}Changed only"))
+                .on_hover_text(
+                    "Show only Fixed rows whose newest frame differs from the previous \
+                     occurrence of the same message on this page. Rows without a comparable \
+                     previous occurrence (first on the page, clock change, undecodable) are \
+                     hidden. View only: capture and recording are unaffected.",
+                );
         }
     }
 
@@ -3041,8 +3092,19 @@ impl Panels<'_> {
                             });
                         }
                     });
+                    // A recent change tints the row in a neutral accent; it
+                    // is information, not an alarm (REQ-TRACE-069).
+                    let recent_change = mode == TraceMode::Fixed
+                        && trace.controls.highlight_seconds.is_some_and(|seconds| {
+                            view.newest
+                                .and_then(|newest| newest.age_ns(&event.timestamp))
+                                .is_some_and(|age| age <= u64::from(seconds) * 1_000_000_000)
+                                && trace_change::compare(dbc, row.previous, event).is_changed()
+                        });
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
-                        if ui.rect_contains_pointer(scope.response.rect) {
+                        if recent_change {
+                            Some(theme.secondary_container)
+                        } else if ui.rect_contains_pointer(scope.response.rect) {
                             Some(theme.surface_container_high)
                         } else {
                             Some(if this_item % 2 == 1 {
@@ -3368,6 +3430,9 @@ fn column_tooltip(column: Column) -> &'static str {
         Column::Interpretation => {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
         }
+        Column::Change => {
+            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
+        }
         _ => "",
     }
 }
@@ -3393,6 +3458,7 @@ fn column_filter_help(column: Column) -> &'static str {
         }
         Column::Age => "Age has no filter; filter by Time instead.",
         Column::Status => "Status has no filter.",
+        Column::Change => "Change has no filter.",
     }
 }
 
@@ -3421,6 +3487,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
                 |ns| trace_format::format_seconds(i128::from(ns), 3),
             ),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
+        Column::Change => trace_change::compare(view.dbc, row.previous, event).text(),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
         Column::Flags => trace_format::flags_text(event.value.flags()),
@@ -3853,6 +3920,8 @@ enum CommandId {
     /// Open the exact selected frame of the followed Trace in Chronological
     /// (REQ-TRACE-072).
     TraceShowSourceFrame,
+    /// Toggle the Changed-only filter of the followed Trace (REQ-TRACE-069).
+    TraceChangedOnly,
     StartCapture,
     StopCapture,
     SaveLayout,
@@ -3960,6 +4029,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::TraceShowSourceFrame,
         label: "Trace: Show source frame",
         keywords: "trace source frame occurrence chronological fixed navigate selected",
+    },
+    Command {
+        id: CommandId::TraceChangedOnly,
+        label: "Trace: Toggle Changed only",
+        keywords: "trace changed only filter changes difference previous fixed",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -6306,6 +6380,23 @@ impl App {
                     },
                     None => Some("No Trace is selected.".to_owned()),
                 };
+            }
+            CommandId::TraceChangedOnly => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        let on = !trace.controls.changed_only;
+                        trace.controls.changed_only = on;
+                        let state = if on { "on" } else { "off" };
+                        let scope = if trace.mode == TraceMode::Fixed {
+                            ""
+                        } else {
+                            " (applies in Fixed)"
+                        };
+                        format!("{}: Changed only {state}{scope}", panel_label(&source))
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
             }
             CommandId::TraceClearPins => {
                 let source = self.inspector_source;
@@ -9521,6 +9612,7 @@ mod tests {
                     count: 1,
                     cycle_ticks: None,
                     delta_ns: None,
+                    previous: None,
                 },
                 Column::Channel,
                 &ViewContext::default(),
@@ -10932,6 +11024,128 @@ mod tests {
     }
 
     #[test]
+    fn fixed_rows_compare_with_the_previous_occurrence_of_their_message() {
+        let (snapshot, older, newer) = repeated_message();
+        let dbc = demo_dbc_slots();
+        let rows = trace_projection::project_rows(snapshot.rows.iter(), TraceMode::Fixed);
+        let row = rows
+            .iter()
+            .find(|row| same_identity(row.event, &older))
+            .unwrap();
+        assert_eq!(row.event.id, newer.id);
+        assert_eq!(row.previous.map(|event| event.id), Some(older.id));
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        // The repeat carries the same payload: unchanged, not a change.
+        assert_eq!(trace_cell(row, Column::Change, &view), "Unchanged");
+        let once = rows
+            .iter()
+            .find(|row| row.count == 1)
+            .expect("a message seen once");
+        assert!(trace_cell(once, Column::Change, &view).starts_with("Unknown:"));
+        // A changed payload of the same message names the change.
+        let mut changed = newer;
+        let mut data = newer.value.data().to_vec();
+        data[0] ^= 0x01;
+        changed.value = CanFrame::new(
+            newer.value.id(),
+            newer.value.flags(),
+            newer.value.dlc(),
+            &data,
+        )
+        .unwrap();
+        let text = trace_change::compare(&dbc, Some(&older), &changed).text();
+        assert!(
+            !text.starts_with("Unknown") && text != "Unchanged",
+            "{text}"
+        );
+        // Chronological rows have no previous occurrence.
+        assert!(
+            trace_projection::project_rows(snapshot.rows.iter(), TraceMode::Chronological)
+                .iter()
+                .all(|row| row.previous.is_none())
+        );
+    }
+
+    #[test]
+    fn changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries() {
+        let (snapshot, older, newer) = repeated_message();
+        let dbc = demo_dbc_slots();
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        assert!(trace.rows_in(&snapshot, 0, &view).unwrap().len() > 1);
+        // An unchanged repeat and messages seen once are all hidden.
+        trace.controls.changed_only = true;
+        assert!(trace.rows_in(&snapshot, 0, &view).unwrap().is_empty());
+        // A changed occurrence of the same message is kept, alone.
+        let mut changed = newer;
+        changed.id.sequence = newer.id.sequence + 1;
+        let mut data = newer.value.data().to_vec();
+        data[0] ^= 0x01;
+        changed.value = CanFrame::new(
+            newer.value.id(),
+            newer.value.flags(),
+            newer.value.dlc(),
+            &data,
+        )
+        .unwrap();
+        let rows = snapshot.rows.iter().copied().chain([changed]).collect();
+        let with_change = Snapshot {
+            rows,
+            ..snapshot.clone()
+        };
+        let kept = trace.rows_in(&with_change, 0, &view).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].event.id, changed.id);
+        assert!(same_identity(kept[0].event, &older));
+        // Chronological is never narrowed by the Fixed filter.
+        trace.mode = TraceMode::Chronological;
+        assert_eq!(
+            trace.rows_in(&with_change, 0, &view).unwrap().len(),
+            with_change.rows.len()
+        );
+        // A whole-history query cannot be compared: explicit, not empty.
+        trace.mode = TraceMode::Fixed;
+        let mut queried = with_change.clone();
+        queried.query[0] = Some(Arc::new(trace_query_view::QueryView {
+            stats: Arc::from(Vec::new()),
+            state: Default::default(),
+        }));
+        assert_eq!(
+            trace.rows_in(&queried, 0, &view).err(),
+            Some(CHANGED_ONLY_QUERY)
+        );
+        // Preference round trip; absent when off.
+        let saved = trace.controls.preferences();
+        let mut restored = trace_controls::TraceControls::default();
+        restored.restore_preferences(saved);
+        assert!(restored.changed_only);
+        restored.changed_only = false;
+        let json = serde_json::to_string(&restored.preferences()).unwrap();
+        assert!(!json.contains("changed_only"), "{json}");
+    }
+
+    #[test]
+    fn changed_only_command_toggles_the_followed_trace() {
+        let mut app = App::new(false, None);
+        assert!(COMMANDS
+            .iter()
+            .any(|command| command.id == CommandId::TraceChangedOnly));
+        app.execute_command(CommandId::TraceChangedOnly);
+        assert!(app.trace.controls.changed_only);
+        app.execute_command(CommandId::TraceChangedOnly);
+        assert!(!app.trace.controls.changed_only);
+    }
+
+    #[test]
     fn hidden_profile_columns_leave_classic_and_other_views_unchanged() {
         let mut trace = Trace::default();
         trace.controls.display.profile = trace_profile::TraceProfile::Combined;
@@ -11282,6 +11496,7 @@ mod tests {
                 "Channel",
                 "Dir",
                 "Status",
+                "Change",
                 "Count",
                 "CAN ID"
             ]
