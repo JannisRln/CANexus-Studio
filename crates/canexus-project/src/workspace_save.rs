@@ -1306,7 +1306,8 @@ mod project_save_tests {
     fn elf_filesystem_changes_do_not_modify_the_portable_draft() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("canexus.toml");
-        let manifest = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['firmware.elf']\n";
+        let manifest =
+            "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['firmware.elf']\n";
         fs::write(&path, manifest).unwrap();
         let (loaded, mut editor) = WorkspaceEdit::open_project(&path).unwrap();
         let missing = crate::ResourceWatch::new(&loaded);
