@@ -43,7 +43,9 @@ pub use definition::{
     MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
-pub use elf_artifact::{ElfArtifact, ElfArtifactError, ElfRevisionMonitor, MAX_ELF_BYTES};
+pub use elf_artifact::{
+    ElfArtifact, ElfArtifactError, ElfRevisionMonitor, PreparedElfCatalog, MAX_ELF_BYTES,
+};
 pub use elf_watch::{ElfWatchError, ElfWatchWorker, MAX_WATCHED_ELFS};
 pub use input::ProjectInput;
 pub use page_storage::new_workspace_id;
@@ -141,11 +143,21 @@ impl fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// Runtime identity of one opened project file location.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ProjectInstance {
     project_file: PathBuf,
     context: ProjectPathContext,
+    elf_cache: std::sync::Arc<elf_artifact::ElfCache>,
 }
+
+// Runtime cache contents are not portable configuration or path identity.
+impl PartialEq for ProjectInstance {
+    fn eq(&self, other: &Self) -> bool {
+        self.project_file == other.project_file && self.context == other.context
+    }
+}
+
+impl Eq for ProjectInstance {}
 
 impl ProjectInstance {
     /// Creates an instance for an absolute project file location. Performs no
@@ -155,6 +167,7 @@ impl ProjectInstance {
         Ok(Self {
             project_file: project_file.to_path_buf(),
             context,
+            elf_cache: std::sync::Arc::default(),
         })
     }
 

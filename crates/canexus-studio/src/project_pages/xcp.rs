@@ -19,7 +19,7 @@ use std::{
 };
 
 use canexus_core::xcp::{
-    dwarf::{self, Catalog, Fact, Kind, Node},
+    dwarf::{Catalog, Fact, Kind, Node},
     identity::elf_build_id,
     metadata::{self, SymbolKey},
     scalar::Codec,
@@ -166,8 +166,10 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
         .ok_or("ELF resource is missing or ambiguous; reload the project")?;
     let artifact = ElfArtifact::load(project, index, MAX_ELF_BYTES)
         .map_err(|error| format!("ELF snapshot: {error:?}"))?;
-    let catalog = Catalog::parse(artifact.bytes(), dwarf::Limits::default())
+    let prepared = artifact
+        .prepare_catalog()
         .map_err(|error| format!("DWARF catalog: {error:?}"))?;
+    let catalog = prepared.borrow_dependent();
     if catalog.nodes().is_empty() {
         return Err(
             "No supported DWARF entries. Select a firmware ELF built with debug information."
@@ -193,10 +195,10 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
         if position < request.offset || candidates.len() == PAGE_SIZE {
             continue;
         }
-        let selection = Selection::from_node(&catalog, node);
+        let selection = Selection::from_node(catalog, node);
         let facts = selection.as_ref().map_or_else(
             || Err("No bounded, exact UTF-8 selector".into()),
-            |selection| scalar_facts(&catalog, selection),
+            |selection| scalar_facts(catalog, selection),
         );
         let name = selection.as_ref().map_or_else(
             || String::from_utf8_lossy(node.name.unwrap_or_default()).into_owned(),
@@ -211,7 +213,7 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
     let checked = request
         .selected
         .iter()
-        .map(|selection| scalar_facts(&catalog, selection))
+        .map(|selection| scalar_facts(catalog, selection))
         .collect();
     artifact.verify_contents().map_err(|error| {
         format!("ELF changed during inspection: {error:?}. Reload the project.")

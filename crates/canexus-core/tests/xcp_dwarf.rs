@@ -328,6 +328,32 @@ fn absent_debug_data_and_malformed_sections_have_distinct_results() {
 }
 
 #[test]
+fn unused_macro_sections_do_not_consume_the_dwarf_budget() {
+    let mut bytes = elf(&[], &[0; 4096], true, false, 2);
+    let name_offset = bytes.len() as u64;
+    let names = b"\0.shstrtab\0.debug_info\0.debug_macinfo\0";
+    bytes.extend_from_slice(names);
+    put(&mut bytes, 64 + 64 + 24, name_offset, 8, false);
+    put(&mut bytes, 64 + 64 + 32, names.len() as u64, 8, false);
+    let limits = Limits {
+        max_debug_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(Catalog::parse(&bytes, limits).unwrap().nodes().is_empty());
+}
+
+#[test]
+fn default_catalog_limits_do_not_impose_fixed_firmware_ceilings() {
+    let limits = Limits::default();
+    assert_eq!(limits.max_debug_bytes, usize::MAX);
+    assert_eq!(limits.max_units, usize::MAX);
+    assert_eq!(limits.max_entries, usize::MAX);
+    assert_eq!(limits.max_depth, usize::MAX);
+    assert_eq!(limits.max_name_bytes, usize::MAX);
+    assert_eq!(limits.max_total_name_bytes, usize::MAX);
+}
+
+#[test]
 fn indexing_limits_are_enforced_without_partial_results() {
     let (info, ab) = fixture_sections(4, false);
     let bytes = elf(&info, &ab, true, false, 2);

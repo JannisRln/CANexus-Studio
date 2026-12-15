@@ -1,4 +1,4 @@
-//! Bounded DWARF DIE catalog, with target layout facts and explicit unknowns.
+//! DWARF DIE catalog, with target layout facts and explicit unknowns.
 //!
 //! The catalog never evaluates arbitrary location expressions or reads ECU
 //! memory. DIE identities are artifact-local, not persistent symbol keys.
@@ -15,7 +15,8 @@ type Slice<'a> = EndianSlice<'a, RunTimeEndian>;
 type Entry<'a, 'b, 'c> = gimli::DebuggingInformationEntry<'a, 'b, Slice<'c>>;
 type DebugSections<'a> = Vec<(&'a [u8], &'a [u8])>;
 
-/// Maximum parser work and retained index size, configurable by the caller.
+/// Optional caller-imposed work ceilings. The default admits complete local
+/// firmware artifacts without fixed size or symbol-count ceilings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub max_debug_bytes: usize,
@@ -29,12 +30,12 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_debug_bytes: 128 * 1024 * 1024,
-            max_units: 8192,
-            max_entries: 500_000,
-            max_depth: 128,
-            max_name_bytes: 4096,
-            max_total_name_bytes: 32 * 1024 * 1024,
+            max_debug_bytes: usize::MAX,
+            max_units: usize::MAX,
+            max_entries: usize::MAX,
+            max_depth: usize::MAX,
+            max_name_bytes: usize::MAX,
+            max_total_name_bytes: usize::MAX,
         }
     }
 }
@@ -326,10 +327,49 @@ fn debug_sections<'a>(elf: &ElfHeader<'a>, limits: Limits) -> Result<DebugSectio
     for index in 1..elf.sh_count {
         let header = elf.sh_offset + index * elf.sh_size;
         let name = section_name(names, elf.reader.u32(header)? as usize)?;
-        if name.starts_with(b".zdebug_") {
-            return Err(Error::CompressedDebugSection);
+        // Macro, frame and other unused debug sections do not contribute to
+        // symbol/type resolution or the caller's parsing budget.
+        let relevant = |name: &[u8]| {
+            matches!(
+                name,
+                b".debug_abbrev"
+                    | b".debug_addr"
+                    | b".debug_aranges"
+                    | b".debug_info"
+                    | b".debug_line"
+                    | b".debug_line_str"
+                    | b".debug_loc"
+                    | b".debug_loclists"
+                    | b".debug_ranges"
+                    | b".debug_rnglists"
+                    | b".debug_str"
+                    | b".debug_str_offsets"
+                    | b".debug_types"
+            )
+        };
+        if let Some(suffix) = name.strip_prefix(b".zdebug_") {
+            // GNU compressed names omit the leading dot of the section stem.
+            if matches!(
+                suffix,
+                b"abbrev"
+                    | b"addr"
+                    | b"aranges"
+                    | b"info"
+                    | b"line"
+                    | b"line_str"
+                    | b"loc"
+                    | b"loclists"
+                    | b"ranges"
+                    | b"rnglists"
+                    | b"str"
+                    | b"str_offsets"
+                    | b"types"
+            ) {
+                return Err(Error::CompressedDebugSection);
+            }
+            continue;
         }
-        if !name.starts_with(b".debug_") {
+        if !relevant(name) {
             continue;
         }
         let info = section(elf, index)?;
@@ -345,9 +385,6 @@ fn debug_sections<'a>(elf: &ElfHeader<'a>, limits: Limits) -> Result<DebugSectio
             .ok_or(Error::LimitExceeded)?;
         if matches!(name, b".debug_str" | b".debug_line_str") {
             validate_string_pool(data, limits.max_name_bytes)?;
-        }
-        if sections.len() >= 128 {
-            return Err(Error::LimitExceeded);
         }
         if sections.iter().any(|(previous, _)| *previous == name) {
             return Err(Error::DuplicateDebugSection);

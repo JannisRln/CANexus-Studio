@@ -1088,3 +1088,7 @@ In Progress documentation scope only: owner-requested follow-up to #455, branch 
 Documentation follow-up prepared: storage/lifecycle contracts, reference projects, per-ID test/owner matrix and independent Design V2 screen references. Baseline #456 inspected at d9b250c0; no competing Rust changes or claim of loader/native/hardware validation. Schema semantic provider details are explicitly staged contracts. #458 CI passed on eebd143. Reconciled with main 82b24f9 after #456 integration; preserved both task records and integrated storage baseline. Fresh exact-head CI required before merge. No task/requirement verification promotion.
 
 Reconciled again after semantic Trace integration at main 3458040. Previous exact-head b0701ad passed all four CI jobs (run 49495303976); fresh CI required. Preserved other task records.
+
+## DEV-029 / DEV-025 resident ELF resource increment (2026-12-15)
+
+Owner-approved REQ-XCP-UX-019, branch `fix/DEV-029-elf-resident-catalog`, base `b80426a4`. Scope: project ELF artifact/cache, default core parser ceilings, existing desktop DAQ inspection, regression tests and requirement clarification. PR #462 owns the new hierarchy/search projection and needs to consume `ElfArtifact::prepare_catalog` rather than independently parse. Native auto-reload, project-wide projected search cache, other provider integration and large-firmware performance qualification remain open. Local checkout DNS and Rust toolchain unavailable; no local fmt/Clippy/build/tests or CI pass claimed. No task completion.

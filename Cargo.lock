@@ -697,6 +697,7 @@ version = "0.1.0"
 dependencies = [
  "canexus-core",
  "getrandom",
+ "self_cell",
  "serde",
  "sha2",
  "tempfile",
