@@ -754,19 +754,37 @@ impl Binding {
     /// any dequeue and again after a readiness wakeup.
     fn receive_any_can(&self, params: &WaitAnyParams) -> Result<Value, &'static str> {
         let count = params.channels.len();
+        let decoded = params.signals.is_some();
+        let maximum = if decoded { 4 } else { 32 };
         if count == 0
             || count > MAX_SCRIPT_CAN_CHANNELS
             || params.start_index >= count
-            || !(1..=32).contains(&params.limit)
+            || !(1..=maximum).contains(&params.limit)
             || params.channels.iter().enumerate().any(|(i, name)| {
                 name.is_empty() || name.len() > 128 || params.channels[..i].contains(name)
             })
         {
             return Err("invalid_params");
         }
+        let selections = params.signals.as_deref().unwrap_or_default();
+        if decoded
+            && (selections.is_empty()
+                || selections.len() > count
+                || selections.iter().map(|selection| selection.keys.len()).sum::<usize>()
+                    > MAX_SIGNALS_PER_FRAME
+                || selections.iter().enumerate().any(|(i, selection)| {
+                    selection.keys.is_empty()
+                        || !params.channels.contains(&selection.channel)
+                        || selections[..i]
+                            .iter()
+                            .any(|prior| prior.channel == selection.channel)
+                }))
+        {
+            return Err("invalid_params");
+        }
         let limit = bounded_page_limit(
             params.limit,
-            false,
+            decoded,
             params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES),
         )? as usize;
         let wait = self.live_wait(params.timeout_ms)?;
@@ -774,6 +792,7 @@ impl Binding {
         let session = self.session.ok_or("invalid_scope")?;
         let shared_service = self.service.upgrade().ok_or("unavailable")?;
 
+        let mut first = true;
         loop {
             let service = shared_service.try_lock().map_err(|_| "unavailable")?;
             if self.closed.load(Ordering::Acquire) {
@@ -797,8 +816,18 @@ impl Binding {
                 }
             }
 
+            // Validate every requested DBC selector before any channel dequeues.
+            // Catalogs are immutable within the bound session.
+            if first {
+                for selection in selections {
+                    let index = channel_index(&events, Some(&selection.channel), true)?;
+                    let dbc = events[index].channel.dbc.as_ref().ok_or("missing_dbc")?;
+                    validate_signal_selection(dbc, &selection.keys)?;
+                }
+                first = false;
+            }
             // Serve retained or queued work in caller-specified rotation order.
-            // One page per response keeps the existing raw JSON byte bound.
+            // The conservative decoded bound applies when any channel decodes.
             let mut pending_work = false;
             for offset in 0..count {
                 let position = (params.start_index + offset) % count;
@@ -811,6 +840,12 @@ impl Binding {
                 pending_work |= pending != 0;
                 if !frames.is_empty() {
                     let logical_channel = state.channel.name.clone();
+                    let selection = selections
+                        .iter()
+                        .find(|selection| selection.channel == logical_channel);
+                    let dbc = selection
+                        .map(|_| state.channel.dbc.as_ref().cloned().ok_or("missing_dbc"))
+                        .transpose()?;
                     drop(events);
                     drop(service);
                     return Ok(json!({
@@ -819,6 +854,12 @@ impl Binding {
                         "frames": frames.iter().map(|frame| {
                             let mut value = can_json(frame);
                             value["logical_channel"] = json!(logical_channel);
+                            if let (Some(dbc), Some(selection)) = (&dbc, selection) {
+                                let (signals, omitted) =
+                                    decode_signals(dbc, frame, Some(&selection.keys));
+                                value["signals"] = json!(signals);
+                                value["signals_omitted"] = json!(omitted);
+                            }
                             value
                         }).collect::<Vec<_>>(),
                         "overflow_events": overflow,
@@ -1442,6 +1483,14 @@ struct WaitAnyParams {
     limit: u32,
     timeout_ms: u64,
     max_bytes: Option<usize>,
+    signals: Option<Vec<ChannelSignalSelection>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelSignalSelection {
+    channel: String,
+    keys: Vec<SignalSelector>,
 }
 
 fn binary_wait_limit(limit: u32, max_bytes: usize) -> Result<u32, &'static str> {
@@ -2382,6 +2431,7 @@ mod tests {
                     limit: 1,
                     timeout_ms: 1000,
                     max_bytes: Some(2560),
+                    signals: None,
                 })
             });
             started_rx.recv().unwrap();
