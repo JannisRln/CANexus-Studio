@@ -558,8 +558,21 @@ function Invoke-RootDockingCommand {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($RootHandle)
     $command = Wait-ForWindowElement -Window $root -Name $Name `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
-    if (-not $command.Current.IsEnabled -or $command.Current.ProcessId -ne $Process.Id) {
-        throw "Docking command '$Name' is unavailable or not owned by the application."
+    if ($command.Current.ProcessId -ne $Process.Id) {
+        throw "Docking command '$Name' is not owned by the application."
+    }
+    # The palette can list the command one frame before the floating state
+    # that enables it reaches the root window (seen on hosted runners right
+    # after Float Inspector). Wait for the same element to become enabled;
+    # a command that stays disabled still fails.
+    $enabledDeadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while (-not $command.Current.IsEnabled -and [DateTime]::UtcNow -lt $enabledDeadline) {
+        Start-Sleep -Milliseconds 100
+        $command = Wait-ForWindowElement -Window $root -Name $Name `
+            -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $TimeoutSeconds
+    }
+    if (-not $command.Current.IsEnabled) {
+        throw "Docking command '$Name' stayed unavailable for $TimeoutSeconds seconds."
     }
     Send-RootDockingKey -Process $Process -RootHandle $RootHandle -Keys '{ENTER}'
 }
@@ -1398,7 +1411,10 @@ function Invoke-KeyboardOnlyAcceptance {
     # 52 transitions in 90 s while advancing toward the Sequence header.
     # Preserve the 400-transition cap and exact focus/ownership assertions;
     # the larger bounded traversal budget is not a responsiveness target.
-    $navigationTimeout = [Math]::Max($TimeoutSeconds, 150)
+    # A later hosted run needed about 3 s per transition and reached only
+    # 52 of the 61 transitions in 150 s; 240 s keeps the same cap and
+    # per-transition focus deadline with room for that runner speed.
+    $navigationTimeout = [Math]::Max($TimeoutSeconds, 240)
     [void] (Focus-TargetByTab -Process $Process -Name 'Workspace panels' `
         -ControlType ([System.Windows.Automation.ControlType]::Button) -TimeoutSeconds $navigationTimeout)
     Send-TargetKey -Process $Process -Keys ' '
