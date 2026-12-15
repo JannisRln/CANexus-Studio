@@ -201,7 +201,7 @@ class RuntimeQualificationTests(unittest.TestCase):
     def test_failed_workers_preserve_completed_reports_in_submission_order(self):
         harness = load(HARNESS)
         args = types.SimpleNamespace(items=17, repeats=2, batch_size=8,
-                                     workers=6, timeout=30, package=[], kernel=[])
+                                     workers=8, timeout=30, package=[], kernel=[])
         good = {"diagnostics": {}, "cpu_ns": 123}
         outcomes = [
             (json.dumps(good).encode(), 900),
@@ -209,6 +209,8 @@ class RuntimeQualificationTests(unittest.TestCase):
             subprocess.TimeoutExpired(["python"], 30),
             (b"not json", 100),
             (b"[]", 100),
+            (b'{"diagnostics": {}, "cpu_ns": NaN}', 100),
+            (b'{"diagnostics": {}, "cpu_ns": 1e309}', 100),
             (json.dumps({"diagnostics": {"numpy": "missing"}}).encode(), 901),
         ]
         futures = []
@@ -225,17 +227,19 @@ class RuntimeQualificationTests(unittest.TestCase):
                 report = harness.run_candidate("fixture", sys.executable, args, ROOT)
         workers = report["workers"]
         self.assertEqual([worker["worker_index"] for worker in workers],
-                         list(range(1, 7)))
+                         list(range(1, 9)))
         self.assertEqual(workers[0], {**good, "worker_index": 1,
                                      "process_wall_ns": 900})
         self.assertEqual(workers[1]["returncode"], 7)
-        for worker, error in zip(workers[1:5], (
-                "CalledProcessError", "TimeoutExpired", "JSONDecodeError", "ValueError")):
+        for worker, error in zip(workers[1:7], (
+                "CalledProcessError", "TimeoutExpired", "JSONDecodeError",
+                "ValueError", "ValueError", "ValueError")):
             self.assertTrue(worker["error"].startswith(error + ":"), worker)
             self.assertNotIn("cpu_ns", worker)
             self.assertNotIn("process_wall_ns", worker)
-        self.assertEqual(workers[5]["diagnostics"], {"numpy": "missing"})
-        self.assertEqual(workers[5]["process_wall_ns"], 901)
+        self.assertEqual(workers[7]["diagnostics"], {"numpy": "missing"})
+        self.assertEqual(workers[7]["process_wall_ns"], 901)
+        json.dumps(report, allow_nan=False)
 
     def test_benchmark_exit_status_preserves_partial_candidate_report(self):
         harness = load(HARNESS)
