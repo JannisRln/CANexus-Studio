@@ -44,9 +44,23 @@ Same branch, on top of increment 1. Experimental; not a frozen SDK/ABI (REQ-TRAC
 
 Verification: `canexus-core/tests/plugin_trace_views.rs` (dispatcher query, absent/unbounded describe action, invalid/incompatible/over-budget descriptors, binding fallback and settings round trip, checked actions and detached catalogs); `canexus-plugin-native` `asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state` (real cdylib Trace View and action, undeclared action rejected); `plugin_ui::tests::desktop_manager_activates_independent_native_panel_and_fences_project_switch` (desktop activation, catalog and action reply through the worker); `tests::plugin_views_are_host_rendered_and_fall_back_without_losing_the_binding` (columns, fallback, persistence, egui render in both modes with and without the provider); `tests::the_plugin_view_command_cycles_views_and_returns_to_the_profile`; `trace_profile::tests::every_descriptor_field_has_a_host_column_and_unresolved_views_explain_why`; `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (binding persistence, invalid binding dropped).
 
+## Increment 3 — pinned signal rows (2026-12-15)
+
+Same branch (REQ-TRACE-065 partial, REQ-TRACE-068 pin persistence).
+
+- **Pin signal** submenu in the row context menu of Fixed semantic views (built-in Semantic profile or a plugin view) lists the signals the row's DBC message defines. A pin is an exact binding: channel, identifier, frame format, message name and signal name (`trace_pins::SignalPin`).
+- Pinned rows are drawn above the Fixed rows (*Pinned signals (N)*). Each resolves against the rows the view already draws, so the view filter applies, at most one frame is decoded per pin, and no history is scanned. The row shows value and unit (with value-table label), Age against the view's age reference, channel and identifier.
+- Every unavailable state is explicit and never substituted: *No frame in this view* (filtered, not yet seen or outside the drawn page), *No DBC definition*, *Message is now …* (DBC reload renamed the message), *Signal not defined*, *Inactive (multiplexed)*, *Invalid: …*.
+- ↑/↓ reorder and **Unpin** are view-only; clicking the pin name selects its source frame for the Inspector. Pins never create events, filters or subscriptions, and Chronological shows no pin rows.
+- Pins persist per view in `TracePreferences` (project page save), at most 16, deduplicated and validated on load. Palette: **Trace: Clear pinned signals** for the followed Trace.
+
+Tests: `trace_pins::tests::pins_resolve_exact_bindings_and_name_every_unavailable_state` (channel-exact binding, value-table label, multiplexed inactive/active, undefined, renamed after reload, no definition, short payload), `trace_pins::tests::pin_lists_are_bounded_unique_and_reorder_without_loss`, `tests::pinned_signals_render_in_fixed_semantic_and_clear_per_view` (egui render in both profiles and modes, per-view clear command, persistence).
+
+Not yet: source/DBC-resource qualification of the binding beyond the message name, quality/stale indication and relevant timing per pin, keyboard reordering beyond the buttons, drag reorder, pins outside the drawn page, native GUI walkthrough.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
-2. Per-message summary bindings and the row context actions; pinned signal rows in Fixed (REQ-TRACE-065).
+2. Per-message summary bindings and the remaining row context actions (Show/Hide in Summary, Compare); pin quality/timing (REQ-TRACE-063/065).
 3. Protocol-provider semantic grouping (UDS transactions, REQ-TRACE-064) with DEV-039.
 4. Extend the Trace View contract (signal/identity fields, hierarchies, settings UI) and qualify reload/over-budget behaviour natively with DEV-026.
