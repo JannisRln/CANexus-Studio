@@ -716,7 +716,87 @@ pub type Subscription = TypedSubscription<CanFrame>;
 /// Ethernet subscription sharing the same bounded queue implementation.
 pub type EthernetSubscription = TypedSubscription<BudgetedBytes>;
 
+/// Failure while waiting for one of several capture subscriptions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitAnyError {
+    /// Empty, oversized, duplicate, foreign-session or invalid rotation input.
+    InvalidSet,
+    /// At least one selected subscription detached, or no further data can arrive.
+    Disconnected,
+    /// No selected subscription became ready within the deadline.
+    Timeout,
+}
+
 impl<T> TypedSubscription<T> {
+    /// Waits for readiness on one of up to eight subscriptions in this session.
+    ///
+    /// The returned index refers to the caller's slice. Scan order starts at
+    /// `start_index` and wraps; callers can rotate after serving a ready
+    /// subscription to avoid starving a quieter channel. Readiness is advisory:
+    /// nothing is dequeued, and another receiver may consume the batch before
+    /// a subsequent receive. Reauthorize at dequeue, not at this readiness hint.
+    ///
+    /// The set must be nonempty, contain distinct handles from the same
+    /// generation, and use a valid start index. Any detached member fails the
+    /// entire wait, even if another member has queued data. During normal drain,
+    /// queued batches remain visible until the common stop deadline. No new
+    /// queue, thread, polling interval or batch allocation is introduced.
+    pub fn wait_any(
+        subscriptions: &[&Self],
+        start_index: usize,
+        timeout: Duration,
+    ) -> Result<usize, WaitAnyError> {
+        let count = subscriptions.len();
+        if count == 0 || count > 8 || start_index >= count {
+            return Err(WaitAnyError::InvalidSet);
+        }
+        let shared = &subscriptions[0].shared;
+        for (index, subscription) in subscriptions.iter().enumerate() {
+            if !Arc::ptr_eq(shared, &subscription.shared)
+                || subscriptions[..index]
+                    .iter()
+                    .any(|prior| prior.id == subscription.id)
+            {
+                return Err(WaitAnyError::InvalidSet);
+            }
+        }
+
+        let began = Instant::now();
+        let mut state = shared.state.lock().expect("capture state");
+        loop {
+            if shared.complete_if_ready(&mut state).is_some() {
+                return Err(WaitAnyError::Disconnected);
+            }
+            // Check every selected member before exposing any readiness.
+            // A detached member must not silently disappear from the set.
+            if subscriptions.iter().any(|subscription| {
+                state
+                    .subscribers
+                    .get(&subscription.id)
+                    .is_none_or(|sub| !sub.attached)
+            }) {
+                return Err(WaitAnyError::Disconnected);
+            }
+            for offset in 0..count {
+                let index = (start_index + offset) % count;
+                let id = subscriptions[index].id;
+                if !state.subscribers[&id].queue.is_empty() {
+                    return Ok(index);
+                }
+            }
+            if state.draining_since.is_some() {
+                return Err(WaitAnyError::Disconnected);
+            }
+            let remaining = timeout.saturating_sub(began.elapsed());
+            if remaining.is_zero() {
+                return Err(WaitAnyError::Timeout);
+            }
+            // The same condition variable protects the readiness predicate
+            // and publication, detachment and stop notifications.
+            state = shared.wait(state, remaining);
+        }
+    }
+
     /// Reads receiver counters independently of queue capacity. After detach,
     /// returns the final counters for as long as this handle is retained.
     #[must_use]
