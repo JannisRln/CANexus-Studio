@@ -841,7 +841,7 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
 
 
 class _EventRegistry:
-    """Bounded convenience handlers over the existing single-channel event loop."""
+    """Bounded convenience handlers over the existing authorized event loops."""
 
     def __init__(self):
         self._handlers = []
@@ -944,23 +944,37 @@ class _EventRegistry:
             if function is not None:
                 self._validate_handler(function)
         handlers = tuple(self._handlers)
-        channels = {h[1] for h in handlers if h[1] is not None}
-        if channel is not None:
-            channels.add(channel)
-        if len(channels) > 1:
-            raise ValueError("registered event loop supports one logical channel")
-        channel = next(iter(channels), None)
+        channels = tuple(dict.fromkeys(h[1] for h in handlers if h[1] is not None))
+        if channel is not None and any(name != channel for name in channels):
+            raise ValueError("run(channel=...) conflicts with registered channels")
+        multi = len(channels) > 1
+        if multi:
+            if len(channels) > 8:
+                raise ValueError("select at most 8 logical channels")
+            if any(h[0] != "timer" and h[1] is None for h in handlers):
+                raise ValueError("multi-channel handlers require explicit logical channels")
+        else:
+            channel = channel if channel is not None else next(iter(channels), None)
+
+        def identity(name, key):
+            return (name, key) if multi else key
+
         signal_keys = tuple(dict.fromkeys(
-            h[2] for h in handlers if h[0] in ("signal", "change")
+            identity(h[1], h[2]) for h in handlers if h[0] in ("signal", "change")
         ))
         if len(signal_keys) > 16:
             raise ValueError("at most 16 distinct selected signals")
+        signals_by_channel = {}
+        if multi:
+            for name, key in signal_keys:
+                signals_by_channel.setdefault(name, []).append(key)
         # Pre-index exact typed identities once, rather than scan all
         # registered handlers on every frame or decoded sample.
         frame_handlers = {}
         signal_handlers = {}
         for i, handler in enumerate(handlers):
-            kind, _, key, _, _, _ = handler
+            kind, name, key, _, _, _ = handler
+            key = identity(name, key)
             if kind in ("message", "timeout"):
                 frame_handlers.setdefault(key, []).append(i)
             elif kind in ("signal", "change"):
@@ -979,7 +993,8 @@ class _EventRegistry:
             return stop is not None and self._invoke(stop)
 
         def dispatch_frame(frame):
-            key = (frame["can_id"], frame["extended"])
+            key = identity(frame["logical_channel"] if multi else channel,
+                           (frame["can_id"], frame["extended"]))
             direction = frame["direction"]
             matches = [i for i in frame_handlers.get(key, ())
                        if handlers[i][3] in (None, direction)]
@@ -996,7 +1011,8 @@ class _EventRegistry:
                     self._invoke(handlers[i][5], frame)
 
         def dispatch_signal(signal, frame):
-            key = (frame["can_id"], frame["extended"], signal["name"])
+            key = identity(frame["logical_channel"] if multi else channel,
+                           (frame["can_id"], frame["extended"], signal["name"]))
             old = previous.get(key)
             value = signal.get("physical")
             if value is None:
@@ -1026,17 +1042,31 @@ class _EventRegistry:
                     deadlines[i] = deadline + (int((now - deadline) / period) + 1) * period
                 self._invoke(handlers[i][5])
 
-        def dispatch_loss(total):
-            previous.clear()
+        def reset_previous(name):
+            if multi:
+                for key in tuple(previous):
+                    if key[0] == name:
+                        del previous[key]
+            else:
+                previous.clear()
+
+        def dispatch_channel_loss(name, total):
+            reset_previous(name)
             now = time.monotonic()
             for i in tuple(deadlines):
-                if handlers[i][0] == "timeout":
+                if handlers[i][0] == "timeout" and (not multi or handlers[i][1] == name):
                     deadlines[i] = now + periods[i]
             if loss_handler is not None and not stopped():
-                self._invoke(loss_handler, total)
+                if multi:
+                    self._invoke(loss_handler, name, total)
+                else:
+                    self._invoke(loss_handler, total)
+
+        def dispatch_loss(total):
+            dispatch_channel_loss(channel, total)
 
         def dispatch_omission(count, frame):
-            previous.clear()
+            reset_previous(frame["logical_channel"] if multi else channel)
             if stopped():
                 return
             if omission_handler is None:
@@ -1051,6 +1081,22 @@ class _EventRegistry:
             kwargs["stop"] = stopped
         self._running = True
         try:
+            if multi:
+                stop_check_ms = kwargs.pop("poll_ms", 20)
+                if type(stop_check_ms) is not int or not 10 <= stop_check_ms <= 1000:
+                    raise ValueError("poll_ms must be 10..1000")
+                return run_can_channels(
+                    channels,
+                    on_frame=dispatch_frame if frame_handlers else None,
+                    on_signal=dispatch_signal if signal_keys else None,
+                    signals_by_channel=signals_by_channel or None,
+                    on_timer=dispatch_timer if periods else None,
+                    interval_ms=tick,
+                    on_loss=dispatch_channel_loss if frame_handlers or signal_keys else None,
+                    on_signal_loss=dispatch_omission if signal_keys else None,
+                    stop_check_ms=stop_check_ms,
+                    **kwargs,
+                )
             return run(
                 channel=channel,
                 on_frame=dispatch_frame if frame_handlers else None,
