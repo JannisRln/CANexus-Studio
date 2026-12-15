@@ -96,6 +96,8 @@ def main():
             summary = json.loads(result.stdout)
             check(result.returncode == 0 and summary["ok"], f"Rust qualification failed: {summary.get('error', result.returncode)}")
             summary["ok"] = False
+            check(summary["target_bytes"] == args.bytes, "target mismatch")
+            check(summary["segment_limit_bytes"] == args.segment_bytes, "segment limit mismatch")
             directory = work / "recording"
             segments = sorted(directory.glob("segment-*.mf4"))
             check(len(segments) == summary["segments"], "segment count")
