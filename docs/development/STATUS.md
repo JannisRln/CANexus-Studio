@@ -5,6 +5,7 @@
 - In Progress; owner/session: Trace design review; branch `feat/DEV-025-semantic-trace-review`; inspected base `43f2619ae089444e089a7aa716adacdcdc5f41a5`. Scope: requirements, ADR, visual/SDK design and interactive HTML only. #454 owns existing native profile, pins, summary and experimental plugin path; do not duplicate or overwrite it. DEV-032 timing and DEV-026 SDK qualification remain separate.
 - REQ-TRACE-061–068 refined, REQ-TRACE-069–072 accepted, REQ-TRACE-073 proposed P2. [Design](../design/TRACE-SEMANTIC.md), [SDK design](../design/TRACE-VIEW-SDK.md), [interactive reference](../design/html-reference/semantic_trace/code.html). No Rust change or native acceptance claimed; browser and exact-head CI evidence required. Existing task statuses unchanged.
 
+
 ## DEV-025 — Semantic Trace design contract (2026-12-15)
 
 - In Progress; owner/session: Trace design discussion; branch `feat/DEV-025-semantic-trace-design`; inspected base `eb4c53f3672f2277dc00cf623568bda4fb199fba`. Scope: requirements, ADR/design references, design-only HTML and coordination documentation. No production Rust files; #444 (alternative DBC interpretations), #446/#449 (message timing) and #435 (diagnostics) remain independent.
@@ -1033,6 +1034,10 @@ PR #414 now includes an explicit persistent Classic CAN session, optional vendor
 Codex continues #414 on fix/DEV-025-xcp-route-feedback at d79cf9e with the current main integrated. Scope covers bounded ELF preparation, dynamic DAQ scheduler and lifetime checks, widget controls and mock tests. REQ-XCP-003/007 and REQ-XCP-ELF-006. No physical transmission during development.
 
 Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic CAN. Exact build comparison, explicit readable mapping, separate FREE_DAQ consent, revision revocation and acknowledged layout decoding are required. Independent re-review cleared route, consent and lifetime findings. Linux on d79cf9e plus this change passed locked Studio tests (1007 passed, 8 ignored), Core library tests (222 passed, 22 ignored), 42 Core integration tests across xcp_daq, xcp_session, xcp_identity and xcp_elf_symbols, and targeted Studio/Core Clippy with warnings denied. Platform CI and authorized bench qualification remain separate gates. See xcp-daq-workspace-ui.md for workflow and limits.
+
+## DEV-029 — Modular persistence
+
+In Progress. Codex, feat/DEV-029-modular-storage from 3513c24. Owns canexus-project discovery, persistence and Git tests for REQ-GIT-011–015 on ADR-014. [Storage contract and examples](DEV-029-modular-objects.md). Local Linux Rust 1.100.0 on the branch from 3513c24 passed workspace formatting, project-state validation, locked canexus-project Clippy with warnings denied, build and all 127 tests, including seven modular integration cases and partial publication recovery. Full locked Linux workspace Clippy, build and all-target tests passed (2,475 passed, 57 ignored). [PR #456](https://github.com/JannisRln/CANexus-Studio/pull/456) passed all eleven Windows/Linux checks on e92bb02, including the native desktop and layout suites. The a5fbabe integration of #443 passed local locked workspace Clippy, build and all-target tests (2,476 passed, 57 ignored). Documentation reconciled with fcc1f7a after #450. See the PR for final integration checks. Native authoring belongs to DEV-025. No device or manual GUI qualification claimed.
 
 ## XCP workspace and modular project design — 2026-12-15
 

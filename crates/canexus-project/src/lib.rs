@@ -10,12 +10,14 @@
 mod channel_map;
 mod definition;
 mod diagnostic;
+pub mod discovery;
 mod elf_artifact;
 mod elf_watch;
 mod expression;
 mod input;
 pub mod interactive_generator;
 pub mod interactive_generator_binding;
+pub mod objects;
 mod page_storage;
 mod parse;
 mod plugin_requirements;
@@ -196,7 +198,7 @@ pub enum ResourceStatus {
 pub struct ResolvedResource {
     /// Resource kind.
     pub kind: ResourceKind,
-    /// Index within the kind's list in the project file.
+    /// Index within the kind, explicit resources first, then discovered ECU artifacts.
     pub index: usize,
     /// Expression as saved in the file.
     pub expression: String,
@@ -211,6 +213,8 @@ pub struct ResolvedResource {
 /// A successfully opened project. May still carry diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedProject {
+    /// Offline modular objects, isolated to this manifest.
+    pub objects: objects::Catalog,
     /// The opened file location and its path context.
     pub instance: ProjectInstance,
     /// The portable configuration as written.
@@ -269,10 +273,17 @@ pub fn resolve_resources(
     instance: &ProjectInstance,
     definition: &ProjectDefinition,
 ) -> (Vec<ResolvedResource>, Vec<Diagnostic>) {
+    resolve_lists(instance, &definition.resources)
+}
+
+fn resolve_lists(
+    instance: &ProjectInstance,
+    resources: &std::collections::BTreeMap<ResourceKind, Vec<String>>,
+) -> (Vec<ResolvedResource>, Vec<Diagnostic>) {
     let mut resolved = Vec::new();
     let mut diagnostics = Vec::new();
     for kind in ResourceKind::ALL {
-        let Some(list) = definition.resources.get(&kind) else {
+        let Some(list) = resources.get(&kind) else {
             continue;
         };
         for (index, expression) in list.iter().enumerate() {
@@ -380,8 +391,33 @@ fn read_project_text(path: &Path) -> Result<String, LoadError> {
 /// Shares all parsing and resolution with [`load`]; the text size is bounded
 /// by [`MAX_PROJECT_FILE_BYTES`] as well.
 pub fn load_str(project_file: &Path, text: &str) -> Result<LoadedProject, LoadError> {
-    let pages = page_storage::PageStore::read(project_file)?;
-    load_str_with_pages(project_file, text, pages.model()?)
+    open_with_store(project_file, text).map(|(loaded, _)| loaded)
+}
+
+fn open_with_store(
+    project_file: &Path,
+    text: &str,
+) -> Result<(LoadedProject, page_storage::PageStore), LoadError> {
+    let instance = ProjectInstance::new(project_file)?;
+    let (mut definition, diagnostics) = bounded_definition(text)?;
+    let pages = page_storage::PageStore::scan(
+        project_file,
+        definition.discovery.roots(discovery::Kind::Pages),
+    )?;
+    definition.workspace = pages.model()?;
+    Ok((
+        resolve_definition(instance, definition, diagnostics)?,
+        pages,
+    ))
+}
+
+fn bounded_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic>), LoadError> {
+    if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
+        return Err(LoadError::TooLarge {
+            limit: MAX_PROJECT_FILE_BYTES,
+        });
+    }
+    parse_definition(text)
 }
 
 fn load_str_with_pages(
@@ -390,16 +426,22 @@ fn load_str_with_pages(
     workspace: Option<WorkspaceDefinition>,
 ) -> Result<LoadedProject, LoadError> {
     let instance = ProjectInstance::new(project_file)?;
-    if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
-        return Err(LoadError::TooLarge {
-            limit: MAX_PROJECT_FILE_BYTES,
-        });
-    }
-    let (mut definition, mut diagnostics) = parse_definition(text)?;
+    let (mut definition, diagnostics) = bounded_definition(text)?;
     definition.workspace = workspace;
-    let (resources, resource_diagnostics) = resolve_resources(&instance, &definition);
+    resolve_definition(instance, definition, diagnostics)
+}
+
+fn resolve_definition(
+    instance: ProjectInstance,
+    definition: ProjectDefinition,
+    mut diagnostics: Vec<Diagnostic>,
+) -> Result<LoadedProject, LoadError> {
+    let project_file = instance.project_file();
+    let (objects, lists) = objects::Catalog::read(project_file, &definition)?;
+    let (resources, resource_diagnostics) = resolve_lists(&instance, &lists);
     diagnostics.extend(resource_diagnostics);
     Ok(LoadedProject {
+        objects,
         instance,
         definition,
         resources,
