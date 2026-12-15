@@ -1901,10 +1901,18 @@ mod tests {
             let reply: Value = serde_json::from_slice(&output).unwrap();
             (reply, output.len())
         };
+        assert_eq!(
+            binding.subscription_stats(None).unwrap()["pending_events"],
+            4
+        );
         for (method, budget) in [("poll_can", 2559), ("poll_signals", 16383)] {
             let (reply, _) = request(method, json!({"limit": 4, "max_bytes": budget}));
             assert_eq!(reply["error"]["code"], "invalid_byte_budget");
         }
+        assert_eq!(
+            binding.subscription_stats(None).unwrap()["pending_events"],
+            4
+        );
         let (decoded, size) = request("poll_signals", json!({"limit": 4, "max_bytes": 16384}));
         assert!(size <= 16384);
         assert_eq!(decoded["result"]["frames"].as_array().unwrap().len(), 1);
