@@ -24,7 +24,9 @@ use canexus_core::xcp::{
     metadata::{self, SymbolKey},
     scalar::Codec,
 };
-use canexus_project::{ElfArtifact, LoadedProject, ResourceKind, ResourceStatus, MAX_ELF_BYTES};
+use canexus_project::{
+    ElfArtifact, FileRevision, LoadedProject, ResourceKind, ResourceStatus, MAX_ELF_BYTES,
+};
 use canexus_studio::design_system::{
     self,
     components::{self, ButtonKind, StatusKind},
@@ -181,14 +183,13 @@ fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
         .map(<[u8]>::to_vec);
     let mut candidates = Vec::new();
     let mut total = 0usize;
-    for node in catalog.nodes().iter().filter(|node| {
-        node.kind == Kind::Variable
-            && node.name.is_some_and(|name| {
-                request.filter.is_empty()
-                    || name
-                        .windows(request.filter.len())
-                        .any(|window| window == request.filter.as_bytes())
-            })
+    for node in catalog.named_variables().filter(|node| {
+        node.name.is_some_and(|name| {
+            request.filter.is_empty()
+                || name
+                    .windows(request.filter.len())
+                    .any(|window| window == request.filter.as_bytes())
+        })
     }) {
         let position = total;
         total += 1;
@@ -300,6 +301,8 @@ struct Runtime {
     search: String,
     page: Option<Page>,
     elf_generation: u64,
+    elf_revision: Option<FileRevision>,
+    attempted_artifact: Option<String>,
     job: Option<Job>,
     message: Option<String>,
     focus: Option<usize>,
@@ -642,7 +645,11 @@ impl XcpView {
     }
 
     fn poll(&self, state: &mut Runtime, project: &ProjectUi) {
-        let current = self.current_artifact(project).is_some()
+        let current = state.elf_revision.is_some()
+            && self
+                .current_artifact(project)
+                .and_then(|index| project.elf_revision(index))
+                == state.elf_revision
             && state.elf_generation == project.elf_generation();
         if state
             .page
@@ -651,7 +658,7 @@ impl XcpView {
         {
             state.page = None;
             state.message =
-                Some("ELF selection or resource changed. Inspect again after reload.".into());
+                Some("ELF selection or resource changed. Waiting for current firmware.".into());
         }
         let Some(job) = state.job.as_ref() else {
             return;
@@ -680,9 +687,15 @@ impl XcpView {
     }
 
     fn start(&self, state: &mut Runtime, project: &ProjectUi, ctx: &egui::Context, offset: usize) {
-        if state.job.is_some() || self.current_artifact(project).is_none() {
+        if state.job.is_some() {
             return;
         }
+        let Some(revision) = self
+            .current_artifact(project)
+            .and_then(|index| project.elf_revision(index))
+        else {
+            return;
+        };
         if state.search.len() > MAX_SEARCH_BYTES {
             state.message = Some("Search exceeds 512 UTF-8 bytes".into());
             return;
@@ -699,10 +712,12 @@ impl XcpView {
         };
         match Job::start(project.clone(), request, ctx.clone()) {
             Ok(job) => {
-                if state.elf_generation != generation {
+                if state.elf_generation != generation || state.elf_revision != Some(revision) {
                     state.page = None;
                 }
                 state.elf_generation = generation;
+                state.elf_revision = Some(revision);
+                state.attempted_artifact.clone_from(&self.artifact);
                 state.job = Some(job);
                 state.message = None;
             }
@@ -775,7 +790,13 @@ impl XcpView {
                 state.message = None;
             }
         }
-        let current = self.current_artifact(project).is_some();
+        let mut auto_reload = project.auto_reload_elf();
+        components::checkbox(ui, &mut auto_reload, "Automatically reload changed ELF");
+        project.set_auto_reload_elf(auto_reload);
+        let revision = self
+            .current_artifact(project)
+            .and_then(|index| project.elf_revision(index));
+        let current = revision.is_some();
         if has_elf && self.artifact.is_some() && !current {
             components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
         }
@@ -823,7 +844,11 @@ impl XcpView {
                 ui.label("Inspecting ELF on resource worker");
             }
         });
-        if search {
+        let needs_preparation = current
+            && (state.elf_generation != project.elf_generation()
+                || state.elf_revision != revision
+                || state.attempted_artifact != self.artifact);
+        if search || needs_preparation {
             self.start(state, project, ui.ctx(), 0);
         }
         if let Some(message) = &state.message {

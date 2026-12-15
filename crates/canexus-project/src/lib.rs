@@ -239,6 +239,45 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
+    /// Adopt a worker-observed ELF metadata revision without reloading the
+    /// project or changing configuration. The caller revokes old bindings
+    /// before publishing this observation. Actual file use still verifies
+    /// the scoped input on a worker.
+    pub fn accept_elf_revision(&mut self, change: &ResourceChange) -> bool {
+        if change.kind != ResourceKind::Elf || change.baseline == change.current {
+            return false;
+        }
+        let Some(resource) = self.resources.iter_mut().find(|resource| {
+            resource.kind == ResourceKind::Elf
+                && resource.index == change.index
+                && resource.revision == change.baseline
+        }) else {
+            return false;
+        };
+        resource.revision = change.current;
+        resource.status = change.current.status();
+        let key = format!("resources.elf[{}]", resource.index);
+        self.diagnostics.retain(|diagnostic| {
+            diagnostic.key_path != key
+                || !matches!(
+                    diagnostic.code,
+                    DiagnosticCode::MissingResource
+                        | DiagnosticCode::NotAFile
+                        | DiagnosticCode::Unreadable
+                        | DiagnosticCode::LinkedResource
+                )
+        });
+        if let Some((code, message)) = resource_status_error(resource.status) {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                code,
+                key,
+                format!("`{}`: {message}", resource.expression),
+            ));
+        }
+        true
+    }
+
     /// True only if saving [`ProjectDefinition::to_toml_string`] over the
     /// loaded file would drop no data: no unknown key, rejected channel or
     /// skipped/invalid entry was dropped while parsing. Missing files or bad
@@ -289,6 +328,19 @@ pub fn resolve_resources(
     resolve_lists(instance, &definition.resources)
 }
 
+fn resource_status_error(status: ResourceStatus) -> Option<(DiagnosticCode, &'static str)> {
+    match status {
+        ResourceStatus::Present => None,
+        ResourceStatus::Missing => Some((DiagnosticCode::MissingResource, "file not found")),
+        ResourceStatus::NotAFile => Some((DiagnosticCode::NotAFile, "not a regular file")),
+        ResourceStatus::Unreadable => Some((DiagnosticCode::Unreadable, "cannot inspect file")),
+        ResourceStatus::LinkedPath => Some((
+            DiagnosticCode::LinkedResource,
+            "symbolic links and reparse points are not allowed in project inputs",
+        )),
+    }
+}
+
 fn resolve_lists(
     instance: &ProjectInstance,
     resources: &std::collections::BTreeMap<ResourceKind, Vec<String>>,
@@ -316,21 +368,7 @@ fn resolve_lists(
             let revision =
                 ProjectInput::new(instance.context().project_dir(), path.clone()).revision();
             let status = revision.status();
-            let (code, text) = match status {
-                ResourceStatus::Present => (None, ""),
-                ResourceStatus::Missing => {
-                    (Some(DiagnosticCode::MissingResource), "file not found")
-                }
-                ResourceStatus::NotAFile => (Some(DiagnosticCode::NotAFile), "not a regular file"),
-                ResourceStatus::Unreadable => {
-                    (Some(DiagnosticCode::Unreadable), "cannot inspect file")
-                }
-                ResourceStatus::LinkedPath => (
-                    Some(DiagnosticCode::LinkedResource),
-                    "symbolic links and reparse points are not allowed in project inputs",
-                ),
-            };
-            if let Some(code) = code {
+            if let Some((code, text)) = resource_status_error(status) {
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     code,

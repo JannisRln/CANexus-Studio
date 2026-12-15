@@ -13,7 +13,7 @@ use canexus_core::xcp::{
     scalar::ElementMap,
     AddressGranularity, Padding,
 };
-use canexus_project::ElfWatchWorker;
+use canexus_project::{ElfWatchWorker, FileRevision};
 use std::{
     sync::{mpsc, Arc},
     thread,
@@ -76,6 +76,7 @@ impl Mapping {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Key {
     generation: u64,
+    revision: FileRevision,
     artifact: String,
     selected: Vec<Selection>,
     route: Probe,
@@ -89,6 +90,9 @@ impl Key {
         let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
         let elf = ElfArtifact::load(project, index, MAX_ELF_BYTES)
             .map_err(|e| format!("ELF load: {e:?}"))?;
+        if elf.revision() != self.revision {
+            return Err("ELF revision changed. Inspect it again.".into());
+        }
         if elf_build_id(elf.bytes()).map_err(|e| format!("ELF build ID: {e:?}"))?
             != Some(expected.bytes())
         {
@@ -178,7 +182,10 @@ impl Setup {
         if self.key.as_ref().is_some_and(|key| {
             key.generation != project.elf_generation()
                 || view.artifact.as_ref() != Some(&key.artifact)
-                || view.current_artifact(project).is_none()
+                || view
+                    .current_artifact(project)
+                    .and_then(|index| project.elf_revision(index))
+                    != Some(key.revision)
         }) || self.plan.as_ref().is_some_and(|p| !p.current())
         {
             self.clear();
@@ -270,6 +277,7 @@ impl Setup {
         };
         let key = Key {
             generation: project.elf_generation(),
+            revision: project.elf_revision(view.current_artifact(project)?)?,
             artifact: view.artifact.clone()?,
             selected: view.selected.clone(),
             route,

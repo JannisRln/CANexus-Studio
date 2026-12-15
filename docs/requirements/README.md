@@ -103,4 +103,4 @@ See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted produc
 
 ## Owner-approved XCP workspace and modular configuration (2026-12-15)
 
-- [XCP workspace and modular project requirements](xcp-workspace.md): REQ-XCP-UX-001–018 and REQ-GIT-011–015. Extends ADR-007/008/010/013/014 without changing release scope or TX authorization.
+- [XCP workspace and modular project requirements](xcp-workspace.md): REQ-XCP-UX-001–019 and REQ-GIT-011–015. Extends ADR-007/008/010/013/014 without changing release scope or TX authorization.

@@ -92,4 +92,4 @@ Existing DEV-025/029/022/017/012/013/042/009 scope refined by [storage contract]
 
 ### Resident ELF/DWARF resource follow-up (2026-12-15)
 
-DEV-029 / DEV-025 / DEV-009: REQ-XCP-UX-019 owner-approved. On-demand project-owned resident ELF/catalog, no fixed import ceilings, checked parsing, ignore unused debug sections, share by immutable revision. Coordinate hierarchy projection and reload with #462; runtime trace/history/queue bounds unchanged. Branch `fix/DEV-029-elf-resident-catalog`; remaining native and performance gates in STATUS.
+DEV-029 / DEV-025 / DEV-009: REQ-XCP-UX-019 owner-approved. On-demand project-owned resident ELF/catalog, no fixed import ceilings, checked parsing, ignore unused debug sections, share by immutable revision. Coordinate hierarchy projection and per-resource reload integration with #462; runtime trace/history/queue bounds unchanged. Branch `fix/DEV-029-elf-resident-catalog`; remaining native and performance gates in STATUS.

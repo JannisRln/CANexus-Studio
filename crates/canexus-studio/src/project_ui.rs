@@ -8,7 +8,7 @@
 //! kinds are listed with their status.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     io,
     path::{Component, Path, PathBuf},
@@ -19,8 +19,9 @@ use std::{
 
 use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    LoadedProject, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
-    ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput,
+    FileRevision, LoadedProject, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft,
+    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceRevision,
+    ResourceStatus, ResourceWatch, RevisionedInput,
     Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
     DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
@@ -384,6 +385,7 @@ pub struct ProjectUi {
     scan_job: Option<ResourceScanJob>,
     watch_generation: u64,
     xcp_monitors: RefCell<Vec<canexus_project::ElfRevisionMonitor>>,
+    auto_reload_elf: Cell<bool>,
     next_scan: Instant,
     changes: BTreeMap<(ResourceKind, usize), ResourceChange>,
     scan_error: Option<String>,
@@ -453,6 +455,7 @@ impl ProjectUi {
             scan_job: None,
             watch_generation: 0,
             xcp_monitors: RefCell::default(),
+            auto_reload_elf: Cell::new(true),
             next_scan: Instant::now(),
             changes: BTreeMap::new(),
             scan_error: None,
@@ -577,13 +580,38 @@ impl ProjectUi {
         self.watch_generation
     }
 
-    /// True only while the project resource watcher has not reported a change.
-    /// A worker must still verify snapshot contents before publishing results.
+    /// Current present metadata revision, separate from the open-project
+    /// generation. A worker still verifies contents before using a binding.
+    pub(crate) fn elf_revision(&self, index: usize) -> Option<FileRevision> {
+        if self.job.is_some()
+            || self.close_pending
+            || self.scan_error.is_some()
+            || self.changes.contains_key(&(ResourceKind::Elf, index))
+        {
+            return None;
+        }
+        let resource = self
+            .open
+            .as_ref()?
+            .resources
+            .iter()
+            .find(|resource| resource.kind == ResourceKind::Elf && resource.index == index)?;
+        match resource.revision {
+            ResourceRevision::Present(revision) => Some(revision),
+            ResourceRevision::Unavailable(_) => None,
+        }
+    }
+
     pub(crate) fn elf_snapshot_current(&self, index: usize) -> bool {
-        self.job.is_none()
-            && !self.close_pending
-            && self.scan_error.is_none()
-            && !self.changes.contains_key(&(ResourceKind::Elf, index))
+        self.elf_revision(index).is_some()
+    }
+
+    pub(crate) fn auto_reload_elf(&self) -> bool {
+        self.auto_reload_elf.get()
+    }
+
+    pub(crate) fn set_auto_reload_elf(&self, enabled: bool) {
+        self.auto_reload_elf.set(enabled);
     }
 
     pub(crate) fn workspace_busy(&self) -> bool {
@@ -1279,13 +1307,57 @@ impl ProjectUi {
         }
     }
 
+    // Adopt only ELF observations. DBC/script changes and all project
+    // configuration drafts keep their existing explicit reload semantics.
+    // No disk access, cache lock or parser work runs on the GUI thread.
+    fn apply_elf_scan(&mut self, changes: &mut Vec<ResourceChange>) {
+        if !self.auto_reload_elf.get() {
+            return;
+        }
+        let Some(project) = &mut self.open else {
+            return;
+        };
+        let monitors = self.xcp_monitors.get_mut();
+        let mut updated = false;
+        changes.retain(|change| {
+            if change.kind != ResourceKind::Elf {
+                return true;
+            }
+            let Some(resource) = project.resources.iter().find(|resource| {
+                resource.kind == ResourceKind::Elf
+                    && resource.index == change.index
+                    && resource.revision == change.baseline
+            }) else {
+                return true;
+            };
+            monitors.retain(|monitor| {
+                if monitor.path() == resource.path {
+                    monitor.invalidate_generation();
+                    false
+                } else {
+                    monitor.is_current()
+                }
+            });
+            if project.accept_elf_revision(change) {
+                updated = true;
+                false
+            } else {
+                true
+            }
+        });
+        if updated {
+            self.watch = Some(Arc::new(ResourceWatch::new(project)));
+        }
+    }
+
     fn poll_resource_scan(&mut self, now: Instant) {
         // Keep the old scan in flight until it finishes even after switching
         // projects: never create an unbounded queue of filesystem workers.
         if let Some(job) = &self.scan_job {
             match job.receiver.try_recv() {
-                Ok(changes) => {
+                Ok(mut changes) => {
                     if job.generation == self.watch_generation {
+                        self.apply_elf_scan(&mut changes);
                         self.changes = changes
                             .into_iter()
                             .map(|change| ((change.kind, change.index), change))
@@ -3707,6 +3779,7 @@ mod tests {
         fs::write(dir.path().join("firmware.elf"), b"original").unwrap();
         let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &file);
+        ui.set_auto_reload_elf(false);
         assert!(ui.changes.is_empty());
         assert!(ui.elf_snapshot_current(0));
         assert_eq!(signals.project_dbc_count(), 1);
@@ -3757,6 +3830,46 @@ mod tests {
             .resources
             .iter()
             .any(|r| r.kind == ResourceKind::Elf && r.status == ResourceStatus::Missing));
+    }
+
+    #[test]
+    fn automatic_elf_refresh_revokes_only_changed_generation_and_keeps_dbc_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "{}elf = [\"firmware.elf\", \"other.elf\"]\n",
+            toml("ecu", &["network.dbc"])
+        );
+        let file = write_project(dir.path(), &config, &["network.dbc"]);
+        fs::write(dir.path().join("firmware.elf"), b"original").unwrap();
+        fs::write(dir.path().join("other.elf"), b"other").unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let original = ui.elf_revision(0).unwrap();
+        let other_revision = ui.elf_revision(1).unwrap();
+        let loaded = ui.open_project().unwrap();
+        let a = canexus_project::ElfArtifact::load(loaded, 0, 1024).unwrap();
+        let b = canexus_project::ElfArtifact::load(loaded, 1, 1024).unwrap();
+        let peer = canexus_project::ElfArtifact::load(loaded, 0, 1024).unwrap();
+        ui.track_xcp_elf(a.monitor());
+        ui.track_xcp_elf(b.monitor());
+        let generation = ui.elf_generation();
+        fs::write(dir.path().join("firmware.elf"), b"new firmware").unwrap();
+        fs::write(dir.path().join("network.dbc"), format!("{DEMO_DBC}\n")).unwrap();
+        let mut changes = ui.watch.as_ref().unwrap().scan();
+        ui.apply_elf_scan(&mut changes);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ResourceKind::Dbc);
+        assert_ne!(ui.elf_revision(0), Some(original));
+        assert_eq!(ui.elf_revision(1), Some(other_revision));
+        assert_eq!(ui.elf_generation(), generation);
+        assert!(!a.monitor().is_current());
+        assert!(!peer.monitor().is_current());
+        assert!(b.monitor().is_current());
+        assert!(!ui.configuration_dirty());
+        let fresh =
+            canexus_project::ElfArtifact::load(ui.open_project().unwrap(), 0, 1024).unwrap();
+        assert_eq!(fresh.bytes(), b"new firmware");
+        assert!(fresh.monitor().is_current());
     }
 
     #[test]

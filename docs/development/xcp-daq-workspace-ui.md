@@ -190,3 +190,7 @@ frames handed to a driver. On cancellation, ambiguous traffic, overload,
 capture loss, missing echo or timeout the ECU may remain connected or continue
 sending data. Check its state independently before starting another capture.
 No approval, live packet or session state is saved in the project.
+
+## Resident ELF resources (REQ-XCP-UX-019)
+
+Selecting a present ELF in DAQ setup (or restoring the configured consumer) starts background preparation automatically. Subsequent search and DAQ mapping reuse the project catalog. Closing the widget or stopping measurement does not discard it. The default-enabled **Automatically reload changed ELF** toggle is session-local; detected revision changes revoke affected firmware bindings and refresh only ELF resource metadata. A visible consumer starts background inspection for the replacement. DBCs and configuration drafts are not implicitly reloaded. ECU identity and authorization remain separate; no DAQ restart is implied. Identical-content rewrite deduplication and native large-firmware timing remain unqualified.
