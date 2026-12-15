@@ -6,9 +6,11 @@
 - REQ-TRACE-061/062/063/068 increment: per-view Semantic/Classic/Raw profiles, Interpretation column with None/Selected/All summary, Fixed Age and configured-timeout Status columns, persisted per view; Classic stays the interim default. Details and gaps in the [semantic Trace register](DEV-025-semantic-trace.md). No requirement promoted.
 - REQ-TRACE-067 increment (experimental, not a frozen SDK): bounded `trace_view` descriptor contract with typed host fields and checked context actions, native panel-session query and action, desktop profile selector entries, **Trace: Next plugin view** command, per-instance binding with explicit built-in fallback while the provider is missing or incompatible.
 - REQ-TRACE-065 increment: pinned signal rows in Fixed semantic views with exact bindings, explicit unavailable states, view-only reorder/unpin, per-view persistence and **Trace: Clear pinned signals**.
+- REQ-TRACE-063 increment: per-message **Show in summary** selection for the Selected policy (chosen order, unavailable choices named, renamed messages reported), persisted per view.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2469 passed, 0 failed, 57 ignored; 7 new or extended), project-state check. No native GUI walkthrough.
 - Increment 2 at `d35511c4`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2479 passed, 0 failed, 57 ignored; 10 new or extended), project-state check. Increment 1 head `94a8075e`: 2471 passed, 0 failed, 57 ignored. No native GUI walkthrough.
 - Increment 3 at `170133ee`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2482 passed, 0 failed, 57 ignored; 3 new), project-state check. No native GUI walkthrough.
+- Increment 4 at `31291fc4`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2483 passed, 0 failed, 57 ignored; 1 new, 1 extended), project-state check. No native GUI walkthrough.
 
 ## DEV-025 — Semantic Trace design contract (2026-12-15)
 

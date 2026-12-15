@@ -58,9 +58,22 @@ Tests: `trace_pins::tests::pins_resolve_exact_bindings_and_name_every_unavailabl
 
 Not yet: source/DBC-resource qualification of the binding beyond the message name, quality/stale indication and relevant timing per pin, keyboard reordering beyond the buttons, drag reorder, pins outside the drawn page, native GUI walkthrough.
 
+## Increment 4 — per-message summary selection (2026-12-15)
+
+Same branch (REQ-TRACE-063 partial).
+
+- **Show in summary** in the row context menu of semantic views lists the signals of the row's DBC message as check boxes. Up to eight signals per exact message identity (channel, identifier, frame format, message name), in the order chosen; at most 64 messages per view (`trace_profile::SummaryChoice`).
+- Applies to the **Selected** policy only: a chosen message shows its chosen signals instead of the first two defined ones. None and All are unchanged.
+- No silent substitution: a chosen signal that is no longer defined shows `Name = not defined`, an inactive multiplexed one `Name = inactive (multiplexed)`, and a selection whose message was renamed by a DBC reload reports `Summary selection was for X; message is now Y`. Toggling on a renamed selection starts a new one.
+- **Default summary** (or unchecking the last signal) returns the message to the default. Choices persist per view as `summary_signals` in `TracePreferences`, validated on load.
+
+Tests: `trace_profile::tests::chosen_summary_signals_override_defaults_and_report_unavailable_choices`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (choice persistence and validation).
+
+Not yet: Compare, Add to Graphics/Numeric and Filter by Signal context actions; value-change indication.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
-2. Per-message summary bindings and the remaining row context actions (Show/Hide in Summary, Compare); pin quality/timing (REQ-TRACE-063/065).
+2. Remaining row context actions (Compare, Add to Graphics/Numeric, Filter by Signal); pin quality/timing (REQ-TRACE-063/065).
 3. Protocol-provider semantic grouping (UDS transactions, REQ-TRACE-064) with DEV-039.
 4. Extend the Trace View contract (signal/identity fields, hierarchies, settings UI) and qualify reload/over-budget behaviour natively with DEV-026.
