@@ -66,6 +66,13 @@ impl Explorer {
     }
     pub fn accept(&mut self, page: &Page) {
         self.scroll_target = page.request.view.reveal;
+        if !page.candidates.iter().any(|c| Some(c.id) == self.focus)
+            && !self
+                .focus
+                .is_some_and(|id| page.filtered_tree.binary_search(&id).is_ok())
+        {
+            self.focus = page.candidates.first().map(|c| c.id);
+        }
         self.view.ecu.clone_from(&page.request.view.ecu);
         if page.request.filter.is_empty() && self.view.suggest.is_none() {
             self.browse_offset = page.request.offset
@@ -193,7 +200,7 @@ impl Explorer {
     }
 }
 
-fn highlighted(ui: &egui::Ui, row: &Candidate) -> egui::text::LayoutJob {
+fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let palette = design_system::theme_for(ui.visuals());
     let plain = egui::TextFormat {
@@ -207,13 +214,34 @@ fn highlighted(ui: &egui::Ui, row: &Candidate) -> egui::text::LayoutJob {
         underline: egui::Stroke::new(1.0, palette.primary),
         ..plain.clone()
     };
-    let mut start = 0;
-    for span in &row.hit.spans {
-        job.append(&row.name[start..span.start], 0.0, plain.clone());
-        job.append(&row.name[span.clone()], 0.0, matched.clone());
-        start = span.end;
+    // Display the leaf first without changing the byte coordinates of matches.
+    let append = |job: &mut egui::text::LayoutJob, from: usize, to: usize| {
+        let mut start = from;
+        for span in &row.hit.spans {
+            let left = span.start.max(from);
+            let right = span.end.min(to);
+            if left >= right {
+                continue;
+            }
+            job.append(&row.name[start..left], 0., plain.clone());
+            job.append(&row.name[left..right], 0., matched.clone());
+            start = right;
+        }
+        job.append(&row.name[start..to], 0., plain.clone());
+    };
+    if let Some(prefix) = row
+        .name
+        .strip_suffix(leaf)
+        .filter(|s| s.ends_with('.') || s.ends_with("::"))
+    {
+        append(&mut job, prefix.len(), row.name.len());
+        if !tree {
+            job.append(" · ", 0., plain.clone());
+            append(&mut job, 0, prefix.trim_end_matches(['.', ':']).len());
+        }
+    } else {
+        append(&mut job, 0, row.name.len());
     }
-    job.append(&row.name[start..], 0.0, plain);
     job
 }
 
@@ -343,6 +371,16 @@ impl XcpView {
     ) {
         let now = ui.input(|i| i.time);
         let mut go = None;
+        if state.dedicated
+            && current
+            && ui.is_enabled()
+            && state.page.is_none()
+            && state.job.is_none()
+            && state.message.is_none()
+            && state.explorer.pending.is_none()
+        {
+            go = Some(0);
+        }
         let explorer = &mut state.explorer;
         if let Some(message) = &state.message {
             components::status(ui, StatusKind::Warning, message);
@@ -398,8 +436,31 @@ impl XcpView {
             }
         }
         let was_empty = state.search.is_empty();
-        let changed =
-            design_system::symbol_search::bar(ui, &mut state.search, &mut explorer.view.options);
+        let colors = design_system::theme_for(ui.visuals());
+        let changed = egui::Frame::new()
+            .fill(colors.surface_container_high)
+            .inner_margin(6)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(18.), egui::Sense::hover());
+                    crate::toolbar_icons::paint_icon(
+                        ui.painter(),
+                        crate::toolbar_icons::ToolbarIcon::Search,
+                        rect.center(),
+                        1.,
+                        egui::Stroke::new(1.5, colors.on_surface),
+                    );
+                    design_system::symbol_search::bar(
+                        ui,
+                        &mut state.search,
+                        &mut explorer.view.options,
+                    )
+                })
+                .inner
+            })
+            .inner;
         if changed {
             if was_empty != state.search.is_empty() {
                 explorer.view.tree = None;
@@ -408,6 +469,7 @@ impl XcpView {
             explorer.view.reveal = None;
             explorer.preview = None;
             state.job = None;
+            go = None;
             explorer.pending = Some(now + 0.045);
         }
         if let Some(at) = explorer.pending {
@@ -526,7 +588,6 @@ impl XcpView {
                     }
                 }
             } else if applied {
-                let tree = explorer.view.tree(&state.search);
                 let offset = page.request.offset;
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -560,222 +621,28 @@ impl XcpView {
                             Err(e) => explorer.notice = Some(e),
                         }
                     }
-                    if state.tab != Tab::Resolution && ui.button("Resolve bindings").clicked() {
+                    if !state.dedicated
+                        && state.tab != Tab::Resolution
+                        && ui.button("Resolve bindings").clicked()
+                    {
                         state.tab = Tab::Resolution;
                     }
                 });
                 if page.total == 0 && index.complete {
                     ui.label("No matches. Check the search mode and filters.");
                 }
-                let filtered = !state.search.is_empty()
-                    || explorer.view.only_favorites
-                    || explorer.view.access != Access::All;
-                let mut add = None;
-                let mut reveal = None;
-                egui::ScrollArea::both()
-                    .id_salt(("symbol-results", tree, filtered, offset))
-                    .max_height(if state.tab == Tab::Setup {
-                        235.0
-                    } else {
-                        410.0
-                    })
-                    .show(ui, |ui| {
-                        components::table(ui, "symbol-results-grid", true, |ui| {
-                            for title in ["", "Symbol / path", "Type · unit", "Capability", ""] {
-                                components::table_header(ui, title);
-                            }
-                            ui.end_row();
-                            for c in &page.candidates {
-                                let id = c.id;
-                                let row = &index.rows[id];
-                                let extra =
-                                    index.owners.fields(explorer.view.ecu.as_deref(), &c.name);
-                                ui.push_id(id, |ui| {
-                                    let favorite = explorer.view.favorites.contains(&id);
-                                    if ui
-                                        .selectable_label(favorite, "Fav")
-                                        .accessible_name("Toggle favorite")
-                                        .clicked()
-                                    {
-                                        if favorite {
-                                            explorer.view.favorites.remove(&id);
-                                        } else {
-                                            explorer.view.favorites.insert(id);
-                                        }
-                                        go = Some(if explorer.view.only_favorites {
-                                            0
-                                        } else {
-                                            offset
-                                        });
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    if tree {
-                                        ui.add_space(row.depth.min(12) as f32 * 12.0);
-                                        if row.expandable {
-                                            let open = if filtered {
-                                                !explorer.view.collapsed.contains(&id)
-                                            } else {
-                                                explorer.view.expanded.contains(&id)
-                                            };
-                                            if ui
-                                                .small_button(if open { "−" } else { "+" })
-                                                .accessible_name("Toggle children")
-                                                .clicked()
-                                            {
-                                                let set = if filtered {
-                                                    &mut explorer.view.collapsed
-                                                } else {
-                                                    &mut explorer.view.expanded
-                                                };
-                                                if !set.remove(&id) {
-                                                    set.insert(id);
-                                                }
-                                                go = Some(offset);
-                                            }
-                                        }
-                                    }
-                                    let response = ui
-                                        .selectable_label(
-                                            explorer.focus == Some(id),
-                                            highlighted(ui, c),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{}\n{} · {}\n{}\n{}",
-                                            c.name,
-                                            row.selection
-                                                .as_ref()
-                                                .map_or("Unknown unit", |s| &s.unit),
-                                            row.address,
-                                            extra.description,
-                                            c.hit.evidence
-                                        ));
-                                    if response.clicked() {
-                                        explorer.focus = Some(id);
-                                    }
-                                    if explorer.scroll_target == Some(id) {
-                                        response.scroll_to_me(None);
-                                        explorer.scroll_target = None;
-                                        explorer.focus = Some(id);
-                                    }
-                                    response.context_menu(|ui| {
-                                        if ui.button("Copy qualified path").clicked() {
-                                            ui.ctx().copy_text(c.name.clone());
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !row.address.is_empty(),
-                                                egui::Button::new("Copy ELF address"),
-                                            )
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(row.address.clone());
-                                            ui.close();
-                                        }
-                                        if ui.button("Reveal in Tree").clicked() {
-                                            reveal = Some(id);
-                                            ui.close();
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                c.facts.is_ok(),
-                                                egui::Button::new("Add to Measurement"),
-                                            )
-                                            .clicked()
-                                        {
-                                            add = Some(id);
-                                            ui.close();
-                                        }
-                                    });
-                                });
-                                ui.label(if extra.unit.is_empty() {
-                                    row.ty.clone()
-                                } else {
-                                    format!("{} · {}", row.ty, extra.unit)
-                                });
-                                match &c.facts {
-                                    Ok(f) => {
-                                        ui.label(format!("{} B · {}", f.bytes, f.representation));
-                                    }
-                                    Err(e) => {
-                                        ui.label(if row.expandable {
-                                            "Aggregate"
-                                        } else {
-                                            "Unavailable"
-                                        })
-                                        .on_hover_text(e);
-                                    }
-                                }
-                                ui.horizontal(|ui| {
-                                    if !tree && ui.small_button("Reveal in Tree").clicked() {
-                                        reveal = Some(id);
-                                    }
-                                    if explorer.target.is_some() {
-                                        if ui
-                                            .add_enabled(
-                                                c.facts.is_ok(),
-                                                egui::Button::new("Preview change"),
-                                            )
-                                            .clicked()
-                                        {
-                                            explorer.preview = Some(id);
-                                        }
-                                    } else {
-                                        let mut selected = explorer.marked.contains(&id);
-                                        if ui
-                                            .add_enabled(
-                                                c.facts.is_ok(),
-                                                egui::Checkbox::without_text(&mut selected),
-                                            )
-                                            .accessible_name(format!("Select {}", c.name))
-                                            .changed()
-                                        {
-                                            if selected {
-                                                explorer.marked.insert(id);
-                                            } else {
-                                                explorer.marked.remove(&id);
-                                            }
-                                        }
-                                        if ui
-                                            .add_enabled(c.facts.is_ok(), egui::Button::new("Add"))
-                                            .on_hover_text("Add to measurement draft")
-                                            .clicked()
-                                        {
-                                            add = Some(id);
-                                        }
-                                    }
-                                });
-                                ui.end_row();
-                            }
-                        });
-                    });
-                if let Some(id) = explorer.focus.and_then(|id| index.rows.get(id).map(|_| id)) {
-                    let row = &index.rows[id];
-                    let extra = index.owners.fields(explorer.view.ecu.as_deref(), &row.name);
-                    ui.label(format!(
-                        "{} · {} · {} · {}",
-                        row.name,
-                        row.selection
-                            .as_ref()
-                            .map_or("Unknown compilation unit", |s| &s.unit),
-                        row.address,
-                        extra.aliases.join(", ")
-                    ));
-                    if let Err(e) = &row.facts {
-                        ui.label(e);
-                    }
-                    if !extra.description.is_empty() {
-                        ui.small(&extra.description);
-                    }
+                let mut actions = Actions::default();
+                explorer.panels(ui, page, state.tab, &mut actions);
+                if actions.refresh {
+                    go = Some(offset);
                 }
-                if let Some(id) = add {
+                if let Some(id) = actions.add {
                     explorer.notice = Some(match self.add_symbols(page, [id]) {
                         Ok(()) => "Added to measurement draft".into(),
                         Err(e) => e,
                     });
                 }
-                if let Some(id) = reveal {
+                if let Some(id) = actions.reveal {
                     state.search.clear();
                     explorer.view.tree = Some(true);
                     explorer.view.only_favorites = false;
@@ -794,5 +661,367 @@ impl XcpView {
             state.job = None;
             self.start(state, project, ui.ctx(), offset);
         }
+    }
+}
+
+#[derive(Default)]
+struct Actions {
+    add: Option<usize>,
+    reveal: Option<usize>,
+    refresh: bool,
+}
+
+fn pane(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let t = design_system::theme_for(ui.visuals());
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1., t.outline_variant))
+        .fill(t.surface_container_low)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Frame::new()
+                .inner_margin(7)
+                .fill(t.surface_container_high)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.strong(title);
+                });
+            egui::Frame::new().inner_margin(7).show(ui, body);
+        });
+}
+
+impl Explorer {
+    fn panels(&mut self, ui: &mut egui::Ui, page: &Page, tab: Tab, actions: &mut Actions) {
+        let tree = self.view.tree(&page.request.filter);
+        let side_tree = !tree && !page.filtered_tree.is_empty() && ui.available_width() >= 940.;
+        let height = if tab == Tab::Setup { 235. } else { 420. };
+        let list = |this: &mut Self, ui: &mut egui::Ui, actions: &mut Actions| {
+            let title = if tree {
+                "Symbol tree"
+            } else if this.target.is_some() {
+                "Possible replacements"
+            } else {
+                "Search results"
+            };
+            pane(ui, title, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui(egui::vec2(ui.available_width() * 0.66, 18.), |ui| {
+                        ui.set_min_width(ui.available_width());
+                        components::table_header(ui, "Symbol / path");
+                    });
+                    components::table_header(ui, "Type · unit");
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("symbol-results", tree, page.request.offset))
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        for c in &page.candidates {
+                            ui.push_id(c.id, |ui| this.result_row(ui, page, c, tree, actions));
+                        }
+                    });
+            });
+        };
+        if ui.available_width() < 620. {
+            list(self, ui, actions);
+            self.inspector(ui, page, actions);
+            return;
+        }
+        let count = if side_tree { 3 } else { 2 };
+        ui.columns(count, |columns| {
+            list(self, &mut columns[0], actions);
+            if side_tree {
+                pane(&mut columns[1], "Filtered tree", |ui| {
+                    ui.small(format!(
+                        "{} nodes including parents",
+                        page.filtered_tree.len()
+                    ));
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("symbol-outline")
+                        .max_height(height)
+                        .show_rows(
+                            ui,
+                            ui.spacing().interact_size.y,
+                            page.filtered_tree.len(),
+                            |ui, range| {
+                                for &id in &page.filtered_tree[range] {
+                                    let row = &page.index.rows[id];
+                                    ui.horizontal(|ui| {
+                                        self.expander(ui, page, id, actions);
+                                        let label =
+                                            if row.depth == 0 { &row.name } else { &row.leaf };
+                                        if ui
+                                            .add(
+                                                egui::Button::selectable(
+                                                    self.focus == Some(id),
+                                                    egui::RichText::new(label).monospace(),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&row.name)
+                                            .clicked()
+                                        {
+                                            self.focus = Some(id);
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                });
+            }
+            self.inspector(&mut columns[count - 1], page, actions);
+        });
+    }
+
+    fn expander(&mut self, ui: &mut egui::Ui, page: &Page, id: usize, actions: &mut Actions) {
+        let row = &page.index.rows[id];
+        ui.add_space((row.depth as f32 * 15.).min(ui.available_width() * 0.4));
+        if !row.expandable {
+            ui.add_space(19.);
+            return;
+        }
+        let filtered = !page.request.filter.is_empty()
+            || self.view.only_favorites
+            || self.view.access != Access::All;
+        let open = if filtered {
+            !self.view.collapsed.contains(&id)
+        } else {
+            self.view.expanded.contains(&id)
+        };
+        if ui
+            .small_button(if open { "−" } else { "+" })
+            .accessible_name(format!("Toggle {}", row.name))
+            .clicked()
+        {
+            let set = if filtered {
+                &mut self.view.collapsed
+            } else {
+                &mut self.view.expanded
+            };
+            if !set.remove(&id) {
+                set.insert(id);
+            }
+            actions.refresh = true;
+        }
+    }
+
+    fn result_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &Page,
+        c: &Candidate,
+        tree: bool,
+        actions: &mut Actions,
+    ) {
+        let id = c.id;
+        let row = &page.index.rows[id];
+        let extra = page.index.owners.fields(self.view.ecu.as_deref(), &c.name);
+        ui.horizontal(|ui| {
+            let width = ui.available_width() * 0.66;
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(width);
+                    if tree {
+                        self.expander(ui, page, id, actions);
+                    }
+                    if self.target.is_none() && c.facts.is_ok() {
+                        let mut marked = self.marked.contains(&id);
+                        if ui
+                            .checkbox(&mut marked, "")
+                            .accessible_name(format!("Select {}", c.name))
+                            .changed()
+                        {
+                            if marked {
+                                self.marked.insert(id);
+                            } else {
+                                self.marked.remove(&id);
+                            }
+                        }
+                    }
+                    let response = ui
+                        .add(
+                            egui::Button::selectable(
+                                self.focus == Some(id),
+                                highlighted(ui, c, &row.leaf, tree && row.depth > 0),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!(
+                            "{}\n{} · {}\n{}",
+                            row.name, row.ty, row.address, c.hit.evidence
+                        ));
+                    if response.clicked() {
+                        self.focus = Some(id);
+                    }
+                    if self.scroll_target == Some(id) {
+                        response.scroll_to_me(None);
+                        self.scroll_target = None;
+                        self.focus = Some(id);
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Copy qualified path").clicked() {
+                            ui.ctx().copy_text(c.name.clone());
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                !row.address.is_empty(),
+                                egui::Button::new("Copy ELF address"),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(row.address.clone());
+                            ui.close();
+                        }
+                        if ui.button("Reveal in Tree").clicked() {
+                            actions.reveal = Some(id);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(c.facts.is_ok(), egui::Button::new("Add to Measurement"))
+                            .clicked()
+                        {
+                            actions.add = Some(id);
+                            ui.close();
+                        }
+                    });
+                },
+            );
+            let ty = if extra.unit.is_empty() {
+                row.ty.clone()
+            } else {
+                format!("{} · {}", row.ty, extra.unit)
+            };
+            ui.add(egui::Label::new(ty).truncate())
+                .on_hover_text(match &c.facts {
+                    Ok(f) => format!("{} B · {}", f.bytes, f.representation),
+                    Err(e) => e.clone(),
+                });
+        });
+        ui.separator();
+    }
+
+    fn inspector(&mut self, ui: &mut egui::Ui, page: &Page, actions: &mut Actions) {
+        let Some(id) = self.focus else {
+            pane(ui, "Selection / availability", |ui| {
+                ui.label("Select a symbol to inspect its type and available actions.");
+            });
+            return;
+        };
+        let row = &page.index.rows[id];
+        let extra = page
+            .index
+            .owners
+            .fields(self.view.ecu.as_deref(), &row.name);
+        pane(ui, "Symbol actions", |ui| {
+            let resolving = self.target.is_some();
+            if components::button(
+                ui,
+                components::ButtonKind::Primary,
+                if resolving {
+                    "Preview change"
+                } else {
+                    "Add to Measurement"
+                },
+                row.facts.is_ok(),
+            )
+            .clicked()
+            {
+                if resolving {
+                    self.preview = Some(id);
+                } else {
+                    actions.add = Some(id);
+                }
+            }
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Reveal in Tree").clicked() {
+                    actions.reveal = Some(id);
+                }
+                let favorite = self.view.favorites.contains(&id);
+                if ui
+                    .selectable_label(
+                        favorite,
+                        if favorite {
+                            "Remove favorite"
+                        } else {
+                            "Add favorite"
+                        },
+                    )
+                    .clicked()
+                {
+                    if favorite {
+                        self.view.favorites.remove(&id);
+                    } else {
+                        self.view.favorites.insert(id);
+                    }
+                    actions.refresh = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copy path").clicked() {
+                    ui.ctx().copy_text(row.name.clone());
+                }
+                if ui
+                    .add_enabled(!row.address.is_empty(), egui::Button::new("Copy address"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(row.address.clone());
+                }
+            });
+        });
+        ui.add_space(5.);
+        pane(ui, "Selection / availability", |ui| {
+            ui.spacing_mut().item_spacing.y = 2.;
+            ui.monospace(&row.name);
+            ui.separator();
+            let fact = |ui: &mut egui::Ui, key: &str, value: &str| {
+                if !value.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized(
+                            [85., 18.],
+                            egui::Label::new(egui::RichText::new(key).weak())
+                                .halign(egui::Align::Min),
+                        );
+                        ui.label(value);
+                    });
+                }
+            };
+            fact(ui, "ECU", self.view.ecu.as_deref().unwrap_or("Unassigned"));
+            fact(ui, "Type", &row.ty);
+            fact(ui, "Unit", &extra.unit);
+            if let Some(s) = &row.selection {
+                fact(ui, "Source", &s.unit);
+            }
+            fact(ui, "ELF address", &row.address);
+            fact(ui, "Aliases", &extra.aliases.join(", "));
+            match &row.facts {
+                Ok(f) => {
+                    fact(
+                        ui,
+                        "Layout",
+                        &format!("{} B · {}", f.bytes, f.representation),
+                    );
+                    fact(
+                        ui,
+                        "Access",
+                        if f.read_only {
+                            "Read-only scalar"
+                        } else {
+                            "Static scalar"
+                        },
+                    );
+                }
+                Err(e) => {
+                    ui.small(e);
+                }
+            }
+            if !extra.description.is_empty() {
+                ui.separator();
+                ui.label(&extra.description);
+            }
+        });
     }
 }

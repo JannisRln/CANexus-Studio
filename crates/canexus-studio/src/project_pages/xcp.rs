@@ -266,6 +266,7 @@ enum Tab {
 /// this instance only; reloading or duplicating a widget starts a new runtime.
 #[derive(Debug, Default)]
 struct Runtime {
+    dedicated: bool,
     tab: Tab,
     simulation: simulation::Demo,
     check: link_check::Check,
@@ -357,7 +358,9 @@ impl PacketScan {
 
 impl XcpView {
     pub(super) fn open_tool(&self, kind: &str) {
-        self.runtime.borrow_mut().tab = match kind {
+        let mut state = self.runtime.borrow_mut();
+        state.dedicated = matches!(kind, "builtin.xcp.symbols" | "builtin.xcp.resolution");
+        state.tab = match kind {
             "builtin.xcp.symbols" => Tab::Symbols,
             "builtin.xcp.resolution" => Tab::Resolution,
             _ => Tab::Setup,
@@ -553,6 +556,9 @@ impl XcpView {
                 (Tab::Trend, "Signal preview"),
                 (Tab::Simulation, "Virtual ECU"),
             ] {
+                if state.dedicated && !matches!(tab, Tab::Symbols | Tab::Resolution | Tab::Setup) {
+                    continue;
+                }
                 if components::page_tab(ui, state.tab == tab, label).clicked() {
                     state.tab = tab;
                 }
@@ -736,11 +742,9 @@ impl XcpView {
     }
 
     fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &mut ProjectUi) {
-        ui.strong(match state.tab {
-            Tab::Symbols => "Symbol Explorer",
-            Tab::Resolution => "Symbol Resolution Manager",
-            _ => "1  Device and firmware",
-        });
+        if state.tab == Tab::Setup {
+            ui.strong("1  Device and firmware");
+        }
         let Some(opened) = project.open_project() else {
             components::empty_state(
                 ui,
@@ -787,20 +791,24 @@ impl XcpView {
             components::empty_state(ui, "Add a firmware ELF with DWARF debug information to the project resources and reload the project. Packet monitor works without an ELF.");
         }
         let before = self.artifact.clone();
-        egui::ComboBox::from_id_salt("xcp-elf")
-            .selected_text(self.artifact.as_deref().unwrap_or("Select a project ELF"))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.artifact, None, "Select a project ELF");
-                for resource in &opened.resources {
-                    if resource.kind == ResourceKind::Elf {
-                        ui.selectable_value(
-                            &mut self.artifact,
-                            Some(resource.expression.clone()),
-                            format!("{} ({:?})", resource.expression, resource.status),
-                        );
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Firmware");
+            egui::ComboBox::from_id_salt("xcp-elf")
+                .selected_text(self.artifact.as_deref().unwrap_or("Select a project ELF"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.artifact, None, "Select a project ELF");
+                    for resource in &opened.resources {
+                        if resource.kind == ResourceKind::Elf {
+                            ui.selectable_value(
+                                &mut self.artifact,
+                                Some(resource.expression.clone()),
+                                format!("{} ({:?})", resource.expression, resource.status),
+                            );
+                        }
                     }
-                }
-            });
+                });
+            ui.small("ELF / DWARF  ·  Offline inspection  ·  ECU identity unverified");
+        });
         if before != self.artifact {
             if !self.valid() {
                 self.artifact = before;
@@ -816,7 +824,7 @@ impl XcpView {
         if has_elf && self.artifact.is_some() && !current {
             components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
         }
-        ui.small("ELF/DWARF first. No A2L file required for offline symbol inspection. ECU identity is not verified.");
+
         self.browser(ui, state, project, current);
         let Some(opened) = project.open_project() else {
             return;
@@ -1396,6 +1404,10 @@ mod tests {
                 design_system::Density::Comfortable,
             ] {
                 design_system::configure_density(&ctx, density);
+                for tab in [Tab::Symbols, Tab::Resolution] {
+                    view.runtime.borrow_mut().tab = tab;
+                    render(&mut view, &mut project, &ctx);
+                }
                 view.runtime.borrow_mut().tab = Tab::Setup;
                 render(&mut view, &mut project, &ctx);
                 view.request_id = "600".into();
@@ -1458,6 +1470,8 @@ mod tests {
         };
         let page = inspect(&project, search).unwrap();
         assert_eq!(page.total, 3);
+        assert_eq!(page.filtered_tree.len(), 5);
+        assert!(page.filtered_tree.windows(2).all(|ids| ids[0] < ids[1]));
         assert!(page.candidates.iter().any(|c| c.name == "motor.speed"));
         assert!(page
             .candidates

@@ -260,6 +260,7 @@ pub(super) struct Page {
     pub build_id: Option<Vec<u8>>,
     pub total: usize,
     pub candidates: Vec<Candidate>,
+    pub filtered_tree: Vec<usize>,
     checked: Vec<Result<ScalarFacts, String>>,
 }
 
@@ -345,14 +346,15 @@ pub(super) fn inspect(
         }
         if let Some(h) = hit(row) {
             matched[i] = true;
-            if tree {
+            if tree || filtered {
                 visible[i] = true;
                 if filtered {
                     for parent in index.ancestors(i) {
                         visible[parent] = true
                     }
                 }
-            } else {
+            }
+            if !tree {
                 let score = view
                     .suggest
                     .as_ref()
@@ -361,7 +363,8 @@ pub(super) fn inspect(
             }
         }
     }
-    if tree {
+    let mut filtered_tree = Vec::new();
+    if tree || filtered {
         for (i, row) in index.rows.iter().enumerate() {
             if let Some(parent) = row.parent {
                 visible[i] &= visible[parent]
@@ -372,10 +375,15 @@ pub(super) fn inspect(
                     };
             }
             if visible[i] {
-                order.push((i, 0, 0));
+                if tree {
+                    order.push((i, 0, 0));
+                } else {
+                    filtered_tree.push(i);
+                }
             }
         }
-    } else {
+    }
+    if !tree {
         order.sort_by_key(|&(i, rank, score)| {
             let row = &index.rows[i];
             (
@@ -428,6 +436,7 @@ pub(super) fn inspect(
         index,
         total,
         candidates,
+        filtered_tree,
         checked,
     })
 }
