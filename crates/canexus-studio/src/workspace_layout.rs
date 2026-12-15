@@ -79,6 +79,11 @@ pub(crate) struct TraceColumns {
         skip_serializing_if = "is_default_change_width"
     )]
     pub(crate) width_change: f32,
+    #[serde(
+        default = "default_change_width",
+        skip_serializing_if = "is_default_change_width"
+    )]
+    pub(crate) width_reference: f32,
 }
 
 const DEFAULT_INTERPRETATION_WIDTH: f32 = 320.0;
@@ -245,6 +250,7 @@ impl Default for TraceColumns {
             width_age: DEFAULT_AGE_WIDTH,
             width_status: DEFAULT_STATUS_WIDTH,
             width_change: DEFAULT_CHANGE_WIDTH,
+            width_reference: DEFAULT_CHANGE_WIDTH,
         }
     }
 }
@@ -279,7 +285,11 @@ impl TraceColumns {
             Column::Length => self.length,
             Column::Flags => self.flags,
             // Shown by the Semantic profile, never part of a Classic layout.
-            Column::Interpretation | Column::Age | Column::Status | Column::Change => false,
+            Column::Interpretation
+            | Column::Age
+            | Column::Status
+            | Column::Change
+            | Column::Reference => false,
         }
     }
 
@@ -303,7 +313,11 @@ impl TraceColumns {
             Column::Dlc => Some(&mut self.dlc),
             Column::Length => Some(&mut self.length),
             Column::Flags => Some(&mut self.flags),
-            Column::Interpretation | Column::Age | Column::Status | Column::Change => None,
+            Column::Interpretation
+            | Column::Age
+            | Column::Status
+            | Column::Change
+            | Column::Reference => None,
         }
     }
 
@@ -327,6 +341,7 @@ impl TraceColumns {
             Column::Age => self.width_age,
             Column::Status => self.width_status,
             Column::Change => self.width_change,
+            Column::Reference => self.width_reference,
         }
     }
 
@@ -350,6 +365,7 @@ impl TraceColumns {
             Column::Age => &mut self.width_age,
             Column::Status => &mut self.width_status,
             Column::Change => &mut self.width_change,
+            Column::Reference => &mut self.width_reference,
         }
     }
 
@@ -391,6 +407,7 @@ impl TraceColumns {
                 Column::Age,
                 Column::Status,
                 Column::Change,
+                Column::Reference,
             ])
             .any(|&column| {
                 let width = self.width(column);

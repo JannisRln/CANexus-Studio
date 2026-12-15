@@ -48,6 +48,9 @@ pub(crate) enum Column {
     /// Fixed: what changed since the previous compatible occurrence of the
     /// row's message (REQ-TRACE-069); presentation only.
     Change,
+    /// Comparison of the row's frame with the view's pinned comparison
+    /// reference (REQ-TRACE-069); drawn only while a reference is set.
+    Reference,
 }
 
 impl Column {
@@ -74,6 +77,7 @@ impl Column {
                 | Self::Age
                 | Self::Status
                 | Self::Change
+                | Self::Reference
         )
     }
 
@@ -82,7 +86,7 @@ impl Column {
     pub(crate) fn sortable(self) -> bool {
         !matches!(
             self,
-            Self::Interpretation | Self::Age | Self::Status | Self::Change
+            Self::Interpretation | Self::Age | Self::Status | Self::Change | Self::Reference
         )
     }
 }
@@ -583,7 +587,8 @@ impl ModeControls {
             | Column::Interpretation
             | Column::Age
             | Column::Status
-            | Column::Change => {}
+            | Column::Change
+            | Column::Reference => {}
         }
         self.follow = false;
     }
@@ -607,7 +612,8 @@ impl ModeControls {
             | Column::Interpretation
             | Column::Age
             | Column::Status
-            | Column::Change => {}
+            | Column::Change
+            | Column::Reference => {}
         }
     }
 
@@ -630,7 +636,8 @@ impl ModeControls {
             | Column::Interpretation
             | Column::Age
             | Column::Status
-            | Column::Change => return false,
+            | Column::Change
+            | Column::Reference => return false,
         };
         !text.trim().is_empty()
     }
@@ -692,7 +699,8 @@ impl ModeControls {
             | Column::Interpretation
             | Column::Age
             | Column::Status
-            | Column::Change => return None,
+            | Column::Change
+            | Column::Reference => return None,
         })
     }
 
@@ -734,7 +742,8 @@ impl ModeControls {
             | Column::Interpretation
             | Column::Age
             | Column::Status
-            | Column::Change => None,
+            | Column::Change
+            | Column::Reference => None,
         }
     }
 
@@ -881,9 +890,11 @@ pub(crate) fn numeric_sort_key(column: Column, row: &TraceRow<'_>) -> Option<u64
         Column::Flags => Some(flags_bits(event.value.flags())),
         Column::Data | Column::Name => None,
         // Never offered for sorting; a stale value keeps source order.
-        Column::Interpretation | Column::Age | Column::Status | Column::Change => {
-            Some(event.id.sequence)
-        }
+        Column::Interpretation
+        | Column::Age
+        | Column::Status
+        | Column::Change
+        | Column::Reference => Some(event.id.sequence),
     }
 }
 

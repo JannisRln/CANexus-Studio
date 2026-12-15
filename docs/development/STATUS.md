@@ -1,8 +1,13 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace pinned-reference comparison column (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-reference-compare`, base main `61aa3d7b` (after #468). Owned scope: `Column::Reference` (controls, layout width, label/help), `ViewContext::reference`, `reference_cell`, dynamic column in `Trace::drawn_columns`, row-menu items, `CommandId::TraceSetReference`/`TraceClearReference`, [register](DEV-025-semantic-trace.md) increment 12. REQ-TRACE-069 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2518 passed, 0 failed, 57 ignored (1 new); `python scripts/check_project_state.py` valid (42 tasks). No native walkthrough or Windows UIA run. PR CI pending.
+
 ## DEV-025 — Semantic Trace Changed-only filter (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-changed-only`, base main `d17ee937` (after #467). Owned scope: `TraceControls::changed_only` and its preference, Changed-only retain in `Trace::rows_in`, toolbar checkbox, `CommandId::TraceChangedOnly`, [register](DEV-025-semantic-trace.md) increment 11. REQ-TRACE-069 partial; no requirement status promoted.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-changed-only`, base main `d17ee937` (after #467). Owned scope: `TraceControls::changed_only` and its preference, Changed-only retain in `Trace::rows_in`, toolbar checkbox, `CommandId::TraceChangedOnly`, [register](DEV-025-semantic-trace.md) increment 11. REQ-TRACE-069 partial; no requirement status promoted. Integrated: [#468](https://github.com/JannisRln/CANexus-Studio/pull/468) merged as `61aa3d7b` from exact head `b2041ea9`; exact-head CI, Virtual desktop app and Windows layout recovery passed; main CI on `61aa3d7b` (CI, Script engine, Virtual desktop app, Windows layout recovery) passed.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2517 passed, 0 failed, 57 ignored (2 new); `python scripts/check_project_state.py` valid (42 tasks). No native walkthrough or Windows UIA run. PR CI pending.
 
 ## DEV-025 — Semantic Trace Change column and highlighting (2026-12-15)
