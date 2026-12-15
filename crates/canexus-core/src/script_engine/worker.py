@@ -744,8 +744,16 @@ class _EventRegistry:
         ))
         if len(signal_keys) > 16:
             raise ValueError("at most 16 distinct selected signals")
-        frame_handlers = tuple(i for i, h in enumerate(handlers)
-                               if h[0] in ("message", "timeout"))
+        # Pre-index exact typed identities once, rather than scan all
+        # registered handlers on every frame or decoded sample.
+        frame_handlers = {}
+        signal_handlers = {}
+        for i, handler in enumerate(handlers):
+            kind, _, key, _, _, _ = handler
+            if kind in ("message", "timeout"):
+                frame_handlers.setdefault(key, []).append(i)
+            elif kind in ("signal", "change"):
+                signal_handlers.setdefault(key, []).append(i)
         periods = {i: h[4] / 1000 for i, h in enumerate(handlers)
                    if h[4] is not None}
         if loss_handler is not None and not (frame_handlers or signal_keys):
@@ -762,9 +770,10 @@ class _EventRegistry:
         def dispatch_frame(frame):
             key = (frame["can_id"], frame["extended"])
             direction = frame["direction"]
-            matches = [i for i in frame_handlers
-                       if handlers[i][2] == key
-                       and handlers[i][3] in (None, direction)]
+            matches = [i for i in frame_handlers.get(key, ())
+                       if handlers[i][3] in (None, direction)]
+            if not matches:
+                return
             now = time.monotonic()
             for i in matches:
                 if handlers[i][0] == "timeout":
@@ -783,11 +792,10 @@ class _EventRegistry:
                 previous.pop(key, None)
             else:
                 previous[key] = value
-            for kind, _, selected, _, _, function in handlers:
+            for i in signal_handlers.get(key, ()):
                 if stopped():
                     return
-                if selected != key:
-                    continue
+                kind, _, _, _, _, function = handlers[i]
                 if kind == "signal":
                     function(signal, frame)
                 elif kind == "change" and old is not None and value is not None and old != value:
