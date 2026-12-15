@@ -1,6 +1,5 @@
 """Deterministic tests of the embedded worker's actual event registry."""
 import ast
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -156,6 +155,40 @@ class EventDecoratorTests(unittest.TestCase):
         registry.on_message(can_id=0x123)(lambda _: calls.append("second"))
         registry.run(stop=lambda: bool(calls))
         self.assertEqual(calls, ["first"])
+
+    def test_actual_event_loop_routes_frames_and_preserves_stop(self):
+        names = {"_EventRegistry", "_channel_params", "signal_key",
+                 "ScriptApiError", "run", "_byte_budget", "SignalCache"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
+        received = []
+        pages = [
+            {"frames": [frame(0x124), frame(), frame()], "overflow_events": 0},
+        ]
+
+        def wait_can(*args, **kwargs):
+            self.assertEqual(kwargs["channel"], "CAN1")
+            return pages.pop(0)
+
+        namespace = {"time": Clock(), "_MAX_RESPONSE": 65536, "wait_can": wait_can}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
+        registry = namespace["_EventRegistry"]()
+        registry.on_message(can_id=0x123, channel="CAN1")(received.append)
+        registry.run(stop=lambda: bool(received))
+        self.assertEqual(received, [frame()])
+        self.assertFalse(pages)
+
+    def test_callback_failure_releases_registry_for_next_run(self):
+        def consume(**options):
+            options["on_frame"](frame())
+
+        registry, _, _ = registry_with(consume)
+        callback = Mock(side_effect=[RuntimeError("handler failed"), None])
+        registry.on_message(can_id=0x123)(callback)
+        with self.assertRaisesRegex(RuntimeError, "handler failed"):
+            registry.run()
+        registry.run()
+        self.assertEqual(callback.call_count, 2)
 
     def test_bounds_and_conflicting_channels(self):
         registry, _, _ = registry_with(Mock())
