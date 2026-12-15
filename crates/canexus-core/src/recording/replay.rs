@@ -122,6 +122,10 @@ pub struct ReplayEngine<S> {
     pending: Option<RecordedFrame>,
     emitted: u64,
     skipped_invalid: u64,
+    /// The pending (or next loaded) frame follows a skipped invalid packet.
+    after_skip: bool,
+    /// Batch offsets of the last poll's frames that follow a skip.
+    poll_gaps: Vec<usize>,
     range: Option<(u64, u64)>,
     looping: bool,
     loop_iterations: u64,
@@ -150,6 +154,8 @@ impl<S: FrameSource> ReplayEngine<S> {
             pending: None,
             emitted: 0,
             skipped_invalid: 0,
+            after_skip: false,
+            poll_gaps: Vec::new(),
             range: None,
             looping: false,
             loop_iterations: 0,
@@ -187,6 +193,15 @@ impl<S: FrameSource> ReplayEngine<S> {
     #[must_use]
     pub const fn skipped_invalid(&self) -> u64 {
         self.skipped_invalid
+    }
+
+    /// Offsets, within the frames the last [`Self::poll`] appended, of the
+    /// frames that directly follow one or more skipped invalid packets, in
+    /// ascending order. A consumer that measures intervals between frames
+    /// must not span such a gap. Bounded by the batch size.
+    #[must_use]
+    pub fn last_poll_gaps(&self) -> &[usize] {
+        &self.poll_gaps
     }
 
     /// True if the source ended in a truncated block (incomplete recording).
@@ -457,6 +472,7 @@ impl<S: FrameSource> ReplayEngine<S> {
 
     fn reposition(&mut self, now: Duration, target: u64) -> Result<(), ReplayError> {
         self.pending = None;
+        self.after_skip = false;
         self.iter_emitted = 0;
         self.exhausted = false;
         self.truncated = false;
@@ -490,7 +506,10 @@ impl<S: FrameSource> ReplayEngine<S> {
                     self.truncated = true;
                     self.exhausted = true;
                 }
-                Err(error) if !error.is_fatal() => self.skipped_invalid += 1,
+                Err(error) if !error.is_fatal() => {
+                    self.skipped_invalid += 1;
+                    self.after_skip = true;
+                }
                 Err(error) => {
                     self.failed = true;
                     return Err(ReplayError::Source(error));
@@ -511,6 +530,7 @@ impl<S: FrameSource> ReplayEngine<S> {
             self.pending = None;
             self.playing = false;
         }
+        self.poll_gaps.clear();
         let mut emitted = 0;
         let mut next_due_in = None;
         if self.playing && !self.cancelled && !self.failed {
@@ -530,6 +550,9 @@ impl<S: FrameSource> ReplayEngine<S> {
                     break;
                 }
                 self.pending = None;
+                if std::mem::take(&mut self.after_skip) {
+                    self.poll_gaps.push(emitted);
+                }
                 out.push(frame);
                 self.iter_emitted += 1;
                 emitted += 1;

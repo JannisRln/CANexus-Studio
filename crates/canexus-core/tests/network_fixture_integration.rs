@@ -1013,3 +1013,92 @@ fn mixed_capture_persists_fixture_bytes_and_correlates_only_calibrated_epochs() 
     );
     stop(&mut service, client, restarted);
 }
+
+#[test]
+fn restarted_capture_cannot_reuse_bytes_held_by_previous_consumers() {
+    let config = SessionConfig {
+        ingest: IngestConfig::new(1, 4, 3).unwrap(),
+        ..config()
+    };
+    let bytes = frame::<128>();
+    let inline = BoundedIngest::<BudgetedBytes>::batch_bytes(config.ingest).unwrap();
+    let charge = inline + bytes.len();
+    let manager = ResourceManager::new(MemoryProfile::new(charge, 0, 0).unwrap());
+    let mut service =
+        AppService::with_resource_manager(CaptureProviders::new(true), config, &manager);
+    let project = service.open_project(&[ETH]).unwrap();
+    let client = connect(&mut service, project);
+    let provider = ProviderId::SyntheticEthernet;
+    let first = start(&mut service, client, project, provider);
+    let Some(StartedProvider::Ethernet(session)) = service.capture(first) else {
+        panic!("wrong transport");
+    };
+    let trace = session.subscribe(ETH, 1).unwrap();
+    let recorder = session.subscribe(ETH, 1).unwrap();
+    let stalled = session.subscribe(ETH, 1).unwrap();
+    let script = [fixture(0, &bytes)];
+    let mut source = adapter(&script);
+    source.start().unwrap();
+    let input = session.input();
+    assert!(input
+        .poll_virtual(first.generation(), &mut source, 0)
+        .unwrap());
+    let viewed = trace.recv_timeout(WAIT).unwrap();
+    let retained = recorder.recv_timeout(WAIT).unwrap();
+    assert_eq!(manager.usage().live_bytes(), charge);
+    source.stop().unwrap();
+
+    // Stop discards queued deliveries but cannot reclaim checked-out batches.
+    let done = stop(&mut service, client, first);
+    assert!(done.incomplete_delivery);
+    assert_eq!(stalled.status().unwrap().discarded_events, 1);
+    drop(viewed);
+    assert_eq!(manager.usage().live_bytes(), charge);
+
+    let Reply::Started(next) = service
+        .dispatch(
+            client,
+            SERVICE_VERSION,
+            Command::StartCapture { project, provider },
+        )
+        .unwrap()
+    else {
+        panic!("expected restarted capture");
+    };
+    assert_ne!(first.generation(), next.generation());
+    let Some(StartedProvider::Ethernet(session)) = service.capture(next) else {
+        panic!("wrong transport");
+    };
+    let receiver = session.subscribe(ETH, 1).unwrap();
+    let current = session.input();
+    let fresh = frame::<96>();
+    let script = [fixture(0, &fresh), fixture(1, &fresh)];
+    let mut source = adapter(&script);
+    source.start().unwrap();
+    assert_eq!(
+        current.poll_virtual(first.generation(), &mut source, 0),
+        Err(SessionError::StaleGeneration)
+    );
+    assert_eq!(source.remaining(), 2);
+    assert_eq!(
+        current.poll_virtual(next.generation(), &mut source, 0),
+        Err(SessionError::Payload(PayloadError::BudgetExhausted))
+    );
+    assert_eq!(retained.batch.events()[0].value.as_slice(), bytes);
+    drop(retained);
+    assert_eq!(manager.usage().live_bytes(), 0);
+
+    assert!(current
+        .poll_virtual(next.generation(), &mut source, 1)
+        .unwrap());
+    let delivered = receiver.recv_timeout(WAIT).unwrap();
+    assert_eq!(delivered.batch.events()[0].id.sequence, 1);
+    assert_eq!(delivered.batch.events()[0].value.as_slice(), fresh);
+    assert_eq!(manager.usage().live_bytes(), inline + fresh.len());
+    source.stop().unwrap();
+    let done = stop(&mut service, client, next);
+    assert_eq!(source_status(&done, ETH).payload_rejections, 1);
+    assert_eq!(source_status(&done, ETH).ingest.accepted_events, 1);
+    drop(delivered);
+    assert_eq!(manager.usage().live_bytes(), 0);
+}

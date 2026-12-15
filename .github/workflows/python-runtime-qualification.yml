@@ -27,8 +27,10 @@ jobs:
       - name: Test without acceleration dependencies
         run: python -B -m unittest discover -s tests -p test_python_runtime_qualification.py -v
       - name: Record fresh-process and worker-local benchmark smoke data
-        run: python -B -c "import subprocess,sys; from pathlib import Path; p=subprocess.run([sys.executable,'-I','-B','scripts/benchmark_python_runtime.py','--python','baseline='+sys.executable,'--repeats','10','--workers','2'],check=True,capture_output=True); Path('runtime-smoke.json').write_bytes(p.stdout)"
+        run: python -B -c "import subprocess,sys; from pathlib import Path; p=subprocess.run([sys.executable,'-I','-B','scripts/benchmark_python_runtime.py','--python','baseline='+sys.executable,'--repeats','10','--workers','2'],capture_output=True); Path('runtime-smoke.json').write_bytes(p.stdout) if p.stdout else None; sys.stderr.buffer.write(p.stderr); sys.exit(p.returncode)"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: runtime-smoke-${{ matrix.os }}-${{ matrix.python }}
           path: runtime-smoke.json
+          if-no-files-found: warn
