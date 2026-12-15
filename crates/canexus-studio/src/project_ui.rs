@@ -225,15 +225,18 @@ impl ProjectJob {
                                 })
                         } else {
                             let outcome = match mapping_store.as_deref() {
-                                Some(path) => match save_initial_assignments(
-                                    path,
-                                    &project,
-                                    &assignments,
-                                ) {
-                                    Ok(true) => "Local hardware assignments saved.".to_owned(),
-                                    Ok(false) => "Existing local assignments retained; review them.".to_owned(),
-                                    Err(error) => format!("Local hardware assignments not saved: {error}"),
-                                },
+                                Some(path) => {
+                                    match save_initial_assignments(path, &project, &assignments) {
+                                        Ok(true) => "Local hardware assignments saved.".to_owned(),
+                                        Ok(false) => {
+                                            "Existing local assignments retained; review them."
+                                                .to_owned()
+                                        }
+                                        Err(error) => {
+                                            format!("Local hardware assignments not saved: {error}")
+                                        }
+                                    }
+                                }
                                 None => "No per-user mapping store is available.".to_owned(),
                             };
                             Some(format!(
@@ -3976,10 +3979,12 @@ mod tests {
             assert_eq!(selector.device(), "4711");
             assert_eq!(selector.channel(), Some(controller));
         }
-        assert!(hardware_source::project_channels(project, mappings, &found.channels)
-            .unwrap()
-            .iter()
-            .all(|request| !request.transmit()));
+        assert!(
+            hardware_source::project_channels(project, mappings, &found.channels)
+                .unwrap()
+                .iter()
+                .all(|request| !request.transmit())
+        );
         let manifest = std::fs::read_to_string(directory.join("canexus.toml")).unwrap();
         assert!(!manifest.contains("4711"));
         assert!(!manifest.contains("controller:"));
