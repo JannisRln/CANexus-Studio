@@ -88,7 +88,7 @@ Not yet from #457: change highlighting and comparisons (REQ-TRACE-069), DEV-032 
 
 ## Increment 6 — exact occurrence selection and source-frame navigation (2026-12-15)
 
-Branch `claude/dev-025-trace-occurrence-navigation` on main `b3995a14` (REQ-TRACE-072 partial; REQ-TRACE-061 Combined/Raw navigation acceptance partial).
+Branch `claude/dev-025-trace-occurrence-navigation` on main `09484544`, merged via #461 (`baa4ae42`) (REQ-TRACE-072 partial; REQ-TRACE-061 Combined/Raw navigation acceptance partial).
 
 - Selection intent per view (`Trace::selected_in`): a row selected in **Fixed** is the message and follows the frame its row shows; a row selected in **Chronological**, a pinned signal's source frame or a plot jump is one exact occurrence. Previously every selection was replaced by the latest same-identity frame in Fixed; an exact occurrence is now never substituted by a newer or same-named frame.
 - Mode change keeps the intent: a Fixed message selection becomes exactly the frame the row last showed when switching to Chronological; an occurrence stays that occurrence in both modes. Profile changes never touched the selection and still do not.
@@ -97,7 +97,15 @@ Branch `claude/dev-025-trace-occurrence-navigation` on main `b3995a14` (REQ-TRAC
 
 Tests: `tests::selection_intent_survives_mode_changes_without_substitution`, `tests::show_source_frame_opens_the_exact_occurrence_without_clearing_filters`, `trace_bookmarks::tests::source_frame_jumps_use_their_own_notices`; `tests::fixed_overwrite_preserves_tied_order_and_updates_inspector_without_rendering_trace` now states its Fixed selection intent.
 
-Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), multi-row selection across mode changes (row multi-selection is still cleared, the Inspector selection is kept), typed drag/drop to Graphics/Numeric/Pass-Stop/plugin targets, keyboard focus retention evidence, per-profile layouts beyond Classic, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
+Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to Graphics/Numeric/Pass-Stop/plugin targets, keyboard focus retention evidence, per-profile layouts beyond Classic, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
+
+## Increment 7 — row selection kept per mode (2026-12-15)
+
+Branch `claude/dev-025-selection-per-mode` on main `baa4ae42` (REQ-TRACE-072 partial).
+
+- The multi-row selection (copy, filter staging, range anchor) is no longer cleared by a mode switch. Each mode keeps its own selection and anchor and gets it back unchanged when the view returns to it. Chronological keys (occurrence sequences) and Fixed keys (message rows) are never translated into each other, so no occurrence is replaced by a message row or the reverse. A new session drops both (`Selection::reset`); **Clear selection** clears the shown mode. Profile changes never touched the selection.
+
+Test: `trace_tools::tests::click_selects_toggles_and_ranges_in_display_order` (per-mode restore, anchor, reset).
 
 ### Next increments
 
