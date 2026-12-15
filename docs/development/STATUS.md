@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-032 — Sortable Message timing columns (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-timing-sort`, base main `7d256e0b`. Owned scope: `msg_timing.rs` (`TimingColumn`, `TimingSort`, `order_rows`), `bus_stats_panel.rs` (clickable headers, ordered view and copy). Independent of PR #444; touches `bus_stats_panel.rs` in different hunks than PR #446.
+- Every Message timing column sorts ascending, descending or back to the default attention order; empty values stay last; Copy table follows the view order. Details in [DEV-032 message timing](DEV-032-message-timing.md#column-sorting-2026-12-15). No requirement promoted.
+
 ## DEV-032 — Replay DBC message timing (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-timing`, PR [#438](https://github.com/JannisRln/CANexus-Studio/pull/438) (retargeted to main after #437). Owned scope: `offline_source.rs` (player timing collector, session request/output, worker publication), `recording_ui.rs` (accessor), `msg_timing.rs` (replay flag, restart), `bus_stats_panel.rs` (replay heading), `main.rs` (replay table selection).
