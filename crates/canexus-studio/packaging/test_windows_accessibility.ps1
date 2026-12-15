@@ -523,7 +523,21 @@ function Send-RootDockingKey {
     )
 
     $Process.Refresh()
-    if ($Process.HasExited -or [CanexusClipboardNative]::GetForegroundWindow() -ne $RootHandle) {
+    if ($Process.HasExited) {
+        throw 'Refusing docking input: CANexus has exited.'
+    }
+    # A floating viewport opened just before can activate itself after the
+    # root was foregrounded (seen on hosted runners). Bring the original root
+    # back for a bounded time; keys are still sent only to that root.
+    if ([CanexusClipboardNative]::GetForegroundWindow() -ne $RootHandle) {
+        [void] [CanexusClipboardNative]::SetForegroundWindow($RootHandle)
+        $foregroundDeadline = [DateTime]::UtcNow.AddSeconds(5)
+        while ([CanexusClipboardNative]::GetForegroundWindow() -ne $RootHandle -and
+            [DateTime]::UtcNow -lt $foregroundDeadline) {
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    if ([CanexusClipboardNative]::GetForegroundWindow() -ne $RootHandle) {
         throw 'Refusing docking input: the original CANexus root window is not foreground.'
     }
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($RootHandle)
