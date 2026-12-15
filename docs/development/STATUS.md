@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-030 — Independent Windows MDF4 reader
+
+- In Progress, Codex on `test/DEV-030-qualification` from `34bd407`. Scope: Windows reader dependencies and qualification workflow for REQ-LOG-001/003/004/005 using the native recorder from #276.
+- Linux debug smoke (8 MiB target, 1 MiB segments, 128 seeks per mode): asammdf 8.8.35 verified 131072 records across 9 segments. Windows x64 CPython 3.12 pip hash dry run passed. Windows and Linux [8 GiB run](https://github.com/JannisRln/CANexus-Studio/actions/runs/49452295900) passed at `e4008f0` in [#441](https://github.com/JannisRln/CANexus-Studio/pull/441). Physical SSD and hardware qualification remain open.
+
 ## DEV-032 — Replay DBC message timing (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-timing`, PR [#438](https://github.com/JannisRln/CANexus-Studio/pull/438) (retargeted to main after #437). Owned scope: `offline_source.rs` (player timing collector, session request/output, worker publication), `recording_ui.rs` (accessor), `msg_timing.rs` (replay flag, restart), `bus_stats_panel.rs` (replay heading), `main.rs` (replay table selection).
@@ -983,3 +988,4 @@ Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic
 - In Progress; owner/session: ChatGPT dependency-validation session; branch `fix/DEV-001-validate-task-dependencies`, base `34bd4078`. Owned scope: `scripts/check_project_state.py`, `tests/test_project_state_graph.py`, dependency-graph documentation in `docs/development/README.md`. No product requirement, Rust, DBC or recording changes; DEV-001's previously verified baseline remains Done.
 - Acceptance: reject unknown task references and dependency cycles in the canonical backlog with actionable diagnostics, keep named external prerequisites and the valid graph/output unchanged, and exercise positive and negative regression fixtures in the existing cross-platform project-state CI. No integration claimed until exact-revision CI passes.
 - Implementation: `graphlib.TopologicalSorter` checks all tracked task dependencies; unknown references include the referring task and ID, and cycle diagnostics follow the dependency-graph arrow direction. Seven focused Python 3.13.5 tests passed locally on Linux using SHA-verified copies of the original and updated source/test files (five new regression tests, two existing tests); `py_compile` passed. Full repository checkout unavailable (DNS), so canonical repository validation and Windows/Linux CI remain pending. No Rust files changed.
+- All four workspace jobs of CI 49452914457 passed on the previous candidate; main subsequently advanced to eb4c53f3. Preserved the new autonomous-development rules and concurrent status entries; fresh combined-revision workspace CI required before integration.
