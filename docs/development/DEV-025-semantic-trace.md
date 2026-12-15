@@ -97,7 +97,7 @@ Branch `claude/dev-025-trace-occurrence-navigation` on main `09484544`, merged v
 
 Tests: `tests::selection_intent_survives_mode_changes_without_substitution`, `tests::show_source_frame_opens_the_exact_occurrence_without_clearing_filters`, `trace_bookmarks::tests::source_frame_jumps_use_their_own_notices`; `tests::fixed_overwrite_preserves_tied_order_and_updates_inspector_without_rendering_trace` now states its Fixed selection intent.
 
-Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to Graphics/Numeric/Pass-Stop/plugin targets, keyboard focus retention evidence, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
+Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to plugin targets, keyboard focus retention evidence, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
 
 ## Increment 7 — row selection kept per mode (2026-12-15)
 
@@ -115,6 +115,17 @@ Branch `claude/dev-025-profile-layouts` on main `7198695b` (REQ-TRACE-072 "indep
 - Persisted per view as `profile_columns` in `TracePreferences` (omitted when empty, so existing files keep their saved form); on load unknown profiles, Classic entries, duplicates, Sequence, columns the profile does not have and over-hiding are dropped (`trace_profile::sanitize_layouts`). Column widths stay shared with the view's layout. Column order of these profiles stays fixed.
 
 Tests: `trace_profile::tests::profile_layouts_are_independent_bounded_and_validated`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (layout persistence/validation), `tests::hidden_profile_columns_leave_classic_and_other_views_unchanged` (drawn columns, Classic and other views untouched, menu render for every profile/mode).
+
+## Increment 9 — typed signal drag from Trace to Graphics and Numeric (2026-12-15)
+
+Branch `claude/dev-025-trace-signal-drag` on main `b80426a4` (REQ-TRACE-072 "typed drag/drop", partial).
+
+- Existing: Trace rows drag frame targets and expanded signal lines drag typed DBC signal targets to Pass/Stop filter groups.
+- New: project Graphics and Numeric widgets accept the signal targets of a Trace signal line (single or Ctrl/Shift multi-selection). They name DBC file, message and signal and are validated against the current DBC library by the same `drop_bindings` path as Explorer selections (no Explorer revision fence needed). The binding uses the DBC signal identity and its channel scope, the identity the Signal Explorer offers; for an all-channel DBC the notice says so. Frame targets, empty, unknown or changed signals are refused with a notice and change no binding of any widget; the hover status shows acceptance before release.
+
+Test: `signals::tests::trace_signal_drop_binds_typed_signals_and_refuses_frames_atomically`.
+
+Not yet: drop targets of plugin panels; drag from pinned signal rows; native drag walkthrough.
 
 ### Next increments
 
