@@ -929,8 +929,10 @@ impl Binding {
                 if !(1..=32).contains(&params.limit) {
                     return Err("invalid_params");
                 }
+                let max_bytes = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
+                let limit = bounded_page_limit(params.limit, false, max_bytes)?;
                 self.receive_can(CanQuery {
-                    limit: params.limit,
+                    limit,
                     decode: false,
                     selected: None,
                     channel: params.channel.as_deref(),
@@ -943,8 +945,10 @@ impl Binding {
                 if !(1..=4).contains(&params.limit) {
                     return Err("invalid_params");
                 }
+                let max_bytes = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
+                let limit = bounded_page_limit(params.limit, true, max_bytes)?;
                 self.receive_can(CanQuery {
-                    limit: params.limit,
+                    limit,
                     decode: true,
                     selected: params.signals.as_deref(),
                     channel: params.channel.as_deref(),
@@ -961,7 +965,7 @@ impl Binding {
                     return Err("invalid_params");
                 }
                 let max_bytes = params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES);
-                let limit = bounded_wait_limit(params.limit, decode, max_bytes)?;
+                let limit = bounded_page_limit(params.limit, decode, max_bytes)?;
                 self.receive_can(CanQuery {
                     limit,
                     decode,
@@ -1297,6 +1301,7 @@ struct SubscriptionStatsParams {
 struct PollParams {
     limit: u32,
     channel: Option<String>,
+    max_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -1305,6 +1310,7 @@ struct SignalPollParams {
     limit: u32,
     channel: Option<String>,
     signals: Option<Vec<SignalSelector>>,
+    max_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -1324,7 +1330,7 @@ fn binary_wait_limit(limit: u32, max_bytes: usize) -> Result<u32, &'static str> 
     Ok(limit.min(((max_bytes - PAGE_ENVELOPE_BYTES) / can_buffer::RECORD_BYTES) as u32))
 }
 
-fn bounded_wait_limit(limit: u32, decode: bool, max_bytes: usize) -> Result<u32, &'static str> {
+fn bounded_page_limit(limit: u32, decode: bool, max_bytes: usize) -> Result<u32, &'static str> {
     let frame_bound = if decode {
         DECODED_FRAME_JSON_BYTES
     } else {
@@ -1435,7 +1441,7 @@ fn serve(
         let mut encoded = serde_json::to_vec(&reply)?;
         let response_limit = if matches!(
             request.method.as_str(),
-            "wait_can" | "wait_signals" | "wait_can_buffer"
+            "poll_can" | "poll_signals" | "wait_can" | "wait_signals" | "wait_can_buffer"
         ) {
             request
                 .params
@@ -1706,23 +1712,23 @@ mod tests {
     }
 
     #[test]
-    fn wait_page_byte_budget_is_bounded_before_dequeue() {
+    fn json_page_byte_budget_is_bounded_before_dequeue() {
         use crate::can::CanFrameFlags;
         use crate::event::RawEventId;
         use crate::time::{
             ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
         };
 
-        assert_eq!(bounded_wait_limit(32, false, 4096), Ok(2));
-        assert_eq!(bounded_wait_limit(4, true, 16384), Ok(1));
-        assert_eq!(bounded_wait_limit(32, false, MAX_RESPONSE_BYTES), Ok(32));
-        assert_eq!(bounded_wait_limit(4, true, MAX_RESPONSE_BYTES), Ok(4));
+        assert_eq!(bounded_page_limit(32, false, 4096), Ok(2));
+        assert_eq!(bounded_page_limit(4, true, 16384), Ok(1));
+        assert_eq!(bounded_page_limit(32, false, MAX_RESPONSE_BYTES), Ok(32));
+        assert_eq!(bounded_page_limit(4, true, MAX_RESPONSE_BYTES), Ok(4));
         assert_eq!(
-            bounded_wait_limit(1, false, 1024),
+            bounded_page_limit(1, false, 1024),
             Err("invalid_byte_budget")
         );
         assert_eq!(
-            bounded_wait_limit(1, true, MAX_RESPONSE_BYTES + 1),
+            bounded_page_limit(1, true, MAX_RESPONSE_BYTES + 1),
             Err("invalid_byte_budget")
         );
         let event = Observed {
