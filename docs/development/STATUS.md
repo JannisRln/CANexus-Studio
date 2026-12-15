@@ -1055,6 +1055,10 @@ Codex continues #414 on fix/DEV-025-xcp-route-feedback at d79cf9e with the curre
 
 Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic CAN. Exact build comparison, explicit readable mapping, separate FREE_DAQ consent, revision revocation and acknowledged layout decoding are required. Independent re-review cleared route, consent and lifetime findings. Linux on d79cf9e plus this change passed locked Studio tests (1007 passed, 8 ignored), Core library tests (222 passed, 22 ignored), 42 Core integration tests across xcp_daq, xcp_session, xcp_identity and xcp_elf_symbols, and targeted Studio/Core Clippy with warnings denied. Platform CI and authorized bench qualification remain separate gates. See xcp-daq-workspace-ui.md for workflow and limits.
 
+## DEV-025/029 — Symbol Explorer and Resolution Manager
+
+In Progress. Codex, feat/DEV-025-029-symbol-explorer from 0948454. Owns the XCP explorer, exact selection, search, shared alias editing and resolution previews for REQ-XCP-UX-004/005/015/016. Parallel scopes on this branch: search matcher, DWARF traversal, project alias save integration. Depends on #456 and the XCP design contract. [Implementation and verification notes](DEV-025-029-symbol-explorer.md). Linux native fixture and owner-isolation tests exercised. Full gates and integration pending.
+
 ## DEV-029 — Modular persistence (2026-12-15)
 
 - Codex integrated [PR #456](https://github.com/JannisRln/CANexus-Studio/pull/456) from `feat/DEV-029-modular-storage` at `d9b250c` into `43f2619` as `82b24f9`. The merge and tested branch have identical trees. [Storage contract and examples](DEV-029-modular-objects.md) cover discovery, explicit shared and personal saves, conflict detection and recovery for REQ-GIT-011–015.

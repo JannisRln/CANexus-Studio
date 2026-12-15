@@ -650,6 +650,29 @@ impl<'a> Catalog<'a> {
         Ok(total)
     }
 
+    /// Returns packed dimensions in selector order, including all subranges of
+    /// this array DIE. A nested array type has its own separate selector step.
+    /// This preserves shape changes even if the total size stays unchanged.
+    pub fn array_extents(&self, id: DieId) -> Result<Vec<u64>, ResolveError> {
+        let array = self.underlying_type(id)?;
+        if array.kind != Kind::Array {
+            return Err(ResolveError::Unsupported);
+        }
+        let c_language = self.c_language(array)?;
+        let mut lengths = Vec::new();
+        const MAX_RANK: usize = 32;
+        for dimension in self.children(array.id).filter(|n| n.kind == Kind::Subrange) {
+            if lengths.len() == MAX_RANK {
+                return Err(ResolveError::ReferenceCycleOrLimit);
+            }
+            lengths.push(dimension_length(dimension, c_language)?);
+        }
+        // Validate strides, ordering, nonzero bounds and checked size with the
+        // exact resolver used for the binding itself. No elements are expanded.
+        self.array_element_layout(array.id, &[0; MAX_RANK][..lengths.len()])?;
+        Ok(lengths)
+    }
+
     /// Resolves a packed fixed-size array element by zero-based ordinals.
     ///
     /// The caller supplies one ordinal per DWARF subrange, not a language-level
@@ -731,7 +754,7 @@ impl<'a> Catalog<'a> {
         })
     }
 
-    fn c_language(&self, node: &Node<'a>) -> Result<bool, ResolveError> {
+    pub(super) fn c_language(&self, node: &Node<'a>) -> Result<bool, ResolveError> {
         let mut node = node;
         for _ in 0..=128 {
             if let Fact::Value(language) = node.language {
@@ -836,7 +859,7 @@ fn size(node: &Node<'_>) -> Result<u64, ResolveError> {
     }
 }
 
-fn dimension_length(node: &Node<'_>, c_language: bool) -> Result<u64, ResolveError> {
+pub(super) fn dimension_length(node: &Node<'_>, c_language: bool) -> Result<u64, ResolveError> {
     let count = match node.count {
         Fact::Value(value) => Some(value.nonnegative().ok_or(ResolveError::InvalidBounds)?),
         Fact::Missing => None,

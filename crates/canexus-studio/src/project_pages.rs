@@ -73,6 +73,8 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.signals", "Signal Explorer"),
     Builtin::new("builtin.canopen.monitor", "CANopen Monitor"),
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
+    Builtin::new("builtin.xcp.symbols", "Symbol Explorer"),
+    Builtin::new("builtin.xcp.resolution", "Symbol Resolution Manager"),
     Builtin::new("builtin.xcp.monitor", "XCP Measurement & Monitor"),
     Builtin::new("builtin.diagnostics", "Diagnostics"),
     Builtin::new("builtin.send", "Transmit"),
@@ -283,7 +285,7 @@ impl Binding {
         snapshot: &Snapshot,
         canopen: (&crate::canopen_live::Snapshot, bool),
         tx: Option<&crate::capture::TxLink>,
-        project: &crate::project_ui::ProjectUi,
+        project: &mut crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
         console: &mut crate::write_console::Host,
     ) {
@@ -449,9 +451,10 @@ fn read_view(
             if !(100..=10_000).contains(&value.timeout_ms) { return Err("Invalid heartbeat timeout".into()); }
             Ok(View::Monitor(value))
         }
-        "builtin.xcp.monitor" => {
+        "builtin.xcp.monitor" | "builtin.xcp.symbols" | "builtin.xcp.resolution" => {
             let value: XcpView = decode(config)?;
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
+            value.open_tool(&instance.kind);
             Ok(View::Xcp(Box::new(value)))
         }
         "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
@@ -1114,6 +1117,8 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.graphics"
         | "builtin.numeric"
         | "builtin.canopen.monitor"
+        | "builtin.xcp.symbols"
+        | "builtin.xcp.resolution"
         | "builtin.xcp.monitor"
         | "builtin.measurement_configuration"
         | "builtin.scripts" => true,

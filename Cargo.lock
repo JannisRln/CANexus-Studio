@@ -652,6 +652,7 @@ version = "0.1.0"
 dependencies = [
  "gimli",
  "miniz_oxide 0.9.1",
+ "regex",
  "rustix 1.1.6",
  "serde",
  "serde_json",

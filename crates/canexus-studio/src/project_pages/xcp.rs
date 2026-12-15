@@ -3,8 +3,11 @@
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
 mod dynamic;
+mod explorer;
 mod link_check;
+mod resolution;
 mod simulation;
+mod symbol_index;
 mod trend;
 
 use std::{
@@ -12,16 +15,16 @@ use std::{
     collections::HashSet,
     rc::Rc,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
     },
     thread,
 };
 
 use canexus_core::xcp::{
-    dwarf::{self, Catalog, Fact, Kind, Node},
+    dwarf::{self, Catalog, Fact, Kind},
     identity::elf_build_id,
-    metadata::{self, SymbolKey},
+    metadata::{self, Step, SymbolKey},
     scalar::Codec,
 };
 use canexus_project::{ElfArtifact, LoadedProject, ResourceKind, ResourceStatus, MAX_ELF_BYTES};
@@ -42,12 +45,18 @@ const MAX_WORKERS: usize = 2;
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Exact logical selector, never an address or artifact-local DIE ID.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
     root: String,
     unit: String,
     scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ecu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected: Option<ScalarFacts>,
 }
 
 impl Selection {
@@ -56,50 +65,63 @@ impl Selection {
             root: self.root.clone(),
             unit: Some(self.unit.clone()),
             scope: Some(self.scope.clone()),
-            steps: Vec::new(),
+            steps: self.steps.clone(),
         }
     }
 
-    fn from_node(catalog: &Catalog<'_>, node: &Node<'_>) -> Option<Self> {
-        let root = std::str::from_utf8(node.name?).ok()?.to_owned();
-        let mut scope = Vec::new();
-        let mut parent = node.parent;
-        for _ in 0..=128 {
-            let ancestor = catalog.get(parent?)?;
-            let name = std::str::from_utf8(ancestor.name?).ok()?.to_owned();
-            if ancestor.kind == Kind::CompilationUnit {
-                if ancestor.parent.is_some() {
-                    return None;
-                }
-                scope.reverse();
-                let selection = Self {
-                    root,
-                    unit: name,
-                    scope,
-                };
-                return (selection.key().is_valid()
-                    && serde_json::to_string(&selection).ok()?.len() <= 2048)
-                    .then_some(selection);
-            }
-            scope.push(name);
-            parent = ancestor.parent;
+    fn from_key(key: SymbolKey, ecu: Option<String>) -> Option<Self> {
+        if !key.is_valid() {
+            return None;
         }
-        None
+        let result = Self {
+            root: key.root,
+            unit: key.unit?,
+            scope: key.scope?,
+            steps: key.steps,
+            ecu,
+            expected: None,
+        };
+        (serde_json::to_string(&result).ok()?.len() <= 2048).then_some(result)
     }
 
     fn label(&self) -> String {
-        if self.scope.is_empty() {
+        let mut path = if self.scope.is_empty() {
             self.root.clone()
         } else {
             format!("{}::{}", self.scope.join("::"), self.root)
+        };
+        for step in &self.steps {
+            match step {
+                Step::Member { name } => {
+                    path.push('.');
+                    path.push_str(name);
+                }
+                Step::Element { ordinals } => {
+                    for index in ordinals {
+                        path.push_str(&format!("[{index}]"))
+                    }
+                }
+            }
         }
+        path
+    }
+
+    fn compatible(&self, facts: &ScalarFacts) -> Result<(), String> {
+        if self.expected.as_ref().is_some_and(|old| old != facts) {
+            return Err("Type or layout changed · review binding".into());
+        }
+        Ok(())
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ScalarFacts {
     bytes: usize,
     representation: String,
+    type_name: String,
+    read_only: bool,
+    layout: Vec<u64>,
 }
 
 fn scalar_facts(catalog: &Catalog<'_>, selection: &Selection) -> Result<ScalarFacts, String> {
@@ -114,115 +136,43 @@ fn scalar_facts(catalog: &Catalog<'_>, selection: &Selection) -> Result<ScalarFa
     };
     let codec = Codec::from_dwarf_base(encoding, resolved.byte_size(), resolved.byte_order())
         .map_err(|error| format!("{error:?}"))?;
-    Ok(ScalarFacts {
+    let mut layout = Vec::new();
+    let mut prefix = selection.key();
+    for depth in (0..selection.steps.len()).rev() {
+        prefix.steps.truncate(depth);
+        let parent = metadata::resolve(catalog, &prefix).map_err(|e| format!("{e:?}"))?;
+        layout.push(parent.byte_size());
+        if parent.ty().kind == Kind::Array {
+            let extents = catalog
+                .array_extents(parent.ty().id)
+                .map_err(|e| format!("{e:?}"))?;
+            layout.push(extents.len() as u64);
+            layout.extend(extents);
+        } else {
+            layout.push(0);
+        }
+        layout.push(
+            resolved
+                .address_candidate()
+                .checked_sub(parent.address_candidate())
+                .ok_or("Invalid member offset")?,
+        );
+    }
+    let facts = ScalarFacts {
+        layout,
+        type_name: String::from_utf8_lossy(ty.name.unwrap_or_default()).into_owned(),
+        read_only: resolved.read_only(),
         bytes: codec.kind().bytes(),
         representation: format!("{:?} / {:?}", codec.kind(), codec.order()),
-    })
+    };
+    selection.compatible(&facts)?;
+    Ok(facts)
 }
 
-#[derive(Clone, Debug)]
-struct Candidate {
-    name: String,
-    selection: Option<Selection>,
-    facts: Result<ScalarFacts, String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Request {
-    artifact: String,
-    filter: String,
-    offset: usize,
-    selected: Vec<Selection>,
-}
-
-#[derive(Debug)]
-struct Page {
-    request: Request,
-    build_id: Option<Vec<u8>>,
-    total: usize,
-    candidates: Vec<Candidate>,
-    checked: Vec<Result<ScalarFacts, String>>,
-}
-
-impl Page {
-    fn facts(&self, selection: &Selection) -> Option<&Result<ScalarFacts, String>> {
-        self.request
-            .selected
-            .iter()
-            .position(|value| value == selection)
-            .map(|index| &self.checked[index])
-            .or_else(|| {
-                self.candidates
-                    .iter()
-                    .find(|row| row.selection.as_ref() == Some(selection))
-                    .map(|row| &row.facts)
-            })
-    }
-}
-
-/// Search only a bounded page, then resolve the exact selected roots.
+use symbol_index::{Index, Page, Request};
+#[cfg(test)]
 fn inspect(project: &LoadedProject, request: Request) -> Result<Page, String> {
-    let index = artifact_index(project, &request.artifact)
-        .ok_or("ELF resource is missing or ambiguous; reload the project")?;
-    let artifact = ElfArtifact::load(project, index, MAX_ELF_BYTES)
-        .map_err(|error| format!("ELF snapshot: {error:?}"))?;
-    let catalog = Catalog::parse(artifact.bytes(), dwarf::Limits::default())
-        .map_err(|error| format!("DWARF catalog: {error:?}"))?;
-    if catalog.nodes().is_empty() {
-        return Err(
-            "No supported DWARF entries. Select a firmware ELF built with debug information."
-                .into(),
-        );
-    }
-    let build_id = elf_build_id(artifact.bytes())
-        .map_err(|error| format!("ELF build identity: {error:?}"))?
-        .map(<[u8]>::to_vec);
-    let mut candidates = Vec::new();
-    let mut total = 0usize;
-    for node in catalog.nodes().iter().filter(|node| {
-        node.kind == Kind::Variable
-            && node.name.is_some_and(|name| {
-                request.filter.is_empty()
-                    || name
-                        .windows(request.filter.len())
-                        .any(|window| window == request.filter.as_bytes())
-            })
-    }) {
-        let position = total;
-        total += 1;
-        if position < request.offset || candidates.len() == PAGE_SIZE {
-            continue;
-        }
-        let selection = Selection::from_node(&catalog, node);
-        let facts = selection.as_ref().map_or_else(
-            || Err("No bounded, exact UTF-8 selector".into()),
-            |selection| scalar_facts(&catalog, selection),
-        );
-        let name = selection.as_ref().map_or_else(
-            || String::from_utf8_lossy(node.name.unwrap_or_default()).into_owned(),
-            Selection::label,
-        );
-        candidates.push(Candidate {
-            name,
-            selection,
-            facts,
-        });
-    }
-    let checked = request
-        .selected
-        .iter()
-        .map(|selection| scalar_facts(&catalog, selection))
-        .collect();
-    artifact.verify_contents().map_err(|error| {
-        format!("ELF changed during inspection: {error:?}. Reload the project.")
-    })?;
-    Ok(Page {
-        request,
-        build_id,
-        total,
-        candidates,
-        checked,
-    })
+    symbol_index::inspect(Some(project), request, None, &Default::default())
 }
 
 fn artifact_index(project: &LoadedProject, expression: &str) -> Option<usize> {
@@ -236,6 +186,12 @@ fn artifact_index(project: &LoadedProject, expression: &str) -> Option<usize> {
 }
 
 struct WorkerPermit;
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 impl WorkerPermit {
     fn acquire() -> Result<Self, String> {
@@ -256,29 +212,48 @@ impl Drop for WorkerPermit {
 
 #[derive(Debug)]
 struct Job {
+    progress: Arc<symbol_index::Progress>,
     artifact: String,
     receiver: mpsc::Receiver<Result<Page, String>>,
 }
 
 impl Job {
-    fn start(project: LoadedProject, request: Request, ctx: egui::Context) -> Result<Self, String> {
+    fn start(
+        project: Option<LoadedProject>,
+        request: Request,
+        ctx: egui::Context,
+        cache: Option<Arc<Index>>,
+    ) -> Result<Self, String> {
         let permit = WorkerPermit::acquire()?;
         let artifact = request.artifact.clone();
+        let progress = Arc::new(symbol_index::Progress::default());
+        let worker = progress.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("xcp-elf-inspect".into())
             .spawn(move || {
                 let _permit = permit;
-                let _ = sender.send(inspect(&project, request));
+                let _ = sender.send(symbol_index::inspect(
+                    project.as_ref(),
+                    request,
+                    cache,
+                    &worker,
+                ));
                 ctx.request_repaint();
             })
             .map_err(|error| format!("Cannot start ELF worker: {error}"))?;
-        Ok(Self { artifact, receiver })
+        Ok(Self {
+            artifact,
+            receiver,
+            progress,
+        })
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Tab {
+    Symbols,
+    Resolution,
     #[default]
     Setup,
     Packets,
@@ -296,6 +271,8 @@ struct Runtime {
     check: link_check::Check,
     trend: trend::Preview,
     search: String,
+    explorer: explorer::Explorer,
+    symbol_generation: u64,
     page: Option<Page>,
     elf_generation: u64,
     job: Option<Job>,
@@ -379,6 +356,14 @@ impl PacketScan {
 }
 
 impl XcpView {
+    pub(super) fn open_tool(&self, kind: &str) {
+        self.runtime.borrow_mut().tab = match kind {
+            "builtin.xcp.symbols" => Tab::Symbols,
+            "builtin.xcp.resolution" => Tab::Resolution,
+            _ => Tab::Setup,
+        };
+    }
+
     pub(super) fn valid(&self) -> bool {
         self.request_id.len() <= 8
             && self.response_id.len() <= 8
@@ -401,7 +386,13 @@ impl XcpView {
                 .selected
                 .iter()
                 .all(|selection| selection.key().is_valid())
-            && self.selected.iter().collect::<HashSet<_>>().len() == self.selected.len()
+            && self
+                .selected
+                .iter()
+                .map(|s| (&s.root, &s.unit, &s.scope, &s.steps, &s.ecu))
+                .collect::<HashSet<_>>()
+                .len()
+                == self.selected.len()
             && serde_json::to_string(self).is_ok_and(|value| value.len() <= MAX_CONFIG_BYTES)
     }
 
@@ -536,7 +527,7 @@ impl XcpView {
         &mut self,
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
-        project: &ProjectUi,
+        project: &mut ProjectUi,
         tx: Option<&crate::capture::TxLink>,
     ) {
         design_system::native_scope(ui, |ui| self.show_contents(ui, snapshot, project, tx));
@@ -546,7 +537,7 @@ impl XcpView {
         &mut self,
         ui: &mut egui::Ui,
         snapshot: &Snapshot,
-        project: &ProjectUi,
+        project: &mut ProjectUi,
         tx: Option<&crate::capture::TxLink>,
     ) {
         let runtime = Rc::clone(&self.runtime);
@@ -555,6 +546,8 @@ impl XcpView {
         components::toolbar_group(ui, |ui| {
             for (tab, label) in [
                 (Tab::Setup, "DAQ setup"),
+                (Tab::Symbols, "Symbol Explorer"),
+                (Tab::Resolution, "Resolution Manager"),
                 (Tab::Link, "ECU session"),
                 (Tab::Packets, "Packet monitor"),
                 (Tab::Trend, "Signal preview"),
@@ -590,12 +583,12 @@ impl XcpView {
         if state.tab != Tab::Link {
             state.check.clear_confirmation();
         }
-        if state.tab != Tab::Simulation {
+        if !matches!(state.tab, Tab::Simulation | Tab::Symbols | Tab::Resolution) {
             self.route_controls(ui, snapshot);
             ui.separator();
         }
         match state.tab {
-            Tab::Setup => {
+            Tab::Setup | Tab::Symbols | Tab::Resolution => {
                 egui::ScrollArea::vertical()
                     .show(ui, |ui| {
                         if dynamic_active {
@@ -641,13 +634,23 @@ impl XcpView {
 
     fn poll(&self, state: &mut Runtime, project: &ProjectUi) {
         let current = self.current_artifact(project).is_some()
-            && state.elf_generation == project.elf_generation();
+            && state.elf_generation == project.elf_generation()
+            && state.symbol_generation == project.symbol_generation();
+        if state.elf_generation != project.elf_generation()
+            || state.symbol_generation != project.symbol_generation()
+        {
+            state.explorer.reset_results();
+            state.elf_generation = project.elf_generation();
+            state.symbol_generation = project.symbol_generation();
+            state.job = None;
+        }
         if state
             .page
             .as_ref()
             .is_some_and(|page| !current || Some(&page.request.artifact) != self.artifact.as_ref())
         {
             state.page = None;
+            state.explorer.reset_results();
             state.message =
                 Some("ELF selection or resource changed. Inspect again after reload.".into());
         }
@@ -667,11 +670,15 @@ impl XcpView {
         }
         match result {
             Ok(page) => {
+                state.explorer.accept(&page);
                 state.page = Some(page);
                 state.message = None;
             }
             Err(error) => {
-                state.page = None;
+                if state.page.as_ref().is_some_and(|p| !p.index.current()) {
+                    state.page = None;
+                    state.explorer.reset_results();
+                }
                 state.message = Some(error);
             }
         }
@@ -686,21 +693,41 @@ impl XcpView {
             return;
         }
         let generation = project.elf_generation();
+        let generation_symbols = project.symbol_generation();
+        let objects = project.symbol_catalog();
         let Some((project, artifact)) = project.open_project().zip(self.artifact.clone()) else {
             return;
         };
         let request = Request {
             artifact,
             filter: state.search.clone(),
+            view: state.explorer.view.clone(),
             offset,
             selected: self.selected.clone(),
         };
-        match Job::start(project.clone(), request, ctx.clone()) {
+        let cache = state
+            .page
+            .as_ref()
+            .filter(|p| {
+                p.request.artifact == request.artifact
+                    && state.elf_generation == generation
+                    && state.symbol_generation == generation_symbols
+            })
+            .map(|p| p.index.clone());
+        let project = cache.is_none().then(|| {
+            let mut snapshot = project.clone();
+            if let Some(objects) = objects {
+                snapshot.objects.clone_from(objects)
+            }
+            snapshot
+        });
+        match Job::start(project, request, ctx.clone(), cache) {
             Ok(job) => {
                 if state.elf_generation != generation {
                     state.page = None;
                 }
                 state.elf_generation = generation;
+                state.symbol_generation = generation_symbols;
                 state.job = Some(job);
                 state.message = None;
             }
@@ -708,8 +735,12 @@ impl XcpView {
         }
     }
 
-    fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &ProjectUi) {
-        ui.strong("1  Device and firmware");
+    fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &mut ProjectUi) {
+        ui.strong(match state.tab {
+            Tab::Symbols => "Symbol Explorer",
+            Tab::Resolution => "Symbol Resolution Manager",
+            _ => "1  Device and firmware",
+        });
         let Some(opened) = project.open_project() else {
             components::empty_state(
                 ui,
@@ -717,31 +748,37 @@ impl XcpView {
             );
             return;
         };
-        let old_channel = self.logical_channel.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Project logical channel");
-            egui::ComboBox::from_id_salt("xcp-logical-channel")
-                .selected_text(self.logical_channel.as_deref().unwrap_or("Not assigned"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.logical_channel, None, "Not assigned");
-                    for name in opened.definition.channels.keys() {
-                        ui.selectable_value(&mut self.logical_channel, Some(name.clone()), name);
-                    }
-                });
-            if self
-                .logical_channel
-                .as_ref()
-                .is_some_and(|name| !opened.definition.channels.contains_key(name))
-            {
-                ui.label("Saved logical channel is missing");
+        if state.tab == Tab::Setup {
+            let old_channel = self.logical_channel.clone();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Project logical channel");
+                egui::ComboBox::from_id_salt("xcp-logical-channel")
+                    .selected_text(self.logical_channel.as_deref().unwrap_or("Not assigned"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.logical_channel, None, "Not assigned");
+                        for name in opened.definition.channels.keys() {
+                            ui.selectable_value(
+                                &mut self.logical_channel,
+                                Some(name.clone()),
+                                name,
+                            );
+                        }
+                    });
+                if self
+                    .logical_channel
+                    .as_ref()
+                    .is_some_and(|name| !opened.definition.channels.contains_key(name))
+                {
+                    ui.label("Saved logical channel is missing");
+                }
+            });
+            if old_channel != self.logical_channel && !self.valid() {
+                self.logical_channel = old_channel;
+                state.message =
+                    Some("Logical channel exceeds the portable configuration limit.".into());
             }
-        });
-        if old_channel != self.logical_channel && !self.valid() {
-            self.logical_channel = old_channel;
-            state.message =
-                Some("Logical channel exceeds the portable configuration limit.".into());
+            ui.small("Logical channel is a portable draft reference. The observed route above is not a verified mapping.");
         }
-        ui.small("Logical channel is a portable draft reference. The observed route above is not a verified mapping.");
         let has_elf = opened
             .resources
             .iter()
@@ -770,6 +807,8 @@ impl XcpView {
                 state.message = Some("Project widget configuration limit reached.".into());
             } else {
                 state.page = None;
+                state.job = None;
+                state.explorer = Default::default();
                 state.message = None;
             }
         }
@@ -778,179 +817,13 @@ impl XcpView {
             components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
         }
         ui.small("ELF/DWARF first. No A2L file required for offline symbol inspection. ECU identity is not verified.");
-        let mut search = false;
-        ui.horizontal_wrapped(|ui| {
-            let input = components::text_field(
-                ui,
-                "Find variable",
-                egui::TextEdit::singleline(&mut state.search)
-                    .char_limit(MAX_SEARCH_BYTES)
-                    .desired_width(200.0)
-                    .hint_text("Case-sensitive substring"),
-                false,
-            );
-            search = components::button(
-                ui,
-                ButtonKind::Primary,
-                "Inspect ELF",
-                current && state.job.is_none(),
-            )
-            .clicked()
-                || (current
-                    && state.job.is_none()
-                    && input.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-            if ui
-                .add_enabled(
-                    current
-                        && state.job.is_none()
-                        && (!state.search.is_empty()
-                            || state
-                                .page
-                                .as_ref()
-                                .is_some_and(|page| !page.request.filter.is_empty())),
-                    egui::Button::new("Show all"),
-                )
-                .clicked()
-            {
-                state.search.clear();
-                search = true;
-            }
-            if state.job.is_some() {
-                ui.spinner();
-                ui.label("Inspecting ELF on resource worker");
-            }
-        });
-        if search {
-            self.start(state, project, ui.ctx(), 0);
+        self.browser(ui, state, project, current);
+        let Some(opened) = project.open_project() else {
+            return;
+        };
+        if state.tab != Tab::Setup {
+            return;
         }
-        if let Some(message) = &state.message {
-            ui.label(message);
-        }
-        let mut navigate = None;
-        let mut add = None;
-        if let Some(page) = &state.page {
-            let id = page
-                .build_id
-                .as_deref()
-                .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex);
-            ui.small(format!("Offline build ID: {id}"));
-            let applied = page.request.filter == state.search;
-            if !applied {
-                ui.label("Previous results. Press Enter in the search field or select Inspect ELF to update.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        applied && state.job.is_none() && page.request.offset > 0,
-                        egui::Button::new("Previous"),
-                    )
-                    .clicked()
-                {
-                    navigate = Some(page.request.offset.saturating_sub(PAGE_SIZE));
-                }
-                ui.label(format!(
-                    "{}–{} of {}",
-                    if page.candidates.is_empty() {
-                        0
-                    } else {
-                        page.request.offset + 1
-                    },
-                    if page.candidates.is_empty() {
-                        0
-                    } else {
-                        page.request.offset + page.candidates.len()
-                    },
-                    page.total
-                ));
-                if ui
-                    .add_enabled(
-                        applied
-                            && state.job.is_none()
-                            && page.request.offset + PAGE_SIZE < page.total,
-                        egui::Button::new("Next"),
-                    )
-                    .clicked()
-                {
-                    navigate = Some(page.request.offset + PAGE_SIZE);
-                }
-            });
-            if page.candidates.is_empty() {
-                if applied && !state.search.is_empty() {
-                    ui.label("No matches. Check capitalization or select Show all.");
-                } else {
-                    ui.label("No matching named DWARF variables.");
-                }
-            } else {
-                egui::ScrollArea::both()
-                    .id_salt("xcp-symbol-results")
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        components::table(ui, "xcp-catalog-grid", true, |ui| {
-                            for heading in
-                                ["Variable / scope", "Compilation unit", "Representation", ""]
-                            {
-                                components::table_header(ui, heading);
-                            }
-                            ui.end_row();
-                            for (index, row) in page.candidates.iter().enumerate() {
-                                ui.push_id(index, |ui| {
-                                    ui.label(&row.name);
-                                    ui.label(
-                                        row.selection.as_ref().map_or("Unresolved", |selection| {
-                                            selection.unit.as_str()
-                                        }),
-                                    );
-                                    match &row.facts {
-                                        Ok(facts) => ui.label(format!(
-                                            "{} B · {}",
-                                            facts.bytes, facts.representation
-                                        )),
-                                        Err(error) => ui.label(error),
-                                    };
-                                    let already = row
-                                        .selection
-                                        .as_ref()
-                                        .is_some_and(|selection| self.selected.contains(selection));
-                                    if ui
-                                        .add_enabled(
-                                            !already
-                                                && row.facts.is_ok()
-                                                && self.selected.len() < MAX_SELECTIONS,
-                                            egui::Button::new(if already {
-                                                "Added"
-                                            } else {
-                                                "Add"
-                                            }),
-                                        )
-                                        .on_hover_text(
-                                            "Add this logical scalar to the local DAQ draft",
-                                        )
-                                        .clicked()
-                                    {
-                                        add = row.selection.clone();
-                                    }
-                                });
-                                ui.end_row();
-                            }
-                        });
-                    });
-            }
-        }
-        if let Some(offset) = navigate {
-            self.start(state, project, ui.ctx(), offset);
-        }
-        if let Some(selection) = add {
-            self.selected.push(selection);
-            if self.valid() {
-                state.focus = Some(self.selected.len() - 1);
-            } else {
-                self.selected.pop();
-                state.message =
-                    Some("DAQ selection exceeds the portable configuration limit.".into());
-            }
-        }
-
         ui.separator();
         ui.strong("2  Measurement draft");
         ui.small("Event and list IDs are explicit ECU facts; no event period or address mapping is inferred from ELF.");
@@ -1392,6 +1265,77 @@ mod tests {
     use super::*;
 
     use crate::xcp_fixture as fixture;
+    #[test]
+    fn manager_repairs_only_confirmed_alias_and_rejects_ambiguous_targets() {
+        use std::{
+            fs,
+            time::{Duration, Instant},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let manifest = base.join("canexus.toml");
+        fs::write(&manifest, "schema_version=1\n[project]\nname='Motor'").unwrap();
+        fs::write(base.join("motor.elf"), fixture::dwarf_fixture(0x2000)).unwrap();
+        for (root, content) in [
+            ("ecus", "elf='motor.elf'"),
+            (
+                "symbols",
+                "ecu='motor'\n[aliases]\nrpm='missing' # retained",
+            ),
+            ("measurements", "ecu='motor'\n[signals]\n'alias:rpm'=50"),
+        ] {
+            let path = base.join("canexus").join(root);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("motor.toml"),
+                format!("schema_version=1\nid='motor'\n{content}\n"),
+            )
+            .unwrap();
+        }
+        let mut ui = ProjectUi::with_store_path(None);
+        ui.request_open(&manifest.display().to_string());
+        let wait = |ui: &mut ProjectUi| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ui.is_loading() {
+                ui.poll();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait(&mut ui);
+        let request = Request {
+            artifact: "motor.elf".into(),
+            filter: "speed".into(),
+            view: Default::default(),
+            offset: 0,
+            selected: vec![],
+        };
+        let page = inspect(ui.open_project().unwrap(), request.clone()).unwrap();
+        let index = &page.index;
+        let binding = &index.owners.bindings[0];
+        assert_eq!(binding.uses.len(), 1);
+        assert!(binding.status(index).is_err());
+        let row = |name: &str| &index.rows[index.paths[name][0]];
+        assert!(binding.proposed(&ui, index, row("duplicate")).is_err());
+        let proposed = binding.proposed(&ui, index, row("motor.speed")).unwrap();
+        assert!(!ui.configuration_dirty());
+        let owner = base.join("canexus/symbols/motor.toml");
+        let consumer = base.join("canexus/measurements/motor.toml");
+        let original = fs::read(&consumer).unwrap();
+        ui.stage_symbol_edit(binding.owner.clone(), proposed)
+            .unwrap();
+        assert!(fs::read_to_string(&owner).unwrap().contains("missing"));
+        ui.request_project_save(None).unwrap();
+        wait(&mut ui);
+        assert_eq!(fs::read(consumer).unwrap(), original);
+        assert!(fs::read_to_string(owner).unwrap().contains("# retained"));
+        let loaded = canexus_project::load(&manifest).unwrap();
+        let updated = inspect(&loaded, request).unwrap();
+        assert_eq!(updated.index.owners.bindings[0].path, "motor.speed");
+        updated.index.owners.bindings[0]
+            .status(&updated.index)
+            .unwrap();
+    }
 
     #[test]
     fn native_widget_renders_empty_loaded_and_packet_views_in_both_themes() {
@@ -1413,14 +1357,14 @@ mod tests {
         let mut project = ProjectUi::with_store_path(None);
         let mut view = XcpView::default();
         let snapshot = Snapshot::default();
-        let render = |view: &mut XcpView, project: &ProjectUi, ctx: &egui::Context| {
+        let render = |view: &mut XcpView, project: &mut ProjectUi, ctx: &egui::Context| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(egui::vec2(640.0, 420.0));
                 view.show(ui, &snapshot, project, None);
             });
             output.textures_delta.clear();
         };
-        render(&mut view, &project, &ctx);
+        render(&mut view, &mut project, &ctx);
         project.request_open(&manifest.display().to_string());
         let deadline = Instant::now() + Duration::from_secs(10);
         while project.is_loading() {
@@ -1434,6 +1378,7 @@ mod tests {
             root: "speed".into(),
             unit: "motor.c".into(),
             scope: Vec::new(),
+            ..Default::default()
         });
         // Use the real resource worker and poll, exactly as the widget does.
         view.start(&mut view.runtime.borrow_mut(), &project, &ctx, 0);
@@ -1452,17 +1397,17 @@ mod tests {
             ] {
                 design_system::configure_density(&ctx, density);
                 view.runtime.borrow_mut().tab = Tab::Setup;
-                render(&mut view, &project, &ctx);
+                render(&mut view, &mut project, &ctx);
                 view.request_id = "600".into();
                 view.response_id = "601".into();
                 view.runtime.borrow_mut().tab = Tab::Link;
-                render(&mut view, &project, &ctx);
+                render(&mut view, &mut project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Trend;
-                render(&mut view, &project, &ctx);
+                render(&mut view, &mut project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Simulation;
-                render(&mut view, &project, &ctx);
+                render(&mut view, &mut project, &ctx);
                 view.runtime.borrow_mut().tab = Tab::Packets;
-                render(&mut view, &project, &ctx);
+                render(&mut view, &mut project, &ctx);
             }
         }
         assert_eq!(view.selected.len(), 1);
@@ -1483,10 +1428,12 @@ mod tests {
             root: "speed".into(),
             unit: "motor.c".into(),
             scope: Vec::new(),
+            ..Default::default()
         };
         let request = Request {
             artifact: "firmware.elf".into(),
             filter: String::new(),
+            view: Default::default(),
             offset: 0,
             selected: vec![selection.clone()],
         };
@@ -1510,7 +1457,12 @@ mod tests {
             ..request.clone()
         };
         let page = inspect(&project, search).unwrap();
-        assert_eq!(page.total, 1);
+        assert_eq!(page.total, 3);
+        assert!(page.candidates.iter().any(|c| c.name == "motor.speed"));
+        assert!(page
+            .candidates
+            .iter()
+            .any(|c| c.name == "control::motor.speed"));
         assert_eq!(page.candidates[0].selection.as_ref(), Some(&selection));
         // A replaced artifact is refused under the original project snapshot.
         let mut bytes = fixture::dwarf_fixture(0x3000);
@@ -1626,6 +1578,7 @@ mod tests {
             root: "speed".into(),
             unit: "motor.c".into(),
             scope: vec!["motor".into()],
+            ..Default::default()
         };
         let mut view = XcpView {
             artifact: Some("build/firmware.elf".into()),

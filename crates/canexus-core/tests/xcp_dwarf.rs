@@ -240,6 +240,11 @@ fn dwarf_versions_classes_and_byte_orders_preserve_types_and_layout() {
                 let Fact::Value(array) = array.type_ref else {
                     panic!("expected array");
                 };
+                assert_eq!(cat.array_extents(array), Ok(vec![2, 3]));
+                assert_eq!(
+                    cat.array_extents(pointer.id),
+                    Err(ResolveError::Unsupported)
+                );
                 let element = cat.array_element_layout(array, &[1, 2]).unwrap();
                 assert_eq!((element.byte_offset, element.byte_size), (20, 4));
                 assert_eq!(
@@ -3130,4 +3135,107 @@ mod calibration_tests {
             assert_eq!(scheduler.drain_cancelled(), vec![request.request]);
         }
     }
+}
+
+#[test]
+fn offline_hierarchy_keeps_logical_steps_and_never_follows_pointers() {
+    use canexus_core::xcp::{hierarchy::walk, metadata::resolve};
+    let (info, ab) = fixture_sections(4, false);
+    let bytes = elf(&info, &ab, false, false, 2);
+    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+    let mut rows = Vec::new();
+    assert!(walk(&cat, |row| {
+        rows.push(row);
+        true
+    }));
+    for (path, address) in [("motor.speed", 0x2004), ("table[1][2]", 0x2034)] {
+        let row = rows.iter().find(|row| row.path == path).unwrap();
+        assert_eq!(row.depth, 1);
+        assert_eq!(row.address, Some(address));
+        assert_eq!(
+            resolve(&cat, row.key.as_ref().unwrap())
+                .unwrap()
+                .address_candidate(),
+            address
+        );
+    }
+    assert!(rows.iter().all(|row| !row.path.starts_with("active.")));
+    assert!(rows
+        .iter()
+        .filter(|row| matches!(
+            row.path.as_str(),
+            "duplicate" | "motor.flags" | "register_only"
+        ))
+        .all(|row| row.address.is_none()));
+    let mut count = 0;
+    assert!(!walk(&cat, |_| {
+        count += 1;
+        count < 3
+    }));
+    assert_eq!(count, 3);
+}
+
+#[test]
+fn hierarchy_walks_namespaced_record_arrays_and_stops_recursive_layouts() {
+    use canexus_core::xcp::hierarchy::walk;
+    let (mut info, mut ab) = fixture_sections(4, false);
+    ab.pop();
+    abbrev(&mut ab, 13, 0x39, true, &[(3, 8)]);
+    ab.push(0);
+    info.pop();
+    let record = info.windows(6).position(|w| w == b"Motor\0").unwrap() - 1;
+    let array = info.len();
+    info.push(6);
+    push(&mut info, record as u64, 4, false);
+    info.extend_from_slice(&[32, 7, 2, 0, 13]);
+    string(&mut info, b"Engine");
+    info.push(10);
+    string(&mut info, b"motors");
+    push(&mut info, array as u64, 4, false);
+    info.extend_from_slice(&[5, 3]);
+    push(&mut info, 0x3000, 4, false);
+    info.extend_from_slice(&[0, 0]);
+    let length = info.len() - 4;
+    put(&mut info, 0, length as u64, 4, false);
+    let bytes = elf(&info, &ab, false, false, 2);
+    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+    let mut address = None;
+    assert!(walk(&cat, |e| {
+        if e.path == "Engine::motors[1].speed" {
+            address = e.address;
+        }
+        true
+    }));
+    assert_eq!(address, Some(0x3014));
+    let speed = info.windows(6).position(|w| w == b"speed\0").unwrap();
+    put(&mut info, speed + 6, record as u64, 4, false);
+    let bytes = elf(&info, &ab, false, false, 2);
+    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+    let mut count = 0;
+    assert!(!walk(&cat, |_| {
+        count += 1;
+        true
+    }));
+    assert!(count < 40);
+}
+
+#[test]
+fn array_shape_identifies_equal_size_reshapes_and_rejects_bad_sizes() {
+    let (mut info, ab) = fixture_sections(4, false);
+    let at = info
+        .windows(6)
+        .position(|w| w == [24, 7, 2, 7, 3, 0])
+        .unwrap();
+    let shape = |info: &[u8]| {
+        let bytes = elf(info, &ab, false, false, 2);
+        let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+        let Fact::Value(id) = cat.variables(b"table").next().unwrap().type_ref else {
+            panic!("expected array")
+        };
+        cat.array_extents(id)
+    };
+    info.swap(at + 2, at + 4);
+    assert_eq!(shape(&info), Ok(vec![3, 2]));
+    info[at + 2] = 4;
+    assert_eq!(shape(&info), Err(ResolveError::InvalidBounds));
 }

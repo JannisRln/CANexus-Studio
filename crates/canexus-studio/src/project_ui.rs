@@ -18,6 +18,8 @@ use std::{
 };
 
 use canexus_project::{
+    discovery::Kind as ObjectKind,
+    objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
     LoadedProject, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
     ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput,
@@ -238,6 +240,7 @@ type WorkspaceSaveResult = (
     WorkspaceEdit,
     ProjectSaveDraft,
     Result<ProjectSaveReport, WorkspaceSaveError>,
+    Option<(ObjectEdit, Result<(), WorkspaceSaveError>)>,
 );
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type WorkspaceMerge = (Option<WorkspaceDefinition>, Option<WorkspaceDefinition>);
@@ -359,6 +362,8 @@ pub struct ProjectUi {
     dbc_message: Option<String>,
     /// DBC inputs to republish once a saved DBC edit has been published.
     saved_dbcs: Option<Vec<ProjectDbcInput>>,
+    symbol_draft: Option<(ObjectEdit, SymbolCatalog)>,
+    symbol_generation: u64,
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
@@ -425,6 +430,8 @@ impl ProjectUi {
             dbc_picker: crate::file_picker::FilePicker::default(),
             dbc_message: None,
             saved_dbcs: None,
+            symbol_draft: None,
+            symbol_generation: 0,
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
@@ -511,6 +518,66 @@ impl ProjectUi {
     #[must_use]
     pub fn open_project(&self) -> Option<&LoadedProject> {
         self.open.as_ref()
+    }
+
+    /// Current logical symbol bindings, including unsaved edits.
+    pub(crate) fn symbol_catalog(&self) -> Option<&SymbolCatalog> {
+        self.symbol_draft
+            .as_ref()
+            .map(|(_, view)| view)
+            .or_else(|| self.open.as_ref().map(|p| &p.objects))
+    }
+
+    pub(crate) fn symbol_generation(&self) -> u64 {
+        self.symbol_generation
+    }
+
+    /// Apply an explicit resolution choice in memory only. Normal Save
+    /// Project publishes the owner file after checking the original bytes.
+    pub(crate) fn stage_symbol_edit(
+        &mut self,
+        id: ObjectId,
+        table: toml::Table,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("Finish the pending project operation before editing symbols".into());
+        }
+        if !matches!(
+            id.0,
+            ObjectKind::Symbols
+                | ObjectKind::Measurements
+                | ObjectKind::Calibration
+                | ObjectKind::Metadata
+        ) {
+            return Err("Expected a symbol binding owner".into());
+        }
+        let project = self.open.as_ref().ok_or("No project is open")?;
+        let mut edit = self.symbol_draft.as_ref().map_or_else(
+            || ObjectEdit::from_open_project(project),
+            |(edit, _)| edit.clone(),
+        );
+        let original = edit
+            .baseline()
+            .files()
+            .get(&id)
+            .map(|file| {
+                file.text
+                    .trim_start_matches('\u{feff}')
+                    .parse::<toml::Table>()
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        if original.as_ref() == Some(&table) {
+            edit.discard(&id);
+        } else {
+            edit.stage(id, Some(table)).map_err(|e| e.to_string())?;
+        }
+        let view = edit
+            .staged_catalog(&project.definition)
+            .map_err(|e| e.to_string())?;
+        self.symbol_draft = (!edit.drafts().is_empty()).then_some((edit, view));
+        self.symbol_generation = self.symbol_generation.wrapping_add(1);
+        Ok(())
     }
 
     /// Synchronizes the project-wide controller even when no widget is visible.
@@ -643,6 +710,7 @@ impl ProjectUi {
     /// Whether a portable configuration draft other than the workspace is dirty.
     pub(crate) fn configuration_dirty(&self) -> bool {
         self.save_recovery_required
+            || self.symbol_draft.is_some()
             || self.channel_draft_dirty()
             || self.dbc_draft_dirty()
             || self.script_draft.is_some()
@@ -673,6 +741,9 @@ impl ProjectUi {
         self.stage_script_references();
         if self.workspace_busy() {
             return;
+        }
+        if self.symbol_draft.take().is_some() {
+            self.symbol_generation = self.symbol_generation.wrapping_add(1);
         }
         if let Some(project) = &self.open {
             self.channel_draft.clone_from(&project.definition.channels);
@@ -771,6 +842,7 @@ impl ProjectUi {
         if let Some(reason) = self.save_unavailable() {
             return Err(reason);
         }
+        let symbols = self.symbol_draft.as_ref().map(|(edit, _)| edit.clone());
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
         let draft = ProjectSaveDraft {
             workspace: self.retry_workspace.clone().unwrap_or(model),
@@ -784,8 +856,22 @@ impl ProjectUi {
         thread::Builder::new()
             .name("project-save".into())
             .spawn(move || {
-                let result = editor.save_project(&draft);
-                let _ = sender.send((editor, draft, result));
+                // Detect symbol conflicts before publishing even the manifest.
+                // The second check at publication handles intervening edits.
+                let result = symbols
+                    .as_ref()
+                    .map(ObjectEdit::preview)
+                    .transpose()
+                    .and_then(|_| editor.save_project(&draft));
+                let published = if result.as_ref().is_ok_and(ProjectSaveReport::is_complete) {
+                    symbols.map(|mut edit| {
+                        let status = edit.save();
+                        (edit, status)
+                    })
+                } else {
+                    None
+                };
+                let _ = sender.send((editor, draft, result, published));
             })
             .map_err(|error| error.to_string())?;
         self.workspace_save = Some(receiver);
@@ -996,7 +1082,7 @@ impl ProjectUi {
         };
         self.workspace_save = None;
         self.workspace_message = Some(match result {
-            Some((editor, submitted, Ok(report))) => {
+            Some((editor, submitted, Ok(report), symbols)) => {
                 if let Some(channels) = submitted.channels {
                     if let Some(project) = &mut self.open {
                         project.definition.channels = channels;
@@ -1014,6 +1100,27 @@ impl ProjectUi {
                 }
                 self.publish_facts();
                 self.save_files = report.files;
+                let symbol_error = symbols.and_then(|(edit, result)| {
+                    self.save_files.extend_from_slice(edit.outcomes());
+                    if let Some(project) = &mut self.open {
+                        project.objects.clone_from(edit.baseline());
+                    }
+                    self.symbol_generation = self.symbol_generation.wrapping_add(1);
+                    match result {
+                        Ok(()) => {
+                            self.symbol_draft = None;
+                            None
+                        }
+                        Err(error) => {
+                            // Keep the unpublished drafts and the advanced
+                            // baseline so retries never replay successful files.
+                            if let Some((pending, _)) = &mut self.symbol_draft {
+                                *pending = edit;
+                            }
+                            Some(error)
+                        }
+                    }
+                });
                 let published = self
                     .save_files
                     .iter()
@@ -1038,7 +1145,12 @@ impl ProjectUi {
                             self.workspace_merge = Some((submitted.workspace, saved));
                             self.workspace_merge_pending = true;
                         }
-                        if outcome == WorkspaceSaveOutcome::Unchanged
+                        if let Some(error) = symbol_error {
+                            self.save_status = StatusKind::Warning;
+                            self.save_recovery_required = true;
+                            format!("Project save incomplete ({published} file(s) published). Symbol drafts retained: {error}")
+                        } else if published == 0
+                            && outcome == WorkspaceSaveOutcome::Unchanged
                             && report.manifest == WorkspaceSaveOutcome::Unchanged
                         {
                             "Project unchanged".into()
@@ -1059,7 +1171,7 @@ impl ProjectUi {
                 self.workspace_edit = Some(editor);
                 message
             }
-            Some((editor, _, Err(error))) => {
+            Some((editor, _, Err(error), _)) => {
                 if matches!(&error, WorkspaceSaveError::Conflict) {
                     self.save_recovery_required = true;
                     self.save_reload_required = true;
@@ -1180,6 +1292,8 @@ impl ProjectUi {
         if self.close_pending {
             self.close_pending = false;
             self.scripts.get_mut().set_project(None);
+            self.symbol_draft = None;
+            self.symbol_generation = self.symbol_generation.wrapping_add(1);
             self.open = None;
             self.workspace_edit = None;
             self.script_draft = None;
@@ -1259,6 +1373,8 @@ impl ProjectUi {
                     self.scan_error = None;
                     self.channels.start_load(&project);
                     self.scripts.get_mut().set_project(Some(&project));
+                    self.symbol_draft = None;
+                    self.symbol_generation = self.symbol_generation.wrapping_add(1);
                     self.open = Some(project);
                     self.publish_facts();
                     return Some(dbcs);
@@ -3358,6 +3474,71 @@ mod tests {
         }
         // Rendering alone never edits the draft.
         assert!(!project.configuration_dirty());
+    }
+
+    #[test]
+    fn symbol_resolution_stages_discards_and_saves_only_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let manifest = fs::read(&file).unwrap();
+        let ecus = dir.path().join("canexus/ecus");
+        let aliases = dir.path().join("canexus/symbols");
+        fs::create_dir_all(&ecus).unwrap();
+        fs::create_dir_all(&aliases).unwrap();
+        fs::write(ecus.join("engine.toml"), "schema_version=1\nid='engine'").unwrap();
+        let owner = aliases.join("speed.toml");
+        let original =
+            "schema_version=1\nid='speed'\necu='engine'\n[aliases]\nrpm = 'before' # keep\n";
+        fs::write(&owner, original).unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        open(&mut ui, &mut SignalWorkspace::new(), &file);
+        let id = ObjectId(ObjectKind::Symbols, "speed".into());
+        let draft = || {
+            original
+                .replace("before", "after")
+                .parse::<toml::Table>()
+                .unwrap()
+        };
+        let generation = ui.symbol_generation();
+        ui.stage_symbol_edit(id.clone(), draft()).unwrap();
+        assert_ne!(generation, ui.symbol_generation());
+        assert!(ui.configuration_dirty());
+        assert!(ui.symbol_catalog().unwrap().files()[&id]
+            .text
+            .contains("after"));
+        assert_eq!(fs::read_to_string(&owner).unwrap(), original);
+        ui.discard_configuration_drafts();
+        assert!(!ui.configuration_dirty());
+        assert_eq!(ui.symbol_catalog().unwrap().files()[&id].text, original);
+        let save = |ui: &mut ProjectUi| {
+            ui.request_project_save(None).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ui.is_loading() {
+                ui.poll();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // A disk edit before staging must not become the user's baseline.
+        let external = original.replace("before", "other");
+        fs::write(&owner, &external).unwrap();
+        ui.stage_symbol_edit(id.clone(), draft()).unwrap();
+        save(&mut ui);
+        assert!(ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&owner).unwrap(), external);
+        assert!(ui.symbol_catalog().unwrap().files()[&id]
+            .text
+            .contains("after"));
+        fs::write(&owner, original).unwrap();
+        save(&mut ui);
+        assert_eq!(ui.workspace_message(), Some("Project saved"));
+        assert_eq!(ui.save_files.len(), 1);
+        assert_eq!(ui.save_files[0].relative_path, "canexus/symbols/speed.toml");
+        assert!(!ui.configuration_dirty());
+        let saved = fs::read_to_string(&owner).unwrap();
+        assert!(saved.contains("after") && saved.contains("# keep"));
+        assert_eq!(ui.open_project().unwrap().objects.files()[&id].text, saved);
+        assert_eq!(fs::read(file).unwrap(), manifest);
     }
 
     #[test]

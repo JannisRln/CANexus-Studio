@@ -237,6 +237,7 @@ fn merge(base: &str, draft: &Table, disk: &str) -> Result<String, Error> {
 }
 
 /// A session owns only staged edits. Successful writes leave the retry set.
+#[derive(Clone)]
 pub struct ObjectEdit {
     project: PathBuf,
     storage: PathBuf,
@@ -259,6 +260,30 @@ impl ObjectEdit {
             personal: false,
             outcomes: vec![],
         })
+    }
+
+    /// Start an edit session from the exact snapshot displayed to the user.
+    /// No filesystem access occurs until preview or explicit save.
+    pub fn from_open_project(loaded: &crate::LoadedProject) -> Self {
+        let project = loaded.instance.project_file().to_owned();
+        Self {
+            storage: project.clone(),
+            project,
+            discovery: loaded.definition.discovery.clone(),
+            baseline: loaded.objects.clone(),
+            drafts: BTreeMap::new(),
+            personal: false,
+            outcomes: vec![],
+        }
+    }
+
+    /// Show the shared draft against the opening snapshot without refreshing
+    /// from disk. Save still checks for external changes on its worker.
+    pub fn staged_catalog(&self, definition: &ProjectDefinition) -> Result<Catalog, Error> {
+        if self.personal || definition.discovery != self.discovery {
+            return Err(Error::Conflict);
+        }
+        self.merge_drafts(&self.baseline, definition, None)
     }
 
     /// The caller supplies an existing, private per-user configuration directory.
@@ -374,6 +399,16 @@ impl ObjectEdit {
             None
         };
         let disk = Catalog::scan(&self.storage, &self.discovery)?;
+        let next = self.merge_drafts(&disk, &definition, shared.as_ref())?;
+        Ok((disk, next))
+    }
+
+    fn merge_drafts(
+        &self,
+        disk: &Catalog,
+        definition: &ProjectDefinition,
+        shared: Option<&Catalog>,
+    ) -> Result<Catalog, Error> {
         let mut next = disk.clone();
         for (id, draft) in &self.drafts {
             let old = self.baseline.0.get(id);
@@ -403,8 +438,8 @@ impl ObjectEdit {
                 _ => return Err(Error::Conflict),
             }
         }
-        next.validate(&self.project, shared.as_ref(), &definition)?;
-        Ok((disk, next))
+        next.validate(&self.project, shared, definition)?;
+        Ok(next)
     }
 
     /// Preflight the complete graph, then publish in dependency order.

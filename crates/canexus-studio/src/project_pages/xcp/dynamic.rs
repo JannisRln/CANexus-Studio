@@ -94,6 +94,16 @@ impl Key {
         {
             return Err("ELF build changed. Inspect it again.".into());
         }
+        // A saved type contract must also hold when preparing a live plan,
+        // even when the offline explorer has never been opened this session.
+        {
+            let catalog = dwarf::Catalog::parse(elf.bytes(), dwarf::Limits::default())
+                .map_err(|e| format!("{e:?}"))?;
+            for selection in &self.selected {
+                super::scalar_facts(&catalog, selection)?;
+                super::resolution::check_ecu(project, &self.artifact, selection)?;
+            }
+        }
         let maps = [MemoryMap {
             mapping: self.mapping,
             readable: true,
@@ -365,6 +375,7 @@ mod tests {
                 root: "speed".into(),
                 unit: "motor.c".into(),
                 scope: Vec::new(),
+                ..Default::default()
             }],
             mapping: ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap(),
             ieee: false,

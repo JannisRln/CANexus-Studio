@@ -89,3 +89,7 @@ DEV-025 package F — XCP offline DAQ draft and passive packet monitor: branch `
 ## XCP design review completion — 2026-12-15
 
 Existing DEV-025/029/022/017/012/013/042/009 scope refined by [storage contract](../requirements/xcp-project-storage-contract.md), [lifecycle/search/missing-symbol contract](../requirements/xcp-session-lifecycle.md), [23-ID acceptance/ownership matrix](../requirements/xcp-acceptance.md) and [design screens](../design/xcp-screens/README.md). DEV-029 #456 is integrated at 82b24f9; use its baseline, coordinate provider schema extension and scripts/tests with DEV-042. No competing implementation or task promotion.
+
+## DEV-025/029 · Symbol Explorer and resolution
+
+[Native implementation and verification notes](DEV-025-029-symbol-explorer.md) cover A04 and the current-widget and shared-owner paths of A16. Remaining related work includes cross-page widget consumers and typed drag/drop (A05), advanced firmware comparison (A15) and reference-system UI latency qualification. No parent task promotion.
