@@ -1,6 +1,6 @@
 use std::ops::RangeInclusive;
 
-use canexus_core::can::CanFormat;
+use canexus_core::{can::CanFormat, plugin_host::trace_view};
 use serde::{Deserialize, Serialize};
 
 use canexus_core::event::EventDirection;
@@ -8,6 +8,8 @@ use canexus_core::event::EventDirection;
 use crate::dbc_library::DbcSlot;
 use crate::trace_filter_groups::{Compiled, FilterGroups};
 use crate::trace_format::{flags_bits, NumberBase, TimeMode, ViewContext};
+use crate::trace_pins::{self, SignalPin};
+use crate::trace_profile::{self, SummaryChoice, SummaryPolicy, TraceProfile};
 use crate::trace_projection::{TraceMode, TraceRow};
 use crate::trace_signal_filter::{self, SignalFilter, SIGNAL_FILTER_MAX};
 
@@ -34,6 +36,15 @@ pub(crate) enum Column {
     Length,
     /// FD, BRS, ESI and RTR flags.
     Flags,
+    /// Decoded signal preview of the Semantic profile (REQ-TRACE-062/063);
+    /// presentation only, neither sortable nor filterable.
+    Interpretation,
+    /// Fixed Semantic: time since the row's newest frame, against the newest
+    /// drawn frame of the same clock.
+    Age,
+    /// Fixed Semantic: message timing state from a configured timeout
+    /// (DEV-032); never inferred from measured cycles alone.
+    Status,
 }
 
 impl Column {
@@ -41,7 +52,7 @@ impl Column {
     /// rows, the same-ID Delta describes individual chronological frames.
     pub(crate) fn applies_in(self, mode: TraceMode) -> bool {
         match self {
-            Self::Count | Self::Cycle => mode == TraceMode::Fixed,
+            Self::Count | Self::Cycle | Self::Age | Self::Status => mode == TraceMode::Fixed,
             Self::Delta => mode == TraceMode::Chronological,
             _ => true,
         }
@@ -49,7 +60,21 @@ impl Column {
 
     /// Whether a view filter exists for the column.
     pub(crate) fn filterable(self) -> bool {
-        !matches!(self, Self::Delta | Self::Length | Self::Flags)
+        !matches!(
+            self,
+            Self::Delta
+                | Self::Length
+                | Self::Flags
+                | Self::Interpretation
+                | Self::Age
+                | Self::Status
+        )
+    }
+
+    /// Whether the column can order rows. The interpretation is derived per
+    /// drawn row and has no total order over the history.
+    pub(crate) fn sortable(self) -> bool {
+        !matches!(self, Self::Interpretation | Self::Age | Self::Status)
     }
 }
 
@@ -60,6 +85,10 @@ pub(crate) struct ViewDisplay {
     pub(crate) base: NumberBase,
     /// Absolute time in UTC instead of the host's local zone.
     pub(crate) utc: bool,
+    /// Presentation profile; shared by both modes of the view (REQ-TRACE-061).
+    pub(crate) profile: TraceProfile,
+    /// Collapsed-row summary of the Interpretation column (REQ-TRACE-063).
+    pub(crate) summary: SummaryPolicy,
 }
 
 #[derive(Default)]
@@ -67,6 +96,13 @@ pub(crate) struct TraceControls {
     chronological: ModeControls,
     fixed: ModeControls,
     pub(crate) display: ViewDisplay,
+    /// Plugin Trace View selected instead of a built-in profile
+    /// (REQ-TRACE-067). Kept verbatim while its provider is unavailable.
+    pub(crate) provider: Option<trace_view::Binding>,
+    /// Pinned signal rows of Fixed semantic views (REQ-TRACE-065).
+    pub(crate) pins: Vec<SignalPin>,
+    /// Per-message summary signals of this view (REQ-TRACE-063).
+    pub(crate) choices: Vec<SummaryChoice>,
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
@@ -84,6 +120,25 @@ pub(crate) struct TracePreferences {
     pub(crate) time_filter_version: u8,
     #[serde(skip_serializing_if = "FilterGroups::is_starter")]
     pub(crate) groups: FilterGroups,
+    /// Presentation profile. Files saved before profiles existed had an
+    /// explicit column layout and open as Classic (REQ-TRACE-061).
+    #[serde(default = "legacy_profile")]
+    pub(crate) profile: TraceProfile,
+    /// Collapsed-row signal preview.
+    pub(crate) summary: SummaryPolicy,
+    /// Selected plugin Trace View; absent for the built-in profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) provider: Option<trace_view::Binding>,
+    /// Pinned signal bindings, in user order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pins: Vec<SignalPin>,
+    /// Per-message summary signal choices.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) summary_signals: Vec<SummaryChoice>,
+}
+
+const fn legacy_profile() -> TraceProfile {
+    TraceProfile::Classic
 }
 
 impl Default for TracePreferences {
@@ -97,6 +152,11 @@ impl Default for TracePreferences {
             // Missing version in older files still means the old time grammar.
             time_filter_version: 0,
             groups: FilterGroups::starter(),
+            profile: TraceProfile::default(),
+            summary: SummaryPolicy::default(),
+            provider: None,
+            pins: Vec::new(),
+            summary_signals: Vec::new(),
         }
     }
 }
@@ -188,6 +248,11 @@ impl TraceControls {
             time_utc: self.display.utc,
             time_filter_version: TIME_FILTER_VERSION,
             groups: self.chronological.groups.clone(),
+            profile: self.display.profile,
+            summary: self.display.summary,
+            provider: self.provider.clone(),
+            pins: self.pins.clone(),
+            summary_signals: self.choices.clone(),
         }
     }
 
@@ -209,7 +274,15 @@ impl TraceControls {
             time_mode: preferences.time_mode,
             base: preferences.number_base,
             utc: preferences.time_utc,
+            profile: preferences.profile,
+            summary: preferences.summary,
         };
+        // An invalid binding cannot be resolved or saved again; drop it.
+        self.provider = preferences
+            .provider
+            .filter(|binding| binding.validate().is_ok());
+        self.pins = trace_pins::sanitize(preferences.pins);
+        self.choices = trace_profile::sanitize_choices(preferences.summary_signals);
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -462,7 +535,12 @@ impl ModeControls {
                     }
                 }
             }
-            Column::Delta | Column::Length | Column::Flags => {}
+            Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => {}
         }
         self.follow = false;
     }
@@ -480,7 +558,12 @@ impl ModeControls {
             Column::Dir => self.dir = None,
             Column::Name => self.name.clear(),
             Column::Dlc => self.dlc.clear(),
-            Column::Delta | Column::Length | Column::Flags => {}
+            Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => {}
         }
     }
 
@@ -497,7 +580,12 @@ impl ModeControls {
             Column::Dir => return self.dir.is_some(),
             Column::Name => &self.name,
             Column::Dlc => &self.dlc,
-            Column::Delta | Column::Length | Column::Flags => return false,
+            Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => return false,
         };
         !text.trim().is_empty()
     }
@@ -552,7 +640,13 @@ impl ModeControls {
             Column::Cycle => &mut self.cycle_ms,
             Column::Name => &mut self.name,
             Column::Dlc => &mut self.dlc,
-            Column::Dir | Column::Delta | Column::Length | Column::Flags => return None,
+            Column::Dir
+            | Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => return None,
         })
     }
 
@@ -586,7 +680,14 @@ impl ModeControls {
             Column::Dlc => parse_number_filter(&self.dlc, |value| value.parse::<u64>().ok())
                 .is_none()
                 .then_some(DLC_FILTER_ERROR),
-            Column::Dir | Column::Name | Column::Delta | Column::Length | Column::Flags => None,
+            Column::Dir
+            | Column::Name
+            | Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => None,
         }
     }
 
@@ -732,6 +833,8 @@ pub(crate) fn numeric_sort_key(column: Column, row: &TraceRow<'_>) -> Option<u64
         Column::Length => Some(u64::from(event.value.data_len())),
         Column::Flags => Some(flags_bits(event.value.flags())),
         Column::Data | Column::Name => None,
+        // Never offered for sorting; a stale value keeps source order.
+        Column::Interpretation | Column::Age | Column::Status => Some(event.id.sequence),
     }
 }
 
@@ -1529,5 +1632,57 @@ mod tests {
         let mut over = saved.chronological.clone();
         over.signal.push('é');
         assert!(over.validate().is_err());
+    }
+
+    #[test]
+    fn profile_and_summary_persist_and_older_files_open_as_classic() {
+        let mut controls = TraceControls::default();
+        assert_eq!(controls.display.profile, TraceProfile::Classic);
+        controls.display.profile = TraceProfile::Semantic;
+        controls.display.summary = SummaryPolicy::All;
+        let json = serde_json::to_string(&controls.preferences()).unwrap();
+        assert!(json.contains(r#""profile":"semantic""#), "{json}");
+        let loaded: TracePreferences = serde_json::from_str(&json).unwrap();
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(loaded);
+        assert_eq!(restored.display.profile, TraceProfile::Semantic);
+        assert_eq!(restored.display.summary, SummaryPolicy::All);
+        // A file from before profiles had an explicit layout: Classic, with
+        // the default summary.
+        let old: TracePreferences =
+            serde_json::from_str(r#"{"chronological":{"id":"123"}}"#).unwrap();
+        assert_eq!(old.profile, TraceProfile::Classic);
+        assert_eq!(old.summary, SummaryPolicy::Selected);
+        assert!(serde_json::from_str::<TracePreferences>(r#"{"profile":"fancy"}"#).is_err());
+        // The profile column is presentation only.
+        assert!(!Column::Interpretation.filterable());
+        assert!(!Column::Interpretation.sortable());
+        assert!(Column::Name.sortable());
+        // A plugin view binding is optional, saved verbatim and dropped only
+        // when it is itself invalid (REQ-TRACE-067/068).
+        assert!(old.provider.is_none());
+        assert!(!json.contains("provider"), "{json}");
+        let bound: TracePreferences = serde_json::from_str(
+            r#"{"provider":{"plugin_id":"example.views","view_id":"latest","settings_version":2,"settings":[1,2]}}"#,
+        )
+        .unwrap();
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(bound.clone());
+        assert_eq!(restored.provider, bound.provider);
+        assert_eq!(restored.preferences().provider, bound.provider);
+        let invalid: TracePreferences = serde_json::from_str(
+            r#"{"provider":{"plugin_id":"Bad Id","view_id":"latest","settings_version":2}}"#,
+        )
+        .unwrap();
+        restored.restore_preferences(invalid);
+        assert!(restored.provider.is_none());
+        // Per-message summary choices persist per view and are validated.
+        let chosen: TracePreferences = serde_json::from_str(
+            r#"{"summary_signals":[{"channel":0,"id":256,"extended":false,"message":"Engine","signals":["Mode"]},{"channel":0,"id":257,"extended":false,"message":"Empty","signals":[]}]}"#,
+        )
+        .unwrap();
+        restored.restore_preferences(chosen);
+        assert_eq!(restored.choices.len(), 1);
+        assert_eq!(restored.preferences().summary_signals, restored.choices);
     }
 }

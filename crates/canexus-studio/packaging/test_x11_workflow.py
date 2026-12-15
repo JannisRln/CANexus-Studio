@@ -388,28 +388,42 @@ def tab_to_accessible(anchor_name, target_name, role="button", max_tabs=24, pane
 
     poll(anchor_settled, f"Tab anchor {anchor_name!r} did not retain focus", timeout=3)
     find(target_name, role)
-    last_focus = []
+    last_focus = [("button", anchor_name)]
     focus_history = []
     for step in range(1, max_tabs + 1):
+        previous_focus = list(last_focus)
         subprocess.run(["xdotool", "key", "--clearmodifiers", "Tab"], check=True, timeout=5)
+
+        # A live view can publish the accessibility tree later than 0.4 s
+        # after a Tab. Wait (bounded) until the reported focus has moved from
+        # the previous step, so one slow snapshot cannot make the next Tab
+        # skip the target. A widget without an accessible focus report still
+        # advances after the short grace period.
+        moved_deadline = time.monotonic() + 2.0
 
         def reached_target(nodes):
             nonlocal last_focus
             last_focus = focused_accessibles(nodes)
-            if (role, target_name) not in last_focus:
-                return None
-            if panel is not None and not focused_in_panel(nodes, role, target_name, panel):
-                return None
-            return True
+            if (role, target_name) in last_focus and (
+                panel is None or focused_in_panel(nodes, role, target_name, panel)
+            ):
+                return True
+            if last_focus and last_focus != previous_focus:
+                return False
+            if time.monotonic() >= moved_deadline:
+                return False
+            return None
 
         try:
-            poll(reached_target, f"Tab did not focus {target_name!r}", timeout=0.4)
-            print(f"Reached {target_name!r} with {step} Tab key(s)", flush=True)
-            return
+            reached = poll(reached_target, f"Tab did not focus {target_name!r}", timeout=2.5)
         except AssertionError:
             if current_app is not None and current_app.poll() is not None:
                 raise
-            focus_history.append((step, last_focus))
+            reached = False
+        if reached:
+            print(f"Reached {target_name!r} with {step} Tab key(s)", flush=True)
+            return
+        focus_history.append((step, last_focus))
     raise AssertionError(
         f"Tab did not reach {target_name!r} after {max_tabs} keys; "
         f"focus history was {focus_history!r}"

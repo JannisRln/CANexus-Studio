@@ -133,6 +133,7 @@ fn build(fixture: &Fixture, variant: &str) -> (Store, ArtifactImage, PathBuf) {
         value["kind"] = json!("panel");
         value["actions"] = json!([
             {"id": "panel.describe", "title": "Panel description", "max_request_bytes": 0, "max_reply_bytes": 4096},
+            {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
             {"id": "add", "title": "Add", "max_request_bytes": 1, "max_reply_bytes": 1},
             {"id": "read", "title": "Read", "max_request_bytes": 0, "max_reply_bytes": 16}
         ]);
@@ -863,7 +864,33 @@ fn asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state()
     assert_eq!(session.submit(Operation::Shutdown), Err(SessionError::Busy));
     let ready = poll(&mut session);
     assert_eq!(ready.result, Ok(None));
-    assert_eq!(ready.snapshot.unwrap().panels[0].id, "counter");
+    let ready = ready.snapshot.unwrap();
+    assert_eq!(ready.panels[0].id, "counter");
+    // The independently built provider also describes a host-rendered Trace View.
+    let traces = ready.trace_views.unwrap().unwrap();
+    assert_eq!(traces.plugin_id(), "example.echo");
+    assert_eq!(traces.views()[0].id, "counter-trace");
+    assert_eq!(traces.views()[0].columns.len(), 5);
+    session
+        .submit(Operation::TraceAction {
+            view: "counter-trace".into(),
+            action: "counter".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        poll(&mut session).result,
+        Ok(Some(Reply::Readout("0".into())))
+    );
+    session
+        .submit(Operation::TraceAction {
+            view: "counter-trace".into(),
+            action: "undeclared".into(),
+        })
+        .unwrap();
+    assert!(matches!(
+        poll(&mut session).result,
+        Err(SessionError::TraceView(_))
+    ));
     session
         .submit(Operation::Create {
             view: "one".into(),
