@@ -171,8 +171,7 @@ impl WorkspaceEdit {
     /// Opens and validates a bounded existing manifest at an absolute path.
     pub fn open(path: &Path) -> Result<Self, LoadError> {
         let original = read_project_text(path)?;
-        parse_definition(&original)?;
-        let pages = PageStore::read(path)?;
+        let pages = PageStore::from_manifest(path, &original)?;
         Ok(Self {
             path: path.to_path_buf(),
             original,
@@ -185,8 +184,7 @@ impl WorkspaceEdit {
     /// Resource resolution and manifest parsing both occur on the caller's worker.
     pub fn open_project(path: &Path) -> Result<(LoadedProject, Self), LoadError> {
         let original = read_project_text(path)?;
-        let pages = PageStore::read(path)?;
-        let project = load_str_with_pages(path, &original, pages.model()?)?;
+        let (project, pages) = crate::open_with_store(path, &original)?;
         let editor = Self {
             path: path.to_path_buf(),
             original,
