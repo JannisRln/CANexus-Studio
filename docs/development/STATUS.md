@@ -1,5 +1,19 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace profiles, inline summary, plugin Trace Views and pinned signals (2026-12-15)
+
+- In Progress; owner/session: live message timing session (owner-assigned 2026-12-15); branch `claude/dev-025-semantic-trace-profiles`, stacked on design PR #450 (`073558c7`). Owned scope: new `trace_profile.rs`; `trace_controls.rs` (`Column::Interpretation`, profile/summary in `ViewDisplay` and `TracePreferences`), `trace_format.rs` (`ViewContext` profile/summary), `workspace_layout.rs` (Interpretation width), `main.rs` (profile columns, toolbar selectors, header guards, Interpretation cell, palette commands, plugin views), `extra_trace.rs` (accessor); increment 2 adds `canexus-core/src/plugin_host/trace_view.rs` and its test, `canexus-plugin-native` `panel_session.rs` and the panel fixture, `plugin_ui.rs` (catalog/action accessors); increment 3 adds `trace_pins.rs`.
+- REQ-TRACE-061/062/063/068 increment: per-view Semantic/Classic/Raw profiles, Interpretation column with None/Selected/All summary, Fixed Age and configured-timeout Status columns, persisted per view; Classic stays the interim default. Details and gaps in the [semantic Trace register](DEV-025-semantic-trace.md). No requirement promoted.
+- REQ-TRACE-067 increment (experimental, not a frozen SDK): bounded `trace_view` descriptor contract with typed host fields and checked context actions, native panel-session query and action, desktop profile selector entries, **Trace: Next plugin view** command, per-instance binding with explicit built-in fallback while the provider is missing or incompatible.
+- REQ-TRACE-065 increment: pinned signal rows in Fixed semantic views with exact bindings, explicit unavailable states, view-only reorder/unpin, per-view persistence and **Trace: Clear pinned signals**.
+- REQ-TRACE-063 increment: per-message **Show in summary** selection for the Selected policy (chosen order, unavailable choices named, renamed messages reported), persisted per view. **Filter by signal value** sets the view signal filter from a decoded value.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2469 passed, 0 failed, 57 ignored; 7 new or extended), project-state check. No native GUI walkthrough.
+- Increment 2 at `d35511c4`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2479 passed, 0 failed, 57 ignored; 10 new or extended), project-state check. Increment 1 head `94a8075e`: 2471 passed, 0 failed, 57 ignored. No native GUI walkthrough.
+- Increment 3 at `170133ee`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2482 passed, 0 failed, 57 ignored; 3 new), project-state check. No native GUI walkthrough.
+- Increment 4 at `31291fc4`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2483 passed, 0 failed, 57 ignored; 1 new, 1 extended), project-state check. No native GUI walkthrough.
+- Filter by signal value at `cde74a11`: fmt, Clippy, workspace tests 2484 passed, 0 failed, 57 ignored.
+- Native X11 workflow helper `tab_to_accessible` now waits (bounded, 2 s) for each Tab's focus change to be published before the next Tab. The fixed 0.4 s window let a late live-view accessibility snapshot skip `Sequence ↑` (seen on #449 `ffa31ad5` and #454 `d36802b4`); the target must still be reached by keyboard. Not runnable locally (no xdotool/AT-SPI); exact-head desktop CI is the evidence.
+
 ## DEV-025 — Semantic Trace design contract (2026-12-15)
 
 - In Progress; owner/session: Trace design discussion; branch `feat/DEV-025-semantic-trace-design`; inspected base `eb4c53f3672f2277dc00cf623568bda4fb199fba`. Scope: requirements, ADR/design references, design-only HTML and coordination documentation. No production Rust files; #444 (alternative DBC interpretations), #446/#449 (message timing) and #435 (diagnostics) remain independent.
@@ -10,6 +24,7 @@
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-timing-sort`, base main `7d256e0b`. Owned scope: `msg_timing.rs` (`TimingColumn`, `TimingSort`, `order_rows`), `bus_stats_panel.rs` (clickable headers, ordered view and copy). Independent of PR #444; touches `bus_stats_panel.rs` in different hunks than PR #446.
 - Every Message timing column sorts ascending, descending or back to the default attention order; empty values stay last; Copy table follows the view order. Details in [DEV-032 message timing](DEV-032-message-timing.md#column-sorting-2026-12-15). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+- Merged as `7284d701` (PR [#449](https://github.com/JannisRln/CANexus-Studio/pull/449)) at `3fa31121` (contains main `28193f26`) after all 6 PR checks passed; `desktop (ubuntu-24.04)` passed on one rerun after an unrelated native file-chooser failure in the project-start phase. Post-merge main CI passed (8 checks).
 
 ## DEV-032 — Replay message timing fenced at skipped records (2026-12-15)
 

@@ -124,7 +124,7 @@ pub struct Catalog {
     panels: Vec<Panel>,
 }
 
-fn live_manifest<'project>(
+pub(super) fn live_manifest<'project>(
     host: &Host<'project>,
     service: &dyn ServiceAccess,
     project: ProjectHandle,
