@@ -651,6 +651,9 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
                         return
                     on_signal(signal, frame)
             if on_frame is not None:
+                # A decoded callback may have requested a cooperative stop.
+                if decoded and stop is not None and stop():
+                    return
                 on_frame(frame)
 
 
