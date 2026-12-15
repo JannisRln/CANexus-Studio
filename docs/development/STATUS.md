@@ -1,10 +1,12 @@
 # Implementation status
 
-## DEV-025 — Semantic Trace profiles and inline summary (2026-12-15)
+## DEV-025 — Semantic Trace profiles, inline summary and plugin Trace Views (2026-12-15)
 
-- In Progress; owner/session: live message timing session (owner-assigned 2026-12-15); branch `claude/dev-025-semantic-trace-profiles`, stacked on design PR #450 (`073558c7`). Owned scope: new `trace_profile.rs`; `trace_controls.rs` (`Column::Interpretation`, profile/summary in `ViewDisplay` and `TracePreferences`), `trace_format.rs` (`ViewContext` profile/summary), `workspace_layout.rs` (Interpretation width), `main.rs` (profile columns, toolbar selectors, header guards, Interpretation cell, palette commands), `extra_trace.rs` (accessor).
+- In Progress; owner/session: live message timing session (owner-assigned 2026-12-15); branch `claude/dev-025-semantic-trace-profiles`, stacked on design PR #450 (`073558c7`). Owned scope: new `trace_profile.rs`; `trace_controls.rs` (`Column::Interpretation`, profile/summary in `ViewDisplay` and `TracePreferences`), `trace_format.rs` (`ViewContext` profile/summary), `workspace_layout.rs` (Interpretation width), `main.rs` (profile columns, toolbar selectors, header guards, Interpretation cell, palette commands, plugin views), `extra_trace.rs` (accessor); increment 2 adds `canexus-core/src/plugin_host/trace_view.rs` and its test, `canexus-plugin-native` `panel_session.rs` and the panel fixture, `plugin_ui.rs` (catalog/action accessors).
 - REQ-TRACE-061/062/063/068 increment: per-view Semantic/Classic/Raw profiles, Interpretation column with None/Selected/All summary, Fixed Age and configured-timeout Status columns, persisted per view; Classic stays the interim default. Details and gaps in the [semantic Trace register](DEV-025-semantic-trace.md). No requirement promoted.
+- REQ-TRACE-067 increment (experimental, not a frozen SDK): bounded `trace_view` descriptor contract with typed host fields and checked context actions, native panel-session query and action, desktop profile selector entries, **Trace: Next plugin view** command, per-instance binding with explicit built-in fallback while the provider is missing or incompatible.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2469 passed, 0 failed, 57 ignored; 7 new or extended), project-state check. No native GUI walkthrough.
+- Increment 2 at `d35511c4`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2479 passed, 0 failed, 57 ignored; 10 new or extended), project-state check. Increment 1 head `94a8075e`: 2471 passed, 0 failed, 57 ignored. No native GUI walkthrough.
 
 ## DEV-025 — Semantic Trace design contract (2026-12-15)
 
