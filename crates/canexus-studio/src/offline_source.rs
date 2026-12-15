@@ -1130,7 +1130,12 @@ impl<S: FrameSource> OfflinePlayer<S> {
             }
             // A configuration offered since the last batch applies first.
             self.timing.refresh();
-            for frame in &self.scratch {
+            // No period may span a record the reader skipped.
+            let mut gaps = self.engine.last_poll_gaps().iter().copied().peekable();
+            for (index, frame) in self.scratch.iter().enumerate() {
+                if gaps.next_if_eq(&index).is_some() {
+                    self.timing.note_gap();
+                }
                 self.timing.observe(std::slice::from_ref(&frame.observed));
             }
             self.timing_dirty = true;
@@ -1667,6 +1672,91 @@ mod tests {
         let after = player.take_timing().unwrap();
         assert_eq!(after.rows[0].observations, 1, "only frame 512 after 300 ms");
         assert!(after.rows[0].periods.is_none());
+    }
+
+    #[test]
+    fn replay_timing_never_spans_a_skipped_record() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcSlot},
+            msg_timing::{TimeoutChoice, TimingRequest},
+        };
+        use canexus_core::recording::reader::ReadErrorKind;
+
+        /// Frames 0x100 on channel 0 every 256 ms; the record at 512 ms is
+        /// unreadable and skipped by the engine.
+        struct Gappy {
+            next: usize,
+        }
+        const TICKS: [u64; 5] = [0, 256, 512, 768, 1024];
+        impl FrameSource for Gappy {
+            fn next_frame(&mut self) -> Result<Option<RecordedFrame>, ReadError> {
+                let Some(&tick) = TICKS.get(self.next) else {
+                    return Ok(None);
+                };
+                self.next += 1;
+                if tick == 512 {
+                    return Err(ReadError {
+                        offset: tick,
+                        kind: ReadErrorKind::InvalidPacket("corrupt"),
+                    });
+                }
+                Ok(Some(RecordedFrame {
+                    observed: frame(tick),
+                    timeline_ns: tick * STEP_NS,
+                    offset: tick,
+                }))
+            }
+            fn seek_to_time(&mut self, timeline_ns: u64) -> Result<(), ReadError> {
+                self.next = TICKS.partition_point(|tick| tick * STEP_NS < timeline_ns);
+                Ok(())
+            }
+            fn bounds(&self) -> Option<(u64, u64)> {
+                Some((0, 1024 * STEP_NS))
+            }
+        }
+
+        let dbc = "VERSION \"\"\nNS_ :\nBS_:\nBU_: ECU\n\
+                   BO_ 256 Ticker: 3 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX\n\
+                   BA_DEF_ BO_ \"GenMsgCycleTime\" INT 0 65535;\n\
+                   BA_DEF_DEF_ \"GenMsgCycleTime\" 0;\n\
+                   BA_ \"GenMsgCycleTime\" BO_ 256 250;\n";
+        let slot = DbcSlot {
+            entry: Arc::new(
+                import_text(
+                    canexus_core::dbc::DbcSourceId::new(1),
+                    "ticker".into(),
+                    None,
+                    dbc,
+                    false,
+                )
+                .unwrap(),
+            ),
+            scope: ChannelScope::Channel(0),
+            enabled: true,
+        };
+        let mut player = OfflinePlayer::new(Gappy { next: 0 }, 4, POLL_BATCH).unwrap();
+        let request = TimingRequest::default();
+        player.set_timing(request.clone());
+        request.offer(std::slice::from_ref(&slot), TimeoutChoice::Cycles150);
+        player.set_speed(Duration::ZERO, Speed::Unbounded);
+        player.play(Duration::ZERO);
+        for _ in 0..100 {
+            player.poll(Duration::ZERO);
+            if player.status(Duration::ZERO).state == ReplayState::Finished {
+                break;
+            }
+        }
+        let status = player.status(Duration::ZERO);
+        assert_eq!(status.state, ReplayState::Finished);
+        assert_eq!(status.skipped_invalid, 1);
+        let timing = player.take_timing().unwrap();
+        assert_eq!(timing.loss_fences, 1, "one fence for the skipped record");
+        let row = &timing.rows[0];
+        assert_eq!(row.observations, 4);
+        assert_eq!(row.discontinuities, 1);
+        let periods = row.periods.unwrap();
+        assert_eq!(periods.count, 2, "0->256 and 768->1024, not 256->768");
+        assert!((periods.mean_ns - 256e6).abs() < 1.0);
     }
 
     #[test]

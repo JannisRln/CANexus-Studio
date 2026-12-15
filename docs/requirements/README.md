@@ -100,3 +100,7 @@ See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted produc
 
 - [Analysis release baseline](25-analysis-release-baseline.md) defines workflow, architecture and measurable release acceptance profiles grounded in CANExplorer and Vector CANoe. It uses the existing requirement IDs and complements the accepted product decisions.
 - [ADR-012 — Migration to egui and Craft UI](26-adr-012-egui-craft-ui.md) records the accepted direction and proposed implementation and verification gates.
+
+## Owner-approved XCP workspace and modular configuration (2026-12-15)
+
+- [XCP workspace and modular project requirements](xcp-workspace.md): REQ-XCP-UX-001–018 and REQ-GIT-011–015. Extends ADR-007/008/010/013/014 without changing release scope or TX authorization.
