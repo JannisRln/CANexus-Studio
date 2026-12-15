@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Validate repository-backed chat implementation state."""
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 import re
 import sys
@@ -33,6 +34,31 @@ def parse_tasks(backlog):
                 ],
             }
     return tasks
+
+
+def validate_dependencies(tasks):
+    """Report unknown task prerequisites and dependency cycles."""
+    errors = []
+    dependencies = {}
+    for task_id, task in tasks.items():
+        references = dict.fromkeys(
+            dependency
+            for clause in task["dependency_clauses"]
+            for dependency in TASK_ID.findall(clause)
+        )
+        dependencies[task_id] = []
+        for dependency in references:
+            if dependency not in tasks:
+                errors.append(f"Unknown dependency for {task_id}: {dependency}")
+            else:
+                dependencies[task_id].append(dependency)
+
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as exc:
+        # graphlib reports prerequisite-to-dependent edges; match the graph's direction.
+        errors.append("Dependency cycle: " + " -> ".join(reversed(exc.args[1])))
+    return errors
 
 
 def mermaid_label(value):
@@ -110,6 +136,8 @@ def main():
     for task in re.findall(r"DEV-\d{3}", status):
         if task not in ids:
             errors.append(f"Unknown status task: {task}")
+    if not errors:
+        errors.extend(validate_dependencies(parse_tasks(backlog)))
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
