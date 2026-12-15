@@ -1492,7 +1492,9 @@ impl ProjectUi {
                         Some(self.creating),
                         true,
                     )
-                    .on_hover_text("Create canexus.toml; automatically assign unambiguous detected hardware")
+                    .on_hover_text(
+                        "Create canexus.toml; automatically assign unambiguous detected hardware",
+                    )
                     .clicked()
                     {
                         self.show_new_project(true);

@@ -29,8 +29,8 @@ use crate::{
         Radius, Spacing, TypographyRole,
     },
     hardware_source::{
-        project_channels, resolve_vector_mapping, vector_channel_timing, ChannelRequest, ChannelRow,
-        MAX_HARDWARE_CHANNELS,
+        project_channels, resolve_vector_mapping, vector_channel_timing, ChannelRequest,
+        ChannelRow, MAX_HARDWARE_CHANNELS,
     },
 };
 
@@ -271,7 +271,8 @@ fn automatic_vector_assignments(
         };
         match (row.label, row.selector.as_ref()) {
             (StateLabel::Mapped, Some(selector)) => {
-                let Ok(endpoint) = vector_mapping_evidence(&row.name, definition, selector, devices)
+                let Ok(endpoint) =
+                    vector_mapping_evidence(&row.name, definition, selector, devices)
                 else {
                     return Vec::new();
                 };
@@ -421,7 +422,12 @@ fn run_op(path: &Path, request: &Request) -> JobResult {
                 return Ok(before);
             }
             for (name, selector) in assignments {
-                map.set_mapping(&key, Some(&request.project.definition.name), &name, selector)?;
+                map.set_mapping(
+                    &key,
+                    Some(&request.project.definition.name),
+                    &name,
+                    selector,
+                )?;
             }
             let after = map.resolve(&request.project)?;
             if project_channels(&request.project, &display_rows(&after), devices).is_err() {
@@ -1472,12 +1478,10 @@ data_bitrate = 2000000
         );
         assert!(automatic_vector_assignments(&project, &rows, &[classic]).is_empty());
         assert!(automatic_vector_assignments(&project, &rows, &[fd, fd]).is_empty());
-        assert!(automatic_vector_assignments(
-            &project,
-            &rows,
-            &[detected(4711, 3, 0, 1), fd]
-        )
-        .is_empty());
+        assert!(
+            automatic_vector_assignments(&project, &rows, &[detected(4711, 3, 0, 1), fd])
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1513,7 +1517,10 @@ data_bitrate = 2000000
             Some("controller:1")
         );
         let persisted = LocalChannelMap::load(&store).unwrap();
-        assert_eq!(display_rows(&persisted.resolve(&project).unwrap()), ui.rows());
+        assert_eq!(
+            display_rows(&persisted.resolve(&project).unwrap()),
+            ui.rows()
+        );
         assert!(project_channels(&project, ui.rows(), &devices)
             .unwrap()
             .iter()
@@ -1536,7 +1543,10 @@ data_bitrate = 2000000
         ui.offer_auto_mapping(&[detected(4711, 0, 0, 0), detected(4711, 1, 1, 0)]);
         settle(&mut ui);
         assert!(!store.exists());
-        assert!(ui.rows().iter().all(|row| row.label == StateLabel::Unmapped));
+        assert!(ui
+            .rows()
+            .iter()
+            .all(|row| row.label == StateLabel::Unmapped));
     }
 
     #[test]

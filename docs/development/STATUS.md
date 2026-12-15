@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-030 — Independent Windows MDF4 reader
+
+- In Progress, Codex on `test/DEV-030-qualification` from `34bd407`. Scope: Windows reader dependencies and qualification workflow for REQ-LOG-001/003/004/005 using the native recorder from #276.
+- Linux debug smoke (8 MiB target, 1 MiB segments, 128 seeks per mode): asammdf 8.8.35 verified 131072 records across 9 segments. Windows x64 CPython 3.12 pip hash dry run passed. Windows and Linux [8 GiB run](https://github.com/JannisRln/CANexus-Studio/actions/runs/49452295900) passed at `e4008f0` in [#441](https://github.com/JannisRln/CANexus-Studio/pull/441). Physical SSD and hardware qualification remain open.
+
 ## DEV-032 — Replay DBC message timing (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-timing`, PR [#438](https://github.com/JannisRln/CANexus-Studio/pull/438) (retargeted to main after #437). Owned scope: `offline_source.rs` (player timing collector, session request/output, worker publication), `recording_ui.rs` (accessor), `msg_timing.rs` (replay flag, restart), `bus_stats_panel.rs` (replay heading), `main.rs` (replay table selection).
@@ -984,3 +989,4 @@ Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic
 - Acceptance: one unambiguous Vector adapter can seed a newly created project's logical channels and machine-local mappings; existing projects may fill missing mappings only when all candidates resolve uniquely and saved assignments/drafts are retained. No default automatic transmit/start, no guessed bus timing, no ambiguity fallback. Discovery/IO stay on workers. Existing no-hardware root-only flow remains. Workspace and native CI required; physical-device acceptance separate.
 
 - Implemented: read-only discovery in the new-project worker, generated portable CAN channels and persisted local selectors, one-shot automatic discovery/mapping on project open and successful discovery, worker-side revalidation against the current local store. Existing mappings and unsaved drafts remain authoritative; ambiguous/incompatible or multi-adapter discovery without a pinned identity does not guess. Initial Vector-only scope; classic CAN at 500 kbit/s is an editable default, not measured bus timing. No hardware open, automatic capture or TX. Five new Rust tests (four mapping fixtures, one complete creation worker fixture); existing no-hardware creation test injects an empty/failing discovery. Source review performed via connector; local checkout unavailable (DNS), Cargo/Rustfmt/Clippy/build/tests not executed locally. Exact-revision workspace/native CI and physical qualification pending.
+- CI repair: workspace run 49455401975 stopped at Rustfmt on both platforms; project-state passed and native desktop run 49455401964 and Windows layout recovery 49455402018 passed on the previous candidate. Applied the exact logged formatting hunks and reconciled concurrent main eb4c53f3 without source overlap. Fresh combined-revision checks required.

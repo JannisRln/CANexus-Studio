@@ -6340,16 +6340,19 @@ impl eframe::App for App {
         if self.capture.is_none() {
             if let Some(found) = initial_discovery {
                 self.hardware.adopt(found);
-                self.project.offer_auto_mapping(self.hardware.discovered_channels());
+                self.project
+                    .offer_auto_mapping(self.hardware.discovered_channels());
             } else if project_changed
-                && self.project.open_project().is_some_and(|project| {
-                    !project.definition.channels.is_empty()
-                })
+                && self
+                    .project
+                    .open_project()
+                    .is_some_and(|project| !project.definition.channels.is_empty())
             {
                 self.hardware.start_discovery();
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             } else if discovery_completed {
-                self.project.offer_auto_mapping(self.hardware.discovered_channels());
+                self.project
+                    .offer_auto_mapping(self.hardware.discovered_channels());
             }
         }
         // A saved DBC list or scope edit re-imports the project DBCs only.
