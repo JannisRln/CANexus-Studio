@@ -8,6 +8,7 @@ use canexus_core::event::EventDirection;
 use crate::dbc_library::DbcSlot;
 use crate::trace_filter_groups::{Compiled, FilterGroups};
 use crate::trace_format::{flags_bits, NumberBase, TimeMode, ViewContext};
+use crate::trace_pins::{self, SignalPin};
 use crate::trace_profile::{SummaryPolicy, TraceProfile};
 use crate::trace_projection::{TraceMode, TraceRow};
 use crate::trace_signal_filter::{self, SignalFilter, SIGNAL_FILTER_MAX};
@@ -98,6 +99,8 @@ pub(crate) struct TraceControls {
     /// Plugin Trace View selected instead of a built-in profile
     /// (REQ-TRACE-067). Kept verbatim while its provider is unavailable.
     pub(crate) provider: Option<trace_view::Binding>,
+    /// Pinned signal rows of Fixed semantic views (REQ-TRACE-065).
+    pub(crate) pins: Vec<SignalPin>,
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
@@ -124,6 +127,9 @@ pub(crate) struct TracePreferences {
     /// Selected plugin Trace View; absent for the built-in profiles.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider: Option<trace_view::Binding>,
+    /// Pinned signal bindings, in user order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pins: Vec<SignalPin>,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -144,6 +150,7 @@ impl Default for TracePreferences {
             profile: TraceProfile::default(),
             summary: SummaryPolicy::default(),
             provider: None,
+            pins: Vec::new(),
         }
     }
 }
@@ -238,6 +245,7 @@ impl TraceControls {
             profile: self.display.profile,
             summary: self.display.summary,
             provider: self.provider.clone(),
+            pins: self.pins.clone(),
         }
     }
 
@@ -266,6 +274,7 @@ impl TraceControls {
         self.provider = preferences
             .provider
             .filter(|binding| binding.validate().is_ok());
+        self.pins = trace_pins::sanitize(preferences.pins);
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {

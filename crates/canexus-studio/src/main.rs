@@ -55,6 +55,7 @@ mod trace_export;
 mod trace_filter_groups;
 mod trace_filter_ui;
 mod trace_format;
+mod trace_pins;
 mod trace_profile;
 mod trace_projection;
 mod trace_query;
@@ -1436,6 +1437,94 @@ impl Panels<'_> {
         });
     }
 
+    /// Pinned signal rows above the Fixed semantic rows (REQ-TRACE-065):
+    /// each resolves against the drawn, filtered rows; reorder and unpin are
+    /// view-only. Selecting a pin selects its source frame.
+    fn pinned_rows(
+        ui: &mut egui::Ui,
+        trace: &mut Trace,
+        dbc: &[dbc_library::DbcSlot],
+        rows: &[trace_projection::TraceRow<'_>],
+        ages: &trace_profile::AgeReference,
+        inspector_source: &mut Panel,
+        panel: &Panel,
+    ) {
+        let mut action: Option<(usize, i8)> = None;
+        let count = trace.controls.pins.len();
+        ui.label(
+            egui::RichText::new(format!("Pinned signals ({count})"))
+                .small()
+                .strong(),
+        );
+        for (index, pin) in trace.controls.pins.iter().enumerate() {
+            let resolved = trace_pins::resolve(dbc, rows, ages, pin);
+            ui.push_id((*panel, "pin", index), |ui| {
+                ui.horizontal(|ui| {
+                    let name = format!("{}.{}", pin.message, pin.signal);
+                    if ui
+                        .add_enabled(index > 0, egui::Button::new("↑").small())
+                        .on_hover_text("Move pin up")
+                        .accessible_name(format!("Move {name} up"))
+                        .clicked()
+                    {
+                        action = Some((index, -1));
+                    }
+                    if ui
+                        .add_enabled(index + 1 < count, egui::Button::new("↓").small())
+                        .on_hover_text("Move pin down")
+                        .accessible_name(format!("Move {name} down"))
+                        .clicked()
+                    {
+                        action = Some((index, 1));
+                    }
+                    if ui
+                        .add(egui::Button::new("Unpin").small())
+                        .accessible_name(format!("Unpin {name}"))
+                        .clicked()
+                    {
+                        action = Some((index, 0));
+                    }
+                    let link = ui
+                        .add(egui::Button::new(&name).frame(false))
+                        .on_hover_text("Select the source frame of this pinned signal");
+                    if link.clicked() {
+                        if let Some(event) = resolved.sequence.and_then(|sequence| {
+                            rows.iter().find(|row| row.event.id.sequence == sequence)
+                        }) {
+                            trace.expansion.clear_signal_focus();
+                            trace.selected = Some(*event.event);
+                            trace.bus_events.selected = None;
+                            *inspector_source = *panel;
+                        }
+                    }
+                    let text = resolved.value.text();
+                    if resolved.value.is_value() {
+                        ui.monospace(text);
+                    } else {
+                        ds::status(ui, StatusKind::Warning, &text);
+                    }
+                    let age = resolved.age_ns.map_or_else(
+                        || "\u{2014}".to_owned(),
+                        |ns| trace_format::format_seconds(i128::from(ns), 3),
+                    );
+                    ui.weak(format!(
+                        "Age {age} s · Ch {} · ID {}",
+                        pin.channel,
+                        pin.id_text()
+                    ));
+                });
+            });
+        }
+        match action {
+            Some((index, 0)) => {
+                trace.controls.pins.remove(index);
+            }
+            Some((index, step)) => trace_pins::shift(&mut trace.controls.pins, index, step < 0),
+            None => {}
+        }
+        ui.separator();
+    }
+
     /// Profile and summary selectors of one view (REQ-TRACE-061/063): kept
     /// apart from the mode buttons; neither touches capture or other views.
     fn profile_controls(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel) {
@@ -2333,6 +2422,11 @@ impl Panels<'_> {
                 timing: timing.filter(|_| trace.page_anchor == SequenceAnchor::Latest),
                 ..view
             };
+            let pins_apply =
+                mode == TraceMode::Fixed && profile == trace_profile::TraceProfile::Semantic;
+            if pins_apply && !trace.controls.pins.is_empty() {
+                Self::pinned_rows(ui, trace, dbc, &rows, &age_reference, inspector_source, panel);
+            }
             trace.tools.selection.sync_mode(mode);
             let mut row_columns = trace.drawn_columns(provider.as_ref(), mode);
             stretch_last_column(&mut row_columns, viewport);
@@ -2660,6 +2754,31 @@ impl Panels<'_> {
                                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
                                 if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
                                     ui.close();
+                                }
+                                // Pin one signal of this message as its own Fixed row.
+                                if pins_apply {
+                                    if let Some((message, signals)) = trace_pins::pin_candidates(dbc, event) {
+                                        ui.separator();
+                                        ui.menu_button("Pin signal", |ui| {
+                                            for signal in &signals {
+                                                let pin = trace_pins::SignalPin::new(event, &message, signal);
+                                                let pinned = trace.controls.pins.contains(&pin);
+                                                let full = trace.controls.pins.len() >= trace_pins::MAX_PINS;
+                                                if ui
+                                                    .add_enabled(!pinned && !full, egui::Button::new(signal))
+                                                    .on_disabled_hover_text(if pinned {
+                                                        "Already pinned"
+                                                    } else {
+                                                        "At most 16 pinned signals per view"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    trace_pins::add(&mut trace.controls.pins, pin);
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
                                 }
                                 // Checked plugin actions of the drawn view: an explicit
                                 // request only; no row data reaches the provider.
@@ -3489,6 +3608,8 @@ enum CommandId {
     /// Cycle the followed Trace through the active plugins' views, then
     /// back to its built-in profile.
     TracePluginView,
+    /// Remove every pinned signal row of the followed Trace.
+    TraceClearPins,
     StartCapture,
     StopCapture,
     SaveLayout,
@@ -3581,6 +3702,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::TracePluginView,
         label: "Trace: Next plugin view",
         keywords: "trace view profile plugin extension custom provider",
+    },
+    Command {
+        id: CommandId::TraceClearPins,
+        label: "Trace: Clear pinned signals",
+        keywords: "trace pin unpin signal rows fixed semantic",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -5911,6 +6037,16 @@ impl App {
                         trace.controls.display.profile = profile;
                         trace.controls.provider = None;
                         format!("{}: {} profile", panel_label(&source), profile.label())
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TraceClearPins => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        let count = std::mem::take(&mut trace.controls.pins).len();
+                        format!("{}: {count} pinned signal(s) cleared", panel_label(&source))
                     }
                     None => "No Trace is selected.".to_owned(),
                 });
@@ -10537,6 +10673,73 @@ mod tests {
                 assert!(trace.controls.provider.is_some());
             }
         }
+    }
+
+    #[test]
+    fn pinned_signals_render_in_fixed_semantic_and_clear_per_view() {
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let pinnable = snapshot
+            .rows
+            .iter()
+            .find_map(|event| {
+                trace_pins::pin_candidates(&dbc, event)
+                    .and_then(|(message, signals)| Some((event, message, signals.first()?.clone())))
+            })
+            .expect("fixture frame with a DBC signal");
+        let pin = trace_pins::SignalPin::new(pinnable.0, &pinnable.1, &pinnable.2);
+        let mut absent = pin.clone();
+        absent.channel = 99;
+        let context = egui::Context::default();
+        for profile in [
+            trace_profile::TraceProfile::Semantic,
+            trace_profile::TraceProfile::Classic,
+        ] {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                let mut trace = Trace {
+                    mode,
+                    ..Trace::default()
+                };
+                trace.controls.display.profile = profile;
+                trace.controls.pins = vec![pin.clone(), absent.clone()];
+                let mut source = Panel::Trace;
+                run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                    Panels::trace_table(
+                        ui,
+                        &snapshot,
+                        mode,
+                        &mut trace,
+                        &mut source,
+                        &Panel::Trace,
+                        TableResources {
+                            dbc: &dbc,
+                            project_dir: None,
+                            timing: None,
+                        },
+                    );
+                });
+                // Pins are view state only; drawing never changes them.
+                assert_eq!(trace.controls.pins, [pin.clone(), absent.clone()]);
+            }
+        }
+        let mut app = App::new(false, None);
+        app.trace.controls.pins = vec![pin.clone()];
+        app.comparison_trace.controls.pins = vec![pin.clone()];
+        app.inspector_source = Panel::Trace;
+        assert!(matching_commands("unpin")
+            .iter()
+            .any(|command| command.id == CommandId::TraceClearPins));
+        app.execute_command(CommandId::TraceClearPins);
+        assert!(app.trace.controls.pins.is_empty());
+        assert_eq!(app.comparison_trace.controls.pins.len(), 1);
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Trace: 1 pinned signal(s) cleared")
+        );
+        // Pins persist per view with its preferences.
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(app.comparison_trace.controls.preferences());
+        assert_eq!(restored.pins, [pin]);
     }
 
     #[test]
