@@ -1246,6 +1246,98 @@ mod project_save_tests {
     }
 
     #[test]
+    fn missing_elf_is_not_a_dirty_draft_or_workspace_save_blocker() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        let manifest = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\n# retain the path\nelf = ['build/firmware.elf']\n";
+        fs::write(&path, manifest).unwrap();
+        let (loaded, mut editor) = WorkspaceEdit::open_project(&path).unwrap();
+        assert!(!loaded.is_clean_of_errors());
+        assert!(loaded.can_save_without_dropping_data());
+        assert!(loaded.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == crate::DiagnosticCode::MissingResource
+                && diagnostic.key_path == "resources.elf[0]"
+        }));
+        let mut draft = editor.saved_draft().unwrap();
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        assert!(report.files.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        draft.workspace = Some(page("Analysis"));
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].relative_path, "canexus/pages/analysis.toml");
+        assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+
+        // External correction is not a local edit. The current root conflict
+        // contract refuses publication until an explicit reload succeeds.
+        let corrected = manifest.replace("build/firmware.elf", "build/new.elf");
+        fs::write(&path, &corrected).unwrap();
+        draft.workspace = Some(page("Local draft"));
+        let page_path = directory.path().join("canexus/pages/analysis.toml");
+        let original_page = fs::read(&page_path).unwrap();
+        assert!(matches!(
+            editor.save_project(&draft),
+            Err(WorkspaceSaveError::Conflict)
+        ));
+        assert_eq!(fs::read(&page_path).unwrap(), original_page);
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrected);
+        assert!(editor.dirty_state(&draft).unwrap().is_dirty());
+
+        let reloaded = editor.discard_draft().unwrap();
+        let resource = reloaded
+            .resources
+            .iter()
+            .find(|resource| resource.kind == crate::ResourceKind::Elf)
+            .unwrap();
+        assert_eq!(resource.expression, "build/new.elf");
+        let saved = editor.saved_draft().unwrap();
+        assert!(!editor.dirty_state(&saved).unwrap().is_dirty());
+        assert!(editor.save_project(&saved).unwrap().files.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrected);
+    }
+
+    #[test]
+    fn elf_filesystem_changes_do_not_modify_the_portable_draft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        let manifest = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['firmware.elf']\n";
+        fs::write(&path, manifest).unwrap();
+        let (loaded, mut editor) = WorkspaceEdit::open_project(&path).unwrap();
+        let missing = crate::ResourceWatch::new(&loaded);
+        let draft = editor.saved_draft().unwrap();
+        let artifact = directory.path().join("firmware.elf");
+        fs::write(&artifact, b"filesystem fixture").unwrap();
+        let changes = missing.scan();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].current.status(), crate::ResourceStatus::Present);
+
+        let present = crate::ResourceWatch::new(&crate::load(&path).unwrap());
+        fs::write(&artifact, b"replacement of different length").unwrap();
+        assert_eq!(present.scan().len(), 1);
+        let renamed = directory.path().join("renamed.elf");
+        fs::rename(&artifact, &renamed).unwrap();
+        assert_eq!(
+            present.scan()[0].current.status(),
+            crate::ResourceStatus::Missing
+        );
+        fs::rename(&renamed, &artifact).unwrap();
+        fs::remove_file(&artifact).unwrap();
+        assert_eq!(
+            present.scan()[0].current.status(),
+            crate::ResourceStatus::Missing
+        );
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+        assert!(editor.save_project(&draft).unwrap().files.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
+    }
+
+    #[test]
     fn combined_save_preserves_unknown_data_and_updates_baselines() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("canexus.toml");
