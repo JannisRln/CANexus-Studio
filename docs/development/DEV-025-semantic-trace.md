@@ -172,6 +172,17 @@ Tests: `trace_projection::tests::spill_gaps_between_occurrences_fence_the_fixed_
 
 Not yet (REQ-TRACE-069): positional loss fencing (needs a loss position from capture), previous/current/delta as separate columns, comparison across page boundaries/whole-history queries, Chronological change indication.
 
+## Increment 14 — Previous/current/delta for pinned signals (2026-12-15)
+
+Branch `claude/dev-025-pin-delta` on main `245f206b` (after #471; REQ-TRACE-069 partial).
+
+- `trace_change::signal_row_change` compares one pinned signal of a Fixed row with the row's previous occurrence on the page: `previous→current unit (Δ±d)` for numeric values, value-table text for symbolic values (`Off→Eco`), `Unchanged`, or `Unknown: …` (no previous occurrence, history gap, clock change, undecodable, DBC definition differs, value invalid, signal inactive or missing). The shared `continuity` check keeps the fences identical to the Change column.
+- `trace_pins::PinnedRow::change` carries it; pinned rows show it as neutral small text between the value and the age. No source frame in the view means no change line.
+
+Tests: `trace_pins::tests::pins_show_previous_current_and_delta_since_the_previous_occurrence` (numeric delta, enum transition, unchanged, single occurrence, history gap, inactive multiplexed, no definition, absent source).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing (needs a loss position from capture), comparison across page boundaries/whole-history queries, Chronological change indication.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
