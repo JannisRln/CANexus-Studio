@@ -36,8 +36,8 @@ use eframe::egui;
 use canexus_project::load;
 
 use crate::channel_map_ui::{initial_vector_assignments, save_initial_assignments, ChannelMapUi};
-use crate::hardware_source::{self, ChannelRow, Discovered};
 use crate::dbc_library::ChannelScope;
+use crate::hardware_source::{self, ChannelRow, Discovered};
 use crate::project_navigation::{self, Navigation};
 use crate::project_start::{self, PathInput, RecentEdit, RecentProject, RecentProjects};
 
@@ -1489,7 +1489,7 @@ impl ProjectUi {
                         Some(self.creating),
                         true,
                     )
-                    .on_hover_text("Create a root-only canexus.toml in a project folder")
+                    .on_hover_text("Create canexus.toml; automatically assign unambiguous detected hardware")
                     .clicked()
                     {
                         self.show_new_project(true);
@@ -3917,6 +3917,74 @@ mod tests {
         assert!(project.definition.workspace.is_none());
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         assert_eq!(ui.recent.entries[0].name, "Fresh ECU");
+    }
+
+    #[test]
+    fn new_project_with_detected_hardware_creates_portable_channels_and_local_assignments() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("fresh");
+        let store = root.path().join("local").join("channel-map.toml");
+        let mut ui = ProjectUi::with_store_path(Some(store.clone()));
+        ui.request_create_with_discovery(directory.to_str().unwrap(), "Fresh ECU", || {
+            Ok(Discovered {
+                driver: hardware_source::DriverSource::VectorDriver,
+                channels: vec![
+                    ChannelRow {
+                        device: canexus_hardware::Device {
+                            device_id: 4711,
+                            channel: 4,
+                            controller: 2,
+                            capabilities: 1,
+                        },
+                    },
+                    ChannelRow {
+                        device: canexus_hardware::Device {
+                            device_id: 4711,
+                            channel: 7,
+                            controller: 0,
+                            capabilities: 0,
+                        },
+                    },
+                ],
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.poll().is_none() {
+            assert!(Instant::now() < deadline, "project creation timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let found = ui.take_initial_discovery().unwrap();
+        assert_eq!(found.channels.len(), 2);
+        while ui.channels.is_busy() {
+            ui.poll();
+            assert!(Instant::now() < deadline, "mapping load timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let (project, mappings) = ui.hardware_setup().unwrap().unwrap();
+        assert!(project.definition.workspace.is_none());
+        assert_eq!(project.definition.channels.len(), 2);
+        for name in ["CAN1", "CAN2"] {
+            let channel = &project.definition.channels[name];
+            assert_eq!(channel.kind, ChannelKind::Can);
+            assert_eq!(channel.bitrate, 500_000);
+            assert_eq!(channel.data_bitrate, None);
+        }
+        let expected = ["controller:0", "controller:2"];
+        for (row, controller) in mappings.iter().zip(expected) {
+            assert_eq!(row.label, crate::channel_map_ui::StateLabel::Mapped);
+            let selector = row.selector.as_ref().unwrap();
+            assert_eq!(selector.device(), "4711");
+            assert_eq!(selector.channel(), Some(controller));
+        }
+        assert!(hardware_source::project_channels(project, mappings, &found.channels)
+            .unwrap()
+            .iter()
+            .all(|request| !request.transmit()));
+        let manifest = std::fs::read_to_string(directory.join("canexus.toml")).unwrap();
+        assert!(!manifest.contains("4711"));
+        assert!(!manifest.contains("controller:"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert!(store.is_file());
     }
 
     #[test]
