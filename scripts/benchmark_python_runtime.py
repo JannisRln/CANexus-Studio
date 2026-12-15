@@ -314,6 +314,9 @@ def run_candidate(label, executable, args, directory):
                 if (not isinstance(report, dict)
                         or not isinstance(report.get("diagnostics"), dict)):
                     raise ValueError("invalid worker report")
+                # Reject non-finite values before combining worker reports.
+                # json.loads alone accepts NaN and overflowing exponents.
+                json.dumps(report, allow_nan=False)
                 report["worker_index"] = index
                 report["process_wall_ns"] = duration
             except (OSError, ValueError, subprocess.SubprocessError) as error:
