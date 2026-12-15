@@ -22,7 +22,7 @@ use std::{
 };
 
 use canexus_core::xcp::{
-    dwarf::{self, Catalog, Fact, Kind},
+    dwarf::{Catalog, Fact, Kind},
     identity::elf_build_id,
     metadata::{self, Step, SymbolKey},
     scalar::Codec,
