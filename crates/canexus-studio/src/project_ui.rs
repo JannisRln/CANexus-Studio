@@ -19,10 +19,11 @@ use std::{
 
 use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
-    ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput,
-    Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
-    DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
+    LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft,
+    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch,
+    RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError,
+    WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN,
+    NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
     self,
@@ -213,6 +214,7 @@ impl ProjectJob {
     }
 }
 
+#[derive(Debug)]
 struct ResourceScanResult {
     changes: Vec<ResourceChange>,
     manifest_changed: Result<bool, String>,
@@ -3931,6 +3933,43 @@ mod tests {
         scan(&mut ui);
         assert!(!ui.manifest_stale());
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn externally_changed_elf_reference_revokes_tracked_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        let manifest =
+            "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['firmware.elf']\n";
+        fs::write(&file, manifest).unwrap();
+        fs::write(dir.path().join("firmware.elf"), b"revision fixture").unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let artifact = canexus_project::ElfArtifact::load(
+            ui.open_project().unwrap(),
+            0,
+            canexus_project::MAX_ELF_BYTES,
+        )
+        .unwrap();
+        let monitor = artifact.monitor();
+        ui.track_xcp_elf(monitor.clone());
+        assert!(monitor.is_current());
+
+        fs::write(&file, manifest.replace("firmware.elf", "new.elf")).unwrap();
+        let now = Instant::now();
+        ui.next_scan = now;
+        ui.poll_resource_scan(now);
+        let deadline = now + Duration::from_secs(10);
+        while ui.scan_job.is_some() {
+            ui.poll_resource_scan(Instant::now());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.changes.is_empty(), "old ELF bytes have not changed");
+        assert!(ui.manifest_stale());
+        assert!(!monitor.is_current());
+        assert!(!ui.elf_snapshot_current(0));
+        assert!(!ui.configuration_dirty());
     }
 
     #[test]
