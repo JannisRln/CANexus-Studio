@@ -1917,7 +1917,10 @@ mod tests {
         assert!(size <= 16384);
         assert_eq!(decoded["result"]["frames"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["result"]["frames"][0]["sequence"], 0);
-        assert_eq!(decoded["result"]["frames"][0]["signals"][0]["physical"], 42.0);
+        assert_eq!(
+            decoded["result"]["frames"][0]["signals"][0]["physical"],
+            42.0
+        );
         assert_eq!(decoded["result"]["pending_events"], 3);
         // Keep the existing nonblocking snapshot rate limit between requests.
         thread::sleep(Duration::from_millis(20));
