@@ -1,8 +1,13 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace per-profile column layouts (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-profile-layouts`, base main `7198695b` (after #463). Owned scope: `trace_profile::ProfileLayout` and helpers, `TraceControls.layouts`/`TracePreferences.profile_columns`, profile Columns menu and `profile_columns` in `main.rs`, [register](DEV-025-semantic-trace.md) increment 8. REQ-TRACE-072 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2510 passed, 0 failed, 57 ignored; 2 new, 1 extended), project-state check. No native GUI walkthrough or Windows UIA run.
+
 ## DEV-025 — Semantic Trace row selection kept per mode (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-selection-per-mode`, base main `baa4ae42`. Owned scope: `trace_tools::Selection` (per-mode parking), [register](DEV-025-semantic-trace.md) increment 7. REQ-TRACE-072 partial; no requirement status promoted.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-selection-per-mode`, base main `baa4ae42`. Integrated: [#463](https://github.com/JannisRln/CANexus-Studio/pull/463) merged as `7198695b` from exact head `636cc073`; exact-head CI and Virtual desktop app passed (Windows layout recovery not triggered by its paths); exact-main CI, Script engine and Virtual desktop app on `7198695b` passed. Owned scope: `trace_tools::Selection` (per-mode parking), [register](DEV-025-semantic-trace.md) increment 7. REQ-TRACE-072 partial; no requirement status promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2508 passed, 0 failed, 57 ignored; 1 extended), project-state check. No native GUI walkthrough or Windows UIA run.
 
 ## DEV-025 — Semantic Trace exact occurrence selection and source-frame navigation (2026-12-15)

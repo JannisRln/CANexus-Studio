@@ -97,7 +97,7 @@ Branch `claude/dev-025-trace-occurrence-navigation` on main `09484544`, merged v
 
 Tests: `tests::selection_intent_survives_mode_changes_without_substitution`, `tests::show_source_frame_opens_the_exact_occurrence_without_clearing_filters`, `trace_bookmarks::tests::source_frame_jumps_use_their_own_notices`; `tests::fixed_overwrite_preserves_tied_order_and_updates_inspector_without_rendering_trace` now states its Fixed selection intent.
 
-Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to Graphics/Numeric/Pass-Stop/plugin targets, keyboard focus retention evidence, per-profile layouts beyond Classic, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
+Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to Graphics/Numeric/Pass-Stop/plugin targets, keyboard focus retention evidence, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
 
 ## Increment 7 — row selection kept per mode (2026-12-15)
 
@@ -106,6 +106,15 @@ Branch `claude/dev-025-selection-per-mode` on main `baa4ae42` (REQ-TRACE-072 par
 - The multi-row selection (copy, filter staging, range anchor) is no longer cleared by a mode switch. Each mode keeps its own selection and anchor and gets it back unchanged when the view returns to it. Chronological keys (occurrence sequences) and Fixed keys (message rows) are never translated into each other, so no occurrence is replaced by a message row or the reverse. A new session drops both (`Selection::reset`); **Clear selection** clears the shown mode. Profile changes never touched the selection.
 
 Test: `trace_tools::tests::click_selects_toggles_and_ranges_in_display_order` (per-mode restore, anchor, reset).
+
+## Increment 8 — per-profile column layouts (2026-12-15)
+
+Branch `claude/dev-025-profile-layouts` on main `7198695b` (REQ-TRACE-072 "independent per-profile layouts", partial).
+
+- Semantic, Combined and Raw each keep their own column layout per mode: a **Columns** menu beside the profile selector shows or hides each column of the profile (check boxes, **Show all columns**). Sequence always leads and one more column always stays shown. Classic keeps the view's existing column editor and layout unchanged; hiding a column of one profile changes no other profile, mode or view.
+- Persisted per view as `profile_columns` in `TracePreferences` (omitted when empty, so existing files keep their saved form); on load unknown profiles, Classic entries, duplicates, Sequence, columns the profile does not have and over-hiding are dropped (`trace_profile::sanitize_layouts`). Column widths stay shared with the view's layout. Column order of these profiles stays fixed.
+
+Tests: `trace_profile::tests::profile_layouts_are_independent_bounded_and_validated`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (layout persistence/validation), `tests::hidden_profile_columns_leave_classic_and_other_views_unchanged` (drawn columns, Classic and other views untouched, menu render for every profile/mode).
 
 ### Next increments
 

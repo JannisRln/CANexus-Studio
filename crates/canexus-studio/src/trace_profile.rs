@@ -297,6 +297,140 @@ pub(crate) fn toggle_choice(
     true
 }
 
+/// Columns hidden from one built-in profile, per mode (REQ-TRACE-072). Each
+/// fixed-column profile keeps its own layout; Classic keeps the view's
+/// column layout and has no entry.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ProfileLayout {
+    pub(crate) profile: TraceProfile,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) chronological: Vec<Column>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fixed: Vec<Column>,
+}
+
+impl ProfileLayout {
+    fn hidden(&self, mode: TraceMode) -> &Vec<Column> {
+        match mode {
+            TraceMode::Chronological => &self.chronological,
+            TraceMode::Fixed => &self.fixed,
+        }
+    }
+
+    fn hidden_mut(&mut self, mode: TraceMode) -> &mut Vec<Column> {
+        match mode {
+            TraceMode::Chronological => &mut self.chronological,
+            TraceMode::Fixed => &mut self.fixed,
+        }
+    }
+}
+
+/// Columns of `profile` hidden in `mode`.
+pub(crate) fn hidden_columns(
+    layouts: &[ProfileLayout],
+    profile: TraceProfile,
+    mode: TraceMode,
+) -> &[Column] {
+    layouts
+        .iter()
+        .find(|layout| layout.profile == profile)
+        .map_or(&[], |layout| layout.hidden(mode).as_slice())
+}
+
+/// Shown columns of a fixed-column `profile` in `mode` (`None` for Classic).
+/// Sequence always leads and cannot be hidden.
+pub(crate) fn shown_columns(
+    layouts: &[ProfileLayout],
+    profile: TraceProfile,
+    mode: TraceMode,
+) -> Option<Vec<Column>> {
+    let hidden = hidden_columns(layouts, profile, mode);
+    profile.columns(mode).map(|columns| {
+        columns
+            .iter()
+            .copied()
+            .filter(|column| !hidden.contains(column))
+            .collect()
+    })
+}
+
+/// Hides or shows `column` of `profile` in `mode`. Refuses Sequence, columns
+/// the profile does not have and hiding the last column besides Sequence.
+pub(crate) fn set_hidden(
+    layouts: &mut Vec<ProfileLayout>,
+    profile: TraceProfile,
+    mode: TraceMode,
+    column: Column,
+    hide: bool,
+) -> bool {
+    let Some(columns) = profile.columns(mode) else {
+        return false;
+    };
+    if column == Column::Sequence || !columns.contains(&column) {
+        return false;
+    }
+    let index = match layouts.iter().position(|layout| layout.profile == profile) {
+        Some(index) => index,
+        None => {
+            layouts.push(ProfileLayout {
+                profile,
+                ..ProfileLayout::default()
+            });
+            layouts.len() - 1
+        }
+    };
+    let hidden = layouts[index].hidden_mut(mode);
+    if hide {
+        let remaining = columns
+            .iter()
+            .filter(|candidate| **candidate != Column::Sequence && !hidden.contains(candidate))
+            .count();
+        if hidden.contains(&column) || remaining <= 1 {
+            return false;
+        }
+        hidden.push(column);
+    } else {
+        hidden.retain(|candidate| *candidate != column);
+    }
+    if layouts[index].chronological.is_empty() && layouts[index].fixed.is_empty() {
+        layouts.remove(index);
+    }
+    true
+}
+
+/// Shows every column of `profile` in `mode` again.
+pub(crate) fn show_all_columns(
+    layouts: &mut Vec<ProfileLayout>,
+    profile: TraceProfile,
+    mode: TraceMode,
+) {
+    if let Some(layout) = layouts.iter_mut().find(|layout| layout.profile == profile) {
+        layout.hidden_mut(mode).clear();
+    }
+    layouts.retain(|layout| !(layout.chronological.is_empty() && layout.fixed.is_empty()));
+}
+
+/// Keeps one layout per fixed-column profile with distinct hideable columns
+/// of that profile, always leaving one column besides Sequence shown.
+pub(crate) fn sanitize_layouts(layouts: Vec<ProfileLayout>) -> Vec<ProfileLayout> {
+    let mut kept = Vec::new();
+    let mut seen = Vec::new();
+    for layout in layouts {
+        if seen.contains(&layout.profile) {
+            continue;
+        }
+        seen.push(layout.profile);
+        for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+            for &column in layout.hidden(mode) {
+                // Invalid, duplicate and last-column entries are refused.
+                set_hidden(&mut kept, layout.profile, mode, column, true);
+            }
+        }
+    }
+    kept
+}
+
 /// Keeps valid, distinct choices, at most [`MAX_CHOICES`].
 pub(crate) fn sanitize_choices(choices: Vec<SummaryChoice>) -> Vec<SummaryChoice> {
     let mut kept: Vec<SummaryChoice> = Vec::new();
@@ -809,6 +943,99 @@ mod tests {
             .contains(&Column::Interpretation));
         assert_eq!(TraceProfile::default(), TraceProfile::Classic);
         assert_eq!(SummaryPolicy::default(), SummaryPolicy::Selected);
+    }
+
+    #[test]
+    fn profile_layouts_are_independent_bounded_and_validated() {
+        let mut layouts = Vec::new();
+        let (semantic, raw) = (TraceProfile::Semantic, TraceProfile::Raw);
+        let fixed = TraceMode::Fixed;
+        assert!(set_hidden(&mut layouts, semantic, fixed, Column::Id, true));
+        assert!(
+            !set_hidden(&mut layouts, semantic, fixed, Column::Id, true),
+            "already hidden"
+        );
+        // Sequence, foreign columns and Classic are refused.
+        assert!(!set_hidden(
+            &mut layouts,
+            semantic,
+            fixed,
+            Column::Sequence,
+            true
+        ));
+        assert!(!set_hidden(
+            &mut layouts,
+            semantic,
+            fixed,
+            Column::Data,
+            true
+        ));
+        assert!(!set_hidden(
+            &mut layouts,
+            TraceProfile::Classic,
+            fixed,
+            Column::Id,
+            true
+        ));
+        // Independent per profile and per mode.
+        let shown = shown_columns(&layouts, semantic, fixed).unwrap();
+        assert!(!shown.contains(&Column::Id) && shown[0] == Column::Sequence);
+        assert!(shown_columns(&layouts, semantic, TraceMode::Chronological)
+            .unwrap()
+            .contains(&Column::Id));
+        assert!(shown_columns(&layouts, raw, fixed)
+            .unwrap()
+            .contains(&Column::Id));
+        assert_eq!(shown_columns(&layouts, TraceProfile::Classic, fixed), None);
+        // One column besides Sequence always stays shown.
+        let all = TraceProfile::Combined.columns(fixed).unwrap();
+        for &column in &all[1..] {
+            set_hidden(&mut layouts, TraceProfile::Combined, fixed, column, true);
+        }
+        assert_eq!(
+            shown_columns(&layouts, TraceProfile::Combined, fixed)
+                .unwrap()
+                .len(),
+            2
+        );
+        show_all_columns(&mut layouts, TraceProfile::Combined, fixed);
+        assert_eq!(
+            shown_columns(&layouts, TraceProfile::Combined, fixed).unwrap(),
+            all
+        );
+        assert!(set_hidden(&mut layouts, semantic, fixed, Column::Id, false));
+        assert!(layouts.is_empty(), "empty layouts are not kept");
+
+        // Loading drops invalid, duplicate and over-hiding entries.
+        let loaded = sanitize_layouts(vec![
+            ProfileLayout {
+                profile: semantic,
+                chronological: vec![Column::Id, Column::Id, Column::Sequence, Column::Data],
+                fixed: all.to_vec(),
+            },
+            ProfileLayout {
+                profile: semantic,
+                chronological: vec![Column::Channel],
+                fixed: Vec::new(),
+            },
+            ProfileLayout {
+                profile: TraceProfile::Classic,
+                chronological: vec![Column::Id],
+                fixed: Vec::new(),
+            },
+        ]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].chronological, [Column::Id]);
+        assert_eq!(
+            shown_columns(&loaded, semantic, fixed).unwrap().len(),
+            2,
+            "Sequence plus one"
+        );
+        let json = serde_json::to_string(&loaded).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<ProfileLayout>>(&json).unwrap(),
+            loaded
+        );
     }
 
     #[test]

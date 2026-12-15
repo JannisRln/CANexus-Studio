@@ -195,13 +195,14 @@ fn profile_columns(
     profile: trace_profile::TraceProfile,
     mode: TraceMode,
     columns: &workspace_layout::TraceColumns,
+    layouts: &[trace_profile::ProfileLayout],
 ) -> Vec<(Column, &'static str, f32)> {
-    let Some(fixed) = profile.columns(mode) else {
+    let Some(shown) = trace_profile::shown_columns(layouts, profile, mode) else {
         return visible_columns(mode, columns);
     };
-    fixed
-        .iter()
-        .map(|&column| (column, column_label(column), columns.width(column)))
+    shown
+        .into_iter()
+        .map(|column| (column, column_label(column), columns.width(column)))
         .collect()
 }
 
@@ -333,7 +334,12 @@ impl Trace {
                 .into_iter()
                 .map(|column| (column, column_label(column), self.columns.width(column)))
                 .collect(),
-            None => profile_columns(self.controls.display.profile, mode, &self.columns),
+            None => profile_columns(
+                self.controls.display.profile,
+                mode,
+                &self.columns,
+                &self.controls.layouts,
+            ),
         }
     }
 
@@ -1747,6 +1753,49 @@ impl Panels<'_> {
                      (at most eight). Expand a row for every signal.",
                 );
         }
+        if !resolved_plugin {
+            Self::profile_column_menu(ui, trace, panel, prefix);
+        }
+    }
+
+    /// Show/hide menu of the fixed-column profiles; Classic keeps its own
+    /// column editor (REQ-TRACE-072).
+    fn profile_column_menu(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel, prefix: &str) {
+        let profile = trace.controls.display.profile;
+        let mode = trace.mode;
+        let Some(columns) = profile.columns(mode) else {
+            return;
+        };
+        let layouts = &mut trace.controls.layouts;
+        let hidden = trace_profile::hidden_columns(layouts, profile, mode).len();
+        let text = if hidden == 0 {
+            "Columns".to_owned()
+        } else {
+            format!("Columns ({hidden} hidden)")
+        };
+        egui::ComboBox::from_id_salt((*panel, "trace-profile-columns"))
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for &column in columns.iter().filter(|column| **column != Column::Sequence) {
+                    let mut shown =
+                        !trace_profile::hidden_columns(layouts, profile, mode).contains(&column);
+                    if ui.checkbox(&mut shown, column_label(column)).changed() {
+                        // Hiding the last column is refused; the box re-reads it.
+                        trace_profile::set_hidden(layouts, profile, mode, column, !shown);
+                    }
+                }
+                ui.separator();
+                if ui.button("Show all columns").clicked() {
+                    trace_profile::show_all_columns(layouts, profile, mode);
+                }
+            })
+            .response
+            .accessible_name(format!("{prefix}{} columns", profile.label()))
+            .on_hover_text(format!(
+                "Columns of the {} profile in this mode, saved with this view. \
+                 Sequence always leads; one more column stays shown.",
+                profile.label()
+            ));
     }
 
     /// Only interactive controls belong to this wrapping row. Live counters
@@ -10883,6 +10932,48 @@ mod tests {
     }
 
     #[test]
+    fn hidden_profile_columns_leave_classic_and_other_views_unchanged() {
+        let mut trace = Trace::default();
+        trace.controls.display.profile = trace_profile::TraceProfile::Combined;
+        assert!(trace_profile::set_hidden(
+            &mut trace.controls.layouts,
+            trace_profile::TraceProfile::Combined,
+            TraceMode::Fixed,
+            Column::Length,
+            true,
+        ));
+        let drawn: Vec<_> = trace
+            .drawn_columns(None, TraceMode::Fixed)
+            .into_iter()
+            .map(|(column, _, _)| column)
+            .collect();
+        assert!(!drawn.contains(&Column::Length) && drawn.contains(&Column::Data));
+        assert!(trace
+            .drawn_columns(None, TraceMode::Chronological)
+            .iter()
+            .any(|(column, _, _)| *column == Column::Length));
+        let classic_before = trace.columns.clone();
+        trace.controls.display.profile = trace_profile::TraceProfile::Classic;
+        assert_eq!(
+            trace.drawn_columns(None, TraceMode::Fixed),
+            visible_columns(TraceMode::Fixed, &classic_before)
+        );
+        let other = Trace::default();
+        assert!(other.controls.layouts.is_empty(), "per view");
+        // The menu renders for every fixed-column profile and mode.
+        let context = egui::Context::default();
+        for profile in trace_profile::TraceProfile::ALL {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                trace.controls.display.profile = profile;
+                trace.mode = mode;
+                run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                    Panels::profile_controls(ui, &mut trace, &Panel::Trace);
+                });
+            }
+        }
+    }
+
+    #[test]
     fn every_profile_mode_and_summary_renders_the_trace_table() {
         let snapshot = captured_fixture();
         let dbc = demo_dbc_slots();
@@ -10957,7 +11048,8 @@ mod tests {
             profile_columns(
                 trace_profile::TraceProfile::Raw,
                 TraceMode::Fixed,
-                &trace.columns
+                &trace.columns,
+                &[]
             )
         );
         trace.provider_catalogs = Rc::from(vec![catalog]);
@@ -11169,12 +11261,14 @@ mod tests {
             trace_profile::TraceProfile::Classic,
             TraceMode::Chronological,
             &layout,
+            &[],
         );
         assert_eq!(classic, visible_columns(TraceMode::Chronological, &layout));
         let semantic = profile_columns(
             trace_profile::TraceProfile::Semantic,
             TraceMode::Fixed,
             &layout,
+            &[],
         );
         let labels: Vec<_> = semantic.iter().map(|(_, label, _)| *label).collect();
         assert_eq!(
