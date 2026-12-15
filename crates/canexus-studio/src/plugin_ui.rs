@@ -6,7 +6,7 @@ use canexus_core::{
     plugin_host::{
         catalog::{Catalog, Provider},
         panel::{Control, Reply, Status, MAX_VIEWS},
-        Capabilities, Kind, Requirement,
+        trace_view, Capabilities, Kind, Requirement,
     },
     plugin_package::{
         self,
@@ -1127,6 +1127,43 @@ impl PluginUi {
             .collect()
     }
 
+    /// Validated Trace View descriptors of explicitly activated providers
+    /// (REQ-TRACE-067). An invalid descriptor contributes nothing.
+    pub(crate) fn trace_catalogs(&self) -> Vec<&trace_view::Catalog> {
+        self.active
+            .values()
+            .filter_map(|panel| panel.snapshot.as_ref()?.trace_views.as_ref().ok()?.as_ref())
+            .collect()
+    }
+
+    /// Explicit user request for a checked Trace View context action. The
+    /// reply is reported through [`Self::trace_action_reply`].
+    pub(crate) fn invoke_trace_action(&mut self, plugin: &str, view: &str, action: &str) -> bool {
+        let Some(panel) = self.active.get_mut(plugin).filter(|panel| !panel.busy()) else {
+            return false;
+        };
+        panel.last_reply = None;
+        panel.submit(
+            Operation::TraceAction {
+                view: view.to_owned(),
+                action: action.to_owned(),
+            },
+            Some((format!("trace:{view}"), action.to_owned())),
+        );
+        true
+    }
+
+    /// Latest reply of a Trace View action, or the provider's last error.
+    pub(crate) fn trace_action_reply(&self, plugin: &str, view: &str) -> Option<String> {
+        let panel = self.active.get(plugin).filter(|panel| !panel.busy())?;
+        if let Some((origin, action, text)) = &panel.last_reply {
+            if origin.strip_prefix("trace:") == Some(view) {
+                return Some(format!("{action}: {text}"));
+            }
+        }
+        panel.message.clone()
+    }
+
     pub(crate) fn prune_docked(&mut self, model: &WorkspaceDefinition) {
         for panel in self.active.values_mut() {
             panel.prune_docked(model);
@@ -1772,6 +1809,7 @@ mod tests {
             },
             "actions": [
                 {"id": "panel.describe", "title": "Panel description", "max_request_bytes": 0, "max_reply_bytes": 4096},
+                {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
                 {"id": "add", "title": "Add", "max_request_bytes": 1, "max_reply_bytes": 1},
                 {"id": "read", "title": "Read", "max_request_bytes": 0, "max_reply_bytes": 16}
             ],
@@ -1893,6 +1931,24 @@ mod tests {
                 .2,
             "[03]"
         );
+        // The same provider describes a host-rendered Trace View; its checked
+        // context action runs through the same worker (REQ-TRACE-067).
+        let traces = manager.trace_catalogs();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].views()[0].title, "Counter overview");
+        assert!(manager.invoke_trace_action("example.echo", "counter-trace", "counter"));
+        assert_eq!(
+            manager.trace_action_reply("example.echo", "counter-trace"),
+            None
+        );
+        wait(&mut manager, &ctx);
+        assert_eq!(
+            manager
+                .trace_action_reply("example.echo", "counter-trace")
+                .as_deref(),
+            Some("counter: 3")
+        );
+        assert!(!manager.invoke_trace_action("example.absent", "counter-trace", "counter"));
 
         // Independently built native schema contributes an actual Craft
         // widget type; the worker state is shared, view identities are not.

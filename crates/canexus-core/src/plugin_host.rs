@@ -6,6 +6,7 @@
 pub mod capture;
 pub mod catalog;
 pub mod panel;
+pub mod trace_view;
 
 use crate::app_service::{
     AppService, ClientHandle, Command, ErrorKind, Permission, ProjectHandle, Reply, Scope,

@@ -10,8 +10,8 @@ use canexus_core::{
             self, Catalog, Panel, Placement, Reply, SavedPanel, Status, ViewToken, Workspace,
             MAX_STATE_BYTES, MAX_WORKSPACE_BYTES,
         },
-        Capabilities, Error as HostError, Host, Kind, Limits, Requirement, ServiceAccess,
-        CONTRACT_VERSION, MAX_CLIENT_LIFETIME,
+        trace_view, Capabilities, Error as HostError, Host, Kind, Limits, Requirement,
+        ServiceAccess, CONTRACT_VERSION, MAX_CLIENT_LIFETIME,
     },
     plugin_package::{
         self,
@@ -77,6 +77,7 @@ pub enum Error {
     UnsupportedPlugin,
     Host(HostError),
     Panel(panel::Error),
+    TraceView(trace_view::Error),
     ShutdownFailed,
 }
 impl From<HostError> for Error {
@@ -87,6 +88,11 @@ impl From<HostError> for Error {
 impl From<panel::Error> for Error {
     fn from(error: panel::Error) -> Self {
         Self::Panel(error)
+    }
+}
+impl From<trace_view::Error> for Error {
+    fn from(error: trace_view::Error) -> Self {
+        Self::TraceView(error)
     }
 }
 
@@ -131,6 +137,11 @@ pub enum Operation {
     Reset {
         view: String,
     },
+    /// Explicit user request for a checked Trace View row context action.
+    TraceAction {
+        view: String,
+        action: String,
+    },
     Save,
     Shutdown,
 }
@@ -142,6 +153,7 @@ impl Operation {
             Self::Create { view, panel } => id(view) && id(panel),
             Self::Invoke { control, .. } => id(control),
             Self::Show { view } | Self::Remove { view } | Self::Reset { view } => id(view),
+            Self::TraceAction { view, action } => id(view) && id(action),
             Self::State { bytes, .. } => bytes.len() <= MAX_STATE_BYTES,
             _ => true,
         }
@@ -162,6 +174,10 @@ pub struct Snapshot {
     pub panels: Vec<Panel>,
     pub views: Vec<View>,
     pub saved: Vec<u8>,
+    /// Optional host-rendered Trace Views (REQ-TRACE-067). `Ok(None)` when
+    /// the plugin describes none; an invalid descriptor contributes nothing
+    /// and does not affect its panels.
+    pub trace_views: Result<Option<trace_view::Catalog>, trace_view::Error>,
 }
 
 #[derive(Debug)]
@@ -314,7 +330,11 @@ impl Drop for Session {
     }
 }
 
-fn snapshot(catalog: &Catalog, workspace: &Workspace) -> Result<Snapshot, Error> {
+fn snapshot(
+    catalog: &Catalog,
+    traces: &Result<Option<trace_view::Catalog>, trace_view::Error>,
+    workspace: &Workspace,
+) -> Result<Snapshot, Error> {
     let views = workspace
         .saved()
         .map(|saved| {
@@ -331,6 +351,7 @@ fn snapshot(catalog: &Catalog, workspace: &Workspace) -> Result<Snapshot, Error>
         panels: catalog.panels().to_vec(),
         views,
         saved: workspace.encode()?,
+        trace_views: traces.clone(),
     })
 }
 
@@ -355,10 +376,16 @@ fn apply(
     operation: Operation,
     host: &mut Host<'_>,
     service: &mut dyn ServiceAccess,
-    catalog: &Catalog,
+    (catalog, traces): (&Catalog, Option<&trace_view::Catalog>),
     workspace: &mut Workspace,
 ) -> Result<Option<Reply>, Error> {
     match operation {
+        Operation::TraceAction { view, action } => {
+            let traces = traces.ok_or(trace_view::Error::UnknownView)?;
+            return Ok(Some(Reply::Readout(
+                traces.invoke(host, service, &view, &action)?,
+            )));
+        }
         Operation::Create { view, panel } => {
             let schema = catalog
                 .panels()
@@ -510,11 +537,12 @@ where
             return Ok(false);
         }
         let catalog = Catalog::query(&mut host, service.as_mut(), instance)?;
+        let traces = trace_view::Catalog::query(&mut host, service.as_mut(), instance);
         bind_visible(&host, service.as_ref(), &catalog, &mut workspace);
         if updates
             .send(Update {
                 result: Ok(None),
-                snapshot: Some(snapshot(&catalog, &workspace)?),
+                snapshot: Some(snapshot(&catalog, &traces, &workspace)?),
                 closed: false,
             })
             .is_err()
@@ -546,14 +574,14 @@ where
                     operation,
                     &mut host,
                     service.as_mut(),
-                    &catalog,
+                    (&catalog, traces.as_ref().ok().and_then(Option::as_ref)),
                     &mut workspace,
                 )
             };
             if updates
                 .send(Update {
                     result,
-                    snapshot: Some(snapshot(&catalog, &workspace)?),
+                    snapshot: Some(snapshot(&catalog, &traces, &workspace)?),
                     closed: false,
                 })
                 .is_err()
