@@ -1,5 +1,7 @@
 """Deterministic tests of the embedded worker's actual event registry."""
 import ast
+import functools
+import inspect
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -189,6 +191,81 @@ class EventDecoratorTests(unittest.TestCase):
             registry.run()
         registry.run()
         self.assertEqual(callback.call_count, 2)
+
+    def test_rejects_deferred_handler_functions_at_registration(self):
+        async def coroutine(*args):
+            pass
+
+        async def async_generator(*args):
+            yield 1
+
+        def generator(*args):
+            yield 1
+
+        class AsyncCallable:
+            async def __call__(self, *args):
+                pass
+
+        registry, _, _ = registry_with(Mock())
+        for register in (
+            registry.on_message(can_id=0x123),
+            registry.on_signal("Speed", can_id=0x123),
+            registry.on_signal_change("Speed", can_id=0x123),
+            registry.on_timer(interval_ms=100),
+            registry.on_message_timeout(can_id=0x123, timeout_ms=100),
+        ):
+            for handler in (coroutine, async_generator, generator,
+                            AsyncCallable(), functools.partial(coroutine)):
+                with self.subTest(handler=handler), self.assertRaisesRegex(
+                    TypeError, "must be synchronous"
+                ):
+                    register(handler)
+        self.assertEqual(registry._handlers, [])
+
+    def test_hidden_coroutine_result_fails_and_is_closed(self):
+        coroutines = []
+        calls = []
+
+        async def deferred():
+            calls.append("unexpected")
+
+        def wrapper(*args):
+            coroutine = deferred()
+            coroutines.append(coroutine)
+            return coroutine
+
+        def consume(**options):
+            options["on_frame"](frame())
+
+        registry, _, _ = registry_with(consume)
+        registry.on_message(can_id=0x123)(wrapper)
+        registry.on_message(can_id=0x123)(lambda _: calls.append("later"))
+        for _ in range(2):
+            with self.assertRaisesRegex(TypeError, "returned deferred execution"):
+                registry.run()
+        self.assertEqual(calls, [])
+        self.assertEqual(len(coroutines), 2)
+        for coroutine in coroutines:
+            self.assertEqual(inspect.getcoroutinestate(coroutine), inspect.CORO_CLOSED)
+
+    def test_registered_loop_rejects_async_auxiliary_callbacks(self):
+        async def coroutine(*args):
+            return False
+
+        def consume(**options):
+            options["stop"]()
+
+        registry, _, _ = registry_with(consume)
+        registry.on_signal("Speed", can_id=0x123)(lambda *_: None)
+        for name in ("stop", "on_loss", "on_signal_loss"):
+            with self.subTest(name=name), self.assertRaisesRegex(
+                TypeError, "must be synchronous"
+            ):
+                registry.run(**{name: coroutine})
+        deferred = coroutine()
+        with self.assertRaisesRegex(TypeError, "returned deferred execution"):
+            registry.run(stop=lambda: deferred)
+        self.assertEqual(inspect.getcoroutinestate(deferred), inspect.CORO_CLOSED)
 
     def test_bounds_and_conflicting_channels(self):
         registry, _, _ = registry_with(Mock())
