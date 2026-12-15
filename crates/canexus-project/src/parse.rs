@@ -149,6 +149,7 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
             "schema_version",
             "project",
             "resources",
+            "discovery",
             "channels",
             "plugins",
             "workspace",
@@ -290,6 +291,7 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
     let workspace = None;
     Ok((
         ProjectDefinition {
+            discovery: crate::discovery::Discovery::parse(&root)?,
             name,
             resources,
             channels,

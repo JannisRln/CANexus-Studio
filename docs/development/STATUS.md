@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-029 — Modular persistence
+
+In Progress. Codex, feat/DEV-029-modular-storage from 3513c24. Owns canexus-project discovery, persistence and Git tests for REQ-GIT-011–015 on ADR-014. [Storage contract and examples](DEV-029-modular-objects.md). Local Linux Rust 1.100.0 on the branch from 3513c24 passed workspace formatting, project-state validation, locked canexus-project Clippy with warnings denied, build and all 127 tests, including seven modular integration cases and partial publication recovery. Full workspace and Windows CI remain integration gates. Native authoring belongs to DEV-025. No device or manual GUI qualification claimed.
+
 ## DEV-032 — Sortable Message timing columns (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-timing-sort`, base main `7d256e0b`. Owned scope: `msg_timing.rs` (`TimingColumn`, `TimingSort`, `order_rows`), `bus_stats_panel.rs` (clickable headers, ordered view and copy). Independent of PR #444; touches `bus_stats_panel.rs` in different hunks than PR #446.
