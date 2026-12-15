@@ -770,7 +770,10 @@ impl Binding {
         if decoded
             && (selections.is_empty()
                 || selections.len() > count
-                || selections.iter().map(|selection| selection.keys.len()).sum::<usize>()
+                || selections
+                    .iter()
+                    .map(|selection| selection.keys.len())
+                    .sum::<usize>()
                     > MAX_SIGNALS_PER_FRAME
                 || selections.iter().enumerate().any(|(i, selection)| {
                     selection.keys.is_empty()
@@ -2428,9 +2431,15 @@ mod tests {
             request(json!(["first", "unknown"]), 0, 2560, 1).0["error"]["code"],
             "unknown_channel"
         );
-        assert_eq!(decoded_request("second", "Speed", 16383), Err("invalid_byte_budget"));
+        assert_eq!(
+            decoded_request("second", "Speed", 16383),
+            Err("invalid_byte_budget")
+        );
         assert_eq!(decoded_request("first", "Speed", 16384), Err("missing_dbc"));
-        assert_eq!(decoded_request("second", "Unknown", 16384), Err("unknown_signal"));
+        assert_eq!(
+            decoded_request("second", "Unknown", 16384),
+            Err("unknown_signal")
+        );
         assert_eq!(
             binding.subscription_stats(Some("first")).unwrap()["pending_events"],
             1

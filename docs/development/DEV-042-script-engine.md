@@ -310,11 +310,12 @@ Partial REQ-SCR-034 (Proposed), REQ-SCR-040/041 (Accepted), on PR #443. The work
 
 Local CPython 3.13.5 verification used copied coordinator functions and the two new regression methods: an eight-worker fixture (two completed reports, process exit, timeout, malformed JSON, invalid shape, NaN and overflowing exponent) plus three success/failure/diagnostic exit-status subcases. Both methods passed; the previous coordinator reproduced a `CalledProcessError` aborting report collection. The exact CI wrapper was executed against a synthetic failing child and retained its JSON with exit status 1. Full checkout and Rust tools remain unavailable locally; fresh exact-head Windows/Linux workspace, Script engine, Python runtime qualification and applicable smoke workflows remain required. No new edits to SDK event registration, callback dispatch, IPC, or native services in this increment; `feat/DEV-042-python-event-decorators` owns the separate decorator work. Reconcile earlier #443 worker deltas and shared STATUS before integrating that branch. No DEV or requirement status promotion.
 
-## Multi-channel raw CAN wait and callbacks (2026-12-15)
+## Multi-channel CAN/DBC wait and callbacks (2026-12-15)
 
 Partial REQ-SCR-030/036. This increment stacks the native same-session readiness
-primitive (#451) on the existing callback and byte-budget hardening (#443).
-The data stream accepts `wait_can_any` for one raw JSON page from an explicit
+primitive (#451), callback and byte-budget hardening (#443), and the reviewed
+registered handler API (#448). The data stream accepts `wait_can_any` for one
+raw or selectively decoded JSON page from an explicit
 ordered set of 1–8 distinct authorized logical channels. It shares the existing
 per-channel cursor with `wait_can`, `poll_can` and typed CAN batches.
 
@@ -353,15 +354,28 @@ Revocation of one selected source fails the entire request, not silent
 removal from the selected set. Previously delivered observations cannot be
 recalled. The existing session condition variable handles wakeups; no
 extra subscription, queue, capture path, or polling thread is introduced.
-A response is one channel's page (up to 32 frames, conservative pre-dequeue
+A response is one channel's page (up to 32 raw frames, or up to four frames
+when any selected channel requests DBC decoding; conservative pre-dequeue
 and final wire byte bounds); ordering is per channel, not a total order
 across unrelated hardware clock domains. Counters describe the selected
 channel, not successful delivery of every Python callback. Timeouts carry
 no channel counters; the independent subscription-stats control API
 remains available. No fixed latency or lossless guarantee is made.
 
-This is the raw CAN path only. Per-channel DBC selectors, typed multi-channel
-binary pages, integrated multi-channel decorators, bus-state/error-frame
+Pass `signals_by_channel={"CAN2": [canexus.signal_key(0x123, "VehicleSpeed")]}`
+to either API to decode explicit signals using the authorized catalog of CAN2;
+other selected channels remain raw. At most 16 distinct channel-specific
+signal identities in total; duplicate, missing, unknown or ambiguous channel
+selections fail before dequeue, as do missing DBC catalogs or invalid keys.
+The existing 4096-byte request bound applies to encoded selectors. Mixed
+requests use the conservative decoded response budget (16384..65536 bytes).
+`run_can_channels` accepts `on_signal(signal, frame)`,
+`on_signal_loss(count, frame)`, and optional worker-monotonic
+`on_timer()`/`interval_ms`. Loss precedes batch, then decoded omission and
+signal callbacks, then the frame callback; cancellation is checked between
+these boundaries. All new callbacks share the reviewed synchronous handler
+contract below. Signal omissions without a handler fail if signal callbacks
+are requested. Typed multi-channel binary pages, bus-state/error-frame
 subscriptions and deterministic native engineering jobs remain follow-ups.
 The legacy single-channel callback, polling and batch APIs remain unchanged.
 Do not run competing loops over the same subscription cursor.
@@ -422,10 +436,14 @@ starts a worker, subscribes, activates a measurement or performs I/O.
   establishes a baseline without firing a change callback. Decode failures,
   reported capture overflow and signal omissions invalidate the change
   baseline, so the first subsequent value is not a continuous change.
-- One worker-thread loop and one authorized logical channel per
-  `run()`; registrations may omit the channel when the host/default or
-  `run(channel=...)` identifies it unambiguously. Conflicting channels fail
-  before the first wait. At most 64 handlers and 16 distinct signal keys.
+- One worker-thread loop for up to eight authorized logical channels per
+  `run()`. Single-channel registrations may omit the channel when the
+  host/default or `run(channel=...)` identifies it unambiguously. With
+  multiple channels, every live registration must explicitly name its
+  channel and `run(channel=...)` must not conflict with registrations.
+  Timers are channel-independent. At most 64 handlers and 16 distinct
+  channel-specific signal keys. Signal history and timeout rearm/reset
+  are keyed by logical channel as well as typed message/signal identity.
   Routing indexes are worker-local; raw ID filtering is not yet a native
   subscription filter. The registry does not allocate another capture cursor.
 - Callbacks are serial, in registration order for handlers of the same
@@ -450,7 +468,9 @@ starts a worker, subscribes, activates a measurement or performs I/O.
   These callbacks are not evidence of actual bus silence or native
   deterministic triggers.
 - `run(stop=..., on_loss=..., on_signal_loss=...)` supports the existing
-  cooperative stop and loss reporting. Without an explicit signal omission
+  cooperative stop and loss reporting. Multi-channel mode calls
+  `on_loss(channel, total)`; single-channel mode keeps `on_loss(total)`.
+  Loss/omission resets only the affected channel's state. Without an explicit signal omission
   handler, an omission fails with `signal_page_truncated`. Do not mix
   registry handlers with explicit legacy event callbacks in the same loop;
   separate scripts or the legacy callback API remain available. No registry
@@ -463,11 +483,46 @@ one-shot timeout/rearm, loss handling, callback stop/failure, and routing
 through the existing callback loop with a deterministic synthetic wait.
 The Script engine workflow runs these on Windows/Linux. Full managed-worker
 IPC, GUI, performance and real hardware qualification remain separate.
-Native ID filters, actual bus-state/error-frame events, multi-channel event
-dispatch, native timeout/trigger scheduling and replay time remain follow-up.
+Native ID filters, actual bus-state/error-frame events, multi-channel binary
+batches, native timeout/trigger scheduling and replay time remain follow-up.
 No tests, Rust formatting, Clippy or CI passes are claimed until observed.
 
 Review follow-up (#448, comment 7723105133): add deterministic registration and
 runtime rejection tests for deferred handlers, callable objects, partials,
 hidden coroutine returns and registered-loop auxiliary callbacks. Exact-head
 CI and combined integration with #443 still required.
+
+### Combined multi-channel decorator and review evidence
+
+```python
+import canexus
+
+@canexus.on_message(channel="CAN1", can_id=0x123)
+def on_raw(frame):
+    canexus.write(frame["data"])
+
+@canexus.on_signal_change("VehicleSpeed", channel="CAN2", can_id=0x123)
+def on_speed(old, new):
+    canexus.write(f"CAN2: {old} -> {new}")
+
+@canexus.on_message_timeout(channel="CAN2", can_id=0x123, timeout_ms=500)
+def missing():
+    canexus.write("CAN2 message missing", level="warning")
+
+canexus.run(on_loss=lambda channel, total: canexus.write(f"{channel}: {total} lost"))
+```
+
+#448 review 7723105133 addressed: reject async/generator callback functions and
+callable objects; explicitly fail wrappers returning deferred execution, close
+native coroutine objects and preserve ordinary async Python outside callbacks.
+The combined branch reuses the same validation for raw/DBC/timer/loss/stop
+callbacks. Dedicated regression tests cover mixed raw and decoded channels,
+selector and byte limits before dequeue, same-ID signal isolation, per-channel
+loss/timeout rearm, async rejection and actual multi-loop cancellation.
+Local isolated CPython 3.13.5 tests: four review checks and six multi-channel
+checks passed with warnings treated as errors, using copied worker declarations
+and synthetic IPC. Fingerprints: single registry eb44ceb0 (9802 chars),
+combined registry d4d64bf0 (12072 chars), combined wait/loop 8dcb82cf (7457 chars).
+No local full checkout/Cargo/Rustfmt, hardware, independent review or measured
+performance claim. #453 remains draft and depends on #443, #448 and #451.
+Fresh combined-head CI and integration reconciliation are required.

@@ -267,6 +267,32 @@ class EventDecoratorTests(unittest.TestCase):
             registry.run(stop=lambda: deferred)
         self.assertEqual(inspect.getcoroutinestate(deferred), inspect.CORO_CLOSED)
 
+    def test_actual_multi_loop_registry_routes_and_stops(self):
+        names = {"_EventRegistry", "_channel_params", "_channel_set",
+                 "_channel_signal_params", "signal_key", "_signal_keys",
+                 "ScriptApiError", "run_can_channels", "_byte_budget",
+                 "_wait_timeout"}
+        parsed = ast.parse(WORKER.read_text(encoding="utf-8"))
+        nodes = [node for node in parsed.body if getattr(node, "name", None) in names]
+        received = []
+        waiter = Mock(side_effect=[
+            {"logical_channel": "CAN1", "next_start_index": 1,
+             "overflow_events": 0, "frames": [dict(frame(), logical_channel="CAN1")]},
+            {"logical_channel": "CAN2", "next_start_index": 0,
+             "overflow_events": 0, "frames": [dict(frame(), logical_channel="CAN2",
+                 signals_omitted=0, signals=[{"name": "Speed", "physical": 42}])]},
+        ])
+        namespace = {"time": Clock(), "_MAX_RESPONSE": 65536, "wait_can_any": waiter}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER), "exec"), namespace)
+        registry = namespace["_EventRegistry"]()
+        registry.on_message(can_id=0x123, channel="CAN1")(
+            lambda frame: received.append(frame["logical_channel"]))
+        registry.on_signal("Speed", can_id=0x123, channel="CAN2")(
+            lambda signal, frame: received.append(signal["physical"]))
+        registry.run(stop=lambda: len(received) == 2)
+        self.assertEqual(received, ["CAN1", 42])
+        self.assertEqual(waiter.call_count, 2)
+
     def test_multi_channel_signal_identity_and_loss_are_channel_local(self):
         calls = []
 
