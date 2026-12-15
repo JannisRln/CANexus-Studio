@@ -1642,12 +1642,25 @@ def choose_project_folder(directory):
         assert poll(lambda _: dispatch(), "test portal did not start") == [True]
         click("Browse folders…")
 
+        def requested(_nodes):
+            dispatch()
+            return True if requests else None
+
+        # The AT-SPI action can be dropped while the window is still settling
+        # after startup; repeat it only if the portal saw no request at all,
+        # so a second chooser is never opened.
+        try:
+            poll(requested, "Browse folders… sent no portal request", timeout=4)
+        except AssertionError:
+            click("Browse folders…")
+            poll(requested, "Browse folders… sent no portal request after a repeated action")
+
         def selected(nodes):
             dispatch()
             if trace_entry_value(nodes, "Project folder") == str(directory):
                 return True
 
-        poll(selected, "native chooser did not populate Project folder")
+        poll(selected, f"native chooser did not populate Project folder ({len(requests)} portal request(s))")
         assert len(requests) == 1, requests
         parent, title, options = requests[0]
         assert parent.startswith("x11:") and title == "Choose project folder", requests
