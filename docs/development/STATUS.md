@@ -13,6 +13,11 @@
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. Synthetic egui render only; no native GUI walkthrough.
 - Merged as `92a59224` (PR [#444](https://github.com/JannisRln/CANexus-Studio/pull/444)) after all 6 PR checks passed on `3460042a` (contains main `eb4c53f3`).
 
+## DEV-033 — Ethernet payload ownership across capture restart
+
+- In Progress, Codex on `test/DEV-033-restart-budget` from `92a5922`. Owns the restart regression in `network_fixture_integration.rs` for REQ-NET-014 using existing AppService and ResourceManager contracts.
+- Linux: all 15 tests across `network_fixture_integration` and `ethernet_capture_session` passed, as did targeted Clippy with warnings denied and the publication comparison (16,384 observations per transport). No SDK or physical Ethernet qualification.
+
 ## DEV-030 — Independent Windows MDF4 reader
 
 - In Progress, Codex on `test/DEV-030-qualification` from `34bd407`. Scope: Windows reader dependencies and qualification workflow for REQ-LOG-001/003/004/005 using the native recorder from #276.
