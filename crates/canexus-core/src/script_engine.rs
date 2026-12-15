@@ -1696,16 +1696,16 @@ assert body["overflow_events"] == 0
 body_stats = canexus.subscription_stats(channel="body")
 assert body_stats["received_events"] == 1 and body_stats["overflow_events"] == 0
 assert body_stats["pending_events"] == 0 and body_stats["peak_pending_batches"] == 1
-while True:
-    try:
-        page = cache.refresh()
-    except canexus.ScriptApiError as error:
-        if error.code not in ("unavailable", "rate_limited"):
-            raise
-    else:
-        if page["frames"]:
-            break
-    time.sleep(0.02)
+# A signal callback requests stop while a frame callback is still pending.
+# The decoded sample remains available, but no later callback may run.
+stopped_signals, late_frames = [], []
+canexus.run(cache=cache,
+            on_signal=lambda signal, frame: stopped_signals.append(signal),
+            on_frame=late_frames.append,
+            stop=lambda: bool(stopped_signals))
+assert len(stopped_signals) == 1
+assert "error" in stopped_signals[0]
+assert late_frames == [], late_frames
 sample = cache.get(speed)
 assert sample["frame"]["sequence"] == 3
 assert "error" in sample["signal"] and "physical" not in sample["signal"]
