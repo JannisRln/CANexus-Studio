@@ -16,6 +16,9 @@ pub mod can_lifecycle;
 /// Shared CAN host routing for independent XCP owners.
 pub mod can_host;
 
+/// Deterministic per-ECU connect, retry and health policy.
+pub mod connection_policy;
+
 /// Predefined DAQ control and typed CAN DTO measurement decoding.
 pub mod daq;
 

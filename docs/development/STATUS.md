@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-017 / DEV-012 — Headless XCP connection policy supervisor (2026-12-15)
+
+- In Progress; owner/session: XCP requirements/design follow-up session; branch `claude/kind-wozniak-m76y2d`, base main `3a1ed57`. Owned scope: new `crates/canexus-core/src/xcp/connection_policy.rs`, its module line in `xcp.rs`, [increment note](DEV-017-xcp-connection-policy.md). REQ-XCP-UX-010/011/012 partial (deterministic manual-default/opt-in connect, eligibility gates, generations, one outstanding command, bounded backoff, explicit-disconnect/Stop-all/Measurement-Stop suppression and fencing, health check policy); no requirement or task status promoted. Does not touch #462/#466/#475 XCP UI, artifact or CAN host files.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2547 passed, 0 failed, 57 ignored (18 new); `python scripts/check_project_state.py` valid (42 tasks). Runtime/desktop binding and virtual-ECU A10–A12 acceptance open.
+
 ## CI — Desktop workflow intermittent-failure hardening (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/ci-desktop-flakes`, base main `d0933079` (after #473). Owned scope: `.github/workflows/craft-desktop-proof.yml` (Linux test packages), `crates/canexus-studio/packaging/test_windows_accessibility.ps1` (docking command enable wait, keyboard traversal budget), `crates/canexus-studio/packaging/test_x11_workflow.py` (portal request detection). No product code, assertion or requirement change.
