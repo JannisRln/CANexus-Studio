@@ -1772,6 +1772,7 @@ mod tests {
             },
             "actions": [
                 {"id": "panel.describe", "title": "Panel description", "max_request_bytes": 0, "max_reply_bytes": 4096},
+                {"id": "trace_view.describe", "title": "Trace views", "max_request_bytes": 0, "max_reply_bytes": 4096},
                 {"id": "add", "title": "Add", "max_request_bytes": 1, "max_reply_bytes": 1},
                 {"id": "read", "title": "Read", "max_request_bytes": 0, "max_reply_bytes": 16}
             ],
