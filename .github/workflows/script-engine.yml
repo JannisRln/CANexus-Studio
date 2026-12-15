@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - 'crates/canexus-core/**'
+      - 'tests/test_script_event_decorators.py'
       - 'crates/canexus-cli/**'
       - 'crates/canexus-project/**'
       - '.github/workflows/script-engine.yml'
@@ -31,6 +32,8 @@ jobs:
         with:
           toolchain: '1.100.0'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Python event decorator regression tests
+        run: python -B -m unittest discover -s tests -p test_script_event_decorators.py -v
       - name: Script IPC and Python process fixtures
         run: cargo test --locked -p canexus-core --lib script_ -- --include-ignored
       - name: Headless CLI function tests

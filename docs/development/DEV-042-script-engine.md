@@ -374,3 +374,100 @@ wake, detach, stop and drain behavior separately. Exact combined-head
 workspace, Script engine, Python runtime qualification and applicable
 performance smoke CI required. No local Rust toolchain or full checkout,
 no requirement status promotion or physical/performance qualification.
+
+## Registered Python event handlers (2026-12-15)
+
+Owner requested a CAPL-like convenience API over the existing CPython event
+loop. Partial REQ-SCR-003/017/036; no change to requirement status, authorization,
+IPC, native jobs or measurement lifecycle. The legacy explicit
+`canexus.run(on_frame=..., ...)` and typed batch APIs remain unchanged for
+scripts without registered handlers.
+
+```python
+import canexus
+
+@canexus.on_message(channel="CAN1", can_id=0x123)
+def receive(frame):
+    canexus.write(frame["data"])
+
+@canexus.on_signal("VehicleSpeed", channel="CAN1", can_id=0x123)
+def observe(signal, frame):
+    canexus.write(signal.get("physical"))
+
+@canexus.on_signal_change("VehicleSpeed", channel="CAN1", can_id=0x123)
+def speed_changed(old, new):
+    if old <= 120 < new:
+        canexus.write("Speed threshold crossed", level="warning")
+
+@canexus.on_timer(interval_ms=100)
+def periodic():
+    pass
+
+@canexus.on_message_timeout(channel="CAN1", can_id=0x123, timeout_ms=500)
+def missing():
+    canexus.write("No matching message observed", level="warning")
+
+canexus.run()
+```
+
+For a prepared script, register at module scope and call `canexus.run()` inside
+an existing `canexus.measurement.on_start` hook; registering a decorator never
+starts a worker, subscribes, activates a measurement or performs I/O.
+
+- `on_message` and `on_message_timeout` match exact typed standard/extended
+  IDs; `extended=True` selects extended IDs. Default direction is `"rx"`;
+  use `"tx"` or `None` for both. Signal handlers select exact CAN ID and DBC
+  signal name, including ID format, via the existing host-side signal selector.
+  Bare ambiguous signal names are not accepted. The initial physical value
+  establishes a baseline without firing a change callback. Decode failures,
+  reported capture overflow and signal omissions invalidate the change
+  baseline, so the first subsequent value is not a continuous change.
+- One worker-thread loop and one authorized logical channel per
+  `run()`; registrations may omit the channel when the host/default or
+  `run(channel=...)` identifies it unambiguously. Conflicting channels fail
+  before the first wait. At most 64 handlers and 16 distinct signal keys.
+  Routing indexes are worker-local; raw ID filtering is not yet a native
+  subscription filter. The registry does not allocate another capture cursor.
+- Callbacks are serial, in registration order for handlers of the same
+  event kind/identity. For decoded pages the existing loop dispatches
+  signals before the frame callback. The same observation dictionary is
+  shared with matching handlers; handlers should treat it as read-only.
+  Handler exceptions propagate; cooperative stop is checked between
+  handlers. Registered handlers and their stop/loss/omission callbacks must
+  execute synchronously. Coroutine, async-generator and generator functions
+  (including callable objects) are rejected before dispatch; wrappers returning
+  deferred execution fail explicitly rather than silently discarding work.
+  Native coroutine objects are closed before raising. Ordinary Python async
+  programming outside registered callbacks and the legacy API are unchanged.
+  Register before entering the loop, not from a handler.
+- Timers/timeout periods are integer milliseconds, 10..3600000. Timers use
+  worker monotonic time, coalesce missed periods and do not provide hard
+  real-time or replay-clock timing. Multiple periods use the existing loop
+  timer with their GCD (minimum 10 ms) as the check interval. A timeout is a
+  **worker-observed** absence, starting when the loop begins; it fires once
+  until another matching frame is observed. Reported loss restarts pending
+  timeout deadlines; processing delay/backlog can still cause timeouts.
+  These callbacks are not evidence of actual bus silence or native
+  deterministic triggers.
+- `run(stop=..., on_loss=..., on_signal_loss=...)` supports the existing
+  cooperative stop and loss reporting. Without an explicit signal omission
+  handler, an omission fails with `signal_page_truncated`. Do not mix
+  registry handlers with explicit legacy event callbacks in the same loop;
+  separate scripts or the legacy callback API remain available. No registry
+  runs on the capture thread. Keep high-rate analytics on typed batches.
+
+Evidence: dedicated `tests/test_script_event_decorators.py` tests actual
+embedded declarations without starting IPC, including legacy delegation,
+typed matching, signal selection and reset, bounded registry, two timers,
+one-shot timeout/rearm, loss handling, callback stop/failure, and routing
+through the existing callback loop with a deterministic synthetic wait.
+The Script engine workflow runs these on Windows/Linux. Full managed-worker
+IPC, GUI, performance and real hardware qualification remain separate.
+Native ID filters, actual bus-state/error-frame events, multi-channel event
+dispatch, native timeout/trigger scheduling and replay time remain follow-up.
+No tests, Rust formatting, Clippy or CI passes are claimed until observed.
+
+Review follow-up (#448, comment 7723105133): add deterministic registration and
+runtime rejection tests for deferred handlers, callable objects, partials,
+hidden coroutine returns and registered-loop auxiliary callbacks. Exact-head
+CI and combined integration with #443 still required.

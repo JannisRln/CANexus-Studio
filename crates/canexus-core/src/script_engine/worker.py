@@ -755,6 +755,235 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
                 on_frame(frame)
 
 
+class _EventRegistry:
+    """Bounded convenience handlers over the existing single-channel event loop."""
+
+    def __init__(self):
+        self._handlers = []
+        self._running = False
+
+    @staticmethod
+    def _validate_handler(function):
+        import inspect
+
+        if not callable(function):
+            raise TypeError("event handler must be callable")
+        for candidate in (function, getattr(function, "__call__", None)):
+            if (inspect.iscoroutinefunction(candidate)
+                    or inspect.isasyncgenfunction(candidate)
+                    or inspect.isgeneratorfunction(candidate)):
+                raise TypeError("event handlers must be synchronous functions")
+
+    @staticmethod
+    def _invoke(function, *args):
+        import inspect
+
+        result = function(*args)
+        # A regular wrapper or callable may hide an async/generator body.
+        # Never silently discard an unexecuted callback or stop predicate.
+        if inspect.iscoroutine(result) or inspect.isgenerator(result):
+            result.close()
+            raise TypeError("event handler returned deferred execution")
+        if inspect.isawaitable(result) or inspect.isasyncgen(result):
+            raise TypeError("event handler returned deferred execution")
+        return result
+
+    def _register(self, kind, channel, key, direction, period):
+        _channel_params(channel)
+
+        def decorate(function):
+            if self._running:
+                raise RuntimeError("cannot register during an event loop")
+            self._validate_handler(function)
+            if len(self._handlers) >= 64:
+                raise ValueError("at most 64 registered handlers")
+            self._handlers.append((kind, channel, key, direction, period, function))
+            return function
+
+        return decorate
+
+    @staticmethod
+    def _period(milliseconds):
+        if type(milliseconds) is not int or not 10 <= milliseconds <= 3600000:
+            raise ValueError("interval must be 10..3600000 ms")
+        return milliseconds
+
+    @staticmethod
+    def _message_key(can_id, extended, direction):
+        if direction not in (None, "rx", "tx"):
+            raise ValueError("direction must be rx, tx or None")
+        return signal_key(can_id, "_", extended=extended)[:2]
+
+    def on_message(self, *, can_id, channel=None, extended=False, direction="rx"):
+        """Register a handler for an exact typed CAN ID and optional direction."""
+        key = self._message_key(can_id, extended, direction)
+        return self._register("message", channel, key, direction, None)
+
+    def on_signal(self, name, *, can_id, channel=None, extended=False):
+        """Register a handler receiving a selected decoded signal and its frame."""
+        key = signal_key(can_id, name, extended=extended)
+        return self._register("signal", channel, key, None, None)
+
+    def on_signal_change(self, name, *, can_id, channel=None, extended=False):
+        """Register a handler receiving old and new observed physical values."""
+        key = signal_key(can_id, name, extended=extended)
+        return self._register("change", channel, key, None, None)
+
+    def on_timer(self, *, interval_ms):
+        """Register a periodic worker-monotonic orchestration timer."""
+        return self._register("timer", None, None, None, self._period(interval_ms))
+
+    def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
+                           extended=False, direction="rx"):
+        """Notify once per absence of matching observed messages until rearmed."""
+        key = self._message_key(can_id, extended, direction)
+        return self._register("timeout", channel, key, direction,
+                              self._period(timeout_ms))
+
+    def run(self, **kwargs):
+        """Run registered handlers, or delegate unchanged to the legacy API."""
+        if not self._handlers:
+            return run(**kwargs)
+        if self._running:
+            raise RuntimeError("event loop already running")
+        allowed = {"channel", "stop", "poll_ms", "batch_size", "max_bytes",
+                   "on_loss", "on_signal_loss"}
+        if set(kwargs) - allowed:
+            raise TypeError("registered handlers cannot be mixed with explicit callbacks")
+        channel = kwargs.pop("channel", None)
+        _channel_params(channel)
+        stop = kwargs.get("stop")
+        loss_handler = kwargs.pop("on_loss", None)
+        omission_handler = kwargs.pop("on_signal_loss", None)
+        for function in (stop, loss_handler, omission_handler):
+            if function is not None:
+                self._validate_handler(function)
+        handlers = tuple(self._handlers)
+        channels = {h[1] for h in handlers if h[1] is not None}
+        if channel is not None:
+            channels.add(channel)
+        if len(channels) > 1:
+            raise ValueError("registered event loop supports one logical channel")
+        channel = next(iter(channels), None)
+        signal_keys = tuple(dict.fromkeys(
+            h[2] for h in handlers if h[0] in ("signal", "change")
+        ))
+        if len(signal_keys) > 16:
+            raise ValueError("at most 16 distinct selected signals")
+        # Pre-index exact typed identities once, rather than scan all
+        # registered handlers on every frame or decoded sample.
+        frame_handlers = {}
+        signal_handlers = {}
+        for i, handler in enumerate(handlers):
+            kind, _, key, _, _, _ = handler
+            if kind in ("message", "timeout"):
+                frame_handlers.setdefault(key, []).append(i)
+            elif kind in ("signal", "change"):
+                signal_handlers.setdefault(key, []).append(i)
+        periods = {i: h[4] / 1000 for i, h in enumerate(handlers)
+                   if h[4] is not None}
+        if loss_handler is not None and not (frame_handlers or signal_keys):
+            raise ValueError("on_loss requires a live handler")
+        if omission_handler is not None and not signal_keys:
+            raise ValueError("on_signal_loss requires a signal handler")
+        previous = {}
+        now = time.monotonic()
+        deadlines = {i: now + period for i, period in periods.items()}
+
+        def stopped():
+            return stop is not None and self._invoke(stop)
+
+        def dispatch_frame(frame):
+            key = (frame["can_id"], frame["extended"])
+            direction = frame["direction"]
+            matches = [i for i in frame_handlers.get(key, ())
+                       if handlers[i][3] in (None, direction)]
+            if not matches:
+                return
+            now = time.monotonic()
+            for i in matches:
+                if handlers[i][0] == "timeout":
+                    deadlines[i] = now + periods[i]
+            for i in matches:
+                if stopped():
+                    return
+                if handlers[i][0] == "message":
+                    self._invoke(handlers[i][5], frame)
+
+        def dispatch_signal(signal, frame):
+            key = (frame["can_id"], frame["extended"], signal["name"])
+            old = previous.get(key)
+            value = signal.get("physical")
+            if value is None:
+                previous.pop(key, None)
+            else:
+                previous[key] = value
+            for i in signal_handlers.get(key, ()):
+                if stopped():
+                    return
+                kind, _, _, _, _, function = handlers[i]
+                if kind == "signal":
+                    self._invoke(function, signal, frame)
+                elif kind == "change" and old is not None and value is not None and old != value:
+                    self._invoke(function, old, value)
+
+        def dispatch_timer():
+            for i, period in periods.items():
+                if stopped():
+                    return
+                now = time.monotonic()
+                deadline = deadlines.get(i)
+                if deadline is None or now < deadline:
+                    continue
+                if handlers[i][0] == "timeout":
+                    del deadlines[i]
+                else:
+                    deadlines[i] = deadline + (int((now - deadline) / period) + 1) * period
+                self._invoke(handlers[i][5])
+
+        def dispatch_loss(total):
+            previous.clear()
+            now = time.monotonic()
+            for i in tuple(deadlines):
+                if handlers[i][0] == "timeout":
+                    deadlines[i] = now + periods[i]
+            if loss_handler is not None and not stopped():
+                self._invoke(loss_handler, total)
+
+        def dispatch_omission(count, frame):
+            previous.clear()
+            if stopped():
+                return
+            if omission_handler is None:
+                raise ScriptApiError("signal_page_truncated")
+            self._invoke(omission_handler, count, frame)
+
+        # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
+        # avoids a busy loop for relatively prime intervals.
+        from math import gcd
+        tick = max(10, gcd(*(h[4] for h in handlers if h[4] is not None))) if periods else 100
+        if stop is not None:
+            kwargs["stop"] = stopped
+        self._running = True
+        try:
+            return run(
+                channel=channel,
+                on_frame=dispatch_frame if frame_handlers else None,
+                on_signal=dispatch_signal if signal_keys else None,
+                signals=signal_keys or None,
+                on_timer=dispatch_timer if periods else None,
+                interval_ms=tick,
+                on_loss=dispatch_loss if frame_handlers or signal_keys else None,
+                on_signal_loss=dispatch_omission if signal_keys else None,
+                **kwargs,
+            )
+        finally:
+            self._running = False
+
+
+_events = _EventRegistry()
+
+
 # Inject only the host-owned API into the interpreter. No ECU-side install.
 sdk = types.ModuleType("canexus")
 sdk.__doc__ = "Internal CANexus-Studio script API, IPC revision 1."
@@ -779,7 +1008,12 @@ sdk.poll_signals = poll_signals
 sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
 sdk.SignalCache = SignalCache
-sdk.run = run
+sdk.on_message = _events.on_message
+sdk.on_signal = _events.on_signal
+sdk.on_signal_change = _events.on_signal_change
+sdk.on_timer = _events.on_timer
+sdk.on_message_timeout = _events.on_message_timeout
+sdk.run = _events.run
 _install_runtime_support(sdk)
 sys.modules["canexus"] = sdk
 

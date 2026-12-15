@@ -881,6 +881,8 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 
 ## DEV-042 — Python script engine and function-test runner
 
+- Event decorator increment (2026-12-15): Python SDK session, `feat/DEV-042-python-event-decorators`, base `7d256e0b`; partial REQ-SCR-003/017/036. Own registry/SDK exports in `worker.py`, dedicated decorator tests and Script engine CI test step; coordinate #443, which owns the existing callback loop and snapshot budgets. Reuse its loop without changing its dispatch implementation. No native scheduler, bus-state, authorization or GUI changes. DEV-042 stays In Progress; exact-head CI and combined integration pending.
+
 - Multi-channel IPC increment (2026-12-15): DEV-042 script data-plane session, `feat/DEV-042-multi-channel-ipc`, stacked on #443 and #451; partial REQ-SCR-030/036. Own only new wait_can_any host/SDK entry point and dedicated regression fixtures; existing single-channel methods, grants and callback registry remain authoritative. Do not integrate before both dependencies; exact combined-head CI required. DEV-042 remains In Progress.
 
 - Multi-channel wait prerequisite (2026-12-15): DEV-042 core session agent, `feat/DEV-042-multi-channel-wait`, base `eb4c53f3`. Partial REQ-SCR-036; own `session.rs` readiness primitive and its capture-session integration tests only. Use existing session condition variable, no new queues, no dequeue or authorization change. IPC/SDK adoption depends on #443/#448 integration; no multi-channel script API completion claim. Exact-head workspace CI pending; DEV-042 remains In Progress.
