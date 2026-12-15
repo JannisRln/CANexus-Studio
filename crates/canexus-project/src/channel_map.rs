@@ -318,13 +318,23 @@ impl LocalChannelMap {
     }
 
     /// Loads the store. A missing file is an empty map; every other problem is
-    /// a typed error and nothing is modified.
+    /// a typed error and nothing is modified. Only regular files are read.
+    ///
+    /// The metadata checks avoid opening ordinary non-file targets such as
+    /// directories or pipes, but are not an atomic filesystem sandbox.
     pub fn load(path: &Path) -> Result<Self, MapError> {
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
+            Err(error) => return Err(io_error(&error)),
+        };
+        check_store_metadata(&metadata)?;
         let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
             Err(error) => return Err(io_error(&error)),
         };
+        check_store_metadata(&file.metadata().map_err(|error| io_error(&error))?)?;
         let mut bytes = Vec::new();
         file.take(MAX_MAP_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -489,6 +499,7 @@ impl LocalChannelMap {
 
     /// Sets (or replaces) the mapping of `channel` in `project`. `label` is an
     /// optional informational project name (not part of the identity).
+    /// A rejected change leaves the complete map unchanged.
     pub fn set_mapping(
         &mut self,
         project: &ProjectKey,
@@ -497,7 +508,8 @@ impl LocalChannelMap {
         selector: DeviceSelector,
     ) -> Result<(), MapError> {
         check_channel_name(channel)?;
-        if !self.projects.contains_key(project) && self.projects.len() >= MAX_MAPPED_PROJECTS {
+        let project_existed = self.projects.contains_key(project);
+        if !project_existed && self.projects.len() >= MAX_MAPPED_PROJECTS {
             return Err(MapError::LimitExceeded("too many projects".to_owned()));
         }
         let entry = self.projects.entry(project.clone()).or_default();
@@ -518,7 +530,7 @@ impl LocalChannelMap {
                 Some(old) => entry.channels.insert(channel.to_owned(), old),
                 None => entry.channels.remove(channel),
             };
-            if entry.channels.is_empty() {
+            if !project_existed {
                 self.projects.remove(project);
             }
             return Err(MapError::TooLarge);
@@ -526,13 +538,14 @@ impl LocalChannelMap {
         Ok(())
     }
 
-    /// Removes one mapping; returns whether it existed. Empty projects are dropped.
+    /// Removes one mapping; returns whether it existed. A project is dropped
+    /// when its final mapping is removed. Missing mappings leave the map unchanged.
     pub fn remove_mapping(&mut self, project: &ProjectKey, channel: &str) -> bool {
         let Some(entry) = self.projects.get_mut(project) else {
             return false;
         };
         let removed = entry.channels.remove(channel).is_some();
-        if entry.channels.is_empty() {
+        if removed && entry.channels.is_empty() {
             self.projects.remove(project);
         }
         removed
@@ -594,6 +607,19 @@ impl LocalChannelMap {
     }
 }
 
+fn check_store_metadata(metadata: &fs::Metadata) -> Result<(), MapError> {
+    if !metadata.is_file() {
+        return Err(MapError::Io {
+            kind: io::ErrorKind::InvalidInput,
+            message: "channel map is not a regular file".to_owned(),
+        });
+    }
+    if metadata.len() > MAX_MAP_FILE_BYTES {
+        return Err(MapError::TooLarge);
+    }
+    Ok(())
+}
+
 fn check_channel_name(name: &str) -> Result<(), MapError> {
     if name.is_empty() || name.len() > MAX_CHANNEL_NAME_LEN || name.chars().any(char::is_control) {
         return Err(MapError::InvalidChannel(
@@ -642,4 +668,73 @@ fn quote(out: &mut String, text: &str) {
         }
     }
     out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_change_preserves_existing_label_only_project() {
+        let target = ProjectKey::from_text("/fixture/target/canexus.toml").unwrap();
+        let mut map = LocalChannelMap::new();
+        map.projects.insert(
+            target.clone(),
+            ProjectMap {
+                label: Some("original".to_owned()),
+                channels: ChannelEntries::new(),
+            },
+        );
+
+        // Fill the serialized store with valid, label-free project entries.
+        // Their ASCII keys contain no characters requiring TOML escaping.
+        let overhead = "\n[projects.\"".len() + "\"]\n".len();
+        let mut remaining = MAX_MAP_FILE_BYTES as usize - map.render().len();
+        for index in 0..MAX_MAPPED_PROJECTS - 1 {
+            let prefix = format!("/fixture/{index}/");
+            if remaining < overhead + prefix.len() {
+                break;
+            }
+            let length = (remaining - overhead).min(MAX_PROJECT_KEY_LEN);
+            let name = format!("{prefix}{}", "x".repeat(length - prefix.len()));
+            let key = ProjectKey::from_text(&name).unwrap();
+            map.projects.insert(key, ProjectMap::default());
+            remaining -= overhead + length;
+        }
+
+        let serialized = map.render();
+        assert_eq!(serialized.len(), MAX_MAP_FILE_BYTES as usize - remaining);
+        assert!(remaining < 64);
+        assert_eq!(LocalChannelMap::parse(&serialized).unwrap(), map);
+        let before = map.clone();
+        let selector = DeviceSelector::new("virtual", "v0", None).unwrap();
+
+        assert_eq!(
+            map.set_mapping(&target, Some("changed"), "CAN1", selector),
+            Err(MapError::TooLarge)
+        );
+        assert_eq!(map, before);
+        assert_eq!(map.render(), serialized);
+    }
+
+    #[test]
+    fn removing_missing_mapping_preserves_label_only_project() {
+        let target = ProjectKey::from_text("/fixture/canexus.toml").unwrap();
+        let mut map = LocalChannelMap::new();
+        map.projects.insert(
+            target.clone(),
+            ProjectMap {
+                label: Some("original".to_owned()),
+                channels: ChannelEntries::new(),
+            },
+        );
+        let before = map.clone();
+        assert!(!map.remove_mapping(&target, "CAN1"));
+        assert_eq!(map, before);
+
+        let selector = DeviceSelector::new("virtual", "v0", None).unwrap();
+        map.set_mapping(&target, None, "CAN1", selector).unwrap();
+        assert!(map.remove_mapping(&target, "CAN1"));
+        assert!(map.projects.is_empty());
+    }
 }
