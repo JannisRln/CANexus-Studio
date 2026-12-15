@@ -870,6 +870,8 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 
 ## DEV-042 — Python script engine and function-test runner
 
+- #443 continuation (snapshot byte budgets, 2026-12-15): same owner/branch, prior head `e6aefa18`, main `7d256e0b`. Own `script_ipc.rs` snapshot request/response bounds and matching SDK `worker.py`, existing core/Python fixtures and DEV evidence. REQ-SCR-030/036 partial; explicit snapshot byte budget was silently ignored by `SignalCache.refresh` when no timeout was selected. Reuse existing wait-page bounds and shared cursor; preserve nonblocking rate limits and authorization. No new transport, scheduler, public SDK version or requirement promotion. Exact-head CI required.
+
 - #443 continuation (2026-12-15): same callback regression owner/branch, prior head `948d04d8`, main observed `7d256e0b` (only workflow/agent documentation changes). Extend owned callback dispatch to the post-wait cancellation boundary of JSON and typed CAN batches; add deterministic Python tests in `tests/test_python_runtime_qualification.py` and extend the existing virtual CAN regression. REQ-SCR-030/036/037 partial, no security or host lifecycle changes. Fresh exact-head CI required.
 
 - Callback stop boundary follow-up (2026-12-15): owner/session DEV-042 callback regression; branch `fix/DEV-042-callback-stop-boundary`, base `34bd4078`. Own only `script_engine/worker.py` callback dispatch and the existing SDK CAN/DBC regression fixture in `script_engine.rs`; no host lifecycle, permission, scheduler or GUI changes. REQ-SCR-030/036 partial; exact-head Windows/Linux workspace and script workflow required. Local Git checkout and Rust toolchain unavailable. DEV-042 remains In Progress.
