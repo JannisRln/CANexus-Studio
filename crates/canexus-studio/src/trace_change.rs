@@ -67,6 +67,15 @@ impl Change {
     }
 }
 
+/// Change of a Fixed row since its previous occurrence; unavailable history
+/// between the two makes it Unknown rather than a comparison across the gap.
+pub(crate) fn row_change(slots: &[DbcSlot], row: &crate::trace_projection::TraceRow<'_>) -> Change {
+    if row.previous.is_some() && row.gap_since_previous {
+        return Change::Unknown("history gap since the previous occurrence".to_owned());
+    }
+    compare(slots, row.previous, row.event)
+}
+
 /// Compares `event` with `previous`, the preceding frame of the same message
 /// identity, through the enabled DBC definitions `slots`.
 pub(crate) fn compare(

@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace history-gap fence for Fixed comparisons (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-gap-fence`, stacked on `claude/dev-025-reference-compare` (#470, head `d96842b8`). Owned scope: `TraceRow::gap_since_previous`, `trace_projection::fence_gaps`, `trace_change::row_change` and its use by the Change column, Changed only and highlighting, [register](DEV-025-semantic-trace.md) increment 13. REQ-TRACE-069 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2519 passed, 0 failed, 57 ignored (1 new); `python scripts/check_project_state.py` valid (42 tasks). PR not yet opened (waits for #470).
+
 ## DEV-025 — Semantic Trace pinned-reference comparison column (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-025-reference-compare`, base main `61aa3d7b` (after #468). Owned scope: `Column::Reference` (controls, layout width, label/help), `ViewContext::reference`, `reference_cell`, dynamic column in `Trace::drawn_columns`, row-menu items, `CommandId::TraceSetReference`/`TraceClearReference`, [register](DEV-025-semantic-trace.md) increment 12. REQ-TRACE-069 partial; no requirement status promoted.
