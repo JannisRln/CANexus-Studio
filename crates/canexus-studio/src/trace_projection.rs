@@ -48,7 +48,7 @@ impl<'a> TraceRow<'a> {
 }
 
 /// Key of a Fixed row: what makes two frames "the same message".
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct MessageIdentity {
     source: SourceId,
     channel: ChannelId,

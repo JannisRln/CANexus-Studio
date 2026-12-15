@@ -51,6 +51,7 @@ mod spill_ui;
 mod trace_bookmarks;
 mod trace_bus_events;
 mod trace_change;
+mod trace_change_marks;
 mod trace_controls;
 mod trace_export;
 mod trace_filter_groups;
@@ -237,6 +238,8 @@ struct Trace {
     selected_in: TraceMode,
     /// Immutable user-selected comparison frame, scoped to this view/session.
     diff_reference: Option<Observed<CanFrame>>,
+    /// Presentation-time change highlight state of the Fixed rows.
+    change_marks: trace_change_marks::ChangeMarks,
     /// Bus-event display state of this view (REQ-TRACE-019).
     bus_events: trace_bus_events::BusEventView,
     jump_to_live_pending: bool,
@@ -290,6 +293,7 @@ impl Default for Trace {
             selected: None,
             selected_in: TraceMode::Chronological,
             diff_reference: None,
+            change_marks: trace_change_marks::ChangeMarks::default(),
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
@@ -491,7 +495,12 @@ impl Trace {
         let filters = controls.parse_filters_with(ctx.dbc)?;
         rows.retain(|row| filters.matches(row, ctx));
         if self.changed_only() {
-            rows.retain(|row| trace_change::row_change(ctx.dbc, row).is_changed());
+            let unknown = self.controls.changed_unknown;
+            rows.retain(|row| match trace_change::row_change(ctx.dbc, row) {
+                trace_change::Change::Changed { .. } => true,
+                trace_change::Change::Unknown(_) => unknown,
+                trace_change::Change::Unchanged => false,
+            });
         }
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
@@ -1811,33 +1820,58 @@ impl Panels<'_> {
             Self::profile_column_menu(ui, trace, panel, prefix);
         }
         if trace.mode == TraceMode::Fixed {
-            let highlight = &mut trace.controls.highlight_seconds;
+            let highlight = &mut trace.controls.highlight_ms;
             let text = highlight.map_or_else(
                 || "Highlight changes: Off".to_owned(),
-                |seconds| format!("Highlight changes: {seconds} s"),
+                |ms| format!("Highlight changes: {ms} ms"),
             );
             egui::ComboBox::from_id_salt((*panel, "trace-change-highlight"))
                 .selected_text(text)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(highlight, None, "Off");
-                    for seconds in trace_controls::HIGHLIGHT_SECONDS {
-                        ui.selectable_value(highlight, Some(seconds), format!("{seconds} s"));
+                    for ms in trace_controls::HIGHLIGHT_MS {
+                        ui.selectable_value(highlight, Some(ms), format!("{ms} ms"));
                     }
                 })
                 .response
                 .accessible_name(format!("{prefix}Highlight changes"))
                 .on_hover_text(
-                    "Tint Fixed rows whose newest frame changed from the previous occurrence \
-                     within this time, measured against the newest drawn frame. The Change \
-                     column names what changed. Changes are not alarms.",
+                    "Briefly tint a Fixed row when a new frame that differs from the previous \
+                     occurrence is shown at the live page. The duration is display time, not \
+                     measurement time; rows seen for the first time, paging back and frozen \
+                     views do not flash. The Change column names what changed. Changes are \
+                     not alarms.",
                 );
-            ui.checkbox(&mut trace.controls.changed_only, "Changed only")
+            let controls = &mut trace.controls;
+            let selected = match (controls.changed_only, controls.changed_unknown) {
+                (false, _) => "Rows: All",
+                (true, false) => "Rows: Changed",
+                (true, true) => "Rows: Changed + Unknown",
+            };
+            egui::ComboBox::from_id_salt((*panel, "trace-changed-only"))
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (label, only, unknown) in [
+                        ("All", false, controls.changed_unknown),
+                        ("Changed", true, false),
+                        ("Changed + Unknown", true, true),
+                    ] {
+                        let current = controls.changed_only == only
+                            && (!only || controls.changed_unknown == unknown);
+                        if ui.selectable_label(current, label).clicked() {
+                            controls.changed_only = only;
+                            controls.changed_unknown = unknown;
+                        }
+                    }
+                })
+                .response
                 .accessible_name(format!("{prefix}Changed only"))
                 .on_hover_text(
-                    "Show only Fixed rows whose newest frame differs from the previous \
-                     occurrence of the same message on this page. Rows without a comparable \
-                     previous occurrence (first on the page, clock change, undecodable) are \
-                     hidden. View only: capture and recording are unaffected.",
+                    "Changed keeps only Fixed rows whose newest frame differs from the \
+                     previous occurrence of the same message on this page. Changed + Unknown \
+                     also keeps rows that cannot be compared (first on the page, history gap, \
+                     clock change, undecodable) as an explicit category; their Change cell \
+                     says why. View only: capture and recording are unaffected.",
                 );
         }
     }
@@ -2670,6 +2704,17 @@ impl Panels<'_> {
                     return;
                 }
             };
+            // Change highlighting runs on presentation time (REQ-TRACE-069).
+            let now = ui.input(|input| input.time);
+            let highlight_ms = trace.controls.highlight_ms.filter(|_| mode == TraceMode::Fixed);
+            if let Some(duration) = highlight_ms {
+                let live = trace.page_anchor == SequenceAnchor::Latest;
+                trace.change_marks.observe(dbc, &rows, live, now);
+                if let Some(remaining) = trace.change_marks.next_expiry(now, duration) {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+                }
+            }
             // The Fixed Semantic Age and Status columns read the drawn page
             // and, only at the live page, the current message timing.
             let age_reference = if mode == TraceMode::Fixed
@@ -3147,13 +3192,8 @@ impl Panels<'_> {
                     });
                     // A recent change tints the row in a neutral accent; it
                     // is information, not an alarm (REQ-TRACE-069).
-                    let recent_change = mode == TraceMode::Fixed
-                        && trace.controls.highlight_seconds.is_some_and(|seconds| {
-                            view.newest
-                                .and_then(|newest| newest.age_ns(&event.timestamp))
-                                .is_some_and(|age| age <= u64::from(seconds) * 1_000_000_000)
-                                && trace_change::row_change(dbc, row).is_changed()
-                        });
+                    let recent_change = highlight_ms
+                        .is_some_and(|duration| trace.change_marks.highlighted(row, now, duration));
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
                         if recent_change {
                             Some(theme.secondary_container)
@@ -7244,6 +7284,8 @@ impl App {
         self.comparison_trace.selected = None;
         self.trace.diff_reference = None;
         self.comparison_trace.diff_reference = None;
+        self.trace.change_marks.clear();
+        self.comparison_trace.change_marks.clear();
         self.trace.expansion.clear();
         self.comparison_trace.expansion.clear();
         self.trace.tools.reset_session();
@@ -11222,6 +11264,19 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].event.id, changed.id);
         assert!(same_identity(kept[0].event, &older));
+        // Changed + Unknown keeps the rows that cannot be compared as an
+        // explicit category; the unchanged repeat stays hidden.
+        trace.controls.changed_unknown = true;
+        let with_unknown = trace.rows_in(&with_change, 0, &view).unwrap();
+        assert!(with_unknown.len() > 1);
+        assert!(with_unknown.iter().all(|row| {
+            !matches!(
+                trace_change::row_change(&dbc, row),
+                trace_change::Change::Unchanged
+            )
+        }));
+        assert!(with_unknown.iter().any(|row| row.event.id == changed.id));
+        trace.controls.changed_unknown = false;
         // Chronological is never narrowed by the Fixed filter.
         trace.mode = TraceMode::Chronological;
         assert_eq!(
