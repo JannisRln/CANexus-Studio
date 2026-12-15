@@ -363,6 +363,8 @@ pub(crate) struct ViewContext<'a> {
     /// Message timing of the live position for the Status column; `None`
     /// while the view is frozen or paged back.
     pub(crate) timing: Option<&'a crate::msg_timing::TimingSnapshot>,
+    /// Per-message summary signals chosen in this view (Selected policy).
+    pub(crate) choices: &'a [crate::trace_profile::SummaryChoice],
 }
 
 impl Default for ViewContext<'_> {
@@ -378,6 +380,7 @@ impl Default for ViewContext<'_> {
             summary: crate::trace_profile::SummaryPolicy::default(),
             newest: None,
             timing: None,
+            choices: &[],
         }
     }
 }

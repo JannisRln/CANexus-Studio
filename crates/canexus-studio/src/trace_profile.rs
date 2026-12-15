@@ -170,11 +170,164 @@ const FALLBACK_BYTES: usize = 8;
 /// Interpretation cell of one frame: decoded signal preview, explicit
 /// decoding failure or the undecoded fallback. Decodes only `event`; call it
 /// for drawn rows.
+/// Most messages with a per-view summary selection.
+pub(crate) const MAX_CHOICES: usize = 64;
+
+/// Signals the user chose for the collapsed summary of one exact message
+/// identity (REQ-TRACE-063). Used by the Selected policy only; an
+/// unavailable chosen signal shows its reason and is never substituted.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SummaryChoice {
+    pub(crate) channel: u32,
+    pub(crate) id: u32,
+    pub(crate) extended: bool,
+    pub(crate) message: String,
+    pub(crate) signals: Vec<String>,
+}
+
+impl SummaryChoice {
+    fn matches(&self, event: &Observed<CanFrame>) -> bool {
+        let id = event.value.id();
+        event.channel.get() == self.channel
+            && id.raw() == self.id
+            && id.is_extended() == self.extended
+    }
+
+    fn valid(&self) -> bool {
+        let name = |text: &str| {
+            !text.trim().is_empty() && text.len() <= 128 && !text.chars().any(char::is_control)
+        };
+        name(&self.message)
+            && !self.signals.is_empty()
+            && self.signals.len() <= ALL_SIGNALS
+            && self.signals.iter().all(|signal| name(signal))
+    }
+}
+
+/// The choice for `event`'s identity, if any.
+pub(crate) fn choice_for<'a>(
+    choices: &'a [SummaryChoice],
+    event: &Observed<CanFrame>,
+) -> Option<&'a SummaryChoice> {
+    choices.iter().find(|choice| choice.matches(event))
+}
+
+/// Toggles `signal` in the summary choice of `event`'s message; removing the
+/// last chosen signal returns the message to the default summary. Returns
+/// false when the per-message or per-view limit prevents adding.
+pub(crate) fn toggle_choice(
+    choices: &mut Vec<SummaryChoice>,
+    event: &Observed<CanFrame>,
+    message: &str,
+    signal: &str,
+) -> bool {
+    if let Some(index) = choices.iter().position(|choice| choice.matches(event)) {
+        let choice = &mut choices[index];
+        if choice.message != message {
+            // A selection for a renamed message is replaced, not merged.
+            choice.message = message.to_owned();
+            choice.signals.clear();
+        }
+        if let Some(position) = choice.signals.iter().position(|name| name == signal) {
+            choice.signals.remove(position);
+            if choice.signals.is_empty() {
+                choices.remove(index);
+            }
+            return true;
+        }
+        if choice.signals.len() >= ALL_SIGNALS {
+            return false;
+        }
+        choice.signals.push(signal.to_owned());
+        return true;
+    }
+    if choices.len() >= MAX_CHOICES {
+        return false;
+    }
+    let id = event.value.id();
+    choices.push(SummaryChoice {
+        channel: event.channel.get(),
+        id: id.raw(),
+        extended: id.is_extended(),
+        message: message.to_owned(),
+        signals: vec![signal.to_owned()],
+    });
+    true
+}
+
+/// Keeps valid, distinct choices, at most [`MAX_CHOICES`].
+pub(crate) fn sanitize_choices(choices: Vec<SummaryChoice>) -> Vec<SummaryChoice> {
+    let mut kept: Vec<SummaryChoice> = Vec::new();
+    for choice in choices {
+        let duplicate = kept.iter().any(|other| {
+            other.channel == choice.channel
+                && other.id == choice.id
+                && other.extended == choice.extended
+        });
+        if kept.len() < MAX_CHOICES && choice.valid() && !duplicate {
+            kept.push(choice);
+        }
+    }
+    kept
+}
+
+/// Selected-policy summary of an explicit choice: the chosen signals in
+/// order, each with its value or the reason it is unavailable.
+fn chosen_summary(slots: &[DbcSlot], event: &Observed<CanFrame>, choice: &SummaryChoice) -> String {
+    let FrameSignals::Matched {
+        message,
+        entries,
+        frame_error,
+        ..
+    } = decode_frame(slots, event, usize::MAX)
+    else {
+        return fallback(event);
+    };
+    if let Some(error) = frame_error {
+        return format!("Undecodable: {error}");
+    }
+    if message != choice.message {
+        return format!(
+            "Summary selection was for {}; message is now {message}",
+            choice.message
+        );
+    }
+    let defined = crate::trace_signals::find_message(slots, event.channel, event.value.id());
+    choice
+        .signals
+        .iter()
+        .map(
+            |name| match entries.iter().find(|entry| &entry.name == name) {
+                Some(entry) => entry.line(),
+                None if defined.is_some_and(|(_, found)| {
+                    found
+                        .message
+                        .signals
+                        .iter()
+                        .any(|signal| &signal.name == name)
+                }) =>
+                {
+                    format!("{name} = inactive (multiplexed)")
+                }
+                None => format!("{name} = not defined"),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) fn interpretation(
     slots: &[DbcSlot],
     event: &Observed<CanFrame>,
     policy: SummaryPolicy,
+    choices: &[SummaryChoice],
 ) -> String {
+    if policy == SummaryPolicy::Selected {
+        if let Some(choice) = choice_for(choices, event) {
+            return bounded(chosen_summary(slots, event, choice));
+        }
+    }
     // One more signal than shown tells whether to report an overflow even
     // when the policy shows none.
     let limit = policy.limit();
@@ -511,15 +664,15 @@ mod tests {
         let slots = slots();
         let engine = frame(256, &[200, 0, 3, 1, 0, 0, 0, 0], CanFrameFlags::CLASSIC);
         assert_eq!(
-            interpretation(&slots, &engine, SummaryPolicy::Selected),
+            interpretation(&slots, &engine, SummaryPolicy::Selected, &[]),
             "Speed = 100 km/h, Gear = 3 … +1 more"
         );
         assert_eq!(
-            interpretation(&slots, &engine, SummaryPolicy::All),
+            interpretation(&slots, &engine, SummaryPolicy::All, &[]),
             "Speed = 100 km/h, Gear = 3, Mode = 1 (Eco)"
         );
         assert_eq!(
-            interpretation(&slots, &engine, SummaryPolicy::None),
+            interpretation(&slots, &engine, SummaryPolicy::None, &[]),
             "3 signal(s); expand for values"
         );
     }
@@ -529,34 +682,37 @@ mod tests {
         let slots = slots();
         let unknown = frame(0x7FF, &[1, 2, 3, 4, 5, 6, 7, 8], CanFrameFlags::CLASSIC);
         assert_eq!(
-            interpretation(&slots, &unknown, SummaryPolicy::Selected),
+            interpretation(&slots, &unknown, SummaryPolicy::Selected, &[]),
             "No DBC definition; data 01 02 03 04 05 06 07 08"
         );
         let empty = frame(0x7FF, &[], CanFrameFlags::CLASSIC);
         assert_eq!(
-            interpretation(&slots, &empty, SummaryPolicy::Selected),
+            interpretation(&slots, &empty, SummaryPolicy::Selected, &[]),
             "No DBC definition; no payload"
         );
         assert_eq!(
             interpretation(
                 &slots,
                 &frame(257, &[0, 0], CanFrameFlags::CLASSIC),
-                SummaryPolicy::All
+                SummaryPolicy::All,
+                &[]
             ),
             "No signals defined"
         );
         let short = frame(256, &[1], CanFrameFlags::CLASSIC);
-        let text = interpretation(&slots, &short, SummaryPolicy::Selected);
+        let text = interpretation(&slots, &short, SummaryPolicy::Selected, &[]);
         assert!(text.contains("unavailable"), "{text}");
         // Without a DBC every frame falls back.
-        assert!(interpretation(&[], &short, SummaryPolicy::All).starts_with("No DBC definition"));
+        assert!(
+            interpretation(&[], &short, SummaryPolicy::All, &[]).starts_with("No DBC definition")
+        );
     }
 
     #[test]
     fn long_fd_payloads_are_elided_in_the_fallback() {
         let data = [0xAB; 64];
         let fd = frame(0x7FF, &data, CanFrameFlags::FD);
-        let text = interpretation(&[], &fd, SummaryPolicy::Selected);
+        let text = interpretation(&[], &fd, SummaryPolicy::Selected, &[]);
         assert_eq!(text, "No DBC definition; data AB AB AB AB AB AB AB AB …");
         assert!(text.chars().count() <= MAX_SUMMARY_CHARS);
     }
@@ -733,5 +889,57 @@ mod tests {
         assert!(resolve_provider(&[], &binding)
             .unwrap_err()
             .contains("not active"));
+    }
+
+    #[test]
+    fn chosen_summary_signals_override_defaults_and_report_unavailable_choices() {
+        let slots = slots();
+        let engine = frame(256, &[200, 0, 3, 1, 0, 0, 0, 0], CanFrameFlags::CLASSIC);
+        let mut choices = Vec::new();
+        assert!(toggle_choice(&mut choices, &engine, "Engine", "Mode"));
+        assert!(toggle_choice(&mut choices, &engine, "Engine", "Speed"));
+        // Chosen order, not definition order; only for the Selected policy.
+        assert_eq!(
+            interpretation(&slots, &engine, SummaryPolicy::Selected, &choices),
+            "Mode = 1 (Eco), Speed = 100 km/h"
+        );
+        assert!(interpretation(&slots, &engine, SummaryPolicy::All, &choices).starts_with("Speed"));
+        // Another channel of the same identifier keeps the default summary.
+        let mut other = engine;
+        other.channel = canexus_core::event::ChannelId::new(3);
+        assert!(
+            interpretation(&slots, &other, SummaryPolicy::Selected, &choices).starts_with("Speed")
+        );
+        // A chosen signal the DBC no longer defines is named, not replaced.
+        choices[0].signals.push("Torque".into());
+        assert_eq!(
+            interpretation(&slots, &engine, SummaryPolicy::Selected, &choices),
+            "Mode = 1 (Eco), Speed = 100 km/h, Torque = not defined"
+        );
+        choices[0].message = "Motor".into();
+        assert_eq!(
+            interpretation(&slots, &engine, SummaryPolicy::Selected, &choices),
+            "Summary selection was for Motor; message is now Engine"
+        );
+        // Toggling on a renamed selection starts over; removing the last
+        // signal returns the message to the default summary.
+        assert!(toggle_choice(&mut choices, &engine, "Engine", "Gear"));
+        assert_eq!(choices[0].signals, ["Gear"]);
+        assert!(toggle_choice(&mut choices, &engine, "Engine", "Gear"));
+        assert!(choices.is_empty());
+        // Limits and load validation.
+        for index in 0..ALL_SIGNALS {
+            assert!(toggle_choice(
+                &mut choices,
+                &engine,
+                "Engine",
+                &format!("S{index}")
+            ));
+        }
+        assert!(!toggle_choice(&mut choices, &engine, "Engine", "Extra"));
+        let mut invalid = choices[0].clone();
+        invalid.signals.clear();
+        let kept = sanitize_choices(vec![invalid, choices[0].clone(), choices[0].clone()]);
+        assert_eq!(kept, choices);
     }
 }

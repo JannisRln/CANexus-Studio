@@ -9,7 +9,7 @@ use crate::dbc_library::DbcSlot;
 use crate::trace_filter_groups::{Compiled, FilterGroups};
 use crate::trace_format::{flags_bits, NumberBase, TimeMode, ViewContext};
 use crate::trace_pins::{self, SignalPin};
-use crate::trace_profile::{SummaryPolicy, TraceProfile};
+use crate::trace_profile::{self, SummaryChoice, SummaryPolicy, TraceProfile};
 use crate::trace_projection::{TraceMode, TraceRow};
 use crate::trace_signal_filter::{self, SignalFilter, SIGNAL_FILTER_MAX};
 
@@ -101,6 +101,8 @@ pub(crate) struct TraceControls {
     pub(crate) provider: Option<trace_view::Binding>,
     /// Pinned signal rows of Fixed semantic views (REQ-TRACE-065).
     pub(crate) pins: Vec<SignalPin>,
+    /// Per-message summary signals of this view (REQ-TRACE-063).
+    pub(crate) choices: Vec<SummaryChoice>,
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
@@ -130,6 +132,9 @@ pub(crate) struct TracePreferences {
     /// Pinned signal bindings, in user order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) pins: Vec<SignalPin>,
+    /// Per-message summary signal choices.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) summary_signals: Vec<SummaryChoice>,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -151,6 +156,7 @@ impl Default for TracePreferences {
             summary: SummaryPolicy::default(),
             provider: None,
             pins: Vec::new(),
+            summary_signals: Vec::new(),
         }
     }
 }
@@ -246,6 +252,7 @@ impl TraceControls {
             summary: self.display.summary,
             provider: self.provider.clone(),
             pins: self.pins.clone(),
+            summary_signals: self.choices.clone(),
         }
     }
 
@@ -275,6 +282,7 @@ impl TraceControls {
             .provider
             .filter(|binding| binding.validate().is_ok());
         self.pins = trace_pins::sanitize(preferences.pins);
+        self.choices = trace_profile::sanitize_choices(preferences.summary_signals);
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -1668,5 +1676,13 @@ mod tests {
         .unwrap();
         restored.restore_preferences(invalid);
         assert!(restored.provider.is_none());
+        // Per-message summary choices persist per view and are validated.
+        let chosen: TracePreferences = serde_json::from_str(
+            r#"{"summary_signals":[{"channel":0,"id":256,"extended":false,"message":"Engine","signals":["Mode"]},{"channel":0,"id":257,"extended":false,"message":"Empty","signals":[]}]}"#,
+        )
+        .unwrap();
+        restored.restore_preferences(chosen);
+        assert_eq!(restored.choices.len(), 1);
+        assert_eq!(restored.preferences().summary_signals, restored.choices);
     }
 }

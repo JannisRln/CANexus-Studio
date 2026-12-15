@@ -2223,6 +2223,8 @@ impl Panels<'_> {
         // stored built-in profile and keeps the binding.
         let provider = trace.provider_view().and_then(Result::ok);
         let (profile, summary) = trace.effective_display(provider.as_ref());
+        // Copied once per frame (bounded) so the row menus may edit the choices.
+        let choices = trace.controls.choices.clone();
         egui::ScrollArea::horizontal().show(ui, |ui| {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
@@ -2398,6 +2400,7 @@ impl Panels<'_> {
                 summary,
                 newest: None,
                 timing: None,
+                choices: &choices,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -2754,6 +2757,42 @@ impl Panels<'_> {
                                 let rel = trace_bookmarks::rel_hint(view.relative_ns(&event.timestamp));
                                 if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
                                     ui.close();
+                                }
+                                // Per-message summary signals (Selected policy).
+                                if profile == trace_profile::TraceProfile::Semantic {
+                                    if let Some((message, signals)) = trace_pins::pin_candidates(dbc, event) {
+                                        let chosen = trace_profile::choice_for(&trace.controls.choices, event)
+                                            .filter(|choice| choice.message == message)
+                                            .map(|choice| choice.signals.clone())
+                                            .unwrap_or_default();
+                                        ui.separator();
+                                        ui.menu_button("Show in summary", |ui| {
+                                            for signal in &signals {
+                                                let mut shown = chosen.contains(signal);
+                                                let full = !shown && chosen.len() >= trace_profile::ALL_SIGNALS;
+                                                if ui
+                                                    .add_enabled(!full, egui::Checkbox::new(&mut shown, signal))
+                                                    .on_disabled_hover_text("At most eight summary signals per message")
+                                                    .clicked()
+                                                {
+                                                    trace_profile::toggle_choice(&mut trace.controls.choices, event, &message, signal);
+                                                }
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .add_enabled(!chosen.is_empty(), egui::Button::new("Default summary"))
+                                                .on_hover_text("Show the first defined signals again")
+                                                .clicked()
+                                            {
+                                                trace.controls.choices.retain(|choice| {
+                                                    trace_profile::choice_for(std::slice::from_ref(choice), event).is_none()
+                                                });
+                                                ui.close();
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text("Signals of this message in the collapsed Selected summary");
+                                    }
                                 }
                                 // Pin one signal of this message as its own Fixed row.
                                 if pins_apply {
@@ -3172,7 +3211,9 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
             None => String::new(),
         },
-        Column::Interpretation => trace_profile::interpretation(view.dbc, event, view.summary),
+        Column::Interpretation => {
+            trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
+        }
         Column::Age => view
             .newest
             .and_then(|newest| newest.age_ns(&event.timestamp))
