@@ -6,6 +6,12 @@
 - Every Message timing column sorts ascending, descending or back to the default attention order; empty values stay last; Copy table follows the view order. Details in [DEV-032 message timing](DEV-032-message-timing.md#column-sorting-2026-12-15). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
 
+## DEV-011 — Alternative DBC interpretations in the Trace Inspector (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-011-inspector-alternatives`, base `34bd4078`. Owned scope: `canexus-studio/src/trace_signals.rs` (`alternative_frames`, `alternative_count`, Inspector section) and its tests. Open PRs #432/#435 do not touch these files.
+- REQ-DBC-007: a collapsed Inspector branch lists the lower-priority enabled DBC interpretations of the selected frame, decoded only while open; the default interpretation is unchanged. See [DEV-011 register](DEV-011-dbc-collision-filters.md#inspector-alternative-interpretations-2026-12-15). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. Synthetic egui render only; no native GUI walkthrough.
+
 ## DEV-030 — Independent Windows MDF4 reader
 
 - In Progress, Codex on `test/DEV-030-qualification` from `34bd407`. Scope: Windows reader dependencies and qualification workflow for REQ-LOG-001/003/004/005 using the native recorder from #276.
