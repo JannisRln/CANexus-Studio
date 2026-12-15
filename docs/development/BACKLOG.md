@@ -85,3 +85,7 @@ DEV-025 package F — XCP offline DAQ draft and passive packet monitor: branch `
 ## Owner-approved XCP workspace and modular project follow-up (2026-12-15)
 
 [REQ-XCP-UX-001–018 / REQ-GIT-011–015](../requirements/xcp-workspace.md) and [design](../design/xcp-workspace.md). Extend existing DEV-025 native XCP/shared widgets, DEV-029 modular discovery/save/artifact lifetime, DEV-022 collapse/docking, DEV-017/012 authorized session lifecycle and DEV-042 common signal consumers. Sequence: typed project/session/identity contracts and storage; Explorer/search and independent panels; mixed acquisition/reconnect and calibration; dataset/curve/map and repair; native/worktree qualification. Coordinate with existing #392/#414, do not introduce a competing renderer, store or runtime. No task status promotion; DEV-015 remains post-v1.
+
+## XCP design review completion — 2026-12-15
+
+Existing DEV-025/029/022/017/012/013/042/009 scope refined by [storage contract](../requirements/xcp-project-storage-contract.md), [lifecycle/search/missing-symbol contract](../requirements/xcp-session-lifecycle.md), [23-ID acceptance/ownership matrix](../requirements/xcp-acceptance.md) and [design screens](../design/xcp-screens/README.md). DEV-029 #456 is integrated at 82b24f9; use its baseline, coordinate provider schema extension and scripts/tests with DEV-042. No competing implementation or task promotion.

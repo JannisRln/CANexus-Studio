@@ -1065,3 +1065,11 @@ Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic
 ## XCP workspace and modular project design — 2026-12-15
 
 Owner/session: XCP UX design discussion; branch docs/xcp-workspace-modular-project-design, base 7284d701. Scope: XCP UX and modular storage requirements/ADR refinements, design reference and documentation links only. Open semantic Trace work (#450/#454), script (#443/#448/#451/#453), mapping (#445/#447) remain independent; shared append-only documentation must reconcile before merge. [Accepted product scope](../requirements/xcp-workspace.md), [design](../design/xcp-workspace.md), no Rust changes, no native or hardware tests. DEV-025/029/022/017/012/042 implementation and qualification remain open; no existing requirement/task status promoted.
+
+## XCP specification and Design V2 review completion — 2026-12-15
+
+In Progress documentation scope only: owner-requested follow-up to #455, branch chore/DEV-025-xcp-design-completion, original base 43f2619a. Own XCP requirements/detail, acceptance, reference fixtures and visual screens. DEV-029 modular storage #456 (head d9b250c0) owns Rust storage; align candidate contracts with its documented schema; no competing implementation. DEV-025 semantic Trace #454 owns its screens. No runtime or native qualification claimed.
+
+Documentation follow-up prepared: storage/lifecycle contracts, reference projects, per-ID test/owner matrix and independent Design V2 screen references. Baseline #456 inspected at d9b250c0; no competing Rust changes or claim of loader/native/hardware validation. Schema semantic provider details are explicitly staged contracts. #458 CI passed on eebd143. Reconciled with main 82b24f9 after #456 integration; preserved both task records and integrated storage baseline. Fresh exact-head CI required before merge. No task/requirement verification promotion.
+
+Reconciled again after semantic Trace integration at main 3458040. Previous exact-head b0701ad passed all four CI jobs (run 49495303976); fresh CI required. Preserved other task records.

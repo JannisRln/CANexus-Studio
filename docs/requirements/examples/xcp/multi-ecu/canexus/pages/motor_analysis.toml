@@ -1,0 +1,5 @@
+schema_version = 1
+[page]
+id = "motor_analysis"
+name = "Motor ECU Analysis"
+floating = false
