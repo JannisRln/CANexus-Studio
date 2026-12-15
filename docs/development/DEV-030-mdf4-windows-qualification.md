@@ -31,3 +31,9 @@ The Windows artifact retains its name (`mdf4-windows-native`). Require
 `ok: true`, the expected profile, an `independent_reader` version and
 `independent_records` equal to `records`. An ordinary 8 MiB smoke run
 does not qualify the 8 GiB profile or physical hardware.
+
+[Run 49452295900](https://github.com/JannisRln/CANexus-Studio/actions/runs/49452295900)
+on `e4008f0` passed on Windows and Linux. Each runner wrote 8,592,483,472
+bytes across 257 segments. asammdf 8.8.35 verified all 124,059,648 records
+in 126,641 ms on Windows and 64,960 ms on Linux. These are hosted runner
+measurements. Physical SSD and hardware qualification remain open.

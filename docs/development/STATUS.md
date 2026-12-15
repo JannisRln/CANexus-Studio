@@ -3,7 +3,7 @@
 ## DEV-030 — Independent Windows MDF4 reader
 
 - In Progress, Codex on `test/DEV-030-qualification` from `34bd407`. Scope: Windows reader dependencies and qualification workflow for REQ-LOG-001/003/004/005 using the native recorder from #276.
-- Linux debug smoke (8 MiB target, 1 MiB segments, 128 seeks per mode): asammdf 8.8.35 verified 131072 records across 9 segments. Windows x64 CPython 3.12 pip hash dry run passed. Windows execution and large profile pending.
+- Linux debug smoke (8 MiB target, 1 MiB segments, 128 seeks per mode): asammdf 8.8.35 verified 131072 records across 9 segments. Windows x64 CPython 3.12 pip hash dry run passed. Windows and Linux [8 GiB run](https://github.com/JannisRln/CANexus-Studio/actions/runs/49452295900) passed at `e4008f0` in [#441](https://github.com/JannisRln/CANexus-Studio/pull/441). Physical SSD and hardware qualification remain open.
 
 ## DEV-032 — Replay DBC message timing (2026-12-14)
 

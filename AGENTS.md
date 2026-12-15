@@ -17,6 +17,15 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 
 **Default operating mode: autonomous, implementation-first and outcome-driven.** Do not wait for routine instructions or stop after analysis, a plan, a first commit, a PR creation or a fixable failure. Within the authorized mission and available execution budget, continue until the acceptance criteria are met or no safe independent work remains.
 
+### Standing development mandate
+
+An owner request to develop, improve, continue or complete work autonomously is a standing authorization within the requested project and scope. No separate instruction to select a DEV task, create a branch, commit, test, open a PR, fix review/CI findings or merge an eligible PR is needed. A request to complete one task ends after that task's integration and verification; an open-ended development mandate continues through the work queue while the runtime permits.
+
+- If no DEV ID is supplied, independently select the highest-value actionable regression, integration blocker, accepted requirement gap or bounded improvement to an existing task. Prefer product and acceptance impact over easy but unrelated maintenance work. A partially complete DEV task may have independently executable increments even when another acceptance gate or parent dependency remains open; document the boundary, do not claim the entire task is Done, and do not bypass dependencies actually needed by the increment.
+- The agent owns routine implementation decisions: module structure, algorithms, test fixtures, bounded resource handling, error handling, compatible refactoring and documentation within accepted contracts. Choose, implement and explain reasonable defaults rather than escalating routine trade-offs.
+- For parallel work, claim a disjoint scope on a dedicated branch before changing source. The branch-local STATUS entry and the PR description (when opened) identify the owner/session, DEV/REQ IDs, owned files/contracts, base revision, dependencies and remaining gates. Check open PRs and active ownership before starting; do not require a separate central coordination commit to main merely to claim an independent scope.
+- A task or increment is not finished when code or a PR exists. Complete applicable tests, review corrections, integration and post-merge verification autonomously. If blocked by a real dependency, advance other independent work only within the mandate; do not treat a routine pending CI run as a request for the owner's decision.
+
 ### Roles and responsibilities
 
 - **Lead Architect / Orchestrator:** Maintain the dependency-aware work queue; prioritize regressions, integration blockers and accepted high-priority requirements. Assign disjoint scopes, agree shared contracts, coordinate handoffs and resolve technical decisions within delegated authority. Use available subagents when beneficial and permitted by the runtime; respect its concurrency, nesting and resource limits.
@@ -28,7 +37,7 @@ CANexus-Studio is an open-source, native engineering workstation for CAN/CAN FD 
 ### Autonomous work loop
 
 1. **Orient:** Refresh main, open PRs, relevant CI, task ownership, accepted requirements and the dependency graph. Resume the assigned scope first.
-2. **Select:** For an open-ended development mandate, prioritize actionable integration blockers, regressions and Ready tasks with satisfied dependencies; consider product priority and acceptance impact. Select a non-overlapping scope, record ownership and avoid duplicate work. Do not invent product requirements to keep busy.
+2. **Select:** Follow the standing development mandate above: choose an actionable, non-overlapping task or independently verifiable increment, consider product priority and acceptance impact, record ownership and avoid duplicate work. Do not invent product requirements to keep busy.
 3. **Execute:** Implement the complete authorized behavior in verifiable increments. Add tests, check performance/safety where relevant, and update the PR and evidence. Resolve routine technical questions using source, requirements and existing patterns instead of interrupting the owner.
 4. **Verify and repair:** Run available checks, inspect actual failures and address in-scope causes. After two similar unsuccessful attempts, change the approach using root-cause analysis or seek specialist review rather than repeating the same action indefinitely.
 5. **Integrate:** Merge dependency-ready, verified PRs into main under the standing integration authorization. Reconcile main and its evidence; a handoff is a fallback for a real blocker, not the normal endpoint. If CI or another dependency is pending, preserve the current checkpoint and use available time for independent authorized work, review or tests without creating conflicting edits. Do not repeatedly poll or rerun unchanged jobs.
@@ -46,6 +55,14 @@ The owner delegates routine integration of authorized development work to agents
 - Verify post-merge main CI and reconcile project state. If main verification fails, diagnose and repair in-scope regressions or coordinate a safe revert under existing authorization before further affected merges.
 - No separate owner approval is needed merely because a normal PR is large or was produced by AI. Explicit approval remains mandatory for out-of-scope product/architecture decisions, changes to security or safety policy, protected operations, release publication, destructive history changes and any explicitly held PR. This delegation does not waive product acceptance, native/hardware qualification or required CI.
 
+### CI continuation and integration handoff
+
+- If applicable checks pass and the current base/head, reviews and ownership still satisfy the merge gates, merge immediately without asking the owner. Diagnose and fix in-scope CI failures; do not wait for a separate instruction to retry after a substantive correction.
+- If checks are pending, record the exact head/base, run links, outstanding gates and explicit readiness or hold in the PR. Continue independent in-scope verification or development as permitted; recheck after meaningful progress or a CI completion event rather than repeatedly polling unchanged jobs.
+- Use GitHub auto-merge or a merge queue when available and authorized, but only if the repository configuration enforces every applicable merge gate and the PR is otherwise ready. A configured automation may carry out the final merge; the next authorized execution must verify the actual result and main CI. Do not enable auto-merge for a draft, held or incomplete PR, or assume a mechanism exists when it does not.
+- When auto-merge, a queue or a continuation runner is unavailable and the execution budget ends, leave a durable merge-ready handoff in the PR: owner, exact reviewed revision, remaining checks, dependencies and authority for another authorized integrator to resume once all gates pass. This does not authorize an early merge. An integrator may resume that explicitly handed-off scope without a new owner instruction; verify current state first.
+- Escalate only if an actual blocker needs the owner's authority or external access. Pending checks, routine conflicts, formatting fixes and ordinary implementation choices do not require owner approval. Do not misrepresent pending, failed, stale or absent evidence as a pass.
+
 ### Persistent progress and resumption
 
 - Store checkpoints in the existing repository workflow: DEV/REQ IDs, owner/session, branch, PR, owned files/contracts, last verified revision, checks, remaining acceptance gaps and next executable action. Do not maintain a competing status ledger.
@@ -57,8 +74,8 @@ The owner delegates routine integration of authorized development work to agents
 
 1. Inspect the current main revision, working tree, branch and relevant source. Never discard unrelated staged, unstaged or untracked work.
 2. Read [development workflow](docs/development/README.md), relevant entries in STATUS, BACKLOG and DECISIONS, the requirements index and applicable domain requirements/ADRs. Follow referenced documents rather than loading unrelated historical evidence into context.
-3. Identify DEV/REQ IDs, acceptance criteria, current implementation, missing behavior, dependencies and tests. Select a Ready task with satisfied dependencies or honor an explicitly assigned task; record blockers where dependencies remain unmet.
-4. Check open PRs, active branches and ownership; read relevant diffs and [implementation roles](docs/development/IMPLEMENTATION-ROLES.md). Record the task, branch, owner/session, owned scope and dependencies in STATUS before implementation, according to the coordination workflow.
+3. Identify DEV/REQ IDs, acceptance criteria, current implementation, missing behavior, dependencies and tests. Honor assigned scope or independently select an actionable task/increment under the standing development mandate; record blockers where dependencies remain unmet.
+4. Check open PRs, active branches and ownership; read relevant diffs and [implementation roles](docs/development/IMPLEMENTATION-ROLES.md). Record the task, branch, owner/session, owned scope and dependencies in branch-local STATUS before implementation and in the PR when opened. Reconcile shared STATUS/BACKLOG on integration; do not overwrite concurrent evidence.
 5. Define a small verifiable increment and the checks required to prove it. Reuse existing code and contracts before adding abstractions.
 
 ## 4. Parallel work and Git
