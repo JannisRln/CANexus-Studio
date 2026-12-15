@@ -69,3 +69,7 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 ## Integration execution note (2026-12-12)
 
 No new owner decision or requirement status change. Apply AGENTS.md, DEV-DEC-028 and DEV-DEC-029 without exceptions: merge status is not acceptance, pending exact-revision CI is not a pass, and the existing shared TX service/project store remain authoritative. The confirmed single SendPanel route after #384 remains an outstanding DEV-012/025 integration gap on main `2f82ddfa`, not authorization for a competing renderer, scheduler or store. #387 has merged; serialize subsequent shared host edits with current owners. Retain historical failure evidence and review/qualification gates. See the release integration reconciliation in STATUS.md.
+
+## Owner direction — XCP workspace and modular project configuration (2026-12-15)
+
+Accepted product requirements in [XCP workspace](../requirements/xcp-workspace.md) and visual direction in [Design V2 extension](../design/xcp-workspace.md). Modular discovery without per-object lists extends ADR-014 beyond Pages; optional read-only Git context refines ADR-006 without Git dependency or mutation. Normal trace is independent of ECU readiness; explicit opt-in XCP recovery and Live Tuning preserve REQ-TX-020/026 and protected-operation authorization. Address-only firmware changes hidden by default, missing references preserved, no fuzzy auto-remap. No release or verification status promoted.

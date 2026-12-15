@@ -1,10 +1,24 @@
 # Implementation status
 
+## DEV-032 — Sortable Message timing columns (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-timing-sort`, base main `7d256e0b`. Owned scope: `msg_timing.rs` (`TimingColumn`, `TimingSort`, `order_rows`), `bus_stats_panel.rs` (clickable headers, ordered view and copy). Independent of PR #444; touches `bus_stats_panel.rs` in different hunks than PR #446.
+- Every Message timing column sorts ascending, descending or back to the default attention order; empty values stay last; Copy table follows the view order. Details in [DEV-032 message timing](DEV-032-message-timing.md#column-sorting-2026-12-15). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+
+## DEV-032 — Replay message timing fenced at skipped records (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-skip-fence`, base main `7d256e0b`. Owned scope: `canexus-core` `recording/replay.rs` (`ReplayEngine::last_poll_gaps`, additive), `offline_source.rs` (fence before marked frames), `msg_timing.rs` (`note_gap`), `bus_stats_panel.rs` (replay loss wording). No dependency on open PRs.
+- Closes the open DEV-032 replay gap: no timing period spans a record the reader skipped as invalid. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough. PR [#446](https://github.com/JannisRln/CANexus-Studio/pull/446).
+- Merged as `28193f26` (PR [#446](https://github.com/JannisRln/CANexus-Studio/pull/446)) after all 16 PR checks passed on `626e7888` (contains main `45c63bb9`).
+
 ## DEV-011 — Alternative DBC interpretations in the Trace Inspector (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-011-inspector-alternatives`, base `34bd4078`. Owned scope: `canexus-studio/src/trace_signals.rs` (`alternative_frames`, `alternative_count`, Inspector section) and its tests. Open PRs #432/#435 do not touch these files.
 - REQ-DBC-007: a collapsed Inspector branch lists the lower-priority enabled DBC interpretations of the selected frame, decoded only while open; the default interpretation is unchanged. See [DEV-011 register](DEV-011-dbc-collision-filters.md#inspector-alternative-interpretations-2026-12-15). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. Synthetic egui render only; no native GUI walkthrough.
+- Merged as `92a59224` (PR [#444](https://github.com/JannisRln/CANexus-Studio/pull/444)) after all 6 PR checks passed on `3460042a` (contains main `eb4c53f3`).
 
 ## DEV-033 — Ethernet payload ownership across capture restart
 
@@ -1001,3 +1015,7 @@ PR #414 now includes an explicit persistent Classic CAN session, optional vendor
 Codex continues #414 on fix/DEV-025-xcp-route-feedback at d79cf9e with the current main integrated. Scope covers bounded ELF preparation, dynamic DAQ scheduler and lifetime checks, widget controls and mock tests. REQ-XCP-003/007 and REQ-XCP-ELF-006. No physical transmission during development.
 
 Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic CAN. Exact build comparison, explicit readable mapping, separate FREE_DAQ consent, revision revocation and acknowledged layout decoding are required. Independent re-review cleared route, consent and lifetime findings. Linux on d79cf9e plus this change passed locked Studio tests (1007 passed, 8 ignored), Core library tests (222 passed, 22 ignored), 42 Core integration tests across xcp_daq, xcp_session, xcp_identity and xcp_elf_symbols, and targeted Studio/Core Clippy with warnings denied. Platform CI and authorized bench qualification remain separate gates. See xcp-daq-workspace-ui.md for workflow and limits.
+
+## XCP workspace and modular project design — 2026-12-15
+
+Owner/session: XCP UX design discussion; branch docs/xcp-workspace-modular-project-design, base 7284d701. Scope: XCP UX and modular storage requirements/ADR refinements, design reference and documentation links only. Open semantic Trace work (#450/#454), script (#443/#448/#451/#453), mapping (#445/#447) remain independent; shared append-only documentation must reconcile before merge. [Accepted product scope](../requirements/xcp-workspace.md), [design](../design/xcp-workspace.md), no Rust changes, no native or hardware tests. DEV-025/029/022/017/012/042 implementation and qualification remain open; no existing requirement/task status promoted.

@@ -345,6 +345,42 @@ fn source_errors_are_handled_by_severity() {
 }
 
 #[test]
+fn skipped_packets_mark_the_following_frame_of_a_poll() {
+    // Skip inside one batch: the frame after the gap has offset 1.
+    let mut source = VecSource::new(&[0, 10, 20]);
+    source.fail_at = Some((1, error(ReadErrorKind::InvalidPacket("bad"))));
+    let mut e = ReplayEngine::new(source, 8).unwrap();
+    e.play(at(0)).unwrap();
+    assert_eq!(poll(&mut e, at(100)), vec![0, 2]);
+    assert_eq!(e.last_poll_gaps(), &[1]);
+    // The next poll reports nothing new.
+    assert_eq!(poll(&mut e, at(200)), Vec::<u64>::new());
+    assert!(e.last_poll_gaps().is_empty());
+
+    // A frame loaded after a skip but not yet due keeps its mark until it is
+    // emitted, at offset 0 of the later poll.
+    let mut source = VecSource::new(&[0, 10, 20]);
+    source.fail_at = Some((1, error(ReadErrorKind::InvalidPacket("bad"))));
+    let mut e = ReplayEngine::new(source, 8).unwrap();
+    e.play(at(0)).unwrap();
+    assert_eq!(poll(&mut e, at(5)), vec![0]);
+    assert!(e.last_poll_gaps().is_empty());
+    assert_eq!(poll(&mut e, at(25)), vec![2]);
+    assert_eq!(e.last_poll_gaps(), &[0]);
+
+    // A seek discards the mark with the pending frame.
+    let mut source = VecSource::new(&[0, 10, 20, 30]);
+    source.fail_at = Some((1, error(ReadErrorKind::InvalidPacket("bad"))));
+    let mut e = ReplayEngine::new(source, 8).unwrap();
+    e.play(at(0)).unwrap();
+    assert_eq!(poll(&mut e, at(5)), vec![0]);
+    e.seek(at(5), 30 * MS).unwrap();
+    assert_eq!(poll(&mut e, at(100)), vec![3]);
+    assert!(e.last_poll_gaps().is_empty());
+    assert_eq!(e.skipped_invalid(), 1);
+}
+
+#[test]
 fn endless_invalid_packets_cannot_stall_a_poll() {
     struct Hostile;
     impl FrameSource for Hostile {

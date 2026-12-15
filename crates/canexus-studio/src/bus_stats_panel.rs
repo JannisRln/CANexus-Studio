@@ -14,7 +14,7 @@ use eframe::egui;
 use crate::{
     bus_stats::{fps_text, load_text, state_text, BusStatsSnapshot, ChannelStats},
     capture::Snapshot,
-    msg_timing::{self, TimeoutChoice, TimingRow, TimingSnapshot},
+    msg_timing::{self, TimeoutChoice, TimingColumn, TimingRow, TimingSnapshot, TimingSort},
 };
 use canexus_core::statistics::message_timing::TimeoutState;
 
@@ -354,15 +354,29 @@ fn timing_status(timing: &TimingSnapshot, capture_active: bool) -> (StatusKind, 
     )
 }
 
-/// Rows matching `query` in display order, at most [`TIMING_ROW_LIMIT`],
-/// with the total match count.
-fn visible_timing_rows<'a>(timing: &'a TimingSnapshot, query: &str) -> (Vec<&'a TimingRow>, usize) {
+/// Every row matching `query`, in the display order of `sort`.
+fn ordered_timing_rows<'a>(
+    timing: &'a TimingSnapshot,
+    query: &str,
+    sort: TimingSort,
+) -> Vec<&'a TimingRow> {
     let mut rows: Vec<&TimingRow> = timing
         .rows
         .iter()
         .filter(|row| msg_timing::row_matches(row, query))
         .collect();
-    rows.sort_by_key(|row| msg_timing::attention_rank(row));
+    msg_timing::order_rows(&mut rows, sort);
+    rows
+}
+
+/// Rows matching `query` in display order, at most [`TIMING_ROW_LIMIT`],
+/// with the total match count.
+fn visible_timing_rows<'a>(
+    timing: &'a TimingSnapshot,
+    query: &str,
+    sort: TimingSort,
+) -> (Vec<&'a TimingRow>, usize) {
+    let mut rows = ordered_timing_rows(timing, query, sort);
     let total = rows.len();
     rows.truncate(TIMING_ROW_LIMIT);
     (rows, total)
@@ -404,7 +418,12 @@ fn message_timing(
             ui,
             StatusKind::Warning,
             &format!(
-                "Capture loss restarted the periods {} time(s)",
+                "{} restarted the periods {} time(s)",
+                if timing.replay {
+                    "Skipped unreadable records"
+                } else {
+                    "Capture loss"
+                },
                 timing.loss_fences
             ),
         );
@@ -440,20 +459,23 @@ fn message_timing(
             "Message, DBC or ID",
         );
     });
-    let (rows, total) = visible_timing_rows(timing, &query);
-    ui.data_mut(|data| data.insert_temp(filter_id, query));
+    let sort_id = ui.make_persistent_id("message-timing-sort");
+    let mut sort = ui.data(|data| data.get_temp::<TimingSort>(sort_id).unwrap_or_default());
+    let (rows, total) = visible_timing_rows(timing, &query, sort);
     if rows.is_empty() {
         components::empty_state(ui, "No timed message matches the filter.");
-        return;
+    } else if ds_copy_button(ui) {
+        ui.ctx().copy_text(timing_tsv(timing, &query, sort));
     }
-    if ds_copy_button(ui) {
-        ui.ctx()
-            .copy_text(timing_tsv(timing, &query_for_copy(ui, filter_id)));
+    ui.data_mut(|data| data.insert_temp(filter_id, query));
+    if rows.is_empty() {
+        return;
     }
     if total > rows.len() {
         ui.label(format!(
-            "Showing {} of {total} messages; timeouts first, unseen last. Filter to narrow.",
-            rows.len()
+            "Showing {} of {total} messages; {}. Filter to narrow.",
+            rows.len(),
+            order_text(sort)
         ));
     }
     egui::ScrollArea::horizontal()
@@ -461,8 +483,10 @@ fn message_timing(
         .auto_shrink([false, true])
         .show(ui, |ui| {
             components::table(ui, "message-timing-grid", true, |ui| {
-                for header in TIMING_HEADERS {
-                    components::table_header(ui, header);
+                for (column, header) in TimingColumn::ALL.into_iter().zip(TIMING_HEADERS) {
+                    if sort_header(ui, header, column, sort) {
+                        sort = sort.clicked(column);
+                    }
                 }
                 ui.end_row();
                 for row in rows {
@@ -471,6 +495,52 @@ fn message_timing(
                 }
             });
         });
+    ui.data_mut(|data| data.insert_temp(sort_id, sort));
+}
+
+/// Header text with the sort direction of `column`, if it is sorted.
+fn header_text(header: &str, column: TimingColumn, sort: TimingSort) -> String {
+    match (sort.column == Some(column), sort.descending) {
+        (true, false) => format!("{header} \u{2191}"),
+        (true, true) => format!("{header} \u{2193}"),
+        (false, _) => header.to_owned(),
+    }
+}
+
+/// A clickable column header; returns whether it was activated.
+fn sort_header(ui: &mut egui::Ui, header: &str, column: TimingColumn, sort: TimingSort) -> bool {
+    components::button(
+        ui,
+        components::ButtonKind::Quiet,
+        &header_text(header, column, sort),
+        true,
+    )
+    .on_hover_text(format!(
+        "Sort by {header}; click again to reverse, a third time for the default order. \
+         Empty values stay last."
+    ))
+    .clicked()
+}
+
+/// The current order in words, for the truncation note.
+fn order_text(sort: TimingSort) -> String {
+    match sort.column {
+        None => "timeouts first, unseen last".to_owned(),
+        Some(column) => {
+            let header = TimingColumn::ALL
+                .iter()
+                .position(|candidate| *candidate == column)
+                .map_or("", |index| TIMING_HEADERS[index]);
+            format!(
+                "sorted by {header}, {}",
+                if sort.descending {
+                    "descending"
+                } else {
+                    "ascending"
+                }
+            )
+        }
+    }
 }
 
 fn ds_copy_button(ui: &mut egui::Ui) -> bool {
@@ -479,19 +549,10 @@ fn ds_copy_button(ui: &mut egui::Ui) -> bool {
         .clicked()
 }
 
-fn query_for_copy(ui: &egui::Ui, filter_id: egui::Id) -> String {
-    ui.data(|data| data.get_temp::<String>(filter_id).unwrap_or_default())
-}
-
 /// Every row matching `query`, in display order, as tab-separated text with
 /// a header line; durations in milliseconds.
-fn timing_tsv(timing: &TimingSnapshot, query: &str) -> String {
-    let mut rows: Vec<&TimingRow> = timing
-        .rows
-        .iter()
-        .filter(|row| msg_timing::row_matches(row, query))
-        .collect();
-    rows.sort_by_key(|row| msg_timing::attention_rank(row));
+fn timing_tsv(timing: &TimingSnapshot, query: &str, sort: TimingSort) -> String {
+    let rows = ordered_timing_rows(timing, query, sort);
     let mut text = TIMING_HEADERS.join("\t");
     text.push_str("\tDBC\tGaps\n");
     for row in rows {
@@ -682,11 +743,11 @@ mod tests {
     #[test]
     fn timing_rows_put_timeouts_first_and_filter_by_name() {
         let timing = timing_fixture();
-        let (rows, total) = visible_timing_rows(&timing, "");
+        let (rows, total) = visible_timing_rows(&timing, "", TimingSort::default());
         let names: Vec<_> = rows.iter().map(|row| &*row.name).collect();
         assert_eq!(names, ["Late", "Fine", "Missing"]);
         assert_eq!(total, 3);
-        let (rows, total) = visible_timing_rows(&timing, "fin");
+        let (rows, total) = visible_timing_rows(&timing, "fin", TimingSort::default());
         assert_eq!((rows.len(), total), (1, 1));
         assert_eq!(
             timing_status(&timing, true),
@@ -705,7 +766,7 @@ mod tests {
             rows.push(rows[0].clone());
         }
         timing.rows = rows.into();
-        let text = timing_tsv(&timing, "");
+        let text = timing_tsv(&timing, "", TimingSort::default());
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 1 + 3 + TIMING_ROW_LIMIT, "not truncated");
         assert!(lines[0].starts_with("Channel\tMessage\tID\t"));
@@ -713,7 +774,96 @@ mod tests {
         assert!(lines[1].starts_with("CAN 1\tLate\t0x123\t10.00 ms\t3\t"));
         assert!(lines[1].ends_with("\tTimeout\tdemo\t0"));
         assert_eq!(lines[1].split('\t').count(), TIMING_HEADERS.len() + 2);
-        assert_eq!(timing_tsv(&timing, "missing").lines().count(), 2);
+        assert_eq!(
+            timing_tsv(&timing, "missing", TimingSort::default())
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn timing_columns_sort_both_ways_with_empty_values_last() {
+        let mut timing = timing_fixture();
+        let mut rows = timing.rows.to_vec();
+        // Fine: mean deviation +2 ms, Late: -1 ms, Missing: none.
+        rows[0].mean_error_ns = Some(2e6);
+        rows[2].mean_error_ns = Some(-1e6);
+        timing.rows = rows.into();
+        let names = |sort| {
+            visible_timing_rows(&timing, "", sort)
+                .0
+                .iter()
+                .map(|row| row.name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let by = |column, descending| TimingSort {
+            column: Some(column),
+            descending,
+        };
+        assert_eq!(
+            names(by(TimingColumn::Deviation, false)),
+            ["Late", "Fine", "Missing"]
+        );
+        assert_eq!(
+            names(by(TimingColumn::Deviation, true)),
+            ["Fine", "Late", "Missing"],
+            "rows without a value stay last when descending"
+        );
+        assert_eq!(
+            names(by(TimingColumn::Message, false)),
+            ["Fine", "Late", "Missing"]
+        );
+        assert_eq!(
+            names(by(TimingColumn::Received, true)),
+            ["Fine", "Late", "Missing"]
+        );
+        assert_eq!(
+            names(by(TimingColumn::Timeout, false)),
+            ["Late", "Fine", "Missing"]
+        );
+        // Equal values keep the attention order (timeouts first).
+        assert_eq!(
+            names(by(TimingColumn::Channel, true)),
+            ["Late", "Fine", "Missing"]
+        );
+        // The copied table follows the same order.
+        let text = timing_tsv(&timing, "", by(TimingColumn::Deviation, true));
+        let first: Vec<_> = text
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').nth(1).unwrap())
+            .collect();
+        assert_eq!(first, ["Fine", "Late", "Missing"]);
+    }
+
+    #[test]
+    fn header_clicks_cycle_ascending_descending_default() {
+        let sort = TimingSort::default().clicked(TimingColumn::Mean);
+        assert_eq!(
+            header_text("Mean period", TimingColumn::Mean, sort),
+            "Mean period \u{2191}"
+        );
+        assert_eq!(order_text(sort), "sorted by Mean period, ascending");
+        let sort = sort.clicked(TimingColumn::Mean);
+        assert_eq!(
+            header_text("Mean period", TimingColumn::Mean, sort),
+            "Mean period \u{2193}"
+        );
+        assert_eq!(header_text("Min", TimingColumn::Min, sort), "Min");
+        let other = sort.clicked(TimingColumn::Min);
+        assert_eq!(
+            other,
+            TimingSort {
+                column: Some(TimingColumn::Min),
+                descending: false
+            }
+        );
+        assert_eq!(sort.clicked(TimingColumn::Mean), TimingSort::default());
+        assert_eq!(
+            order_text(TimingSort::default()),
+            "timeouts first, unseen last"
+        );
     }
 
     #[test]

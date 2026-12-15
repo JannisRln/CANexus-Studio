@@ -53,7 +53,7 @@ The Bus Statistics panel has a **Message timing** section for the running (and l
 
 Tests: `msg_timing::tests` (8: period statistics, timeout at the newest channel frame including the equality boundary, loss fences, catalog priority/scope/enable, revisions, unconfigured/TX, demo cycle times, text helpers), `bus_stats_panel` ordering/status tests and the extended both-theme/both-density render, and the capture integration test `virtual_capture_times_demo_dbc_messages_against_their_cycle_time` (virtual capture, demo DBC, 300 ms mean, 600 ms limit, totals after Stop).
 
-Not covered (live increment): per-message policy overrides, persisted timeout choice, sorting by column, a native GUI walkthrough and real hardware timing comparison.
+Not covered (live increment): per-message policy overrides, persisted timeout choice, a native GUI walkthrough and real hardware timing comparison.
 
 ## Replay binding (2026-12-14)
 
@@ -63,11 +63,17 @@ Tests: `offline_source::tests::replayed_frames_are_timed_against_dbc_cycle_times
 
 **Copy table** copies every matching row (not only the 200 drawn) as tab-separated text with a header, durations in milliseconds, plus DBC and gap count (`copied_timing_table_holds_every_matching_row_with_a_header`).
 
-Not covered: reader-reported skipped items in replay do not fence the streams (only seek, range and clock regressions do); no native GUI walkthrough.
+Reader skip fencing (2026-12-15): the core `ReplayEngine` reports, per poll, the batch offsets of frames that directly follow one or more skipped invalid packets (`last_poll_gaps`, bounded by the batch size, cleared by a seek, range change or wrap). The player fences every timing stream right before such a frame (`TimingCollector::note_gap`), so no period spans an unreadable record; each skip counts as one fence, and the replay section reads "Skipped unreadable records restarted the periods N time(s)". Tests: core `replay_engine::skipped_packets_mark_the_following_frame_of_a_poll` (offset inside a batch, mark carried to a later poll, cleared by seek) and desktop `offline_source::tests::replay_timing_never_spans_a_skipped_record` (two 256 ms periods instead of a spanning 512 ms one, one fence, one discontinuity). Truncated tails end the replay and need no fence.
+
+Not covered: no native GUI walkthrough.
+
+## Column sorting (2026-12-15)
+
+Every column header of the Message timing table sorts the table: the first click ascending, the second descending, the third returns to the default order (timeouts first, never-seen messages last). Rows without a value (no period yet, no cycle time, never seen for Timeout) stay last in both directions, and equal values keep the default order. Names compare case-insensitively without allocation; the sort is view state of the panel (egui memory), independent of the filter, and **Copy table** uses the same order. Sorting re-runs over at most `MAX_DBC_TIMING_MESSAGES` rows per frame. Tests: `bus_stats_panel::tests::timing_columns_sort_both_ways_with_empty_values_last`, `header_clicks_cycle_ascending_descending_default`; the existing theme/density render test draws the clickable headers. No native GUI walkthrough; the sort is not persisted across restarts.
 
 ## Remaining product gates
 
-- Live and replay consumer binding: see above. Reader skip fencing in replay remains open.
+- Live and replay consumer binding, including replay reader-skip fencing: see above.
 - DBC cycle-time interpretation: `DbcMessageMetadata::cycle_time` provides the validated `GenMsgCycleTime` period (1 ms – 1 h; 0, missing or out of range gives none) since 2026-12-14; bound to the offline consumer with an explicit timeout policy (above). Per-message policy overrides, independent display sorting/filtering and native statistics window remain open.
 - Native Windows/Linux workflow and real hardware timing comparison; sustained reference-rate benchmark.
 - Rustfmt, Clippy, workspace build/test and exact-head CI must pass before merge.
