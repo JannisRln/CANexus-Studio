@@ -1634,7 +1634,14 @@ for call, code in (
         assert error.code == code, error.code
     else:
         raise AssertionError(code)
-body = canexus.poll_can(channel="body")
+try:
+    canexus.poll_can(channel="body", max_bytes=2559)
+except ValueError:
+    pass
+else:
+    raise AssertionError("undersize raw snapshot budget accepted")
+assert canexus.subscription_stats(channel="body")["pending_events"] == 1
+body = canexus.poll_can(channel="body", max_bytes=2560)
 assert body["logical_channel"] == "body"
 assert body["frames"][0]["source"] == 2
 assert body["frames"][0]["logical_channel"] == "body"
@@ -1642,6 +1649,13 @@ assert body["frames"][0]["data"] == [99]
 speed = canexus.signal_key(0x123, "Speed")
 cache = canexus.SignalCache([speed], channel="powertrain")
 assert cache.get(speed) is None
+try:
+    cache.refresh(max_bytes=16383)
+except ValueError:
+    pass
+else:
+    raise AssertionError("undersize cache snapshot budget accepted")
+assert canexus.subscription_stats(channel="powertrain")["pending_events"] == 1
 try:
     canexus.poll_signals(channel="powertrain",
                          signals=[canexus.signal_key(0x123, "Unknown")])
@@ -1696,20 +1710,49 @@ assert body["overflow_events"] == 0
 body_stats = canexus.subscription_stats(channel="body")
 assert body_stats["received_events"] == 1 and body_stats["overflow_events"] == 0
 assert body_stats["pending_events"] == 0 and body_stats["peak_pending_batches"] == 1
-while True:
-    try:
-        page = cache.refresh()
-    except canexus.ScriptApiError as error:
-        if error.code not in ("unavailable", "rate_limited"):
-            raise
-    else:
-        if page["frames"]:
-            break
-    time.sleep(0.02)
+# A signal callback requests stop while a frame callback is still pending.
+# The decoded sample remains available, but no later callback may run.
+stopped_signals, late_frames = [], []
+canexus.run(cache=cache,
+            on_signal=lambda signal, frame: stopped_signals.append(signal),
+            on_frame=late_frames.append,
+            stop=lambda: bool(stopped_signals))
+assert len(stopped_signals) == 1
+assert "error" in stopped_signals[0]
+assert late_frames == [], late_frames
 sample = cache.get(speed)
 assert sample["frame"]["sequence"] == 3
 assert "error" in sample["signal"] and "physical" not in sample["signal"]
 assert sample["incomplete"] is True
+# Both real IPC paths must respect cancellation before reporting an old
+# cumulative loss count, even when the wait returns an empty page.
+for dispatch in (
+    lambda batch, loss, stop: canexus.run(
+        on_batch=batch, on_loss=loss, stop=stop, channel="powertrain"),
+    lambda batch, loss, stop: canexus.run_can_batches(
+        batch, on_loss=loss, stop=stop, channel="powertrain", stop_check_ms=20),
+):
+    late = []
+    checks = iter((False, True))
+    dispatch(late.append, late.append, lambda: next(checks, True))
+    assert late == [], late
+    # Positive control: the loss remains visible when not already stopped.
+    reported = []
+    dispatch(late.append, reported.append, lambda: bool(reported))
+    assert reported == [2], reported
+    assert late == [], late
+    assert canexus.subscription_stats(channel="powertrain")["overflow_events"] == 2
+while True:
+    try:
+        snapshot = cache.refresh(max_bytes=16384)
+    except canexus.ScriptApiError as error:
+        if error.code not in ("unavailable", "rate_limited"):
+            raise
+        time.sleep(0.02)
+    else:
+        break
+assert not snapshot["frames"] and snapshot["pending_events"] == 0
+assert cache.get(speed)["frame"]["sequence"] == 3
 pathlib.Path("checked").touch()
 while not pathlib.Path("revoked").exists():
     time.sleep(0.01)
