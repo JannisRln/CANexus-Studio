@@ -163,7 +163,7 @@ Not yet (REQ-TRACE-069): previous/current/delta as separate columns, comparison 
 
 ## Increment 13 — History-gap fence for Fixed comparisons (2026-12-15)
 
-Branch `claude/dev-025-gap-fence`, stacked on increment 12 (REQ-TRACE-069 partial).
+Branch `claude/dev-025-gap-fence` on main `4947bb56` (after #470; REQ-TRACE-069 partial).
 
 - `TraceRow::gap_since_previous`: `trace_projection::fence_gaps` marks Fixed rows whose previous occurrence and newest frame enclose an unavailable range of the page's spill gaps (`Snapshot::gaps`, quota eviction, full queue, write failure). `trace_change::row_change` then reports `Unknown: history gap since the previous occurrence` instead of comparing across the gap; the Change column, Changed only (hidden as not comparable) and change highlighting all use it.
 - Seek/replay window changes replace the page, so a previous occurrence never spans a seek. Upstream receiver/relay loss is counted but has no sequence position (lost frames never get a sequence), so it cannot fence one row; this stays an open gap of REQ-TRACE-069 together with the items below.
