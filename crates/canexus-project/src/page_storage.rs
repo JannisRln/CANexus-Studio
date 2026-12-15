@@ -19,7 +19,7 @@ const MAX_DIRECTORY_ENTRIES: usize = 1024;
 const MAX_AGGREGATE_BYTES: usize = 4 * 1024 * 1024;
 const ORDER_STEP: i64 = 1 << 32;
 
-fn invalid(path: &Path, message: impl std::fmt::Display) -> LoadError {
+pub(crate) fn invalid(path: &Path, message: impl std::fmt::Display) -> LoadError {
     LoadError::Schema {
         key_path: path.display().to_string(),
         message: message.to_string(),
@@ -52,10 +52,14 @@ pub fn new_workspace_id() -> Result<String, String> {
     ))
 }
 
-fn directory(path: &Path, create: bool) -> Result<Option<PathBuf>, LoadError> {
+pub(crate) fn directory(
+    path: &Path,
+    root: &str,
+    create: bool,
+) -> Result<Option<PathBuf>, LoadError> {
     let instance = ProjectInstance::new(path)?;
     let mut directory = instance.context().project_dir().to_path_buf();
-    for component in ["canexus", "pages"] {
+    for component in root.split('/') {
         directory.push(component);
         match fs::symlink_metadata(&directory) {
             Ok(_) => {}
@@ -80,6 +84,7 @@ fn directory(path: &Path, create: bool) -> Result<Option<PathBuf>, LoadError> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PageFile {
+    root: String,
     page: WorkspacePage,
     order: Option<i64>,
     text: String,
@@ -94,7 +99,12 @@ fn table(path: &Path, text: &str) -> Result<Table, LoadError> {
 
 fn decode(path: &Path, text: String) -> Result<PageFile, LoadError> {
     let (page, order) = decode_table(path, table(path, &text)?)?;
-    Ok(PageFile { page, order, text })
+    Ok(PageFile {
+        root: String::new(),
+        page,
+        order,
+        text,
+    })
 }
 
 fn decode_table(path: &Path, mut root: Table) -> Result<(WorkspacePage, Option<i64>), LoadError> {
@@ -141,6 +151,7 @@ struct PendingSave {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PageStore {
+    roots: Vec<String>,
     files: BTreeMap<String, PageFile>,
     pending: Option<PendingSave>,
 }
@@ -154,43 +165,53 @@ fn ordered(files: &BTreeMap<String, PageFile>) -> Vec<&PageFile> {
 }
 
 impl PageStore {
-    pub(crate) fn read(project: &Path) -> Result<Self, LoadError> {
-        let store = Self::read_files(project)?;
-        store.model()?;
-        Ok(store)
+    #[cfg(test)]
+    fn read(project: &Path) -> Result<Self, LoadError> {
+        Self::from_manifest(project, &read_project_text(project)?)
+    }
+    pub(crate) fn from_manifest(project: &Path, text: &str) -> Result<Self, LoadError> {
+        let roots = crate::parse_definition(text)?
+            .0
+            .discovery
+            .roots(crate::discovery::Kind::Pages);
+        Self::scan(project, roots)
     }
 
-    fn read_files(project: &Path) -> Result<Self, LoadError> {
-        let Some(dir) = directory(project, false)? else {
-            return Ok(Self::default());
-        };
+    pub(crate) fn scan(project: &Path, roots: Vec<String>) -> Result<Self, LoadError> {
         let mut files = BTreeMap::new();
         let mut total = 0usize;
-        for (index, entry) in fs::read_dir(&dir)
-            .map_err(|error| io_error(&dir, error))?
-            .enumerate()
-        {
-            if index >= MAX_DIRECTORY_ENTRIES {
-                return Err(invalid(&dir, "page directory entry limit exceeded"));
-            }
-            let path = entry.map_err(|error| io_error(&dir, error))?.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+        for root in &roots {
+            let Some(dir) = directory(project, root, false)? else {
                 continue;
-            }
-            if files.len() >= MAX_WORKSPACE_PAGES {
-                return Err(invalid(&dir, "too many project pages"));
-            }
-            let text = read_project_text(&path).map_err(|error| invalid(&path, error))?;
-            total += text.len();
-            if total > MAX_AGGREGATE_BYTES {
-                return Err(invalid(&dir, "aggregate page byte limit exceeded"));
-            }
-            let file = decode(&path, text)?;
-            if files.insert(file.page.id.clone(), file).is_some() {
-                return Err(invalid(&path, "duplicate page identity"));
+            };
+            for (index, entry) in fs::read_dir(&dir)
+                .map_err(|error| io_error(&dir, error))?
+                .enumerate()
+            {
+                if index >= MAX_DIRECTORY_ENTRIES {
+                    return Err(invalid(&dir, "page directory entry limit exceeded"));
+                }
+                let path = entry.map_err(|error| io_error(&dir, error))?.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                    continue;
+                }
+                if files.len() >= MAX_WORKSPACE_PAGES {
+                    return Err(invalid(&dir, "too many project pages"));
+                }
+                let text = read_project_text(&path).map_err(|error| invalid(&path, error))?;
+                total += text.len();
+                if total > MAX_AGGREGATE_BYTES {
+                    return Err(invalid(&dir, "aggregate page byte limit exceeded"));
+                }
+                let mut file = decode(&path, text)?;
+                file.root.clone_from(root);
+                if files.insert(file.page.id.clone(), file).is_some() {
+                    return Err(invalid(&path, "duplicate page identity"));
+                }
             }
         }
         Ok(Self {
+            roots,
             files,
             pending: None,
         })
@@ -244,7 +265,7 @@ impl PageStore {
         project: &Path,
         desired: Option<&WorkspaceDefinition>,
     ) -> Result<(), WorkspaceSaveError> {
-        let current = Self::read_files(project)?;
+        let current = Self::scan(project, self.roots.clone())?;
         self.candidate(&current, desired)?;
         Ok(())
     }
@@ -277,6 +298,7 @@ impl PageStore {
                 ));
             }
             Self {
+                roots: self.roots.clone(),
                 files: pending.files.clone(),
                 pending: None,
             }
@@ -303,7 +325,7 @@ impl PageStore {
             Option<&PageFile>,
         ) -> Result<(), WorkspaceSaveError>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
-        let current = Self::read_files(project)?;
+        let current = Self::scan(project, self.roots.clone())?;
         let candidate = self.candidate(&current, desired)?;
         // Do not advance the baseline on conflict; the caller retains its draft.
         if candidate.files == current.files {
@@ -319,8 +341,6 @@ impl PageStore {
             submitted: desired.cloned(),
             files: candidate.files.clone(),
         });
-        let dir = directory(project, true)?
-            .ok_or_else(|| WorkspaceSaveError::Edit("missing page directory".into()))?;
         let mut ids: Vec<_> = self
             .files
             .keys()
@@ -339,7 +359,16 @@ impl PageStore {
             if previous == next.as_ref() {
                 continue;
             }
-            let path = dir.join(format!("{id}.toml"));
+            let root = &next
+                .as_ref()
+                .or(previous)
+                .ok_or(WorkspaceSaveError::Conflict)?
+                .root;
+            let path = ProjectInstance::new(project)?
+                .context()
+                .project_dir()
+                .join(root)
+                .join(format!("{id}.toml"));
             let action = if next.is_none() {
                 ProjectFileAction::Removed
             } else if previous.is_none() {
@@ -349,7 +378,7 @@ impl PageStore {
             };
             let result = publish_file(project, &path, previous, next.as_ref());
             files.push(ProjectFileOutcome {
-                relative_path: format!("canexus/pages/{id}.toml"),
+                relative_path: format!("{root}/{id}.toml"),
                 result: result
                     .as_ref()
                     .map(|()| action)
@@ -371,7 +400,7 @@ impl PageStore {
             }
             published.push(id);
         }
-        if Self::read_files(project)?.files != self.files {
+        if Self::scan(project, self.roots.clone())?.files != self.files {
             return Err(WorkspaceSaveError::Edit(
                 "pages changed during publication; saved entries retained, retry the draft".into(),
             ));
@@ -435,7 +464,11 @@ impl PageStore {
             if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
                 return Err(invalid(&name, "page byte limit exceeded").into());
             }
-            let file = decode(&name, text)?;
+            let mut file = decode(&name, text)?;
+            file.root = self
+                .files
+                .get(source)
+                .map_or_else(|| self.roots[0].clone(), |f| f.root.clone());
             if file.page != page || file.order != order {
                 return Err(invalid(&name, "page round-trip failed").into());
             }
@@ -626,7 +659,9 @@ fn merge_page(
         return Ok(external.clone());
     }
     let text = edit_page(path, external, &page, order)?;
-    decode(path, text).map_err(Into::into)
+    let mut file = decode(path, text)?;
+    file.root.clone_from(&external.root);
+    Ok(file)
 }
 
 /// Merge only proven independent keys. Array entries are matched by stable
@@ -780,7 +815,7 @@ fn order_keys(
     Ok(result)
 }
 
-fn parse_edit(text: &str) -> Result<DocumentMut, WorkspaceSaveError> {
+pub(crate) fn parse_edit(text: &str) -> Result<DocumentMut, WorkspaceSaveError> {
     text.strip_prefix('\u{feff}')
         .unwrap_or(text)
         .parse()
@@ -918,13 +953,30 @@ fn publish(
     old: Option<&PageFile>,
     next: Option<&PageFile>,
 ) -> Result<(), WorkspaceSaveError> {
-    let parent = directory(project, false)?.ok_or(WorkspaceSaveError::Conflict)?;
+    let root = &next.or(old).ok_or(WorkspaceSaveError::Conflict)?.root;
+    publish_text(
+        project,
+        root,
+        path,
+        old.map(|f| f.text.as_str()),
+        next.map(|f| f.text.as_str()),
+    )
+}
+
+pub(crate) fn publish_text(
+    project: &Path,
+    root: &str,
+    path: &Path,
+    old: Option<&str>,
+    next: Option<&str>,
+) -> Result<(), WorkspaceSaveError> {
+    let parent = directory(project, root, old.is_none())?.ok_or(WorkspaceSaveError::Conflict)?;
     if path.parent() != Some(parent.as_path()) {
         return Err(WorkspaceSaveError::Conflict);
     }
     let check = || -> Result<(), WorkspaceSaveError> {
         match old {
-            Some(file) if read_project_text(path)? == file.text => Ok(()),
+            Some(file) if read_project_text(path)? == file => Ok(()),
             None => match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
@@ -936,7 +988,7 @@ fn publish(
     check()?;
     if let Some(file) = next {
         let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
-        temp.write_all(file.text.as_bytes())?;
+        temp.write_all(file.as_bytes())?;
         if old.is_some() {
             temp.as_file()
                 .set_permissions(fs::metadata(path)?.permissions())?;
@@ -1018,7 +1070,7 @@ mod tests {
         assert_eq!(files[0].result, Ok(ProjectFileAction::Updated));
         assert_eq!(files[1].relative_path, "canexus/pages/diagnostics.toml");
         assert!(files[1].result.is_err());
-        assert_eq!(store.files, PageStore::read_files(&project).unwrap().files);
+        assert_eq!(store.files, PageStore::read(&project).unwrap().files);
         assert!(store.pending.is_some());
         assert!(store.save(&project, Some(&original)).is_err());
 
