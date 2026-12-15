@@ -19,7 +19,7 @@ use std::{
 
 use canexus_project::{
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    LoadedProject, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
+    LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
     ResolvedResource, ResourceChange, ResourceKind, ResourceStatus, ResourceWatch, RevisionedInput,
     Severity, WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
     DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
@@ -213,22 +213,39 @@ impl ProjectJob {
     }
 }
 
-/// A single in-flight metadata scan tagged with the open-project generation.
+struct ResourceScanResult {
+    changes: Vec<ResourceChange>,
+    manifest_changed: Result<bool, String>,
+}
+
+/// A single in-flight scan tagged with the project and manifest baselines.
 struct ResourceScanJob {
     generation: u64,
-    receiver: mpsc::Receiver<Vec<ResourceChange>>,
+    manifest: Arc<ManifestWatch>,
+    receiver: mpsc::Receiver<ResourceScanResult>,
 }
 
 impl ResourceScanJob {
-    fn start(watch: Arc<ResourceWatch>, generation: u64) -> io::Result<Self> {
+    fn start(
+        watch: Arc<ResourceWatch>,
+        manifest: Arc<ManifestWatch>,
+        generation: u64,
+    ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(1);
+        let baseline = Arc::clone(&manifest);
         thread::Builder::new()
             .name("project-resource-scan".into())
             .spawn(move || {
-                let _ = sender.send(watch.scan());
+                let changes = watch.scan();
+                let manifest_changed = baseline.changed().map_err(|error| error.to_string());
+                let _ = sender.send(ResourceScanResult {
+                    changes,
+                    manifest_changed,
+                });
             })?;
         Ok(Self {
             generation,
+            manifest,
             receiver,
         })
     }
@@ -381,6 +398,8 @@ pub struct ProjectUi {
     error: Option<String>,
     channels: ChannelMapUi,
     watch: Option<Arc<ResourceWatch>>,
+    manifest_watch: Option<Arc<ManifestWatch>>,
+    manifest_changed: Result<bool, String>,
     scan_job: Option<ResourceScanJob>,
     watch_generation: u64,
     xcp_monitors: RefCell<Vec<canexus_project::ElfRevisionMonitor>>,
@@ -450,6 +469,8 @@ impl ProjectUi {
             error: None,
             channels: ChannelMapUi::new(store_path),
             watch: None,
+            manifest_watch: None,
+            manifest_changed: Ok(false),
             scan_job: None,
             watch_generation: 0,
             xcp_monitors: RefCell::default(),
@@ -565,7 +586,7 @@ impl ProjectUi {
     pub(crate) fn track_xcp_elf(&self, monitor: canexus_project::ElfRevisionMonitor) {
         let mut monitors = self.xcp_monitors.borrow_mut();
         monitors.retain(canexus_project::ElfRevisionMonitor::is_current);
-        if monitors.len() >= 64 {
+        if self.manifest_stale() || monitors.len() >= 64 {
             monitor.invalidate();
         } else {
             monitors.push(monitor);
@@ -583,7 +604,17 @@ impl ProjectUi {
         self.job.is_none()
             && !self.close_pending
             && self.scan_error.is_none()
+            && !self.manifest_stale()
             && !self.changes.contains_key(&(ResourceKind::Elf, index))
+    }
+
+    fn manifest_stale(&self) -> bool {
+        !matches!(self.manifest_changed, Ok(false))
+    }
+
+    fn set_manifest_baseline(&mut self, editor: &WorkspaceEdit) {
+        self.manifest_watch = Some(Arc::new(editor.manifest_watch()));
+        self.manifest_changed = Ok(false);
     }
 
     pub(crate) fn workspace_busy(&self) -> bool {
@@ -1056,6 +1087,7 @@ impl ProjectUi {
                         )
                     }
                 };
+                self.set_manifest_baseline(&editor);
                 self.workspace_edit = Some(editor);
                 message
             }
@@ -1215,6 +1247,8 @@ impl ProjectUi {
             }
             self.watch_generation += 1;
             self.watch = None;
+            self.manifest_watch = None;
+            self.manifest_changed = Ok(false);
             self.changes.clear();
             self.scan_error = None;
             crate::tx_service::project_facts().publish(None);
@@ -1235,6 +1269,7 @@ impl ProjectUi {
                     self.new_name.clear();
                     self.new_directory.clear();
                     self.show_new_project(false);
+                    self.set_manifest_baseline(&editor);
                     self.workspace_edit = Some(editor);
                     self.script_draft = None;
                     self.retry_workspace = None;
@@ -1290,13 +1325,29 @@ impl ProjectUi {
         // projects: never create an unbounded queue of filesystem workers.
         if let Some(job) = &self.scan_job {
             match job.receiver.try_recv() {
-                Ok(changes) => {
+                Ok(result) => {
                     if job.generation == self.watch_generation {
-                        self.changes = changes
+                        self.changes = result
+                            .changes
                             .into_iter()
                             .map(|change| ((change.kind, change.index), change))
                             .collect();
                         self.scan_error = None;
+                        // A save may advance the root baseline while this job
+                        // is in flight, without changing the resource generation.
+                        if self.workspace_save.is_none()
+                            && self
+                                .manifest_watch
+                                .as_ref()
+                                .is_some_and(|watch| Arc::ptr_eq(watch, &job.manifest))
+                        {
+                            self.manifest_changed = result.manifest_changed;
+                            if self.manifest_stale() {
+                                for monitor in self.xcp_monitors.get_mut().drain(..) {
+                                    monitor.invalidate();
+                                }
+                            }
+                        }
                         self.publish_facts();
                     }
                     self.scan_job = None;
@@ -1311,14 +1362,18 @@ impl ProjectUi {
             }
             self.next_scan = now + RESOURCE_SCAN_INTERVAL;
         }
-        if self.job.is_some() || now < self.next_scan {
+        if self.job.is_some() || self.workspace_save.is_some() || now < self.next_scan {
             return;
         }
-        let Some(watch) = self.watch.as_ref().filter(|watch| !watch.is_empty()) else {
+        let (Some(watch), Some(manifest)) = (&self.watch, &self.manifest_watch) else {
             return;
         };
         self.next_scan = now + RESOURCE_SCAN_INTERVAL;
-        match ResourceScanJob::start(Arc::clone(watch), self.watch_generation) {
+        match ResourceScanJob::start(
+            Arc::clone(watch),
+            Arc::clone(manifest),
+            self.watch_generation,
+        ) {
             Ok(job) => self.scan_job = Some(job),
             Err(error) => self.scan_error = Some(format!("Cannot start resource scan: {error}")),
         }
@@ -2407,7 +2462,22 @@ impl ProjectUi {
         if let Some(error) = &self.scan_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        if self.watch.as_ref().is_some_and(|watch| !watch.is_empty()) {
+        match &self.manifest_changed {
+            Ok(true) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Project configuration changed on disk. Reload to apply changes; local drafts are retained.",
+                );
+            }
+            Err(error) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Cannot inspect the project configuration: {error}"),
+                );
+            }
+            Ok(false) => {}
+        }
+        if self.watch.is_some() {
             ui.ctx().request_repaint_after(RESOURCE_SCAN_INTERVAL);
         }
     }
@@ -3825,6 +3895,85 @@ mod tests {
     }
 
     #[test]
+    fn root_only_manifest_scan_observes_external_edit_delete_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        let original = "schema_version = 1\n[project]\nname = 'ECU'\n";
+        fs::write(&file, original).unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+
+        let scan = |ui: &mut ProjectUi| {
+            let now = Instant::now();
+            ui.next_scan = now;
+            ui.poll_resource_scan(now);
+            assert!(ui.scan_job.is_some());
+            let deadline = now + Duration::from_secs(10);
+            while ui.scan_job.is_some() {
+                ui.poll_resource_scan(Instant::now());
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!ui.configuration_dirty());
+        };
+
+        fs::write(&file, original.replace("ECU", "Edited")).unwrap();
+        scan(&mut ui);
+        assert!(matches!(ui.manifest_changed, Ok(true)));
+        assert_eq!(ui.open_project().unwrap().definition.name, "ECU");
+        assert!(!ui.elf_snapshot_current(0));
+
+        fs::remove_file(&file).unwrap();
+        scan(&mut ui);
+        assert!(ui.manifest_changed.is_err());
+
+        fs::write(&file, original).unwrap();
+        scan(&mut ui);
+        assert!(!ui.manifest_stale());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn manifest_scan_from_before_save_cannot_replace_new_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canexus.toml");
+        let original = "schema_version = 1\n[project]\nname = 'ECU'\n";
+        fs::write(&file, original).unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let old_manifest = Arc::clone(ui.manifest_watch.as_ref().unwrap());
+
+        let edited = format!("{original}# external comment\n");
+        fs::write(&file, &edited).unwrap();
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.workspace_busy() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ui.workspace_message(), Some("Project unchanged"));
+        assert!(!ui.manifest_stale());
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender
+            .send(ResourceScanResult {
+                changes: Vec::new(),
+                manifest_changed: Ok(true),
+            })
+            .unwrap();
+        ui.scan_job = Some(ResourceScanJob {
+            generation: ui.watch_generation,
+            manifest: old_manifest,
+            receiver,
+        });
+        ui.poll_resource_scan(Instant::now());
+        assert!(!ui.manifest_stale());
+        assert!(!ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    }
+
+    #[test]
     fn scan_result_from_previous_project_is_discarded() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
@@ -3835,15 +3984,23 @@ mod tests {
         fs::remove_file(a.path().join("a.dbc")).unwrap();
         let old_generation = ui.watch_generation;
         let old_watch = Arc::clone(ui.watch.as_ref().unwrap());
+        let old_manifest = Arc::clone(ui.manifest_watch.as_ref().unwrap());
         open(&mut ui, &mut signals, &fb);
         let (sender, receiver) = mpsc::sync_channel(1);
-        sender.send(old_watch.scan()).unwrap();
+        sender
+            .send(ResourceScanResult {
+                changes: old_watch.scan(),
+                manifest_changed: Ok(true),
+            })
+            .unwrap();
         ui.scan_job = Some(ResourceScanJob {
             generation: old_generation,
+            manifest: old_manifest,
             receiver,
         });
         ui.poll_resource_scan(Instant::now());
         assert!(ui.changes.is_empty());
+        assert!(!ui.manifest_stale());
         assert_eq!(ui.open_project().unwrap().definition.name, "b");
         assert_eq!(signals.dbc_library().slots()[0].entry.label, "b.dbc");
     }
