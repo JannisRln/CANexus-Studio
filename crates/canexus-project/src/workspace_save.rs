@@ -150,6 +150,26 @@ impl ProjectSaveReport {
     }
 }
 
+/// Read-only snapshot of the exact root manifest retained by an edit session.
+///
+/// Compare on a worker using the existing bounded manifest reader. Observing
+/// a change neither updates the editor baseline nor publishes project files.
+#[derive(Clone, Debug)]
+pub struct ManifestWatch {
+    path: PathBuf,
+    baseline: String,
+}
+
+impl ManifestWatch {
+    /// Reports any byte change, including comments and formatting.
+    ///
+    /// An unavailable, linked, oversized or non-UTF-8 manifest is an error,
+    /// not an unchanged observation. This performs filesystem I/O.
+    pub fn changed(&self) -> Result<bool, LoadError> {
+        Ok(read_project_text(&self.path)? != self.baseline)
+    }
+}
+
 /// An explicit edit session retaining the exact opened manifest bytes.
 ///
 /// Opening does not write. Saves replace only the selected section using a
@@ -192,6 +212,15 @@ impl WorkspaceEdit {
             pages,
         };
         Ok((project, editor))
+    }
+
+    /// Captures the retained manifest baseline without filesystem access.
+    #[must_use]
+    pub fn manifest_watch(&self) -> ManifestWatch {
+        ManifestWatch {
+            path: self.path.clone(),
+            baseline: self.original.clone(),
+        }
     }
 
     /// The currently loaded workspace, if present.
@@ -1227,6 +1256,31 @@ mod project_save_tests {
                 data_bitrate: None,
             },
         )])
+    }
+
+    #[test]
+    fn manifest_watch_preserves_exact_baseline_across_external_edits_and_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("canexus.toml");
+        fs::write(&path, ROOT).unwrap();
+        let mut editor = WorkspaceEdit::open(&path).unwrap();
+        let watch = editor.manifest_watch();
+        let draft = editor.saved_draft().unwrap();
+        assert!(!watch.changed().unwrap());
+
+        let edited = ROOT.replace("name = 'ecu'", "name = 'ECU'");
+        fs::write(&path, &edited).unwrap();
+        assert!(watch.changed().unwrap());
+        assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+        fs::remove_file(&path).unwrap();
+        assert!(watch.changed().is_err());
+        fs::write(&path, &edited).unwrap();
+        assert!(watch.changed().unwrap());
+
+        editor.discard_draft().unwrap();
+        assert!(!editor.manifest_watch().changed().unwrap());
+        assert!(watch.changed().unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     }
 
     #[test]
