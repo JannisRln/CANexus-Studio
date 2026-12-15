@@ -3607,7 +3607,12 @@ mod tests {
         let mut trace = Trace::default();
         views.extras[0].1.clone().restore(&mut trace, false);
         views.extras[0].1 = TraceView::from_trace(&trace);
-        assert!(views.extras[0].1.preferences.chronological.time_ms.is_empty());
+        assert!(views.extras[0]
+            .1
+            .preferences
+            .chronological
+            .time_ms
+            .is_empty());
         for _ in 0..2 {
             pages.capture(&layout, &views).unwrap();
             assert!(!pages.dirty(saved.as_ref()));
