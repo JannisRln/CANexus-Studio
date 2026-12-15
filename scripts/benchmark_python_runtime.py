@@ -307,10 +307,22 @@ def run_candidate(label, executable, args, directory):
         futures = [pool.submit(run_process, executable, command, directory,
                                args.timeout) for _ in range(args.workers)]
         workers = []
-        for future in futures:
-            output, duration = future.result()
-            report = json.loads(output)
-            report["process_wall_ns"] = duration
+        for index, future in enumerate(futures, start=1):
+            try:
+                output, duration = future.result()
+                report = json.loads(output)
+                if (not isinstance(report, dict)
+                        or not isinstance(report.get("diagnostics"), dict)):
+                    raise ValueError("invalid worker report")
+                report["worker_index"] = index
+                report["process_wall_ns"] = duration
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                # A failed worker has no qualified metrics. Keep its failure
+                # alongside the completed reports from this same candidate.
+                report = {"worker_index": index,
+                          "error": f"{type(error).__name__}: {error}"}
+                if isinstance(error, subprocess.CalledProcessError):
+                    report["returncode"] = error.returncode
             workers.append(report)
     return {"label": label, "executable": executable,
             "first_fresh_process_ns": startup[0],
@@ -356,7 +368,8 @@ def main():
             try:
                 label, executable = candidate(spec)
                 report = run_candidate(label, executable, args, directory)
-                failed |= any(worker["diagnostics"] for worker in report["workers"])
+                failed |= any("error" in worker or bool(worker["diagnostics"])
+                              for worker in report["workers"])
                 results.append(report)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 results.append({"candidate": spec,
