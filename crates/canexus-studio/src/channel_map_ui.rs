@@ -271,8 +271,7 @@ fn automatic_vector_assignments(
         };
         match (row.label, row.selector.as_ref()) {
             (StateLabel::Mapped, Some(selector)) => {
-                let Ok(endpoint) =
-                    vector_mapping_evidence(&row.name, definition, selector, devices)
+                let Ok(endpoint) = vector_mapping_evidence(&row.name, definition, selector, devices)
                 else {
                     return Vec::new();
                 };
@@ -784,7 +783,8 @@ impl ChannelMapUi {
         ui.label(
             egui::RichText::new(format!(
                 "{SAFETY_HINT} A valid plan does not establish hardware availability, \
-                 reservation or TX readiness."
+                 reservation or TX readiness. Check the configured bus bitrate; discovery \
+                 does not measure it."
             ))
             .font(TypographyRole::BodySm.font())
             .weak(),
@@ -1396,6 +1396,147 @@ mod tests {
         let draft = ui.draft_mut(channel).unwrap();
         draft.backend = backend.to_owned();
         draft.device = device.to_owned();
+    }
+
+    fn detected(serial: u32, channel: u32, controller: u32, capabilities: u32) -> ChannelRow {
+        ChannelRow {
+            device: canexus_hardware::Device {
+                device_id: serial,
+                channel,
+                controller,
+                capabilities,
+            },
+        }
+    }
+
+    #[test]
+    fn new_project_assignments_follow_stable_controller_order() {
+        let high = detected(4711, 1, 4, 1);
+        let low = detected(4711, 17, 0, 0);
+        let assignments = initial_vector_assignments(&[high, low]);
+        assert_eq!(
+            assignments,
+            [
+                (
+                    "CAN1".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap(),
+                ),
+                (
+                    "CAN2".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:4")).unwrap(),
+                ),
+            ]
+        );
+        assert_eq!(initial_vector_assignments(&[low, high]), assignments);
+        assert!(initial_vector_assignments(&[low, low]).is_empty());
+        assert!(initial_vector_assignments(&[low, detected(42, 2, 0, 0)]).is_empty());
+        assert!(initial_vector_assignments(&[]).is_empty());
+    }
+
+    #[test]
+    fn existing_project_auto_maps_only_a_unique_complete_plan() {
+        let pdir = tempfile::tempdir().unwrap();
+        let file = pdir.path().join("canexus.toml");
+        fs::write(
+            &file,
+            r#"schema_version = 1
+[project]
+name = "ECU"
+[channels.Drive]
+type = "can"
+bitrate = 250000
+[channels.Power]
+type = "canfd"
+bitrate = 500000
+data_bitrate = 2000000
+"#,
+        )
+        .unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let rows = display_rows(&LocalChannelMap::new().resolve(&project).unwrap());
+        let classic = detected(4711, 3, 0, 0);
+        let fd = detected(4711, 9, 1, 1);
+        let assignments = automatic_vector_assignments(&project, &rows, &[classic, fd]);
+        assert_eq!(
+            assignments,
+            [
+                (
+                    "Power".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:1")).unwrap(),
+                ),
+                (
+                    "Drive".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap(),
+                ),
+            ]
+        );
+        assert!(automatic_vector_assignments(&project, &rows, &[classic]).is_empty());
+        assert!(automatic_vector_assignments(&project, &rows, &[fd, fd]).is_empty());
+        assert!(automatic_vector_assignments(
+            &project,
+            &rows,
+            &[detected(4711, 3, 0, 1), fd]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn auto_mapping_worker_preserves_saved_selector_and_unsaved_drafts() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        let key = ProjectKey::from_project(&project).unwrap();
+        let mut map = LocalChannelMap::new();
+        let saved = DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap();
+        map.set_mapping(&key, None, "CAN1", saved.clone()).unwrap();
+        map.save(&store).unwrap();
+        let before = fs::read(&store).unwrap();
+        let devices = [detected(4711, 5, 0, 0), detected(4711, 7, 1, 0)];
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        settle(&mut ui);
+
+        fill(&mut ui, "CAN2", "pcan", "draft");
+        ui.offer_auto_mapping(&devices);
+        settle(&mut ui);
+        assert_eq!(fs::read(&store).unwrap(), before);
+        assert_eq!(ui.rows()[1].label, StateLabel::Unmapped);
+        ui.draft_mut("CAN2").unwrap().discard(None);
+
+        ui.offer_auto_mapping(&devices);
+        settle(&mut ui);
+        assert!(ui.error().is_none());
+        assert_eq!(ui.rows()[0].selector.as_ref(), Some(&saved));
+        assert_eq!(ui.rows()[1].label, StateLabel::Mapped);
+        assert_eq!(
+            ui.rows()[1].selector.as_ref().unwrap().channel(),
+            Some("controller:1")
+        );
+        let persisted = LocalChannelMap::load(&store).unwrap();
+        assert_eq!(display_rows(&persisted.resolve(&project).unwrap()), ui.rows());
+        assert!(project_channels(&project, ui.rows(), &devices)
+            .unwrap()
+            .iter()
+            .all(|request| !request.transmit()));
+        ui.remove_mapping("CAN2");
+        settle(&mut ui);
+        ui.poll();
+        assert_eq!(ui.rows()[1].label, StateLabel::Unmapped);
+        assert_eq!(fs::read_dir(pdir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn ambiguous_discovery_never_creates_a_local_store() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        // Discovery can finish before the initial mapping load.
+        ui.offer_auto_mapping(&[detected(4711, 0, 0, 0), detected(4711, 1, 1, 0)]);
+        settle(&mut ui);
+        assert!(!store.exists());
+        assert!(ui.rows().iter().all(|row| row.label == StateLabel::Unmapped));
     }
 
     #[test]
