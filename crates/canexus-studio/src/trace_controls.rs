@@ -117,6 +117,10 @@ pub(crate) struct TraceControls {
     /// Fixed rows whose newest frame changed within this many seconds are
     /// tinted (REQ-TRACE-069); `None` turns highlighting off.
     pub(crate) highlight_seconds: Option<u8>,
+    /// Fixed view keeps only rows whose newest frame changed from the
+    /// previous occurrence on the page (REQ-TRACE-069). View-only: never
+    /// affects acquisition, recording or other views.
+    pub(crate) changed_only: bool,
 }
 
 /// Offered change-highlight durations in seconds; any other stored value is
@@ -159,6 +163,9 @@ pub(crate) struct TracePreferences {
     /// Change highlight duration of Fixed rows; absent when off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) change_highlight_s: Option<u8>,
+    /// Fixed Changed-only filter; absent when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) changed_only: bool,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -183,6 +190,7 @@ impl Default for TracePreferences {
             summary_signals: Vec::new(),
             profile_columns: Vec::new(),
             change_highlight_s: None,
+            changed_only: false,
         }
     }
 }
@@ -281,6 +289,7 @@ impl TraceControls {
             summary_signals: self.choices.clone(),
             profile_columns: self.layouts.clone(),
             change_highlight_s: self.highlight_seconds,
+            changed_only: self.changed_only,
         }
     }
 
@@ -315,6 +324,7 @@ impl TraceControls {
         self.highlight_seconds = preferences
             .change_highlight_s
             .filter(|seconds| HIGHLIGHT_SECONDS.contains(seconds));
+        self.changed_only = preferences.changed_only;
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {

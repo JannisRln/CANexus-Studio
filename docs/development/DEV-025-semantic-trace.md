@@ -138,6 +138,17 @@ Tests: `trace_change::tests::*` (bytes/bits/length, numeric/enum/unknown signals
 
 Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table (the Inspector already compares with an explicit reference), previous/current/delta as separate columns, Changed-only view filter, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
 
+## Increment 11 — Changed-only view filter (2026-12-15)
+
+Branch `claude/dev-025-changed-only` on main `d17ee937` (after #467; REQ-TRACE-069 partial).
+
+- **Changed only** (Fixed toolbar checkbox, per view, persisted as `changed_only`, absent when off; command "Trace: Toggle Changed only"): the page projection keeps only Fixed rows whose newest frame differs from the previous occurrence of the same message on the page, using the same `trace_change::compare` as the Change column. Rows without a comparable previous occurrence (first on the page, clock change, undecodable, different definition) are hidden; the tooltip says so. Applied after the column filters and before sorting; Chronological is never narrowed. View-only: acquisition, recording and other views are unaffected. The unseen-event count is marked as an upper bound while it is on.
+- A whole-history query keeps no previous frame, so Changed only cannot apply to it: the view shows an explicit message instead of an empty table (turn off Changed only to see the query result).
+
+Tests: `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries` (unchanged/single rows hidden, a changed occurrence kept alone, Chronological unchanged, query refusal, preference round trip), `tests::changed_only_command_toggles_the_followed_trace`.
+
+Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table, previous/current/delta columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.

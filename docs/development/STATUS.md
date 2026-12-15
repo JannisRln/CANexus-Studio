@@ -1,8 +1,13 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace Changed-only filter (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-changed-only`, base main `d17ee937` (after #467). Owned scope: `TraceControls::changed_only` and its preference, Changed-only retain in `Trace::rows_in`, toolbar checkbox, `CommandId::TraceChangedOnly`, [register](DEV-025-semantic-trace.md) increment 11. REQ-TRACE-069 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2517 passed, 0 failed, 57 ignored (2 new); `python scripts/check_project_state.py` valid (42 tasks). No native walkthrough or Windows UIA run. PR CI pending.
+
 ## DEV-025 — Semantic Trace Change column and highlighting (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-change-highlight`, base main `1aeb1d63` (after #465). Owned scope: new `trace_change.rs`, `TraceRow::previous` in `trace_projection.rs`, `Column::Change` (controls, layout width, labels, profile column sets), highlight setting/persistence and row tint, [register](DEV-025-semantic-trace.md) increment 10. REQ-TRACE-069 partial; no requirement status promoted.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-change-highlight`, base main `1aeb1d63` (after #465). Owned scope: new `trace_change.rs`, `TraceRow::previous` in `trace_projection.rs`, `Column::Change` (controls, layout width, labels, profile column sets), highlight setting/persistence and row tint, [register](DEV-025-semantic-trace.md) increment 10. REQ-TRACE-069 partial; no requirement status promoted. Integrated: [#467](https://github.com/JannisRln/CANexus-Studio/pull/467) merged as `d17ee937` from exact head `963c0ea3`; exact-head CI, Virtual desktop app and Windows layout recovery passed; main CI on `d17ee937` (CI, Script engine, Virtual desktop app, Windows layout recovery) passed.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2515 passed, 0 failed, 57 ignored; `python scripts/check_project_state.py` valid (42 tasks). Main CI on `1aeb1d63` (CI, Script engine, Virtual desktop app) passed. PR CI pending.
 
 ## DEV-025 — Semantic Trace typed signal drag to Graphics/Numeric (2026-12-15)
