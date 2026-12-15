@@ -430,6 +430,12 @@ impl TimingCollector {
             return;
         }
         self.loss_seen = total;
+        self.note_gap();
+    }
+
+    /// Fences every stream at one known gap in the input, such as a replayed
+    /// record that could not be read; counted with the loss fences.
+    pub fn note_gap(&mut self) {
         self.loss_fences = self.loss_fences.saturating_add(1);
         for channel in &mut self.channels {
             if let Some(monitor) = &mut channel.monitor {
