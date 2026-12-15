@@ -1,5 +1,6 @@
 """DEV-042 runtime probe, harness and opt-in GC regression tests."""
 import ast
+import copy
 import gc
 import importlib.util
 import json
@@ -23,17 +24,20 @@ def load(path):
     return module
 
 
-def callback_namespace():
+def sdk_namespace():
     # Load the actual SDK callback declarations without executing the worker's
     # bootstrap (which redirects stdout and opens authenticated IPC).
     source = WORKER.with_name("worker.py")
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
     names = {"ScriptApiError", "_channel_params", "_wait_timeout",
-             "_byte_budget", "run", "run_can_batches"}
+             "_event_timeout", "_byte_budget", "run", "run_can_batches",
+             "poll_can", "signal_key", "_signal_keys", "_signal_page_params",
+             "poll_signals", "wait_signals", "SignalCache"}
     declarations = [node for node in tree.body
                     if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                     and node.name in names]
-    namespace = {"_MAX_RESPONSE": 65536, "time": time}
+    namespace = {"_MAX_RESPONSE": 65536, "_event_wait_format": "lease_v1",
+                 "time": time, "copy": copy}
     exec(compile(ast.Module(body=declarations, type_ignores=[]),
                  str(source), "exec"), namespace)
     return namespace
@@ -41,7 +45,7 @@ def callback_namespace():
 
 class CallbackCancellationTests(unittest.TestCase):
     def dispatch(self, typed, *, stop_stage):
-        namespace = callback_namespace()
+        namespace = sdk_namespace()
         if typed:
             class Batch:
                 overflow_events = 3
@@ -100,6 +104,57 @@ class CallbackCancellationTests(unittest.TestCase):
             with self.subTest(typed=typed):
                 self.assertEqual(self.dispatch(typed, stop_stage="batch"),
                                  ["wait", ("loss", 3), "batch"])
+
+
+class SnapshotBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.sdk = sdk_namespace()
+        self.page = {"generation": 1, "overflow_events": 0,
+                     "pending_events": 0, "frames": []}
+        self.wire = mock.Mock()
+        self.wire.call.return_value = self.page
+        self.sdk["_data"] = self.wire
+
+    def test_explicit_and_default_raw_snapshot_budget(self):
+        poll = self.sdk["poll_can"]
+        self.assertIs(poll(channel="body", max_bytes=2560), self.page)
+        self.wire.call.assert_called_once_with(
+            "poll_can", {"limit": 32, "channel": "body", "max_bytes": 2560})
+        self.wire.reset_mock()
+        poll()
+        self.wire.call.assert_called_once_with(
+            "poll_can", {"limit": 32, "max_bytes": 65536})
+
+    def test_selected_signal_snapshot_and_cache_budget(self):
+        key = self.sdk["signal_key"](291, "Speed")
+        params = {"limit": 4, "channel": "powertrain", "max_bytes": 16384,
+                  "signals": [{"can_id": 291, "extended": False, "name": "Speed"}]}
+        poll = self.sdk["poll_signals"]
+        self.assertIs(poll(signals=[key], channel="powertrain", max_bytes=16384),
+                      self.page)
+        self.wire.call.assert_called_once_with("poll_signals", params)
+        self.wire.reset_mock()
+        cache = self.sdk["SignalCache"]([key], channel="powertrain")
+        self.assertIs(cache.refresh(max_bytes=16384), self.page)
+        self.wire.call.assert_called_once_with("poll_signals", params)
+        self.wire.reset_mock()
+        self.assertIs(cache.refresh(timeout_ms=20, max_bytes=16384), self.page)
+        self.wire.call.assert_called_once_with(
+            "wait_signals", {**params, "timeout_ms": 20})
+
+    def test_invalid_budget_rejected_without_ipc_or_cache_change(self):
+        key = self.sdk["signal_key"](291, "Speed")
+        cache = self.sdk["SignalCache"]([key])
+        for method, minimum in ((self.sdk["poll_can"], 2560),
+                                (self.sdk["poll_signals"], 16384),
+                                (cache.refresh, 16384)):
+            for value in (minimum - 1, 65537, True, 16384.0):
+                with self.subTest(method=method.__name__, value=value):
+                    with self.assertRaises(ValueError):
+                        method(max_bytes=value)
+        self.wire.call.assert_not_called()
+        self.assertIsNone(cache.generation)
+        self.assertIsNone(cache.last_poll_error)
 
 
 class RuntimeQualificationTests(unittest.TestCase):
