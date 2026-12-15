@@ -33,7 +33,7 @@ def sdk_namespace():
              "_event_timeout", "_byte_budget", "run", "run_can_batches",
              "poll_can", "signal_key", "_signal_keys", "_signal_page_params",
              "poll_signals", "wait_signals", "SignalCache", "_channel_set",
-             "wait_can_any", "run_can_channels", "_EventRegistry"}
+             "wait_can_any", "run_can_channels", "_EventRegistry", "_channel_signal_params"}
     declarations = [node for node in tree.body
                     if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                     and node.name in names]
@@ -79,6 +79,54 @@ class MultiChannelCallbackTests(unittest.TestCase):
             namespace["run_can_channels"](["CAN1"], on_frame=callback)
         self.assertEqual(inspect.getcoroutinestate(callback.result), inspect.CORO_CLOSED)
         waiter.assert_called_once()
+
+    def test_selected_dbc_channels_and_conservative_page_budget(self):
+        namespace = sdk_namespace()
+        data = mock.Mock()
+        namespace["_data"] = data
+        wait = namespace["wait_can_any"]
+        selections = {"CAN2": [(291, False, "Speed")]}
+        wait(["CAN1", "CAN2"], signals_by_channel=selections, max_bytes=16384)
+        data.call.assert_called_once_with("wait_can_any", {
+            "channels": ("CAN1", "CAN2"), "start_index": 0, "limit": 4,
+            "timeout_ms": 1000, "max_bytes": 16384,
+            "signals": [{"channel": "CAN2", "keys": [
+                {"can_id": 291, "extended": False, "name": "Speed"}]}],
+        })
+        data.reset_mock()
+        for kwargs in (
+            {"signals_by_channel": {}},
+            {"signals_by_channel": {"CAN3": [(291, False, "Speed")]}},
+            {"signals_by_channel": selections, "limit": 5},
+            {"signals_by_channel": selections, "max_bytes": 16383},
+            {"signals_by_channel": {"CAN1": [(291, False, str(i)) for i in range(16)],
+                                    "CAN2": [(291, False, "Speed")]}},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                wait(["CAN1", "CAN2"], **kwargs)
+        data.call.assert_not_called()
+
+    def test_mixed_raw_and_decoded_callback_order_and_signal_stop(self):
+        namespace = sdk_namespace()
+        namespace["wait_can_any"] = mock.Mock(side_effect=[
+            {"logical_channel": "CAN1", "next_start_index": 1,
+             "overflow_events": 0, "frames": [{"logical_channel": "CAN1"}]},
+            {"logical_channel": "CAN2", "next_start_index": 0,
+             "overflow_events": 3, "frames": [{"logical_channel": "CAN2",
+                 "signals_omitted": 1, "signals": [{"name": "Speed", "physical": 42}]}]},
+        ])
+        calls = []
+        namespace["run_can_channels"](
+            ["CAN1", "CAN2"], signals_by_channel={"CAN2": [(291, False, "Speed")]},
+            on_frame=lambda frame: calls.append(("frame", frame["logical_channel"])),
+            on_loss=lambda channel, total: calls.append(("loss", channel, total)),
+            on_signal_loss=lambda count, frame: calls.append(("omitted", count)),
+            on_signal=lambda signal, frame: calls.append(("signal", signal["physical"])),
+            stop=lambda: ("signal", 42) in calls,
+        )
+        self.assertEqual(calls, [
+            ("frame", "CAN1"), ("loss", "CAN2", 3), ("omitted", 1), ("signal", 42),
+        ])
 
     def test_request_validation_and_explicit_rotation(self):
         namespace = sdk_namespace()
