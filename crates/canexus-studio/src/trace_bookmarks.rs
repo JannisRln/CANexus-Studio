@@ -277,6 +277,44 @@ pub(crate) struct JumpRequest {
     pub(crate) panel: Panel,
     /// Bookmarked sequence.
     pub(crate) sequence: u64,
+    /// Whether the jump opens the exact source frame of a Fixed row rather
+    /// than a bookmark; only the notices differ (REQ-TRACE-072).
+    pub(crate) source_frame: bool,
+}
+
+impl JumpRequest {
+    /// Notice when the view is frozen.
+    pub(crate) const fn frozen_text(self) -> &'static str {
+        if self.source_frame {
+            "Resume the view to page to the source frame; it stays selected."
+        } else {
+            "Resume the view to jump to this bookmark."
+        }
+    }
+
+    /// Notice when a whole-history filter or sort serves the view.
+    pub(crate) const fn query_text(self) -> &'static str {
+        if self.source_frame {
+            "Source frame selected; filters/sort unchanged, so the page does not move. \
+             Clear them to page to it."
+        } else {
+            "Clear filters/sort to jump to this bookmark."
+        }
+    }
+
+    /// Notice when the sequence cannot be paged to.
+    pub(crate) fn failure_text(self, target: JumpTarget) -> Option<&'static str> {
+        if !self.source_frame {
+            return target.failure_text();
+        }
+        match target {
+            JumpTarget::NoLongerRetained => Some("Source frame no longer retained."),
+            JumpTarget::OutsideReplayWindow => {
+                Some("Source frame is outside the current replay window; seek to its time first.")
+            }
+            JumpTarget::Ram(_) | JumpTarget::Spilled(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -494,7 +532,20 @@ impl BookmarkStore {
 
     /// Requests a jump of `panel` to `sequence`, run by the app next frame.
     pub(crate) fn request_jump(&mut self, panel: Panel, sequence: u64) {
-        self.pending_jump = Some(JumpRequest { panel, sequence });
+        self.pending_jump = Some(JumpRequest {
+            panel,
+            sequence,
+            source_frame: false,
+        });
+    }
+
+    /// Requests a page of `panel` at the exact source frame `sequence`.
+    pub(crate) fn request_source_jump(&mut self, panel: Panel, sequence: u64) {
+        self.pending_jump = Some(JumpRequest {
+            panel,
+            sequence,
+            source_frame: true,
+        });
     }
 
     /// Takes the pending jump request, if any.
@@ -1371,6 +1422,28 @@ mod tests {
         assert_eq!(mark.id_text(), "0x123");
         mark.extended = true;
         assert_eq!(mark.id_text(), "0x00000123");
+    }
+
+    #[test]
+    fn source_frame_jumps_use_their_own_notices() {
+        let mut store = BookmarkStore::default();
+        store.request_source_jump(Panel::Trace, 9);
+        let request = store.take_jump().unwrap();
+        assert!(request.source_frame && request.sequence == 9);
+        assert!(request.query_text().contains("filters/sort unchanged"));
+        assert!(request.frozen_text().contains("source frame"));
+        assert_eq!(
+            request.failure_text(JumpTarget::NoLongerRetained),
+            Some("Source frame no longer retained.")
+        );
+        assert_eq!(request.failure_text(JumpTarget::Ram(9)), None);
+        store.request_jump(Panel::Trace, 9);
+        let bookmark = store.take_jump().unwrap();
+        assert!(!bookmark.source_frame);
+        assert_eq!(
+            bookmark.failure_text(JumpTarget::NoLongerRetained),
+            JumpTarget::NoLongerRetained.failure_text()
+        );
     }
 
     #[test]
