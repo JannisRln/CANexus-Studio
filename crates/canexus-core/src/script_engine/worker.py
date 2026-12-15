@@ -425,6 +425,92 @@ def wait_can(limit=32, *, channel=None, timeout_ms=1000, max_bytes=_MAX_RESPONSE
     })
 
 
+def _channel_set(channels):
+    if not isinstance(channels, (list, tuple)) or not 1 <= len(channels) <= 8:
+        raise ValueError("select 1..8 logical channels")
+    for channel in channels:
+        if channel is None:
+            raise ValueError("explicit logical channel required")
+        _channel_params(channel)
+    if len(set(channels)) != len(channels):
+        raise ValueError("duplicate logical channel")
+    return tuple(channels)
+
+
+def wait_can_any(channels, limit=32, *, start_index=0, timeout_ms=1000,
+                 max_bytes=_MAX_RESPONSE):
+    """Wait for one raw page from explicit channels; return None on timeout.
+
+    Use the returned next_start_index with the same channel order for fair
+    rotation. The page carries channel-local loss and pending counters.
+    Shares the existing per-channel cursor with other receive methods.
+    """
+    selected = _channel_set(channels)
+    if type(start_index) is not int or not 0 <= start_index < len(selected):
+        raise ValueError("invalid start_index")
+    if type(limit) is not int or not 1 <= limit <= 32:
+        raise ValueError("limit must be an integer from 1 to 32")
+    return _data.call("wait_can_any", {
+        "channels": selected, "start_index": start_index, "limit": limit,
+        "timeout_ms": _event_timeout(timeout_ms),
+        "max_bytes": _byte_budget(max_bytes, False),
+    })
+
+
+def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
+                     batch_size=32, max_bytes=_MAX_RESPONSE, stop=None,
+                     stop_check_ms=100):
+    """Dispatch raw pages across channels without polling empty queues.
+
+    on_loss(channel, total) reports cumulative loss independently for each
+    selected channel. No global ordering across clock domains is implied.
+    """
+    selected = _channel_set(channels)
+    if on_frame is None and on_batch is None:
+        raise ValueError("at least one frame or batch callback is required")
+    if any(fn is not None and not callable(fn)
+           for fn in (on_frame, on_batch, on_loss, stop)):
+        raise TypeError("callbacks must be callable")
+    if type(batch_size) is not int or not 1 <= batch_size <= 32:
+        raise ValueError("invalid batch_size")
+    _byte_budget(max_bytes, False)
+    _wait_timeout(stop_check_ms)
+    start_index = 0
+    overflow = dict.fromkeys(selected, 0)
+    while stop is None or not stop():
+        try:
+            page = wait_can_any(
+                selected, batch_size, start_index=start_index,
+                timeout_ms=stop_check_ms if stop is not None else None,
+                max_bytes=max_bytes,
+            )
+        except ScriptApiError as error:
+            if error.code not in ("unavailable", "rate_limited"):
+                raise
+            time.sleep(stop_check_ms / 1000)
+            continue
+        if stop is not None and stop():
+            return
+        if page is None:
+            continue
+        channel = page["logical_channel"]
+        start_index = page["next_start_index"]
+        total = page["overflow_events"]
+        if total != overflow[channel]:
+            overflow[channel] = total
+            if on_loss is not None:
+                on_loss(channel, total)
+        if stop is not None and stop():
+            return
+        if on_batch is not None:
+            on_batch(page)
+        if on_frame is not None:
+            for frame in page["frames"]:
+                if stop is not None and stop():
+                    return
+                on_frame(frame)
+
+
 def signal_key(can_id, name, *, extended=False):
     """Identify a signal by exact typed arbitration ID and DBC signal name."""
     if type(extended) is not bool:
@@ -687,6 +773,8 @@ sdk.wait_can_buffer = wait_can_buffer
 sdk.run_can_batches = run_can_batches
 sdk.poll_can = poll_can
 sdk.wait_can = wait_can
+sdk.wait_can_any = wait_can_any
+sdk.run_can_channels = run_can_channels
 sdk.poll_signals = poll_signals
 sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
