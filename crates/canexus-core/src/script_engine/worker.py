@@ -437,59 +437,131 @@ def _channel_set(channels):
     return tuple(channels)
 
 
-def wait_can_any(channels, limit=32, *, start_index=0, timeout_ms=1000,
-                 max_bytes=_MAX_RESPONSE):
-    """Wait for one raw page from explicit channels; return None on timeout.
+def _channel_signal_params(channels, signals_by_channel):
+    if signals_by_channel is None:
+        return None
+    if not isinstance(signals_by_channel, dict) or not signals_by_channel:
+        raise ValueError("signals_by_channel must be a nonempty dict")
+    if any(channel not in channels for channel in signals_by_channel):
+        raise ValueError("signal selection requires a selected channel")
+    selections = []
+    total = 0
+    for channel in channels:
+        if channel not in signals_by_channel:
+            continue
+        keys = _signal_keys(signals_by_channel[channel])
+        total += len(keys)
+        if total > 16:
+            raise ValueError("select at most 16 signals across channels")
+        selections.append({
+            "channel": channel,
+            "keys": [{"can_id": can_id, "extended": extended, "name": name}
+                     for can_id, extended, name in keys],
+        })
+    return selections
+
+
+def wait_can_any(channels, limit=None, *, start_index=0, timeout_ms=1000,
+                 max_bytes=_MAX_RESPONSE, signals_by_channel=None):
+    """Wait for one channel's bounded page; return None on timeout.
 
     Use the returned next_start_index with the same channel order for fair
     rotation. The page carries channel-local loss and pending counters.
+    Explicit signal selections decode only the corresponding channels.
     Shares the existing per-channel cursor with other receive methods.
     """
     selected = _channel_set(channels)
+    selections = _channel_signal_params(selected, signals_by_channel)
+    decoded = selections is not None
+    maximum = 4 if decoded else 32
+    if limit is None:
+        limit = maximum
     if type(start_index) is not int or not 0 <= start_index < len(selected):
         raise ValueError("invalid start_index")
-    if type(limit) is not int or not 1 <= limit <= 32:
-        raise ValueError("limit must be an integer from 1 to 32")
-    return _data.call("wait_can_any", {
+    if type(limit) is not int or not 1 <= limit <= maximum:
+        raise ValueError("invalid limit for the selected event type")
+    params = {
         "channels": selected, "start_index": start_index, "limit": limit,
         "timeout_ms": _event_timeout(timeout_ms),
-        "max_bytes": _byte_budget(max_bytes, False),
-    })
+        "max_bytes": _byte_budget(max_bytes, decoded),
+    }
+    if decoded:
+        params["signals"] = selections
+    return _data.call("wait_can_any", params)
 
 
 def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
-                     batch_size=32, max_bytes=_MAX_RESPONSE, stop=None,
-                     stop_check_ms=100):
-    """Dispatch raw pages across channels without polling empty queues.
+                     on_signal=None, on_signal_loss=None, signals_by_channel=None,
+                     on_timer=None, interval_ms=100, batch_size=None,
+                     max_bytes=_MAX_RESPONSE, stop=None, stop_check_ms=100):
+    """Dispatch channel pages serially without polling empty queues.
 
     on_loss(channel, total) reports cumulative loss independently for each
-    selected channel. No global ordering across clock domains is implied.
+    selected channel. on_signal(signal, frame) uses explicit channel selectors.
+    No global ordering across clock domains or native timer guarantee is implied.
     """
     selected = _channel_set(channels)
-    if on_frame is None and on_batch is None:
-        raise ValueError("at least one frame or batch callback is required")
-    for function in (on_frame, on_batch, on_loss, stop):
+    selections = _channel_signal_params(selected, signals_by_channel)
+    decoded = selections is not None
+    if all(fn is None for fn in (on_frame, on_batch, on_signal)):
+        raise ValueError("at least one live callback is required")
+    if (on_signal is not None or on_signal_loss is not None) and not decoded:
+        raise ValueError("signal callbacks require explicit signal selections")
+    if decoded and on_signal is None and on_batch is None:
+        raise ValueError("signal selections require on_signal or on_batch")
+    for function in (on_frame, on_batch, on_loss, on_signal, on_signal_loss,
+                     on_timer, stop):
         if function is not None:
             _EventRegistry._validate_handler(function)
-    if type(batch_size) is not int or not 1 <= batch_size <= 32:
-        raise ValueError("invalid batch_size")
-    _byte_budget(max_bytes, False)
+    maximum = 4 if decoded else 32
+    if batch_size is None:
+        batch_size = maximum
+    if type(batch_size) is not int or not 1 <= batch_size <= maximum:
+        raise ValueError("invalid batch_size for the selected event type")
+    _byte_budget(max_bytes, decoded)
     _wait_timeout(stop_check_ms)
+    if type(interval_ms) is not int or not 10 <= interval_ms <= 3600000:
+        raise ValueError("interval_ms must be 10..3600000")
+    period = interval_ms / 1000
+    next_timer = time.monotonic() + period
     start_index = 0
     overflow = dict.fromkeys(selected, 0)
-    while stop is None or not _EventRegistry._invoke(stop):
+    # Copy the normalized selectors once; callbacks must not alter subscriptions.
+    if decoded:
+        signals_by_channel = {
+            entry["channel"]: tuple(
+                (key["can_id"], key["extended"], key["name"]) for key in entry["keys"])
+            for entry in selections
+        }
+
+    def stopped():
+        return stop is not None and _EventRegistry._invoke(stop)
+
+    while not stopped():
+        now = time.monotonic()
+        if on_timer is not None and now >= next_timer:
+            _EventRegistry._invoke(on_timer)
+            now = time.monotonic()
+            next_timer += (int((now - next_timer) / period) + 1) * period
+            if stopped():
+                return
+        timeout_ms = stop_check_ms if stop is not None else (
+            1000 if on_timer is not None else None)
+        if on_timer is not None:
+            timeout_ms = min(timeout_ms, max(1, int((next_timer - now) * 1000) + 1))
         try:
             page = wait_can_any(
                 selected, batch_size, start_index=start_index,
-                timeout_ms=stop_check_ms if stop is not None else None,
-                max_bytes=max_bytes,
+                timeout_ms=timeout_ms, max_bytes=max_bytes,
+                signals_by_channel=signals_by_channel,
             )
         except ScriptApiError as error:
             if error.code not in ("unavailable", "rate_limited"):
                 raise
-            time.sleep(stop_check_ms / 1000)
+            delay = stop_check_ms if timeout_ms is None else min(timeout_ms, stop_check_ms)
+            time.sleep(delay / 1000)
             continue
-        if stop is not None and _EventRegistry._invoke(stop):
+        if stopped():
             return
         if page is None:
             continue
@@ -500,14 +572,27 @@ def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
             overflow[channel] = total
             if on_loss is not None:
                 _EventRegistry._invoke(on_loss, channel, total)
-        if stop is not None and _EventRegistry._invoke(stop):
+        if stopped():
             return
         if on_batch is not None:
             _EventRegistry._invoke(on_batch, page)
-        if on_frame is not None:
-            for frame in page["frames"]:
-                if stop is not None and _EventRegistry._invoke(stop):
-                    return
+        for frame in page["frames"]:
+            if stopped():
+                return
+            if decoded and channel in signals_by_channel:
+                if frame["signals_omitted"]:
+                    if on_signal_loss is not None:
+                        _EventRegistry._invoke(on_signal_loss, frame["signals_omitted"], frame)
+                    elif on_signal is not None:
+                        raise ScriptApiError("signal_page_truncated")
+                if on_signal is not None:
+                    for signal in frame["signals"]:
+                        if stopped():
+                            return
+                        _EventRegistry._invoke(on_signal, signal, frame)
+            if stopped():
+                return
+            if on_frame is not None:
                 _EventRegistry._invoke(on_frame, frame)
 
 
