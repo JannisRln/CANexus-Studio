@@ -47,7 +47,7 @@ To render the current open-task dependency graph as Mermaid while validating pro
 python scripts/check_project_state.py --dependency-graph
 ```
 
-Each arrow points from a task to one of its prerequisites.
+Each arrow points from a task to one of its prerequisites. Both the normal validation and graph modes reject references to unknown DEV task IDs and dependency cycles (including self-dependencies and completed tasks). Named external prerequisites remain supported. Invalid dependency graphs produce an error on stderr, exit with status 1 and do not render a misleading partial graph.
 
 ## Rust formatting pre-commit hook
 
