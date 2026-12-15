@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-032 — Replay message timing fenced at skipped records (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-skip-fence`, base main `7d256e0b`. Owned scope: `canexus-core` `recording/replay.rs` (`ReplayEngine::last_poll_gaps`, additive), `offline_source.rs` (fence before marked frames), `msg_timing.rs` (`note_gap`), `bus_stats_panel.rs` (replay loss wording). No dependency on open PRs.
+- Closes the open DEV-032 replay gap: no timing period spans a record the reader skipped as invalid. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
+
 ## DEV-032 — Replay DBC message timing (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-timing`, PR [#438](https://github.com/JannisRln/CANexus-Studio/pull/438) (retargeted to main after #437). Owned scope: `offline_source.rs` (player timing collector, session request/output, worker publication), `recording_ui.rs` (accessor), `msg_timing.rs` (replay flag, restart), `bus_stats_panel.rs` (replay heading), `main.rs` (replay table selection).
