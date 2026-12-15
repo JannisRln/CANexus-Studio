@@ -149,6 +149,52 @@ Tests: `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_q
 
 Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table, previous/current/delta columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
 
+## Increment 12 — Pinned-reference comparison in the table (2026-12-15)
+
+Branch `claude/dev-025-reference-compare` on main `61aa3d7b` (after #468; REQ-TRACE-069 partial).
+
+- The existing per-Trace comparison reference (`Trace::diff_reference`, a stored copy set in the Inspector) now also drives a **vs Reference** column in both modes and every profile, plugin views included. The column is drawn only while a reference is set (after Change when shown, otherwise last) and disappears when it is cleared; it is not part of saved layouts.
+- Cells: `Reference` for the reference frame itself, `Other message` for a different source/channel/message/direction/format (not compared), otherwise `trace_change::compare` against the reference (same Unknown rules as the Change column: clock change, undecodable, inactive or missing signals are Unknown, never unchanged). The stored copy stays comparable after the reference leaves retained history. Not sortable or filterable.
+- Row context menu: **Set as comparison reference** / **Clear comparison reference**; palette commands "Trace: Set selected frame as comparison reference" and "Trace: Clear comparison reference" for the followed Trace (keyboard path). The reference is cleared with the session, as before.
+
+Tests: `tests::pinned_reference_adds_a_comparison_column_for_its_message` (column presence and position, reference/other/unchanged/changed cells, comparison after eviction, no reference, commands).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
+## Increment 13 — History-gap fence for Fixed comparisons (2026-12-15)
+
+Branch `claude/dev-025-gap-fence` on main `4947bb56` (after #470; REQ-TRACE-069 partial).
+
+- `TraceRow::gap_since_previous`: `trace_projection::fence_gaps` marks Fixed rows whose previous occurrence and newest frame enclose an unavailable range of the page's spill gaps (`Snapshot::gaps`, quota eviction, full queue, write failure). `trace_change::row_change` then reports `Unknown: history gap since the previous occurrence` instead of comparing across the gap; the Change column, Changed only (hidden as not comparable) and change highlighting all use it.
+- Seek/replay window changes replace the page, so a previous occurrence never spans a seek. Upstream receiver/relay loss is counted but has no sequence position (lost frames never get a sequence), so it cannot fence one row; this stays an open gap of REQ-TRACE-069 together with the items below.
+
+Tests: `trace_projection::tests::spill_gaps_between_occurrences_fence_the_fixed_comparison` (gap inside, before, after and at the edge of the interval; single occurrence).
+
+Not yet (REQ-TRACE-069): positional loss fencing (needs a loss position from capture), previous/current/delta as separate columns, comparison across page boundaries/whole-history queries, Chronological change indication.
+
+## Increment 14 — Previous/current/delta for pinned signals (2026-12-15)
+
+Branch `claude/dev-025-pin-delta` on main `245f206b` (after #471; REQ-TRACE-069 partial).
+
+- `trace_change::signal_row_change` compares one pinned signal of a Fixed row with the row's previous occurrence on the page: `previous→current unit (Δ±d)` for numeric values, value-table text for symbolic values (`Off→Eco`), `Unchanged`, or `Unknown: …` (no previous occurrence, history gap, clock change, undecodable, DBC definition differs, value invalid, signal inactive or missing). The shared `continuity` check keeps the fences identical to the Change column.
+- `trace_pins::PinnedRow::change` carries it; pinned rows show it as neutral small text between the value and the age. No source frame in the view means no change line.
+
+Tests: `trace_pins::tests::pins_show_previous_current_and_delta_since_the_previous_occurrence` (numeric delta, enum transition, unchanged, single occurrence, history gap, inactive multiplexed, no definition, absent source).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing (needs a loss position from capture), comparison across page boundaries/whole-history queries, Chronological change indication.
+
+## Increment 15 — Change highlighting and Changed only aligned with the visual contract (2026-12-15)
+
+Branch `claude/dev-025-change-contract` on main `ac2d4cf8` (after #472; REQ-TRACE-069 partial). Supersedes the measurement-time duration of increment 10 and the hidden Unknown rows of increment 11, per [TRACE-SEMANTIC](../design/TRACE-SEMANTIC.md) "Changes and timing".
+
+- **Presentation time:** new `trace_change_marks::ChangeMarks` (one entry per message identity of the page) records when the view first shows a newer, changed frame of a Fixed row at the live page; the row is tinted for the chosen duration of display time, with one scheduled repaint at expiry. First sight, paging back (older frames), frames arriving while paged back and frozen views never flash; redrawing does not restart a highlight; decoding happens once per new frame.
+- **Durations** Off/250/750/1500 ms (`change_highlight_ms`). A saved `change_highlight_s` of increment 10 is still read and opens as 750 ms; it is saved only in the new form. Deviation recorded: the contract suggests 750 ms as default; existing and new views stay Off until enabled, because the contract marks the values as subject to usability testing and an implicit default would change existing views.
+- **Changed only with an explicit Unknown category:** the toolbar selector offers Rows: All / Changed / Changed + Unknown (`changed_unknown`, absent when off). Changed + Unknown keeps rows that cannot be compared, whose Change cell names the reason; unchanged rows are hidden in both.
+
+Tests: `trace_change_marks::tests::highlights_last_for_presentation_time_after_a_live_change`, `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries` (Unknown category), `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (ms durations, legacy seconds, Unknown round trip).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing, comparison across page boundaries/whole-history queries, Chronological change indication; native usability check of the durations.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.

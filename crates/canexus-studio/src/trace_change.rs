@@ -67,6 +67,81 @@ impl Change {
     }
 }
 
+/// Change of a Fixed row since its previous occurrence; unavailable history
+/// between the two makes it Unknown rather than a comparison across the gap.
+pub(crate) fn row_change(slots: &[DbcSlot], row: &crate::trace_projection::TraceRow<'_>) -> Change {
+    if row.previous.is_some() && row.gap_since_previous {
+        return Change::Unknown("history gap since the previous occurrence".to_owned());
+    }
+    compare(slots, row.previous, row.event)
+}
+
+/// Change of one pinned `signal` of `message` in a Fixed row since the
+/// previous occurrence: previous value, current value and, for compatible
+/// numeric values, their delta. Same fences as [`row_change`].
+pub(crate) fn signal_row_change(
+    slots: &[DbcSlot],
+    row: &crate::trace_projection::TraceRow<'_>,
+    message: &str,
+    signal: &str,
+) -> Change {
+    if row.previous.is_some() && row.gap_since_previous {
+        return Change::Unknown("history gap since the previous occurrence".to_owned());
+    }
+    let previous = match continuity(row.previous, row.event) {
+        Ok(previous) => previous,
+        Err(change) => return change,
+    };
+    let entry = |event: &Observed<CanFrame>| match decode_frame(slots, event, usize::MAX) {
+        FrameSignals::Matched {
+            message: name,
+            entries,
+            frame_error: None,
+            ..
+        } if name == message => Ok(entries.into_iter().find(|entry| entry.name == signal)),
+        FrameSignals::Matched {
+            frame_error: Some(error),
+            ..
+        } => Err(format!("undecodable ({error})")),
+        _ => Err("DBC definition differs".to_owned()),
+    };
+    match (entry(previous), entry(row.event)) {
+        (Ok(Some(old)), Ok(Some(new))) => match (&old.outcome, &new.outcome) {
+            (Ok(old_value), Ok(new_value)) if old_value.raw == new_value.raw => Change::Unchanged,
+            (Ok(old_value), Ok(new_value)) => Change::Changed {
+                listed: vec![transition("", &new.unit, old_value, new_value)
+                    .trim_start()
+                    .to_owned()],
+                more: 0,
+                unknown: 0,
+            },
+            _ => Change::Unknown("value invalid".to_owned()),
+        },
+        (Ok(_), Ok(_)) => Change::Unknown("signal inactive or missing".to_owned()),
+        (Err(reason), _) | (_, Err(reason)) => Change::Unknown(reason),
+    }
+}
+
+/// The previous occurrence when it can be compared with `event`, otherwise
+/// the Unknown reason.
+fn continuity<'a>(
+    previous: Option<&'a Observed<CanFrame>>,
+    event: &Observed<CanFrame>,
+) -> Result<&'a Observed<CanFrame>, Change> {
+    let Some(previous) = previous else {
+        return Err(Change::Unknown(
+            "no previous occurrence on this page".to_owned(),
+        ));
+    };
+    if !same_identity(previous, event) {
+        return Err(Change::Unknown("different message".to_owned()));
+    }
+    if previous.timestamp.domain != event.timestamp.domain {
+        return Err(Change::Unknown("clock changed".to_owned()));
+    }
+    Ok(previous)
+}
+
 /// Compares `event` with `previous`, the preceding frame of the same message
 /// identity, through the enabled DBC definitions `slots`.
 pub(crate) fn compare(
@@ -74,15 +149,10 @@ pub(crate) fn compare(
     previous: Option<&Observed<CanFrame>>,
     event: &Observed<CanFrame>,
 ) -> Change {
-    let Some(previous) = previous else {
-        return Change::Unknown("no previous occurrence on this page".to_owned());
+    let previous = match continuity(previous, event) {
+        Ok(previous) => previous,
+        Err(change) => return change,
     };
-    if !same_identity(previous, event) {
-        return Change::Unknown("different message".to_owned());
-    }
-    if previous.timestamp.domain != event.timestamp.domain {
-        return Change::Unknown("clock changed".to_owned());
-    }
     match (
         decode_frame(slots, previous, MAX_COMPARED),
         decode_frame(slots, event, MAX_COMPARED),
