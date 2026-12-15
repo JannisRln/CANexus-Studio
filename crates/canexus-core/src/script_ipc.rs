@@ -23,7 +23,7 @@ use crate::script_engine::{
     test_runner::TestRun,
     ScriptError, ScriptStopReason,
 };
-use crate::session::{provider::StartedProvider, CaptureBatch, Subscription};
+use crate::session::{provider::StartedProvider, CaptureBatch, Subscription, WaitAnyError};
 use crate::SourceId;
 use data_transport::DataTransport;
 use serde::Deserialize;
@@ -749,6 +749,112 @@ impl Binding {
         }
     }
 
+    /// Wait across explicit logical CAN channels, returning one raw page.
+    /// No new subscription is created; all selected grants are checked before
+    /// any dequeue and again after a readiness wakeup.
+    fn receive_any_can(&self, params: &WaitAnyParams) -> Result<Value, &'static str> {
+        let count = params.channels.len();
+        if count == 0
+            || count > MAX_SCRIPT_CAN_CHANNELS
+            || params.start_index >= count
+            || !(1..=32).contains(&params.limit)
+            || params.channels.iter().enumerate().any(|(i, name)| {
+                name.is_empty() || name.len() > 128 || params.channels[..i].contains(name)
+            })
+        {
+            return Err("invalid_params");
+        }
+        let limit = bounded_page_limit(
+            params.limit,
+            false,
+            params.max_bytes.unwrap_or(MAX_RESPONSE_BYTES),
+        )? as usize;
+        let wait = self.live_wait(params.timeout_ms)?;
+        let began = Instant::now();
+        let session = self.session.ok_or("invalid_scope")?;
+        let shared_service = self.service.upgrade().ok_or("unavailable")?;
+
+        loop {
+            let service = shared_service.try_lock().map_err(|_| "unavailable")?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("unknown_client");
+            }
+            let mut events = self.events.lock().map_err(|_| "unavailable")?;
+            let indices = params
+                .channels
+                .iter()
+                .map(|name| channel_index(&events, Some(name), self.requires_channel))
+                .collect::<Result<Vec<_>, _>>()?;
+            for &index in &indices {
+                let source = events[index].channel.source;
+                if let Err(error) = service.verify_approval(
+                    self.client,
+                    session,
+                    Permission::ReceiveCapture(source),
+                ) {
+                    events.retain(|state| state.channel.source != source);
+                    return Err(error_name(error.kind()));
+                }
+            }
+
+            // Serve retained or queued work in caller-specified rotation order.
+            // One page per response keeps the existing raw JSON byte bound.
+            let mut pending_work = false;
+            for offset in 0..count {
+                let position = (params.start_index + offset) % count;
+                let state = &mut events[indices[position]];
+                let status = state.subscription.status().ok_or("stale_handle")?;
+                if status.pending_events == 0 && state.retained_count() == 0 {
+                    continue;
+                }
+                let (frames, overflow, pending) = state.take(limit)?;
+                pending_work |= pending != 0;
+                if !frames.is_empty() {
+                    let logical_channel = state.channel.name.clone();
+                    drop(events);
+                    drop(service);
+                    return Ok(json!({
+                        "generation": session.generation().get(),
+                        "logical_channel": logical_channel,
+                        "frames": frames.iter().map(|frame| {
+                            let mut value = can_json(frame);
+                            value["logical_channel"] = json!(logical_channel);
+                            value
+                        }).collect::<Vec<_>>(),
+                        "overflow_events": overflow,
+                        "pending_events": pending,
+                        "next_start_index": (position + 1) % count,
+                    }));
+                }
+            }
+
+            let remaining = wait.saturating_sub(began.elapsed());
+            if remaining.is_zero() {
+                return Ok(Value::Null);
+            }
+            let subscriptions: Vec<_> = indices
+                .iter()
+                .map(|&index| Arc::clone(&events[index].subscription))
+                .collect();
+            drop(events);
+            drop(service);
+            if pending_work {
+                // A bounded scan may leave matching observations in a retained
+                // mixed-channel batch. Do not sleep while that work remains.
+                continue;
+            }
+
+            let selected: Vec<_> = subscriptions.iter().map(Arc::as_ref).collect();
+            match Subscription::wait_any(&selected, params.start_index, remaining) {
+                Ok(_) | Err(WaitAnyError::Timeout) => {}
+                Err(WaitAnyError::Disconnected) => return Err("stale_handle"),
+                Err(WaitAnyError::InvalidSet) => return Err("invalid_event_state"),
+            }
+            // Readiness never grants authority or advances a cursor. Loop back
+            // under the service guard before examining or delivering data.
+        }
+    }
+
     /// Inspect an authorized consumer without advancing its live cursor.
     /// The control stream remains usable during a blocking data wait.
     fn subscription_stats(&self, channel: Option<&str>) -> Result<Value, &'static str> {
@@ -954,6 +1060,11 @@ impl Binding {
                     channel: params.channel.as_deref(),
                     wait: None,
                 })
+            }
+            "wait_can_any" => {
+                let params: WaitAnyParams =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                self.receive_any_can(&params)
             }
             "wait_can" | "wait_signals" => {
                 let params: WaitParams =
@@ -1323,6 +1434,16 @@ struct WaitParams {
     signals: Option<Vec<SignalSelector>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitAnyParams {
+    channels: Vec<String>,
+    start_index: usize,
+    limit: u32,
+    timeout_ms: u64,
+    max_bytes: Option<usize>,
+}
+
 fn binary_wait_limit(limit: u32, max_bytes: usize) -> Result<u32, &'static str> {
     if !(PAGE_ENVELOPE_BYTES + can_buffer::RECORD_BYTES..=MAX_RESPONSE_BYTES).contains(&max_bytes) {
         return Err("invalid_byte_budget");
@@ -1394,7 +1515,12 @@ fn error_reply(id: u64, code: &str) -> Value {
 fn is_data_method(method: &str) -> bool {
     matches!(
         method,
-        "poll_can" | "poll_signals" | "wait_can" | "wait_signals" | "wait_can_buffer"
+        "poll_can"
+            | "poll_signals"
+            | "wait_can"
+            | "wait_signals"
+            | "wait_can_buffer"
+            | "wait_can_any"
     )
 }
 
@@ -1441,7 +1567,12 @@ fn serve(
         let mut encoded = serde_json::to_vec(&reply)?;
         let response_limit = if matches!(
             request.method.as_str(),
-            "poll_can" | "poll_signals" | "wait_can" | "wait_signals" | "wait_can_buffer"
+            "poll_can"
+            | "poll_signals"
+            | "wait_can"
+            | "wait_signals"
+            | "wait_can_buffer"
+            | "wait_can_any"
         ) {
             request
                 .params
