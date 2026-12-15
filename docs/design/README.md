@@ -10,6 +10,10 @@ Asset directories: [reference-screens](reference-screens/), [html-reference](htm
 
 Native Windows/Linux, accessibility, high-DPI, theme/density and performance qualification remain pending. The suggested light plot palette overrides are not yet owner-approved.
 
+### Semantic Trace (owner-approved extension, 2026-12-15)
+
+[Semantic Trace design contract](TRACE-SEMANTIC.md) and [interactive HTML reference](html-reference/semantic_trace/code.html) extend revision 2 for Trace only. New Trace widgets default to Semantic; the original Live CAN Trace PNG/HTML below remains the Classic reference. The new reference is self-contained with synthetic data; open the file in a local browser. It is not a native screenshot or implementation evidence. No global palette/token changes.
+
 ### Screen references
 
 Each row links directly to the imported PNG and its matching HTML source. Use the PNG for offline visual comparison; GitHub displays the HTML as source. Local browser rendering of the original HTML may require network access to third-party CDNs. These assets must not be loaded by the production Rust application.
@@ -20,7 +24,7 @@ Each row links directly to the imported PNG and its matching HTML source. Use th
 | Empty project & workspace | [PNG](reference-screens/png_empty_workspace/screen.png) | [HTML](html-reference/empty_project_workspace_dark/code.html) |
 | Page context & global Widgets menus | [PNG](reference-screens/png_pages_widgets_menus/screen.png) | [HTML](html-reference/page_context_global_widgets_menus/code.html) |
 | Empty Trace | [PNG](reference-screens/png_empty_trace/screen.png) | [HTML](html-reference/empty_trace_dark/code.html) |
-| Live CAN Trace | [PNG](reference-screens/png_live_can_trace_dark/screen.png) | [HTML](html-reference/live_can_trace_workspace_dark/code.html) |
+| Live CAN Trace (Classic, original revision 2) | [PNG](reference-screens/png_live_can_trace_dark/screen.png) | [HTML](html-reference/live_can_trace_workspace_dark/code.html) |
 | Graphics & signal plotting (Light) | [PNG](reference-screens/png_signal_graphics_light/screen.png) | [HTML](html-reference/graphics_signal_plotting_light/code.html) |
 | Measurement configuration topology | [PNG](reference-screens/png_measurement_topology/screen.png) | [HTML](html-reference/measurement_configuration_topology/code.html) |
 | Interactive Generator (CAN / CAN FD) | [PNG](reference-screens/png_interactive_generator/screen.png) | [HTML](html-reference/interactive_generator_can_can_fd/code.html) |
@@ -76,3 +80,7 @@ UX decisions in this package do not silently supersede requirements. In particul
 ## Next
 
 Use DEV-024/025 to verify egui/Craft behavior on Windows and Linux and build the interactive native showcase. The [GUI migration plan](../development/GUI-MIGRATION.md) defines the evidence required before cutover.
+
+## XCP workspace extension (2026-12-15)
+
+[Owner-approved UX direction and candidate native design specification](xcp-workspace.md) · [Self-contained HTML wireframes](html-reference/xcp_workspace/code.html). Locally authored supplement, not part of the original 13 Stitch PNG/HTML pairs. Covers shared widgets, searchable/collapsible Explorer, calibration, mixed capture and unavailable ECU, DAQ, firmware impact, symbol repair and modular project collaboration. [Accepted requirements](../requirements/xcp-workspace.md) take precedence; native screenshots and platform qualification remain open.

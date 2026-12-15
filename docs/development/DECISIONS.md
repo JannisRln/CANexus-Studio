@@ -58,6 +58,8 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 
 | DEV-DEC-035 | 2026-12-15 | Accepted (owner direction) | Clarify DEV-DEC-028: autonomous development requests authorize independent high-value task/increment selection, branch-local ownership, routine implementation decisions, review/CI repair, eligible merges and resumable integration handoffs. Independently executable increments may proceed while unrelated parent-task gates remain open. Use configured auto-merge or a merge queue only when all applicable gates are enforced; otherwise hand off the exact candidate and remaining checks. | Owner requests agents to work independently. Avoid unnecessary approvals and blocking on unrelated work; preserve product requirements, security/safety authorization, branch protection, exact-revision CI and acceptance gates. No runtime or repository setting is changed by this documentation. |
 
+| DEV-DEC-036 | 2026-12-15 | Accepted (owner direction) | Semantic Trace is the default for new widgets; direct expansion provides signal-oriented detail. Preserve Classic and Raw alternative presentations, independent Fixed/Chronological modes, per-message summaries, explicitly pinned signals in Fixed, provider-defined semantic identities (including UDS service-specific discrimination), optional deep Protocol Inspector and programmable host-rendered Trace Views. | Owner accepted the design discussion. REQ-TRACE-061–068 define the new product contract; existing capture, authorization, project and native qualification gates remain. [Design](../design/TRACE-SEMANTIC.md). No runtime implementation or verification claimed. |
+
 ## Pending
 
 - Precise v1 release feature matrix.
@@ -69,3 +71,7 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 ## Integration execution note (2026-12-12)
 
 No new owner decision or requirement status change. Apply AGENTS.md, DEV-DEC-028 and DEV-DEC-029 without exceptions: merge status is not acceptance, pending exact-revision CI is not a pass, and the existing shared TX service/project store remain authoritative. The confirmed single SendPanel route after #384 remains an outstanding DEV-012/025 integration gap on main `2f82ddfa`, not authorization for a competing renderer, scheduler or store. #387 has merged; serialize subsequent shared host edits with current owners. Retain historical failure evidence and review/qualification gates. See the release integration reconciliation in STATUS.md.
+
+## Owner direction — XCP workspace and modular project configuration (2026-12-15)
+
+Accepted product requirements in [XCP workspace](../requirements/xcp-workspace.md) and visual direction in [Design V2 extension](../design/xcp-workspace.md). Modular discovery without per-object lists extends ADR-014 beyond Pages; optional read-only Git context refines ADR-006 without Git dependency or mutation. Normal trace is independent of ECU readiness; explicit opt-in XCP recovery and Live Tuning preserve REQ-TX-020/026 and protected-operation authorization. Address-only firmware changes hidden by default, missing references preserved, no fuzzy auto-remap. No release or verification status promoted.

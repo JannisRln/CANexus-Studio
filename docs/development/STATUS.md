@@ -1,10 +1,34 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace design contract (2026-12-15)
+
+- In Progress; owner/session: Trace design discussion; branch `feat/DEV-025-semantic-trace-design`; inspected base `eb4c53f3672f2277dc00cf623568bda4fb199fba`. Scope: requirements, ADR/design references, design-only HTML and coordination documentation. No production Rust files; #444 (alternative DBC interpretations), #446/#449 (message timing) and #435 (diagnostics) remain independent.
+- Owner-approved REQ-TRACE-061–068, DEV-DEC-036; [semantic design](../design/TRACE-SEMANTIC.md), [interactive reference](../design/html-reference/semantic_trace/code.html). Existing Classic reference retained. DEV-025/032 native work and DEV-026 provider SDK proof remain open. No implementation/Verified promotion, native capture, Rust checks or browser run claimed. Exact-head project-state checks and review required; coordinate source implementation with current owners.
+
+## DEV-032 — Sortable Message timing columns (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-timing-sort`, base main `7d256e0b`. Owned scope: `msg_timing.rs` (`TimingColumn`, `TimingSort`, `order_rows`), `bus_stats_panel.rs` (clickable headers, ordered view and copy). Independent of PR #444; touches `bus_stats_panel.rs` in different hunks than PR #446.
+- Every Message timing column sorts ascending, descending or back to the default attention order; empty values stay last; Copy table follows the view order. Details in [DEV-032 message timing](DEV-032-message-timing.md#column-sorting-2026-12-15). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough.
+
+## DEV-032 — Replay message timing fenced at skipped records (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-skip-fence`, base main `7d256e0b`. Owned scope: `canexus-core` `recording/replay.rs` (`ReplayEngine::last_poll_gaps`, additive), `offline_source.rs` (fence before marked frames), `msg_timing.rs` (`note_gap`), `bus_stats_panel.rs` (replay loss wording). No dependency on open PRs.
+- Closes the open DEV-032 replay gap: no timing period spans a record the reader skipped as invalid. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough. PR [#446](https://github.com/JannisRln/CANexus-Studio/pull/446).
+- Merged as `28193f26` (PR [#446](https://github.com/JannisRln/CANexus-Studio/pull/446)) after all 16 PR checks passed on `626e7888` (contains main `45c63bb9`).
+
 ## DEV-011 — Alternative DBC interpretations in the Trace Inspector (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-011-inspector-alternatives`, base `34bd4078`. Owned scope: `canexus-studio/src/trace_signals.rs` (`alternative_frames`, `alternative_count`, Inspector section) and its tests. Open PRs #432/#435 do not touch these files.
 - REQ-DBC-007: a collapsed Inspector branch lists the lower-priority enabled DBC interpretations of the selected frame, decoded only while open; the default interpretation is unchanged. See [DEV-011 register](DEV-011-dbc-collision-filters.md#inspector-alternative-interpretations-2026-12-15). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. Synthetic egui render only; no native GUI walkthrough.
+- Merged as `92a59224` (PR [#444](https://github.com/JannisRln/CANexus-Studio/pull/444)) after all 6 PR checks passed on `3460042a` (contains main `eb4c53f3`).
+
+## DEV-033 — Ethernet payload ownership across capture restart
+
+- In Progress, Codex on `test/DEV-033-restart-budget` from `92a5922`. Owns the restart regression in `network_fixture_integration.rs` for REQ-NET-014 using existing AppService and ResourceManager contracts.
+- Linux: all 15 tests across `network_fixture_integration` and `ethernet_capture_session` passed, as did targeted Clippy with warnings denied and the publication comparison (16,384 observations per transport). No SDK or physical Ethernet qualification.
 
 ## DEV-030 — Independent Windows MDF4 reader
 
@@ -881,6 +905,8 @@ Integrated into main as `a5bab88` via [#227](https://github.com/JannisRln/CANexu
 
 ## DEV-042 — Python script engine and function-test runner
 
+- Consolidated integration (2026-12-15): owner-directed single atomic DEV-042 PR #453, `feat/DEV-042-multi-channel-ipc`. #443 is already merged as `21982db6`; current main `fcc1f7a0` includes it. Integrate the complete #448 reviewed decorator and #451 readiness increments together with #453, rather than merging their intermediate PRs independently. Verified #448 latest `2b6e867b` has the same reviewed registry, exports and regression file as its previously stacked revision, and #451 latest `63b4635d` has identical capture source/test blobs to the stack. Prior exact revisions #448 (4/4), #451 (3/3), #453 `dbadc874` (4/4) passed applicable triggered workflows. Preserve current main and all unrelated status history. Scope: worker, IPC, capture session, regression tests, Script engine workflow and DEV-042 evidence. Re-run exact combined workspace/Script engine/Python/runtime smoke and required native desktop Windows/Linux gate; native-validation note opts in. Do not separately merge #448/#451 while consolidated candidate is under test; close them as superseded only after successful #453 integration, without deleting their branches. No requirement or DEV completion promotion. DEV-042 remains In Progress.
+
 - Event decorator increment (2026-12-15): Python SDK session, `feat/DEV-042-python-event-decorators`, base `7d256e0b`; partial REQ-SCR-003/017/036. Own registry/SDK exports in `worker.py`, dedicated decorator tests and Script engine CI test step; coordinate #443, which owns the existing callback loop and snapshot budgets. Reuse its loop without changing its dispatch implementation. No native scheduler, bus-state, authorization or GUI changes. DEV-042 stays In Progress; exact-head CI and combined integration pending.
 
 - Multi-channel IPC increment (2026-12-15): DEV-042 script data-plane session, `feat/DEV-042-multi-channel-ipc`, stacked on #443, #448 and #451; partial REQ-SCR-030/036. Own multi-channel IPC/SDK and combined decorator/DBC integration, including shared synchronous-handler review fix from #448. Existing single-channel methods, grants and capture cursor remain authoritative. Four isolated review checks and six multi-channel CPython checks passed; Rust/IPC/combined CI still required. #453 remains draft until prerequisites integrate and exact combined-tree gates pass. DEV-042 remains In Progress.
@@ -1002,3 +1028,7 @@ PR #414 now includes an explicit persistent Classic CAN session, optional vendor
 Codex continues #414 on fix/DEV-025-xcp-route-feedback at d79cf9e with the current main integrated. Scope covers bounded ELF preparation, dynamic DAQ scheduler and lifetime checks, widget controls and mock tests. REQ-XCP-003/007 and REQ-XCP-ELF-006. No physical transmission during development.
 
 Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic CAN. Exact build comparison, explicit readable mapping, separate FREE_DAQ consent, revision revocation and acknowledged layout decoding are required. Independent re-review cleared route, consent and lifetime findings. Linux on d79cf9e plus this change passed locked Studio tests (1007 passed, 8 ignored), Core library tests (222 passed, 22 ignored), 42 Core integration tests across xcp_daq, xcp_session, xcp_identity and xcp_elf_symbols, and targeted Studio/Core Clippy with warnings denied. Platform CI and authorized bench qualification remain separate gates. See xcp-daq-workspace-ui.md for workflow and limits.
+
+## XCP workspace and modular project design — 2026-12-15
+
+Owner/session: XCP UX design discussion; branch docs/xcp-workspace-modular-project-design, base 7284d701. Scope: XCP UX and modular storage requirements/ADR refinements, design reference and documentation links only. Open semantic Trace work (#450/#454), script (#443/#448/#451/#453), mapping (#445/#447) remain independent; shared append-only documentation must reconcile before merge. [Accepted product scope](../requirements/xcp-workspace.md), [design](../design/xcp-workspace.md), no Rust changes, no native or hardware tests. DEV-025/029/022/017/012/042 implementation and qualification remain open; no existing requirement/task status promoted.

@@ -114,3 +114,13 @@ the connector environment. The changes require exact-head Windows/Linux
 formatting, Clippy, build, tests and comparison evidence through CI. No
 requirement status or task completion is asserted until integrated evidence
 exists.
+
+## Budget ownership across capture restart (REQ-NET-014)
+
+Run `cargo test --locked -p canexus-core --test network_fixture_integration restarted_capture`.
+Two subscribers take the same 128-byte observation while a third leaves it
+queued. Stop discards the queued delivery. The remaining checked-out batch
+still consumes the single-batch budget after restart. A stale generation
+cannot consume input, while the current generation records a payload loss.
+Releasing the final old delivery admits the next 96-byte observation at
+sequence 1. The test checks the new charge and full refund after stop.
