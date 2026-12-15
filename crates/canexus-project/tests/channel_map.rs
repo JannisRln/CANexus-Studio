@@ -316,3 +316,81 @@ fn concurrent_saves_leave_a_valid_store_and_no_temp_files() {
     let names: Vec<_> = fs::read_dir(store.parent().unwrap()).unwrap().collect();
     assert_eq!(names.len(), 1);
 }
+
+#[test]
+fn directory_store_is_rejected_without_modification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("map.toml");
+    fs::create_dir(&store).unwrap();
+    let marker = store.join("keep.txt");
+    fs::write(&marker, "keep").unwrap();
+
+    for result in [
+        LocalChannelMap::load(&store).map(|_| ()),
+        LocalChannelMap::new().save(&store),
+    ] {
+        assert!(matches!(
+            result,
+            Err(MapError::Io {
+                kind: std::io::ErrorKind::InvalidInput,
+                ..
+            })
+        ));
+    }
+    assert!(store.is_dir());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_store_is_rejected_without_modification() {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("map.sock");
+    let _listener = UnixListener::bind(&store).unwrap();
+
+    for result in [
+        LocalChannelMap::load(&store).map(|_| ()),
+        LocalChannelMap::new().save(&store),
+    ] {
+        assert!(matches!(
+            result,
+            Err(MapError::Io {
+                kind: std::io::ErrorKind::InvalidInput,
+                ..
+            })
+        ));
+    }
+    assert!(fs::symlink_metadata(&store)
+        .unwrap()
+        .file_type()
+        .is_socket());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_replaces_regular_file_symlink_without_modifying_target() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target.toml");
+    let original = "schema_version = 1\n# original\n";
+    fs::write(&target, original).unwrap();
+    let store = tmp.path().join("map.toml");
+    symlink(&target, &store).unwrap();
+
+    let mut map = LocalChannelMap::load(&store).unwrap();
+    let key = ProjectKey::from_project_file(&project_in(tmp.path(), "p")).unwrap();
+    map.set_mapping(&key, None, "CAN1", sel("virtual", "v0"))
+        .unwrap();
+    map.save(&store).unwrap();
+
+    assert!(!fs::symlink_metadata(&store)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(target).unwrap(), original);
+    assert_eq!(LocalChannelMap::load(&store).unwrap(), map);
+}

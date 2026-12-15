@@ -1,5 +1,16 @@
 # Implementation status
 
+## DEV-011 — Alternative DBC interpretations in the Trace Inspector (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-011-inspector-alternatives`, base `34bd4078`. Owned scope: `canexus-studio/src/trace_signals.rs` (`alternative_frames`, `alternative_count`, Inspector section) and its tests. Open PRs #432/#435 do not touch these files.
+- REQ-DBC-007: a collapsed Inspector branch lists the lower-priority enabled DBC interpretations of the selected frame, decoded only while open; the default interpretation is unchanged. See [DEV-011 register](DEV-011-dbc-collision-filters.md#inspector-alternative-interpretations-2026-12-15). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. Synthetic egui render only; no native GUI walkthrough.
+
+## DEV-033 — Ethernet payload ownership across capture restart
+
+- In Progress, Codex on `test/DEV-033-restart-budget` from `92a5922`. Owns the restart regression in `network_fixture_integration.rs` for REQ-NET-014 using existing AppService and ResourceManager contracts.
+- Linux: all 15 tests across `network_fixture_integration` and `ethernet_capture_session` passed, as did targeted Clippy with warnings denied and the publication comparison (16,384 observations per transport). No SDK or physical Ethernet qualification.
+
 ## DEV-030 — Independent Windows MDF4 reader
 
 - In Progress, Codex on `test/DEV-030-qualification` from `34bd407`. Scope: Windows reader dependencies and qualification workflow for REQ-LOG-001/003/004/005 using the native recorder from #276.
@@ -983,6 +994,24 @@ Codex continues #414 on fix/DEV-025-xcp-route-feedback at d79cf9e with the curre
 
 Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic CAN. Exact build comparison, explicit readable mapping, separate FREE_DAQ consent, revision revocation and acknowledged layout decoding are required. Independent re-review cleared route, consent and lifetime findings. Linux on d79cf9e plus this change passed locked Studio tests (1007 passed, 8 ignored), Core library tests (222 passed, 22 ignored), 42 Core integration tests across xcp_daq, xcp_session, xcp_identity and xcp_elf_symbols, and targeted Studio/Core Clippy with warnings denied. Platform CI and authorized bench qualification remain separate gates. See xcp-daq-workspace-ui.md for workflow and limits.
 
+## DEV-001 — Project-state dependency validation follow-up (2026-12-15)
+
+- In Progress; owner/session: ChatGPT dependency-validation session; branch `fix/DEV-001-validate-task-dependencies`, base `34bd4078`. Owned scope: `scripts/check_project_state.py`, `tests/test_project_state_graph.py`, dependency-graph documentation in `docs/development/README.md`. No product requirement, Rust, DBC or recording changes; DEV-001's previously verified baseline remains Done.
+- Acceptance: reject unknown task references and dependency cycles in the canonical backlog with actionable diagnostics, keep named external prerequisites and the valid graph/output unchanged, and exercise positive and negative regression fixtures in the existing cross-platform project-state CI. No integration claimed until exact-revision CI passes.
+- Implementation: `graphlib.TopologicalSorter` checks all tracked task dependencies; unknown references include the referring task and ID, and cycle diagnostics follow the dependency-graph arrow direction. Seven focused Python 3.13.5 tests passed locally on Linux using SHA-verified copies of the original and updated source/test files (five new regression tests, two existing tests); `py_compile` passed. Full repository checkout unavailable (DNS), so canonical repository validation and Windows/Linux CI remain pending. No Rust files changed.
+- All four workspace jobs of CI 49452914457 passed on the previous candidate; main subsequently advanced to eb4c53f3. Preserved the new autonomous-development rules and concurrent status entries; fresh combined-revision workspace CI required before integration.
+- Pre-integration evidence: CI 49459496942 passed for previous candidate at head `98dff1f65ab3567d00901b16cb1577783562562b`; not evidence for the combined revision.
+
+
+## DEV-029 — Local channel map failure atomicity (2026-12-15)
+
+- In Progress; owner/session: ChatGPT local-channel-map session; branch `fix/DEV-029-local-map-transaction`, base `7d256e0b`. Owns `crates/canexus-project/src/channel_map.rs` and `crates/canexus-project/tests/channel_map.rs` only, plus this evidence entry. No overlap with open PRs at selection. REQ-PROJ-012, REQ-HAL-008 and DEV-DEC-020. Existing mapping identity, TX authorization, local store schema and last-writer-wins policy remain unchanged.
+- Acceptance: rejected oversized mutations and missing-entry removals preserve the complete prior map, including existing label-only projects; reject non-regular store targets before reading, retain documented regular-file symlink replacement behavior, and test each regression. DEV-029 remains In Progress; no requirement status promotion.
+- Implemented rollback preservation for pre-existing label-only projects and no-op missing-channel removal, plus metadata checks before opening and on the file handle, retaining bounded reads and regular-file symlink semantics. Five Rust regression tests added. Linux Python fixture verification: 1,048,576-byte TOML, 257 project entries, no free bytes; regular-file symlink replacement and socket/FIFO metadata checks passed. These are not Rust test results. DNS prevents local repository clone, no Rust toolchain. Exact-head workspace and native CI pending; [native validation note](native-validation/DEV-029-local-map-transaction.md). No task or requirement promoted.
+- CI repair: workspace run 49454432121 stopped at Rustfmt on both platforms; project-state, script engine 49454432087 and native desktop 49454432237 passed on the previous candidate. Applied both exact formatting hunks and reconciled concurrent main eb4c53f3 without source overlap. Fresh combined-revision checks required.
+- Pre-integration evidence: CI 49459429290; Script engine 49459429177; Virtual desktop app 49459429145 passed for previous candidate at head `dba578f651d7e3a2d6f6721269a94d3c881cbab7`; not evidence for the combined revision.
+
+
 ## DEV-029 — Automatic hardware mapping (2026-12-15)
 
 - In Progress; owner/session: ChatGPT hardware auto-mapping; branch `feat/DEV-029-automatic-hardware-mapping`, base `7d256e0b`. Owner direction: automatically assign discovered hardware, including new projects. REQ-HAL-008, REQ-PROJ-012, CR-007; supersede the no-automatic-assignment clause of DEV-DEC-020, not its storage/identity or TX boundaries. Scope: desktop project creation, discovery event, channel-map worker and deterministic fixtures. No DBC, recording, capture or TX engine changes. #445 separately owns the headless local map failure-atomicity correction; no dependency on that increment.
@@ -990,3 +1019,8 @@ Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic
 
 - Implemented: read-only discovery in the new-project worker, generated portable CAN channels and persisted local selectors, one-shot automatic discovery/mapping on project open and successful discovery, worker-side revalidation against the current local store. Existing mappings and unsaved drafts remain authoritative; ambiguous/incompatible or multi-adapter discovery without a pinned identity does not guess. Initial Vector-only scope; classic CAN at 500 kbit/s is an editable default, not measured bus timing. No hardware open, automatic capture or TX. Five new Rust tests (four mapping fixtures, one complete creation worker fixture); existing no-hardware creation test injects an empty/failing discovery. Source review performed via connector; local checkout unavailable (DNS), Cargo/Rustfmt/Clippy/build/tests not executed locally. Exact-revision workspace/native CI and physical qualification pending.
 - CI repair: workspace run 49455401975 stopped at Rustfmt on both platforms; project-state passed and native desktop run 49455401964 and Windows layout recovery 49455402018 passed on the previous candidate. Applied the exact logged formatting hunks and reconciled concurrent main eb4c53f3 without source overlap. Fresh combined-revision checks required.
+- Pre-integration evidence: CI 49459381094; Virtual desktop app 49459381102; Windows layout recovery 49459381108 passed for previous candidate at head `9405fd4fe3d6e558fa8d8a8dc2268f35ee0b1710`; not evidence for the combined revision.
+
+## Combined integration checkpoint — DEV-001 / DEV-029 (2026-12-15)
+
+- Combine previously green independent increments #442, #445 and #447 in existing PR #447, preserving all original commits and scopes. Base `45c63bb96e4cd3cba200c30f36a12fae57d4542f`. No source overlap with intervening main changes or between increments; only append-only STATUS reconciled. Full combined workspace, script, native desktop and layout recovery gates required; physical hardware remains unqualified. No merge or task completion claimed.

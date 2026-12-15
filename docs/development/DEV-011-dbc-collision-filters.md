@@ -16,11 +16,11 @@ Status: In Progress; draft PR #277, not merged.
 |---|---|
 | REQ-DBC-001 | Existing project loading unchanged. |
 | REQ-DBC-002 | Parser extensions and existing decoding; not a claim of full grammar coverage. |
-| REQ-DBC-003 | Core description and source-line metadata; desktop presentation pending. |
+| REQ-DBC-003 | Core description and source-line metadata; desktop presentation in Signal Explorer and Inspector (#439). |
 | REQ-DBC-004 | Error preservation and malformed range regression tests. |
 | REQ-DBC-005 | Read-only import and access; no editor. |
 | REQ-DBC-006 | Default priority preserved; imported collision test. |
-| REQ-DBC-007 | Explicit alternative interpretation in Trace filters; other views pending. |
+| REQ-DBC-007 | Explicit alternative interpretation in Trace filters; read-only alternatives in the Trace Inspector (2026-12-15); Signal Explorer/Plot pending. |
 | REQ-DBC-008 | Collision tests cover source/channel provenance and typed IDs. |
 
 Regression tests are in core `dbc_priority.rs`, `dbc_text_import.rs` and desktop `trace_signal_filter/tests.rs`. They cover three conflicting imported DBC texts, priority/reordering/enable state, standard vs extended IDs, channel scope, label ambiguity, stale source generation, metadata, multiline labels and diagnostic exhaustion.
@@ -92,3 +92,7 @@ Workspace [CI 49029790574](https://github.com/JannisRln/CANexus-Studio/actions/r
 ## Desktop description and line metadata (2026-12-14)
 
 The desktop DBC library keeps, per message, the `BO_` declaration line, the first valid `CM_ BO_` description and the validated cycle time, and per signal the `SG_` line and `CM_ SG_` description (`DbcMessageRef::{line, description, signal_docs}`; shared `Arc<str>`, no per-frame cost). The Signal Explorer shows the first description line inline (60 characters, full text on hover), names the source file and line in the message and signal tooltips, appends the cycle time to the message summary and includes descriptions in the incremental search. The built-in demo DBC carries fabricated example comments. Tests: `signals::tests::dbc_descriptions_lines_and_cycle_times_reach_the_explorer`, `first_line_shortens_long_descriptions_by_characters`. The Trace Inspector's decoded-signal section also lists the DBC cycle time and message description of the matched message (`trace_signals::tests::inspector_lists_dbc_cycle_time_and_description`). Opening the file at the line (external editor) and node/environment metadata remain open; no native GUI walkthrough.
+
+## Inspector alternative interpretations (2026-12-15)
+
+REQ-DBC-007 (Accepted): the Trace Inspector's decoded-signal section adds a collapsed **Alternative interpretations (N)** branch when further enabled DBCs whose scope covers the frame's channel define the same identifier. Each alternative lists message, DBC, priority slot and scope, and its decoded signals (same signal limit and error text as the default). The count needs no decoding; signals are decoded only while the branch is open and only for the selected frame (CR-002, lazy). The default interpretation used by Trace, filters, Signal Explorer and the decoder is unchanged; alternatives are read only (no drag to filters in this increment). Tests: `trace_signals::tests::alternative_interpretations_follow_priority_enable_and_scope` (priority order, disabled DBC, channel scope, promotion when the default is disabled, no-collision case) and `inspector_renders_collapsed_and_open_alternatives` (synthetic egui render, closed and open). No native GUI walkthrough.
