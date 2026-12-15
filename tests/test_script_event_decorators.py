@@ -267,6 +267,74 @@ class EventDecoratorTests(unittest.TestCase):
             registry.run(stop=lambda: deferred)
         self.assertEqual(inspect.getcoroutinestate(deferred), inspect.CORO_CLOSED)
 
+    def test_multi_channel_signal_identity_and_loss_are_channel_local(self):
+        calls = []
+
+        def consume(channels, **options):
+            self.assertEqual(channels, ("CAN1", "CAN2"))
+            self.assertEqual(options["signals_by_channel"], {
+                "CAN1": [(0x123, False, "Speed")],
+                "CAN2": [(0x123, False, "Speed")],
+            })
+            callback = options["on_signal"]
+
+            def observe(channel, value):
+                callback({"name": "Speed", "physical": value},
+                         dict(frame(), logical_channel=channel))
+
+            observe("CAN1", 1)
+            observe("CAN2", 100)
+            observe("CAN1", 2)
+            options["on_loss"]("CAN1", 4)
+            observe("CAN1", 3)
+            observe("CAN2", 101)
+            options["on_signal_loss"](1, dict(frame(), logical_channel="CAN2"))
+            observe("CAN2", 102)
+            observe("CAN1", 4)
+
+        registry, _, namespace = registry_with(Mock())
+        namespace["run_can_channels"] = consume
+        registry.on_signal_change("Speed", can_id=0x123, channel="CAN1")(
+            lambda old, new: calls.append(("CAN1", old, new)))
+        registry.on_signal_change("Speed", can_id=0x123, channel="CAN2")(
+            lambda old, new: calls.append(("CAN2", old, new)))
+        registry.run(on_loss=lambda channel, total: calls.append(("loss", channel, total)),
+                     on_signal_loss=lambda *_: None)
+        self.assertEqual(calls, [
+            ("CAN1", 1, 2), ("loss", "CAN1", 4),
+            ("CAN2", 100, 101), ("CAN1", 3, 4),
+        ])
+
+    def test_multi_channel_messages_and_timeouts_are_independent(self):
+        events = []
+
+        def consume(channels, **options):
+            self.assertEqual(channels, ("CAN1", "CAN2"))
+            self.assertEqual(options["interval_ms"], 100)
+            clock.now = 0.09
+            options["on_loss"]("CAN1", 1)
+            clock.now = 0.11
+            options["on_timer"]()
+            clock.now = 0.21
+            options["on_timer"]()
+            clock.now = 0.22
+            options["on_frame"](dict(frame(), logical_channel="CAN2"))
+            clock.now = 0.33
+            options["on_timer"]()
+
+        registry, clock, namespace = registry_with(Mock())
+        namespace["run_can_channels"] = consume
+        registry.on_message(can_id=0x123, channel="CAN1")(
+            lambda _: events.append("message1"))
+        registry.on_message(can_id=0x123, channel="CAN2")(
+            lambda _: events.append("message2"))
+        registry.on_message_timeout(can_id=0x123, channel="CAN1", timeout_ms=100)(
+            lambda: events.append("timeout1"))
+        registry.on_message_timeout(can_id=0x123, channel="CAN2", timeout_ms=100)(
+            lambda: events.append("timeout2"))
+        registry.run()
+        self.assertEqual(events, ["timeout2", "timeout1", "message2", "timeout2"])
+
     def test_bounds_and_conflicting_channels(self):
         registry, _, _ = registry_with(Mock())
         for invalid in (-1, 0x800, True):
@@ -276,7 +344,10 @@ class EventDecoratorTests(unittest.TestCase):
             registry.on_timer(interval_ms=9)
         registry.on_message(can_id=1, channel="CAN1")(lambda _: None)
         registry.on_message(can_id=2, channel="CAN2")(lambda _: None)
-        with self.assertRaisesRegex(ValueError, "one logical channel"):
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            registry.run(channel="CAN1")
+        registry.on_message(can_id=3)(lambda _: None)
+        with self.assertRaisesRegex(ValueError, "explicit logical channels"):
             registry.run()
         with self.assertRaises(TypeError):
             registry.run(on_frame=lambda _: None)
