@@ -1710,6 +1710,24 @@ sample = cache.get(speed)
 assert sample["frame"]["sequence"] == 3
 assert "error" in sample["signal"] and "physical" not in sample["signal"]
 assert sample["incomplete"] is True
+# Both real IPC paths must respect cancellation before reporting an old
+# cumulative loss count, even when the wait returns an empty page.
+for dispatch in (
+    lambda batch, loss, stop: canexus.run(
+        on_batch=batch, on_loss=loss, stop=stop, channel="powertrain"),
+    lambda batch, loss, stop: canexus.run_can_batches(
+        batch, on_loss=loss, stop=stop, channel="powertrain", stop_check_ms=20),
+):
+    late = []
+    checks = iter((False, True))
+    dispatch(late.append, late.append, lambda: next(checks, True))
+    assert late == [], late
+    # Positive control: the loss remains visible when not already stopped.
+    reported = []
+    dispatch(late.append, reported.append, lambda: bool(reported))
+    assert reported == [2], reported
+    assert late == [], late
+    assert canexus.subscription_stats(channel="powertrain")["overflow_events"] == 2
 pathlib.Path("checked").touch()
 while not pathlib.Path("revoked").exists():
     time.sleep(0.01)
