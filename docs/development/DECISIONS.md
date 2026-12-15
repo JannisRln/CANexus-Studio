@@ -75,3 +75,7 @@ No new owner decision or requirement status change. Apply AGENTS.md, DEV-DEC-028
 ## Owner direction — XCP workspace and modular project configuration (2026-12-15)
 
 Accepted product requirements in [XCP workspace](../requirements/xcp-workspace.md) and visual direction in [Design V2 extension](../design/xcp-workspace.md). Modular discovery without per-object lists extends ADR-014 beyond Pages; optional read-only Git context refines ADR-006 without Git dependency or mutation. Normal trace is independent of ECU readiness; explicit opt-in XCP recovery and Live Tuning preserve REQ-TX-020/026 and protected-operation authorization. Address-only firmware changes hidden by default, missing references preserved, no fuzzy auto-remap. No release or verification status promoted.
+
+## XCP detailed review follow-up (2026-12-15)
+
+Owner requested complete #455 review follow-up. Existing Accepted IDs refined in [storage](../requirements/xcp-project-storage-contract.md), [lifecycle](../requirements/xcp-session-lifecycle.md) and [acceptance](../requirements/xcp-acceptance.md). Stop all explicitly suppresses retries/DAQ, no stale jobs; candidate storage contract aligned to #456, no Git dependency. Design references use HTML/SVG; native qualification separate. No runtime, delivery baseline or task-status change.

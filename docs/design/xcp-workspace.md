@@ -34,3 +34,7 @@ Project Explorer logical tree for ECU/resource/symbol/metadata/page/dataset/prof
 ## Reference state coverage and acceptance
 
 HTML reference is a locally authored static design supplement, not an imported Stitch asset or executable hardware UI. It demonstrates main workspace, collapsed rail, mixed capture/waiting ECU, calibration, impact/resolution, project discovery and external conflict states. Use existing V2 colors, density, typography and icons; no external dependencies. Native implementation must cover Light/Dark/System, Compact/Comfortable, 1280×720 through 2560×1440, 100/150/200% scaling, keyboard, screen reader, detached/multi-instance and measured large-catalog responsiveness. Capture real native screenshots separately; illustrative values do not prove capabilities. See requirement acceptance matrix.
+
+## Detailed reference states (review follow-up 2026-12-15)
+
+See the [screen catalog](xcp-screens/README.md) for standalone HTML and scalable SVG visual references covering all previously missing design states. [Lifecycle](../requirements/xcp-session-lifecycle.md), [storage](../requirements/xcp-project-storage-contract.md) and [acceptance](../requirements/xcp-acceptance.md) define normative behaviors. Native V2 tokens and shared egui/Craft components remain authoritative. SVG/HTML are authored reference states, not native screenshots or proof of hardware/runtime capability.

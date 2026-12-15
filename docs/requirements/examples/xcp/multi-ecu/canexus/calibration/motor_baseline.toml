@@ -1,0 +1,5 @@
+schema_version = 1
+id = "motor_baseline"
+ecu = "motor"
+[values]
+"engine.pid.kp" = 1.25

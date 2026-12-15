@@ -1,0 +1,100 @@
+# Modular project configuration — XCP and shared resource contract
+
+2026-12-15 · Owner-approved refinement of REQ-GIT-011–015, REQ-XCP-UX-002/009/013–018. [ADR-014](29-adr-014-modular-project-storage.md) and [ADR-006](18-project-configuration-path-resolution.md) remain authoritative for persistence/security. This is a normative product/UX contract with a versioned storage baseline and explicitly identified provider-schema follow-up, not a second store.
+
+## 1. Discovery and authoritative ownership
+
+Only root `canexus.toml` is mandatory. A project may contain only a manifest and explicit existing resources, no folders or generated inventory. A typed directory is created only on explicit save. All paths, including paths in fragment files, resolve relative to the manifest directory. Existing resource references keep their ordering and meaning.
+
+| Kind | Default directory | File granularity |
+|---|---|---|
+| pages | canexus/pages | one named page (ADR-014) |
+| ecus | canexus/ecus | one logical ECU |
+| symbols | canexus/symbols | one freely partitioned alias group |
+| metadata | canexus/metadata | one freely partitioned metadata group |
+| calibration | canexus/calibration | one dataset |
+| measurements | canexus/measurements | one acquisition profile |
+| scripts | canexus/scripts | one Python script; discovery contract below |
+| tests | canexus/tests | one Python test source; discovery contract below |
+
+For the first six kinds `[discovery]` uses the existing DEV-029 candidate array-of-paths syntax (PR #456, d9b250c0); do not introduce a scalar alternative. Omitted key selects its default, supplied list replaces the default rather than appending. Each list has 1–16 distinct project-relative portable directory paths, ordered for choosing a new object's destination, **not** override precedence. First root is default for new files; existing objects retain owning root, including explicit rename. UI may choose another configured root on creation. Missing optional root is empty, not an error; inaccessible/malformed root is an actionable diagnostic. Scan only direct regular lowercase .toml entries; no implicit recursive scanning, arbitrary resource enumeration, hidden fallback or files created on open. Reject duplicate roots across kinds/case-insensitively, duplicate object identities, traversal, links/reparse escapes, absolute paths and .git internals. Bound aggregate budgets: candidate non-page 8,192 entries, 1,024 objects, 16 MiB total, 1 MiB/file; page limits use existing ADR-014 store. Limit breaches never silently truncate and publish a partial authoritative catalog. Explicit references, optional A2L and external-resource policy remain separate.
+
+Scripts/tests use their existing explicit [resources].scripts and DEV-042/function-test parser and approval. Target discovery extension: optional configurable arrays of script/test roots using the same path rules, nonrecursive regular .py only; missing roots empty; discovery lists files and statically parses top-level supported test functions without imports/execution, source-line identities and diagnostics. Explicit script references retain meaning; deduplicate same scoped path; duplicate logical test IDs report error. Discovery never enables, imports, prepares, schedules or runs unapproved code. The current #456 parser accepts six kinds only: scripts/tests keys are a **future coordinated schema extension**, not accepted by its parser yet. DEV-042 owns it; no scripts/tests keys in current-compatible TOML fixtures.
+
+## 2. Concrete storage baseline (schema version 1)
+
+Use the documented #456 candidate schema for the six storage kinds; if integration changes it, reconcile the contract/examples before shipping. Root manifest uses existing project/resources/channels/etc. syntax. Example:
+
+```toml
+schema_version = 1
+[project]
+name = "Powertrain"
+[resources]
+elf = ["build/firmware.elf"]
+[discovery]
+ecus = ["config/controllers", "supplier/controllers"]
+pages = ["views"]
+```
+
+All optional non-page fragments require top-level schema_version = 1 and id matching the user-selected file stem. Same portable 1–64 lowercase ASCII rule as pages (starts with a letter, excludes reserved Windows names); duplicates across roots fail, no auto suffix. Identity is (project instance, storage scope, kind, id), not file order, display title or build address. Rename requires explicit impact preview, fresh no-clobber publication, reference update, old-file deletion only after successful replacement; display-title change keeps ID. Pages retain [page] schema (id, name, floating, optional root, widgets/nodes/floating_groups; optional top-level order). Widget IDs stable and unique within graph; new duplicate gets fresh IDs; no page UUID. Inline obsolete workspace remains rejected per ADR-014. Small projects can use the root-only manifest with explicit resource/channel and existing singleton settings; named pages/ECUs/datasets/profiles are optional independently stored objects, not a second inline authority.
+
+| Kind | Required fields (besides schema_version/id) | Optional or provider extension | Validation |
+|---|---|---|---|
+| ECU | none | name, elf, a2l; future typed transport/event/connection policy | elf/a2l strings project-relative; description may be absent/offline; no capabilities inferred from presence |
+| aliases | ecu, [aliases] mapping name → nonempty qualified selector string | name; future disambiguation/expected structural contract | ECU exists; (ECU, alias) one owner across groups; ambiguous/missing selector unresolved, not deleted |
+| metadata | ecu, [metadata."selector"] tables | name, unit, conversion/limits/description etc. | ECU exists; (ECU, logical metadata key) one owner; provider validates semantic fields, ELF structural facts immutable |
+| dataset | ecu, [values] key → finite numeric or boolean | name; future typed representation/provenance/type contracts and array/curve/map payloads | ECU exists; values are offline only; consumer validates type/unit/identity before Apply |
+| measurement profile | ecu, [signals] key → positive integer period ms | name; future typed event/rate/required policy and multi-ECU profile composition | ECU exists; rates are requested not configured/observed; no implicit DAQ allocation |
+| page | [page] id/name, layout | order, floating, widgets/nodes/floating_groups | graph validated via existing workspace model; opaque provider configuration preserved or refused safely |
+
+See [example fixtures](examples/xcp/README.md) for complete parse-target examples. [Existing page contract](../development/DEV-029-modular-page-storage.md). #456 validates the baseline shape and preserves extension fields; it **does not** prove XCP transport, calibration semantics, multi-ECU acquisition or widget payload support. Never turn arbitrary preserved TOML into executable authority.
+
+## 3. Typed target provider contract
+
+The following field families are the required semantic contract for the consuming services, with illustrative TOML spelling (not a claim that current loader/provider implements it). Reuse existing project channel IDs, XCP route/identity/event and service types; DEV-029/017 agree typed conversion and versioned provider schemas before writing production data. Unknown schema version must not be overwritten. No duplicate authority between legacy explicit settings and a fragment; resolve or diagnose before use.
+
+```toml
+# ECU fragment extension candidate
+schema_version = 1
+id = "motor"
+name = "Motor ECU"
+elf = "build/motor.elf"
+# a2l = "config/motor.a2l"
+[transport]
+kind = "xcp_can"
+channel = "can1"
+master_id = 1792
+slave_id = 1793
+extended = false
+timeout_ms = 1000
+[identity]
+kind = "vendor_get_id_build_id"
+[connection]
+mode = "manual"
+detection = "passive"
+reconnect = true
+retry_initial_ms = 1000
+retry_max_ms = 10000
+health_check = true
+[daq]
+mode = "automatic"
+start_when_ready = true
+```
+
+Transport requires stable logical channel, explicit direction/identifier format, bounded timeout, actual provider capability; Ethernet endpoint only when supported. Identity contract specifies actual configured GET_ID semantics, never assumes arbitrary vendor ID is a build ID. Event IDs/periods from configured metadata/A2L/ECU capabilities; no guessed events. Connection policy defaults and guards: [lifecycle contract](xcp-session-lifecycle.md). Store authorization nowhere in shared or personal configuration.
+
+Dataset target: explicit ECU-scoped logical references (alias or qualified path + disambiguation), expected type/shape, raw/physical representation, unit/conversion identifier, finite typed value, optional captured build fingerprint/time as **user-selected dataset provenance**, not automatic timestamp churn. Current scalar baseline [values] map retained; rich array/curve/map schema requires versioned provider validation. Never persist resolved addresses as identity. Dataset apply validates all entries and reports each outcome; no implicit rollback or apply. Profile target: logical profile IDs, per-ECU requested signal bindings, event/mode, exact/negotiable rate, optional required dependencies and profile selection. Existing per-ECU [signals] is a baseline request; multi-ECU aggregate uses typed references to per-ECU profiles, no copy of their definitions. Page context target: optional default ECU and per-widget inherited/explicit/multiple mode; each configured signal/draft carries immutable ECU + logical reference; context change never rewrites those. Store widget settings in existing versioned provider configuration, not a new layout format.
+
+Reference graph: ProjectInstance → ECU → ArtifactGeneration → SymbolKey/optional alias → typed metadata → dataset/profile → widget/subscription. Symbol identity and address resolution are separate. Shared references target shared objects only; a personal object may refer to a shared object or another personal object in its own project instance, never another worktree. Scope is explicit and same display name allowed in different scopes, no shadowing. A shared file with missing ECU/group dependency is a configuration error; a valid selector missing in current firmware is a retained unresolved symbol, not a missing configuration object. Do not equate these.
+
+## 4. Shared/personal, extraction and publish
+
+Default new shared object asks portable file ID and logical name, configured root. Personal page/dataset/profile supported by current candidate; personal favorite/preferences, alias/metadata groups are target extensions and stay in private project-instance storage (not checkout), coordinated with provider validation. Same UI exposes scope and file provenance; personal objects never shadow shared authority. No automatic transfer from personal. Share/export preview lists target scope/name/root, dependencies, collisions, unresolved bindings and exact proposed file edits; select explicit shared targets or copy approved personal dependencies with validated remap, no opaque unvalidated provider data or TX grants. Cancel changes nothing; failed publish retains local object. Confirm then use normal Save Project (personal source remains unless explicitly removed). Current candidate supports scalar dataset/profile and validated page export; richer alias/metadata/dependency export requires consumer implementation. Extraction of supported inline singleton fields or explicit resources to an optional fragment is an explicit typed move with preview and preservation of meaning, not automatic migration of obsolete inline pages; unsupported moves refused. On partial save report each published file and remaining dirty drafts, no blanket rollback.
+
+## 5. Concurrency and local data
+
+Project-instance key derived from canonical opened manifest location, distinct across clones/worktrees; prevent same live physical XCP route from being independently owned by two instances. Local cache keyed by immutable artifact content/generation and instance; no fallback to another checkout. Git optional read-only context is branch/commit/worktree display, never firmware proof or dependency. External add/change/delete and branch switch: refresh clean files, retain dirty baseline/draft, merge provably independent fields only, require explicit conflict decision on overlap/delete/order; validate merged reference graph and resource generation before save. A resource/build update never rewrites configuration. Preserve comments, compatible unknown fields, formatting, line endings, deterministic order and no-op bytes; per-file atomic publication with no-clobber creation and cooperating writer lock; no multi-file atomicity promise. Runtime data, generated indices, recordings by default, calibration drafts, window coordinates, search/scroll/collapse and hardware mappings local. Explicit shared defaults are intentionally saved. See [acceptance matrix](xcp-acceptance.md).
+
+## 6. Example/implementation reconciliation
+
+[PR #456](https://github.com/JannisRln/CANexus-Studio/pull/456) is an independently owned in-progress DEV-029 increment as inspected at d9b250c0; baseline syntax is grounded in its docs and discovery/objects/workspace code. Do not merge competing storage or mark schema/provider/native coverage verified. The exact semantic provider field encoding, multi-ECU composition and scripts/tests roots above require coordinated implementation and tests. The examples below target the known baseline; run the documented CLI checks after that increment is available.

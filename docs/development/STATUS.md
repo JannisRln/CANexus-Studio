@@ -1036,3 +1036,5 @@ Owner/session: XCP UX design discussion; branch docs/xcp-workspace-modular-proje
 ## XCP specification and Design V2 review completion — 2026-12-15
 
 In Progress documentation scope only: owner-requested follow-up to #455, branch chore/DEV-025-xcp-design-completion, base 43f2619a. Own XCP requirements/detail, acceptance, reference fixtures and visual screens. DEV-029 modular storage #456 (head d9b250c0) owns Rust storage; align candidate contracts with its documented schema; no competing implementation. DEV-025 semantic Trace #454 owns its screens. Reconcile shared indexes/status before integration. No runtime or native qualification claimed.
+
+Documentation follow-up prepared: storage/lifecycle contracts, reference projects, per-ID test/owner matrix and independent Design V2 screen references. Baseline #456 inspected at d9b250c0; no competing Rust changes or claim of loader/native/hardware validation. Schema semantic provider details are explicitly staged contracts; CI/merge pending. Reconcile shared records before integration.

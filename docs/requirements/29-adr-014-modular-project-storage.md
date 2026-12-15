@@ -72,3 +72,7 @@ DEV-029 owns storage/discovery, validation, concurrency and headless tests. DEV-
 ## Owner extension — modular XCP and project resources (2026-12-15)
 
 [REQ-GIT-011–015](xcp-workspace.md) are accepted: convention-based optional discovery with configurable multiple roots per type, independent ECU/dataset/profile files and freely partitioned symbol/metadata groups, shared/personal storage and real parallel Git merge qualification. The sole mandatory root manifest, page filename IDs, explicit saves, isolation and conflict semantics above remain. Where ADR-007 previously used explicit references, discovered objects do not require per-object include entries; explicit resource references remain supported with duplicate-authority validation. Exact schemas and default paths are implementation details; recommended example: canexus/{ecus,symbols,metadata,pages,calibration,measurements,scripts,tests}. Existing script/test policy governs discovery, never execution on load.
+
+## Detailed discovery and storage contract (2026-12-15)
+
+See [XCP and shared resource storage contract](xcp-project-storage-contract.md) for standard paths, array-of-roots replacement, stable IDs, scope/authority, root-only project, per-object persistence, explicit extraction/publish and conflict handling. Baseline syntax aligned with DEV-029 #456 candidate; provider-specific schema/validation and script/test discovery extension remain coordinated work. No new store or implicit migration.

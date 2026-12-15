@@ -84,3 +84,7 @@ Use DEV-024/025 to verify egui/Craft behavior on Windows and Linux and build the
 ## XCP workspace extension (2026-12-15)
 
 [Owner-approved UX direction and candidate native design specification](xcp-workspace.md) · [Self-contained HTML wireframes](html-reference/xcp_workspace/code.html). Locally authored supplement, not part of the original 13 Stitch PNG/HTML pairs. Covers shared widgets, searchable/collapsible Explorer, calibration, mixed capture and unavailable ECU, DAQ, firmware impact, symbol repair and modular project collaboration. [Accepted requirements](../requirements/xcp-workspace.md) take precedence; native screenshots and platform qualification remain open.
+
+## XCP detailed screen supplement
+
+[Standalone XCP Design V2 screen catalog](xcp-screens/README.md) extends the #455 overview with dedicated static HTML and scalable SVG reference states; no external assets, no native or hardware qualification implied.
