@@ -404,7 +404,12 @@ fn message_timing(
             ui,
             StatusKind::Warning,
             &format!(
-                "Capture loss restarted the periods {} time(s)",
+                "{} restarted the periods {} time(s)",
+                if timing.replay {
+                    "Skipped unreadable records"
+                } else {
+                    "Capture loss"
+                },
                 timing.loss_fences
             ),
         );

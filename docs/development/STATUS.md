@@ -1,10 +1,17 @@
 # Implementation status
 
+## DEV-032 — Replay message timing fenced at skipped records (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-skip-fence`, base main `7d256e0b`. Owned scope: `canexus-core` `recording/replay.rs` (`ReplayEngine::last_poll_gaps`, additive), `offline_source.rs` (fence before marked frames), `msg_timing.rs` (`note_gap`), `bus_stats_panel.rs` (replay loss wording). No dependency on open PRs.
+- Closes the open DEV-032 replay gap: no timing period spans a record the reader skipped as invalid. Details in [DEV-032 message timing](DEV-032-message-timing.md#replay-binding-2026-12-14). No requirement promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. No native GUI walkthrough. PR [#446](https://github.com/JannisRln/CANexus-Studio/pull/446).
+
 ## DEV-011 — Alternative DBC interpretations in the Trace Inspector (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-011-inspector-alternatives`, base `34bd4078`. Owned scope: `canexus-studio/src/trace_signals.rs` (`alternative_frames`, `alternative_count`, Inspector section) and its tests. Open PRs #432/#435 do not touch these files.
 - REQ-DBC-007: a collapsed Inspector branch lists the lower-priority enabled DBC interpretations of the selected frame, decoded only while open; the default interpretation is unchanged. See [DEV-011 register](DEV-011-dbc-collision-filters.md#inspector-alternative-interpretations-2026-12-15). No requirement promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2462 passed, 0 failed, 57 ignored; 2 new), project-state check. Synthetic egui render only; no native GUI walkthrough.
+- Merged as `92a59224` (PR [#444](https://github.com/JannisRln/CANexus-Studio/pull/444)) after all 6 PR checks passed on `3460042a` (contains main `eb4c53f3`).
 
 ## DEV-033 — Ethernet payload ownership across capture restart
 
