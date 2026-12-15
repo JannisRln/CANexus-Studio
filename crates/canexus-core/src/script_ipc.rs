@@ -2252,6 +2252,7 @@ mod tests {
     #[test]
     fn multi_channel_wait_preserves_rotation_byte_bounds_and_authorization() {
         use crate::can::CanFrameFlags;
+        use crate::dbc::{import::parse_dbc_source, DbcChannel, DbcSourceId};
         use crate::event::RawEventId;
         use crate::ingest::{BatchBudget, IngestConfig};
         use crate::session::{
@@ -2327,7 +2328,21 @@ mod tests {
                         name: "second".into(),
                         source: second,
                         channel: ChannelId::new(2),
-                        dbc: None,
+                        dbc: Some(Arc::new(
+                            DbcCatalog::new(
+                                DbcChannel {
+                                    source: second,
+                                    channel: ChannelId::new(2),
+                                },
+                                vec![parse_dbc_source(
+                                    DbcSourceId::new(1),
+                                    true,
+                                    "BO_ 291 Engine: 1 ECU\n SG_ Speed : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+                                )
+                                .unwrap()],
+                            )
+                            .unwrap(),
+                        )),
                     },
                 ],
             },
@@ -2377,6 +2392,24 @@ mod tests {
             (reply, output.len())
         };
         let channels = json!(["first", "second"]);
+        let decoded_request = |channel: &str, name: &str, max_bytes| {
+            let params = WaitAnyParams {
+                channels: vec!["first".into(), "second".into()],
+                start_index: 1,
+                limit: 4,
+                timeout_ms: 1,
+                max_bytes: Some(max_bytes),
+                signals: Some(vec![ChannelSignalSelection {
+                    channel: channel.into(),
+                    keys: vec![SignalSelector {
+                        can_id: 291,
+                        extended: false,
+                        name: name.into(),
+                    }],
+                }]),
+            };
+            binding.receive_any_can(&params)
+        };
         assert!(request(channels.clone(), 0, 2560, 1).0["result"].is_null());
         submit(first, 1, 0);
         submit(second, 2, 0);
@@ -2395,6 +2428,9 @@ mod tests {
             request(json!(["first", "unknown"]), 0, 2560, 1).0["error"]["code"],
             "unknown_channel"
         );
+        assert_eq!(decoded_request("second", "Speed", 16383), Err("invalid_byte_budget"));
+        assert_eq!(decoded_request("first", "Speed", 16384), Err("missing_dbc"));
+        assert_eq!(decoded_request("second", "Unknown", 16384), Err("unknown_signal"));
         assert_eq!(
             binding.subscription_stats(Some("first")).unwrap()["pending_events"],
             1
@@ -2416,8 +2452,17 @@ mod tests {
             binding.subscription_stats(Some("first")).unwrap()["pending_events"],
             1
         );
-        let (remaining, _) = request(channels.clone(), 0, 2560, 1);
-        assert_eq!(remaining["result"]["frames"][0]["sequence"], 1);
+        let raw = decoded_request("second", "Speed", 16384).unwrap();
+        assert_eq!(raw["logical_channel"], "first");
+        assert_eq!(raw["frames"][0]["sequence"], 1);
+        assert!(raw["frames"][0].get("signals").is_none());
+        submit(second, 2, 2);
+        let decoded = decoded_request("second", "Speed", 16384).unwrap();
+        assert_eq!(decoded["logical_channel"], "second");
+        assert_eq!(decoded["frames"][0]["sequence"], 2);
+        assert_eq!(decoded["frames"][0]["signals"][0]["physical"], 42.0);
+        assert_eq!(decoded["frames"][0]["signals_omitted"], 0);
+        assert!(serde_json::to_vec(&decoded).unwrap().len() < 16384);
 
         // A selected grant can disappear while the common condition wait is
         // sleeping. Wake it with a different channel; no data may escape.
@@ -2448,7 +2493,7 @@ mod tests {
             binding.subscription_stats(Some("first")).unwrap()["pending_events"],
             1
         );
-        for sequence in 0..2 {
+        for sequence in 0..3 {
             let delivery = independent.recv_timeout(Duration::from_secs(1)).unwrap();
             assert_eq!(delivery.batch.events()[0].id.sequence, sequence);
         }
