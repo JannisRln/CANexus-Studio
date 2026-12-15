@@ -1607,7 +1607,7 @@ impl Panels<'_> {
         }
         let display = &mut trace.controls.display;
         let resolved_plugin = matches!(resolved, Some(Ok(_)));
-        if !resolved_plugin && display.profile == trace_profile::TraceProfile::Semantic {
+        if !resolved_plugin && display.profile.is_semantic() {
             let summary = egui::ComboBox::from_id_salt((*panel, "trace-summary"))
                 .selected_text(format!("Summary: {}", display.summary.label()))
                 .show_ui(ui, |ui| {
@@ -2412,7 +2412,7 @@ impl Panels<'_> {
             // The Fixed Semantic Age and Status columns read the drawn page
             // and, only at the live page, the current message timing.
             let age_reference = if mode == TraceMode::Fixed
-                && profile == trace_profile::TraceProfile::Semantic
+                && profile.is_semantic()
             {
                 trace_profile::AgeReference::from_timestamps(
                     rows.iter().map(|row| &row.event.timestamp),
@@ -2426,7 +2426,7 @@ impl Panels<'_> {
                 ..view
             };
             let pins_apply =
-                mode == TraceMode::Fixed && profile == trace_profile::TraceProfile::Semantic;
+                mode == TraceMode::Fixed && profile.is_semantic();
             if pins_apply && !trace.controls.pins.is_empty() {
                 Self::pinned_rows(ui, trace, dbc, &rows, &age_reference, inspector_source, panel);
             }
@@ -2759,7 +2759,7 @@ impl Panels<'_> {
                                     ui.close();
                                 }
                                 // Per-message summary signals (Selected policy).
-                                if profile == trace_profile::TraceProfile::Semantic {
+                                if profile.is_semantic() {
                                     if let Some((message, signals)) = trace_pins::pin_candidates(dbc, event) {
                                         let chosen = trace_profile::choice_for(&trace.controls.choices, event)
                                             .filter(|choice| choice.message == message)
@@ -3744,6 +3744,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Semantic),
         label: "Trace: Semantic profile",
         keywords: "trace view profile semantic decoded signals interpretation summary",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Combined),
+        label: "Trace: Combined profile",
+        keywords: "trace view profile combined semantic raw evidence id data bytes",
     },
     Command {
         id: CommandId::TraceProfile(trace_profile::TraceProfile::Classic),

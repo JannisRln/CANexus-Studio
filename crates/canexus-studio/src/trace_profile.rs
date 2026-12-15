@@ -27,6 +27,9 @@ use crate::trace_signals::{decode_frame, FrameSignals};
 pub(crate) enum TraceProfile {
     /// Symbolic message and compact decoded interpretation first.
     Semantic,
+    /// The semantic rows with the exact source identifier and bytes in
+    /// separate raw-evidence columns (REQ-TRACE-061/062).
+    Combined,
     /// The existing frame rows and the user's own column layout.
     #[default]
     Classic,
@@ -36,12 +39,13 @@ pub(crate) enum TraceProfile {
 
 impl TraceProfile {
     /// Every profile, in selector order.
-    pub(crate) const ALL: [Self; 3] = [Self::Semantic, Self::Classic, Self::Raw];
+    pub(crate) const ALL: [Self; 4] = [Self::Semantic, Self::Combined, Self::Classic, Self::Raw];
 
     /// Selector text.
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Semantic => "Semantic",
+            Self::Combined => "Combined",
             Self::Classic => "Classic",
             Self::Raw => "Raw",
         }
@@ -53,6 +57,10 @@ impl TraceProfile {
             Self::Semantic => {
                 "Message names and decoded signal values first; frames without a DBC \
                  definition show their identifier, bytes and the reason."
+            }
+            Self::Combined => {
+                "Semantic rows with the identifier and data bytes of the source frame \
+                 in separate columns."
             }
             Self::Classic => "The frame columns and the column layout of this view.",
             Self::Raw => "Source frames with identifier, type, DLC, length and bytes.",
@@ -87,6 +95,32 @@ impl TraceProfile {
                 Column::Count,
                 Column::Id,
             ]),
+            (Self::Combined, TraceMode::Chronological) => Some(&[
+                Column::Sequence,
+                Column::Time,
+                Column::Delta,
+                Column::Name,
+                Column::Interpretation,
+                Column::Channel,
+                Column::Dir,
+                Column::Id,
+                Column::Length,
+                Column::Data,
+            ]),
+            (Self::Combined, TraceMode::Fixed) => Some(&[
+                Column::Sequence,
+                Column::Name,
+                Column::Interpretation,
+                Column::Cycle,
+                Column::Age,
+                Column::Channel,
+                Column::Dir,
+                Column::Status,
+                Column::Count,
+                Column::Id,
+                Column::Length,
+                Column::Data,
+            ]),
             (Self::Raw, TraceMode::Chronological) => Some(&[
                 Column::Sequence,
                 Column::Time,
@@ -116,9 +150,16 @@ impl TraceProfile {
         }
     }
 
-    /// Whether message names fall back to the identifier (Semantic).
+    /// Whether the view has semantic rows: interpretation summary, Age and
+    /// Status references, pinned signals and per-message summary choices
+    /// (Semantic and Combined; Combined only adds raw-evidence columns).
+    pub(crate) const fn is_semantic(self) -> bool {
+        matches!(self, Self::Semantic | Self::Combined)
+    }
+
+    /// Whether message names fall back to the identifier (semantic rows).
     pub(crate) const fn names_fall_back_to_id(self) -> bool {
-        matches!(self, Self::Semantic)
+        self.is_semantic()
     }
 }
 
@@ -745,7 +786,11 @@ mod tests {
     #[test]
     fn profiles_define_columns_per_mode_and_classic_keeps_the_layout() {
         assert_eq!(TraceProfile::Classic.columns(TraceMode::Fixed), None);
-        for profile in [TraceProfile::Semantic, TraceProfile::Raw] {
+        for profile in [
+            TraceProfile::Semantic,
+            TraceProfile::Combined,
+            TraceProfile::Raw,
+        ] {
             for mode in [TraceMode::Chronological, TraceMode::Fixed] {
                 let columns = profile.columns(mode).unwrap();
                 assert_eq!(columns[0], Column::Sequence, "{profile:?} {mode:?}");
@@ -764,6 +809,32 @@ mod tests {
             .contains(&Column::Interpretation));
         assert_eq!(TraceProfile::default(), TraceProfile::Classic);
         assert_eq!(SummaryPolicy::default(), SummaryPolicy::Selected);
+    }
+
+    #[test]
+    fn combined_keeps_semantic_rows_and_adds_separate_raw_evidence() {
+        for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+            let semantic = TraceProfile::Semantic.columns(mode).unwrap();
+            let combined = TraceProfile::Combined.columns(mode).unwrap();
+            // The semantic columns lead, in the same order.
+            assert_eq!(&combined[..semantic.len()], semantic, "{mode:?}");
+            // Exact raw evidence in its own columns, never inside the
+            // interpretation.
+            assert!(combined.contains(&Column::Id) && combined.contains(&Column::Data));
+            assert!(!semantic.contains(&Column::Data));
+            assert!(combined.contains(&Column::Interpretation));
+        }
+        assert!(TraceProfile::Combined.is_semantic());
+        assert!(TraceProfile::Combined.names_fall_back_to_id());
+        assert!(TraceProfile::Semantic.is_semantic());
+        assert!(!TraceProfile::Classic.is_semantic() && !TraceProfile::Raw.is_semantic());
+        let json = serde_json::to_string(&TraceProfile::Combined).unwrap();
+        assert_eq!(json, r#""combined""#);
+        assert_eq!(
+            serde_json::from_str::<TraceProfile>(&json).unwrap(),
+            TraceProfile::Combined
+        );
+        assert_eq!(TraceProfile::ALL.len(), 4);
     }
 
     fn at(ticks: u64, domain: u64, quality: TimestampQuality) -> EventTimestamp {

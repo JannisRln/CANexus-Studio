@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace Combined profile (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-combined-profile`, base main `34580409`. Owned scope: `trace_profile.rs` (Combined, `is_semantic`), semantic-profile checks and command list in `main.rs`, [register](DEV-025-semantic-trace.md) increment 5. Topic integration: this branch also carries docs-only PR #457 (head `2a6d253b`, refined REQ-TRACE-061–073, SDK design) and #459 (#454 evidence) so the requirement text and its first implementation land together; no requirement status promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2505 passed, 0 failed, 57 ignored; 1 new, 1 extended), project-state check. No native GUI walkthrough or Windows UIA run.
+
+## DEV-025 — Semantic Trace design review refinements (2026-12-15)
+
+- In Progress; owner/session: Trace design review; branch `feat/DEV-025-semantic-trace-review`; inspected base `43f2619ae089444e089a7aa716adacdcdc5f41a5`. Scope: requirements, ADR, visual/SDK design and interactive HTML only. #454 owns existing native profile, pins, summary and experimental plugin path; do not duplicate or overwrite it. DEV-032 timing and DEV-026 SDK qualification remain separate.
+- REQ-TRACE-061–068 refined, REQ-TRACE-069–072 accepted, REQ-TRACE-073 proposed P2. [Design](../design/TRACE-SEMANTIC.md), [SDK design](../design/TRACE-VIEW-SDK.md), [interactive reference](../design/html-reference/semantic_trace/code.html). No Rust change or native acceptance claimed; browser and exact-head CI evidence required. Existing task statuses unchanged.
+
 ## DEV-025 — Semantic Trace profiles, inline summary, plugin Trace Views and pinned signals (2026-12-15)
 
 - In Progress; owner/session: live message timing session (owner-assigned 2026-12-15); branch `claude/dev-025-semantic-trace-profiles`, stacked on design PR #450 (`073558c7`). Owned scope: new `trace_profile.rs`; `trace_controls.rs` (`Column::Interpretation`, profile/summary in `ViewDisplay` and `TracePreferences`), `trace_format.rs` (`ViewContext` profile/summary), `workspace_layout.rs` (Interpretation width), `main.rs` (profile columns, toolbar selectors, header guards, Interpretation cell, palette commands, plugin views), `extra_trace.rs` (accessor); increment 2 adds `canexus-core/src/plugin_host/trace_view.rs` and its test, `canexus-plugin-native` `panel_session.rs` and the panel fixture, `plugin_ui.rs` (catalog/action accessors); increment 3 adds `trace_pins.rs`.
@@ -13,6 +23,7 @@
 - Increment 4 at `31291fc4`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2483 passed, 0 failed, 57 ignored; 1 new, 1 extended), project-state check. No native GUI walkthrough.
 - Filter by signal value at `cde74a11`: fmt, Clippy, workspace tests 2484 passed, 0 failed, 57 ignored.
 - Native X11 workflow helper `tab_to_accessible` now waits (bounded, 2 s) for each Tab's focus change to be published before the next Tab. The fixed 0.4 s window let a late live-view accessibility snapshot skip `Sequence ↑` (seen on #449 `ffa31ad5` and #454 `d36802b4`); the target must still be reached by keyboard. Not runnable locally (no xdotool/AT-SPI); exact-head desktop CI is the evidence.
+- Integrated: [#454](https://github.com/JannisRln/CANexus-Studio/pull/454) merged as `97a2b2bc` from exact head `1ed3120f` (base `82b24f96` unchanged). Exact-head [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49493680869), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49493680791), [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49493680872), script engine, SDK preview and DEV-009 smoke passed; exact-main [CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49496989121), [desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49496989305), [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49496989175), script engine and SDK preview passed (Windows/Linux). Local pre-merge tree: fmt, Clippy `-D warnings`, 2504 tests passed, 0 failed, project-state valid. DEV-025 stays In Progress; REQ-TRACE-061–068 not promoted. Remaining after #457 requirement integration: Combined view, protocol grouping/correlation, typed extension fields, shared DEV-032 timing/comparison, legacy interpretation migration, native GUI walkthrough and Windows UIA evidence. No independent review recorded.
 
 ## DEV-025 — Semantic Trace design contract (2026-12-15)
 

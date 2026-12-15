@@ -73,6 +73,19 @@ Tests: `trace_profile::tests::chosen_summary_signals_override_defaults_and_repor
 
 Not yet: Compare and Add to Graphics/Numeric context actions; value-change indication.
 
+## Increment 5 — Combined profile (2026-12-15)
+
+Branch `claude/dev-025-combined-profile` on main `34580409`, after #454. Implements the Combined profile of the owner-directed review refinement in PR #457 (REQ-TRACE-061/062/065 as refined there; #457 is integrated together with this increment).
+
+- `TraceProfile::Combined`, selector order Semantic, Combined, Classic, Raw; command **Trace: Combined profile**; persisted per view as `"combined"`.
+- Columns: the Semantic columns of the mode, unchanged and in order, followed by separate raw-evidence columns ID, Length and Data (exact source frame of the row). The Interpretation stays symbolic; bytes are never folded into it.
+- Combined shares semantic row behaviour through `TraceProfile::is_semantic`: identifier name fallback, summary policy and per-message choices, Fixed Age/Status, pinned signal rows (REQ-TRACE-065 "Fixed Semantic/Combined") and the Show in summary / Pin signal / Filter by signal value menus. Only Classic remains reorderable by drag.
+- Fixed rows are single CAN frames, so the Data column is the latest frame of the row; derived transactions with contributing-frame counts/links arrive with protocol grouping (REQ-TRACE-064/072).
+
+Tests: `trace_profile::tests::combined_keeps_semantic_rows_and_adds_separate_raw_evidence`, `tests::every_profile_mode_and_summary_renders_the_trace_table` (now including Combined in both modes and every summary policy).
+
+Not yet from #457: change highlighting and comparisons (REQ-TRACE-069), DEV-032 timing quality beyond Age/Status (070), legacy interpretation widget inventory/migration (071), occurrence/source navigation across profiles and typed drag targets (072), SDK v2 descriptors (067 refinement), optional trends (073, Proposed).
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
