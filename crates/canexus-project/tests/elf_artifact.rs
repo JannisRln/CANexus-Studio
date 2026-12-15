@@ -227,8 +227,13 @@ fn on_demand_catalog_is_shared_by_project_clones_not_independent_opens() {
         &catalog,
         &independent.prepare_catalog().unwrap()
     ));
+    let peer = ElfArtifact::load(&loaded, 0, MAX_ELF_BYTES).unwrap();
     second.monitor().invalidate();
+    assert!(peer.monitor().is_current());
     assert!(independent.monitor().is_current());
+    fs::write(dir.path().join("firmware.elf"), b"changed").unwrap();
+    assert!(!peer.monitor().check());
+    assert!(!second.monitor().is_current());
 }
 
 #[test]
@@ -237,9 +242,11 @@ fn failed_byte_verification_permanently_revokes_snapshot() {
     let loaded = project(dir.path());
     let artifact = ElfArtifact::load(&loaded, 0, 1024).unwrap();
     let monitor = artifact.monitor();
+    let peer = ElfArtifact::load(&loaded, 0, 1024).unwrap();
     fs::write(monitor.path(), [0; 64]).unwrap();
     assert!(artifact.verify_contents().is_err());
     assert!(!monitor.is_current());
+    assert!(!peer.monitor().is_current());
     assert!(!monitor.check());
 }
 

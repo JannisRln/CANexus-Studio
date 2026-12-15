@@ -220,6 +220,8 @@ pub struct ElementLayout {
 /// All parsed entries, including scopes and unresolved types, in DIE order.
 #[derive(Debug)]
 pub struct Catalog<'a> {
+    source: &'a [u8],
+    limits: Limits,
     nodes: Vec<Node<'a>>,
     variable_index: Vec<usize>,
     byte_order: ByteOrder,
@@ -418,6 +420,8 @@ impl<'a> Catalog<'a> {
             Ok::<_, Error>(EndianSlice::new(data, endian))
         })?;
         let mut catalog = Self {
+            source: bytes,
+            limits,
             nodes: Vec::new(),
             variable_index: Vec::new(),
             byte_order: elf.reader.order,
@@ -567,6 +571,17 @@ impl<'a> Catalog<'a> {
                 .then(self.nodes[a].id.cmp(&self.nodes[b].id))
         });
         Ok(())
+    }
+
+    /// A prepared catalog may only be reused with its exact immutable input
+    /// and the same caller policy. Equal build IDs alone are not sufficient.
+    pub(crate) fn matches_source(&self, bytes: &[u8], limits: Limits) -> bool {
+        std::ptr::eq(self.source, bytes) && self.limits == limits
+    }
+
+    /// Named variables in deterministic name/DIE order, without scanning types.
+    pub fn named_variables(&self) -> impl Iterator<Item = &Node<'a>> {
+        self.variable_index.iter().map(|&index| &self.nodes[index])
     }
 
     /// Target byte order, not the host byte order.

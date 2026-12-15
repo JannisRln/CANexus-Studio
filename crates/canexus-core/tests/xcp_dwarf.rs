@@ -826,6 +826,36 @@ mod calibration_tests {
         }
     }
 
+    #[test]
+    fn prepared_catalog_must_match_exact_firmware_and_parser_policy() {
+        let bytes = firmware([1, 2, 3, 4], false);
+        let other = bytes.clone();
+        let catalog = super::Catalog::parse(&bytes, Limits::default()).unwrap();
+        let maps = [];
+        assert!(CalibrationSession::new_prepared(
+            &bytes,
+            &catalog,
+            Definitions::default(),
+            config(&maps, 1),
+        )
+        .is_ok());
+        assert!(matches!(
+            CalibrationSession::new_prepared(
+                &other,
+                &catalog,
+                Definitions::default(),
+                config(&maps, 1),
+            ),
+            Err(Error::PreparedCatalogMismatch)
+        ));
+        let mut limited = config(&maps, 1);
+        limited.dwarf_limits.max_entries = 1;
+        assert!(matches!(
+            CalibrationSession::new_prepared(&bytes, &catalog, Definitions::default(), limited),
+            Err(Error::PreparedCatalogMismatch)
+        ));
+    }
+
     fn ecu<'a>(regions: &'a [MemoryRegion<'a>], id: &'a [u8]) -> VirtualEcu<'a> {
         VirtualEcu::new(
             EcuConfig {

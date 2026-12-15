@@ -99,8 +99,12 @@ impl Key {
             readable: true,
             writable: false,
         }];
-        let session = CalibrationSession::new(
+        let catalog = elf
+            .prepare_catalog()
+            .map_err(|e| format!("ELF catalog: {e:?}"))?;
+        let session = CalibrationSession::new_prepared(
             elf.bytes(),
+            catalog.borrow_dependent(),
             Definitions::default(),
             Config {
                 endpoint: self.route.generation,

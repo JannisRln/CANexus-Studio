@@ -7,14 +7,11 @@
 use std::{
     io::{self, Read},
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 use canexus_core::xcp::{
-    can_host::{ArtifactValidity, GuardedArtifact},
+    can_host::{ArtifactGeneration, ArtifactValidity, GuardedArtifact},
     dwarf::{self, Catalog},
 };
 
@@ -37,7 +34,7 @@ self_cell::self_cell!(
 struct ElfData {
     bytes: Arc<Vec<u8>>,
     catalog: Mutex<Option<Arc<PreparedElfCatalog>>>,
-    invalid: AtomicBool,
+    generation: ArtifactGeneration,
 }
 
 impl std::fmt::Debug for ElfData {
@@ -139,16 +136,32 @@ impl ElfArtifact {
             .entries
             .lock()
             .map_err(|_| ElfArtifactError::CachePoisoned)?;
-        let mut file = input.open()?;
+        let mut file = match input.open() {
+            Ok(file) => file,
+            Err(error) => {
+                for (previous, data) in entries.iter() {
+                    if previous == &input {
+                        data.generation.invalidate();
+                    }
+                }
+                return Err(error.into());
+            }
+        };
         entries.retain(|(previous, data)| {
-            previous.path() != input.path()
-                || (previous == &input && !data.invalid.load(Ordering::Acquire))
+            if previous.path() != input.path()
+                || (previous == &input && data.generation.is_current())
+            {
+                true
+            } else {
+                data.generation.invalidate();
+                false
+            }
         });
         if let Some((_, data)) = entries.iter().find(|(previous, _)| previous == &input) {
             return Ok(Self {
                 input,
                 data: Arc::clone(data),
-                validity: ArtifactValidity::new(),
+                validity: ArtifactValidity::for_generation(&data.generation),
             });
         }
         let size = usize::try_from(actual).map_err(|_| ElfArtifactError::TooLarge {
@@ -168,16 +181,17 @@ impl ElfArtifact {
         let data = Arc::new(ElfData {
             bytes: Arc::new(bytes),
             catalog: Mutex::new(None),
-            invalid: AtomicBool::new(false),
+            generation: ArtifactGeneration::new(),
         });
         entries
             .try_reserve(1)
             .map_err(|_| ElfArtifactError::Allocation)?;
         entries.push((input.clone(), Arc::clone(&data)));
+        let validity = ArtifactValidity::for_generation(&data.generation);
         Ok(Self {
             input,
             data,
-            validity: ArtifactValidity::new(),
+            validity,
         })
     }
 
@@ -193,7 +207,7 @@ impl ElfArtifact {
     /// Call on a resource worker; concurrent consumers share the same index.
     /// This does not establish ECU compatibility or grant TX.
     pub fn prepare_catalog(&self) -> Result<Arc<PreparedElfCatalog>, ElfArtifactError> {
-        if self.data.invalid.load(Ordering::Acquire) || !self.monitor().check() {
+        if !self.monitor().check() {
             return Err(ElfArtifactError::Changed);
         }
         let mut cached = self
@@ -201,6 +215,9 @@ impl ElfArtifact {
             .catalog
             .lock()
             .map_err(|_| ElfArtifactError::CachePoisoned)?;
+        if !self.validity.is_current() {
+            return Err(ElfArtifactError::Changed);
+        }
         if let Some(catalog) = cached.as_ref() {
             return Ok(Arc::clone(catalog));
         }
@@ -227,6 +244,7 @@ impl ElfArtifact {
         ElfRevisionMonitor {
             input: self.input.clone(),
             validity: self.validity.clone(),
+            generation: self.data.generation.clone(),
         }
     }
 
@@ -242,18 +260,20 @@ impl ElfArtifact {
     /// explicit sensitive operations; it is not an atomic filesystem lock.
     /// Any failure permanently revokes the snapshot.
     pub fn verify_contents(&self) -> Result<(), ElfArtifactError> {
-        let result = self.compare_contents();
-        if result.is_err() {
-            self.data.invalid.store(true, Ordering::Release);
-            self.validity.invalidate();
-        }
-        result
-    }
-
-    fn compare_contents(&self) -> Result<(), ElfArtifactError> {
         if !self.validity.is_current() {
             return Err(ElfArtifactError::Changed);
         }
+        if let Err(error) = self.compare_contents() {
+            self.data.generation.invalidate();
+            return Err(error);
+        }
+        if !self.validity.is_current() {
+            return Err(ElfArtifactError::Changed);
+        }
+        Ok(())
+    }
+
+    fn compare_contents(&self) -> Result<(), ElfArtifactError> {
         let mut file = self.input.open()?;
         let mut buffer = [0u8; 64 * 1024];
         for expected in self.bytes().chunks(buffer.len()) {
@@ -267,9 +287,6 @@ impl ElfArtifact {
             return Err(ElfArtifactError::Changed);
         }
         self.input.verify(&file)?;
-        if !self.validity.is_current() {
-            return Err(ElfArtifactError::Changed);
-        }
         Ok(())
     }
 }
@@ -280,6 +297,7 @@ impl ElfArtifact {
 pub struct ElfRevisionMonitor {
     input: RevisionedInput,
     validity: ArtifactValidity,
+    generation: ArtifactGeneration,
 }
 
 impl ElfRevisionMonitor {
@@ -304,12 +322,18 @@ impl ElfRevisionMonitor {
             return false;
         }
         if !self.input.is_current() {
-            self.invalidate();
+            self.invalidate_generation();
         }
         self.is_current()
     }
 
-    /// Revokes on project close, reload or other binding ownership change.
+    /// A trusted resource worker observed a change. Revoke every binding
+    /// sharing this generation, not merely this monitor's local scope.
+    pub fn invalidate_generation(&self) {
+        self.generation.invalidate();
+    }
+
+    /// Revokes this binding on close or other ownership change.
     /// Wake the XCP host to withdraw any outstanding requests.
     pub fn invalidate(&self) {
         self.validity.invalidate();
