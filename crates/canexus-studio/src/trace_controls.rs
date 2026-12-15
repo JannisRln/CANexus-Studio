@@ -103,6 +103,8 @@ pub(crate) struct TraceControls {
     pub(crate) pins: Vec<SignalPin>,
     /// Per-message summary signals of this view (REQ-TRACE-063).
     pub(crate) choices: Vec<SummaryChoice>,
+    /// Hidden columns of the fixed-column profiles (REQ-TRACE-072).
+    pub(crate) layouts: Vec<trace_profile::ProfileLayout>,
 }
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
@@ -135,6 +137,9 @@ pub(crate) struct TracePreferences {
     /// Per-message summary signal choices.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) summary_signals: Vec<SummaryChoice>,
+    /// Per-profile column layouts of Semantic, Combined and Raw.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) profile_columns: Vec<trace_profile::ProfileLayout>,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -157,6 +162,7 @@ impl Default for TracePreferences {
             provider: None,
             pins: Vec::new(),
             summary_signals: Vec::new(),
+            profile_columns: Vec::new(),
         }
     }
 }
@@ -253,6 +259,7 @@ impl TraceControls {
             provider: self.provider.clone(),
             pins: self.pins.clone(),
             summary_signals: self.choices.clone(),
+            profile_columns: self.layouts.clone(),
         }
     }
 
@@ -283,6 +290,7 @@ impl TraceControls {
             .filter(|binding| binding.validate().is_ok());
         self.pins = trace_pins::sanitize(preferences.pins);
         self.choices = trace_profile::sanitize_choices(preferences.summary_signals);
+        self.layouts = trace_profile::sanitize_layouts(preferences.profile_columns);
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -1684,5 +1692,20 @@ mod tests {
         restored.restore_preferences(chosen);
         assert_eq!(restored.choices.len(), 1);
         assert_eq!(restored.preferences().summary_signals, restored.choices);
+        // Per-profile column layouts persist per view and are validated;
+        // files without them keep their saved form.
+        assert!(
+            !serde_json::to_string(&TraceControls::default().preferences())
+                .unwrap()
+                .contains("profile_columns")
+        );
+        let layouts: TracePreferences = serde_json::from_str(
+            r#"{"profile_columns":[{"profile":"raw","fixed":["data","sequence"]},{"profile":"classic","fixed":["id"]}]}"#,
+        )
+        .unwrap();
+        restored.restore_preferences(layouts);
+        assert_eq!(restored.layouts.len(), 1);
+        assert_eq!(restored.layouts[0].fixed, [Column::Data]);
+        assert_eq!(restored.preferences().profile_columns, restored.layouts);
     }
 }
