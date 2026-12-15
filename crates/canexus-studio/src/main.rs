@@ -205,8 +205,11 @@ fn profile_columns(
 
 /// Header label of `column`.
 fn column_label(column: Column) -> &'static str {
-    if column == Column::Interpretation {
-        return "Interpretation";
+    match column {
+        Column::Interpretation => return "Interpretation",
+        Column::Age => return "Age (s)",
+        Column::Status => return "Status",
+        _ => {}
     }
     COLUMNS
         .iter()
@@ -685,6 +688,8 @@ struct Panels<'a> {
 struct TableResources<'a> {
     /// DBC slots in priority order.
     dbc: &'a [dbc_library::DbcSlot],
+    /// Message timing of the live position, `None` while the view is frozen.
+    timing: Option<&'a msg_timing::TimingSnapshot>,
     /// Folder of the open project, the default export location.
     project_dir: Option<&'a Path>,
 }
@@ -699,6 +704,8 @@ struct PresetUi<'a> {
     explorer_scope: (u64, u64),
     /// Folder of the open project: the default Trace export location.
     project_dir: Option<&'a Path>,
+    /// Message timing for the Semantic Status column; `None` while frozen.
+    timing: Option<&'a msg_timing::TimingSnapshot>,
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -734,6 +741,7 @@ impl DockContent<Panel> for Panels<'_> {
                 } else {
                     (&mut *self.comparison, &mut self.primary.selected_preset)
                 };
+                let view_frozen = frozen[usize::from(*panel == Panel::ComparisonTrace)];
                 let preset_ui = PresetUi {
                     presets: self.column_presets,
                     name: self.preset_name,
@@ -742,6 +750,7 @@ impl DockContent<Panel> for Panels<'_> {
                     dbc: self.signals.dbc_library().slots(),
                     explorer_scope: self.signals.selection_scope(),
                     project_dir: project_dir.as_deref(),
+                    timing: (!view_frozen).then_some(&self.bus_stats.timing),
                 };
                 if *panel == Panel::ComparisonTrace {
                     ui.scope_builder(
@@ -831,6 +840,7 @@ impl DockContent<Panel> for Panels<'_> {
                         dbc: self.signals.dbc_library().slots(),
                         explorer_scope: self.signals.selection_scope(),
                         project_dir: project_dir.as_deref(),
+                        timing: (!frozen).then_some(&self.bus_stats.timing),
                     };
                     ui.push_id(*panel, |ui| {
                         Self::trace(
@@ -1623,6 +1633,7 @@ impl Panels<'_> {
     ) {
         let dbc = preset_ui.dbc;
         let project_dir = preset_ui.project_dir;
+        let timing = preset_ui.timing;
         if !trace.filters_open {
             collapsed_filters(ui, trace, mode);
         }
@@ -1672,7 +1683,11 @@ impl Panels<'_> {
             trace,
             inspector_source,
             panel,
-            TableResources { dbc, project_dir },
+            TableResources {
+                dbc,
+                project_dir,
+                timing,
+            },
         );
     }
 
@@ -1998,7 +2013,11 @@ impl Panels<'_> {
         panel: &Panel,
         resources: TableResources<'_>,
     ) {
-        let TableResources { dbc, project_dir } = resources;
+        let TableResources {
+            dbc,
+            project_dir,
+            timing,
+        } = resources;
         ui.add_space(2.0);
         // Measured outside the scroll area, whose content may grow without bound.
         let viewport = ui.available_width();
@@ -2171,6 +2190,8 @@ impl Panels<'_> {
                 previous: None,
                 profile: trace.controls.display.profile,
                 summary: trace.controls.display.summary,
+                newest: None,
+                timing: None,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -2178,6 +2199,22 @@ impl Panels<'_> {
                     ui.label(error);
                     return;
                 }
+            };
+            // The Fixed Semantic Age and Status columns read the drawn page
+            // and, only at the live page, the current message timing.
+            let age_reference = if mode == TraceMode::Fixed
+                && trace.controls.display.profile == trace_profile::TraceProfile::Semantic
+            {
+                trace_profile::AgeReference::from_timestamps(
+                    rows.iter().map(|row| &row.event.timestamp),
+                )
+            } else {
+                trace_profile::AgeReference::default()
+            };
+            let view = ViewContext {
+                newest: Some(&age_reference),
+                timing: timing.filter(|_| trace.page_anchor == SequenceAnchor::Latest),
+                ..view
             };
             trace.tools.selection.sync_mode(mode);
             let mut row_columns =
@@ -2358,6 +2395,7 @@ impl Panels<'_> {
                                 Column::Sequence
                                     | Column::Time
                                     | Column::Delta
+                                    | Column::Age
                                     | Column::Id
                                     | Column::Dlc
                                     | Column::Length
@@ -2371,6 +2409,13 @@ impl Panels<'_> {
                                     canexus_core::event::EventDirection::Rx => theme.primary,
                                     canexus_core::event::EventDirection::Tx => theme.tertiary,
                                 })
+                            } else if column == Column::Status {
+                                // The text carries the state; color only reinforces it.
+                                match cell.as_str() {
+                                    "Timeout" => text.color(theme.error),
+                                    "Unknown (gap)" => text.color(theme.warning),
+                                    _ => text,
+                                }
                             } else {
                                 text
                             };
@@ -2822,6 +2867,12 @@ fn column_tooltip(column: Column) -> &'static str {
         Column::Delta => {
             "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence. In a whole-history search it counts back through all retained frames; otherwise only within this page, and it restarts at page boundaries.\n"
         }
+        Column::Age => {
+            "Seconds since the newest frame of this row, measured against the newest frame drawn in this view on the same clock. \"—\" when the clock is discontinuous.\n"
+        }
+        Column::Status => {
+            "Message timing from a configured timeout (Bus Statistics → Message timing): Timeout, OK or Unknown (gap). \"—\" without a configured timeout or while this view is frozen or paged back. Measured cycles alone never raise a warning.\n"
+        }
         Column::Interpretation => {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
         }
@@ -2848,6 +2899,8 @@ fn column_filter_help(column: Column) -> &'static str {
         Column::Interpretation => {
             "The interpretation has no filter; filter by Name or use a signal filter."
         }
+        Column::Age => "Age has no filter; filter by Time instead.",
+        Column::Status => "Status has no filter.",
     }
 }
 
@@ -2866,6 +2919,14 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
             None => String::new(),
         },
         Column::Interpretation => trace_profile::interpretation(view.dbc, event, view.summary),
+        Column::Age => view
+            .newest
+            .and_then(|newest| newest.age_ns(&event.timestamp))
+            .map_or_else(
+                || "\u{2014}".to_owned(),
+                |ns| trace_format::format_seconds(i128::from(ns), 3),
+            ),
+        Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
         Column::Flags => trace_format::flags_text(event.value.flags()),
@@ -10070,6 +10131,22 @@ mod tests {
         );
         let summary = trace_cell(&rows[0], Column::Interpretation, &decoded);
         assert!(summary.contains(" = "), "{summary}");
+        // Age against the newest drawn frame of the clock; Status needs a
+        // configured timeout.
+        let reference = trace_profile::AgeReference::from_timestamps(
+            rows.iter().map(|row| &row.event.timestamp),
+        );
+        let aged = ViewContext {
+            newest: Some(&reference),
+            ..decoded
+        };
+        let newest = rows
+            .iter()
+            .max_by_key(|row| row.event.timestamp.ticks)
+            .unwrap();
+        assert_eq!(trace_cell(newest, Column::Age, &aged), "0.000");
+        assert_eq!(trace_cell(newest, Column::Age, &decoded), "\u{2014}");
+        assert_eq!(trace_cell(newest, Column::Status, &aged), "\u{2014}");
         // Every row of the 64-byte FD frame stays one bounded line.
         let fd = trace_cell(&rows[1], Column::Interpretation, &decoded);
         assert!(!fd.contains('\n') && fd.chars().count() <= trace_profile::MAX_SUMMARY_CHARS);
@@ -10103,6 +10180,7 @@ mod tests {
                             TableResources {
                                 dbc: &dbc,
                                 project_dir: None,
+                                timing: None,
                             },
                         );
                     });
@@ -10138,9 +10216,11 @@ mod tests {
                 "Name",
                 "Interpretation",
                 "Cycle (ms)",
-                "Count",
+                "Age (s)",
                 "Channel",
                 "Dir",
+                "Status",
+                "Count",
                 "CAN ID"
             ]
         );

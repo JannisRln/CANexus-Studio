@@ -5,10 +5,16 @@
 //! has: which columns it shows and how a row is interpreted. It never
 //! changes capture, recording, event order, filters or another view.
 
-use canexus_core::{can::CanFrame, event::Observed};
+use canexus_core::{
+    can::CanFrame,
+    event::Observed,
+    statistics::message_timing::TimeoutState,
+    time::{EventTimestamp, TimestampQuality},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::dbc_library::DbcSlot;
+use crate::msg_timing::TimingSnapshot;
 use crate::trace_controls::Column;
 use crate::trace_projection::TraceMode;
 use crate::trace_signals::{decode_frame, FrameSignals};
@@ -73,9 +79,11 @@ impl TraceProfile {
                 Column::Name,
                 Column::Interpretation,
                 Column::Cycle,
-                Column::Count,
+                Column::Age,
                 Column::Channel,
                 Column::Dir,
+                Column::Status,
+                Column::Count,
                 Column::Id,
             ]),
             (Self::Raw, TraceMode::Chronological) => Some(&[
@@ -228,6 +236,88 @@ fn bounded(text: String) -> String {
     short
 }
 
+/// Clocks tracked by an [`AgeReference`]; frames of further clocks show no age.
+const MAX_AGE_CLOCKS: usize = 16;
+
+/// Newest timestamp per clock among the drawn Fixed rows: the reference of
+/// the Age column. Ages of different clocks are never compared.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct AgeReference {
+    newest: Vec<EventTimestamp>,
+}
+
+impl AgeReference {
+    /// Collects the newest comparable timestamp of each clock in `timestamps`.
+    pub(crate) fn from_timestamps<'a>(
+        timestamps: impl IntoIterator<Item = &'a EventTimestamp>,
+    ) -> Self {
+        let mut newest: Vec<EventTimestamp> = Vec::new();
+        for timestamp in timestamps {
+            if timestamp.quality == TimestampQuality::Discontinuous {
+                continue;
+            }
+            if let Some(known) = newest.iter_mut().find(|known| same_clock(known, timestamp)) {
+                if timestamp.ticks > known.ticks {
+                    *known = *timestamp;
+                }
+            } else if newest.len() < MAX_AGE_CLOCKS {
+                newest.push(*timestamp);
+            }
+        }
+        Self { newest }
+    }
+
+    /// Nanoseconds from `timestamp` to the newest frame of its clock, or
+    /// `None` for an unknown or discontinuous clock.
+    pub(crate) fn age_ns(&self, timestamp: &EventTimestamp) -> Option<u64> {
+        if timestamp.quality == TimestampQuality::Discontinuous {
+            return None;
+        }
+        let newest = self
+            .newest
+            .iter()
+            .find(|known| same_clock(known, timestamp))?;
+        let ticks = newest.ticks.checked_sub(timestamp.ticks)?;
+        u64::try_from(crate::trace_format::ticks_to_ns(
+            i128::from(ticks),
+            timestamp.resolution,
+        ))
+        .ok()
+    }
+}
+
+fn same_clock(a: &EventTimestamp, b: &EventTimestamp) -> bool {
+    a.domain == b.domain && a.resolution == b.resolution
+}
+
+/// Status cell of a Fixed Semantic row: the configured message timing state
+/// of the DEV-032 table, or a dash when no timeout applies or the view does
+/// not show the live position (`timing` is `None`).
+pub(crate) fn timing_status(
+    timing: Option<&TimingSnapshot>,
+    event: &Observed<CanFrame>,
+) -> &'static str {
+    let Some(timing) = timing else {
+        return "\u{2014}";
+    };
+    let id = event.value.id();
+    let format = event.value.flags().format;
+    let channel = event.channel.get();
+    let Some(row) = timing
+        .rows
+        .iter()
+        .find(|row| row.channel == channel && row.id == id && row.format == format)
+    else {
+        return "\u{2014}";
+    };
+    match row.state {
+        TimeoutState::Exceeded => "Timeout",
+        TimeoutState::WithinLimit => "OK",
+        TimeoutState::Unknown if row.observations > 0 => "Unknown (gap)",
+        _ => "\u{2014}",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +464,88 @@ mod tests {
             .contains(&Column::Interpretation));
         assert_eq!(TraceProfile::default(), TraceProfile::Classic);
         assert_eq!(SummaryPolicy::default(), SummaryPolicy::Selected);
+    }
+
+    fn at(ticks: u64, domain: u64, quality: TimestampQuality) -> EventTimestamp {
+        EventTimestamp::new(
+            ticks,
+            ClockDomainId::new(domain),
+            TimestampResolution::new(1_000, 1).unwrap(),
+            TimestampOrigin::Host,
+            quality,
+        )
+    }
+
+    #[test]
+    fn ages_compare_only_within_one_continuous_clock() {
+        let fine = TimestampQuality::Uncorrelated;
+        let stamps = [
+            at(1_000, 1, fine),
+            at(4_000, 1, fine),
+            at(9_000, 2, fine),
+            at(99_000, 1, TimestampQuality::Discontinuous),
+        ];
+        let reference = AgeReference::from_timestamps(&stamps);
+        // 1 µs ticks: 3000 ticks behind the newest frame of clock 1.
+        assert_eq!(reference.age_ns(&stamps[0]), Some(3_000_000));
+        assert_eq!(reference.age_ns(&stamps[1]), Some(0));
+        assert_eq!(reference.age_ns(&stamps[2]), Some(0), "own clock");
+        assert_eq!(reference.age_ns(&stamps[3]), None, "discontinuous");
+        assert_eq!(reference.age_ns(&at(1, 3, fine)), None, "unknown clock");
+        // A newer frame than the reference (not drawn) has no age.
+        assert_eq!(reference.age_ns(&at(5_000, 1, fine)), None);
+        assert_eq!(AgeReference::default().age_ns(&stamps[0]), None);
+        // The number of tracked clocks is bounded.
+        let many: Vec<_> = (0..40).map(|domain| at(1, domain, fine)).collect();
+        let bounded = AgeReference::from_timestamps(&many);
+        assert_eq!(bounded.age_ns(&many[0]), Some(0));
+        assert_eq!(bounded.age_ns(&many[39]), None);
+    }
+
+    #[test]
+    fn status_reports_only_configured_timing() {
+        use crate::msg_timing::{TimingRow, TimingSnapshot};
+        let event = frame(256, &[0; 8], CanFrameFlags::CLASSIC);
+        let row = |state, observations| TimingRow {
+            channel: 0,
+            name: Arc::from("Engine"),
+            dbc: Arc::from("demo"),
+            id: event.value.id(),
+            format: canexus_core::can::CanFormat::Classic,
+            expected: Some(std::time::Duration::from_millis(10)),
+            timeout: Some(std::time::Duration::from_millis(15)),
+            observations,
+            discontinuities: 0,
+            periods: None,
+            mean_error_ns: None,
+            state,
+        };
+        let snapshot = |row: TimingRow| TimingSnapshot {
+            rows: vec![row].into(),
+            ..TimingSnapshot::default()
+        };
+        assert_eq!(timing_status(None, &event), "\u{2014}");
+        assert_eq!(
+            timing_status(Some(&TimingSnapshot::default()), &event),
+            "\u{2014}"
+        );
+        let cases = [
+            (TimeoutState::Exceeded, 3, "Timeout"),
+            (TimeoutState::WithinLimit, 3, "OK"),
+            (TimeoutState::Unknown, 3, "Unknown (gap)"),
+            (TimeoutState::Unknown, 0, "\u{2014}"),
+            (TimeoutState::Disabled, 3, "\u{2014}"),
+        ];
+        for (state, observations, expected) in cases {
+            let timing = snapshot(row(state, observations));
+            assert_eq!(timing_status(Some(&timing), &event), expected, "{state:?}");
+        }
+        // Another channel or frame format is another stream.
+        let mut other = row(TimeoutState::Exceeded, 3);
+        other.format = canexus_core::can::CanFormat::Fd;
+        assert_eq!(timing_status(Some(&snapshot(other)), &event), "\u{2014}");
+        let mut other = row(TimeoutState::Exceeded, 3);
+        other.channel = 1;
+        assert_eq!(timing_status(Some(&snapshot(other)), &event), "\u{2014}");
     }
 }

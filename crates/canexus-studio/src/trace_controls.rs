@@ -38,6 +38,12 @@ pub(crate) enum Column {
     /// Decoded signal preview of the Semantic profile (REQ-TRACE-062/063);
     /// presentation only, neither sortable nor filterable.
     Interpretation,
+    /// Fixed Semantic: time since the row's newest frame, against the newest
+    /// drawn frame of the same clock.
+    Age,
+    /// Fixed Semantic: message timing state from a configured timeout
+    /// (DEV-032); never inferred from measured cycles alone.
+    Status,
 }
 
 impl Column {
@@ -45,7 +51,7 @@ impl Column {
     /// rows, the same-ID Delta describes individual chronological frames.
     pub(crate) fn applies_in(self, mode: TraceMode) -> bool {
         match self {
-            Self::Count | Self::Cycle => mode == TraceMode::Fixed,
+            Self::Count | Self::Cycle | Self::Age | Self::Status => mode == TraceMode::Fixed,
             Self::Delta => mode == TraceMode::Chronological,
             _ => true,
         }
@@ -55,14 +61,19 @@ impl Column {
     pub(crate) fn filterable(self) -> bool {
         !matches!(
             self,
-            Self::Delta | Self::Length | Self::Flags | Self::Interpretation
+            Self::Delta
+                | Self::Length
+                | Self::Flags
+                | Self::Interpretation
+                | Self::Age
+                | Self::Status
         )
     }
 
     /// Whether the column can order rows. The interpretation is derived per
     /// drawn row and has no total order over the history.
     pub(crate) fn sortable(self) -> bool {
-        self != Self::Interpretation
+        !matches!(self, Self::Interpretation | Self::Age | Self::Status)
     }
 }
 
@@ -495,7 +506,12 @@ impl ModeControls {
                     }
                 }
             }
-            Column::Delta | Column::Length | Column::Flags | Column::Interpretation => {}
+            Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => {}
         }
         self.follow = false;
     }
@@ -513,7 +529,12 @@ impl ModeControls {
             Column::Dir => self.dir = None,
             Column::Name => self.name.clear(),
             Column::Dlc => self.dlc.clear(),
-            Column::Delta | Column::Length | Column::Flags | Column::Interpretation => {}
+            Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => {}
         }
     }
 
@@ -530,9 +551,12 @@ impl ModeControls {
             Column::Dir => return self.dir.is_some(),
             Column::Name => &self.name,
             Column::Dlc => &self.dlc,
-            Column::Delta | Column::Length | Column::Flags | Column::Interpretation => {
-                return false
-            }
+            Column::Delta
+            | Column::Length
+            | Column::Flags
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => return false,
         };
         !text.trim().is_empty()
     }
@@ -591,7 +615,9 @@ impl ModeControls {
             | Column::Delta
             | Column::Length
             | Column::Flags
-            | Column::Interpretation => return None,
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => return None,
         })
     }
 
@@ -630,7 +656,9 @@ impl ModeControls {
             | Column::Delta
             | Column::Length
             | Column::Flags
-            | Column::Interpretation => None,
+            | Column::Interpretation
+            | Column::Age
+            | Column::Status => None,
         }
     }
 
@@ -777,7 +805,7 @@ pub(crate) fn numeric_sort_key(column: Column, row: &TraceRow<'_>) -> Option<u64
         Column::Flags => Some(flags_bits(event.value.flags())),
         Column::Data | Column::Name => None,
         // Never offered for sorting; a stale value keeps source order.
-        Column::Interpretation => Some(event.id.sequence),
+        Column::Interpretation | Column::Age | Column::Status => Some(event.id.sequence),
     }
 }
 
