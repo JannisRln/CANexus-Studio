@@ -188,6 +188,7 @@ class RuntimeQualificationTests(unittest.TestCase):
         self.assertFalse(result["recording_active"])
         workers = result["candidates"][0]["workers"]
         self.assertEqual(len(workers), 2)
+        self.assertEqual([worker["worker_index"] for worker in workers], [1, 2])
         for worker in workers:
             self.assertIsNone(worker["activation_ns"])
             self.assertFalse(worker["diagnostics"])
@@ -196,6 +197,62 @@ class RuntimeQualificationTests(unittest.TestCase):
             self.assertGreater(worker["cpu_clock_resolution_ns"], 0)
             self.assertGreater(worker["memory"]["rss_bytes"], 0)
             self.assertEqual(worker["kernels"]["python"]["steady_state"]["count"], 3)
+
+    def test_failed_workers_preserve_completed_reports_in_submission_order(self):
+        harness = load(HARNESS)
+        args = types.SimpleNamespace(items=17, repeats=2, batch_size=8,
+                                     workers=6, timeout=30, package=[], kernel=[])
+        good = {"diagnostics": {}, "cpu_ns": 123}
+        outcomes = [
+            (json.dumps(good).encode(), 900),
+            subprocess.CalledProcessError(7, ["python"]),
+            subprocess.TimeoutExpired(["python"], 30),
+            (b"not json", 100),
+            (b"[]", 100),
+            (json.dumps({"diagnostics": {"numpy": "missing"}}).encode(), 901),
+        ]
+        futures = []
+        for outcome in outcomes:
+            future = harness.concurrent.futures.Future()
+            if isinstance(outcome, Exception):
+                future.set_exception(outcome)
+            else:
+                future.set_result(outcome)
+            futures.append(future)
+        with mock.patch.object(harness, "run_process", return_value=(b"", 50)):
+            with mock.patch.object(harness.concurrent.futures, "ThreadPoolExecutor") as pool:
+                pool.return_value.__enter__.return_value.submit.side_effect = futures
+                report = harness.run_candidate("fixture", sys.executable, args, ROOT)
+        workers = report["workers"]
+        self.assertEqual([worker["worker_index"] for worker in workers],
+                         list(range(1, 7)))
+        self.assertEqual(workers[0], {**good, "worker_index": 1,
+                                     "process_wall_ns": 900})
+        self.assertEqual(workers[1]["returncode"], 7)
+        for worker, error in zip(workers[1:5], (
+                "CalledProcessError", "TimeoutExpired", "JSONDecodeError", "ValueError")):
+            self.assertTrue(worker["error"].startswith(error + ":"), worker)
+            self.assertNotIn("cpu_ns", worker)
+            self.assertNotIn("process_wall_ns", worker)
+        self.assertEqual(workers[5]["diagnostics"], {"numpy": "missing"})
+        self.assertEqual(workers[5]["process_wall_ns"], 901)
+
+    def test_benchmark_exit_status_preserves_partial_candidate_report(self):
+        harness = load(HARNESS)
+        successful = {"worker_index": 1, "diagnostics": {}, "cpu_ns": 123}
+        for peer, expected in (
+                ({"worker_index": 2, "diagnostics": {}}, 0),
+                ({"worker_index": 2, "error": "TimeoutExpired: fixture"}, 1),
+                ({"worker_index": 2, "diagnostics": {"numpy": "missing"}}, 1)):
+            with self.subTest(peer=peer):
+                report = {"label": "fixture", "workers": [successful, peer]}
+                argv = [str(HARNESS), "--python", "fixture=" + sys.executable]
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(harness, "run_candidate", return_value=report), \
+                        mock.patch("builtins.print") as output:
+                    self.assertEqual(harness.main(), expected)
+                output.assert_called_once()
+                self.assertEqual(json.loads(output.call_args.args[0])["candidates"], [report])
 
     def test_cpu_sample_below_clock_resolution_is_reported_without_invention(self):
         harness = load(HARNESS)
