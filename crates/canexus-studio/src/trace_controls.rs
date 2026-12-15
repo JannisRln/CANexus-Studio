@@ -118,18 +118,26 @@ pub(crate) struct TraceControls {
     pub(crate) choices: Vec<SummaryChoice>,
     /// Hidden columns of the fixed-column profiles (REQ-TRACE-072).
     pub(crate) layouts: Vec<trace_profile::ProfileLayout>,
-    /// Fixed rows whose newest frame changed within this many seconds are
-    /// tinted (REQ-TRACE-069); `None` turns highlighting off.
-    pub(crate) highlight_seconds: Option<u8>,
+    /// Fixed rows whose newest frame changed are tinted for this many
+    /// milliseconds of presentation time after the change is first shown
+    /// (REQ-TRACE-069); `None` turns highlighting off.
+    pub(crate) highlight_ms: Option<u16>,
     /// Fixed view keeps only rows whose newest frame changed from the
     /// previous occurrence on the page (REQ-TRACE-069). View-only: never
     /// affects acquisition, recording or other views.
     pub(crate) changed_only: bool,
+    /// Changed only also keeps rows whose comparison is Unknown, as an
+    /// explicit category instead of hiding them.
+    pub(crate) changed_unknown: bool,
 }
 
-/// Offered change-highlight durations in seconds; any other stored value is
-/// dropped on load.
-pub(crate) const HIGHLIGHT_SECONDS: [u8; 3] = [1, 3, 10];
+/// Offered change-highlight durations in milliseconds of presentation time
+/// (visual contract: Off/250/750/1500 ms); any other value is dropped.
+pub(crate) const HIGHLIGHT_MS: [u16; 3] = [250, 750, 1500];
+
+/// Duration that replaces a highlight saved by an earlier version in
+/// measurement seconds.
+const LEGACY_HIGHLIGHT_MS: u16 = 750;
 
 /// A bounded, personal snapshot of view controls. Follow and selection are live view state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -164,12 +172,19 @@ pub(crate) struct TracePreferences {
     /// Per-profile column layouts of Semantic, Combined and Raw.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) profile_columns: Vec<trace_profile::ProfileLayout>,
+    /// Highlight in measurement seconds of an earlier version; read only,
+    /// replaced by `change_highlight_ms`.
+    #[serde(skip_serializing)]
+    pub(crate) change_highlight_s: Option<u8>,
     /// Change highlight duration of Fixed rows; absent when off.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) change_highlight_s: Option<u8>,
+    pub(crate) change_highlight_ms: Option<u16>,
     /// Fixed Changed-only filter; absent when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) changed_only: bool,
+    /// Changed only keeps the Unknown category too; absent when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) changed_unknown: bool,
 }
 
 const fn legacy_profile() -> TraceProfile {
@@ -194,7 +209,9 @@ impl Default for TracePreferences {
             summary_signals: Vec::new(),
             profile_columns: Vec::new(),
             change_highlight_s: None,
+            change_highlight_ms: None,
             changed_only: false,
+            changed_unknown: false,
         }
     }
 }
@@ -292,8 +309,10 @@ impl TraceControls {
             pins: self.pins.clone(),
             summary_signals: self.choices.clone(),
             profile_columns: self.layouts.clone(),
-            change_highlight_s: self.highlight_seconds,
+            change_highlight_s: None,
+            change_highlight_ms: self.highlight_ms,
             changed_only: self.changed_only,
+            changed_unknown: self.changed_unknown,
         }
     }
 
@@ -325,10 +344,18 @@ impl TraceControls {
         self.pins = trace_pins::sanitize(preferences.pins);
         self.choices = trace_profile::sanitize_choices(preferences.summary_signals);
         self.layouts = trace_profile::sanitize_layouts(preferences.profile_columns);
-        self.highlight_seconds = preferences
-            .change_highlight_s
-            .filter(|seconds| HIGHLIGHT_SECONDS.contains(seconds));
+        self.highlight_ms = preferences
+            .change_highlight_ms
+            .filter(|ms| HIGHLIGHT_MS.contains(ms))
+            .or_else(|| {
+                // An earlier measurement-time highlight stays on.
+                preferences
+                    .change_highlight_s
+                    .is_some()
+                    .then_some(LEGACY_HIGHLIGHT_MS)
+            });
         self.changed_only = preferences.changed_only;
+        self.changed_unknown = preferences.changed_unknown;
     }
 
     pub(crate) fn set_groups(&mut self, groups: FilterGroups) {
@@ -1761,12 +1788,26 @@ mod tests {
         assert_eq!(restored.preferences().profile_columns, restored.layouts);
         // Change highlighting persists per view; unknown durations are dropped.
         let highlight: TracePreferences =
-            serde_json::from_str(r#"{"change_highlight_s":3}"#).unwrap();
+            serde_json::from_str(r#"{"change_highlight_ms":250}"#).unwrap();
         restored.restore_preferences(highlight);
-        assert_eq!(restored.highlight_seconds, Some(3));
-        assert_eq!(restored.preferences().change_highlight_s, Some(3));
-        let odd: TracePreferences = serde_json::from_str(r#"{"change_highlight_s":7}"#).unwrap();
+        assert_eq!(restored.highlight_ms, Some(250));
+        assert_eq!(restored.preferences().change_highlight_ms, Some(250));
+        let odd: TracePreferences = serde_json::from_str(r#"{"change_highlight_ms":700}"#).unwrap();
         restored.restore_preferences(odd);
-        assert_eq!(restored.highlight_seconds, None);
+        assert_eq!(restored.highlight_ms, None);
+        // An earlier seconds value opens with the default duration and is
+        // saved in the new form only.
+        let legacy: TracePreferences = serde_json::from_str(r#"{"change_highlight_s":3}"#).unwrap();
+        restored.restore_preferences(legacy);
+        assert_eq!(restored.highlight_ms, Some(LEGACY_HIGHLIGHT_MS));
+        let saved = serde_json::to_string(&restored.preferences()).unwrap();
+        assert!(saved.contains("\"change_highlight_ms\":750"), "{saved}");
+        assert!(!saved.contains("change_highlight_s\""), "{saved}");
+        // Changed only with the Unknown category round-trips.
+        restored.changed_only = true;
+        restored.changed_unknown = true;
+        let mut reopened = TraceControls::default();
+        reopened.restore_preferences(restored.preferences());
+        assert!(reopened.changed_only && reopened.changed_unknown);
     }
 }

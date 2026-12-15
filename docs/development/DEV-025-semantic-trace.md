@@ -183,6 +183,18 @@ Tests: `trace_pins::tests::pins_show_previous_current_and_delta_since_the_previo
 
 Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing (needs a loss position from capture), comparison across page boundaries/whole-history queries, Chronological change indication.
 
+## Increment 15 — Change highlighting and Changed only aligned with the visual contract (2026-12-15)
+
+Branch `claude/dev-025-change-contract` on main `ac2d4cf8` (after #472; REQ-TRACE-069 partial). Supersedes the measurement-time duration of increment 10 and the hidden Unknown rows of increment 11, per [TRACE-SEMANTIC](../design/TRACE-SEMANTIC.md) "Changes and timing".
+
+- **Presentation time:** new `trace_change_marks::ChangeMarks` (one entry per message identity of the page) records when the view first shows a newer, changed frame of a Fixed row at the live page; the row is tinted for the chosen duration of display time, with one scheduled repaint at expiry. First sight, paging back (older frames), frames arriving while paged back and frozen views never flash; redrawing does not restart a highlight; decoding happens once per new frame.
+- **Durations** Off/250/750/1500 ms (`change_highlight_ms`). A saved `change_highlight_s` of increment 10 is still read and opens as 750 ms; it is saved only in the new form. Deviation recorded: the contract suggests 750 ms as default; existing and new views stay Off until enabled, because the contract marks the values as subject to usability testing and an implicit default would change existing views.
+- **Changed only with an explicit Unknown category:** the toolbar selector offers Rows: All / Changed / Changed + Unknown (`changed_unknown`, absent when off). Changed + Unknown keeps rows that cannot be compared, whose Change cell names the reason; unchanged rows are hidden in both.
+
+Tests: `trace_change_marks::tests::highlights_last_for_presentation_time_after_a_live_change`, `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries` (Unknown category), `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (ms durations, legacy seconds, Unknown round trip).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing, comparison across page boundaries/whole-history queries, Chronological change indication; native usability check of the durations.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
