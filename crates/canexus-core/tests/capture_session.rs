@@ -10,7 +10,7 @@ use canexus_core::{
     ingest::{BatchBudget, BoundedIngest, IngestConfig, IngestError, LossReason},
     session::{
         CaptureBatch, CaptureSession, FlushClock, SessionConfig, SessionError, SessionPhase,
-        Subscription,
+        Subscription, WaitAnyError,
     },
     time::{
         correlation::{ClockCalibration, ClockCorrelation, ClockEpoch, CorrelationError},
@@ -647,4 +647,160 @@ fn detached_receiver_losses_survive_replacement_and_stop() {
     assert!(stopped.incomplete_delivery);
     assert_eq!(stopped.sources, live.sources);
     assert_eq!(stopped.subscriptions, live.subscriptions);
+}
+
+#[test]
+fn wait_any_reports_readiness_without_consuming_and_rotates_ready_channels() {
+    let config = config(1);
+    let session = CaptureSession::start(config, budget(config, 4), &[FIRST, SECOND]).unwrap();
+    let first = session.subscribe(FIRST, 1).unwrap();
+    let second = session.subscribe(SECOND, 1).unwrap();
+    let subscriptions = [&first, &second];
+    let input = session.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut a = adapter(FIRST, &script);
+    let mut b = adapter(SECOND, &script);
+
+    assert_eq!(
+        Subscription::wait_any(&subscriptions, 0, Duration::ZERO),
+        Err(WaitAnyError::Timeout)
+    );
+    assert!(input.poll_virtual(input.generation(), &mut b, 0).unwrap());
+    assert_eq!(Subscription::wait_any(&subscriptions, 0, WAIT), Ok(1));
+    assert_eq!(second.status().unwrap().pending_events, 1);
+    assert_eq!(second.status().unwrap().received_events, 0);
+
+    assert!(input.poll_virtual(input.generation(), &mut a, 0).unwrap());
+    assert_eq!(Subscription::wait_any(&subscriptions, 0, WAIT), Ok(0));
+    assert_eq!(Subscription::wait_any(&subscriptions, 1, WAIT), Ok(1));
+    assert_batch(&receive(&first), FIRST, &[0]);
+    assert_batch(&receive(&second), SECOND, &[0]);
+    assert_eq!(
+        Subscription::wait_any(&subscriptions, 1, Duration::ZERO),
+        Err(WaitAnyError::Timeout)
+    );
+    session.stop();
+    assert_eq!(
+        Subscription::wait_any(&subscriptions, 0, WAIT),
+        Err(WaitAnyError::Disconnected)
+    );
+}
+
+#[test]
+fn wait_any_wakes_on_sparse_publication_on_other_channel() {
+    let config = config(8);
+    let session = CaptureSession::start(config, budget(config, 2), &[FIRST, SECOND]).unwrap();
+    let first = session.subscribe(FIRST, 1).unwrap();
+    let second = session.subscribe(SECOND, 1).unwrap();
+    let input = session.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut b = adapter(SECOND, &script);
+    let (started_tx, started_rx) = mpsc::channel();
+
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            started_tx.send(()).unwrap();
+            Subscription::wait_any(&[&first, &second], 0, WAIT)
+        });
+        started_rx.recv_timeout(WAIT).unwrap();
+        assert!(input.poll_virtual(input.generation(), &mut b, 0).unwrap());
+        session.advance_clock(FLUSH).unwrap();
+        assert_eq!(waiter.join().unwrap(), Ok(1));
+    });
+    assert_batch(&receive(&second), SECOND, &[0]);
+    assert_eq!(first.status().unwrap().pending_events, 0);
+    session.stop();
+}
+
+#[test]
+fn wait_any_fences_invalid_sets_and_detachment_even_with_ready_data() {
+    let config = config(1);
+    let session = CaptureSession::start(config, budget(config, 2), &[FIRST, SECOND]).unwrap();
+    let foreign = CaptureSession::start(config, budget(config, 1), &[FIRST]).unwrap();
+    let first = session.subscribe(FIRST, 1).unwrap();
+    let second = session.subscribe(SECOND, 1).unwrap();
+    let unrelated = foreign.subscribe(FIRST, 1).unwrap();
+    let input = session.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut a = adapter(FIRST, &script);
+
+    for (subscriptions, start) in [
+        (vec![], 0),
+        (vec![&first], 1),
+        (vec![&first, &first], 0),
+        (vec![&first, &unrelated], 0),
+        (vec![&first; 9], 0),
+    ] {
+        assert_eq!(
+            Subscription::wait_any(&subscriptions, start, WAIT),
+            Err(WaitAnyError::InvalidSet)
+        );
+    }
+
+    assert!(input.poll_virtual(input.generation(), &mut a, 0).unwrap());
+    second.unsubscribe().unwrap();
+    assert_eq!(
+        Subscription::wait_any(&[&first, &second], 0, WAIT),
+        Err(WaitAnyError::Disconnected)
+    );
+    assert_batch(&receive(&first), FIRST, &[0]);
+    session.stop();
+    foreign.stop();
+}
+
+#[test]
+fn wait_any_wakes_on_detach_or_stop_without_data() {
+    for detach in [false, true] {
+        let config = config(8);
+        let session = CaptureSession::start(config, budget(config, 2), &[FIRST, SECOND]).unwrap();
+        let first = session.subscribe(FIRST, 1).unwrap();
+        let second = session.subscribe(SECOND, 1).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                Subscription::wait_any(&[&first, &second], 0, WAIT)
+            });
+            started_rx.recv_timeout(WAIT).unwrap();
+            if detach {
+                second.unsubscribe().unwrap();
+            } else {
+                session.stop();
+            }
+            assert_eq!(waiter.join().unwrap(), Err(WaitAnyError::Disconnected));
+        });
+        session.stop();
+    }
+}
+
+#[test]
+fn wait_any_preserves_accepted_tail_during_common_stop_grace() {
+    let config = SessionConfig {
+        stop_grace: WAIT,
+        ..config(8)
+    };
+    let session = CaptureSession::start(config, budget(config, 2), &[FIRST, SECOND]).unwrap();
+    let first = session.subscribe(FIRST, 1).unwrap();
+    let second = session.subscribe(SECOND, 1).unwrap();
+    let input = session.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut b = adapter(SECOND, &script);
+    assert!(input.poll_virtual(input.generation(), &mut b, 0).unwrap());
+
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let subscriptions = [&first, &second];
+            assert_eq!(Subscription::wait_any(&subscriptions, 0, WAIT), Ok(1));
+            let batch = receive(&second);
+            assert_eq!(
+                Subscription::wait_any(&subscriptions, 0, WAIT),
+                Err(WaitAnyError::Disconnected)
+            );
+            batch
+        });
+        let done = session.stop();
+        assert_batch(&waiter.join().unwrap(), SECOND, &[0]);
+        assert!(!done.incomplete_delivery);
+    });
 }
