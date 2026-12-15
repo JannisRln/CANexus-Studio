@@ -98,3 +98,38 @@ Project-instance key derived from canonical opened manifest location, distinct a
 ## 6. Example/implementation reconciliation
 
 [PR #456](https://github.com/JannisRln/CANexus-Studio/pull/456) is an independently owned in-progress DEV-029 increment as inspected at d9b250c0; baseline syntax is grounded in its docs and discovery/objects/workspace code. Do not merge competing storage or mark schema/provider/native coverage verified. The exact semantic provider field encoding, multi-ECU composition and scripts/tests roots above require coordinated implementation and tests. The examples below target the known baseline; run the documented CLI checks after that increment is available.
+
+## 7. Provider schema completion proposal (explicit versioned follow-up)
+
+The following target fields are an engineering proposal for DEV-017/029/025 integration review, not additional accepted loader syntax or a second authority. Reuse typed existing provider models; reject unsupported version/payload safely. Baseline v1 scalar fragments above remain valid in their supported scope.
+
+| Field family | Concrete target shape and constraints |
+|---|---|
+| ECU transport | transport.kind enum supported by provider; channel logical ID, master_id/slave_id unsigned bounded by identifier format, extended boolean, positive bounded timeout_ms; Ethernet host/port only for actual supported transport, mutually exclusive with CAN route. No hardware adapter serials or permission. |
+| ECU identity | identity.kind enum (none / explicitly configured provider contract); identity contract parameters validated by provider. Unknown != mismatch; GET_ID bytes only interpreted according to contract. |
+| ECU connection | connection.mode manual/auto; detection passive/active/hybrid; reconnect bool; retry_initial_ms and retry_max_ms positive with initial <= max; health_check bool; bounded timeout/interval. Active mode requires runtime TX, not a stored grant. |
+| ECU events | keyed event definitions by stable event ID; display name, provider event number, optional positive period_ms, provenance and capability check. Unknown event is unavailable, no inferred event from ELF. |
+| Alias extension | keep existing [aliases] map as sole selector authority; optional keyed [contracts] by same alias name for disambiguation (module/compile unit), expected type/shape and semantic fingerprint. A contract cannot override structural ELF facts. |
+| Metadata | [metadata."logical selector"] optional unit, description, conversion ID, raw/physical range, enum/bitfield labels, explicit curve/map axis bindings; validate semantic fields and scope; finite limits, min <= max, valid axis sizes, no duplicate authoritative keys. |
+| Dataset v1 | [values] finite numbers/bool as existing scalar authority; optional [contracts."logical selector"] supplies expected type, unit, representation and conversion identity; [provenance] captured artifact/build fingerprint and optional explicit capture time, never silently refreshed. |
+| Rich dataset | future versioned provider payload for arrays/curves/maps; each logical object has expected type/shape, raw/physical representation, declared axis IDs, finite typed cells and matching dimensions; disallow duplicate key in scalar and rich collections; no guessed interpolation semantics. |
+| Profile v1 | [signals] logical selector → positive requested period_ms; optional [signal_contracts."selector"] event_id, acquisition mode, required bool, rate policy exact/negotiable; rate remains requested, provider reports actual configured/observed. |
+| Multi-ECU profile | future versioned aggregate profile kind containing typed references to per-ECU profiles (not duplicated signals), profile ID and dependency policy. Validate missing, duplicate/cyclic references; ordinary capture never blocked by default. Existing v1 per-ECU profile unchanged. |
+| Widget | existing versioned provider payload with optional context_mode inherited/explicit/multiple, context ECU ID, stable ECU-scoped bindings and view-only settings; page default affects new selection only. No raw address persistence. |
+
+Illustrative scalar contract extension (not validated by baseline loader beyond preserved TOML):
+
+```toml
+schema_version = 1
+id = "pid_baseline"
+ecu = "motor"
+[values]
+"engine.pid.kp" = 1.25
+[contracts."engine.pid.kp"]
+expected_type = "float32"
+representation = "physical"
+[provenance]
+artifact_fingerprint = "fixture-build-a"
+```
+
+An unsupported or unvalidated extension is offline-only; never convert it into TX or write authority. Versioned consuming schema must define compatibility, encode/decode and unknown-field preservation tests before native editors publish it. No type conversion or cross-ECU remap solely from a matching name. Rich dataset and aggregate-profile schema version/encoding must be coordinated with existing owners rather than silently introduced into the active storage PR.
