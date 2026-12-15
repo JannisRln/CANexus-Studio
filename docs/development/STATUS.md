@@ -1,8 +1,13 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace typed signal drag to Graphics/Numeric (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-trace-signal-drag`, base main `b80426a4` (after #464). Owned scope: Trace signal drop handling in `signals.rs` (`trace_signal_bindings`, `add_trace_signal_targets`), signal-line hint in `trace_signals.rs`, [register](DEV-025-semantic-trace.md) increment 9. REQ-TRACE-072 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2511 passed, 0 failed, 57 ignored; 1 new), project-state check. No native drag walkthrough or Windows UIA run.
+
 ## DEV-025 — Semantic Trace per-profile column layouts (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-profile-layouts`, base main `7198695b` (after #463). Owned scope: `trace_profile::ProfileLayout` and helpers, `TraceControls.layouts`/`TracePreferences.profile_columns`, profile Columns menu and `profile_columns` in `main.rs`, [register](DEV-025-semantic-trace.md) increment 8. REQ-TRACE-072 partial; no requirement status promoted.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-profile-layouts`, base main `7198695b` (after #463). Integrated: [#464](https://github.com/JannisRln/CANexus-Studio/pull/464) merged as `b80426a4` from exact head `31df3201`; exact-head CI, Virtual desktop app and Windows layout recovery passed; exact-main CI, Script engine and Virtual desktop app passed (Windows layout recovery pending at recording). Owned scope: `trace_profile::ProfileLayout` and helpers, `TraceControls.layouts`/`TracePreferences.profile_columns`, profile Columns menu and `profile_columns` in `main.rs`, [register](DEV-025-semantic-trace.md) increment 8. REQ-TRACE-072 partial; no requirement status promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2510 passed, 0 failed, 57 ignored; 2 new, 1 extended), project-state check. No native GUI walkthrough or Windows UIA run.
 
 ## DEV-025 — Semantic Trace row selection kept per mode (2026-12-15)
