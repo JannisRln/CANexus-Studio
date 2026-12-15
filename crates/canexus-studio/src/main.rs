@@ -562,7 +562,22 @@ impl Trace {
                 .rev()
                 .find(|event| same_identity(event, selected))
         } else {
-            snapshot.rows.iter().find(|event| event.id == selected.id)
+            // An exact occurrence stays inspectable while the session's RAM
+            // history retains it, even outside the displayed page; it is the
+            // selected frame itself, never a substitute (REQ-TRACE-072).
+            snapshot
+                .rows
+                .iter()
+                .find(|event| event.id == selected.id)
+                .or_else(|| {
+                    snapshot
+                        .oldest
+                        .zip(snapshot.newest)
+                        .is_some_and(|(oldest, newest)| {
+                            (oldest..=newest).contains(&selected.id.sequence)
+                        })
+                        .then_some(selected)
+                })
         }
     }
 }
@@ -1292,12 +1307,18 @@ impl Panels<'_> {
                     ds::status(
                         ui,
                         StatusKind::Warning,
-                        &format!(
-                            "Occurrence #{} not in this page (filtered, paged away or evicted)",
-                            event.id.sequence
-                        ),
+                        &format!("Occurrence #{} is no longer retained", event.id.sequence),
                     );
                 }
+            } else if let Some(event) = selected.filter(|event| {
+                !(trace.mode == TraceMode::Fixed && trace.selected_in == TraceMode::Fixed)
+                    && !snapshot.rows.iter().any(|row| row.id == event.id)
+            }) {
+                ds::status(
+                    ui,
+                    StatusKind::Info,
+                    &format!("Occurrence #{}, outside this page", event.id.sequence),
+                );
             }
             if trace.mode == TraceMode::Fixed {
                 if let Some(event) = trace.selected {
@@ -9618,7 +9639,18 @@ mod tests {
         };
         trace.sync_selection(&earlier.rows);
         assert_eq!(trace.selected.map(|e| e.id), Some(latest.id));
-        assert_eq!(trace.inspected_frame(&earlier), None, "not in this page");
+        assert_eq!(trace.inspected_frame(&earlier), None, "not retained");
+        // Retained but outside the page: the exact frame itself, not the
+        // row's frame.
+        let retained = Snapshot {
+            oldest: Some(0),
+            newest: Some(latest.id.sequence),
+            ..earlier
+        };
+        assert_eq!(
+            trace.inspected_frame(&retained).map(|e| e.id),
+            Some(latest.id)
+        );
     }
 
     #[test]
