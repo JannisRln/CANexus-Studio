@@ -1,8 +1,7 @@
 //! Immutable, artifact-local search projection. Never send a row number to a device.
 use super::{
-    artifact_index, dwarf, elf_build_id, resolution::Owners, scalar_facts, Arc, AtomicBool,
-    AtomicUsize, Catalog, ElfArtifact, LoadedProject, Ordering, ScalarFacts, Selection,
-    MAX_ELF_BYTES, PAGE_SIZE,
+    artifact_index, elf_build_id, resolution::Owners, scalar_facts, Arc, AtomicBool, AtomicUsize,
+    ElfArtifact, LoadedProject, Ordering, ScalarFacts, Selection, MAX_ELF_BYTES, PAGE_SIZE,
 };
 use canexus_core::{
     symbol_search::{Fields, Hit, Options, Query},
@@ -53,6 +52,7 @@ pub(super) struct Request {
     pub view: View,
     pub offset: usize,
     pub selected: Vec<Selection>,
+    pub marked: BTreeSet<usize>,
 }
 
 #[derive(Debug)]
@@ -69,9 +69,20 @@ pub(super) struct Row {
     pub expandable: bool,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct Rows(BTreeMap<usize, Row>);
+impl std::ops::Index<usize> for Rows {
+    type Output = Row;
+    fn index(&self, id: usize) -> &Row {
+        &self.0[&id]
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Index {
-    pub rows: Vec<Row>,
+    pub rows: Rows,
+    pub scanned: usize,
+    pub streaming: bool,
     pub owners: Owners,
     pub complete: bool,
     pub paths: BTreeMap<String, Vec<usize>>,
@@ -86,135 +97,49 @@ pub(super) struct Impact {
     pub all: Vec<(usize, Option<String>)>,
     pub unresolved: Vec<(usize, Option<String>)>,
 }
+type Descriptions = Vec<(String, String)>;
 impl Index {
     pub fn current(&self) -> bool {
-        self.monitor.check()
+        self.monitor.is_current()
     }
     pub fn ancestors(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(self.rows[id].parent, |&i| self.rows[i].parent)
     }
-    fn build(project: &LoadedProject, path: &str, progress: &Progress) -> Result<Self, String> {
-        let index = artifact_index(project, path)
+    fn build(
+        project: &LoadedProject,
+        path: &str,
+    ) -> Result<(Self, ElfArtifact, Descriptions), String> {
+        let resource = artifact_index(project, path)
             .ok_or("ELF resource is missing or ambiguous. Reload the project.")?;
-        let artifact = ElfArtifact::load(project, index, MAX_ELF_BYTES)
-            .map_err(|error| format!("ELF snapshot: {error:?}"))?;
-        let catalog = Catalog::parse(artifact.bytes(), dwarf::Limits::default())
-            .map_err(|e| format!("DWARF catalog: {e:?}"))?;
-        if catalog.nodes().is_empty() {
-            return Err(
-                "No supported DWARF entries. Select a firmware ELF built with debug information."
-                    .into(),
-            );
-        }
+        let artifact = ElfArtifact::load(project, resource, MAX_ELF_BYTES)
+            .map_err(|e| format!("ELF snapshot: {e:?}"))?;
         let build_id = elf_build_id(artifact.bytes())
             .map_err(|e| format!("ELF build identity: {e:?}"))?
             .map(<[u8]>::to_vec);
-        let mut rows = Vec::new();
-        let mut paths = BTreeMap::<String, Vec<usize>>::new();
-        let mut parents = Vec::new();
-        let mut bytes = 0usize;
-        let complete = hierarchy::walk(&catalog, |entry| {
-            if progress.cancel.load(Ordering::Relaxed) {
-                return false;
-            }
-            parents.truncate(entry.depth);
-            let parent = parents.last().copied();
-            let id = rows.len();
-            parents.push(id);
-            let selection = entry.key.and_then(|k| Selection::from_key(k, None));
-            // Include the owned selector, path lookup and presentation strings.
-            bytes += 640
-                + entry.path.len() * 4
-                + entry.leaf.len()
-                + entry.ty.len() * 2
-                + selection
-                    .as_ref()
-                    .map_or(0, |s| s.unit.len() + s.steps.len() * 48);
-            if bytes > 160 * 1024 * 1024 {
-                return false;
-            }
-            let facts = match &selection {
-                None => Err("No bounded, exact UTF-8 selector".into()),
-                Some(s) if entry.address.is_some() => scalar_facts(&catalog, s),
-                Some(s)
-                    if catalog.variables(s.root.as_bytes()).nth(64).is_none()
-                        && entry.depth == 0
-                        && !entry.expandable =>
-                {
-                    scalar_facts(&catalog, s)
-                }
-                Some(_) => Err("Unavailable location, ambiguous selector or layout limit".into()),
-            };
-            paths.entry(entry.path.clone()).or_default().push(id);
-            rows.push(Row {
-                descriptive_ecu: None,
-                name: entry.path,
-                leaf: entry.leaf,
-                ty: entry.ty,
-                address: entry
-                    .address
-                    .map_or_else(String::new, |a| format!("0x{a:X}")),
-                selection,
-                facts,
-                parent,
-                depth: entry.depth,
-                expandable: entry.expandable,
-            });
-            progress.scanned.store(rows.len(), Ordering::Relaxed);
-            true
-        });
-        if progress.cancel.load(Ordering::Relaxed) {
-            return Err("Indexing cancelled".into());
-        }
-        artifact
-            .verify_contents()
-            .map_err(|e| format!("ELF changed during inspection: {e:?}. Reload the project."))?;
         let mut owners = Owners::load(project, path)?;
-        let mut a2l_warning = None;
-        match owners.a2l(project) {
-            Ok(names) => {
-                for (ecu, name) in names {
-                    if paths.contains_key(&name) {
-                        continue;
-                    }
-                    rows.push(Row {
-                        descriptive_ecu: Some(ecu),
-                        name: name.clone(),
-                        leaf: name,
-                        ty: "A2L".into(),
-                        address: String::new(),
-                        selection: None,
-                        facts: Err("Description only · no matching DWARF selector".into()),
-                        parent: None,
-                        depth: 0,
-                        expandable: false,
-                    });
-                }
-            }
-            Err(e) => a2l_warning = Some(format!("A2L descriptions incomplete · {e}")),
-        }
-        let mut index = Self {
-            a2l_warning,
-            impact: BTreeMap::new(),
-            rows,
-            paths,
-            owners,
-            complete,
-            build_id,
-            monitor: artifact.monitor(),
+        let (names, a2l_warning) = match owners.a2l(project) {
+            Ok(names) => (names, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!("A2L descriptions incomplete · {e}")),
+            ),
         };
-        for (i, binding) in index.owners.bindings.iter().enumerate() {
-            if progress.cancel.load(Ordering::Relaxed) {
-                return Err("Indexing cancelled".into());
-            }
-            let status = binding.status(&index).err();
-            let impact = index.impact.entry(binding.ecu.clone()).or_default();
-            if status.is_some() {
-                impact.unresolved.push((i, status.clone()));
-            }
-            impact.all.push((i, status));
-        }
-        Ok(index)
+        Ok((
+            Self {
+                a2l_warning,
+                impact: BTreeMap::new(),
+                rows: Rows::default(),
+                paths: BTreeMap::new(),
+                owners,
+                complete: false,
+                build_id,
+                monitor: artifact.monitor(),
+                scanned: 0,
+                streaming: false,
+            },
+            artifact,
+            names,
+        ))
     }
 
     pub fn validate(&self, s: &Selection) -> Result<ScalarFacts, String> {
@@ -223,6 +148,9 @@ impl Index {
             .is_some_and(|ecu| !self.owners.ecus.contains(ecu))
         {
             return Err("ECU and artifact mismatch".into());
+        }
+        if !self.complete {
+            return Err("Incomplete hierarchy · exact identity unverified".into());
         }
         let ids = self
             .paths
@@ -285,147 +213,331 @@ impl Page {
     }
 }
 
-pub(super) fn inspect(
-    project: Option<&LoadedProject>,
-    mut request: Request,
-    cache: Option<Arc<Index>>,
-    progress: &Progress,
-) -> Result<Page, String> {
-    let query = Query::new(&request.filter, &request.view.options)?;
-    let index = match cache {
-        Some(index) => index,
-        None => Arc::new(Index::build(
-            project.ok_or("Missing ELF snapshot")?,
-            &request.artifact,
-            progress,
-        )?),
-    };
-    if !index.monitor.check() {
-        return Err("ELF changed. Reload the project.".into());
+// Only the reusable presentation cache has a budget. A miss transparently
+// switches to a cursor over the project's immutable catalog. Ordinals in this
+// generation remain stable even for rows outside the retained page.
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+impl Row {
+    fn from_entry(
+        catalog: &super::Catalog<'_>,
+        entry: hierarchy::Entry,
+        parent: Option<usize>,
+    ) -> Self {
+        let selection = entry.key.and_then(|k| Selection::from_key(k, None));
+        let facts = match &selection {
+            None => Err("No bounded, exact UTF-8 selector".into()),
+            Some(s)
+                if entry.address.is_some()
+                    || (entry.depth == 0
+                        && !entry.expandable
+                        && catalog.variables(s.root.as_bytes()).nth(64).is_none()) =>
+            {
+                scalar_facts(catalog, s)
+            }
+            _ => Err("Unavailable location, ambiguous selector or layout limit".into()),
+        };
+        Self {
+            descriptive_ecu: None,
+            name: entry.path,
+            leaf: entry.leaf,
+            ty: entry.ty,
+            address: entry
+                .address
+                .map_or_else(String::new, |a| format!("0x{a:X}")),
+            selection,
+            facts,
+            parent,
+            depth: entry.depth,
+            expandable: entry.expandable,
+        }
     }
-    if request.view.ecu.is_none() && index.owners.ecus.len() == 1 {
-        request.view.ecu = index.owners.ecus.first().cloned()
-    }
-    let view = &request.view;
-    let tree = view.tree(&request.filter);
-    let filtered = !request.filter.is_empty() || view.only_favorites || view.access != Access::All;
-    let mut matched = vec![false; index.rows.len()];
-    let mut order = Vec::new();
-    let mut visible = vec![false; index.rows.len()];
-    let fields = |row: &Row| index.owners.fields(view.ecu.as_deref(), &row.name);
-    let hit = |row: &Row| {
-        let extra = fields(row);
+
+    fn hit(&self, id: usize, owners: &Owners, view: &View, query: &Query) -> Option<Hit> {
+        if self.descriptive_ecu.is_some() && self.descriptive_ecu != view.ecu
+            || view.only_favorites && !view.favorites.contains(&id)
+        {
+            return None;
+        }
+        let allowed = match view.access {
+            Access::All => true,
+            Access::Static => !self.address.is_empty(),
+            Access::Scalar => self.facts.is_ok(),
+            Access::Mutable => self.facts.as_ref().is_ok_and(|f| !f.read_only),
+        };
+        if !allowed {
+            return None;
+        }
+        let extra = owners.fields(view.ecu.as_deref(), &self.name);
         query.matches(&Fields {
-            path: &row.name,
-            leaf: &row.leaf,
-            ty: &row.ty,
-            address: &row.address,
+            path: &self.name,
+            leaf: &self.leaf,
+            ty: &self.ty,
+            address: &self.address,
             unit: &extra.unit,
             description: &extra.description,
             aliases: &extra.aliases,
         })
-    };
-    for (i, row) in index.rows.iter().enumerate() {
-        if progress.cancel.load(Ordering::Relaxed) {
-            return Err("Search cancelled".into());
+    }
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq)]
+struct Ranked {
+    rank: u32,
+    score: usize,
+    depth: usize,
+    name: String,
+    unit: Option<String>,
+    id: usize,
+    ancestors: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Window {
+    total: usize,
+    offset: usize,
+    ids: Vec<usize>,
+    stack: Vec<usize>,
+    last_parent: Option<usize>,
+    ranked: std::collections::BinaryHeap<Ranked>,
+    outline: BTreeSet<usize>,
+    retain: BTreeSet<usize>,
+    paths: BTreeSet<String>,
+}
+
+impl Window {
+    fn tree_row(&mut self, id: usize, reveal: Option<usize>) {
+        if self.total.is_multiple_of(PAGE_SIZE) && reveal.is_some_and(|id| !self.ids.contains(&id))
+        {
+            self.ids.clear();
+            self.paths.clear();
+            self.offset = self.total;
         }
-        if row.descriptive_ecu.is_some() && row.descriptive_ecu != view.ecu {
-            continue;
+        if self.total >= self.offset && self.ids.len() < PAGE_SIZE {
+            self.ids.push(id);
         }
-        if view.only_favorites && !view.favorites.contains(&i) {
-            continue;
+        self.total += 1;
+    }
+
+    fn visit(&mut self, id: usize, row: &Row, owners: &Owners, request: &Request, query: &Query) {
+        self.stack.truncate(row.depth);
+        let view = &request.view;
+        let filtered =
+            !request.filter.is_empty() || view.only_favorites || view.access != Access::All;
+        if let Some(hit) = row.hit(id, owners, view, query) {
+            if view.tree(&request.filter) {
+                // Preorder guarantees each ancestor precedes all its matches.
+                for i in 0..self.stack.len() {
+                    let parent = self.stack[i];
+                    if filtered && self.last_parent.is_none_or(|last| last < parent) {
+                        self.tree_row(parent, view.reveal);
+                        self.last_parent = Some(parent);
+                    }
+                    let collapsed = if filtered {
+                        view.collapsed.contains(&parent)
+                    } else {
+                        !view.expanded.contains(&parent)
+                    };
+                    if collapsed {
+                        self.stack.push(id);
+                        return;
+                    }
+                }
+                self.tree_row(id, view.reveal);
+                if self.ids.last() == Some(&id) {
+                    self.paths.insert(row.name.clone());
+                }
+                self.last_parent = Some(id);
+            } else {
+                let score = view.suggest.as_ref().map_or(0, |e| {
+                    e.score(row, owners.fields(view.ecu.as_deref(), &row.name))
+                });
+                self.total += 1;
+                self.ranked.push(Ranked {
+                    rank: hit.rank,
+                    score,
+                    depth: row.depth,
+                    name: row.name.clone(),
+                    unit: row.selection.as_ref().map(|s| s.unit.clone()),
+                    id,
+                    ancestors: self.stack.clone(),
+                });
+                if self.ranked.len() > self.offset.saturating_add(PAGE_SIZE) {
+                    self.ranked.pop();
+                }
+            }
         }
-        let access = match view.access {
-            Access::All => true,
-            Access::Static => !row.address.is_empty(),
-            Access::Scalar => row.facts.is_ok(),
-            Access::Mutable => row.facts.as_ref().is_ok_and(|f| !f.read_only),
-        };
-        if !access {
-            continue;
-        }
-        if let Some(h) = hit(row) {
-            matched[i] = true;
-            if tree || filtered {
-                visible[i] = true;
-                if filtered {
-                    for parent in index.ancestors(i) {
-                        visible[parent] = true
+        self.stack.push(id);
+    }
+
+    fn finish(&mut self, request: &Request) {
+        let filtered = !request.filter.is_empty()
+            || request.view.only_favorites
+            || request.view.access != Access::All;
+        for result in std::mem::take(&mut self.ranked)
+            .into_sorted_vec()
+            .into_iter()
+            .skip(self.offset)
+        {
+            self.ids.push(result.id);
+            self.paths.insert(result.name);
+            self.retain.extend(&result.ancestors);
+            if filtered {
+                for id in result.ancestors.into_iter().chain([result.id]) {
+                    self.outline.insert(id);
+                    if request.view.collapsed.contains(&id) {
+                        break;
                     }
                 }
             }
-            if !tree {
-                let score = view
-                    .suggest
-                    .as_ref()
-                    .map_or(0, |path| path.score(row, fields(row)));
-                order.push((i, h.rank, score));
-            }
         }
+        self.retain.extend(&self.ids);
+        self.retain.extend(&request.marked);
     }
-    let mut filtered_tree = Vec::new();
-    if tree || filtered {
-        for (i, row) in index.rows.iter().enumerate() {
-            if let Some(parent) = row.parent {
-                visible[i] &= visible[parent]
-                    && if filtered {
-                        !view.collapsed.contains(&parent)
-                    } else {
-                        view.expanded.contains(&parent)
-                    };
+}
+
+pub(super) fn inspect(
+    project: Option<&LoadedProject>,
+    request: Request,
+    cache: Option<Arc<Index>>,
+    progress: &Progress,
+) -> Result<Page, String> {
+    inspect_with_budget(project, request, cache, progress, CACHE_BYTES)
+}
+
+pub(super) fn inspect_with_budget(
+    project: Option<&LoadedProject>,
+    mut request: Request,
+    cache: Option<Arc<Index>>,
+    progress: &Progress,
+    budget: usize,
+) -> Result<Page, String> {
+    let query = Query::new(&request.filter, &request.view.options)?;
+    let mut window = Window {
+        offset: request.offset,
+        ..Default::default()
+    };
+    let index = if let Some(index) = cache {
+        if !index.monitor.check() {
+            return Err("ELF changed. Reload the project.".into());
+        }
+        select_ecu(&mut request, &index.owners);
+        for (&id, row) in &index.rows.0 {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return Err("Search cancelled".into());
             }
-            if visible[i] {
-                if tree {
-                    order.push((i, 0, 0));
+            window.visit(id, row, &index.owners, &request, &query);
+        }
+        window.finish(&request);
+        index
+    } else {
+        let (mut index, artifact, names) =
+            Index::build(project.ok_or("Missing ELF snapshot")?, &request.artifact)?;
+        select_ecu(&mut request, &index.owners);
+        let catalog = &super::Catalog::parse(artifact.bytes(), super::dwarf::Limits::default())
+            .map_err(|e| format!("DWARF catalog: {e:?}"))?;
+        if catalog.nodes().is_empty() {
+            return Err(
+                "No supported DWARF entries. Select a firmware ELF built with debug information."
+                    .into(),
+            );
+        }
+        let mut descriptions: BTreeSet<_> = names.iter().map(|(_, n)| n.as_str()).collect();
+        let mut bytes = 0usize;
+        index.complete = hierarchy::walk(catalog, |entry| {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let id = index.scanned;
+            index.scanned += 1;
+            descriptions.remove(entry.path.as_str());
+            let parent = entry.depth.checked_sub(1).map(|p| window.stack[p]);
+            let row = Row::from_entry(catalog, entry, parent);
+            window.visit(id, &row, &index.owners, &request, &query);
+            if !index.streaming {
+                bytes = bytes
+                    .saturating_add(768 + row.name.len() * 4 + row.leaf.len() + row.ty.len() * 2);
+                if bytes > budget {
+                    index.streaming = true;
+                    index.rows.0.clear();
                 } else {
-                    filtered_tree.push(i);
+                    index.rows.0.insert(id, row);
                 }
             }
-        }
-    }
-    if !tree {
-        order.sort_by_key(|&(i, rank, score)| {
-            let row = &index.rows[i];
-            (
-                rank,
-                score,
-                row.depth,
-                &row.name,
-                row.selection.as_ref().map(|s| &s.unit),
-                i,
-            )
+            progress.scanned.store(index.scanned, Ordering::Relaxed);
+            true
         });
-    }
-    if let Some(id) = view.reveal {
-        if let Some(pos) = order.iter().position(|&(i, _, _)| i == id) {
-            request.offset = pos / PAGE_SIZE * PAGE_SIZE;
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("Indexing cancelled".into());
         }
-    }
-    let total = order.len();
-    let candidates = order
+        for (ecu, name) in &names {
+            if !descriptions.contains(name.as_str()) {
+                continue;
+            }
+            let id = index.scanned;
+            index.scanned += 1;
+            let row = Row {
+                descriptive_ecu: Some(ecu.clone()),
+                name: name.clone(),
+                leaf: name.clone(),
+                ty: "A2L".into(),
+                address: String::new(),
+                selection: None,
+                facts: Err("Description only · no verified DWARF selector".into()),
+                parent: None,
+                depth: 0,
+                expandable: false,
+            };
+            window.visit(id, &row, &index.owners, &request, &query);
+            index.rows.0.insert(id, row);
+        }
+        window.finish(&request);
+        if index.streaming {
+            index.materialize(catalog, &window, &request, progress)?;
+        }
+        for (&id, row) in &index.rows.0 {
+            if row.descriptive_ecu.is_none() {
+                index.paths.entry(row.name.clone()).or_default().push(id);
+            }
+        }
+        for (i, binding) in index.owners.bindings.iter().enumerate() {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return Err("Indexing cancelled".into());
+            }
+            let status = binding.status(&index).err();
+            let impact = index.impact.entry(binding.ecu.clone()).or_default();
+            if status.is_some() {
+                impact.unresolved.push((i, status.clone()));
+            }
+            impact.all.push((i, status));
+        }
+        artifact
+            .verify_contents()
+            .map_err(|e| format!("ELF changed during inspection: {e:?}. Reload the project."))?;
+        Arc::new(index)
+    };
+    request.offset = window.offset;
+    let candidates = window
+        .ids
         .into_iter()
-        .skip(request.offset)
-        .take(PAGE_SIZE)
-        .map(|(id, _, _)| {
+        .map(|id| {
             let row = &index.rows[id];
             let mut selection = row.selection.clone();
             if let Some(s) = &mut selection {
-                s.ecu = view.ecu.clone()
+                s.ecu.clone_from(&request.view.ecu);
             }
             Candidate {
                 id,
                 name: row.name.clone(),
                 selection,
                 facts: row.facts.clone(),
-                hit: if matched[id] {
-                    hit(row).expect("deterministic query")
-                } else {
-                    Hit {
+                hit: row
+                    .hit(id, &index.owners, &request.view, &query)
+                    .unwrap_or_else(|| Hit {
                         rank: 0,
                         spans: vec![],
                         evidence: "Parent".into(),
-                    }
-                },
+                    }),
             }
         })
         .collect();
@@ -434,9 +546,65 @@ pub(super) fn inspect(
         request,
         build_id: index.build_id.clone(),
         index,
-        total,
+        total: window.total,
         candidates,
-        filtered_tree,
+        filtered_tree: window.outline.into_iter().collect(),
         checked,
     })
+}
+
+fn select_ecu(request: &mut Request, owners: &Owners) {
+    if request.view.ecu.is_none() && owners.ecus.len() == 1 {
+        request.view.ecu = owners.ecus.first().cloned();
+    }
+}
+
+impl Index {
+    // Replay the immutable traversal for the requested page, stored references
+    // and their ancestors. No row offset is persisted outside this generation.
+    fn materialize(
+        &mut self,
+        catalog: &super::Catalog<'_>,
+        window: &Window,
+        request: &Request,
+        progress: &Progress,
+    ) -> Result<(), String> {
+        let mut wanted: BTreeSet<String> = self
+            .owners
+            .bindings
+            .iter()
+            .map(|b| b.path.clone())
+            .collect();
+        wanted.extend(request.selected.iter().map(Selection::label));
+        // Include every same-path candidate, even duplicates outside this page
+        // or excluded by a field/access filter. A partial page cannot prove uniqueness.
+        wanted.extend(window.paths.iter().cloned());
+        let mut stack = Vec::<(usize, hierarchy::Entry)>::new();
+        let mut ordinal = 0;
+        self.complete &= hierarchy::walk(catalog, |entry| {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let id = ordinal;
+            ordinal += 1;
+            stack.truncate(entry.depth);
+            let keep = window.retain.contains(&id) || wanted.contains(&entry.path);
+            stack.push((id, entry));
+            if keep {
+                let mut parent = None;
+                for (i, item) in &stack {
+                    self.rows
+                        .0
+                        .entry(*i)
+                        .or_insert_with(|| Row::from_entry(catalog, item.clone(), parent));
+                    parent = Some(*i);
+                }
+            }
+            true
+        });
+        if progress.cancel.load(Ordering::Relaxed) {
+            return Err("Indexing cancelled".into());
+        }
+        Ok(())
+    }
 }

@@ -51,7 +51,7 @@ pub(super) struct Explorer {
     pub view: View,
     target: Option<Target>,
     preview: Option<usize>,
-    marked: BTreeSet<usize>,
+    pub(super) marked: BTreeSet<usize>,
     focus: Option<usize>,
     scroll_target: Option<usize>,
     notice: Option<String>,
@@ -557,7 +557,7 @@ impl XcpView {
             let index = &page.index;
             ui.small(format!(
                 "{} indexed · generation {} · build {}",
-                index.rows.len(),
+                index.scanned,
                 state.elf_generation,
                 page.build_id
                     .as_deref()
@@ -570,7 +570,7 @@ impl XcpView {
                 components::status(
                     ui,
                     StatusKind::Warning,
-                    "Incomplete catalog · traversal or layout limit. Some symbols are unavailable.",
+                    "Incomplete hierarchy · some layouts are unsupported. Identity and uniqueness are unverified.",
                 );
             }
             if applied && explorer.preview.is_some() {
@@ -732,7 +732,7 @@ impl Explorer {
             if side_tree {
                 pane(&mut columns[1], "Filtered tree", |ui| {
                     ui.small(format!(
-                        "{} nodes including parents",
+                        "{} nodes on this page including parents",
                         page.filtered_tree.len()
                     ));
                     ui.separator();

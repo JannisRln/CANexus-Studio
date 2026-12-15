@@ -717,6 +717,7 @@ impl XcpView {
             return;
         };
         let request = Request {
+            marked: state.explorer.marked.clone(),
             artifact,
             filter: state.search.clone(),
             view: state.explorer.view.clone(),
@@ -727,7 +728,8 @@ impl XcpView {
             .page
             .as_ref()
             .filter(|p| {
-                p.request.artifact == request.artifact
+                !p.index.streaming
+                    && p.request.artifact == request.artifact
                     && state.elf_generation == generation
                     && state.symbol_generation == generation_symbols
             })
@@ -1324,6 +1326,7 @@ mod tests {
         };
         wait(&mut ui);
         let request = Request {
+            marked: Default::default(),
             artifact: "motor.elf".into(),
             filter: "speed".into(),
             view: Default::default(),
@@ -1473,6 +1476,7 @@ mod tests {
             ..Default::default()
         };
         let request = Request {
+            marked: Default::default(),
             artifact: "firmware.elf".into(),
             filter: String::new(),
             view: Default::default(),
@@ -1498,7 +1502,29 @@ mod tests {
             filter: "speed".into(),
             ..request.clone()
         };
+        // Force the second pass with a cache smaller than one logical row.
+        let streamed = symbol_index::inspect_with_budget(
+            Some(&project),
+            search.clone(),
+            None,
+            &Default::default(),
+            0,
+        )
+        .unwrap();
+        assert!(streamed.index.streaming && streamed.index.complete);
         let page = inspect(&project, search).unwrap();
+        assert_eq!(streamed.filtered_tree, page.filtered_tree);
+        assert_eq!(streamed.total, page.total);
+        assert!(streamed
+            .candidates
+            .iter()
+            .zip(&page.candidates)
+            .all(|(a, b)| a.id == b.id && a.name == b.name && a.facts == b.facts));
+        assert_eq!(streamed.index.paths["speed"].len(), 1);
+        assert!(!streamed.index.paths.contains_key("duplicate"));
+        let cancelled = symbol_index::Progress::default();
+        cancelled.cancel.store(true, Ordering::Relaxed);
+        assert!(symbol_index::inspect(Some(&project), request.clone(), None, &cancelled).is_err());
         assert_eq!(page.total, 3);
         assert_eq!(page.filtered_tree.len(), 5);
         assert!(page.filtered_tree.windows(2).all(|ids| ids[0] < ids[1]));

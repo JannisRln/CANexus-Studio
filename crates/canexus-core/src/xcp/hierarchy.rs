@@ -4,12 +4,9 @@ use super::dwarf::{dimension_length, Catalog, DieId, Fact, Kind, Node};
 use super::metadata::{self, Step, SymbolKey};
 use std::fmt::Write;
 
-const MAX_ROWS: usize = 250_000;
-const MAX_PATH: usize = 4096;
 const MAX_STEPS: usize = 32;
-const MAX_CHILD_VISITS: usize = 2_000_000;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub key: Option<SymbolKey>,
     pub path: String,
@@ -48,8 +45,6 @@ fn root_key(catalog: &Catalog<'_>, root: &Node<'_>) -> Option<SymbolKey> {
 
 struct Walker<F> {
     visit: F,
-    rows: usize,
-    children: usize,
     complete: bool,
     ancestors: Vec<DieId>,
 }
@@ -89,15 +84,7 @@ fn bounded_layout<'a, 'b>(catalog: &'a Catalog<'b>, mut ty: Option<&'a Node<'b>>
 
 impl<F: FnMut(Entry) -> bool> Walker<F> {
     fn descend(&mut self, catalog: &Catalog<'_>, mut item: Path) -> bool {
-        if self.rows >= MAX_ROWS {
-            return false;
-        }
-        // Charge even unrepresentable paths, including very large array suffixes.
-        self.rows += 1;
         let depth = self.ancestors.len();
-        if item.path.len() > MAX_PATH || depth > MAX_STEPS {
-            return false;
-        }
         let ty = match item.reference {
             Fact::Value(id) => match catalog.underlying_type(id) {
                 Ok(ty) => Some(ty),
@@ -158,10 +145,6 @@ impl<F: FnMut(Entry) -> bool> Walker<F> {
         // repeated scans for unusually wide records during bulk discovery.
         let resolve_address = item.resolve_address && catalog.children(ty.id).nth(128).is_none();
         for member in catalog.children(ty.id) {
-            self.children += 1;
-            if self.children > MAX_CHILD_VISITS {
-                return false;
-            }
             if member.kind != Kind::Member {
                 continue;
             }
@@ -191,10 +174,6 @@ impl<F: FnMut(Entry) -> bool> Walker<F> {
         let mut lengths = Vec::new();
         let c = catalog.c_language(ty).unwrap_or(false);
         for dimension in catalog.children(ty.id) {
-            self.children += 1;
-            if self.children > MAX_CHILD_VISITS {
-                return false;
-            }
             if dimension.kind != Kind::Subrange {
                 continue;
             }
@@ -262,8 +241,6 @@ impl<F: FnMut(Entry) -> bool> Walker<F> {
 pub fn walk(catalog: &Catalog<'_>, visit: impl FnMut(Entry) -> bool) -> bool {
     let mut walker = Walker {
         visit,
-        rows: 0,
-        children: 0,
         complete: true,
         ancestors: Vec::new(),
     };
