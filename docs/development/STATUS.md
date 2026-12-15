@@ -3,6 +3,7 @@
 ## DEV-029 / DEV-025 — Missing resource and clean workspace regression (2026-12-15)
 
 - In Progress; owner/session: ChatGPT project-save regression; branch `fix/DEV-029-missing-resource-clean-workspace`; base `d17ee93742441d1f471894f4b22225c2ae4e7725`. Owned scope: Trace preference projection baseline in `project_pages.rs` (non-XCP hunks only), unified save regression tests in `workspace_save.rs`, the clean-root-conflict result arm and targeted tests in `project_ui.rs`, and corresponding DEV evidence. REQ-PROJ-007 (Proposed), REQ-GIT-014/015 (Accepted); no status promotion.
+- Candidate fixes: normalize Trace view before capturing projection baseline (preserve original portable payload); avoid recovery/dirty state on a clean stale-root conflict, retaining reload gate. Four new regression tests in core and desktop. [Scope and evidence](DEV-029-unified-project-save.md#missing-elf--externally-edited-project-regression-2026-12-15). Source inspection only; tests not executed locally. Root semantic merge, config/YAML monitoring, resource actions, full native/UNC and XCP gates remain open.
 - #374 and #456 integrated. #462 and #466 own overlapping XCP project UI and artifact lifecycle; #447 owns hardware mapping. Do not duplicate those changes. Reconcile shared files and require combined CI before integration. Actual user project TOML/YAML and native reproduction unavailable; local clone DNS failure and no Cargo. Exact-head Windows/Linux and native desktop checks required.
 
 ## DEV-025 — Semantic Trace Change column and highlighting (2026-12-15)
