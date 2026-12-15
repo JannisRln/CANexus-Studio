@@ -1565,15 +1565,7 @@ fn serve(
             Err(code) => (error_reply(request.id, code), Vec::new()),
         };
         let mut encoded = serde_json::to_vec(&reply)?;
-        let response_limit = if matches!(
-            request.method.as_str(),
-            "poll_can"
-            | "poll_signals"
-            | "wait_can"
-            | "wait_signals"
-            | "wait_can_buffer"
-            | "wait_can_any"
-        ) {
+        let response_limit = if is_data_method(&request.method) {
             request
                 .params
                 .get("max_bytes")
@@ -2203,6 +2195,195 @@ mod tests {
         assert_eq!(worker.join().unwrap(), Err("permission_denied"));
         let received = independent.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(received.batch.events()[0].value.data(), &[42]);
+        assert_eq!(independent.status().unwrap().overflow_events, 0);
+        binding.close();
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    #[test]
+    fn multi_channel_wait_preserves_rotation_byte_bounds_and_authorization() {
+        use crate::can::CanFrameFlags;
+        use crate::event::RawEventId;
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::session::{
+            provider::{CaptureProviders, ProviderId},
+            FlushClock, SessionConfig,
+        };
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+
+        let service = Arc::new(Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )));
+        let first = SourceId::new(1);
+        let second = SourceId::new(2);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[first, second]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(second, 4).unwrap(),
+            )
+        };
+        let binding = Binding::connect(
+            ScriptAccess {
+                service: Arc::clone(&service),
+                project,
+                session: Some(session),
+                expires_at: expiry,
+                project_info: false,
+                trace: false,
+                can_channels: vec![
+                    ScriptCanChannel {
+                        name: "first".into(),
+                        source: first,
+                        channel: ChannelId::new(1),
+                        dbc: None,
+                    },
+                    ScriptCanChannel {
+                        name: "second".into(),
+                        source: second,
+                        channel: ChannelId::new(2),
+                        dbc: None,
+                    },
+                ],
+            },
+            None,
+        )
+        .unwrap();
+        let submit = |source, channel, sequence| {
+            input
+                .submit(
+                    session.generation(),
+                    Observed {
+                        id: RawEventId { source, sequence },
+                        channel: ChannelId::new(channel),
+                        timestamp: EventTimestamp::new(
+                            sequence,
+                            ClockDomainId::new(source.get()),
+                            TimestampResolution::new(1, 1).unwrap(),
+                            TimestampOrigin::Synthetic,
+                            TimestampQuality::Uncorrelated,
+                        ),
+                        direction: EventDirection::Rx,
+                        value: CanFrame::new(
+                            CanId::standard(0x123).unwrap(),
+                            CanFrameFlags::CLASSIC,
+                            1,
+                            &[42],
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+        };
+        let request = |channels: Value, start_index, max_bytes, timeout_ms| {
+            let mut input = serde_json::to_vec(&json!({
+                "version": IPC_VERSION, "id": 1, "method": "wait_can_any",
+                "params": {"channels": channels, "start_index": start_index,
+                    "limit": 32, "max_bytes": max_bytes, "timeout_ms": timeout_ms}
+            }))
+            .unwrap();
+            input.push(b'\n');
+            let mut output = Vec::new();
+            serve(Cursor::new(input), &mut output, &binding, |request| {
+                binding.execute(request).map(WireReply::Json)
+            })
+            .unwrap();
+            let reply: Value = serde_json::from_slice(&output).unwrap();
+            (reply, output.len())
+        };
+        let channels = json!(["first", "second"]);
+        assert!(request(channels.clone(), 0, 2560, 1).0["result"].is_null());
+        submit(first, 1, 0);
+        submit(second, 2, 0);
+        // Only the second subscription overflows. The independent consumer
+        // still receives both original observations.
+        submit(second, 2, 1);
+        assert_eq!(
+            request(channels.clone(), 0, 2559, 1).0["error"]["code"],
+            "invalid_byte_budget"
+        );
+        assert_eq!(
+            request(json!(["first", "first"]), 0, 2560, 1).0["error"]["code"],
+            "invalid_params"
+        );
+        assert_eq!(
+            request(json!(["first", "unknown"]), 0, 2560, 1).0["error"]["code"],
+            "unknown_channel"
+        );
+        assert_eq!(
+            binding.subscription_stats(Some("first")).unwrap()["pending_events"],
+            1
+        );
+        let (a, size) = request(channels.clone(), 0, 2560, 1);
+        assert!(size <= 2560);
+        assert_eq!(a["result"]["logical_channel"], "first");
+        assert_eq!(a["result"]["frames"][0]["sequence"], 0);
+        assert_eq!(a["result"]["overflow_events"], 0);
+        assert_eq!(a["result"]["next_start_index"], 1);
+        submit(first, 1, 1);
+        let (b, size) = request(channels.clone(), 1, 2560, 1);
+        assert!(size <= 2560);
+        assert_eq!(b["result"]["logical_channel"], "second");
+        assert_eq!(b["result"]["overflow_events"], 1);
+        assert_eq!(b["result"]["frames"][0]["sequence"], 0);
+        assert_eq!(b["result"]["next_start_index"], 0);
+        assert_eq!(
+            binding.subscription_stats(Some("first")).unwrap()["pending_events"],
+            1
+        );
+        service.lock().unwrap().revoke(
+            binding.client,
+            Scope::Session(session),
+            Permission::ReceiveCapture(second),
+        );
+        assert_eq!(
+            request(channels, 0, 2560, 1).0["error"]["code"],
+            "permission_denied"
+        );
+        assert_eq!(
+            binding.subscription_stats(Some("first")).unwrap()["pending_events"],
+            1
+        );
+        for sequence in 0..2 {
+            let delivery = independent.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(delivery.batch.events()[0].id.sequence, sequence);
+        }
         assert_eq!(independent.status().unwrap().overflow_events, 0);
         binding.close();
         service.lock().unwrap().stop_capture(session).unwrap();
