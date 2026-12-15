@@ -149,7 +149,7 @@ Proposed reusable services / crates:
 - `canexus-xcp`: transport/session, XCP read/write, DAQ, address translation and ECU errors.
 - Dashboard UI uses typed symbol references and view models, never raw DWARF or addresses directly.
 
-External plugins consume versioned services, not unstable internal Rust types. ELF indexing, symbol searches and dashboard loading must not block recording or the GUI; use bounded, invalidatable caches outside checkout and lazy views.
+External plugins consume versioned services, not unstable internal Rust types. ELF indexing, symbol searches and dashboard loading must not block recording or the GUI; use project-scoped, invalidatable resident caches and lazy views. The owner-approved REQ-XCP-UX-019 removes fixed firmware/catalog size ceilings from the ordinary workflow; actual allocation failures and malformed structures remain errors, explicit caller budgets remain available, and rolling measurement limits are unchanged.
 
 ## Requirements (proposed detail)
 

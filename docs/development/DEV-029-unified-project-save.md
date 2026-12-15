@@ -170,3 +170,63 @@ existing `WorkspaceEdit::save_project` contract and native Craft host.
 ## CI repair checkpoint
 
 Exact head `72abcfe4` passed both project-state jobs and the script-engine workflow ([49029357926](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029357926)). Both workspace Rust jobs stopped at two formatting differences ([49029358600](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029358600)); fixed exactly in `353bd353`. Native desktop ([49029357867](https://github.com/JannisRln/CANexus-Studio/actions/runs/49029357867)) passed Linux; Windows was cancelled. No full Rust or native qualification claim. Main `377048b5` contains a disjoint DEV-025 documentation update; reconcile without overwriting it. Fresh exact-head checks remain required.
+
+## Missing ELF / externally edited project regression (2026-12-15)
+
+Scope: DEV-029/025, REQ-PROJ-007 (Proposed), REQ-GIT-003–007 (existing
+requirements), REQ-GIT-014/015 (Accepted), ADR-013/014. The existing
+`WorkspaceEdit` and `PageStore` remain authoritative. No new writer,
+resource search policy, hardware authorization, or persistence format.
+
+Static root-cause findings against main d17ee937:
+
+- A missing regular resource is an item-level error in `resolve_lists`.
+  It remains in the manifest and does not by itself reject an explicit
+  page save. Do not equate `is_clean_of_errors` with save eligibility.
+- Legacy Trace time-filter preferences are normalized by the renderer
+  after the original projection baseline is encoded. An unchanged page
+  can therefore acquire a false portable change. Normalize the projected
+  preferences using the same restore path before capturing the baseline;
+  retain the original WidgetInstance payload until an actual edit.
+- The GUI marked every outer save conflict as recovery-required, even
+  when the submission matched the retained baseline. Keep the reload gate
+  for stale disk bytes but do not manufacture a dirty draft. A real draft,
+  existing incomplete save or failed dirty-state comparison remains guarded.
+
+Regression tests added (not yet executed in this session):
+
+| Test | Contract |
+| --- | --- |
+| `missing_elf_is_not_a_dirty_draft_or_workspace_save_blocker` | Missing resource diagnostic, byte-identical no-op, page-only save, external root conflict preserves draft and bytes, explicit reload |
+| `elf_filesystem_changes_do_not_modify_the_portable_draft` | Existing metadata watcher observes create, replace, rename and delete; no project writes |
+| `legacy_trace_projection_with_missing_elf_is_clean_until_edited` | Actual Trace restore/capture round trip; preserve old widget payload; explicit edit saves only page |
+| `missing_elf_and_clean_root_conflict_do_not_prevent_reload_or_close` | Desktop ProjectUi worker, clean no-op, stale baseline separated from dirty state, reload and close |
+
+The synthetic ELF files in the watcher test are filesystem fixtures, not
+valid firmware or ECU authorization evidence. The reported user's exact
+TOML/YAML and native application state are unavailable; the two defects
+above are confirmed by source inspection, not a reproduction of that
+specific workspace. Root semantic merge remains conservatively refused.
+There is no automatic config-directory/YAML merge in this increment.
+The current XCP modular contract uses TOML; do not assume arbitrary YAML
+is a supported project object. #462 and #466 own overlapping symbol and
+artifact lifetime work. Retain their revision gates and reconcile the
+narrow ProjectUi/ProjectPages changes before integration.
+
+Verification: no local checkout (DNS failure), Rust toolchain, native
+GUI, UNC share or ECU fixture. Require locked exact-revision Windows/Linux
+workspace CI, native desktop and layout recovery where triggered, plus
+the remaining external edit, network and XCP authorization acceptance
+tests. No requirement or DEV status promoted.
+
+### Continuation: root manifest observation
+
+PR #469 initial head ddc3c9c8: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49575202955) passed both project-state jobs and failed both Rust jobs at Formatting (two differences in tests). Applied the exact rustfmt corrections in 73d7f3d8 and 7d27afd7. [Native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49575211740), [Windows recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49575203341), and [Script engine](https://github.com/JannisRln/CANexus-Studio/actions/runs/49575202916) passed that initial head only. Clippy, workspace build and Rust tests were not reached in the failed workspace jobs.
+
+`WorkspaceEdit::manifest_watch` snapshots the retained exact root bytes (bounded to 1 MiB by the existing reader). The existing single in-flight project-resource scan checks the manifest even for root-only projects, at its existing two-second cadence after completion. No extra thread per resource, no GUI-thread filesystem access, no implicit writes or dirty-state mutation. A missing, unreadable, linked or oversized manifest produces an error observation. A change produces a reload warning; local drafts and the save-time optimistic check remain authoritative. After an explicit successful save, reload or open, the baseline is replaced. Scan results are fenced both by the open-project generation and the exact baseline Arc identity; stale results from a prior save cannot replace a new root observation.
+
+Conservative safety: a known changed or unavailable root blocks new XCP artifact selection and revokes tracked snapshot monitors, including when the old ELF itself is unchanged. Byte changes include comments; this intentionally errs on the side of requiring reload. The existing per-resource monitor and TX/measurement gates remain in place. This is asynchronous detection, not instantaneous or atomic ECU fencing; existing host wakeup, complete in-flight request handling and #466/#462 integration still require qualification.
+
+Four additional tests (not yet run locally) cover exact root edits/deletion/reappearance and immutable baselines, root-only desktop scanning, old baseline scan result rejection after save, and tracked snapshot revocation after external ELF reference change. Existing previous-project scan fixture also covers stale manifest result rejection. No valid ELF or ECU traffic is used in the snapshot fixture.
+
+Remaining: automatic clean-object adoption, discovery and exact per-object modular TOML change observation, supported YAML resource semantics, independent root three-way merge, explicit conflict actions, interactive resource resolution, network interruption/UNC qualification. The existing scanner is serialized and bounded in bytes and worker count, not in OS I/O latency; an unavailable network share can delay completion. Do not claim real-time detection or a full native user-workflow pass from unit tests. No requirement or DEV status promoted.

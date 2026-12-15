@@ -28,9 +28,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_entries: 250_000,
-            max_name_bytes: 4096,
-            max_total_name_bytes: 32 * 1024 * 1024,
+            max_entries: usize::MAX,
+            max_name_bytes: usize::MAX,
+            max_total_name_bytes: usize::MAX,
         }
     }
 }

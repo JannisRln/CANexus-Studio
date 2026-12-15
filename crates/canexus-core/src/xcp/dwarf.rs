@@ -1,4 +1,4 @@
-//! Bounded DWARF DIE catalog, with target layout facts and explicit unknowns.
+//! DWARF DIE catalog, with target layout facts and explicit unknowns.
 //!
 //! The catalog never evaluates arbitrary location expressions or reads ECU
 //! memory. DIE identities are artifact-local, not persistent symbol keys.
@@ -15,7 +15,8 @@ type Slice<'a> = EndianSlice<'a, RunTimeEndian>;
 type Entry<'a, 'b, 'c> = gimli::DebuggingInformationEntry<'a, 'b, Slice<'c>>;
 type DebugSections<'a> = Vec<(&'a [u8], &'a [u8])>;
 
-/// Maximum parser work and retained index size, configurable by the caller.
+/// Optional caller-imposed work ceilings. The default admits complete local
+/// firmware artifacts without fixed size or symbol-count ceilings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub max_debug_bytes: usize,
@@ -29,12 +30,12 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_debug_bytes: 128 * 1024 * 1024,
-            max_units: 8192,
-            max_entries: 500_000,
-            max_depth: 128,
-            max_name_bytes: 4096,
-            max_total_name_bytes: 32 * 1024 * 1024,
+            max_debug_bytes: usize::MAX,
+            max_units: usize::MAX,
+            max_entries: usize::MAX,
+            max_depth: usize::MAX,
+            max_name_bytes: usize::MAX,
+            max_total_name_bytes: usize::MAX,
         }
     }
 }
@@ -219,6 +220,8 @@ pub struct ElementLayout {
 /// All parsed entries, including scopes and unresolved types, in DIE order.
 #[derive(Debug)]
 pub struct Catalog<'a> {
+    source: &'a [u8],
+    limits: Limits,
     nodes: Vec<Node<'a>>,
     variable_index: Vec<usize>,
     byte_order: ByteOrder,
@@ -326,10 +329,49 @@ fn debug_sections<'a>(elf: &ElfHeader<'a>, limits: Limits) -> Result<DebugSectio
     for index in 1..elf.sh_count {
         let header = elf.sh_offset + index * elf.sh_size;
         let name = section_name(names, elf.reader.u32(header)? as usize)?;
-        if name.starts_with(b".zdebug_") {
-            return Err(Error::CompressedDebugSection);
+        // Macro, frame and other unused debug sections do not contribute to
+        // symbol/type resolution or the caller's parsing budget.
+        let relevant = |name: &[u8]| {
+            matches!(
+                name,
+                b".debug_abbrev"
+                    | b".debug_addr"
+                    | b".debug_aranges"
+                    | b".debug_info"
+                    | b".debug_line"
+                    | b".debug_line_str"
+                    | b".debug_loc"
+                    | b".debug_loclists"
+                    | b".debug_ranges"
+                    | b".debug_rnglists"
+                    | b".debug_str"
+                    | b".debug_str_offsets"
+                    | b".debug_types"
+            )
+        };
+        if let Some(suffix) = name.strip_prefix(b".zdebug_") {
+            // GNU compressed names omit the leading dot of the section stem.
+            if matches!(
+                suffix,
+                b"abbrev"
+                    | b"addr"
+                    | b"aranges"
+                    | b"info"
+                    | b"line"
+                    | b"line_str"
+                    | b"loc"
+                    | b"loclists"
+                    | b"ranges"
+                    | b"rnglists"
+                    | b"str"
+                    | b"str_offsets"
+                    | b"types"
+            ) {
+                return Err(Error::CompressedDebugSection);
+            }
+            continue;
         }
-        if !name.starts_with(b".debug_") {
+        if !relevant(name) {
             continue;
         }
         let info = section(elf, index)?;
@@ -345,9 +387,6 @@ fn debug_sections<'a>(elf: &ElfHeader<'a>, limits: Limits) -> Result<DebugSectio
             .ok_or(Error::LimitExceeded)?;
         if matches!(name, b".debug_str" | b".debug_line_str") {
             validate_string_pool(data, limits.max_name_bytes)?;
-        }
-        if sections.len() >= 128 {
-            return Err(Error::LimitExceeded);
         }
         if sections.iter().any(|(previous, _)| *previous == name) {
             return Err(Error::DuplicateDebugSection);
@@ -381,6 +420,8 @@ impl<'a> Catalog<'a> {
             Ok::<_, Error>(EndianSlice::new(data, endian))
         })?;
         let mut catalog = Self {
+            source: bytes,
+            limits,
             nodes: Vec::new(),
             variable_index: Vec::new(),
             byte_order: elf.reader.order,
@@ -532,6 +573,17 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
 
+    /// A prepared catalog may only be reused with its exact immutable input
+    /// and the same caller policy. Equal build IDs alone are not sufficient.
+    pub(crate) fn matches_source(&self, bytes: &[u8], limits: Limits) -> bool {
+        std::ptr::eq(self.source, bytes) && self.limits == limits
+    }
+
+    /// Named variables in deterministic name/DIE order, without scanning types.
+    pub fn named_variables(&self) -> impl Iterator<Item = &Node<'a>> {
+        self.variable_index.iter().map(|&index| &self.nodes[index])
+    }
+
     /// Target byte order, not the host byte order.
     #[must_use]
     pub const fn byte_order(&self) -> ByteOrder {
@@ -650,6 +702,29 @@ impl<'a> Catalog<'a> {
         Ok(total)
     }
 
+    /// Returns packed dimensions in selector order, including all subranges of
+    /// this array DIE. A nested array type has its own separate selector step.
+    /// This preserves shape changes even if the total size stays unchanged.
+    pub fn array_extents(&self, id: DieId) -> Result<Vec<u64>, ResolveError> {
+        let array = self.underlying_type(id)?;
+        if array.kind != Kind::Array {
+            return Err(ResolveError::Unsupported);
+        }
+        let c_language = self.c_language(array)?;
+        let mut lengths = Vec::new();
+        const MAX_RANK: usize = 32;
+        for dimension in self.children(array.id).filter(|n| n.kind == Kind::Subrange) {
+            if lengths.len() == MAX_RANK {
+                return Err(ResolveError::ReferenceCycleOrLimit);
+            }
+            lengths.push(dimension_length(dimension, c_language)?);
+        }
+        // Validate strides, ordering, nonzero bounds and checked size with the
+        // exact resolver used for the binding itself. No elements are expanded.
+        self.array_element_layout(array.id, &[0; MAX_RANK][..lengths.len()])?;
+        Ok(lengths)
+    }
+
     /// Resolves a packed fixed-size array element by zero-based ordinals.
     ///
     /// The caller supplies one ordinal per DWARF subrange, not a language-level
@@ -731,7 +806,7 @@ impl<'a> Catalog<'a> {
         })
     }
 
-    fn c_language(&self, node: &Node<'a>) -> Result<bool, ResolveError> {
+    pub(super) fn c_language(&self, node: &Node<'a>) -> Result<bool, ResolveError> {
         let mut node = node;
         for _ in 0..=128 {
             if let Fact::Value(language) = node.language {
@@ -836,7 +911,7 @@ fn size(node: &Node<'_>) -> Result<u64, ResolveError> {
     }
 }
 
-fn dimension_length(node: &Node<'_>, c_language: bool) -> Result<u64, ResolveError> {
+pub(super) fn dimension_length(node: &Node<'_>, c_language: bool) -> Result<u64, ResolveError> {
     let count = match node.count {
         Fact::Value(value) => Some(value.nonnegative().ok_or(ResolveError::InvalidBounds)?),
         Fact::Missing => None,
