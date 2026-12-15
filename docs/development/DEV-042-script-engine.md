@@ -346,7 +346,13 @@ starts a worker, subscribes, activates a measurement or performs I/O.
   signals before the frame callback. The same observation dictionary is
   shared with matching handlers; handlers should treat it as read-only.
   Handler exceptions propagate; cooperative stop is checked between
-  handlers. Register before entering the loop, not from a handler.
+  handlers. Registered handlers and their stop/loss/omission callbacks must
+  execute synchronously. Coroutine, async-generator and generator functions
+  (including callable objects) are rejected before dispatch; wrappers returning
+  deferred execution fail explicitly rather than silently discarding work.
+  Native coroutine objects are closed before raising. Ordinary Python async
+  programming outside registered callbacks and the legacy API are unchanged.
+  Register before entering the loop, not from a handler.
 - Timers/timeout periods are integer milliseconds, 10..3600000. Timers use
   worker monotonic time, coalesce missed periods and do not provide hard
   real-time or replay-clock timing. Multiple periods use the existing loop
@@ -373,3 +379,8 @@ IPC, GUI, performance and real hardware qualification remain separate.
 Native ID filters, actual bus-state/error-frame events, multi-channel event
 dispatch, native timeout/trigger scheduling and replay time remain follow-up.
 No tests, Rust formatting, Clippy or CI passes are claimed until observed.
+
+Review follow-up (#448, comment 7723105133): add deterministic registration and
+runtime rejection tests for deferred handlers, callable objects, partials,
+hidden coroutine returns and registered-loop auxiliary callbacks. Exact-head
+CI and combined integration with #443 still required.
