@@ -468,16 +468,16 @@ def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
     selected = _channel_set(channels)
     if on_frame is None and on_batch is None:
         raise ValueError("at least one frame or batch callback is required")
-    if any(fn is not None and not callable(fn)
-           for fn in (on_frame, on_batch, on_loss, stop)):
-        raise TypeError("callbacks must be callable")
+    for function in (on_frame, on_batch, on_loss, stop):
+        if function is not None:
+            _EventRegistry._validate_handler(function)
     if type(batch_size) is not int or not 1 <= batch_size <= 32:
         raise ValueError("invalid batch_size")
     _byte_budget(max_bytes, False)
     _wait_timeout(stop_check_ms)
     start_index = 0
     overflow = dict.fromkeys(selected, 0)
-    while stop is None or not stop():
+    while stop is None or not _EventRegistry._invoke(stop):
         try:
             page = wait_can_any(
                 selected, batch_size, start_index=start_index,
@@ -489,7 +489,7 @@ def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
                 raise
             time.sleep(stop_check_ms / 1000)
             continue
-        if stop is not None and stop():
+        if stop is not None and _EventRegistry._invoke(stop):
             return
         if page is None:
             continue
@@ -499,16 +499,16 @@ def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
         if total != overflow[channel]:
             overflow[channel] = total
             if on_loss is not None:
-                on_loss(channel, total)
-        if stop is not None and stop():
+                _EventRegistry._invoke(on_loss, channel, total)
+        if stop is not None and _EventRegistry._invoke(stop):
             return
         if on_batch is not None:
-            on_batch(page)
+            _EventRegistry._invoke(on_batch, page)
         if on_frame is not None:
             for frame in page["frames"]:
-                if stop is not None and stop():
+                if stop is not None and _EventRegistry._invoke(stop):
                     return
-                on_frame(frame)
+                _EventRegistry._invoke(on_frame, frame)
 
 
 def signal_key(can_id, name, *, extended=False):
