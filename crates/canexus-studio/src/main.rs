@@ -469,10 +469,16 @@ impl Trace {
                     delta_ns: stat.delta_ns,
                     // A whole-history query keeps no previous frame.
                     previous: None,
+                    gap_since_previous: false,
                 })
                 .collect());
         }
         let mut rows = project_rows(snapshot.rows.iter(), self.mode);
+        if self.mode == TraceMode::Fixed {
+            // Unavailable history between two occurrences breaks the
+            // comparison continuity of their row (REQ-TRACE-069).
+            trace_projection::fence_gaps(&mut rows, &snapshot.gaps[index.min(1)]);
+        }
         if self.mode == TraceMode::Chronological
             && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
         {
@@ -485,7 +491,7 @@ impl Trace {
         let filters = controls.parse_filters_with(ctx.dbc)?;
         rows.retain(|row| filters.matches(row, ctx));
         if self.changed_only() {
-            rows.retain(|row| trace_change::compare(ctx.dbc, row.previous, row.event).is_changed());
+            rows.retain(|row| trace_change::row_change(ctx.dbc, row).is_changed());
         }
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
@@ -3137,7 +3143,7 @@ impl Panels<'_> {
                             view.newest
                                 .and_then(|newest| newest.age_ns(&event.timestamp))
                                 .is_some_and(|age| age <= u64::from(seconds) * 1_000_000_000)
-                                && trace_change::compare(dbc, row.previous, event).is_changed()
+                                && trace_change::row_change(dbc, row).is_changed()
                         });
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
                         if recent_change {
@@ -3469,7 +3475,7 @@ fn column_tooltip(column: Column) -> &'static str {
             "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
         }
         Column::Change => {
-            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
+            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
         }
         Column::Reference => {
             "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
@@ -3540,7 +3546,7 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
                 |ns| trace_format::format_seconds(i128::from(ns), 3),
             ),
         Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
-        Column::Change => trace_change::compare(view.dbc, row.previous, event).text(),
+        Column::Change => trace_change::row_change(view.dbc, row).text(),
         Column::Reference => reference_cell(view, event),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
@@ -9713,6 +9719,7 @@ mod tests {
                     cycle_ticks: None,
                     delta_ns: None,
                     previous: None,
+                    gap_since_previous: false,
                 },
                 Column::Channel,
                 &ViewContext::default(),
