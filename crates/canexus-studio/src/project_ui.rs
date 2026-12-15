@@ -1059,9 +1059,15 @@ impl ProjectUi {
                 self.workspace_edit = Some(editor);
                 message
             }
-            Some((editor, _, Err(error))) => {
+            Some((editor, submitted, Err(error))) => {
                 if matches!(&error, WorkspaceSaveError::Conflict) {
-                    self.save_recovery_required = true;
+                    // A stale disk baseline is not itself an unsaved edit.
+                    // Keep the reload gate, but only require draft recovery
+                    // when the rejected submission actually contains changes
+                    // (or a previous incomplete save already needs recovery).
+                    self.save_recovery_required |= editor
+                        .dirty_state(&submitted)
+                        .map_or(true, |dirty| dirty.is_dirty());
                     self.save_reload_required = true;
                 }
                 self.save_status = StatusKind::Error;
@@ -2934,6 +2940,65 @@ mod tests {
         }
         assert!(ui.workspace_message().unwrap().contains("changed on disk"));
         assert_eq!(fs::read_to_string(&file).unwrap(), semantic);
+    }
+
+    #[test]
+    fn missing_elf_and_clean_root_conflict_do_not_prevent_reload_or_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("canexus.toml");
+        let manifest = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['build/firmware.elf']\n";
+        fs::write(&file, manifest).unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        let mut signals = SignalWorkspace::new();
+        open(&mut ui, &mut signals, &file);
+        assert!(!ui.configuration_dirty());
+        assert!(ui.save_unavailable().is_none());
+
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.workspace_busy() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ui.workspace_message(), Some("Project unchanged"));
+        assert!(!ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), manifest);
+
+        let corrected = manifest.replace("build/firmware.elf", "build/new.elf");
+        fs::write(&file, &corrected).unwrap();
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.workspace_busy() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.workspace_message().unwrap().contains("changed on disk"));
+        assert!(ui.save_unavailable().is_some());
+        assert!(!ui.configuration_dirty());
+        assert!(!ui.save_recovery_required());
+
+        ui.request_reload();
+        assert!(ui.is_loading());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() || signals.is_loading() {
+            if let Some(dbcs) = ui.poll() {
+                signals.apply_project_dbcs(dbcs);
+            }
+            signals.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!ui.configuration_dirty());
+        assert!(ui.save_unavailable().is_none());
+        assert!(ui.open_project().unwrap().resources.iter().any(|resource| {
+            resource.kind == ResourceKind::Elf && resource.expression == "build/new.elf"
+        }));
+        ui.request_close();
+        ui.poll();
+        assert!(ui.open_project().is_none());
+        assert_eq!(fs::read_to_string(&file).unwrap(), corrected);
     }
 
     #[test]
