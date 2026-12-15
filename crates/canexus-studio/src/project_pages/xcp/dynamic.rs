@@ -369,8 +369,10 @@ mod tests {
             exclusive_confirmed: false,
             allocation_confirmed: false,
         };
+        let artifact = ElfArtifact::load(&project, 0, MAX_ELF_BYTES).unwrap();
         let mut key = Key {
             generation: 1,
+            revision: artifact.revision(),
             artifact: "firmware.elf".into(),
             route,
             selected: vec![Selection {
@@ -396,5 +398,14 @@ mod tests {
         assert!(key.prepare(&project).is_err());
         key.route.identity = Expected::new(128, &[0]);
         assert!(key.prepare(&project).unwrap_err().contains("build changed"));
+        // A new project revision must not reuse a selection key from the old build.
+        let mut bytes = crate::xcp_fixture::identified_fixture(0x2000);
+        bytes.push(0);
+        std::fs::write(dir.path().join("firmware.elf"), bytes).unwrap();
+        let reloaded = canexus_project::load(&manifest).unwrap();
+        assert!(key
+            .prepare(&reloaded)
+            .unwrap_err()
+            .contains("revision changed"));
     }
 }
