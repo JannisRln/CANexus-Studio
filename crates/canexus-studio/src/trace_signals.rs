@@ -214,6 +214,53 @@ pub(crate) fn decode_frame(
     }
 }
 
+/// Lower-priority interpretations of `event` (REQ-DBC-007): every other
+/// enabled DBC whose scope covers the channel and that defines the
+/// identifier, in priority order. The default interpretation of
+/// [`decode_frame`] is excluded. Decodes only when called, so a view can
+/// keep it behind an explicit disclosure.
+pub(crate) fn alternative_frames(
+    slots: &[DbcSlot],
+    event: &Observed<CanFrame>,
+    limit: usize,
+) -> Vec<FrameSignals> {
+    let id = event.value.id();
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.enabled && slot.scope.applies_to(event.channel))
+        .filter_map(|(index, slot)| slot.entry.message(id).map(|found| (index, slot, found)))
+        .skip(1)
+        .map(|(index, slot, found)| {
+            let (entries, truncated, frame_error) = decode_message(&found.message, event, limit);
+            FrameSignals::Matched {
+                message: found.message.name.clone(),
+                origin: format!(
+                    "{} (slot {}, {})",
+                    slot.entry.label,
+                    index + 1,
+                    slot.scope.label()
+                ),
+                entries,
+                truncated,
+                frame_error,
+            }
+        })
+        .collect()
+}
+
+/// Number of enabled lower-priority interpretations, without decoding.
+pub(crate) fn alternative_count(slots: &[DbcSlot], event: &Observed<CanFrame>) -> usize {
+    let id = event.value.id();
+    slots
+        .iter()
+        .filter(|slot| {
+            slot.enabled && slot.scope.applies_to(event.channel) && slot.entry.message(id).is_some()
+        })
+        .count()
+        .saturating_sub(1)
+}
+
 /// Number of child lines to reserve for an expanded frame before it was
 /// decoded: its message's signal count, one line without a DBC match.
 pub(crate) fn estimated_child_lines(slots: &[DbcSlot], channel: ChannelId, id: CanId) -> usize {
@@ -839,8 +886,54 @@ pub(crate) fn inspector_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, s
             if truncated > 0 {
                 ui.label(format!("+{truncated} more signals not shown"));
             }
+            alternatives_section(ui, event, slots);
         }
     }
+}
+
+/// Collapsed list of the lower-priority interpretations; decoding happens
+/// only while it is open. Read only: the default interpretation stays the
+/// one used by the Trace, filters and the decoder.
+fn alternatives_section(ui: &mut egui::Ui, event: &Observed<CanFrame>, slots: &[DbcSlot]) {
+    let count = alternative_count(slots, event);
+    if count == 0 {
+        return;
+    }
+    canexus_studio::design_system::components::tree_branch(
+        ui,
+        "inspector-dbc-alternatives",
+        &format!("Alternative interpretations ({count})"),
+        |ui| {
+            ui.label("Lower-priority enabled DBCs that also define this identifier; not used by default.");
+            for alternative in alternative_frames(slots, event, MAX_INSPECTOR_SIGNALS) {
+                let FrameSignals::Matched {
+                    message,
+                    origin,
+                    entries,
+                    truncated,
+                    frame_error,
+                } = alternative
+                else {
+                    continue;
+                };
+                ui.separator();
+                ui.strong(format!("{message} · {origin}"));
+                if let Some(error) = frame_error {
+                    ui.label(format!("Cannot decode: {error}"));
+                    continue;
+                }
+                if entries.is_empty() {
+                    ui.label("No active signals");
+                }
+                for entry in &entries {
+                    ui.monospace(entry.line());
+                }
+                if truncated > 0 {
+                    ui.label(format!("+{truncated} more signals not shown"));
+                }
+            }
+        },
+    );
 }
 
 #[cfg(test)]
