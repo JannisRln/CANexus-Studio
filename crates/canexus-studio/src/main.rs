@@ -2792,6 +2792,22 @@ impl Panels<'_> {
                                         })
                                         .response
                                         .on_hover_text("Signals of this message in the collapsed Selected summary");
+                                        ui.menu_button("Filter by signal value", |ui| {
+                                            for signal in &signals {
+                                                let text = trace_profile::signal_filter_text(dbc, event, signal);
+                                                let label = text.clone().unwrap_or_else(|| format!("{signal} (unavailable)"));
+                                                if ui
+                                                    .add_enabled(text.is_some(), egui::Button::new(label))
+                                                    .on_hover_text("Show only frames with this decoded value (view filter)")
+                                                    .clicked()
+                                                {
+                                                    if let Some(text) = text {
+                                                        trace.controls.get_mut(mode).signal = text;
+                                                    }
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
                                     }
                                 }
                                 // Pin one signal of this message as its own Fixed row.

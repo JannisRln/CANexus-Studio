@@ -317,6 +317,31 @@ fn chosen_summary(slots: &[DbcSlot], event: &Observed<CanFrame>, choice: &Summar
         .join(", ")
 }
 
+/// Signal-filter text selecting frames whose `signal` equals its decoded
+/// value in `event` (REQ-TRACE-063 "Filter by Signal"); `None` when the
+/// signal is unavailable or the text would exceed the filter limit. Uses
+/// the physical value, so the default interpretation and the usual
+/// equality tolerance of the view's signal filter apply.
+pub(crate) fn signal_filter_text(
+    slots: &[DbcSlot],
+    event: &Observed<CanFrame>,
+    signal: &str,
+) -> Option<String> {
+    let FrameSignals::Matched {
+        message, entries, ..
+    } = decode_frame(slots, event, usize::MAX)
+    else {
+        return None;
+    };
+    let value = entries
+        .into_iter()
+        .find(|entry| entry.name == signal)?
+        .outcome
+        .ok()?;
+    let text = format!("{message}.{signal} = {}", value.physical);
+    (text.chars().count() <= crate::trace_signal_filter::SIGNAL_FILTER_MAX).then_some(text)
+}
+
 pub(crate) fn interpretation(
     slots: &[DbcSlot],
     event: &Observed<CanFrame>,
@@ -941,5 +966,21 @@ mod tests {
         invalid.signals.clear();
         let kept = sanitize_choices(vec![invalid, choices[0].clone(), choices[0].clone()]);
         assert_eq!(kept, choices);
+    }
+
+    #[test]
+    fn filter_by_signal_uses_the_decoded_physical_value_and_resolves() {
+        let slots = slots();
+        let engine = frame(256, &[200, 0, 3, 1, 0, 0, 0, 0], CanFrameFlags::CLASSIC);
+        let text = signal_filter_text(&slots, &engine, "Speed").unwrap();
+        assert_eq!(text, "Engine.Speed = 100");
+        let filter = crate::trace_signal_filter::parse(&text, &slots)
+            .unwrap()
+            .unwrap();
+        assert!(filter.matches(&slots, &engine));
+        let slower = frame(256, &[100, 0, 3, 1, 0, 0, 0, 0], CanFrameFlags::CLASSIC);
+        assert!(!filter.matches(&slots, &slower));
+        assert_eq!(signal_filter_text(&slots, &engine, "Torque"), None);
+        assert_eq!(signal_filter_text(&[], &engine, "Speed"), None);
     }
 }
