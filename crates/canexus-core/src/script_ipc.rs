@@ -2367,15 +2367,33 @@ mod tests {
             binding.subscription_stats(Some("first")).unwrap()["pending_events"],
             1
         );
-        service.lock().unwrap().revoke(
-            binding.client,
-            Scope::Session(session),
-            Permission::ReceiveCapture(second),
-        );
-        assert_eq!(
-            request(channels, 0, 2560, 1).0["error"]["code"],
-            "permission_denied"
-        );
+        let (remaining, _) = request(channels.clone(), 0, 2560, 1);
+        assert_eq!(remaining["result"]["frames"][0]["sequence"], 1);
+
+        // A selected grant can disappear while the common condition wait is
+        // sleeping. Wake it with a different channel; no data may escape.
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                binding.receive_any_can(&WaitAnyParams {
+                    channels: vec!["first".into(), "second".into()],
+                    start_index: 0,
+                    limit: 1,
+                    timeout_ms: 1000,
+                    max_bytes: Some(2560),
+                })
+            });
+            started_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(30));
+            service.lock().unwrap().revoke(
+                binding.client,
+                Scope::Session(session),
+                Permission::ReceiveCapture(second),
+            );
+            submit(first, 1, 2);
+            assert_eq!(waiter.join().unwrap(), Err("permission_denied"));
+        });
         assert_eq!(
             binding.subscription_stats(Some("first")).unwrap()["pending_events"],
             1
