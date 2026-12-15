@@ -4265,6 +4265,24 @@ mod tests {
         assert!(!monitor.is_current());
         assert!(!ui.elf_snapshot_current(0));
         assert!(!ui.configuration_dirty());
+
+        // A rebuild observed while the root is stale must not implicitly
+        // adopt a revision for an ELF that the manifest no longer names.
+        let baseline = ui.open_project().unwrap().resources[0].revision;
+        fs::write(dir.path().join("firmware.elf"), b"new firmware bytes").unwrap();
+        ui.next_scan = Instant::now();
+        ui.poll_resource_scan(Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.scan_job.is_some() {
+            ui.poll_resource_scan(Instant::now());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.manifest_stale());
+        assert!(ui.changes.contains_key(&(ResourceKind::Elf, 0)));
+        assert_eq!(ui.open_project().unwrap().resources[0].revision, baseline);
+        assert!(ui.elf_revision(0).is_none());
+        assert!(!ui.configuration_dirty());
     }
 
     #[test]

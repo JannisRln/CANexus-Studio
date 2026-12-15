@@ -660,8 +660,9 @@ impl XcpView {
                 if same_firmware {
                     state.message = None;
                 } else {
-                    state.message =
-                        Some("ELF selection or resource changed. Waiting for current firmware.".into());
+                    state.message = Some(
+                        "ELF selection or resource changed. Waiting for current firmware.".into(),
+                    );
                 }
             }
             state.elf_revision = None;
@@ -858,8 +859,7 @@ impl XcpView {
             components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
         }
 
-        if current
-            && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
+        if current && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
         {
             self.start(state, project, ui.ctx(), 0);
         }
