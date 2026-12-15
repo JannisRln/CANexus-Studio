@@ -55,6 +55,7 @@ mod trace_export;
 mod trace_filter_groups;
 mod trace_filter_ui;
 mod trace_format;
+mod trace_profile;
 mod trace_projection;
 mod trace_query;
 mod trace_query_view;
@@ -184,6 +185,34 @@ fn visible_columns(
             Some((column, *label, columns.width(column)))
         })
         .collect()
+}
+
+/// Columns drawn by a view: the profile's fixed set, or the view's own
+/// layout for the Classic profile. Widths always come from the layout.
+fn profile_columns(
+    profile: trace_profile::TraceProfile,
+    mode: TraceMode,
+    columns: &workspace_layout::TraceColumns,
+) -> Vec<(Column, &'static str, f32)> {
+    let Some(fixed) = profile.columns(mode) else {
+        return visible_columns(mode, columns);
+    };
+    fixed
+        .iter()
+        .map(|&column| (column, column_label(column), columns.width(column)))
+        .collect()
+}
+
+/// Header label of `column`.
+fn column_label(column: Column) -> &'static str {
+    if column == Column::Interpretation {
+        return "Interpretation";
+    }
+    COLUMNS
+        .iter()
+        .chain(OPTIONAL_COLUMNS.iter())
+        .find(|(candidate, _, _)| *candidate == column)
+        .map_or("", |(_, label, _)| *label)
 }
 
 struct Trace {
@@ -1345,6 +1374,49 @@ impl Panels<'_> {
         });
     }
 
+    /// Profile and summary selectors of one view (REQ-TRACE-061/063): kept
+    /// apart from the mode buttons; neither touches capture or other views.
+    fn profile_controls(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel) {
+        let prefix = if *panel == Panel::ComparisonTrace {
+            "Comparison "
+        } else {
+            ""
+        };
+        let display = &mut trace.controls.display;
+        let profile = egui::ComboBox::from_id_salt((*panel, "trace-profile"))
+            .selected_text(display.profile.label())
+            .show_ui(ui, |ui| {
+                for option in trace_profile::TraceProfile::ALL {
+                    ui.selectable_value(&mut display.profile, option, option.label())
+                        .on_hover_text(option.description());
+                }
+            })
+            .response;
+        profile
+            .accessible_name(format!("{prefix}Trace profile"))
+            .on_hover_text(format!(
+                "Profile: {}. {}",
+                display.profile.label(),
+                display.profile.description()
+            ));
+        if display.profile == trace_profile::TraceProfile::Semantic {
+            let summary = egui::ComboBox::from_id_salt((*panel, "trace-summary"))
+                .selected_text(format!("Summary: {}", display.summary.label()))
+                .show_ui(ui, |ui| {
+                    for option in trace_profile::SummaryPolicy::ALL {
+                        ui.selectable_value(&mut display.summary, option, option.label());
+                    }
+                })
+                .response;
+            summary
+                .accessible_name(format!("{prefix}Signal summary"))
+                .on_hover_text(
+                    "Signal values in collapsed rows: None, Selected (first two) or All \
+                     (at most eight). Expand a row for every signal.",
+                );
+        }
+    }
+
     /// Only interactive controls belong to this wrapping row. Live counters
     /// and worker messages must never move a button under the pointer.
     fn trace_toolbar(
@@ -1367,6 +1439,7 @@ impl Panels<'_> {
                 chronological.accessible_name("Comparison Chronological");
                 fixed.accessible_name("Comparison Fixed");
             }
+            Self::profile_controls(ui, trace, panel);
             let jump = toolbar_icon(
                 ui,
                 ToolbarIcon::Live,
@@ -1939,7 +2012,8 @@ impl Panels<'_> {
             ui.horizontal(|ui| {
                 // Aligns the headers with the disclosure cell of each row.
                 ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
-                let mut header_columns = visible_columns(mode, &trace.columns);
+                let profile = trace.controls.display.profile;
+                let mut header_columns = profile_columns(profile, mode, &trace.columns);
                 stretch_last_column(&mut header_columns, viewport);
                 for (column, label, width) in header_columns {
                     let filter_label = label;
@@ -1975,18 +2049,27 @@ impl Panels<'_> {
                         header.scroll_to_me(Some(egui::Align::Center));
                     }
                     paint_trace_header(ui, &header, background, sorted, descending, active_filter);
-                    header.clone().on_hover_text(format!(
-                        "{}Click to sort; right-click or Shift+F10 to filter",
-                        column_tooltip(column)
-                    ));
-                    if header.clicked() {
+                    header.clone().on_hover_text(if column.sortable() {
+                        format!(
+                            "{}Click to sort; right-click or Shift+F10 to filter",
+                            column_tooltip(column)
+                        )
+                    } else {
+                        column_tooltip(column).to_owned()
+                    });
+                    if header.clicked() && column.sortable() {
                         trace.set_sort(column);
                     }
-                    header.dnd_set_drag_payload(TraceColumnDrag {
-                        panel: *panel,
-                        column,
-                    });
-                    if header.dragged() {
+                    // Only a Classic layout can be rearranged; the other
+                    // profiles keep their fixed column order.
+                    let reorderable = profile == trace_profile::TraceProfile::Classic;
+                    if reorderable {
+                        header.dnd_set_drag_payload(TraceColumnDrag {
+                            panel: *panel,
+                            column,
+                        });
+                    }
+                    if reorderable && header.dragged() {
                         if let Some(pointer_pos) = ui.ctx().pointer_interact_pos() {
                             // Keep the old drag ghost in a tooltip layer that
                             // does not compete with the header's click target.
@@ -2067,7 +2150,7 @@ impl Panels<'_> {
                             });
                     }
                     if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
-                        if source.panel == *panel {
+                        if reorderable && source.panel == *panel {
                             trace.columns.move_column(source.column, column);
                         }
                     }
@@ -2086,6 +2169,8 @@ impl Panels<'_> {
                 },
                 base: trace.controls.display.base,
                 previous: None,
+                profile: trace.controls.display.profile,
+                summary: trace.controls.display.summary,
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -2095,7 +2180,8 @@ impl Panels<'_> {
                 }
             };
             trace.tools.selection.sync_mode(mode);
-            let mut row_columns = visible_columns(mode, &trace.columns);
+            let mut row_columns =
+                profile_columns(trace.controls.display.profile, mode, &trace.columns);
             stretch_last_column(&mut row_columns, viewport);
             let search_scroll = trace.tools.frame(
                 ui,
@@ -2317,7 +2403,10 @@ impl Panels<'_> {
                                     trace_bookmarks::paint_marker(ui, response.rect);
                                 }
                                 response
-                            } else if column == Column::Data || column == Column::Name {
+                            } else if matches!(
+                                column,
+                                Column::Data | Column::Name | Column::Interpretation
+                            ) {
                                 // Byte and name columns read left to right, so
                                 // short and truncated values share one edge.
                                 left_aligned_cell(ui, width, line_height, text)
@@ -2329,7 +2418,10 @@ impl Panels<'_> {
                                         .sense(egui::Sense::CLICK),
                                 )
                             };
-                            let response = if column == Column::Data || column == Column::Name {
+                            let response = if matches!(
+                                column,
+                                Column::Data | Column::Name | Column::Interpretation
+                            ) {
                                 response.on_hover_text(&cell)
                             } else if column == Column::Time
                                 && view.time_mode == TimeMode::Absolute
@@ -2730,6 +2822,9 @@ fn column_tooltip(column: Column) -> &'static str {
         Column::Delta => {
             "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence. In a whole-history search it counts back through all retained frames; otherwise only within this page, and it restarts at page boundaries.\n"
         }
+        Column::Interpretation => {
+            "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
+        }
         _ => "",
     }
 }
@@ -2750,6 +2845,9 @@ fn column_filter_help(column: Column) -> &'static str {
         Column::Data => "Byte examples: 12 AB, A? ??, 12/FF, =12, !12",
         Column::Count => "Examples: 2, 4..8, !1",
         Column::Cycle => "Milliseconds, e.g. 2, 4..8, !1",
+        Column::Interpretation => {
+            "The interpretation has no filter; filter by Name or use a signal filter."
+        }
     }
 }
 
@@ -2760,10 +2858,14 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Time => view.time_cell(&event.timestamp),
         Column::Delta => view.delta_cell(row.delta_ns, &event.timestamp),
         Column::Dir => trace_format::direction_name(event.direction).to_owned(),
-        Column::Name => view
-            .message_name(event.channel, event.value.id())
-            .unwrap_or_default()
-            .to_owned(),
+        Column::Name => match view.message_name(event.channel, event.value.id()) {
+            Some(name) => name.to_owned(),
+            // Semantic rows always name the frame; without a DBC message
+            // the identifier stands in for the name.
+            None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
+            None => String::new(),
+        },
+        Column::Interpretation => trace_profile::interpretation(view.dbc, event, view.summary),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
         Column::Flags => trace_format::flags_text(event.value.flags()),
@@ -3186,6 +3288,8 @@ fn toolbar_start_label(capture_running: bool) -> &'static str {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommandId {
+    /// Presentation profile of the Trace the Inspector follows.
+    TraceProfile(trace_profile::TraceProfile),
     StartCapture,
     StopCapture,
     SaveLayout,
@@ -3258,6 +3362,21 @@ const COMMANDS: &[Command] = &[
         id: CommandId::StopAllTransmit,
         label: "Stop all transmission",
         keywords: "transmit tx stop all send safety",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Semantic),
+        label: "Trace: Semantic profile",
+        keywords: "trace view profile semantic decoded signals interpretation summary",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Classic),
+        label: "Trace: Classic profile",
+        keywords: "trace view profile classic frame columns",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Raw),
+        label: "Trace: Raw profile",
+        keywords: "trace view profile raw bytes source frames dlc",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -5529,6 +5648,24 @@ impl App {
             return;
         }
         match id {
+            CommandId::TraceProfile(profile) => {
+                let source = self.inspector_source;
+                let trace = match source {
+                    Panel::Trace => Some(&mut self.trace),
+                    Panel::ComparisonTrace => Some(&mut self.comparison_trace),
+                    other => self
+                        .extra_traces
+                        .get_mut(&other)
+                        .map(extra_trace::ExtraTrace::trace_mut),
+                };
+                self.layout_message = Some(match trace {
+                    Some(trace) => {
+                        trace.controls.display.profile = profile;
+                        format!("{}: {} profile", panel_label(&source), profile.label())
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
             CommandId::About => {
                 self.about_open = true;
                 self.about_focus_pending = true;
@@ -9911,6 +10048,127 @@ mod tests {
         // No DBC: the Name cell is empty.
         let none = ViewContext::default();
         assert_eq!(trace_cell(&rows[0], Column::Name, &none), "");
+        // Semantic: the identifier names an undefined frame, and the
+        // interpretation says why it is not decoded.
+        let semantic = ViewContext {
+            profile: trace_profile::TraceProfile::Semantic,
+            ..ViewContext::default()
+        };
+        assert_eq!(
+            trace_cell(&rows[0], Column::Name, &semantic),
+            semantic.id_cell(rows[0].event.value.id())
+        );
+        assert!(trace_cell(&rows[0], Column::Interpretation, &semantic)
+            .starts_with("No DBC definition"));
+        let decoded = ViewContext {
+            profile: trace_profile::TraceProfile::Semantic,
+            ..view
+        };
+        assert_eq!(
+            cell(0, Column::Name),
+            trace_cell(&rows[0], Column::Name, &decoded)
+        );
+        let summary = trace_cell(&rows[0], Column::Interpretation, &decoded);
+        assert!(summary.contains(" = "), "{summary}");
+        // Every row of the 64-byte FD frame stays one bounded line.
+        let fd = trace_cell(&rows[1], Column::Interpretation, &decoded);
+        assert!(!fd.contains('\n') && fd.chars().count() <= trace_profile::MAX_SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn every_profile_mode_and_summary_renders_the_trace_table() {
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let context = egui::Context::default();
+        for profile in trace_profile::TraceProfile::ALL {
+            for summary in trace_profile::SummaryPolicy::ALL {
+                for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                    let mut trace = Trace {
+                        mode,
+                        ..Trace::default()
+                    };
+                    trace.controls.display.profile = profile;
+                    trace.controls.display.summary = summary;
+                    let columns_before = trace.columns.clone();
+                    let mut source = Panel::Trace;
+                    run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                        Panels::profile_controls(ui, &mut trace, &Panel::Trace);
+                        Panels::trace_table(
+                            ui,
+                            &snapshot,
+                            mode,
+                            &mut trace,
+                            &mut source,
+                            &Panel::Trace,
+                            TableResources {
+                                dbc: &dbc,
+                                project_dir: None,
+                            },
+                        );
+                    });
+                    assert_eq!(trace.controls.display.profile, profile);
+                    assert_eq!(
+                        trace.columns, columns_before,
+                        "{profile:?} keeps the layout"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profiles_choose_columns_and_commands_switch_the_followed_trace() {
+        let layout = workspace_layout::TraceColumns::default();
+        let classic = profile_columns(
+            trace_profile::TraceProfile::Classic,
+            TraceMode::Chronological,
+            &layout,
+        );
+        assert_eq!(classic, visible_columns(TraceMode::Chronological, &layout));
+        let semantic = profile_columns(
+            trace_profile::TraceProfile::Semantic,
+            TraceMode::Fixed,
+            &layout,
+        );
+        let labels: Vec<_> = semantic.iter().map(|(_, label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Sequence",
+                "Name",
+                "Interpretation",
+                "Cycle (ms)",
+                "Count",
+                "Channel",
+                "Dir",
+                "CAN ID"
+            ]
+        );
+        assert!(semantic
+            .iter()
+            .all(|(_, label, width)| !label.is_empty() && *width >= 40.0));
+        // The Classic layout is untouched by the other profiles.
+        assert!(!layout.visible(Column::Interpretation));
+
+        let mut app = App::new(false, None);
+        assert!(matching_commands("semantic")
+            .iter()
+            .any(|command| command.id
+                == CommandId::TraceProfile(trace_profile::TraceProfile::Semantic)));
+        app.inspector_source = Panel::ComparisonTrace;
+        app.execute_command(CommandId::TraceProfile(trace_profile::TraceProfile::Raw));
+        assert_eq!(
+            app.comparison_trace.controls.display.profile,
+            trace_profile::TraceProfile::Raw
+        );
+        assert_eq!(
+            app.trace.controls.display.profile,
+            trace_profile::TraceProfile::Classic
+        );
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Comparison Trace: Raw profile")
+        );
     }
 
     #[test]

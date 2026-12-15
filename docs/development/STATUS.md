@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace profiles and inline summary (2026-12-15)
+
+- In Progress; owner/session: live message timing session (owner-assigned 2026-12-15); branch `claude/dev-025-semantic-trace-profiles`, stacked on design PR #450 (`073558c7`). Owned scope: new `trace_profile.rs`; `trace_controls.rs` (`Column::Interpretation`, profile/summary in `ViewDisplay` and `TracePreferences`), `trace_format.rs` (`ViewContext` profile/summary), `workspace_layout.rs` (Interpretation width), `main.rs` (profile columns, toolbar selectors, header guards, Interpretation cell, palette commands), `extra_trace.rs` (accessor).
+- REQ-TRACE-061/062/063/068 increment: per-view Semantic/Classic/Raw profiles, Interpretation column with None/Selected/All summary, persisted per view; Classic stays the interim default. Details and gaps in the [semantic Trace register](DEV-025-semantic-trace.md). No requirement promoted.
+
 ## DEV-025 — Semantic Trace design contract (2026-12-15)
 
 - In Progress; owner/session: Trace design discussion; branch `feat/DEV-025-semantic-trace-design`; inspected base `eb4c53f3672f2277dc00cf623568bda4fb199fba`. Scope: requirements, ADR/design references, design-only HTML and coordination documentation. No production Rust files; #444 (alternative DBC interpretations), #446/#449 (message timing) and #435 (diagnostics) remain independent.

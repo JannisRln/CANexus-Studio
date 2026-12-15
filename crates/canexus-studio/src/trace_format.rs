@@ -354,6 +354,10 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) base: NumberBase,
     /// Timestamp of the previous displayed row (Delta time mode).
     pub(crate) previous: Option<EventTimestamp>,
+    /// Presentation profile of the view (Name fallback).
+    pub(crate) profile: crate::trace_profile::TraceProfile,
+    /// Collapsed-row signal preview of the Interpretation column.
+    pub(crate) summary: crate::trace_profile::SummaryPolicy,
 }
 
 impl Default for ViewContext<'_> {
@@ -365,6 +369,8 @@ impl Default for ViewContext<'_> {
             time_mode: TimeMode::Relative,
             base: NumberBase::Hex,
             previous: None,
+            profile: crate::trace_profile::TraceProfile::default(),
+            summary: crate::trace_profile::SummaryPolicy::default(),
         }
     }
 }
