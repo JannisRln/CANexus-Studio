@@ -294,13 +294,16 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
                 raise
             time.sleep(0.01)
             continue
+        # The wait may have completed after cooperative cancellation.
+        if stop is not None and stop():
+            return
         lost = batch.overflow_events != overflow
         if lost:
             overflow = batch.overflow_events
             if on_loss is not None:
                 on_loss(overflow)
-        if stop is not None and stop():
-            return
+                if stop is not None and stop():
+                    return
         if len(batch) or lost:
             on_batch(batch)
 
@@ -381,11 +384,14 @@ def subscription_stats(*, channel=None):
     return _call("subscription_stats", _channel_params(channel))
 
 
-def poll_can(limit=32, *, channel=None):
-    """Read live CAN observations and cumulative subscription overflow."""
+def poll_can(limit=32, *, channel=None, max_bytes=_MAX_RESPONSE):
+    """Read a nonblocking, byte-bounded CAN page and cumulative overflow."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
-    return _data.call("poll_can", {"limit": limit, **_channel_params(channel)})
+    return _data.call("poll_can", {
+        "limit": limit, "max_bytes": _byte_budget(max_bytes, False),
+        **_channel_params(channel),
+    })
 
 
 def _wait_timeout(timeout_ms):
@@ -453,13 +459,15 @@ def _signal_page_params(limit, signals, channel):
     return params
 
 
-def poll_signals(limit=4, *, signals=None, channel=None):
-    """Read live frames with the default DBC interpretation and omission counts.
+def poll_signals(limit=4, *, signals=None, channel=None, max_bytes=_MAX_RESPONSE):
+    """Read a nonblocking, byte-bounded DBC page with omission counts.
 
     Shares the same cursor as poll_can; do not alternate them to duplicate
     delivery. Each frame has signals and signals_omitted fields.
     """
-    return _data.call("poll_signals", _signal_page_params(limit, signals, channel))
+    params = _signal_page_params(limit, signals, channel)
+    params["max_bytes"] = _byte_budget(max_bytes, True)
+    return _data.call("poll_signals", params)
 
 
 def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000,
@@ -492,12 +500,13 @@ class SignalCache:
         self.last_poll_error = None
 
     def refresh(self, *, timeout_ms=None, max_bytes=_MAX_RESPONSE, wait_for_event=False):
-        """Consume a page; wait_for_event=True permits a lease-bounded wait."""
+        """Consume a byte-bounded page; wait_for_event permits a lease wait."""
         if type(wait_for_event) is not bool:
             raise TypeError("wait_for_event must be bool")
         try:
             if timeout_ms is None and not wait_for_event:
-                page = poll_signals(signals=self._keys, channel=self._channel)
+                page = poll_signals(signals=self._keys, channel=self._channel,
+                                    max_bytes=max_bytes)
             else:
                 page = wait_signals(signals=self._keys, channel=self._channel,
                                     timeout_ms=timeout_ms, max_bytes=max_bytes)
@@ -628,13 +637,16 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             # Explicit transient control-plane contention, not empty-queue polling.
             time.sleep((poll_ms if timeout_ms is None else min(timeout_ms, poll_ms)) / 1000)
             continue
+        # Check cancellation before dispatching any callback from this wait.
+        if stop is not None and stop():
+            return
         lost = page["overflow_events"] != overflow
         if lost:
             overflow = page["overflow_events"]
             if on_loss is not None:
                 on_loss(overflow)
-        if stop is not None and stop():
-            return
+                if stop is not None and stop():
+                    return
         if on_batch is not None and (page["frames"] or lost):
             on_batch(page)
         for frame in page["frames"]:
@@ -651,6 +663,9 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
                         return
                     on_signal(signal, frame)
             if on_frame is not None:
+                # A decoded callback may have requested a cooperative stop.
+                if decoded and stop is not None and stop():
+                    return
                 on_frame(frame)
 
 
