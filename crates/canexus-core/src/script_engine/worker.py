@@ -661,14 +661,39 @@ class _EventRegistry:
         self._handlers = []
         self._running = False
 
+    @staticmethod
+    def _validate_handler(function):
+        import inspect
+
+        if not callable(function):
+            raise TypeError("event handler must be callable")
+        for candidate in (function, getattr(function, "__call__", None)):
+            if (inspect.iscoroutinefunction(candidate)
+                    or inspect.isasyncgenfunction(candidate)
+                    or inspect.isgeneratorfunction(candidate)):
+                raise TypeError("event handlers must be synchronous functions")
+
+    @staticmethod
+    def _invoke(function, *args):
+        import inspect
+
+        result = function(*args)
+        # A regular wrapper or callable may hide an async/generator body.
+        # Never silently discard an unexecuted callback or stop predicate.
+        if inspect.iscoroutine(result) or inspect.isgenerator(result):
+            result.close()
+            raise TypeError("event handler returned deferred execution")
+        if inspect.isawaitable(result) or inspect.isasyncgen(result):
+            raise TypeError("event handler returned deferred execution")
+        return result
+
     def _register(self, kind, channel, key, direction, period):
         _channel_params(channel)
 
         def decorate(function):
             if self._running:
                 raise RuntimeError("cannot register during an event loop")
-            if not callable(function):
-                raise TypeError("event handler must be callable")
+            self._validate_handler(function)
             if len(self._handlers) >= 64:
                 raise ValueError("at most 64 registered handlers")
             self._handlers.append((kind, channel, key, direction, period, function))
@@ -729,9 +754,9 @@ class _EventRegistry:
         stop = kwargs.get("stop")
         loss_handler = kwargs.pop("on_loss", None)
         omission_handler = kwargs.pop("on_signal_loss", None)
-        if any(fn is not None and not callable(fn)
-               for fn in (stop, loss_handler, omission_handler)):
-            raise TypeError("callbacks must be callable")
+        for function in (stop, loss_handler, omission_handler):
+            if function is not None:
+                self._validate_handler(function)
         handlers = tuple(self._handlers)
         channels = {h[1] for h in handlers if h[1] is not None}
         if channel is not None:
@@ -765,7 +790,7 @@ class _EventRegistry:
         deadlines = {i: now + period for i, period in periods.items()}
 
         def stopped():
-            return stop is not None and stop()
+            return stop is not None and self._invoke(stop)
 
         def dispatch_frame(frame):
             key = (frame["can_id"], frame["extended"])
@@ -782,7 +807,7 @@ class _EventRegistry:
                 if stopped():
                     return
                 if handlers[i][0] == "message":
-                    handlers[i][5](frame)
+                    self._invoke(handlers[i][5], frame)
 
         def dispatch_signal(signal, frame):
             key = (frame["can_id"], frame["extended"], signal["name"])
@@ -797,9 +822,9 @@ class _EventRegistry:
                     return
                 kind, _, _, _, _, function = handlers[i]
                 if kind == "signal":
-                    function(signal, frame)
+                    self._invoke(function, signal, frame)
                 elif kind == "change" and old is not None and value is not None and old != value:
-                    function(old, value)
+                    self._invoke(function, old, value)
 
         def dispatch_timer():
             for i, period in periods.items():
@@ -813,7 +838,7 @@ class _EventRegistry:
                     del deadlines[i]
                 else:
                     deadlines[i] = deadline + (int((now - deadline) / period) + 1) * period
-                handlers[i][5]()
+                self._invoke(handlers[i][5])
 
         def dispatch_loss(total):
             previous.clear()
@@ -822,7 +847,7 @@ class _EventRegistry:
                 if handlers[i][0] == "timeout":
                     deadlines[i] = now + periods[i]
             if loss_handler is not None and not stopped():
-                loss_handler(total)
+                self._invoke(loss_handler, total)
 
         def dispatch_omission(count, frame):
             previous.clear()
@@ -830,12 +855,14 @@ class _EventRegistry:
                 return
             if omission_handler is None:
                 raise ScriptApiError("signal_page_truncated")
-            omission_handler(count, frame)
+            self._invoke(omission_handler, count, frame)
 
         # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
         # avoids a busy loop for relatively prime intervals.
         from math import gcd
         tick = max(10, gcd(*(h[4] for h in handlers if h[4] is not None))) if periods else 100
+        if stop is not None:
+            kwargs["stop"] = stopped
         self._running = True
         try:
             return run(
