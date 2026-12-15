@@ -12,6 +12,7 @@
 - Increment 3 at `170133ee`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2482 passed, 0 failed, 57 ignored; 3 new), project-state check. No native GUI walkthrough.
 - Increment 4 at `31291fc4`, local Linux, Rust 1.100.0: fmt, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2483 passed, 0 failed, 57 ignored; 1 new, 1 extended), project-state check. No native GUI walkthrough.
 - Filter by signal value at `cde74a11`: fmt, Clippy, workspace tests 2484 passed, 0 failed, 57 ignored.
+- Native X11 workflow helper `tab_to_accessible` now waits (bounded, 2 s) for each Tab's focus change to be published before the next Tab. The fixed 0.4 s window let a late live-view accessibility snapshot skip `Sequence ↑` (seen on #449 `ffa31ad5` and #454 `d36802b4`); the target must still be reached by keyboard. Not runnable locally (no xdotool/AT-SPI); exact-head desktop CI is the evidence.
 
 ## DEV-025 — Semantic Trace design contract (2026-12-15)
 
