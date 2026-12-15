@@ -4,12 +4,13 @@
 
 ## Information architecture
 
-The primary question is what occurred or what the current state means, then what changed, then the evidence. Semantic is the default for new widgets; opening a row transforms it into a signal/field-oriented view. Classic preserves existing frame-row presentation, Raw exposes source frames, and custom profiles extend the same model. Keep the two mode controls separate from the profile selector. No third runtime, capture store, or interpretation engine.
+The primary question is what occurred or what the current state means, then what changed, then the evidence. Semantic is the default for new widgets; opening a row transforms it into a signal/field-oriented view. Combined preserves semantic grouping and adds independent raw-evidence columns; Classic preserves existing frame-row presentation, Raw exposes source frames, and custom profiles extend the same model. Keep the two mode controls separate from the profile selector. No third runtime, capture store, or interpretation engine.
 
 | Mode | Default leading columns | Secondary/on-demand |
 |---|---|---|
 | Fixed / Semantic | Message / Signal, Interpretation, Cycle, Age, Channel, Dir, Status | Count, expected cycle, delta, ID, protocol, payload, DLC/length, flags, source |
 | Chronological / Semantic | Time, Delta, Message / Event, Interpretation, Channel, Dir, Status | Duration, ID, payload, provenance, source sequence |
+| Combined | Semantic leading columns (mode-specific), ID, Data / Source frames | Raw evidence separate; transactions show source count and links |
 | Classic | Existing frame columns and independent saved layouts | Inline expansion and inspector remain available |
 | Raw | Time/last time, Channel, Dir, ID, Type, DLC, Length, Data | Sequence, flags, timing and provenance |
 
@@ -41,3 +42,31 @@ Persist per-instance mode/profile ID, supported columns, filters, summary choice
 | End-to-end | DEV-009, DEV-025, DEV-032 | Windows/Linux, light/dark, density, 100/150/200% DPI, narrow/wide and detached, keyboard/screen reader, large history, sustained/burst and explicit loss evidence |
 
 Use the existing workload and CI gates; record exact revision, real results and open limitations. The HTML reference is synthetic, intentionally local and independent of hardware, not evidence of native implementation, performance or accessibility. No source modification implied by a design interaction.
+
+## Review refinements — complete interaction contract
+
+Five profiles: Semantic, Combined, Classic, Raw, Custom (user or plugin preset). Keep independent mode/profile layout state; switching never discards filters, widths, selections or saved presets. Combined has semantic rows plus actual hex bytes for frames and “N source frames” with exact source links for transactions. Classic retains inline expansion and original frame layout. Raw Fixed updates one row per full raw identity; Raw Chronological lists all retained matching occurrences. On switching resolve source refs; if not visible show selection hidden/unavailable and offer Jump to source (in retained Chronological history) and explicit filter changes. Keep stable focus and no unsolicited reordering.
+
+| Surface | Standard actions / states |
+|---|---|
+| Toolbar | Mode, profile, summary, search next/previous, columns/preset, filter drawer, Pause View/Follow/Jump to Live, copy/export, optional Inspector; accessible overflow |
+| Filter drawer | Existing named Pass/Stop groups, enabled/bypass, drop rules, active chips, clear scope, matching/context counts; never acquisition or recorder filters |
+| Header | Sort, filter, hide/pin/resize/reorder/reset column, explicit missing-field state; semantic values typed and sortable/filterable where supported |
+| Message/transaction | Expand/collapse, inspect, source frames/jump, filter include/exclude, compare previous/reference, copy/export selection, bookmark |
+| Signal/field | Show/hide summary, pin/unpin/reorder (Fixed), show definition, compare, filter by value/presence, Add to Graphics/Numeric, typed drag to supported targets with keyboard equivalent |
+| Pinned signal | Select source occurrence, move up/down, unpin, inspect, compare, missing/filtered/unavailable state |
+| Inspector | Follow selection / pin occurrence, raw/bit evidence, alternate interpretation and source navigation; no automatic replacement after eviction |
+
+Use existing checked command dispatcher. Buttons may be unavailable with reason; no implicit transmit, connection, capture, recorder or ECU writes. Narrow docks preserve disclosure, message and interpretation via pinned leading region and horizontal scroll; overflow actions, not hidden active status. Keyboard Left/Right for hierarchy, Up/Down visible rows, Enter selects, context-menu key for actions; restore focus by stable row/control identity after render, use nearest visible parent or header when removed, never trap focus. Counts distinguish matching/context, raw/derived and pins. Pause freezes displayed snapshot; Follow/Jump restore live end; acquisition separate.
+
+### Changes and timing
+
+Subtle, finite configurable highlighting; ordinary changes not errors. Previous, Current, Delta (or Enum transition) optional columns/inspector; Previous compatible occurrence default, Pin reference / Clear reference explicit. Changed-only uses typed comparison; explicit Unknown category. Loss/seek/revision/clock boundaries fence comparisons. Frozen display never silently advances pinned reference. Highlight duration uses presentation time only, not measurement timestamp. Suggested preference Off/250/750/1500 ms (default 750 ms), subject to usability testing.
+
+Fixed shows Cycle (measured), Age and Status, optional Expected, Jitter, Last time and Count. Reuse DEV-032 session TimingCollector/MessageTimingMonitor snapshot used by Bus Statistics; no second monitor. Source timestamp/clock quality governs age and timeout; fully silent channel currently has no advancing comparable timestamp, expose last evaluation/unknown rather than promise silence detection. Timeout Off remains default; no implicit threshold; sporadic transactions show duration instead of cycle. Offline/replay seek resets generations; unavailable or truncated keys and losses show reason. P2 sparklines optional/off, bounded samples, gaps visible, no new capture path.
+
+### Legacy migration
+
+Inventory production catalog and persisted widget types before removing anything. Preserve feature parity, workspace instance identity/docking and user bindings. Ordinary decoded data migrates to appropriate Trace/Property Inspector; deep analysis to Protocol Inspector. Mixed/unsupported state remains recoverable compatibility placeholder with original configuration until explicit resolution; never silently drop/duplicate state or write until unified Save. If no redundant production type exists, document no-op. No parallel renderer or inspector architecture.
+
+See [Trace View SDK](TRACE-VIEW-SDK.md) for descriptor, extension lifecycle, query contracts, migration, budgets and qualification matrix. HTML example is host-rendered synthetic illustration, not loaded external executable code.

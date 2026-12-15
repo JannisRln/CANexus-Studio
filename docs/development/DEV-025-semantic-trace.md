@@ -75,7 +75,7 @@ Not yet: Compare and Add to Graphics/Numeric context actions; value-change indic
 
 ## Increment 5 — Combined profile (2026-12-15)
 
-Branch `claude/dev-025-combined-profile` on main `34580409`, after #454. Implements the Combined profile of the owner-directed review refinement in PR #457 (REQ-TRACE-061/062/065 as refined there; requirement text not yet on main).
+Branch `claude/dev-025-combined-profile` on main `34580409`, after #454. Implements the Combined profile of the owner-directed review refinement in PR #457 (REQ-TRACE-061/062/065 as refined there; #457 is integrated together with this increment).
 
 - `TraceProfile::Combined`, selector order Semantic, Combined, Classic, Raw; command **Trace: Combined profile**; persisted per view as `"combined"`.
 - Columns: the Semantic columns of the mode, unchanged and in order, followed by separate raw-evidence columns ID, Length and Data (exact source frame of the row). The Interpretation stays symbolic; bytes are never folded into it.

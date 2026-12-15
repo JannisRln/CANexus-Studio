@@ -2,8 +2,13 @@
 
 ## DEV-025 — Semantic Trace Combined profile (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-combined-profile`, base main `34580409`. Owned scope: `trace_profile.rs` (Combined, `is_semantic`), semantic-profile checks and command list in `main.rs`, [register](DEV-025-semantic-trace.md) increment 5. Depends on the requirement text of docs-only PR #457 (Combined in REQ-TRACE-061/062/065); no requirement status promoted.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-combined-profile`, base main `34580409`. Owned scope: `trace_profile.rs` (Combined, `is_semantic`), semantic-profile checks and command list in `main.rs`, [register](DEV-025-semantic-trace.md) increment 5. Topic integration: this branch also carries docs-only PR #457 (head `2a6d253b`, refined REQ-TRACE-061–073, SDK design) and #459 (#454 evidence) so the requirement text and its first implementation land together; no requirement status promoted.
 - Local Linux, Rust 1.100.0: fmt check, workspace Clippy `-D warnings`, `cargo test --locked --workspace --all-targets` (2505 passed, 0 failed, 57 ignored; 1 new, 1 extended), project-state check. No native GUI walkthrough or Windows UIA run.
+
+## DEV-025 — Semantic Trace design review refinements (2026-12-15)
+
+- In Progress; owner/session: Trace design review; branch `feat/DEV-025-semantic-trace-review`; inspected base `43f2619ae089444e089a7aa716adacdcdc5f41a5`. Scope: requirements, ADR, visual/SDK design and interactive HTML only. #454 owns existing native profile, pins, summary and experimental plugin path; do not duplicate or overwrite it. DEV-032 timing and DEV-026 SDK qualification remain separate.
+- REQ-TRACE-061–068 refined, REQ-TRACE-069–072 accepted, REQ-TRACE-073 proposed P2. [Design](../design/TRACE-SEMANTIC.md), [SDK design](../design/TRACE-VIEW-SDK.md), [interactive reference](../design/html-reference/semantic_trace/code.html). No Rust change or native acceptance claimed; browser and exact-head CI evidence required. Existing task statuses unchanged.
 
 ## DEV-025 — Semantic Trace profiles, inline summary, plugin Trace Views and pinned signals (2026-12-15)
 
