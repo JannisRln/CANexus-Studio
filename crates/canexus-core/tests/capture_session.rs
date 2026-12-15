@@ -773,3 +773,34 @@ fn wait_any_wakes_on_detach_or_stop_without_data() {
         session.stop();
     }
 }
+
+#[test]
+fn wait_any_preserves_accepted_tail_during_common_stop_grace() {
+    let config = SessionConfig {
+        stop_grace: WAIT,
+        ..config(8)
+    };
+    let session = CaptureSession::start(config, budget(config, 2), &[FIRST, SECOND]).unwrap();
+    let first = session.subscribe(FIRST, 1).unwrap();
+    let second = session.subscribe(SECOND, 1).unwrap();
+    let input = session.input();
+    let script = fixtures::mixed_classic_fd();
+    let mut b = adapter(SECOND, &script);
+    assert!(input.poll_virtual(input.generation(), &mut b, 0).unwrap());
+
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let subscriptions = [&first, &second];
+            assert_eq!(Subscription::wait_any(&subscriptions, 0, WAIT), Ok(1));
+            let batch = receive(&second);
+            assert_eq!(
+                Subscription::wait_any(&subscriptions, 0, WAIT),
+                Err(WaitAnyError::Disconnected)
+            );
+            batch
+        });
+        let done = session.stop();
+        assert_batch(&waiter.join().unwrap(), SECOND, &[0]);
+        assert!(!done.incomplete_delivery);
+    });
+}
