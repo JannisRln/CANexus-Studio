@@ -1682,6 +1682,15 @@ impl Panels<'_> {
                         || "\u{2014}".to_owned(),
                         |ns| trace_format::format_seconds(i128::from(ns), 3),
                     );
+                    if let Some(change) = &resolved.change {
+                        // Previous → current (Δ) since the previous
+                        // occurrence; neutral text, changes are not alarms.
+                        ui.label(egui::RichText::new(change.text()).small())
+                            .on_hover_text(
+                                "Previous → current value since the previous occurrence of \
+                                 this message on this page, with the delta of numeric values",
+                            );
+                    }
                     ui.weak(format!(
                         "Age {age} s · Ch {} · ID {}",
                         pin.channel,

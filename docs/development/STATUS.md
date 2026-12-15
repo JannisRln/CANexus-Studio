@@ -1,13 +1,18 @@
 # Implementation status
 
+## DEV-025 — Semantic Trace pinned-signal previous/current/delta (2026-12-15)
+
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-pin-delta`, base main `245f206b` (after #471). Owned scope: `trace_change::signal_row_change`/`continuity`, `trace_pins::PinnedRow::change`, pinned-row change line, [register](DEV-025-semantic-trace.md) increment 14. REQ-TRACE-069 partial; no requirement status promoted.
+- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2520 passed, 0 failed, 57 ignored (1 new); `python scripts/check_project_state.py` valid (42 tasks). No native walkthrough or Windows UIA run. PR CI pending.
+
 ## DEV-025 — Semantic Trace history-gap fence for Fixed comparisons (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-gap-fence`, base main `4947bb56` (after #470). Owned scope: `TraceRow::gap_since_previous`, `trace_projection::fence_gaps`, `trace_change::row_change` and its use by the Change column, Changed only and highlighting, [register](DEV-025-semantic-trace.md) increment 13. REQ-TRACE-069 partial; no requirement status promoted.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-gap-fence`, base main `4947bb56` (after #470). Owned scope: `TraceRow::gap_since_previous`, `trace_projection::fence_gaps`, `trace_change::row_change` and its use by the Change column, Changed only and highlighting, [register](DEV-025-semantic-trace.md) increment 13. REQ-TRACE-069 partial; no requirement status promoted. Integrated: [#471](https://github.com/JannisRln/CANexus-Studio/pull/471) merged as `245f206b` from exact head `198c552c`; exact-head CI, Virtual desktop app and Windows layout recovery passed; main CI pending at handoff.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2519 passed, 0 failed, 57 ignored (1 new); `python scripts/check_project_state.py` valid (42 tasks). PR CI pending.
 
 ## DEV-025 — Semantic Trace pinned-reference comparison column (2026-12-15)
 
-- In Progress; owner/session: live message timing session; branch `claude/dev-025-reference-compare`, base main `61aa3d7b` (after #468). Owned scope: `Column::Reference` (controls, layout width, label/help), `ViewContext::reference`, `reference_cell`, dynamic column in `Trace::drawn_columns`, row-menu items, `CommandId::TraceSetReference`/`TraceClearReference`, [register](DEV-025-semantic-trace.md) increment 12. REQ-TRACE-069 partial; no requirement status promoted. Integrated: [#470](https://github.com/JannisRln/CANexus-Studio/pull/470) merged as `4947bb56` from exact head `d96842b8`; exact-head CI, Virtual desktop app and Windows layout recovery passed; main CI pending at handoff.
+- In Progress; owner/session: live message timing session; branch `claude/dev-025-reference-compare`, base main `61aa3d7b` (after #468). Owned scope: `Column::Reference` (controls, layout width, label/help), `ViewContext::reference`, `reference_cell`, dynamic column in `Trace::drawn_columns`, row-menu items, `CommandId::TraceSetReference`/`TraceClearReference`, [register](DEV-025-semantic-trace.md) increment 12. REQ-TRACE-069 partial; no requirement status promoted. Integrated: [#470](https://github.com/JannisRln/CANexus-Studio/pull/470) merged as `4947bb56` from exact head `d96842b8`; exact-head CI, Virtual desktop app and Windows layout recovery passed; main CI on `4947bb56` (CI, Script engine, Virtual desktop app, Windows layout recovery) passed.
 - Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2518 passed, 0 failed, 57 ignored (1 new); `python scripts/check_project_state.py` valid (42 tasks). No native walkthrough or Windows UIA run. PR CI pending.
 
 ## DEV-025 — Semantic Trace Changed-only filter (2026-12-15)
