@@ -1767,6 +1767,171 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_budgets_preserve_unconsumed_events_and_wire_bounds() {
+        use crate::can::CanFrameFlags;
+        use crate::dbc::{import::parse_dbc_source, DbcChannel, DbcSourceId};
+        use crate::event::RawEventId;
+        use crate::ingest::{BatchBudget, IngestConfig};
+        use crate::session::{
+            provider::{CaptureProviders, ProviderId},
+            FlushClock, SessionConfig,
+        };
+        use crate::time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        };
+
+        let service = Arc::new(Mutex::new(AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(4, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )));
+        let source = SourceId::new(1);
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let (project, session, input, independent) = {
+            let mut host = service.lock().unwrap();
+            let project = host.open_project(&[source]).unwrap();
+            let owner = host.connect(project, Origin::Gui, expiry).unwrap();
+            host.grant(
+                owner,
+                Scope::Project(project),
+                Permission::StartCapture(ProviderId::VirtualCan),
+            )
+            .unwrap();
+            let Reply::Started(session) = host
+                .dispatch(
+                    owner,
+                    SERVICE_VERSION,
+                    Command::StartCapture {
+                        project,
+                        provider: ProviderId::VirtualCan,
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected virtual capture");
+            };
+            let Some(StartedProvider::Can(capture)) = host.capture(session) else {
+                panic!("expected CAN capture");
+            };
+            (
+                project,
+                session,
+                capture.input(),
+                capture.subscribe(source, 1).unwrap(),
+            )
+        };
+        let binding = Arc::new(
+            Binding::connect(
+                ScriptAccess {
+                    service: Arc::clone(&service),
+                    project,
+                    session: Some(session),
+                    expires_at: expiry,
+                    project_info: false,
+                    trace: false,
+                    can_channels: vec![ScriptCanChannel {
+                        name: "test".into(),
+                        source,
+                        channel: ChannelId::new(1),
+                        dbc: Some(Arc::new(
+                            DbcCatalog::new(
+                                DbcChannel {
+                                    source,
+                                    channel: ChannelId::new(1),
+                                },
+                                vec![parse_dbc_source(
+                                    DbcSourceId::new(1),
+                                    true,
+                                    "BO_ 291 Engine: 1 ECU\n SG_ Speed : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+                                )
+                                .unwrap()],
+                            )
+                            .unwrap(),
+                        )),
+                    }],
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        for sequence in 0..4 {
+            input
+                .submit(
+                    session.generation(),
+                    Observed {
+                        id: RawEventId { source, sequence },
+                        channel: ChannelId::new(1),
+                        timestamp: EventTimestamp::new(
+                            sequence,
+                            ClockDomainId::new(1),
+                            TimestampResolution::new(1, 1).unwrap(),
+                            TimestampOrigin::Synthetic,
+                            TimestampQuality::Uncorrelated,
+                        ),
+                        direction: EventDirection::Rx,
+                        value: CanFrame::new(
+                            CanId::standard(291).unwrap(),
+                            CanFrameFlags::CLASSIC,
+                            1,
+                            &[42],
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        let received = independent.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(received.batch.events().len(), 4);
+        let request = |method: &str, params: Value| {
+            let mut input = serde_json::to_vec(&json!({
+                "version": IPC_VERSION, "id": 1, "method": method, "params": params
+            }))
+            .unwrap();
+            input.push(b'\n');
+            let mut output = Vec::new();
+            serve(Cursor::new(input), &mut output, &binding, |request| {
+                binding.execute(request).map(WireReply::Json)
+            })
+            .unwrap();
+            let reply: Value = serde_json::from_slice(&output).unwrap();
+            (reply, output.len())
+        };
+        for (method, budget) in [("poll_can", 2559), ("poll_signals", 16383)] {
+            let (reply, _) = request(method, json!({"limit": 4, "max_bytes": budget}));
+            assert_eq!(reply["error"]["code"], "invalid_byte_budget");
+        }
+        let (decoded, size) = request("poll_signals", json!({"limit": 4, "max_bytes": 16384}));
+        assert!(size <= 16384);
+        assert_eq!(decoded["result"]["frames"].as_array().unwrap().len(), 1);
+        assert_eq!(decoded["result"]["frames"][0]["sequence"], 0);
+        assert_eq!(decoded["result"]["frames"][0]["signals"][0]["physical"], 42.0);
+        assert_eq!(decoded["result"]["pending_events"], 3);
+        // Keep the existing nonblocking snapshot rate limit between requests.
+        thread::sleep(Duration::from_millis(20));
+        let (raw, size) = request("poll_can", json!({"limit": 32, "max_bytes": 2560}));
+        assert!(size <= 2560);
+        assert_eq!(raw["result"]["frames"].as_array().unwrap().len(), 1);
+        assert_eq!(raw["result"]["frames"][0]["sequence"], 1);
+        assert_eq!(raw["result"]["pending_events"], 2);
+        // An older request without a budget retains the full-page default.
+        thread::sleep(Duration::from_millis(20));
+        let (remaining, _) = request("poll_can", json!({"limit": 32}));
+        let frames = remaining["result"]["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["sequence"], 2);
+        assert_eq!(frames[1]["sequence"], 3);
+        assert_eq!(remaining["result"]["pending_events"], 0);
+        assert_eq!(independent.status().unwrap().overflow_events, 0);
+        binding.close();
+        service.lock().unwrap().stop_capture(session).unwrap();
+    }
+
+    #[test]
     fn blocking_wait_rechecks_revoked_grant_before_delivery() {
         use crate::can::CanFrameFlags;
         use crate::event::RawEventId;
