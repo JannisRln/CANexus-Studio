@@ -1634,7 +1634,14 @@ for call, code in (
         assert error.code == code, error.code
     else:
         raise AssertionError(code)
-body = canexus.poll_can(channel="body")
+try:
+    canexus.poll_can(channel="body", max_bytes=2559)
+except ValueError:
+    pass
+else:
+    raise AssertionError("undersize raw snapshot budget accepted")
+assert canexus.subscription_stats(channel="body")["pending_events"] == 1
+body = canexus.poll_can(channel="body", max_bytes=2560)
 assert body["logical_channel"] == "body"
 assert body["frames"][0]["source"] == 2
 assert body["frames"][0]["logical_channel"] == "body"
@@ -1642,6 +1649,13 @@ assert body["frames"][0]["data"] == [99]
 speed = canexus.signal_key(0x123, "Speed")
 cache = canexus.SignalCache([speed], channel="powertrain")
 assert cache.get(speed) is None
+try:
+    cache.refresh(max_bytes=16383)
+except ValueError:
+    pass
+else:
+    raise AssertionError("undersize cache snapshot budget accepted")
+assert canexus.subscription_stats(channel="powertrain")["pending_events"] == 1
 try:
     canexus.poll_signals(channel="powertrain",
                          signals=[canexus.signal_key(0x123, "Unknown")])
@@ -1728,6 +1742,17 @@ for dispatch in (
     assert reported == [2], reported
     assert late == [], late
     assert canexus.subscription_stats(channel="powertrain")["overflow_events"] == 2
+while True:
+    try:
+        snapshot = cache.refresh(max_bytes=16384)
+    except canexus.ScriptApiError as error:
+        if error.code not in ("unavailable", "rate_limited"):
+            raise
+        time.sleep(0.02)
+    else:
+        break
+assert not snapshot["frames"] and snapshot["pending_events"] == 0
+assert cache.get(speed)["frame"]["sequence"] == 3
 pathlib.Path("checked").touch()
 while not pathlib.Path("revoked").exists():
     time.sleep(0.01)
