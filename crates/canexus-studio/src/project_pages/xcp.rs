@@ -639,12 +639,24 @@ impl XcpView {
     }
 
     fn poll(&self, state: &mut Runtime, project: &ProjectUi) {
-        let current = self.current_artifact(project).is_some()
-            && state.elf_generation == project.elf_generation()
-            && state.symbol_generation == project.symbol_generation();
+        let same_firmware = self.current_artifact(project).is_some()
+            && state.elf_generation == project.elf_generation();
+        let current = same_firmware && state.symbol_generation == project.symbol_generation();
         if state.elf_generation != project.elf_generation()
             || state.symbol_generation != project.symbol_generation()
         {
+            // Alias edits change impact and search evidence while the same
+            // firmware can remain current. Drop the old projection and let
+            // dedicated panels refresh without reporting an ELF replacement.
+            if same_firmware
+                && state
+                    .page
+                    .as_ref()
+                    .is_some_and(|p| Some(&p.request.artifact) == self.artifact.as_ref())
+            {
+                state.page = None;
+                state.message = None;
+            }
             state.explorer.reset_results();
             state.elf_generation = project.elf_generation();
             state.symbol_generation = project.symbol_generation();
@@ -1333,8 +1345,21 @@ mod tests {
         ui.stage_symbol_edit(binding.owner.clone(), proposed)
             .unwrap();
         assert!(fs::read_to_string(&owner).unwrap().contains("missing"));
+        let view = XcpView {
+            artifact: Some(request.artifact.clone()),
+            ..Default::default()
+        };
+        let mut state = Runtime {
+            elf_generation: ui.elf_generation(),
+            symbol_generation: ui.symbol_generation(),
+            page: Some(page),
+            ..Default::default()
+        };
         ui.request_project_save(None).unwrap();
         wait(&mut ui);
+        view.poll(&mut state, &ui);
+        assert!(state.page.is_none());
+        assert!(state.message.is_none(), "{:?}", state.message);
         assert_eq!(fs::read(consumer).unwrap(), original);
         assert!(fs::read_to_string(owner).unwrap().contains("# retained"));
         let loaded = canexus_project::load(&manifest).unwrap();
@@ -1343,6 +1368,11 @@ mod tests {
         updated.index.owners.bindings[0]
             .status(&updated.index)
             .unwrap();
+        state.page = Some(updated);
+        state.elf_generation = state.elf_generation.wrapping_add(1);
+        view.poll(&mut state, &ui);
+        assert!(state.page.is_none());
+        assert!(state.message.as_deref().unwrap().contains("ELF"));
     }
 
     #[test]
