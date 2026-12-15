@@ -1,9 +1,11 @@
 """DEV-042 runtime probe, harness and opt-in GC regression tests."""
+import ast
 import gc
 import importlib.util
 import json
 import subprocess
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -19,6 +21,85 @@ def load(path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def callback_namespace():
+    # Load the actual SDK callback declarations without executing the worker's
+    # bootstrap (which redirects stdout and opens authenticated IPC).
+    source = WORKER.with_name("worker.py")
+    tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+    names = {"ScriptApiError", "_channel_params", "_wait_timeout",
+             "_byte_budget", "run", "run_can_batches"}
+    declarations = [node for node in tree.body
+                    if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                    and node.name in names]
+    namespace = {"_MAX_RESPONSE": 65536, "time": time}
+    exec(compile(ast.Module(body=declarations, type_ignores=[]),
+                 str(source), "exec"), namespace)
+    return namespace
+
+
+class CallbackCancellationTests(unittest.TestCase):
+    def dispatch(self, typed, *, stop_stage):
+        namespace = callback_namespace()
+        if typed:
+            class Batch:
+                overflow_events = 3
+
+                def __len__(self):
+                    return 1
+
+            page = Batch()
+        else:
+            page = {"overflow_events": 3, "frames": [{"can_id": 0x123}]}
+        calls = []
+        stopped = False
+
+        def wait(*args, **kwargs):
+            nonlocal stopped
+            calls.append("wait")
+            if stop_stage == "wait":
+                stopped = True
+            return page
+
+        def on_loss(count):
+            nonlocal stopped
+            calls.append(("loss", count))
+            if stop_stage == "loss":
+                stopped = True
+
+        def on_batch(batch):
+            nonlocal stopped
+            self.assertIs(batch, page)
+            calls.append("batch")
+            stopped = True
+
+        if typed:
+            namespace["wait_can_buffer"] = wait
+            namespace["run_can_batches"](
+                on_batch, on_loss=on_loss, stop=lambda: stopped)
+        else:
+            namespace["wait_can"] = wait
+            namespace["run"](
+                on_batch=on_batch, on_loss=on_loss, stop=lambda: stopped)
+        return calls
+
+    def test_stop_during_wait_suppresses_all_callbacks(self):
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                self.assertEqual(self.dispatch(typed, stop_stage="wait"), ["wait"])
+
+    def test_stop_in_loss_callback_suppresses_batch(self):
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                self.assertEqual(self.dispatch(typed, stop_stage="loss"),
+                                 ["wait", ("loss", 3)])
+
+    def test_running_dispatch_keeps_loss_before_batch(self):
+        for typed in (False, True):
+            with self.subTest(typed=typed):
+                self.assertEqual(self.dispatch(typed, stop_stage="batch"),
+                                 ["wait", ("loss", 3), "batch"])
 
 
 class RuntimeQualificationTests(unittest.TestCase):
