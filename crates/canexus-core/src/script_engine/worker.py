@@ -294,13 +294,16 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
                 raise
             time.sleep(0.01)
             continue
+        # The wait may have completed after cooperative cancellation.
+        if stop is not None and stop():
+            return
         lost = batch.overflow_events != overflow
         if lost:
             overflow = batch.overflow_events
             if on_loss is not None:
                 on_loss(overflow)
-        if stop is not None and stop():
-            return
+                if stop is not None and stop():
+                    return
         if len(batch) or lost:
             on_batch(batch)
 
@@ -628,13 +631,16 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             # Explicit transient control-plane contention, not empty-queue polling.
             time.sleep((poll_ms if timeout_ms is None else min(timeout_ms, poll_ms)) / 1000)
             continue
+        # Check cancellation before dispatching any callback from this wait.
+        if stop is not None and stop():
+            return
         lost = page["overflow_events"] != overflow
         if lost:
             overflow = page["overflow_events"]
             if on_loss is not None:
                 on_loss(overflow)
-        if stop is not None and stop():
-            return
+                if stop is not None and stop():
+                    return
         if on_batch is not None and (page["frames"] or lost):
             on_batch(page)
         for frame in page["frames"]:
