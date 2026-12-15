@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-030 — Independent Windows MDF4 reader
+
+- In Progress, Codex on `test/DEV-030-qualification` from `34bd407`. Scope: Windows reader dependencies and qualification workflow for REQ-LOG-001/003/004/005 using the native recorder from #276.
+- Linux debug smoke (8 MiB target, 1 MiB segments, 128 seeks per mode): asammdf 8.8.35 verified 131072 records across 9 segments. Windows x64 CPython 3.12 pip hash dry run passed. Windows and Linux [8 GiB run](https://github.com/JannisRln/CANexus-Studio/actions/runs/49452295900) passed at `e4008f0` in [#441](https://github.com/JannisRln/CANexus-Studio/pull/441). Physical SSD and hardware qualification remain open.
+
 ## DEV-032 — Replay DBC message timing (2026-12-14)
 
 - In Progress; owner/session: live message timing session; branch `claude/dev-032-replay-timing`, PR [#438](https://github.com/JannisRln/CANexus-Studio/pull/438) (retargeted to main after #437). Owned scope: `offline_source.rs` (player timing collector, session request/output, worker publication), `recording_ui.rs` (accessor), `msg_timing.rs` (replay flag, restart), `bus_stats_panel.rs` (replay heading), `main.rs` (replay table selection).
@@ -983,3 +988,4 @@ Studio now configures dynamic list 0 from 1–32 resolved ELF scalars on Classic
 - In Progress; owner/session: ChatGPT local-channel-map session; branch `fix/DEV-029-local-map-transaction`, base `7d256e0b`. Owns `crates/canexus-project/src/channel_map.rs` and `crates/canexus-project/tests/channel_map.rs` only, plus this evidence entry. No overlap with open PRs at selection. REQ-PROJ-012, REQ-HAL-008 and DEV-DEC-020. Existing mapping identity, TX authorization, local store schema and last-writer-wins policy remain unchanged.
 - Acceptance: rejected oversized mutations and missing-entry removals preserve the complete prior map, including existing label-only projects; reject non-regular store targets before reading, retain documented regular-file symlink replacement behavior, and test each regression. DEV-029 remains In Progress; no requirement status promotion.
 - Implemented rollback preservation for pre-existing label-only projects and no-op missing-channel removal, plus metadata checks before opening and on the file handle, retaining bounded reads and regular-file symlink semantics. Five Rust regression tests added. Linux Python fixture verification: 1,048,576-byte TOML, 257 project entries, no free bytes; regular-file symlink replacement and socket/FIFO metadata checks passed. These are not Rust test results. DNS prevents local repository clone, no Rust toolchain. Exact-head workspace and native CI pending; [native validation note](native-validation/DEV-029-local-map-transaction.md). No task or requirement promoted.
+- CI repair: workspace run 49454432121 stopped at Rustfmt on both platforms; project-state, script engine 49454432087 and native desktop 49454432237 passed on the previous candidate. Applied both exact formatting hunks and reconciled concurrent main eb4c53f3 without source overlap. Fresh combined-revision checks required.

@@ -363,7 +363,10 @@ fn socket_store_is_rejected_without_modification() {
             })
         ));
     }
-    assert!(fs::symlink_metadata(&store).unwrap().file_type().is_socket());
+    assert!(fs::symlink_metadata(&store)
+        .unwrap()
+        .file_type()
+        .is_socket());
 }
 
 #[cfg(unix)]
@@ -384,7 +387,10 @@ fn save_replaces_regular_file_symlink_without_modifying_target() {
         .unwrap();
     map.save(&store).unwrap();
 
-    assert!(!fs::symlink_metadata(&store).unwrap().file_type().is_symlink());
+    assert!(!fs::symlink_metadata(&store)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(fs::read_to_string(target).unwrap(), original);
     assert_eq!(LocalChannelMap::load(&store).unwrap(), map);
 }
