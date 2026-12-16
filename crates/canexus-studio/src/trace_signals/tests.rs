@@ -184,7 +184,11 @@ fn separate_comparison_cells_show_numeric_symbolic_and_unknown_values() {
     let (_, _, new_mux) = entries(decode_frame(&dbc, &event(512, 0, &[1, 7, 0, 0]), 64));
     assert_eq!(
         comparison_cells(&new_mux[1], Ok(&old_mux)),
-        ["Unavailable: signal inactive or missing", "14 B_u", "Unknown"]
+        [
+            "Unavailable: signal inactive or missing",
+            "14 B_u",
+            "Unknown"
+        ]
     );
 }
 
