@@ -931,10 +931,12 @@ impl SignalFeed {
         let Some(producer) = self.producer else {
             return;
         };
-        let _state = lock(&self.shared.state);
-        if self.shared.owns(self.origin, producer) {
-            self.shared.producers[self.origin as usize].store(0, Ordering::SeqCst);
-        }
+        let _ = self.shared.producers[self.origin as usize].compare_exchange(
+            producer.id,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 }
 
