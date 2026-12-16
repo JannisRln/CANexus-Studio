@@ -58,9 +58,7 @@ impl Column {
     /// rows, the same-ID Delta describes individual chronological frames.
     pub(crate) fn applies_in(self, mode: TraceMode) -> bool {
         match self {
-            Self::Count | Self::Cycle | Self::Age | Self::Status | Self::Change => {
-                mode == TraceMode::Fixed
-            }
+            Self::Count | Self::Cycle | Self::Age | Self::Status => mode == TraceMode::Fixed,
             Self::Delta => mode == TraceMode::Chronological,
             _ => true,
         }
