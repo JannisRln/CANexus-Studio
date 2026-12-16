@@ -3,7 +3,7 @@
 use eframe::egui;
 
 /// Font-independent toolbar symbols, shared by desktop engineering panels.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ToolbarIcon {
     Older,
     Newer,
@@ -44,6 +44,19 @@ pub enum ToolbarIcon {
     Pin,
     Maximize,
     Restore,
+    Numeric,
+    NetworkMonitor,
+    Network,
+    Symbol,
+    Resolve,
+    Diagnostics,
+    Transmit,
+    Trigger,
+    Statistics,
+    Audit,
+    Script,
+    Console,
+    Rename,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -204,6 +217,63 @@ pub fn paint_icon(
         }
     };
     match icon {
+        ToolbarIcon::Numeric => {
+            line(&[(-6.0, -5.0), (6.0, -5.0), (6.0, 5.0), (-6.0, 5.0), (-6.0, -5.0)]);
+            line(&[(-3.0, -2.0), (-2.0, -3.0), (-2.0, 3.0)]);
+            line(&[(1.0, -3.0), (4.0, -3.0), (4.0, 0.0), (1.0, 0.0), (1.0, 3.0), (4.0, 3.0)]);
+        }
+        ToolbarIcon::Network | ToolbarIcon::NetworkMonitor => {
+            line(&[(-5.0, -3.0), (-5.0, 0.0), (5.0, 0.0), (5.0, -3.0)]);
+            line(&[(0.0, 0.0), (0.0, 3.0)]);
+            for center in [(-5.0, -5.0), (5.0, -5.0), (0.0, 5.0)] {
+                painter.circle_stroke(point(center), 1.6 * icon_scale, stroke);
+            }
+            if icon == ToolbarIcon::NetworkMonitor {
+                line(&[(-6.0, 3.0), (-4.0, 3.0), (-3.0, 5.0), (-2.0, 3.0)]);
+            }
+        }
+        ToolbarIcon::Symbol => {
+            line(&[(0.0, -6.0), (6.0, 0.0), (0.0, 6.0), (-6.0, 0.0), (0.0, -6.0)]);
+            painter.circle_stroke(center, 1.5 * icon_scale, stroke);
+        }
+        ToolbarIcon::Resolve => {
+            line(&[(-6.0, -4.0), (-2.0, -4.0), (2.0, 4.0), (6.0, 4.0)]);
+            line(&[(-6.0, 4.0), (-2.0, 4.0), (2.0, -4.0), (6.0, -4.0)]);
+        }
+        ToolbarIcon::Diagnostics => {
+            line(&[(-6.0, 0.0), (-3.0, 0.0), (-1.0, -5.0), (2.0, 5.0), (4.0, 0.0), (6.0, 0.0)]);
+        }
+        ToolbarIcon::Transmit => {
+            line(&[(-6.0, -4.0), (6.0, 0.0), (-6.0, 4.0), (-3.0, 0.0), (-6.0, -4.0)]);
+            line(&[(-3.0, 0.0), (6.0, 0.0)]);
+        }
+        ToolbarIcon::Trigger => {
+            line(&[(-6.0, 4.0), (-2.0, 4.0), (-2.0, -4.0), (3.0, -4.0), (3.0, 4.0), (6.0, 4.0)]);
+        }
+        ToolbarIcon::Statistics => {
+            line(&[(-6.0, -6.0), (-6.0, 6.0), (6.0, 6.0)]);
+            line(&[(-3.0, 3.0), (-3.0, 0.0)]);
+            line(&[(0.0, 3.0), (0.0, -4.0)]);
+            line(&[(4.0, 3.0), (4.0, -1.0)]);
+        }
+        ToolbarIcon::Audit => {
+            line(&[(-5.0, -5.0), (5.0, -5.0), (5.0, 1.0), (0.0, 6.0), (-5.0, 1.0), (-5.0, -5.0)]);
+            line(&[(-2.0, 0.0), (0.0, 2.0), (3.0, -2.0)]);
+        }
+        ToolbarIcon::Script => {
+            line(&[(-3.0, -4.0), (-6.0, 0.0), (-3.0, 4.0)]);
+            line(&[(3.0, -4.0), (6.0, 0.0), (3.0, 4.0)]);
+            line(&[(-1.0, 5.0), (1.0, -5.0)]);
+        }
+        ToolbarIcon::Console => {
+            line(&[(-6.0, -5.0), (6.0, -5.0), (6.0, 5.0), (-6.0, 5.0), (-6.0, -5.0)]);
+            line(&[(-4.0, -2.0), (-1.0, 0.0), (-4.0, 2.0)]);
+            line(&[(1.0, 2.0), (4.0, 2.0)]);
+        }
+        ToolbarIcon::Rename => {
+            line(&[(-5.0, 5.0), (-4.0, 1.0), (3.0, -6.0), (6.0, -3.0), (-1.0, 4.0), (-5.0, 5.0)]);
+            line(&[(1.0, -4.0), (4.0, -1.0)]);
+        }
         ToolbarIcon::Older => line(&[(3.0, -6.0), (-3.0, 0.0), (3.0, 6.0)]),
         ToolbarIcon::Newer => line(&[(-3.0, -6.0), (3.0, 0.0), (-3.0, 6.0)]),
         ToolbarIcon::Refresh => {

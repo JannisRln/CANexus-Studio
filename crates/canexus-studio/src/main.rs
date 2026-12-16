@@ -8209,6 +8209,11 @@ impl eframe::App for App {
                                 canexus_project::WorkspaceCommand::RemoveWidget { widget },
                             ));
                         }
+                        project_pages::WidgetChromeAction::Rename { widget, title } => {
+                            detached_commands.push(project_pages::PageAction::Workspace(
+                                canexus_project::WorkspaceCommand::RenameWidget { widget, title },
+                            ));
+                        }
                     }
                 }
             }
@@ -8268,6 +8273,12 @@ impl eframe::App for App {
                 project_pages::WidgetChromeAction::Close(widget) => {
                     self.apply_page_command(canexus_project::WorkspaceCommand::RemoveWidget {
                         widget,
+                    });
+                }
+                project_pages::WidgetChromeAction::Rename { widget, title } => {
+                    self.apply_page_command(canexus_project::WorkspaceCommand::RenameWidget {
+                        widget,
+                        title,
                     });
                 }
             }

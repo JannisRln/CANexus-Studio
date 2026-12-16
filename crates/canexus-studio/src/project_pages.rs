@@ -14,7 +14,7 @@ use canexus_studio::design_system::{
     self,
     components::{self as ds, ButtonKind, ChromeKind, StatusKind},
 };
-use canexus_studio::toolbar_icons::{toolbar_icon, ToolbarIcon};
+use canexus_studio::toolbar_icons::{icon_action, paint_icon, toolbar_icon, ToolbarIcon};
 use craft_ui::{
     docking::{Floating, Layout, Node},
     layout::{SplitAxis, SplitSize},
@@ -42,14 +42,16 @@ use crate::{
 struct Builtin {
     kind: &'static str,
     label: &'static str,
+    icon: ToolbarIcon,
     measurement: bool,
 }
 
 impl Builtin {
-    const fn new(kind: &'static str, label: &'static str) -> Self {
+    const fn new(kind: &'static str, label: &'static str, icon: ToolbarIcon) -> Self {
         Self {
             kind,
             label,
+            icon,
             measurement: false,
         }
     }
@@ -62,27 +64,49 @@ impl Builtin {
 
 /// Display participation is opt-in and does not establish a data route.
 const CATALOG: &[Builtin] = &[
-    Builtin::new("builtin.trace", "Trace").in_measurement(),
+    Builtin::new("builtin.trace", "Trace", ToolbarIcon::Columns).in_measurement(),
     Builtin::new(
         "builtin.measurement_configuration",
         "Measurement Configuration",
+        ToolbarIcon::Settings,
     ),
-    Builtin::new("builtin.inspector", "Inspector"),
-    Builtin::new("builtin.graphics", "Graphics").in_measurement(),
-    Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
-    Builtin::new("builtin.signals", "Signal Explorer"),
-    Builtin::new("builtin.canopen.monitor", "CANopen Monitor"),
-    Builtin::new("builtin.canopen", "CANopen Network Explorer"),
-    Builtin::new("builtin.xcp.symbols", "Symbol Explorer"),
-    Builtin::new("builtin.xcp.resolution", "Symbol Resolution Manager"),
-    Builtin::new("builtin.xcp.monitor", "XCP Measurement & Monitor"),
-    Builtin::new("builtin.diagnostics", "Diagnostics"),
-    Builtin::new("builtin.send", "Transmit"),
-    Builtin::new("builtin.trigger", "Trigger"),
-    Builtin::new("builtin.bus_statistics", "Bus Statistics").in_measurement(),
-    Builtin::new("builtin.access_audit", "Access & Audit"),
-    Builtin::new("builtin.scripts", "Script Manager"),
-    Builtin::new("builtin.write_console", "Write Console"),
+    Builtin::new("builtin.inspector", "Inspector", ToolbarIcon::Search),
+    Builtin::new("builtin.graphics", "Graphics", ToolbarIcon::Plot).in_measurement(),
+    Builtin::new("builtin.numeric", "Numeric Display", ToolbarIcon::Numeric).in_measurement(),
+    Builtin::new("builtin.signals", "Signal Explorer", ToolbarIcon::Tree),
+    Builtin::new(
+        "builtin.canopen.monitor",
+        "CANopen Monitor",
+        ToolbarIcon::NetworkMonitor,
+    ),
+    Builtin::new(
+        "builtin.canopen",
+        "CANopen Network Explorer",
+        ToolbarIcon::Network,
+    ),
+    Builtin::new("builtin.xcp.symbols", "Symbol Explorer", ToolbarIcon::Symbol),
+    Builtin::new(
+        "builtin.xcp.resolution",
+        "Symbol Resolution Manager",
+        ToolbarIcon::Resolve,
+    ),
+    Builtin::new(
+        "builtin.xcp.monitor",
+        "XCP Measurement & Monitor",
+        ToolbarIcon::Live,
+    ),
+    Builtin::new("builtin.diagnostics", "Diagnostics", ToolbarIcon::Diagnostics),
+    Builtin::new("builtin.send", "Transmit", ToolbarIcon::Transmit),
+    Builtin::new("builtin.trigger", "Trigger", ToolbarIcon::Trigger),
+    Builtin::new(
+        "builtin.bus_statistics",
+        "Bus Statistics",
+        ToolbarIcon::Statistics,
+    )
+    .in_measurement(),
+    Builtin::new("builtin.access_audit", "Access & Audit", ToolbarIcon::Audit),
+    Builtin::new("builtin.scripts", "Script Manager", ToolbarIcon::Script),
+    Builtin::new("builtin.write_console", "Write Console", ToolbarIcon::Console),
 ];
 
 /// Page file name and title used by "Create first page".
@@ -99,6 +123,11 @@ const QUICK_WIDGETS: [&str; 4] = [
 
 fn builtin(kind: &str) -> Option<&'static Builtin> {
     CATALOG.iter().find(|entry| entry.kind == kind)
+}
+
+/// Resolve the visual identity from the registered type, not the user title.
+fn widget_icon(kind: &str) -> ToolbarIcon {
+    builtin(kind).map_or(ToolbarIcon::Plugin, |entry| entry.icon)
 }
 
 fn measurement_widgets(
@@ -1566,6 +1595,7 @@ fn page_menu(
 pub(crate) enum WidgetChromeAction {
     ToggleMaximize(Panel),
     Close(String),
+    Rename { widget: String, title: String },
 }
 
 /// Side length of one square chrome icon button (matches `toolbar_icon`).
@@ -1573,9 +1603,9 @@ fn widget_chrome_icon_side(ui: &egui::Ui) -> f32 {
     ui.spacing().interact_size.y.max(24.0)
 }
 
-/// Width reserved for the two icon actions at the right edge of the chrome.
+/// Width reserved for the three icon actions at the right edge of the chrome.
 fn widget_chrome_actions_width(ui: &egui::Ui) -> f32 {
-    2.0 * widget_chrome_icon_side(ui) + 2.0 * ui.spacing().item_spacing.x
+    3.0 * widget_chrome_icon_side(ui) + 3.0 * ui.spacing().item_spacing.x
 }
 
 pub(crate) fn widget_chrome(
@@ -1586,19 +1616,49 @@ pub(crate) fn widget_chrome(
 ) -> Option<WidgetChromeAction> {
     let mut action = None;
     // The dock tab strip already names the widget, so the chrome is one slim
-    // row: an unlabelled drag handle on the left and compact icon actions on
-    // the right.
+    // row: a type icon in the drag handle and compact icon actions on the right.
     ui.horizontal(|ui| {
         let side = widget_chrome_icon_side(ui);
         let handle_width = (ui.available_width() - widget_chrome_actions_width(ui)).max(0.0);
         let (_, handle) =
             ui.allocate_exact_size(egui::vec2(handle_width, side), egui::Sense::drag());
         handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, binding.title()));
-        let handle = handle.on_hover_text("Drag to another page tab to move this widget");
+        let icon_width = ui.spacing().icon_width;
+        if handle_width >= icon_width {
+            paint_icon(
+                ui.painter(),
+                widget_icon(&binding.instance.kind),
+                egui::pos2(handle.rect.left() + icon_width / 2.0, handle.rect.center().y),
+                icon_width / 16.0,
+                egui::Stroke::new(1.5, ui.visuals().text_color()),
+            );
+        }
+        let kind = builtin(&binding.instance.kind).map_or(
+            binding.instance.kind.as_str(),
+            |entry| entry.label,
+        );
+        let handle = handle.on_hover_text(format!(
+            "{} — {kind}\nDrag to another page tab to move this widget",
+            binding.title()
+        ));
         handle.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
             source: page.to_owned(),
             widget: binding.instance.id.clone(),
         }));
+        let rename = toolbar_icon(
+            ui,
+            ToolbarIcon::Rename,
+            &format!("Rename widget {}", binding.title()),
+            "Rename this widget",
+            None,
+            true,
+        );
+        if let Some(title) = rename_widget_dialog(ui, binding, &rename) {
+            action = Some(WidgetChromeAction::Rename {
+                widget: binding.instance.id.clone(),
+                title,
+            });
+        }
         let (icon, label) = if maximized {
             (ToolbarIcon::Restore, "Restore")
         } else {
@@ -1630,6 +1690,64 @@ pub(crate) fn widget_chrome(
         }
     });
     action
+}
+
+/// Validate a draft against the portable workspace label contract.
+fn valid_widget_title(title: &str) -> bool {
+    !title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control)
+}
+
+/// Keep rename drafts tied to the originating widget and viewport.
+fn rename_widget_dialog(
+    ui: &mut egui::Ui,
+    binding: &Binding,
+    trigger: &egui::Response,
+) -> Option<String> {
+    let draft_id = ui.make_persistent_id(("widget-rename", &binding.instance.id));
+    let opened = trigger.clicked();
+    let mut draft = if opened {
+        binding.title().to_owned()
+    } else {
+        ui.ctx().data(|data| data.get_temp::<String>(draft_id))?
+    };
+    let mut accepted = None;
+    let modal = egui::Modal::new(draft_id.with("dialog")).show(ui.ctx(), |ui| {
+        ui.set_min_width(280.0);
+        ui.heading("Rename widget");
+        let field = ds::text_field(
+            ui,
+            "Widget name",
+            egui::TextEdit::singleline(&mut draft).char_limit(256),
+            false,
+        );
+        if opened {
+            field.request_focus();
+        }
+        let title = draft.trim();
+        let valid = valid_widget_title(title);
+        if !valid {
+            ui.label("Enter a nonempty name of at most 256 UTF-8 bytes.");
+        }
+        let changed = valid && title != binding.title();
+        let enter = (field.has_focus() || field.lost_focus())
+            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            let save = ds::button(ui, ButtonKind::Primary, "Rename", changed);
+            if changed && (save.clicked() || enter) {
+                accepted = Some(title.to_owned());
+            }
+            let cancel = ds::button(ui, ButtonKind::Secondary, "Cancel", true);
+            cancel.clicked() || accepted.is_some()
+        })
+        .inner
+    });
+    if modal.inner || modal.should_close() {
+        ui.ctx().data_mut(|data| data.remove::<String>(draft_id));
+        trigger.request_focus();
+    } else {
+        ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
+    }
+    accepted
 }
 
 pub(crate) struct ProjectPages {
@@ -2585,54 +2703,64 @@ fn widgets_menu(
             }
         });
         let total = model.pages().iter().map(|page| page.widgets.len()).sum();
-        let mut matches = 0;
-        for &Builtin { kind, label, .. } in CATALOG {
-            if !catalog_matches(kind, label, &query) {
-                continue;
-            }
-            matches += 1;
-            let instance = widget("", kind, label);
-            if ds::button(
-                ui,
-                ButtonKind::Quiet,
-                label,
-                total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
-            )
-            .on_disabled_hover_text("Widget or workspace instance limit reached.")
-            .clicked()
-            {
-                match builtin_add_command(page, total, kind, label) {
-                    Ok(add) => {
-                        command = Some(add);
-                        query.clear();
-                        ui.close();
+        egui::ScrollArea::vertical()
+            .id_salt("widget-catalog-results")
+            .max_height(420.0)
+            .show(ui, |ui| {
+                let mut matches = 0;
+                for &Builtin {
+                    kind, label, icon, ..
+                } in CATALOG
+                {
+                    if !catalog_matches(kind, label, &query) {
+                        continue;
                     }
-                    Err(error) => {
-                        ui.label(error);
+                    matches += 1;
+                    let instance = widget("", kind, label);
+                    if icon_action(
+                        ui,
+                        icon,
+                        label,
+                        None,
+                        None,
+                        total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
+                    )
+                    .on_disabled_hover_text("Widget or workspace instance limit reached.")
+                    .clicked()
+                    {
+                        match builtin_add_command(page, total, kind, label) {
+                            Ok(add) => {
+                                command = Some(add);
+                                query.clear();
+                                ui.close();
+                            }
+                            Err(error) => {
+                                ui.label(error);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        if native
-            .iter()
-            .any(|item| catalog_matches(&item.binding.plugin, &item.title, &query))
-        {
-            ui.separator();
-            ui.weak("Plugin widgets");
-        }
-        for item in native {
-            if !catalog_matches(&item.binding.plugin, &item.title, &query) {
-                continue;
-            }
-            matches += 1;
-            if let Some(add) = native_add_button(ui, item, page, total) {
-                command = Some(add);
-                query.clear();
-            }
-        }
-        if matches == 0 {
-            ds::empty_state(ui, "No matching widgets.");
-        }
+                if native
+                    .iter()
+                    .any(|item| catalog_matches(&item.binding.plugin, &item.title, &query))
+                {
+                    ui.separator();
+                    ui.weak("Plugin widgets");
+                }
+                for item in native {
+                    if !catalog_matches(&item.binding.plugin, &item.title, &query) {
+                        continue;
+                    }
+                    matches += 1;
+                    if let Some(add) = native_add_button(ui, item, page, total) {
+                        command = Some(add);
+                        query.clear();
+                    }
+                }
+                if matches == 0 {
+                    ds::empty_state(ui, "No matching widgets.");
+                }
+            });
         ui.ctx().data_mut(|data| data.insert_temp(query_id, query));
     });
     command
@@ -2663,10 +2791,12 @@ fn native_add_button(
     page: &WorkspacePage,
     total: usize,
 ) -> Option<WorkspaceCommand> {
-    if !ds::button(
+    if !icon_action(
         ui,
-        ButtonKind::Quiet,
+        ToolbarIcon::Plugin,
         &widget.title,
+        None,
+        None,
         total < MAX_WORKSPACE_WIDGETS,
     )
     .on_hover_text(&widget.binding.plugin)
@@ -3207,6 +3337,52 @@ mod tests {
     }
 
     #[test]
+    fn widget_icons_follow_kind_not_instance_title() {
+        let icons = CATALOG.iter().map(|entry| entry.icon).collect::<HashSet<_>>();
+        assert_eq!(icons.len(), CATALOG.len());
+        assert_eq!(widget_icon(NATIVE_WIDGET_KIND), ToolbarIcon::Plugin);
+        assert_eq!(widget_icon("unavailable.provider"), ToolbarIcon::Plugin);
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let before = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.instance.id == "trace-1")
+            .unwrap()
+            .clone();
+        pages
+            .apply(WorkspaceCommand::RenameWidget {
+                widget: before.instance.id.clone(),
+                title: "Powertrain CAN".into(),
+            })
+            .unwrap();
+        let after = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.instance.id == "trace-1")
+            .unwrap();
+        assert_eq!(after.title(), "Powertrain CAN");
+        assert_eq!(after.panel(), before.panel());
+        assert_eq!(after.instance.kind, before.instance.kind);
+        assert_eq!(after.instance.configuration, before.instance.configuration);
+        assert_eq!(widget_icon(&after.instance.kind), ToolbarIcon::Columns);
+    }
+
+    #[test]
+    fn widget_rename_title_respects_portable_label_bounds() {
+        assert!(valid_widget_title("Engine CAN"));
+        assert!(!valid_widget_title(""));
+        assert!(!valid_widget_title("a\nb"));
+        assert!(valid_widget_title(&"ä".repeat(128)));
+        assert!(!valid_widget_title(&"ä".repeat(129)));
+    }
+
+    #[test]
     fn catalog_search_matches_names_and_protocols_without_changing_widget_kinds() {
         assert!(catalog_matches(
             "builtin.xcp.monitor",
@@ -3296,7 +3472,7 @@ mod tests {
                 });
                 output.textures_delta.clear();
                 assert!((24.0..40.0).contains(&height), "chrome row height {height}");
-                assert!(width_reserved >= 48.0);
+                assert!(width_reserved >= 72.0);
             }
         }
     }
