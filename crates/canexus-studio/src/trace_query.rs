@@ -188,6 +188,9 @@ pub(crate) struct QueryResult {
     pub(crate) entries: Vec<Entry>,
     /// Frames that were only on disk at query time, referenced by `slot`.
     spilled: Vec<Observed<CanFrame>>,
+    /// One actual predecessor per aggregated Fixed identity, keyed by its
+    /// latest sequence; bounded by MAX_IDENTITIES, never the history length.
+    fixed_previous: HashMap<u64, Observed<CanFrame>>,
     /// All rows that matched (more than `entries.len()` when truncated).
     pub(crate) total_matches: u64,
     /// Events read, from disk and RAM.
@@ -230,6 +233,9 @@ pub(crate) struct RowStat {
     pub(crate) count: u64,
     pub(crate) cycle_ticks: Option<u64>,
     pub(crate) delta_ns: Option<u64>,
+    /// Retained predecessor copied with this page, not another result's row.
+    pub(crate) previous: Option<Observed<CanFrame>>,
+    pub(crate) gap_since_previous: bool,
 }
 
 /// A page of a result, materialised.
@@ -304,6 +310,8 @@ struct Cand<K> {
 #[derive(Clone)]
 struct Agg {
     latest: Observed<CanFrame>,
+    previous: Option<Observed<CanFrame>>,
+    latest_before_failed_scan: bool,
     first_sequence: u64,
     count: u64,
     cycle_ticks: Option<u64>,
@@ -452,6 +460,8 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
             std::collections::hash_map::Entry::Occupied(mut slot) => {
                 let agg = slot.get_mut();
                 agg.cycle_ticks = cycle_ms(&agg.latest, event);
+                agg.previous = (!agg.latest_before_failed_scan).then_some(agg.latest);
+                agg.latest_before_failed_scan = false;
                 agg.latest = *event;
                 agg.count = agg.count.saturating_add(1);
             }
@@ -462,6 +472,8 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                 }
                 slot.insert(Agg {
                     latest: *event,
+                    previous: None,
+                    latest_before_failed_scan: false,
                     first_sequence: event.id.sequence,
                     count: 1,
                     cycle_ticks: None,
@@ -484,7 +496,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                 count: agg.count,
                 cycle_ticks: agg.cycle_ticks,
                 delta_ns: None,
-                previous: None,
+                previous: agg.previous.as_ref(),
                 gap_since_previous: false,
             };
             let spilled = agg.latest.id.sequence < self.ram_oldest;
@@ -521,6 +533,13 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
             Ok(found) => gaps.extend(found),
             Err(SpillError::Cancelled) => return Err(QueryError::Cancelled),
             Err(error) => {
+                // A failed range has no trustworthy positional evidence.
+                // Discard predecessor pairs accumulated so far and prevent
+                // the next observation of an identity crossing this boundary.
+                for aggregate in self.aggregates.values_mut() {
+                    aggregate.previous = None;
+                    aggregate.latest_before_failed_scan = true;
+                }
                 notes.push(format!(
                     "Disk history could not be searched ({error:?}); only RAM is included."
                 ));
@@ -713,6 +732,16 @@ fn finish_scan<'a, K: SortKey<'a>>(
         .done
         .store(scanner.scanned, Ordering::Relaxed);
     let entries: Vec<Entry> = scanner.cands.iter().map(|cand| cand.entry).collect();
+    let fixed_previous: HashMap<_, _> = aggregates
+        .iter()
+        .flat_map(|aggregates| aggregates.values())
+        .filter_map(|aggregate| {
+            aggregate
+                .previous
+                .map(|previous| (aggregate.latest.id.sequence, previous))
+        })
+        .collect();
+    let previous_bytes = fixed_previous.capacity() * (size_of::<(u64, Observed<CanFrame>)>() + 8);
     let live = if allow_live {
         live::LiveState::from_scan(
             spec,
@@ -727,11 +756,13 @@ fn finish_scan<'a, K: SortKey<'a>>(
     let live_bytes = live.as_ref().map_or(0, live::LiveState::bytes);
     let memory_bytes = entries.capacity() * size_of::<Entry>()
         + scanner.spilled.capacity() * size_of::<Observed<CanFrame>>()
-        + live_bytes;
+        + live_bytes
+        + previous_bytes;
     Ok(QueryResult {
         mode: spec.mode,
         entries,
         spilled: scanner.spilled,
+        fixed_previous,
         total_matches: scanner.total,
         scanned_events: scanner.scanned,
         newest_sequence,
@@ -743,6 +774,7 @@ fn finish_scan<'a, K: SortKey<'a>>(
         peak_bytes: scanner
             .peak_bytes
             .saturating_add(live_bytes)
+            .saturating_add(previous_bytes)
             .max(memory_bytes),
         live,
         incremental_events: None,
@@ -788,7 +820,7 @@ pub(crate) fn fetch_page(
             continue;
         };
         events.push(*event);
-        stats.push(row_stat(result.mode, entry));
+        stats.push(row_stat(result, entry));
     }
     Ok(PageRows {
         events: events.into(),
@@ -798,21 +830,33 @@ pub(crate) fn fetch_page(
     })
 }
 
-fn row_stat(mode: TraceMode, entry: &Entry) -> RowStat {
+fn row_stat(result: &QueryResult, entry: &Entry) -> RowStat {
     let aux = (entry.aux != NONE).then_some(entry.aux);
-    match mode {
+    match result.mode {
         TraceMode::Chronological => RowStat {
             first_sequence: entry.first,
             count: 1,
             cycle_ticks: None,
             delta_ns: aux,
+            previous: None,
+            gap_since_previous: false,
         },
-        TraceMode::Fixed => RowStat {
-            first_sequence: entry.first,
-            count: entry.count,
-            cycle_ticks: aux,
-            delta_ns: None,
-        },
+        TraceMode::Fixed => {
+            let previous = result.fixed_previous.get(&entry.seq).copied();
+            let gap_since_previous = previous.as_ref().is_some_and(|previous| {
+                result.gaps.iter().any(|gap| {
+                    gap.first_sequence < entry.seq && gap.last_sequence > previous.id.sequence
+                })
+            });
+            RowStat {
+                first_sequence: entry.first,
+                count: entry.count,
+                cycle_ticks: aux,
+                delta_ns: None,
+                previous,
+                gap_since_previous,
+            }
+        }
     }
 }
 

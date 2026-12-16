@@ -272,6 +272,7 @@ fn append_chronological(
         }),
         entries,
         spilled: Vec::new(),
+        fixed_previous: HashMap::new(),
         total_matches,
         scanned_events: previous.scanned_events + added.len() as u64,
         newest_sequence: added.last().map(|event| event.id.sequence),
@@ -320,7 +321,7 @@ fn materialise<'a>(
     let mut stats = Vec::with_capacity(to - from);
     for entry in &result.entries[from..to] {
         events.push(*event(entry.seq)?);
-        stats.push(row_stat(result.mode, entry));
+        stats.push(row_stat(result, entry));
     }
     Some((
         page,

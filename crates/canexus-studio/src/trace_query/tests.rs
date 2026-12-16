@@ -270,6 +270,53 @@ fn fixed_query_aggregates_the_whole_history_not_one_page() {
 }
 
 #[test]
+fn fixed_history_predecessors_follow_aggregate_identity_across_result_pages() {
+    let events: Vec<_> = (0..6_000).map(traffic).collect();
+    let expected = project_rows(&events, TraceMode::Fixed);
+    let source = archive_source(history_of(6_000, 128));
+    let view = controls(|c| {
+        c.id = "100..107".into();
+        c.sort = Column::Data;
+        c.descending = true;
+    });
+    let mut result = run(request(spec(TraceMode::Fixed, &view, 1000), source.clone())).unwrap();
+    assert!(result.entries.len() > 7);
+    assert!(result.fixed_previous.len() <= MAX_IDENTITIES);
+    let cancel = CancelToken::new();
+    for start in (0..result.entries.len()).step_by(7) {
+        let page = fetch_page(&result, &source, start, 7, &cancel).unwrap();
+        for (event, stat) in page.events.iter().zip(page.stats.iter()) {
+            let row = expected
+                .iter()
+                .find(|row| row.event.id == event.id)
+                .unwrap();
+            assert_eq!(stat.previous.as_ref(), row.previous);
+            assert!(!stat.gap_since_previous);
+        }
+    }
+
+    let page = fetch_page(&result, &source, 7, 1, &cancel).unwrap();
+    let previous = page.stats[0].previous.as_ref().unwrap();
+    let current = &page.events[0];
+    assert!(current.id.sequence > previous.id.sequence + 1);
+    result.gaps.push(SpillGap {
+        first_sequence: previous.id.sequence + 1,
+        last_sequence: previous.id.sequence + 1,
+        events: 1,
+        reason: canexus_core::trace_spill::GapReason::Unavailable,
+    });
+    let fenced = fetch_page(&result, &source, 7, 1, &cancel).unwrap();
+    assert!(fenced.stats[0].gap_since_previous);
+    let mut row = TraceRow::new(&fenced.events[0]);
+    row.previous = fenced.stats[0].previous.as_ref();
+    row.gap_since_previous = fenced.stats[0].gap_since_previous;
+    assert!(matches!(
+        crate::trace_change::row_change(&[], &row),
+        crate::trace_change::Change::Unknown(_)
+    ));
+}
+
+#[test]
 fn spilled_and_ram_history_are_searched_together() {
     let dir = tempfile::tempdir().unwrap();
     let (spill, history) = evicted_history(dir.path(), 40, 16 << 20);

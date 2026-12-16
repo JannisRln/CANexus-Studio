@@ -225,3 +225,7 @@ No mandatory A2L workflow or generated per-symbol Git changes, custom Git implem
 ## Owner refinement (2026-12-15)
 
 [REQ-XCP-UX-014–016 and REQ-GIT-011–015](xcp-workspace.md) require impact-based default comparisons, retention and exact compatible re-resolution of missing references, optional stable aliases with explicit repair, and safe default auto-reload. Optional discovered symbol/metadata groups may use configured roots without central per-file lists. Preserve ELF-first/optional A2L, explicit pointer access, current binding validation and ECU identity policy; no address-only configuration diffs or automatic fuzzy substitution.
+
+## Owner extension — firmware providers (2026-12-16)
+
+[REQ-FW-001–020](firmware-providers.md) refine standard type normalization, compiler/ABI evidence, extensible providers, independent artifact/ECU identity and conditional typed access. They preserve raw structural facts, existing operation gates and the one resident catalog; no vendor plugin is required for standard-supported types. See DEV-043 for delivery ownership.
