@@ -7,7 +7,7 @@
 //! through [`crate::signals::SignalWorkspace::apply_project_dbcs`]; the other
 //! kinds are listed with their status.
 
-use crate::toolbar_icons::{icon_button, small_icon_button};
+use crate::toolbar_icons::icon_button;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},

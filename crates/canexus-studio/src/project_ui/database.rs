@@ -193,7 +193,9 @@ impl ProjectUi {
             } else if !enabled {
                 (StatusKind::Neutral, if global { "Globally disabled" } else { "Disabled" })
             } else if let Some(entry) = &entry {
-                if !entry.diagnostics.is_empty() || entry.lossy_text {
+                if entry.diagnostics.iter().any(|diagnostic| diagnostic.severity == canexus_core::dbc::import::DbcSeverity::Error) {
+                    (StatusKind::Error, "Import errors")
+                } else if !entry.diagnostics.is_empty() || entry.lossy_text {
                     (StatusKind::Warning, "Import diagnostics")
                 } else if active {
                     (StatusKind::Success, "Active")
@@ -488,13 +490,16 @@ impl ProjectUi {
             }
         });
         let project_path = self.open.as_ref().expect("database project open").instance.project_file().to_owned();
+        let name_width = (ui.available_width() - 490.0).clamp(150.0, 520.0);
         egui::ScrollArea::horizontal().id_salt("database-columns").auto_shrink([false, true]).show(ui, |ui| {
             ds::table(ui, "database-table", true, |ui| {
                 if channel.is_some() {
                     ds::table_header(ui, "Priority");
                 }
                 ds::table_header(ui, if channel.is_some() { "On" } else { "Global" });
-                ds::table_header(ui, "Database");
+                ui.allocate_ui_with_layout(egui::vec2(name_width, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ds::table_header(ui, "Database");
+                });
                 ds::table_header(ui, "Messages");
                 ds::table_header(ui, "Signals");
                 ds::table_header(ui, if channel.is_some() { "Collisions" } else { "Channels" });
@@ -519,7 +524,8 @@ impl ProjectUi {
                             ui.ctx().request_repaint();
                         }
                         let selected = view.selected.as_ref() == Some(&row.path);
-                        let response = ui.add(
+                        let response = ui.add_sized(
+                            [name_width, ui.spacing().interact_size.y],
                             egui::Button::selectable(selected, name(&row.path))
                                 .sense(egui::Sense::click_and_drag()),
                         ).on_hover_text(&row.path);
@@ -692,6 +698,9 @@ impl ProjectUi {
             }
             if let Some(path) = view.selected.clone().filter(|path| self.dbc_draft.library.contains(path)) {
                 ui.add_enabled_ui(editable, |ui| {
+                    ds::form_menu(ui, "Assign channels…", |ui| {
+                        self.assignment_menu(ui, &path, &channels);
+                    });
                     ds::icon_menu(ui, ToolbarIcon::More, "Actions", |ui| {
                         self.database_actions(ui, view, &path, &channels);
                     });
@@ -710,7 +719,7 @@ impl ProjectUi {
                 }
             });
         });
-        let compact = ui.available_width() < 660.0;
+        let compact = ui.available_width() < 850.0;
         if compact {
             self.database_navigation(ui, view, &channels, editable, true);
         }

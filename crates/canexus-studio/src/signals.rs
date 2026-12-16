@@ -1391,6 +1391,7 @@ impl SignalWorkspace {
                             &mut selection,
                             index,
                             rows,
+                            &self.project_ids,
                         );
                     });
                 }
@@ -2136,13 +2137,14 @@ fn row_ui(
     selection: &mut crate::trace_filter_ui::SourceSelection,
     index: usize,
     rows: &[Row],
+    project_ids: &HashSet<u64>,
 ) {
     match row {
         Row::Dbc(slot_index) => {
             let Some(slot) = slots.get(slot_index) else {
                 return;
             };
-            dbc_header(ui, slot_index, slot, slots.len(), actions);
+            dbc_header(ui, slot_index, slot, slots.len(), actions, project_ids.contains(&slot.entry.id.get()));
         }
         Row::Diagnostic(slot_index, index) => {
             let Some(diagnostic) = slots
@@ -2305,6 +2307,7 @@ fn dbc_header(
     slot: &DbcSlot,
     count: usize,
     actions: &mut Vec<Action>,
+    project_owned: bool,
 ) {
     let id = slot.entry.id;
     if ui
@@ -2316,8 +2319,8 @@ fn dbc_header(
     }
     let mut enabled = slot.enabled;
     if ui
-        .checkbox(&mut enabled, "")
-        .on_hover_text("Enabled; disabled DBCs keep their priority")
+        .add_enabled(!project_owned, egui::Checkbox::new(&mut enabled, ""))
+        .on_hover_text(if project_owned { "Change activation in the Database widget" } else { "Enabled; disabled DBCs keep their priority" })
         .changed()
     {
         actions.push(Action::SetEnabled(id, enabled));
@@ -2334,11 +2337,13 @@ fn dbc_header(
     ))
     .on_hover_text(format!("Source file: {source}"));
     let mut scope = slot.scope;
-    if scope_combo(ui, ("scope", id.get()), &mut scope) {
+    if project_owned {
+        ui.weak(slot.scope.label()).on_hover_text("Manage assignments in Database");
+    } else if scope_combo(ui, ("scope", id.get()), &mut scope) {
         actions.push(Action::SetScope(id, scope));
     }
     if ui
-        .add_enabled(index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
+        .add_enabled(!project_owned && index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
         .on_hover_text("Higher priority wins ID collisions")
         .clicked()
     {
@@ -2346,7 +2351,7 @@ fn dbc_header(
     }
     if ui
         .add_enabled(
-            index + 1 < count,
+            !project_owned && index + 1 < count,
             small_icon_button(ToolbarIcon::ArrowDown, "Down"),
         )
         .clicked()
@@ -2354,7 +2359,7 @@ fn dbc_header(
         actions.push(Action::MoveDown(id));
     }
     if ui
-        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+        .add_enabled(!project_owned, small_icon_button(ToolbarIcon::Delete, "Remove"))
         .clicked()
     {
         actions.push(Action::Remove(id));

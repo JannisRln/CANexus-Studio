@@ -2327,6 +2327,160 @@ def verify_canopen_descriptions():
     print("Passed CANopen native diagnostic tabs, independent filters and empty-capture state", flush=True)
 
 
+def create_database_fixture(state, theme, comfortable):
+    """Create real portable files; no preview-only application renderer."""
+    project = state / "database-fixture"
+    pages = project / "canexus" / "pages"
+    pages.mkdir(parents=True)
+    state_dir = state / "canexus-studio"
+    state_dir.mkdir()
+    manifest = project / "canexus.toml"
+    manifest.write_text("""schema_version = 1
+[project]
+name = "Database qualification"
+[resources]
+dbc = ["Powertrain.dbc", "Diagnostics.dbc", "Body.dbc", "Spare.dbc", "Missing.dbc"]
+[channels.CAN1]
+type = "can"
+bitrate = 500000
+dbc = ["Powertrain.dbc", "Diagnostics.dbc"]
+[channels.CAN2]
+type = "canfd"
+bitrate = 500000
+data_bitrate = 2000000
+dbc = ["Body.dbc", "Diagnostics.dbc"]
+[channels.CAN3]
+type = "can"
+bitrate = 500000
+dbc = ["Powertrain.dbc", "Missing.dbc"]
+[channels.CAN4]
+type = "can"
+bitrate = 500000
+""", encoding="utf-8")
+    for database in ("Powertrain", "Diagnostics", "Body", "Spare"):
+        (project / f"{database}.dbc").write_text(
+            f'VERSION ""\nBO_ 291 {database}: 8 ECU\n'
+            ' SG_ Speed : 0|16@1+ (0.1,0) [0|100] "km/h" ECU\n',
+            encoding="utf-8",
+        )
+    (pages / "database.toml").write_text("""schema_version = 1
+[page]
+id = "database"
+name = "Databases"
+floating = false
+root = "root"
+[[page.widgets]]
+id = "database-widget"
+type = "builtin.database"
+title = "Database"
+configuration_version = 1
+configuration = ""
+[[page.nodes]]
+id = "root"
+kind = "tabs"
+widgets = ["database-widget"]
+""", encoding="utf-8")
+    (state_dir / "recent-projects.json").write_text(json.dumps({
+        "schema_version": 1,
+        "projects": [{"name": "Database qualification", "path": str(manifest), "pinned": False}],
+    }), encoding="utf-8")
+    (state_dir / "shell-preferences.json").write_text(json.dumps({
+        "version": 1,
+        "groups": [{"group": group, "visible": True}
+                   for group in ("project", "measurement", "recording")],
+        "comfortable": comfortable,
+        "theme": theme,
+    }), encoding="utf-8")
+    return manifest
+
+
+def database_action(name):
+    """Click a visible, enabled native accessible by its semantic name."""
+    node = poll(lambda nodes: next((
+        node for role, label, node in nodes
+        if label == name and role in ("button", "toggle button", "check box", "page tab")
+        and node.get_state_set().contains(Atspi.StateType.ENABLED)
+    ), None), f"database action {name!r} missing")
+    rect = node.get_extents(Atspi.CoordType.SCREEN)
+    assert rect.width > 0 and rect.height > 0, name
+    subprocess.run(["xdotool", "mousemove", str(rect.x + rect.width // 2),
+                    str(rect.y + rect.height // 2), "click", "1"], check=True, timeout=5)
+
+
+def capture_database_evidence(binary, window, scenario):
+    """Capture the real installed app, bind the PNG to exact build and fixture."""
+    import hashlib
+
+    destination = Path(os.environ["CANEXUS_DATABASE_EVIDENCE_DIR"])
+    destination.mkdir(parents=True, exist_ok=True)
+    variant = os.environ["CANEXUS_DATABASE_VARIANT"]
+    png = destination / f"{variant}-{scenario}.png"
+    time.sleep(0.25)
+    subprocess.run(["import", "-window", window, str(png)], check=True, timeout=10)
+    dimensions = subprocess.check_output(
+        ["identify", "-format", "%w %h %k", str(png)], text=True, timeout=5,
+    ).split()
+    width, height, colors = map(int, dimensions)
+    assert width >= 740 and height >= 420 and colors >= 32, dimensions
+    identity = json.loads(subprocess.check_output([binary, "--build-info"], text=True, timeout=5))
+    checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=5).strip()
+    assert identity["commit"] == checkout, (identity, checkout)
+    record = {
+        "schema_version": 1, "commit": checkout, "build": identity,
+        "backend": "X11/Xvfb", "platform": "linux",
+        "scale": float(os.environ["WINIT_X11_SCALE_FACTOR"]),
+        "theme": os.environ["CANEXUS_DATABASE_THEME"],
+        "density": os.environ["CANEXUS_DATABASE_DENSITY"],
+        "fixture": "database-fixture", "scenario": scenario,
+        "physical_size": [width, height],
+        "logical_size": [width / float(os.environ["WINIT_X11_SCALE_FACTOR"]),
+                         height / float(os.environ["WINIT_X11_SCALE_FACTOR"])],
+        "png_sha256": hashlib.sha256(png.read_bytes()).hexdigest(),
+    }
+    png.with_suffix(".json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+
+
+def verify_database_workbench(binary, window):
+    state = Path(os.environ["XDG_STATE_HOME"])
+    manifest = state / "database-fixture" / "canexus.toml"
+    original = manifest.read_bytes()
+    theme = os.environ["CANEXUS_DATABASE_THEME"].title()
+    density = os.environ["CANEXUS_DATABASE_DENSITY"].title()
+    find(f"{theme} · {density}", "label")
+    database_action("Database qualification")
+    find("Database", "page tab")
+    find("Configuration saved", "label")
+    # The unassigned Spare file must be imported for inspection, not decoding.
+    poll(lambda nodes: True if any(n == "5 databases · 6 assignments" for _, n, _ in nodes)
+         and any(n == "Available" for _, n, _ in nodes)
+         and any(n == "missing" for _, n, _ in nodes) else None,
+         "database library did not settle with an unassigned and a missing resource", timeout=15)
+    capture_database_evidence(binary, window, "library")
+    if os.environ["CANEXUS_DATABASE_VARIANT"] == "dark-compact-narrow":
+        assert manifest.read_bytes() == original
+        return
+    database_action("CAN1")
+    find("1 shadowed", "label")
+    capture_database_evidence(binary, window, "channel")
+    database_action("Activate Powertrain.dbc on CAN1")
+    find("Disabled", "label")
+    poll(lambda nodes: True if not any(n == "1 shadowed" for _, n, _ in nodes) else None,
+         "disabling higher priority database did not update conflict plan")
+    capture_database_evidence(binary, window, "disabled")
+    database_action("CAN3")
+    find("missing", "label")
+    capture_database_evidence(binary, window, "missing")
+    assert manifest.read_bytes() == original, "runtime activation wrote portable project file"
+    database_action("Database library")
+    database_action("Globally activate Diagnostics.dbc")
+    find("Globally disabled", "label")
+    assert manifest.read_bytes() == original, "global activation wrote portable project file"
+    database_action("CAN4")
+    find("No database assigned", "label")
+    capture_database_evidence(binary, window, "empty-channel")
+    print("Passed native Database navigation, conflict analysis and temporary activation")
+
+
 def run_on_display(binary, phase):
     global Atspi, GLib, current_app
     import gi
@@ -2346,7 +2500,7 @@ def run_on_display(binary, phase):
         )
     Atspi.init()
     with TemporaryFile(mode="w+b") as output:
-        command = [binary] if phase in ("project-start", "project-start-restart") else [binary, "--demo-workspace"]
+        command = [binary] if phase in ("project-start", "project-start-restart", "database") else [binary, "--demo-workspace"]
         app = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
         current_app = app
         try:
@@ -2358,7 +2512,14 @@ def run_on_display(binary, phase):
             if len(windows) != 1:
                 raise AssertionError(f"expected one application window, got {windows}")
             subprocess.run(["xdotool", "windowfocus", windows[0]], check=True, timeout=5)
-            if phase in ("project-start", "project-start-restart"):
+            if phase == "database":
+                scale = float(os.environ["WINIT_X11_SCALE_FACTOR"])
+                width = int(os.environ.get("CANEXUS_DATABASE_WIDTH", "1260"))
+                height = int(os.environ.get("CANEXUS_DATABASE_HEIGHT", "760"))
+                subprocess.run(["xdotool", "windowsize", windows[0], str(round(width * scale)),
+                                str(round(height * scale))], check=True, timeout=5)
+                verify_database_workbench(binary, windows[0])
+            elif phase in ("project-start", "project-start-restart"):
                 verify_project_start(restart=phase == "project-start-restart")
             elif phase == "trace-columns":
                 verify_trace_columns(app)
@@ -2493,7 +2654,7 @@ def main():
                                              "trace-preferences", "trace-preferences-restart",
                                              "floating-panels", "monitor-recovery", "monitor-recovery-restart",
                                              "setup-workflow", "trace-live", "trace-loss", "canopen-descriptions",
-                                             "project-start", "project-start-restart"),
+                                             "project-start", "project-start-restart", "database"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--trace-columns", action="store_true",
                         help="run opt-in Trace width, reorder, isolation, reset, and persistence UI E2E")
@@ -2515,12 +2676,35 @@ def main():
                         help="uniform X11 scale for --monitor-recovery (default 1.0)")
     parser.add_argument("--canopen-descriptions", action="store_true",
                         help="run native CANopen EDS/PDO workbench acceptance")
+    parser.add_argument("--database-evidence", type=Path,
+                        help="exercise production Database and capture native screenshot evidence")
     args = parser.parse_args()
     if args.monitor_scale != 1.0 and not args.monitor_recovery:
         parser.error("--monitor-scale requires --monitor-recovery")
     binary = args.binary.resolve(strict=True)
     if args.phase:
         run_on_display(binary, args.phase)
+        return
+
+    if args.database_evidence:
+        evidence = args.database_evidence.resolve()
+        for variant, theme, comfortable, scale, width, height in (
+            ("dark-compact", "dark", False, 1.0, 1260, 760),
+            ("light-comfortable", "light", True, 1.0, 1260, 760),
+            ("dark-compact-narrow", "dark", False, 1.0, 780, 640),
+            ("light-compact-hidpi", "light", False, 1.5, 1260, 760),
+        ):
+            with TemporaryDirectory(prefix="canexus-x11-database-") as directory:
+                state = Path(directory)
+                create_database_fixture(state, theme, comfortable)
+                run_isolated(binary, "database", state, {
+                    "CANEXUS_DATABASE_EVIDENCE_DIR": str(evidence),
+                    "CANEXUS_DATABASE_VARIANT": variant,
+                    "CANEXUS_DATABASE_THEME": theme,
+                    "CANEXUS_DATABASE_DENSITY": "comfortable" if comfortable else "compact",
+                    "CANEXUS_DATABASE_WIDTH": str(width),
+                    "CANEXUS_DATABASE_HEIGHT": str(height),
+                }, scale=scale)
         return
 
     if args.canopen_descriptions:
