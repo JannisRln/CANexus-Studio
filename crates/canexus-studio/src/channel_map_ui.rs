@@ -5,9 +5,9 @@
 //! store I/O (load, set, remove, save) runs on a short-lived worker thread;
 //! the UI thread only polls the result and re-resolves the declared channels.
 //!
-//! A mapping only says where a channel would be connected. It never arms
-//! transmission and never selects a transmit device (DEV-DEC-016); this
-//! module does not touch the Send panel or the TX scheduler.
+//! A mapping only says where a channel would be connected. Automatic mapping
+//! may fill unambiguous missing assignments but never opens a channel, starts
+//! a measurement or authorizes transmission (REQ-TX-020).
 
 use std::{
     collections::BTreeMap,
@@ -29,7 +29,8 @@ use crate::{
         Radius, Spacing, TypographyRole,
     },
     hardware_source::{
-        project_channels, resolve_vector_mapping, vector_channel_timing, ChannelRequest, ChannelRow,
+        project_channels, resolve_vector_mapping, vector_channel_timing, ChannelRequest,
+        ChannelRow, MAX_HARDWARE_CHANNELS,
     },
 };
 
@@ -186,6 +187,174 @@ fn vector_mapping_evidence<'a>(
     Ok(endpoint)
 }
 
+/// Returns one adapter's uniquely identified controllers in stable physical order.
+/// Without an existing adapter identity, multiple adapters are ambiguous.
+fn unique_vector_rows(devices: &[ChannelRow], adapter: Option<u32>) -> Option<Vec<&ChannelRow>> {
+    let serial = adapter.or_else(|| devices.first().map(|row| row.device.device_id))?;
+    if adapter.is_none() && devices.iter().any(|row| row.device.device_id != serial) {
+        return None;
+    }
+    let mut rows: Vec<_> = devices
+        .iter()
+        .filter(|row| row.device.device_id == serial)
+        .collect();
+    rows.sort_by_key(|row| row.device.controller);
+    if rows.is_empty()
+        || rows.iter().enumerate().any(|(index, row)| {
+            rows[..index].iter().any(|other| {
+                other.device.controller == row.device.controller
+                    || other.device.channel == row.device.channel
+            })
+        })
+    {
+        return None;
+    }
+    Some(rows)
+}
+
+fn vector_selector(row: &ChannelRow) -> Option<DeviceSelector> {
+    DeviceSelector::new(
+        "vector",
+        &row.device.device_id.to_string(),
+        Some(&format!("controller:{}", row.device.controller)),
+    )
+    .ok()
+}
+
+/// Creates the initial logical names for a new project from one supported
+/// adapter. Controller order, not the driver's global channel index, is stable.
+/// No bitrate or CAN FD bus mode is inferred from adapter capabilities.
+pub(crate) fn initial_vector_assignments(devices: &[ChannelRow]) -> Vec<(String, DeviceSelector)> {
+    let Some(rows) = unique_vector_rows(devices, None) else {
+        return Vec::new();
+    };
+    if rows.len() > MAX_HARDWARE_CHANNELS {
+        return Vec::new();
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| Some((format!("CAN{}", index + 1), vector_selector(row)?)))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// Fills a complete, uniquely determined set of missing assignments only.
+/// Existing mapped channels pin the adapter and retain their exact selectors.
+/// A forced choice can remove a candidate from another channel (e.g. FD vs
+/// Classic CAN); if ambiguity remains, publish nothing instead of guessing.
+fn automatic_vector_assignments(
+    project: &LoadedProject,
+    rows: &[DisplayRow],
+    devices: &[ChannelRow],
+) -> Vec<(String, DeviceSelector)> {
+    if project.definition.channels.len() > MAX_HARDWARE_CHANNELS
+        || project
+            .diagnostics
+            .iter()
+            .any(|d| d.key_path == "channels" || d.key_path.starts_with("channels."))
+    {
+        return Vec::new();
+    }
+
+    let mut adapter = None;
+    let mut reserved = Vec::new();
+    let mut missing = Vec::new();
+    for row in rows {
+        if let Some(selector) = &row.selector {
+            reserved.push(selector);
+        }
+        if !row.declared {
+            continue;
+        }
+        let Some(definition) = project.definition.channels.get(&row.name) else {
+            return Vec::new();
+        };
+        match (row.label, row.selector.as_ref()) {
+            (StateLabel::Mapped, Some(selector)) => {
+                let Ok(endpoint) =
+                    vector_mapping_evidence(&row.name, definition, selector, devices)
+                else {
+                    return Vec::new();
+                };
+                let serial = endpoint.device.device_id;
+                if adapter.is_some_and(|existing| existing != serial) {
+                    return Vec::new();
+                }
+                adapter = Some(serial);
+            }
+            (StateLabel::Unmapped, None) => missing.push((&row.name, definition)),
+            _ => return Vec::new(),
+        }
+    }
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let Some(endpoints) = unique_vector_rows(devices, adapter) else {
+        return Vec::new();
+    };
+    let mut choices: Vec<_> = missing
+        .into_iter()
+        .map(|(name, definition)| {
+            let candidates: Vec<_> = endpoints
+                .iter()
+                .filter(|row| vector_channel_timing(name, definition, row).is_ok())
+                .filter_map(|row| vector_selector(row))
+                .filter(|selector| !reserved.iter().any(|used| selector.overlaps(used)))
+                .collect();
+            (name, candidates)
+        })
+        .collect();
+    let mut assignments = Vec::new();
+    while !choices.is_empty() {
+        if choices.iter().any(|(_, candidates)| candidates.is_empty()) {
+            return Vec::new();
+        }
+        let Some(index) = choices
+            .iter()
+            .position(|(_, candidates)| candidates.len() == 1)
+        else {
+            return Vec::new();
+        };
+        let (name, mut candidates) = choices.remove(index);
+        let Some(selector) = candidates.pop() else {
+            return Vec::new();
+        };
+        for (_, remaining) in &mut choices {
+            remaining.retain(|candidate| !candidate.overlaps(&selector));
+        }
+        assignments.push((name.clone(), selector));
+    }
+    assignments
+}
+
+/// Persists newly generated assignments in one machine-local store publication.
+/// A reused project path may already have local mappings; never overwrite them.
+pub(crate) fn save_initial_assignments(
+    path: &Path,
+    project: &LoadedProject,
+    assignments: &[(String, DeviceSelector)],
+) -> Result<bool, MapError> {
+    let key = ProjectKey::from_project(project)?;
+    let mut map = LocalChannelMap::load(path)?;
+    if map
+        .resolve(project)?
+        .iter()
+        .any(|row| !matches!(row.state, ChannelState::Unmapped))
+    {
+        return Ok(false);
+    }
+    for (name, selector) in assignments {
+        map.set_mapping(&key, Some(&project.definition.name), name, selector.clone())?;
+    }
+    if ProjectKey::from_project(project)? != key {
+        return Err(MapError::InvalidKey(
+            "project location changed during mapping operation; reload project".into(),
+        ));
+    }
+    map.save(path)?;
+    Ok(true)
+}
+
 /// User-facing text for a store error. Failed loads and saves never modify the
 /// file, which the text says explicitly where it matters.
 pub(crate) fn error_text(error: &MapError, path: &Path) -> String {
@@ -208,6 +377,9 @@ enum Op {
     },
     Remove {
         channel: String,
+    },
+    AutoAssign {
+        devices: Vec<ChannelRow>,
     },
 }
 
@@ -239,6 +411,33 @@ fn run_op(path: &Path, request: &Request) -> JobResult {
         }
         Op::Remove { channel } => {
             map.remove_mapping(&key, channel);
+            map.save(path)?;
+        }
+        Op::AutoAssign { devices } => {
+            // Recompute from the current store, not a stale UI snapshot.
+            let before = map.resolve(&request.project)?;
+            let assignments =
+                automatic_vector_assignments(&request.project, &display_rows(&before), devices);
+            if assignments.is_empty() {
+                return Ok(before);
+            }
+            for (name, selector) in assignments {
+                map.set_mapping(
+                    &key,
+                    Some(&request.project.definition.name),
+                    &name,
+                    selector,
+                )?;
+            }
+            let after = map.resolve(&request.project)?;
+            if project_channels(&request.project, &display_rows(&after), devices).is_err() {
+                return Ok(before);
+            }
+            if ProjectKey::from_project(&request.project)? != key {
+                return Err(MapError::InvalidKey(
+                    "project location changed during mapping operation; reload project".into(),
+                ));
+            }
             map.save(path)?;
         }
     }
@@ -317,6 +516,7 @@ pub(crate) struct ChannelMapUi {
     revision: u64,
     worker: Option<(u64, mpsc::Receiver<JobResult>)>,
     queued: Option<Request>,
+    pending_auto: Option<Vec<ChannelRow>>,
     loaded: bool,
     rows: Vec<DisplayRow>,
     drafts: BTreeMap<String, Draft>,
@@ -351,11 +551,17 @@ impl ChannelMapUi {
         self.generation += 1;
         self.revision += 1;
         self.project = None;
+        self.pending_auto = None;
         self.loaded = false;
         self.rows.clear();
         self.drafts.clear();
         self.message = None;
         self.error = None;
+    }
+
+    /// Machine-local store path, for the new-project creation worker.
+    pub(crate) fn store_path(&self) -> Option<&Path> {
+        self.store_path.as_deref()
     }
 
     /// Current saved mapping rows.
@@ -377,6 +583,7 @@ impl ChannelMapUi {
     /// Resets the editor for a newly opened project and queues the store load.
     /// Nothing here touches the filesystem; the key is built on the worker.
     pub(crate) fn start_load(&mut self, project: &LoadedProject) {
+        self.pending_auto = None;
         self.generation += 1;
         self.revision += 1;
         self.loaded = false;
@@ -441,6 +648,45 @@ impl ChannelMapUi {
             }
         }
         self.pump();
+        self.try_auto_mapping();
+    }
+
+    /// A successful discovery or new project-open event offers one snapshot.
+    /// No polling loop reassigns a channel deliberately removed by the user.
+    pub(crate) fn offer_auto_mapping(&mut self, devices: &[ChannelRow]) {
+        if self.project.is_none()
+            || devices.is_empty()
+            || self.error.is_some()
+            || (self.loaded && self.is_busy())
+        {
+            return;
+        }
+        self.pending_auto = Some(devices.to_vec());
+        self.try_auto_mapping();
+    }
+
+    fn try_auto_mapping(&mut self) {
+        if self.is_busy() || !self.loaded {
+            return;
+        }
+        let Some(devices) = self.pending_auto.take() else {
+            return;
+        };
+        let Some(project) = &self.project else {
+            return;
+        };
+        if self.error.is_some()
+            || self.rows.iter().any(|row| {
+                self.drafts
+                    .get(&row.name)
+                    .is_some_and(|draft| draft.is_dirty(row.selector.as_ref()))
+            })
+            || automatic_vector_assignments(project, &self.rows, &devices).is_empty()
+        {
+            return;
+        }
+        self.message = Some("Automatically assigning detected hardware".into());
+        self.submit(Op::AutoAssign { devices });
     }
 
     fn apply(&mut self, result: JobResult) {
@@ -490,6 +736,7 @@ impl ChannelMapUi {
         if self.is_busy() {
             return;
         }
+        self.pending_auto = None;
         let Some(draft) = self.drafts.get(channel) else {
             return;
         };
@@ -512,6 +759,7 @@ impl ChannelMapUi {
         if self.is_busy() {
             return;
         }
+        self.pending_auto = None;
         self.message = Some(format!("Removing mapping of {channel}"));
         self.error = None;
         self.submit(Op::Remove {
@@ -541,7 +789,8 @@ impl ChannelMapUi {
         ui.label(
             egui::RichText::new(format!(
                 "{SAFETY_HINT} A valid plan does not establish hardware availability, \
-                 reservation or TX readiness."
+                 reservation or TX readiness. Check the configured bus bitrate; discovery \
+                 does not measure it."
             ))
             .font(TypographyRole::BodySm.font())
             .weak(),
@@ -1153,6 +1402,151 @@ mod tests {
         let draft = ui.draft_mut(channel).unwrap();
         draft.backend = backend.to_owned();
         draft.device = device.to_owned();
+    }
+
+    fn detected(serial: u32, channel: u32, controller: u32, capabilities: u32) -> ChannelRow {
+        ChannelRow {
+            device: canexus_hardware::Device {
+                device_id: serial,
+                channel,
+                controller,
+                capabilities,
+            },
+        }
+    }
+
+    #[test]
+    fn new_project_assignments_follow_stable_controller_order() {
+        let high = detected(4711, 1, 4, 1);
+        let low = detected(4711, 17, 0, 0);
+        let assignments = initial_vector_assignments(&[high, low]);
+        assert_eq!(
+            assignments,
+            [
+                (
+                    "CAN1".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap(),
+                ),
+                (
+                    "CAN2".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:4")).unwrap(),
+                ),
+            ]
+        );
+        assert_eq!(initial_vector_assignments(&[low, high]), assignments);
+        assert!(initial_vector_assignments(&[low, low]).is_empty());
+        assert!(initial_vector_assignments(&[low, detected(42, 2, 0, 0)]).is_empty());
+        assert!(initial_vector_assignments(&[]).is_empty());
+    }
+
+    #[test]
+    fn existing_project_auto_maps_only_a_unique_complete_plan() {
+        let pdir = tempfile::tempdir().unwrap();
+        let file = pdir.path().join("canexus.toml");
+        fs::write(
+            &file,
+            r#"schema_version = 1
+[project]
+name = "ECU"
+[channels.Drive]
+type = "can"
+bitrate = 250000
+[channels.Power]
+type = "canfd"
+bitrate = 500000
+data_bitrate = 2000000
+"#,
+        )
+        .unwrap();
+        let project = canexus_project::load(&file).unwrap();
+        let rows = display_rows(&LocalChannelMap::new().resolve(&project).unwrap());
+        let classic = detected(4711, 3, 0, 0);
+        let fd = detected(4711, 9, 1, 1);
+        let assignments = automatic_vector_assignments(&project, &rows, &[classic, fd]);
+        assert_eq!(
+            assignments,
+            [
+                (
+                    "Power".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:1")).unwrap(),
+                ),
+                (
+                    "Drive".to_owned(),
+                    DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap(),
+                ),
+            ]
+        );
+        assert!(automatic_vector_assignments(&project, &rows, &[classic]).is_empty());
+        assert!(automatic_vector_assignments(&project, &rows, &[fd, fd]).is_empty());
+        assert!(
+            automatic_vector_assignments(&project, &rows, &[detected(4711, 3, 0, 1), fd])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn auto_mapping_worker_preserves_saved_selector_and_unsaved_drafts() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        let key = ProjectKey::from_project(&project).unwrap();
+        let mut map = LocalChannelMap::new();
+        let saved = DeviceSelector::new("vector", "4711", Some("controller:0")).unwrap();
+        map.set_mapping(&key, None, "CAN1", saved.clone()).unwrap();
+        map.save(&store).unwrap();
+        let before = fs::read(&store).unwrap();
+        let devices = [detected(4711, 5, 0, 0), detected(4711, 7, 1, 0)];
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        settle(&mut ui);
+
+        fill(&mut ui, "CAN2", "pcan", "draft");
+        ui.offer_auto_mapping(&devices);
+        settle(&mut ui);
+        assert_eq!(fs::read(&store).unwrap(), before);
+        assert_eq!(ui.rows()[1].label, StateLabel::Unmapped);
+        ui.draft_mut("CAN2").unwrap().discard(None);
+
+        ui.offer_auto_mapping(&devices);
+        settle(&mut ui);
+        assert!(ui.error().is_none());
+        assert_eq!(ui.rows()[0].selector.as_ref(), Some(&saved));
+        assert_eq!(ui.rows()[1].label, StateLabel::Mapped);
+        assert_eq!(
+            ui.rows()[1].selector.as_ref().unwrap().channel(),
+            Some("controller:1")
+        );
+        let persisted = LocalChannelMap::load(&store).unwrap();
+        assert_eq!(
+            display_rows(&persisted.resolve(&project).unwrap()),
+            ui.rows()
+        );
+        assert!(project_channels(&project, ui.rows(), &devices)
+            .unwrap()
+            .iter()
+            .all(|request| !request.transmit()));
+        ui.remove_mapping("CAN2");
+        settle(&mut ui);
+        ui.poll();
+        assert_eq!(ui.rows()[1].label, StateLabel::Unmapped);
+        assert_eq!(fs::read_dir(pdir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn ambiguous_discovery_never_creates_a_local_store() {
+        let (pdir, sdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let project = project(pdir.path());
+        let store = sdir.path().join(STORE_FILE);
+        let mut ui = ChannelMapUi::new(Some(store.clone()));
+        ui.start_load(&project);
+        // Discovery can finish before the initial mapping load.
+        ui.offer_auto_mapping(&[detected(4711, 0, 0, 0), detected(4711, 1, 1, 0)]);
+        settle(&mut ui);
+        assert!(!store.exists());
+        assert!(ui
+            .rows()
+            .iter()
+            .all(|row| row.label == StateLabel::Unmapped));
     }
 
     #[test]

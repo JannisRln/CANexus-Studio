@@ -1,6 +1,8 @@
 """Deterministic evidence validation tests; no timing threshold in smoke."""
 import unittest
-from scripts.run_dev009_diagnostics import LOSS, REFERENCE_SEED, assess, parse_metrics, requested_events
+from scripts.run_dev009_diagnostics import (
+    LOSS, REFERENCE_SEED, assess, parse_metrics, requested_events, summarize_memory_windows,
+)
 
 
 def fixture():
@@ -105,6 +107,25 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(requested_events(50000, 1800000, "burst"), 91500000)
         self.assertEqual(requested_events(50000, 60500, "burst"), 3100000)
         self.assertEqual(requested_events(50000, 1800000, "reference"), 90000000)
+
+    def test_memory_windows_report_signed_median_growth(self):
+        samples = [(299.9, 999), (300.0, 100), (450.0, 120), (599.75, 110),
+                   (600.0, 999), (1500.0, 80), (1650.0, 90), (1799.75, 100),
+                   (1800.0, 999)]
+        report = summarize_memory_windows(samples)
+        self.assertEqual(report["early"]["samples"], 3)
+        self.assertEqual(report["late"]["samples"], 3)
+        self.assertEqual(report["early"]["median_rss_bytes"], 110)
+        self.assertEqual(report["late"]["median_rss_bytes"], 90)
+        self.assertEqual(report["sampled_median_growth_bytes"], -20)
+
+    def test_memory_windows_do_not_infer_growth_from_incomplete_samples(self):
+        for samples in ([], [(300.0, 100), (599.75, 100)],
+                        [(300.0, 100), (599.75, 100), (1650.0, 150)]):
+            with self.subTest(samples=samples):
+                report = summarize_memory_windows(samples)
+                self.assertIsNone(report["sampled_median_growth_bytes"])
+                self.assertFalse(report["late"]["edge_coverage"])
 
     def test_nonfinite_and_negative_metrics(self):
         data = fixture()

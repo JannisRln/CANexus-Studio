@@ -11,8 +11,8 @@ use canexus_studio::design_system::{
 use eframe::egui;
 
 use crate::diagnostics::{
-    hex, parse_hex_bytes, request_from_bytes, Diagnostics, DtcSub, FormState, HistoryEntry,
-    Outcome, Service, DID_TEXT_LIMIT,
+    hex, parse_hex_bytes, request_from_bytes, session_label, Diagnostics, DtcSub, FormState,
+    HistoryEntry, Outcome, Service, DID_TEXT_LIMIT,
 };
 
 /// Input mode of the request editor.
@@ -62,7 +62,10 @@ impl DiagnosticsPanel {
                 "TX 0x{:03X} · RX 0x{:03X}",
                 addressing.request_id, addressing.response_id
             ));
-            ui.label(format!("Session: {:?}", self.controller.ecu_session()));
+            ui.label(format!(
+                "Session: {}",
+                session_label(self.controller.ecu_session())
+            ));
         });
         let mut state = self.controller.allow_state_changing();
         if components::checkbox(ui, &mut state, "Allow state-changing requests")
@@ -112,23 +115,34 @@ impl DiagnosticsPanel {
             }
         });
         // The preview is computed from the same request model that is sent.
+        let mut enter_pressed = false;
         let preview = match self.mode {
             Mode::Form => {
                 self.form_fields(ui);
                 self.form.build()
             }
             Mode::Raw => {
-                components::text_field(
+                let parsed = parse_hex_bytes(&self.raw).and_then(|b| request_from_bytes(&b));
+                let invalid = !self.raw.trim().is_empty() && parsed.is_err();
+                let response = components::text_field(
                     ui,
                     "Request bytes (hex)",
                     egui::TextEdit::singleline(&mut self.raw)
                         .hint_text("e.g. 22 F1 90")
                         .desired_width(f32::INFINITY),
-                    false,
-                );
+                    invalid,
+                )
+                .on_hover_text("Press Enter to send");
+                enter_pressed =
+                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 parse_hex_bytes(&self.raw).and_then(|b| request_from_bytes(&b))
             }
         };
+        // Same authorization check as the send path: warn before sending.
+        let blocked = preview
+            .as_ref()
+            .ok()
+            .and_then(|request| self.controller.blocked_reason(request));
         let bytes = match &preview {
             Ok(request) => request
                 .encode(canexus_core::uds::DEFAULT_MAX_PAYLOAD)
@@ -147,24 +161,41 @@ impl DiagnosticsPanel {
                 );
             }
         }
-        if components::button(ui, ButtonKind::Primary, "Send Request", bytes.is_ok()).clicked() {
-            let result = match self.mode {
-                Mode::Form => self.controller.submit_form(&self.form),
-                Mode::Raw => self.controller.submit_raw(&self.raw),
-            };
-            match result {
-                Ok(number) => {
-                    self.selected = Some(number);
-                    self.error = match self.controller.history().back().map(|e| &e.outcome) {
-                        Some(Outcome::Blocked(message)) => Some(message.clone()),
-                        _ => None,
-                    };
-                }
-                Err(error) => self.error = Some(error.to_string()),
-            }
+        if let Some(reason) = &blocked {
+            components::status(
+                ui,
+                StatusKind::Warning,
+                &format!("Not authorized: {reason}"),
+            );
+        }
+        let clicked = components::button(ui, ButtonKind::Primary, "Send Request", bytes.is_ok())
+            .on_hover_text(if blocked.is_some() {
+                "Sending records a blocked attempt; nothing reaches the ECU"
+            } else {
+                "Send the request to the virtual ECU"
+            })
+            .clicked();
+        if (clicked || enter_pressed) && bytes.is_ok() {
+            self.send();
         }
         if let Some(error) = &self.error {
             components::status(ui, StatusKind::Error, error);
+        }
+    }
+
+    /// Sends the current editor request; the outcome, including a blocked
+    /// attempt, is shown in the history and selected for inspection.
+    fn send(&mut self) {
+        let result = match self.mode {
+            Mode::Form => self.controller.submit_form(&self.form),
+            Mode::Raw => self.controller.submit_raw(&self.raw),
+        };
+        match result {
+            Ok(number) => {
+                self.selected = Some(number);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
@@ -438,6 +469,20 @@ mod tests {
                 }
             }
         }
+        // A blocked request warns before sending and is recorded only once sent.
+        panel.mode = Mode::Raw;
+        panel.raw = "85 01".into();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| panel.show(ui));
+        output.textures_delta.clear();
+        assert!(panel.controller.history().is_empty());
+        panel.send();
+        assert!(matches!(
+            panel.controller.history().back().map(|e| &e.outcome),
+            Some(Outcome::Blocked(_))
+        ));
+        assert_eq!(panel.error, None, "blocked attempts live in the history");
+        panel.controller.clear_history();
+        panel.mode = Mode::Form;
         let number = panel.controller.submit_form(&panel.form).unwrap();
         panel.selected = Some(number);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| panel.show(ui));
@@ -485,6 +530,14 @@ mod tests {
         assert_eq!(
             outcome_text(&Outcome::Blocked("not authorized".into())),
             "Blocked: not authorized"
+        );
+        // The controller message carries no prefix of its own (no "Blocked: Blocked:").
+        let mut diag = Diagnostics::default();
+        diag.submit_raw("85 01").unwrap();
+        let text = outcome_text(&diag.history()[0].outcome);
+        assert!(
+            text.starts_with("Blocked: Unmodelled raw service 0x85"),
+            "{text}"
         );
         assert_eq!(
             outcome_text(&Outcome::Failed("timeout".into())),

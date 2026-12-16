@@ -1,0 +1,7 @@
+# DEV-029 — Local channel map failure atomicity
+
+Native validation request for `fix/DEV-029-local-map-transaction` (REQ-PROJ-012, REQ-HAL-008, DEV-DEC-020). The project crate's local channel map is used by the desktop hardware mapping workflow; changes to store errors and rejected edit behavior warrant the full native desktop gate under [CI policy](../CI.md).
+
+The increment preserves existing project identity, map schema, machine-local storage, explicit mapping, TX authorization and last-writer-wins semantics. It makes rejected mutations and missing-entry removals non-destructive; non-regular file targets are rejected by metadata checks before ordinary reads. Concurrent adversarial path replacement is not an atomic sandbox guarantee. The documented behavior for saving over a symlink to a valid regular store remains unchanged.
+
+Five Rust regression tests cover an exact-size store with a label-only entry, missing-entry removal, directory and Unix socket targets, and Unix symlink replacement. Linux Python 3 independently validated the constructed TOML fixture (1,048,576 bytes, 257 project entries, zero remaining bytes) and OS metadata/symlink replacement behavior; this is fixture verification, not Rust test execution. No local Cargo, Rustfmt, Clippy, build, native GUI or hardware run. Windows/Linux exact-revision workspace and native desktop checks are required before merging. Physical mapping and TX qualification remain separate. No requirement or DEV task promotion.

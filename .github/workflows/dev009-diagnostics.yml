@@ -8,16 +8,29 @@ on:
       - 'crates/canexus-core/**'
       - '.github/workflows/dev009-diagnostics.yml'
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Headless diagnostic profile (not reference-host qualification)
+        required: true
+        default: smoke
+        type: choice
+        options:
+          - smoke
+          - sustained
+          - burst
 permissions:
   contents: read
 jobs:
   smoke:
+    env:
+      DEV009_PROFILE: ${{ inputs.profile || 'smoke' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Three long trials can each run for up to 3,660 s, plus the build.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.profile != 'smoke' && 240 || 45 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,11 +44,12 @@ jobs:
         with:
           toolchain: '1.100.0'
       - name: Run existing instrumented headless benchmark
-        run: python scripts/run_dev009_diagnostics.py --profile smoke --output "${{ runner.temp }}/dev009"
+        shell: bash
+        run: python scripts/run_dev009_diagnostics.py --profile "$DEV009_PROFILE" --output "$RUNNER_TEMP/dev009-$GITHUB_RUN_ATTEMPT"
       - name: Preserve diagnostic evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dev009-smoke-${{ matrix.os }}
-          path: ${{ runner.temp }}/dev009
+          name: dev009-${{ env.DEV009_PROFILE }}-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dev009-${{ github.run_attempt }}
           if-no-files-found: warn

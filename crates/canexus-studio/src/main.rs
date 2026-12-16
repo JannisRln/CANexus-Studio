@@ -7350,7 +7350,7 @@ impl eframe::App for App {
         }
         self.plugins.poll(ui.ctx());
         self.sync_trace_providers();
-        self.hardware.poll();
+        let discovery_completed = self.hardware.poll();
         if self.hardware.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
@@ -7398,12 +7398,37 @@ impl eframe::App for App {
             self.apply_view_change(change);
         }
         // Decode either the live capture or the open replay, never both.
-        if let Some(dbcs) = self.project.poll() {
+        let project_changed = if let Some(dbcs) = self.project.poll() {
             self.signals.apply_project_dbcs(dbcs);
             self.plugins.set_project(self.project.open_project());
             self.install_open_project_workspace();
             if self.project_first && self.setup_section == Some(SetupSection::Project) {
                 self.set_setup_section(None);
+            }
+            true
+        } else {
+            false
+        };
+        // Creation may already have completed read-only discovery on its worker.
+        // Adopt that snapshot; otherwise refresh discovery for an opened project
+        // with logical channels. Neither discovery nor mapping starts capture.
+        let initial_discovery = self.project.take_initial_discovery();
+        if self.capture.is_none() {
+            if let Some(found) = initial_discovery {
+                self.hardware.adopt(found);
+                self.project
+                    .offer_auto_mapping(self.hardware.discovered_channels());
+            } else if project_changed
+                && self
+                    .project
+                    .open_project()
+                    .is_some_and(|project| !project.definition.channels.is_empty())
+            {
+                self.hardware.start_discovery();
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            } else if discovery_completed {
+                self.project
+                    .offer_auto_mapping(self.hardware.discovered_channels());
             }
         }
         // A saved DBC list or scope edit re-imports the project DBCs only.
