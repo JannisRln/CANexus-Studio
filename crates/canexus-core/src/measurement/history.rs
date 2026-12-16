@@ -123,7 +123,9 @@ impl<T: HistorySample> LiveHistory<T> {
     #[must_use]
     pub fn sample_at(&self, time: f64) -> Option<&T> {
         let after = self.samples.partition_point(|sample| sample.time() <= time);
-        after.checked_sub(1).and_then(|index| self.samples.get(index))
+        after
+            .checked_sub(1)
+            .and_then(|index| self.samples.get(index))
     }
 }
 
@@ -157,7 +159,10 @@ mod tests {
         assert_eq!(history.sample_at(1.0), None);
         assert_eq!(history.sample_at(2.5), Some(&Sample(2.0, false)));
         assert_eq!(history.push(Sample(1.0, true)), PushOutcome::OutOfOrder);
-        assert_eq!(history.push(Sample(f64::NAN, true)), PushOutcome::OutOfOrder);
+        assert_eq!(
+            history.push(Sample(f64::NAN, true)),
+            PushOutcome::OutOfOrder
+        );
         assert_eq!(history.latest(), Some(&Sample(3.0, true)));
     }
 
