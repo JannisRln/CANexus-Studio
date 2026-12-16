@@ -15,9 +15,11 @@ use canexus_core::{
         can_lifecycle::Timeouts,
         can_transport::{CanEndpoint, Config, TxPadding},
         connection_policy::{Eligibility, PolicyConfig, State, Suppression},
+        daq::ListSpec,
         dwarf::Limits,
         metadata::Definitions,
         sessions::{EcuKey, EcuSpec, Error, Sessions},
+        supervised::{Preparation, Readiness},
         virtual_ecu::{Config as EcuConfig, MemoryRegion, ReadAccess, VirtualEcu},
         AddressGranularity, ByteOrder, Padding,
     },
@@ -87,6 +89,7 @@ fn spec<'a>(key: &str, route: CanEndpoint, artifact: &'a [u8], auto: bool) -> Ec
             auto_connect: auto,
             ..PolicyConfig::default()
         },
+        preparation: Preparation::default(),
     }
 }
 
@@ -151,21 +154,32 @@ impl<'a> Bench<'a> {
         regions: &'a [MemoryRegion<'a>],
         auto: [bool; 2],
     ) -> (Self, EcuKey, EcuKey) {
-        let a = route(0x600, 0x601);
-        let b = route(0x610, 0x611);
+        Self::build(
+            [
+                spec("engine", route(0x600, 0x601), artifact, auto[0]),
+                spec("gearbox", route(0x610, 0x611), artifact, auto[1]),
+            ],
+            [virtual_ecu(regions), virtual_ecu(regions)],
+        )
+    }
+
+    fn build(specs: [EcuSpec<'a>; 2], ecus: [VirtualEcu<'a>; 2]) -> (Self, EcuKey, EcuKey) {
+        let routes = [specs[0].route, specs[1].route];
         let mut sessions = Sessions::new();
-        sessions.add(spec("engine", a, artifact, auto[0])).unwrap();
-        sessions.add(spec("gearbox", b, artifact, auto[1])).unwrap();
+        for spec in specs {
+            sessions.add(spec).unwrap();
+        }
         let channel = ChannelId::new(CHANNEL);
         let mut scheduler = TxScheduler::new(TxConfig::default()).unwrap();
         scheduler
             .register_channel(channel, TargetKind::Virtual)
             .unwrap();
-        let nodes = [a, b]
+        let nodes = routes
             .into_iter()
-            .map(|route| Node {
+            .zip(ecus)
+            .map(|(route, ecu)| Node {
                 route,
-                ecu: virtual_ecu(regions),
+                ecu,
                 powered: true,
                 sent: Vec::new(),
             })
@@ -362,6 +376,74 @@ fn absent_ecu_does_not_block_or_disturb_the_other() {
     bench.run(120);
     assert_eq!(bench.state(&gearbox), State::Connected);
     assert_eq!(bench.state(&engine), State::Connected);
+}
+
+#[test]
+fn preparation_is_per_ecu_and_repeated_only_for_the_reset_ecu() {
+    let artifact = elf();
+    let memory = [0u8; 8];
+    let regions = regions(&memory);
+    let list = ListSpec {
+        list: 0,
+        event: 0,
+        prescaler: 1,
+        timestamp: false,
+    };
+    let engine_spec = EcuSpec {
+        preparation: Preparation {
+            start_daq: Some(list),
+            ..Preparation::default()
+        },
+        ..spec("engine", route(0x600, 0x601), &artifact, true)
+    };
+    let (mut bench, engine, gearbox) = Bench::build(
+        [
+            engine_spec,
+            spec("gearbox", route(0x610, 0x611), &artifact, true),
+        ],
+        [
+            virtual_ecu(&regions).with_predefined_daq_lists(1).unwrap(),
+            virtual_ecu(&regions),
+        ],
+    );
+    assert_eq!(
+        bench.sessions.readiness(&engine),
+        Some(Readiness::NotConnected)
+    );
+    bench.sessions.measurement_started(bench.now).unwrap();
+    bench.run(20);
+    assert_eq!(
+        bench.sessions.readiness(&engine),
+        Some(Readiness::Measuring { first_pid: 0 })
+    );
+    assert_eq!(
+        bench.sessions.readiness(&gearbox),
+        Some(Readiness::Ready {
+            compatibility: None
+        })
+    );
+    assert_eq!(bench.nodes[0].ecu.running_daq_lists(), 1);
+    assert!(
+        !bench.nodes[1].sent.contains(&0xde),
+        "no DAQ on the gearbox"
+    );
+    let gearbox_gen = bench.sessions.status(&gearbox).unwrap().generation;
+    bench.nodes[0].ecu.reset();
+    bench.nodes[0].sent.clear();
+    bench.run(60);
+    assert_eq!(
+        bench.sessions.readiness(&engine),
+        Some(Readiness::Measuring { first_pid: 0 })
+    );
+    assert_eq!(
+        bench.nodes[0].sent.iter().filter(|&&p| p == 0xde).count(),
+        1,
+        "one start in the engine's new generation"
+    );
+    assert_eq!(
+        bench.sessions.status(&gearbox).unwrap().generation,
+        gearbox_gen
+    );
 }
 
 #[test]

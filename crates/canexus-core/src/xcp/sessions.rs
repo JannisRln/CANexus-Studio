@@ -69,6 +69,9 @@ pub struct EcuSpec<'a> {
     pub calibration: calibration::Config<'a>,
     pub timeouts: Timeouts,
     pub policy: PolicyConfig,
+    /// Opt-in identity check and predefined DAQ start, repeated from this
+    /// configuration after every successful CONNECT of the ECU.
+    pub preparation: supervised::Preparation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,6 +144,7 @@ impl<'a> Sessions<'a> {
             return Err(Error::Capacity);
         }
         let supervisor = ConnectionSupervisor::new(spec.policy).map_err(Error::Config)?;
+        let preparation = spec.preparation;
         let endpoint = self.next_endpoint;
         spec.calibration.endpoint = endpoint;
         self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
@@ -157,7 +161,7 @@ impl<'a> Sessions<'a> {
         self.entries.push(Entry {
             spec,
             endpoint,
-            session: SupervisedEndpoint::new(endpoint, supervisor),
+            session: SupervisedEndpoint::new(endpoint, supervisor).with_preparation(preparation),
         });
         Ok(endpoint)
     }
@@ -180,6 +184,11 @@ impl<'a> Sessions<'a> {
 
     pub fn status(&self, key: &EcuKey) -> Option<Status> {
         self.entry(key).map(|entry| entry.session.status())
+    }
+
+    /// Preparation readiness of the ECU's current generation.
+    pub fn readiness(&self, key: &EcuKey) -> Option<supervised::Readiness> {
+        self.entry(key).map(|entry| entry.session.readiness())
     }
 
     pub fn view(&self, key: &EcuKey) -> Option<SessionView> {
