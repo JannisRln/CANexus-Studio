@@ -478,7 +478,18 @@ impl Trace {
                 .collect());
         }
         let mut rows = project_rows(snapshot.rows.iter(), self.mode);
-        if self.mode == TraceMode::Fixed {
+        let chronological_changes = self.mode == TraceMode::Chronological
+            && !matches!(self.provider_view(), Some(Ok(_)))
+            && trace_profile::shown_columns(
+                &self.controls.layouts,
+                self.controls.display.profile,
+                self.mode,
+            )
+            .is_some_and(|columns| columns.contains(&Column::Change));
+        if chronological_changes {
+            trace_projection::annotate_previous(&mut rows);
+        }
+        if self.mode == TraceMode::Fixed || chronological_changes {
             // Unavailable history between two occurrences breaks the
             // comparison continuity of their row (REQ-TRACE-069).
             trace_projection::fence_gaps(&mut rows, &snapshot.gaps[index.min(1)]);
@@ -11250,6 +11261,54 @@ mod tests {
                 .iter()
                 .all(|row| row.previous.is_none())
         );
+    }
+
+    #[test]
+    fn chronological_change_column_uses_capture_order_before_view_filters() {
+        let older = trace_projection::test_event(1);
+        let unrelated = Observed {
+            channel: ChannelId::new(1),
+            ..trace_projection::test_event(2)
+        };
+        let newer = trace_projection::test_event(3);
+        let snapshot = Snapshot {
+            rows: [older, unrelated, newer].into_iter().collect(),
+            ..Snapshot::default()
+        };
+        let mut trace = Trace::default();
+        let view = ViewContext::default();
+        for profile in [
+            trace_profile::TraceProfile::Semantic,
+            trace_profile::TraceProfile::Combined,
+            trace_profile::TraceProfile::Raw,
+        ] {
+            trace.controls.display.profile = profile;
+            let controls = trace.controls.get_mut(TraceMode::Chronological);
+            controls.descending = true;
+            controls.sequence.clear();
+            let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
+            assert_eq!(rows[0].event.id, newer.id);
+            assert_eq!(rows[0].previous, Some(&older));
+            assert!(trace_cell(&rows[0], Column::Change, &view).starts_with("Byte 0"));
+            assert!(rows[1].previous.is_none());
+
+            // Excluding the earlier row must not change its successor's
+            // comparison reference.
+            trace.controls.get_mut(TraceMode::Chronological).sequence =
+                newer.id.sequence.to_string();
+            let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].previous, Some(&older));
+            assert!(trace_profile::set_hidden(
+                &mut trace.controls.layouts,
+                profile,
+                TraceMode::Chronological,
+                Column::Change,
+                true,
+            ));
+            let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
+            assert!(rows[0].previous.is_none());
+        }
     }
 
     #[test]
