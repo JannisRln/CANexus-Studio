@@ -278,9 +278,7 @@ fn location(
 
 fn section_name(names: &[u8], offset: usize) -> Result<&[u8], Error> {
     let tail = names.get(offset..).ok_or(Error::InvalidSectionNames)?;
-    let len = tail[..tail.len().min(4096)]
-        .iter()
-        .position(|&b| b == 0)
+    let len = memchr::memchr(0, &tail[..tail.len().min(4096)])
         .ok_or(Error::InvalidSectionNames)?;
     Ok(&tail[..len])
 }
@@ -288,18 +286,18 @@ fn section_name(names: &[u8], offset: usize) -> Result<&[u8], Error> {
 // Validate referenced string pools in one linear pass before gimli can scan
 // any suffix (including compilation-unit names and compilation directories).
 fn validate_string_pool(data: &[u8], limit: usize) -> Result<(), Error> {
-    let mut run = 0usize;
-    for &byte in data {
-        if byte == 0 {
-            run = 0;
-        } else {
-            run += 1;
-            if run > limit {
-                return Err(Error::LimitExceeded);
-            }
+    let mut start = 0;
+    for end in memchr::memchr_iter(0, data) {
+        if end - start > limit {
+            return Err(Error::LimitExceeded);
         }
+        start = end + 1;
     }
-    if run != 0 {
+    let tail = data.len() - start;
+    if tail > limit {
+        return Err(Error::LimitExceeded);
+    }
+    if tail != 0 {
         return Err(Error::UnterminatedStringPool);
     }
     Ok(())

@@ -364,9 +364,7 @@ impl<'a> Catalog<'a> {
                 .get(name_offset..)
                 .ok_or(CatalogError::InvalidName)?;
             let scan_limit = max_name_bytes.min(*names_left).min(name.len());
-            let name_len = name[..scan_limit]
-                .iter()
-                .position(|&byte| byte == 0)
+            let name_len = memchr::memchr(0, &name[..scan_limit])
                 .ok_or(CatalogError::LimitExceeded)?;
             *names_left -= name_len + 1;
             if name_len == 0 {

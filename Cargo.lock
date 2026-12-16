@@ -651,6 +651,7 @@ name = "canexus-core"
 version = "0.1.0"
 dependencies = [
  "gimli",
+ "memchr",
  "miniz_oxide 0.9.1",
  "regex",
  "rustix 1.1.6",
