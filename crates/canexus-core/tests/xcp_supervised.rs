@@ -83,6 +83,20 @@ fn calibration() -> CalibrationConfig<'static> {
     }
 }
 
+fn virtual_ecu<'a>(regions: &'a [MemoryRegion<'a>]) -> VirtualEcu<'a> {
+    VirtualEcu::new(
+        EcuConfig {
+            byte_order: ByteOrder::LittleEndian,
+            granularity: AddressGranularity::Byte,
+            max_cto: 8,
+            max_dto: 8,
+            calibration_locked: false,
+        },
+        regions,
+    )
+    .unwrap()
+}
+
 fn observed(packet: &[u8]) -> Observed<CanFrame> {
     let cfg = route().config();
     Observed {
@@ -119,16 +133,21 @@ struct Bench<'a> {
     now: Duration,
     sent: Vec<u8>,
     artifact: &'a [u8],
+    cal: CalibrationConfig<'static>,
 }
 
 impl<'a> Bench<'a> {
     fn new(artifact: &'a [u8], regions: &'a [MemoryRegion<'a>]) -> Self {
+        Self::with(artifact, virtual_ecu(regions), calibration())
+    }
+
+    fn with(artifact: &'a [u8], ecu: VirtualEcu<'a>, cal: CalibrationConfig<'static>) -> Self {
         let mut host = CanHost::new();
         host.register(
             route(),
             artifact,
             Definitions::default(),
-            calibration(),
+            cal,
             HOST_TIMEOUTS,
         )
         .unwrap();
@@ -137,17 +156,6 @@ impl<'a> Bench<'a> {
         scheduler
             .register_channel(channel, TargetKind::Virtual)
             .unwrap();
-        let ecu = VirtualEcu::new(
-            EcuConfig {
-                byte_order: ByteOrder::LittleEndian,
-                granularity: AddressGranularity::Byte,
-                max_cto: 8,
-                max_dto: 8,
-                calibration_locked: false,
-            },
-            regions,
-        )
-        .unwrap();
         Self {
             host,
             scheduler,
@@ -157,18 +165,20 @@ impl<'a> Bench<'a> {
             now: Duration::ZERO,
             sent: Vec::new(),
             artifact,
+            cal,
         }
     }
 
     fn renewer(&self) -> impl FnOnce(&mut CanHost<'a>) -> Result<(), Failure> {
         let artifact = self.artifact;
         let now = self.now;
+        let cal = self.cal;
         move |host: &mut CanHost<'a>| {
             host.renew(
                 route(),
                 artifact,
                 Definitions::default(),
-                calibration(),
+                cal,
                 HOST_TIMEOUTS,
                 now,
             )
@@ -713,4 +723,257 @@ fn due_health_check_defers_to_an_in_flight_command_of_the_same_owner() {
         "only the in-flight command was sent"
     );
     assert_eq!(sup.status().state, State::Connected);
+}
+
+mod preparation {
+    use super::*;
+    use canexus_core::xcp::{
+        daq::ListSpec,
+        identity::{BuildIdContract, Compatibility, UnknownReason},
+        supervised::{Blocked, PrepCommand, Preparation, Readiness},
+    };
+
+    const START_STOP_DAQ: u8 = 0xde;
+    const GET_DAQ_PROCESSOR_INFO: u8 = 0xda;
+    const GET_DAQ_LIST_MODE: u8 = 0xdf;
+    const GET_ID: u8 = 0xfa;
+    const LIST: ListSpec = ListSpec {
+        list: 1,
+        event: 0,
+        prescaler: 1,
+        timestamp: false,
+    };
+
+    fn prepared(preparation: Preparation) -> SupervisedEndpoint {
+        supervised(true).with_preparation(preparation)
+    }
+
+    #[test]
+    fn predefined_daq_starts_after_connect_and_restarts_in_each_new_generation() {
+        let artifact = elf();
+        let memory = [0u8; 8];
+        let regions = region(&memory);
+        let ecu = virtual_ecu(&regions).with_predefined_daq_lists(2).unwrap();
+        let mut bench = Bench::with(&artifact, ecu, calibration());
+        let mut sup = prepared(Preparation {
+            start_daq: Some(LIST),
+            ..Preparation::default()
+        });
+        assert_eq!(sup.readiness(), Readiness::NotConnected);
+        sup.measurement_started(bench.now).unwrap();
+        bench.run(&mut sup, &READY, 20);
+        assert_eq!(
+            bench.sent[..4],
+            [
+                CONNECT,
+                GET_DAQ_PROCESSOR_INFO,
+                GET_DAQ_LIST_MODE,
+                START_STOP_DAQ
+            ],
+            "fresh capability and mode evidence precede the start"
+        );
+        assert_eq!(sup.readiness(), Readiness::Measuring { first_pid: 4 });
+        assert_eq!(bench.ecu.running_daq_lists(), 0b10);
+        let first = sup.status().generation.unwrap();
+        // Reset stops the ECU's DAQ; recovery prepares the new generation
+        // from configuration again instead of replaying old work.
+        bench.ecu.reset();
+        bench.sent.clear();
+        bench.run(&mut sup, &READY, 60);
+        assert!(sup.status().generation.unwrap() > first);
+        assert_eq!(sup.readiness(), Readiness::Measuring { first_pid: 4 });
+        assert_eq!(bench.ecu.running_daq_lists(), 0b10);
+        assert_eq!(
+            bench.sent.iter().filter(|&&p| p == START_STOP_DAQ).count(),
+            1,
+            "exactly one start per generation"
+        );
+    }
+
+    #[test]
+    fn missing_daq_resource_blocks_locally_but_keeps_the_connection() {
+        let artifact = elf();
+        let memory = [0u8; 8];
+        let regions = region(&memory);
+        let mut bench = Bench::with(&artifact, virtual_ecu(&regions), calibration());
+        let mut sup = prepared(Preparation {
+            start_daq: Some(LIST),
+            ..Preparation::default()
+        });
+        sup.measurement_started(bench.now).unwrap();
+        bench.run(&mut sup, &READY, 20);
+        assert_eq!(
+            sup.readiness(),
+            Readiness::Blocked(Blocked::Refused(PrepCommand::DaqProcessor))
+        );
+        assert_eq!(sup.status().state, State::Connected);
+        assert_eq!(bench.sent[0], CONNECT);
+        assert!(
+            bench.sent[1..].iter().all(|&p| p == GET_STATUS),
+            "nothing but health checks after a local refusal: {:x?}",
+            bench.sent
+        );
+    }
+
+    #[test]
+    fn unsupported_list_is_never_started() {
+        let artifact = elf();
+        let memory = [0u8; 8];
+        let regions = region(&memory);
+        let ecu = virtual_ecu(&regions).with_predefined_daq_lists(2).unwrap();
+        let mut bench = Bench::with(&artifact, ecu, calibration());
+        // The fixture offers only event channel 0.
+        let mut sup = prepared(Preparation {
+            start_daq: Some(ListSpec { event: 1, ..LIST }),
+            ..Preparation::default()
+        });
+        sup.measurement_started(bench.now).unwrap();
+        bench.run(&mut sup, &READY, 20);
+        assert_eq!(sup.readiness(), Readiness::Blocked(Blocked::DaqUnsupported));
+        assert!(bench.sent.contains(&GET_DAQ_PROCESSOR_INFO));
+        assert!(!bench.sent.contains(&START_STOP_DAQ));
+        assert_eq!(bench.ecu.running_daq_lists(), 0);
+        assert_eq!(sup.status().state, State::Connected);
+    }
+
+    #[test]
+    fn already_running_list_blocks_instead_of_restarting() {
+        let artifact = elf();
+        let memory = [0u8; 8];
+        let regions = region(&memory);
+        let ecu = virtual_ecu(&regions).with_predefined_daq_lists(2).unwrap();
+        let mut bench = Bench::with(&artifact, ecu, calibration());
+        let mut sup = prepared(Preparation {
+            start_daq: Some(LIST),
+            ..Preparation::default()
+        });
+        sup.measurement_started(bench.now).unwrap();
+        bench.run(&mut sup, &READY, 20);
+        assert_eq!(sup.readiness(), Readiness::Measuring { first_pid: 4 });
+        // Fence the owner without resetting the ECU: its list keeps running.
+        sup.stop_all(&mut bench.host, &mut bench.scheduler, bench.now)
+            .unwrap();
+        bench.sent.clear();
+        // Let the route become quiet so the owner can be renewed.
+        for _ in 0..10 {
+            bench.advance();
+        }
+        let renew = bench.renewer();
+        sup.connect(
+            &mut bench.host,
+            &mut bench.scheduler,
+            &bench.auth,
+            CONTEXT,
+            &READY,
+            bench.now,
+            renew,
+        )
+        .unwrap();
+        bench.deliver(&mut sup);
+        bench.run(&mut sup, &READY, 60);
+        assert_eq!(sup.readiness(), Readiness::Blocked(Blocked::DaqUnsupported));
+        assert_eq!(
+            bench.sent.iter().filter(|&&p| p == START_STOP_DAQ).count(),
+            0,
+            "a list found running is reported, not restarted"
+        );
+    }
+
+    #[test]
+    fn unknown_identity_blocks_daq_when_a_match_is_required() {
+        let artifact = elf();
+        let memory = [0u8; 8];
+        let regions = region(&memory);
+        let ecu = virtual_ecu(&regions)
+            .with_identity(128, b"abcdef01")
+            .unwrap()
+            .with_predefined_daq_lists(2)
+            .unwrap();
+        let cal = CalibrationConfig {
+            identity_contract: BuildIdContract::new(128),
+            ..calibration()
+        };
+        let mut bench = Bench::with(&artifact, ecu, cal);
+        let mut sup = prepared(Preparation {
+            verify_identity: true,
+            start_daq: Some(LIST),
+            require_match: true,
+        });
+        sup.measurement_started(bench.now).unwrap();
+        bench.run(&mut sup, &READY, 20);
+        // The fixture ELF has no build identity: compatibility is unknown.
+        assert_eq!(
+            sup.readiness(),
+            Readiness::Blocked(Blocked::Identity(Compatibility::Unknown(
+                UnknownReason::MissingArtifactIdentity
+            )))
+        );
+        assert!(bench.sent.contains(&GET_ID));
+        assert!(
+            !bench.sent.contains(&START_STOP_DAQ),
+            "no DAQ without match"
+        );
+        assert_eq!(bench.ecu.running_daq_lists(), 0);
+        assert_eq!(sup.status().state, State::Connected);
+    }
+
+    #[test]
+    fn identity_only_reports_ready_with_compatibility() {
+        let artifact = elf();
+        let memory = [0u8; 8];
+        let regions = region(&memory);
+        let ecu = virtual_ecu(&regions)
+            .with_identity(128, b"abcdef01")
+            .unwrap();
+        let cal = CalibrationConfig {
+            identity_contract: BuildIdContract::new(128),
+            ..calibration()
+        };
+        let mut bench = Bench::with(&artifact, ecu, cal);
+        let mut sup = prepared(Preparation {
+            verify_identity: true,
+            ..Preparation::default()
+        });
+        sup.measurement_started(bench.now).unwrap();
+        bench.run(&mut sup, &READY, 20);
+        assert!(matches!(
+            sup.readiness(),
+            Readiness::Ready {
+                compatibility: Some(Compatibility::Unknown(_))
+            }
+        ));
+        // Stop all: readiness of the fenced generation is no longer reported.
+        sup.stop_all(&mut bench.host, &mut bench.scheduler, bench.now)
+            .unwrap();
+        assert_eq!(sup.readiness(), Readiness::NotConnected);
+    }
+
+    #[test]
+    fn preparation_waits_for_gates() {
+        let artifact = elf();
+        let memory = [0u8; 8];
+        let regions = region(&memory);
+        let ecu = virtual_ecu(&regions).with_predefined_daq_lists(2).unwrap();
+        let mut bench = Bench::with(&artifact, ecu, calibration());
+        let mut sup = prepared(Preparation {
+            start_daq: Some(LIST),
+            ..Preparation::default()
+        });
+        sup.measurement_started(bench.now).unwrap();
+        bench.run(&mut sup, &READY, 1);
+        assert_eq!(sup.status().state, State::Connected);
+        let unauthorized = Eligibility {
+            tx_authorized: false,
+            ..READY
+        };
+        bench.sent.clear();
+        bench.run(&mut sup, &unauthorized, 10);
+        assert!(
+            bench.sent.is_empty(),
+            "no preparation without authorization"
+        );
+        assert_eq!(sup.readiness(), Readiness::StartingDaq);
+        bench.run(&mut sup, &READY, 4);
+        assert_eq!(sup.readiness(), Readiness::Measuring { first_pid: 4 });
+    }
 }

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 const MAX_REGIONS: usize = 256;
 const CAL_PAG: u8 = 0x01;
+const DAQ: u8 = 0x04;
 const ERR_CMD_UNKNOWN: u8 = 0x20;
 const ERR_CMD_SYNTAX: u8 = 0x21;
 const ERR_OUT_OF_RANGE: u8 = 0x22;
@@ -109,6 +110,8 @@ pub struct VirtualEcu<'a> {
     identity_offset: Option<usize>,
     writable: Vec<Option<Vec<u8>>>,
     write_mta: Option<(u8, u32)>,
+    predefined_lists: u16,
+    running_lists: u32,
 }
 
 impl<'a> VirtualEcu<'a> {
@@ -148,6 +151,8 @@ impl<'a> VirtualEcu<'a> {
             identity_offset: None,
             writable: Vec::new(),
             write_mta: None,
+            predefined_lists: 0,
+            running_lists: 0,
         })
     }
 
@@ -219,6 +224,27 @@ impl<'a> VirtualEcu<'a> {
         Ok(self)
     }
 
+    /// Offers the DAQ resource with `count` predefined, already configured
+    /// lists (at most 32), all on event channel 0 with prescaler 1 and no
+    /// timestamp. Answers GET_DAQ_PROCESSOR_INFO (MIN_DAQ = MAX_DAQ =
+    /// `count`), GET_DAQ_LIST_MODE (running flag per list) and
+    /// START_STOP_DAQ_LIST (start/stop only). No DTOs are generated; this
+    /// fixture verifies command sequencing, not acquisition.
+    pub fn with_predefined_daq_lists(mut self, count: u16) -> Result<Self, ConfigError> {
+        if count > 32 {
+            return Err(ConfigError::InvalidPacketLimits);
+        }
+        self.predefined_lists = count;
+        self.reset();
+        Ok(self)
+    }
+
+    /// Bit mask of predefined lists currently started.
+    #[must_use]
+    pub const fn running_daq_lists(&self) -> u32 {
+        self.running_lists
+    }
+
     /// Returns whether a normal CONNECT was accepted.
     #[must_use]
     pub const fn is_connected(&self) -> bool {
@@ -228,6 +254,7 @@ impl<'a> VirtualEcu<'a> {
     /// Resets the virtual ECU connection; fixture memory is unchanged.
     pub fn reset(&mut self) {
         self.connected = false;
+        self.running_lists = 0;
         self.identity_offset = None;
         self.write_mta = None;
     }
@@ -285,10 +312,79 @@ impl<'a> VirtualEcu<'a> {
             0xf6 if !self.writable.is_empty() && request.len() == 8 => self.set_write_mta(request),
             0xf6 if !self.writable.is_empty() => Packet::negative(ERR_CMD_SYNTAX),
             0xf0 if !self.writable.is_empty() => self.download(request),
+            0xde if self.predefined_lists > 0 && request.len() == 4 => {
+                self.start_stop_list(request)
+            }
+            0xda if self.predefined_lists > 0 => self.processor_info(),
+            0xdf if self.predefined_lists > 0 && request.len() == 4 => self.list_mode(request),
             0xff | 0xfe | 0xfd | 0xf4 | 0xfa | 0xf5 => Packet::negative(ERR_CMD_SYNTAX),
             _ => Packet::negative(ERR_CMD_UNKNOWN),
         };
         Some(packet)
+    }
+
+    fn list_number(&self, request: &[u8]) -> u16 {
+        match self.config.byte_order {
+            ByteOrder::LittleEndian => u16::from_le_bytes([request[2], request[3]]),
+            ByteOrder::BigEndian => u16::from_be_bytes([request[2], request[3]]),
+        }
+    }
+
+    fn word(&self, value: u16) -> [u8; 2] {
+        match self.config.byte_order {
+            ByteOrder::LittleEndian => value.to_le_bytes(),
+            ByteOrder::BigEndian => value.to_be_bytes(),
+        }
+    }
+
+    fn processor_info(&self) -> Packet {
+        let max_daq = self.word(self.predefined_lists);
+        let max_event = self.word(1);
+        // Static lists only, absolute ODT numbers, no prescaler/timestamp.
+        Packet::new(&[
+            0xff,
+            0,
+            max_daq[0],
+            max_daq[1],
+            max_event[0],
+            max_event[1],
+            self.predefined_lists as u8,
+            0,
+        ])
+    }
+
+    fn list_mode(&self, request: &[u8]) -> Packet {
+        let list = self.list_number(request);
+        if list >= self.predefined_lists {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        let running = if self.running_lists & (1u32 << list) != 0 {
+            0x40
+        } else {
+            0
+        };
+        let event = self.word(0);
+        Packet::new(&[0xff, running, 0, 0, event[0], event[1], 1, 0])
+    }
+
+    fn start_stop_list(&mut self, request: &[u8]) -> Packet {
+        let list = self.list_number(request);
+        if list >= self.predefined_lists {
+            return Packet::negative(ERR_OUT_OF_RANGE);
+        }
+        let bit = 1u32 << list;
+        match request[1] {
+            1 => {
+                self.running_lists |= bit;
+                // Fixture PID layout: four PIDs per predefined list.
+                Packet::new(&[0xff, (list as u8).wrapping_mul(4)])
+            }
+            0 => {
+                self.running_lists &= !bit;
+                Packet::new(&[0xff, 0])
+            }
+            _ => Packet::negative(ERR_OUT_OF_RANGE),
+        }
     }
 
     fn connect_response(&self) -> Packet {
@@ -301,9 +397,10 @@ impl<'a> VirtualEcu<'a> {
             AddressGranularity::Word => 2,
             AddressGranularity::Dword => 4,
         };
+        let daq = if self.predefined_lists > 0 { DAQ } else { 0 };
         Packet::new(&[
             0xff,
-            CAL_PAG,
+            CAL_PAG | daq,
             order | granularity,
             self.config.max_cto,
             dto[0],

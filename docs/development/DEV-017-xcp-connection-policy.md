@@ -76,3 +76,35 @@ Remaining: cross-process/worktree exclusive physical endpoint lease (A02), deskt
 `canexus_project::xcp_ecu` interprets the storage contract's candidate provider fields of discovered ECU objects offline: `[transport]` with `kind = "xcp_can"` (logical `channel`, `master_id`/`slave_id` bounded by `extended`, distinct, `timeout_ms` 1–60000) and `[connection]` (`mode` manual/auto, `detection` passive/active/hybrid, `reconnect`, `retry_initial_ms` ≤ `retry_max_ms` in 1–600000, `health_check`). `ConnectionSettings::policy` yields the runtime `PolicyConfig`. Automatic active attempts require `mode = "auto"` with active or hybrid detection; passive detection never probes. The command budget is queue plus response. Unsupported transport kinds are reported before unknown fields. Unknown keys inside an interpreted table invalidate that ECU instead of being guessed, so no stored grant or adapter serial is possible. Other tables (`identity`, `daq`, …) are listed as uninterpreted and stay offline. `ecu_definitions(&loaded.objects)` parses each object independently. Reading never writes, creates files or grants TX; mapping the logical channel and runtime authorization remain separate.
 
 Tests: 5 unit tests in `xcp_ecu` plus `crates/canexus-project/tests/xcp_ecu.rs` (two discovery roots, valid, baseline and unsupported Ethernet ECU objects; byte-identical files afterwards).
+
+## Increment 6 — post-connect preparation per generation (2026-12-16)
+
+`SupervisedEndpoint::with_preparation(Preparation{verify_identity, start_daq, require_match})` runs opt-in steps after every successful CONNECT, starting again from configuration in each new generation. Nothing of a previous generation is replayed. `readiness()` reports `Identifying`, `StartingDaq`, `Ready{compatibility}`, `Measuring{first_pid}` or `Blocked(..)`, and reports `NotConnected` for a lost or fenced generation. Identity uses the owner's identity contract (`Identify`/`ContinueIdentity`). A predefined list is started only after fresh GET_DAQ_PROCESSOR_INFO and GET_DAQ_LIST_MODE replies of the same generation confirm it (`ProcessorInfo::supports`, `ListMode::matches`). A list found running, selected or in a different mode is reported as `Blocked::DaqUnsupported` and never restarted. Dynamic DAQ is never started automatically. The following never count as link loss; the connection stays up:
+
+- An ECU rejection (`Blocked::Rejected`).
+- A local owner refusal, e.g. no DAQ resource in the CONNECT reply (`Blocked::Refused`).
+
+Only host failures beyond a local protocol refusal mark loss. If a health check consumes the "immediately preceding" list-mode evidence, the mode is re-read at most twice. A due health check while the owner has a command in flight is deferred (`Step::Deferred`), so it no longer marks the session lost; that was a defect found here.
+
+`VirtualEcu::with_predefined_daq_lists(n)` offers the DAQ resource and answers processor info, list mode (running flag) and start/stop. It verifies sequencing only, not acquisition.
+
+New tests in `xcp_supervised` (module `preparation` plus one deferral test):
+
+| Test | Scenario |
+|---|---|
+| `predefined_daq_starts_after_connect_and_restarts_in_each_new_generation` | A12: processor → mode → start; after an ECU reset exactly one start in the new generation |
+| `missing_daq_resource_blocks_locally_but_keeps_the_connection` | Local refusal, nothing sent, still connected |
+| `unsupported_list_is_never_started` | Processor evidence excludes the list |
+| `already_running_list_blocks_instead_of_restarting` | Reconnect without ECU reset: the running list is reported, not restarted |
+| `unknown_identity_blocks_daq_when_a_match_is_required` | `require_match` blocks DAQ |
+| `identity_only_reports_ready_with_compatibility` | Readiness and Stop all |
+| `preparation_waits_for_gates` | No preparation traffic without TX authorization |
+| `due_health_check_defers_to_an_in_flight_command_of_the_same_owner` | Regression: busy owner is not lost |
+
+Remaining gaps:
+
+- `Sessions`/`EcuSpec` do not carry a `Preparation` yet.
+- Project `[daq]`/`[identity]` tables stay uninterpreted.
+- Desktop binding and plot/recording gap provenance are open.
+
+Local Linux evidence: fmt, Clippy (`-D warnings`) and `cargo test --locked --workspace --all-targets` passed: 2605 passed, 0 failed, 57 ignored.
