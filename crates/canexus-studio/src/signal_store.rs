@@ -655,8 +655,10 @@ impl Decoder {
                                         .ok()
                                 })
                                 .map_or(NO_LABEL, |index| index as u32);
+                            let observation =
+                                MeasurementObservation::from_dbc_frame(event, reading);
                             Sample {
-                                observation: MeasurementObservation::from_dbc_frame(event, reading),
+                                observation,
                                 t,
                                 label,
                             }
@@ -1010,9 +1012,16 @@ mod tests {
         let selector = select(&mut state, &dbc, fd_id, "FdMuxSel");
         // The remote 0x456 frame in the fixture and the empty ID 0 frame are
         // never decoded; four fixture rounds give four frames per ID.
-        Decoder::default().process(&mut state, &virtual_frames(4));
+        let events = virtual_frames(4);
+        Decoder::default().process(&mut state, &events);
 
         let throttle = series(&state, &throttle);
+        let last_event = &events[12];
+        assert_eq!(
+            throttle.latest.unwrap().observation.timestamp,
+            last_event.timestamp
+        );
+        assert_eq!(throttle.latest.unwrap().event_id(), Some(last_event.id));
         assert_eq!(throttle.len(), 4);
         let sample = throttle.latest.unwrap();
         assert_eq!(sample.value(), 9.0); // 0x12 * 0.5 %
