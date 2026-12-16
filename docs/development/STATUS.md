@@ -44,6 +44,11 @@
 - Root observation implementation and four additional tests committed; existing two-second single-worker scan checks root-only projects, separates external edit/unavailable state from dirty drafts, fences old root-baseline scan results after save, conservatively revokes tracked XCP monitors after root changes. Combined merge candidate incorporates main `61aa3d7bae73c1acb2466a21d37279e5ebddc06d` without replacing its STATUS entries. Eight new tests total; no local Rust execution. Modular/YAML monitoring, clean-object adoption, three-way root merge, conflict/resource UI, UNC and full XCP qualification remain open.
 
 
+## DEV-025 — Fixed whole-history comparison predecessors (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-fixed-history-predecessor`, base `aba67396279ce7dd64b514c7e8192bbd2f0e880e`. REQ-TRACE-069 partial. Depends on integrated #477/#481/#483/#486. Owned scope: `trace_query.rs`, `trace_query/live.rs`, focused query tests, `main.rs` query-row projection only, register/STATUS. No changes to acquisition, recording, filters, provider contract or persisted layout.
+- Goal: retain one actual predecessor per bounded Fixed identity during the existing whole-history scan and RAM append, before view filtering; materialise comparison evidence only with requested page rows. Reuse shared spill-gap and clock/identity fences, preserve query cancellation and incremental update. Account for all additional retained/peak bytes. Chronological history predecessors and global Changed-only filtering remain separate. Exact-head workspace, desktop and applicable layout gates required.
+
 ## DEV-025 — Expanded signal comparison columns (2026-12-16)
 
 - In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-expanded-comparison-columns`, base combined #477 `660ad5dbd5c1dd93b97e308f42c34795279f123c`. REQ-TRACE-069 partial. Owned scope: `trace_signals.rs` child layout/rendering and tests, `trace_change.rs` shared predecessor helper, `main.rs` Trace table integration only, scoped register and STATUS. Depends on combined #477/#481/#483; stacked work, no separate early merge.
