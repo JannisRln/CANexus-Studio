@@ -19,7 +19,7 @@
 - Current increment on base `d244a4d`: explicit, verified apply of a complete curve or map value set (`characteristic::apply::Apply`, REQ-XCP-UX-009, partial). See [note](xcp-symbol-metadata.md).
   - Owned files: `crates/canexus-core/src/xcp/characteristic{.rs,/apply.rs}`, `crates/canexus-core/tests/xcp_dwarf.rs` (apply test).
   - Local Linux: workspace tests 2636 passed, 0 failed, 57 ignored.
-  - Integration held by owner order until PR #486 (including #481 and #483) is merged.
+  - Integrated after PR #486 (including #481 and #483) and #477 per owner order; merged base `aba6739`. Local Linux on the merged tree: 2644 passed, 0 failed, 57 ignored.
   - No requirement or task status promoted.
 - Owner decision needed for the page icon bar for collapsed widgets: Craft collapses to icons only `Node::Dock` edge columns, while pages store only split and tab trees (ADR-014). Edge docks in the page model are an architecture change.
 - Open:
