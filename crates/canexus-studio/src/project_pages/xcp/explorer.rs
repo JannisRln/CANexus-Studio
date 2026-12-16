@@ -263,11 +263,20 @@ impl XcpView {
         ids: impl IntoIterator<Item = usize>,
     ) -> Result<(), String> {
         let mut next = self.selected.clone();
+        // New bindings take the unambiguous context ECU once; later context
+        // changes never rewrite them (REQ-XCP-UX-002).
+        let target = self
+            .effective_context()
+            .target_for_new_binding()
+            .map(str::to_owned);
         for (position, id) in ids.into_iter().enumerate() {
             if position >= MAX_SELECTIONS {
                 return Err("Select at most 32 symbols".into());
             }
-            let s = chosen(page, id)?;
+            let mut s = chosen(page, id)?;
+            if s.ecu.is_none() {
+                s.ecu.clone_from(&target);
+            }
             if !next
                 .iter()
                 .any(|old| old.key() == s.key() && old.ecu == s.ecu)
