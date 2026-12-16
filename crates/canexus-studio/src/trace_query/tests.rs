@@ -279,18 +279,17 @@ fn fixed_history_predecessors_follow_aggregate_identity_across_result_pages() {
         c.sort = Column::Data;
         c.descending = true;
     });
-    let mut result = run(request(
-        spec(TraceMode::Fixed, &view, 1000),
-        source.clone(),
-    ))
-    .unwrap();
+    let mut result = run(request(spec(TraceMode::Fixed, &view, 1000), source.clone())).unwrap();
     assert!(result.entries.len() > 7);
     assert!(result.fixed_previous.len() <= MAX_IDENTITIES);
     let cancel = CancelToken::new();
     for start in (0..result.entries.len()).step_by(7) {
         let page = fetch_page(&result, &source, start, 7, &cancel).unwrap();
         for (event, stat) in page.events.iter().zip(page.stats.iter()) {
-            let row = expected.iter().find(|row| row.event.id == event.id).unwrap();
+            let row = expected
+                .iter()
+                .find(|row| row.event.id == event.id)
+                .unwrap();
             assert_eq!(stat.previous.as_ref(), row.previous);
             assert!(!stat.gap_since_previous);
         }

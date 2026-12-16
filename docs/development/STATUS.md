@@ -15,9 +15,11 @@
   Post-merge main CI on `0b5cd93`, `9080263` and `1b188e6` passed. Details: [DEV-017 note](DEV-017-xcp-connection-policy.md) increments 1–6 and the [DEV-025 note](DEV-025-xcp-ecu-context.md).
 - #482 merged as `2617287` from exact head `13253c7`: widget-local Symbol Explorer rail (REQ-XCP-UX-003, partial). All six checks passed, including the native desktop workflow on Linux and Windows.
 - #484 merged as `7358808` from exact head `374a3b8`: explicit curve and map declarations (`canexus_core::xcp::characteristic`, REQ-XCP-UX-009, partial). All eight checks passed.
-- Current increment on base `7358808`: elements of declared curves and maps inherit the characteristic's conversion and limits in the calibration owner. This fixes a gap where element writes bypassed physical limits. Conflicting declarations are refused. Also adds `Definitions::element`. See [note](xcp-symbol-metadata.md).
-  - Owned files: `crates/canexus-core/src/xcp/{metadata,calibration}.rs` (the effective-metadata hunks), `crates/canexus-core/tests/{xcp_characteristic,xcp_dwarf}.rs`.
-  - Local Linux: workspace tests 2631 passed, 0 failed, 57 ignored.
+- #485 merged as `d244a4d` from exact head `fa04070`: elements of declared curves and maps inherit the characteristic's conversion and limits; conflicting declarations are refused; `Definitions::element`.
+- Current increment on base `d244a4d`: explicit, verified apply of a complete curve or map value set (`characteristic::apply::Apply`, REQ-XCP-UX-009, partial). See [note](xcp-symbol-metadata.md).
+  - Owned files: `crates/canexus-core/src/xcp/characteristic{.rs,/apply.rs}`, `crates/canexus-core/tests/xcp_dwarf.rs` (apply test).
+  - Local Linux: workspace tests 2636 passed, 0 failed, 57 ignored.
+  - Integrated after PR #486 (including #481 and #483) and #477 per owner order; merged base `aba6739`. Local Linux on the merged tree: 2644 passed, 0 failed, 57 ignored.
   - No requirement or task status promoted.
 - Owner decision needed for the page icon bar for collapsed widgets: Craft collapses to icons only `Node::Dock` edge columns, while pages store only split and tab trees (ADR-014). Edge docks in the page model are an architecture change.
 - Open:
@@ -50,6 +52,7 @@
 - Goal: retain one actual predecessor per bounded Fixed identity during the existing whole-history scan and RAM append, before view filtering; materialise comparison evidence only with requested page rows. Reuse shared spill-gap and clock/identity fences, preserve query cancellation and incremental update. Account for all additional retained/peak bytes. Chronological history predecessors and global Changed-only filtering remain separate. Exact-head workspace, desktop and applicable layout gates required.
 
 - Implemented across query scan, result, page stats, append and desktop projection; fixtures for filtered/sorted page evidence, spill-gap rejection, append/full scan parity and desktop propagation. [Register](DEV-025-semantic-trace.md#fixed-whole-history-predecessor-evidence-2026-12-16). Static review only; local Rust checkout/toolchain unavailable. Exact-head workspace/native/layout CI pending. No new task/requirement status. Prior #477/#481/#483 and #486 merged as `d5a3f596` and `92ff3a41` respectively. Integrate once the current candidate meets all gates; pending main CI alone is not a hold (DEV-DEC-039).
+- Exact head `02a78b6c`: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49780356045) failed only the observed formatting step on both platforms; project state passed. [Native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49780356109) and [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49780355917) passed. Applied both exact rustfmt hunks in trace_query/tests.rs; refreshed onto main `3fb6fa414c3b879a4bc234faaa859cece5c3cc74` after #487, preserving all non-formatting source blobs and concurrent STATUS evidence. Fresh exact-candidate checks required.
 
 ## DEV-025 — Expanded signal comparison columns (2026-12-16)
 
