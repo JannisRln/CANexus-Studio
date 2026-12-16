@@ -38,12 +38,16 @@ Integration tests `crates/canexus-core/tests/xcp_supervised.rs` (real `CanHost`,
 
 ## Boundaries and remaining gaps
 
-- Not yet wired into the desktop XCP widgets or the service dispatcher (the desktop does not yet run a production `CanHost`). Explicit disconnect fences locally and sends no XCP DISCONNECT; the remote state is uncertain.
+- Not yet wired into the desktop XCP widgets or the service dispatcher (the desktop does not yet run a production `CanHost`). Explicit disconnect sends one best-effort DISCONNECT only for an idle connected session under current gates (increment 3); otherwise it fences locally and reports `Step::LocalOnly` (remote state uncertain).
 - Recording/plot gap provenance, identity/DAQ revalidation after renewal and passive capture independence on real capture remain open (A10/A12 remainder).
 - Artifact change and ECU reset are reported by the runtime via `link_lost`; identity, address, capability and DAQ revalidation stay with the existing calibration owner.
 - Default durations are design values from the lifecycle contract and are not qualified bounds. No virtual-ECU end-to-end run, native GUI, hardware or timing evidence is claimed.
-- Next action: production desktop/service binding of `SupervisedEndpoint` to measurement Start/Stop/Stop all and the XCP Session Manager status, plus best-effort authorized DISCONNECT.
+- Next action: production desktop/service binding of `SupervisedEndpoint` to measurement Start/Stop/Stop all and the XCP Session Manager status.
 
 ## Evidence
 
 Local Linux, Rust 1.100.0, base main `2a45bdd` (increment 2): `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2573 passed, 0 failed, 57 ignored (18 unit tests in `xcp::connection_policy`, 8 integration tests in `xcp_supervised`); `python scripts/check_project_state.py` valid. Windows CI pending.
+
+## Increment 3 — best-effort explicit DISCONNECT (2026-12-16)
+
+`SupervisedEndpoint::disconnect` now takes the TX context and gates. With an idle connected host session and all gates satisfied it admits exactly one XCP DISCONNECT through `CanHost::submit` (`Step::DisconnectSubmitted`); retries stay suppressed and a timeout only invalidates the owner. Without authorization, while a command is outstanding or when never connected it fences locally (`Step::LocalOnly`). Tests: `explicit_disconnect_of_connected_session_sends_one_disconnect`, `explicit_disconnect_without_authorization_fences_locally`, updated `explicit_disconnect_stops_retries_of_an_unreachable_ecu`.

@@ -41,6 +41,11 @@ pub enum Step {
     },
     /// Outstanding work of `generation` was fenced in the host.
     Fenced(Generation),
+    /// One best-effort DISCONNECT was admitted after an explicit disconnect.
+    DisconnectSubmitted { job: JobId },
+    /// Explicit disconnect fenced the owner without a DISCONNECT command;
+    /// the remote session state is uncertain.
+    LocalOnly,
     /// The host refused the action; the supervisor recorded the failure.
     Refused {
         generation: Generation,
@@ -122,17 +127,41 @@ impl SupervisedEndpoint {
         self.execute(action, host, scheduler, auth, context, now, renew)
     }
 
-    /// Explicit user Disconnect: fences the host owner locally and suppresses
-    /// retries. No DISCONNECT command is sent by this bridge; the remote
-    /// session state is therefore uncertain and shown as such.
+    /// Explicit user Disconnect. Suppresses retries in every case. When the
+    /// host session is connected and idle and all current gates hold, one
+    /// best-effort XCP DISCONNECT is admitted through the ordinary submit
+    /// path; otherwise the owner is fenced locally and the remote session
+    /// state is uncertain ([`Step::LocalOnly`]). A DISCONNECT is never
+    /// retried and never revives a session.
+    #[allow(clippy::too_many_arguments, reason = "Explicit host boundary inputs")]
     pub fn disconnect(
         &mut self,
         host: &mut CanHost<'_>,
         scheduler: &mut TxScheduler,
+        auth: &TxAuthorization,
+        context: TxContext,
+        gates: &Eligibility,
         now: Duration,
     ) -> Result<Step, Error> {
+        let was_idle_connected = self.supervisor.status().outstanding.is_none()
+            && self.supervisor.state() == super::connection_policy::State::Connected;
         let action = self.supervisor.request_disconnect(now)?;
-        self.fence(action, host, scheduler)
+        let host_idle_connected = host.view(self.endpoint).is_some_and(|view| {
+            matches!(view.state, SessionState::Connected(_))
+                && view.phase == super::can_lifecycle::Phase::Idle
+        });
+        if was_idle_connected
+            && host_idle_connected
+            && action == Action::None
+            && gates.blocker().is_none()
+            && context.endpoint == self.endpoint
+        {
+            if let Ok(job) = host.submit(Operation::Disconnect, context, scheduler, auth, now) {
+                return Ok(Step::DisconnectSubmitted { job });
+            }
+        }
+        self.fence(action, host, scheduler)?;
+        Ok(Step::LocalOnly)
     }
 
     /// Measurement start; with opt-in auto-connect the next drive may connect.

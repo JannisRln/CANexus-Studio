@@ -445,8 +445,17 @@ fn explicit_disconnect_stops_retries_of_an_unreachable_ecu() {
     let mut sup = supervised(true);
     sup.measurement_started(bench.now).unwrap();
     bench.run(&mut sup, &READY, 5);
-    sup.disconnect(&mut bench.host, &mut bench.scheduler, bench.now)
+    let step = sup
+        .disconnect(
+            &mut bench.host,
+            &mut bench.scheduler,
+            &bench.auth,
+            CONTEXT,
+            &READY,
+            bench.now,
+        )
         .unwrap();
+    assert_eq!(step, Step::LocalOnly, "never connected: no DISCONNECT");
     bench.sent.clear();
     bench.ecu_powered = true;
     bench.run(&mut sup, &READY, 100);
@@ -542,5 +551,105 @@ fn renewal_requires_invalidated_owner_same_route_and_quiet_wire() {
     assert_eq!(
         bench.host.view(ENDPOINT).unwrap().state,
         SessionState::Disconnected
+    );
+}
+
+const DISCONNECT: u8 = 0xfe;
+
+#[test]
+fn explicit_disconnect_of_connected_session_sends_one_disconnect() {
+    let artifact = elf();
+    let memory = [0u8; 8];
+    let regions = region(&memory);
+    let mut bench = Bench::new(&artifact, &regions);
+    let mut sup = supervised(true);
+    sup.measurement_started(bench.now).unwrap();
+    bench.run(&mut sup, &READY, 3);
+    assert_eq!(sup.status().state, State::Connected);
+    bench.sent.clear();
+    let step = sup
+        .disconnect(
+            &mut bench.host,
+            &mut bench.scheduler,
+            &bench.auth,
+            CONTEXT,
+            &READY,
+            bench.now,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::DisconnectSubmitted { .. }));
+    bench.deliver(&mut sup);
+    assert_eq!(bench.sent, [DISCONNECT]);
+    assert!(!bench.ecu.is_connected());
+    assert_eq!(
+        bench.host.view(ENDPOINT).unwrap().state,
+        SessionState::Disconnected
+    );
+    assert_eq!(
+        sup.status().suppression,
+        Some(Suppression::ExplicitDisconnect)
+    );
+    bench.advance();
+    bench.run(&mut sup, &READY, 50);
+    assert_eq!(
+        bench.sent,
+        [DISCONNECT],
+        "no retry after explicit disconnect"
+    );
+    // Deliberate reconnect reuses the cleanly disconnected owner directly.
+    let renew = bench.renewer();
+    sup.connect(
+        &mut bench.host,
+        &mut bench.scheduler,
+        &bench.auth,
+        CONTEXT,
+        &READY,
+        bench.now,
+        renew,
+    )
+    .unwrap();
+    bench.deliver(&mut sup);
+    assert_eq!(sup.status().state, State::Connected);
+}
+
+#[test]
+fn explicit_disconnect_without_authorization_fences_locally() {
+    let artifact = elf();
+    let memory = [0u8; 8];
+    let regions = region(&memory);
+    let mut bench = Bench::new(&artifact, &regions);
+    let mut sup = supervised(false);
+    let renew = bench.renewer();
+    sup.connect(
+        &mut bench.host,
+        &mut bench.scheduler,
+        &bench.auth,
+        CONTEXT,
+        &READY,
+        bench.now,
+        renew,
+    )
+    .unwrap();
+    bench.deliver(&mut sup);
+    bench.sent.clear();
+    let step = sup
+        .disconnect(
+            &mut bench.host,
+            &mut bench.scheduler,
+            &bench.auth,
+            CONTEXT,
+            &Eligibility {
+                tx_authorized: false,
+                ..READY
+            },
+            bench.now,
+        )
+        .unwrap();
+    assert_eq!(step, Step::LocalOnly);
+    bench.deliver(&mut sup);
+    assert!(bench.sent.is_empty());
+    assert_eq!(
+        bench.host.view(ENDPOINT).unwrap().state,
+        SessionState::RecoveryRequired
     );
 }
