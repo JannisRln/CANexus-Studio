@@ -85,10 +85,7 @@ pub(crate) fn signal_row_change(
     message: &str,
     signal: &str,
 ) -> Change {
-    if row.previous.is_some() && row.gap_since_previous {
-        return Change::Unknown("history gap since the previous occurrence".to_owned());
-    }
-    let previous = match continuity(row.previous, row.event) {
+    let previous = match comparable_previous(row) {
         Ok(previous) => previous,
         Err(change) => return change,
     };
@@ -118,6 +115,19 @@ pub(crate) fn signal_row_change(
         (Ok(_), Ok(_)) => Change::Unknown("signal inactive or missing".to_owned()),
         (Err(reason), _) | (_, Err(reason)) => Change::Unknown(reason),
     }
+}
+
+/// Previous observation eligible for signal comparison on this page.
+/// Reuses the same spill-gap, identity and clock fences as the row and pin paths.
+pub(crate) fn comparable_previous<'a>(
+    row: &crate::trace_projection::TraceRow<'a>,
+) -> Result<&'a Observed<CanFrame>, Change> {
+    if row.previous.is_some() && row.gap_since_previous {
+        return Err(Change::Unknown(
+            "history gap since the previous occurrence".to_owned(),
+        ));
+    }
+    continuity(row.previous, row.event)
 }
 
 /// The previous occurrence when it can be compared with `event`, otherwise
