@@ -4,6 +4,8 @@
 //! project/session, concrete acquisition source/channel and generation must
 //! qualify it when binding acquisition. Never persist process-local catalog IDs.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::{
     app_service::SessionHandle,
     can::{CanFrame, CanId},
@@ -80,7 +82,35 @@ impl MeasurementObjectKey {
     }
 }
 
-/// Concrete acquisition identity within a service-owned live session.
+/// Process-local identity of one opened offline recording, never persisted.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ReplaySessionId(u64);
+
+impl ReplaySessionId {
+    /// Allocates a distinct offline session without opening hardware.
+    ///
+    /// Exhaustion fails closed rather than reusing a previous identity.
+    #[must_use]
+    pub fn allocate() -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            id.checked_add(1)
+        })
+        .ok()
+        .map(Self)
+    }
+}
+
+/// Acquisition owner; replay never fabricates a live service session.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MeasurementSessionId {
+    /// A service-owned live capture session and project instance.
+    Live(SessionHandle),
+    /// A distinct offline recording session.
+    Replay(ReplaySessionId),
+}
+
+/// Concrete acquisition identity within a live or offline session.
 ///
 /// The session includes the owning project instance and capture generation.
 /// Artifact and data generations are assigned by the trusted provider; a
@@ -88,8 +118,8 @@ impl MeasurementObjectKey {
 /// This identity is neither an authorization token nor a persisted binding.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MeasurementSourceId {
-    /// Existing application-service session identity.
-    pub session: SessionHandle,
+    /// Live service session or independently opened offline session.
+    pub session: MeasurementSessionId,
     /// Runtime acquisition source.
     pub source: SourceId,
     /// Channel within the acquisition source.
@@ -409,7 +439,7 @@ mod tests {
         let event = frame();
         let key = MeasurementKey {
             source: MeasurementSourceId {
-                session,
+                session: MeasurementSessionId::Live(session),
                 source: event.id.source,
                 channel: event.channel,
                 artifact_revision: 10,
@@ -449,7 +479,7 @@ mod tests {
         assert_eq!(restarted.project(), session.project());
         assert_ne!(restarted.generation(), session.generation());
         foreign = key.clone();
-        foreign.source.session = restarted;
+        foreign.source.session = MeasurementSessionId::Live(restarted);
         assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
 
         // Reopening the same logical source in another project cannot alias
@@ -459,7 +489,7 @@ mod tests {
         let other_session = start(&mut host, other_project);
         assert_ne!(other_session.project(), session.project());
         foreign = key.clone();
-        foreign.source.session = other_session;
+        foreign.source.session = MeasurementSessionId::Live(other_session);
         assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
         host.close_project(other_project);
 
@@ -471,6 +501,13 @@ mod tests {
         wrong_event.id.source = SourceId::new(99);
         let wrong = MeasurementObservation::from_dbc_frame(&wrong_event, reading);
         assert!(MeasurementSample::bind(&key, &key, &wrong).is_none());
+    }
+
+    #[test]
+    fn replay_sessions_never_reuse_the_same_identity() {
+        let first = ReplaySessionId::allocate().unwrap();
+        let second = ReplaySessionId::allocate().unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]
