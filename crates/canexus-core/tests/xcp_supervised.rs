@@ -653,3 +653,64 @@ fn explicit_disconnect_without_authorization_fences_locally() {
         SessionState::RecoveryRequired
     );
 }
+
+#[test]
+fn due_health_check_defers_to_an_in_flight_command_of_the_same_owner() {
+    use canexus_core::xcp::can_lifecycle::Operation;
+    let artifact = elf();
+    let memory = [0u8; 8];
+    let regions = region(&memory);
+    let mut bench = Bench::new(&artifact, &regions);
+    let mut sup = supervised(false);
+    let renew = bench.renewer();
+    sup.connect(
+        &mut bench.host,
+        &mut bench.scheduler,
+        &bench.auth,
+        CONTEXT,
+        &READY,
+        bench.now,
+        renew,
+    )
+    .unwrap();
+    bench.deliver(&mut sup);
+    bench.sent.clear();
+    // Health is due; an independently authorized command is already queued.
+    bench.now += Duration::from_millis(1_100);
+    bench
+        .host
+        .submit(
+            Operation::Status,
+            CONTEXT,
+            &mut bench.scheduler,
+            &bench.auth,
+            bench.now,
+        )
+        .unwrap();
+    let renew = bench.renewer();
+    let step = sup
+        .drive(
+            &mut bench.host,
+            &mut bench.scheduler,
+            &bench.auth,
+            CONTEXT,
+            &READY,
+            bench.now,
+            renew,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::Deferred(_)), "{step:?}");
+    assert_eq!(
+        sup.status().state,
+        State::Connected,
+        "busy owner is not a loss"
+    );
+    assert_eq!(sup.status().outstanding, None);
+    bench.deliver(&mut sup);
+    assert_eq!(
+        bench.sent,
+        [GET_STATUS],
+        "only the in-flight command was sent"
+    );
+    assert_eq!(sup.status().state, State::Connected);
+}

@@ -41,6 +41,9 @@ pub enum Step {
     },
     /// Outstanding work of `generation` was fenced in the host.
     Fenced(Generation),
+    /// A due health check was skipped because another command of the same
+    /// owner is in flight; that command's own deadline detects a loss.
+    Deferred(Generation),
     /// One best-effort DISCONNECT was admitted after an explicit disconnect.
     DisconnectSubmitted { job: JobId },
     /// Explicit disconnect fenced the owner without a DISCONNECT command;
@@ -319,6 +322,17 @@ impl SupervisedEndpoint {
                     now,
                 )
             }
+            Action::HealthCheck(generation)
+                if host
+                    .view(self.endpoint)
+                    .is_some_and(|view| view.phase != super::can_lifecycle::Phase::Idle) =>
+            {
+                // Another authorized command of this owner is in flight. Its
+                // own deadline detects a loss; it counts as activity here
+                // instead of a failed health check.
+                self.supervisor.health_ok(generation, now)?;
+                Ok(Step::Deferred(generation))
+            }
             Action::HealthCheck(generation) => self.submit(
                 Operation::Status,
                 Command::HealthCheck,
@@ -361,6 +375,14 @@ impl SupervisedEndpoint {
                 command,
                 job,
             }),
+            Err(failure)
+                if command == Command::HealthCheck
+                    && failure.error
+                        == super::can_host::Error::Lifecycle(super::can_lifecycle::Error::Busy) =>
+            {
+                self.supervisor.health_ok(generation, now)?;
+                Ok(Step::Deferred(generation))
+            }
             Err(failure) => {
                 self.record_failure(now)?;
                 Ok(Step::Refused {
