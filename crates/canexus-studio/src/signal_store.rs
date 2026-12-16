@@ -31,9 +31,10 @@ use canexus_core::{
     dbc::{
         import::{DbcMessage, DbcSignal, DbcValueEntry},
         signal::{DbcRawValue, DbcSignalRaw, DbcValueType},
-        DbcCatalog,
+        DbcCatalog, DbcSourceId,
     },
     event::{ChannelId, Observed, RawEventId},
+    measurement::MeasurementObjectKey as SignalKey,
     time::ClockDomainId,
     SourceId,
 };
@@ -58,17 +59,6 @@ pub enum FeedOrigin {
     Live = 0,
     /// Offline replay.
     Replay = 1,
-}
-
-/// Stable identity of a decoded signal: DBC resource, message and name.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct SignalKey {
-    /// Catalog identity of the DBC that defines the signal.
-    pub dbc: u64,
-    /// Message identifier.
-    pub message: CanId,
-    /// Signal name within the message.
-    pub signal: String,
 }
 
 /// Exact raw value of a sample.
@@ -147,11 +137,7 @@ impl SeriesMeta {
     #[must_use]
     pub fn new(dbc: u64, message: CanId, message_def: &DbcMessage, signal: &DbcSignal) -> Self {
         Self {
-            key: SignalKey {
-                dbc,
-                message,
-                signal: signal.name.clone(),
-            },
+            key: SignalKey::dbc(DbcSourceId::new(dbc), message, signal.name.clone()),
             message_name: message_def.name.clone(),
             unit: signal.unit.clone(),
             labels: signal.value_table.clone(),
@@ -401,7 +387,11 @@ impl StoreState {
                 includes(&series.meta.key)
                     && series.bus.source == event.id.source.get()
                     && series.bus.channel == event.channel.get()
-                    && series.meta.key.message == event.value.id()
+                    && series
+                        .meta
+                        .key
+                        .as_dbc()
+                        .is_some_and(|key| key.message == event.value.id())
             })
             .find_map(|series| {
                 series
@@ -480,8 +470,15 @@ impl StoreState {
     /// Removes every signal of a DBC that is no longer loaded.
     pub fn retain_dbcs(&mut self, loaded: impl Fn(u64) -> bool) {
         let before = self.selection.len();
-        self.selection.retain(|meta| loaded(meta.key.dbc));
-        self.series.retain(|series| loaded(series.meta.key.dbc));
+        self.selection
+            .retain(|meta| meta.key.dbc_source().is_none_or(|id| loaded(id.get())));
+        self.series.retain(|series| {
+            series
+                .meta
+                .key
+                .dbc_source()
+                .is_none_or(|id| loaded(id.get()))
+        });
         if self.selection.len() != before {
             self.revision += 1;
         }
@@ -539,18 +536,13 @@ impl StoreState {
     }
 }
 
-struct Target {
-    dbc: u64,
-    signal: String,
-}
-
 /// Decodes frames into a [`StoreState`]; owned by the decode thread.
 #[derive(Default)]
 pub struct Decoder {
     revision: Option<u64>,
     dbc: Option<Arc<DbcSet>>,
     catalogs: HashMap<(SourceId, ChannelId), Option<DbcCatalog<Arc<DbcMessage>>>>,
-    wanted: HashMap<CanId, Vec<Target>>,
+    wanted: HashMap<CanId, Vec<SignalKey>>,
 }
 
 impl Decoder {
@@ -569,13 +561,12 @@ impl Decoder {
         }
         self.wanted.clear();
         for meta in &state.selection {
-            self.wanted
-                .entry(meta.key.message)
-                .or_default()
-                .push(Target {
-                    dbc: meta.key.dbc,
-                    signal: meta.key.signal.clone(),
-                });
+            if let Some(key) = meta.key.as_dbc() {
+                self.wanted
+                    .entry(key.message)
+                    .or_default()
+                    .push(meta.key.clone());
+            }
         }
     }
 
@@ -642,8 +633,11 @@ impl Decoder {
             else {
                 continue;
             };
-            let dbc_id = interpretation.dbc_source.get();
-            if !targets.iter().any(|target| target.dbc == dbc_id) {
+            let dbc_id = interpretation.dbc_source;
+            if !targets
+                .iter()
+                .any(|target| target.dbc_source() == Some(dbc_id))
+            {
                 continue;
             }
             let Ok(outcomes) = interpretation.definition.decode_signals(frame) else {
@@ -654,16 +648,12 @@ impl Decoder {
                 channel: event.channel.get(),
             };
             for outcome in outcomes {
-                for target in targets
-                    .iter()
-                    .filter(|target| target.dbc == dbc_id && target.signal == outcome.signal.name)
-                {
-                    let signal_key = SignalKey {
-                        dbc: target.dbc,
-                        message: frame.id(),
-                        signal: target.signal.clone(),
-                    };
-                    let Some(index) = state.series_index(&signal_key, bus) else {
+                for target in targets.iter().filter(|target| {
+                    target
+                        .as_dbc()
+                        .is_some_and(|key| key.dbc == dbc_id && key.signal == outcome.signal.name)
+                }) {
+                    let Some(index) = state.series_index(target, bus) else {
                         continue;
                     };
                     let series = &mut state.series[index];
@@ -1172,12 +1162,32 @@ mod tests {
         let mut limit = StoreState::new(4);
         for index in 0..MAX_SELECTED {
             let mut meta = state.selection()[0].clone();
-            meta.key.signal = format!("s{index}");
+            meta.key = SignalKey::dbc(DbcSourceId::new(1), id, format!("s{index}"));
             limit.select(meta).unwrap();
         }
         let mut meta = state.selection()[0].clone();
-        meta.key.signal = "extra".into();
+        meta.key = SignalKey::dbc(DbcSourceId::new(1), id, "extra".into());
         assert_eq!(limit.select(meta), Err(SelectError::LimitReached));
+    }
+
+    #[test]
+    fn removing_one_dbc_preserves_other_provider_qualified_selections() {
+        let (mut state, _library, dbc) = demo_state(4);
+        let id = CanId::standard(0x123).unwrap();
+        let key = select(&mut state, &dbc, id, "Throttle");
+        let mut other = state.selection()[0].clone();
+        other.key = SignalKey::dbc(DbcSourceId::new(99), id, "Throttle".into());
+        let other_key = other.key.clone();
+        state.select(other).unwrap();
+        Decoder::default().process(&mut state, &virtual_frames(1));
+
+        assert_eq!(series(&state, &key).len(), 1);
+        assert!(state.is_selected(&other_key));
+        assert_eq!(state.series().len(), 1);
+        state.retain_dbcs(|id| id == 99);
+        assert!(!state.is_selected(&key));
+        assert!(state.is_selected(&other_key));
+        assert!(state.series().is_empty());
     }
 
     #[test]
