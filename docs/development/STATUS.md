@@ -3,8 +3,25 @@
 ## DEV-017 / DEV-012 / DEV-025 — XCP runtime sessions, ECU objects and widget ECU context (2026-12-15/16)
 
 - In Progress; owner/session: XCP requirements/design follow-up session; branch `claude/kind-wozniak-m76y2d`. Integrated: [#476](https://github.com/JannisRln/CANexus-Studio/pull/476) merged as `0b5cd93` from exact head `de752267` (connection supervisor, host binding with gated renewal DEV-DEC-037, best-effort DISCONNECT); main CI and Script engine on `0b5cd93` passed. [#478](https://github.com/JannisRln/CANexus-Studio/pull/478) merged as `9080263` from exact head `14257b88` (multi-ECU `Sessions`; all eight workspace CI checks passed on that head).
-- Current increment on base `9080263`: `canexus_project::xcp_ecu` (typed offline `[transport]`/`[connection]` of ECU objects, [note](DEV-017-xcp-connection-policy.md) increment 5), `canexus_project::xcp_context` and XCP widget ECU context (optional `context_*` payload fields, selector, ECU column, context target only for new selections; [note](DEV-025-xcp-ecu-context.md)). REQ-XCP-UX-002/010/011 partial; no requirement or task status promoted. Owned files: `crates/canexus-project/src/{xcp_ecu,xcp_context}.rs`, `crates/canexus-project/tests/xcp_ecu.rs`, ECU-context hunks in `crates/canexus-studio/src/project_pages/xcp.rs` and `xcp/explorer.rs`.
-- Local Linux, Rust 1.100.0: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2597 passed, 0 failed, 57 ignored; `python scripts/check_project_state.py` valid. Native desktop workflow runs on the PR (desktop source changed). Page default ECU field (ADR-014 page schema, DEV-029), desktop binding of `Sessions`, DAQ/identity revalidation after reconnect, native screenshots/keyboard/DPI evidence open.
+- [#479](https://github.com/JannisRln/CANexus-Studio/pull/479) merged as `1b188e6` from exact head `28fa390`: typed ECU objects `canexus_project::xcp_ecu` and XCP widget ECU context (`xcp_context`, selector, ECU column; [note](DEV-025-xcp-ecu-context.md)). All eight workspace/desktop checks, including the native desktop workflow on Linux and Windows, passed on that head.
+- Current increment on base `1b188e6` ([note](DEV-017-xcp-connection-policy.md) increment 6):
+  - Per-generation post-connect preparation in `SupervisedEndpoint`. It runs an identity check, then starts the predefined DAQ list only after fresh processor-info and list-mode evidence. A list found running is reported, not restarted. Rejections and local refusals are not counted as loss.
+  - Fix: a health check that falls due while a command is in flight is now deferred and no longer marks the session lost.
+  - Per-ECU `EcuSpec::preparation` and `Sessions::readiness`.
+  - `VirtualEcu` predefined DAQ lists.
+  - Offline `[identity]` contract in `xcp_ecu`, plus `XcpCanTransport::endpoint` and `IdentityContract::preparation`.
+  - REQ-XCP-UX-010/011/012 are partial. No requirement or task status was promoted.
+  - Owned files:
+    - `crates/canexus-core/src/xcp/{supervised,sessions,virtual_ecu}.rs`
+    - `crates/canexus-core/tests/{xcp_supervised,xcp_sessions}.rs`
+    - `crates/canexus-project/src/xcp_ecu.rs`
+- Local checks (Linux, Rust 1.100.0) passed on the increment: fmt and Clippy with `-D warnings`. `cargo test --locked --workspace --all-targets` reported 2605 passed, 0 failed, 57 ignored before the last two project-crate commits; after them `cargo test -p canexus-core -p canexus-project` reported 1117 passed, 0 failed, and `python scripts/check_project_state.py` was valid.
+- Still open:
+  - The `[daq]` provider schema (events, list selection).
+  - The page default ECU field (DEV-029).
+  - Desktop binding of `Sessions`, which replaces `send_engine::xcp`.
+  - Plot/recording gap provenance.
+  - Native screenshots, keyboard and DPI evidence.
 
 ## CI — Desktop workflow intermittent-failure hardening (2026-12-15)
 
