@@ -57,8 +57,100 @@ pub(super) struct Explorer {
     notice: Option<String>,
     browse_offset: usize,
     pending: Option<f64>,
-    collapsed: bool,
     show_all: bool,
+}
+
+/// Collapse state of the Symbol Explorer inside the XCP widget
+/// (REQ-XCP-UX-003, widget-local part). It is runtime state only: it never
+/// changes the project file, subscriptions, ECU state or the measurement
+/// draft, and it survives an artifact change so search, filters, selection
+/// and tree expansion are only hidden while collapsed, never reset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Rail {
+    collapsed: bool,
+    pinned: bool,
+}
+
+impl Default for Rail {
+    fn default() -> Self {
+        Self {
+            collapsed: false,
+            pinned: true,
+        }
+    }
+}
+
+/// Keyboard toggle while the pointer is over the XCP widget.
+pub(super) const RAIL_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    egui::Key::E,
+);
+
+impl Rail {
+    pub fn collapsed(self) -> bool {
+        self.collapsed
+    }
+
+    #[cfg(test)]
+    pub fn pinned(self) -> bool {
+        self.pinned
+    }
+
+    /// Expand or collapse; expanding restores the hidden explorer as is.
+    pub fn toggle(&mut self) {
+        self.collapsed = !self.collapsed;
+    }
+
+    /// Pinning keeps the explorer open; unpinning enables auto-hide.
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+        if pinned {
+            self.collapsed = false;
+        }
+    }
+
+    /// A click inside the widget but outside the explorer auto-hides an
+    /// unpinned, expanded explorer. Returns whether it collapsed.
+    pub fn click_outside(&mut self) -> bool {
+        if self.pinned || self.collapsed {
+            return false;
+        }
+        self.collapsed = true;
+        true
+    }
+
+    /// Labeled narrow rail with expand and pin controls; the caller stops
+    /// drawing the explorer body while collapsed.
+    pub fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let shortcut = ui.ctx().format_shortcut(&RAIL_SHORTCUT);
+            let (label, hint) = if self.collapsed {
+                ("› Symbol Explorer", "Expand the Symbol Explorer")
+            } else {
+                ("⌄ Symbol Explorer", "Collapse the Symbol Explorer")
+            };
+            if ui
+                .button(label)
+                .on_hover_text(format!(
+                    "{hint} ({shortcut}); search, filters and selection are kept and the measurement draft is unchanged"
+                ))
+                .clicked()
+            {
+                self.toggle();
+            }
+            let mut pinned = self.pinned;
+            let text = if pinned { "Pinned" } else { "Auto-hide" };
+            if ui
+                .toggle_value(&mut pinned, text)
+                .on_hover_text(
+                    "Pinned keeps the explorer open; Auto-hide collapses it after a click elsewhere in this widget",
+                )
+                .changed()
+            {
+                self.set_pinned(pinned);
+            }
+        });
+    }
 }
 impl Explorer {
     pub fn reset_results(&mut self) {
@@ -413,18 +505,8 @@ impl XcpView {
             });
         }
         if state.tab == Tab::Setup {
-            if ui
-                .button(if explorer.collapsed {
-                    "› Symbol Explorer"
-                } else {
-                    "⌄ Symbol Explorer"
-                })
-                .on_hover_text("Toggle Symbol Explorer without changing the measurement draft")
-                .clicked()
-            {
-                explorer.collapsed = !explorer.collapsed
-            }
-            if explorer.collapsed {
+            state.rail.controls(ui);
+            if state.rail.collapsed() {
                 return;
             }
         }
@@ -1032,5 +1114,33 @@ impl Explorer {
                 ui.label(&extra.description);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod rail_tests {
+    use super::Rail;
+
+    #[test]
+    fn pinned_rail_ignores_outside_clicks_and_toggles_explicitly() {
+        let mut rail = Rail::default();
+        assert!(rail.pinned() && !rail.collapsed());
+        assert!(!rail.click_outside());
+        rail.toggle();
+        assert!(rail.collapsed());
+        rail.toggle();
+        assert!(!rail.collapsed());
+    }
+
+    #[test]
+    fn unpinned_rail_auto_hides_once_and_pinning_reopens() {
+        let mut rail = Rail::default();
+        rail.set_pinned(false);
+        assert!(!rail.collapsed(), "unpinning alone does not hide");
+        assert!(rail.click_outside());
+        assert!(rail.collapsed());
+        assert!(!rail.click_outside(), "already collapsed");
+        rail.set_pinned(true);
+        assert!(!rail.collapsed(), "pin restores the explorer");
     }
 }

@@ -2,25 +2,27 @@
 
 ## DEV-017 / DEV-012 / DEV-025 — XCP runtime sessions, ECU objects and widget ECU context (2026-12-15/16)
 
-- In Progress; owner/session: XCP requirements/design follow-up session; branch `claude/kind-wozniak-m76y2d`. Integrated: [#476](https://github.com/JannisRln/CANexus-Studio/pull/476) merged as `0b5cd93` from exact head `de752267` (connection supervisor, host binding with gated renewal DEV-DEC-037, best-effort DISCONNECT); main CI and Script engine on `0b5cd93` passed. [#478](https://github.com/JannisRln/CANexus-Studio/pull/478) merged as `9080263` from exact head `14257b88` (multi-ECU `Sessions`; all eight workspace CI checks passed on that head).
-- [#479](https://github.com/JannisRln/CANexus-Studio/pull/479) merged as `1b188e6` from exact head `28fa390`: typed ECU objects `canexus_project::xcp_ecu` and XCP widget ECU context (`xcp_context`, selector, ECU column; [note](DEV-025-xcp-ecu-context.md)). All eight workspace/desktop checks, including the native desktop workflow on Linux and Windows, passed on that head.
-- Current increment on base `1b188e6` ([note](DEV-017-xcp-connection-policy.md) increment 6):
-  - Per-generation post-connect preparation in `SupervisedEndpoint`. It runs an identity check, then starts the predefined DAQ list only after fresh processor-info and list-mode evidence. A list found running is reported, not restarted. Rejections and local refusals are not counted as loss.
-  - Fix: a health check that falls due while a command is in flight is now deferred and no longer marks the session lost.
-  - Per-ECU `EcuSpec::preparation` and `Sessions::readiness`.
-  - `VirtualEcu` predefined DAQ lists.
-  - Offline `[identity]` contract in `xcp_ecu`, plus `XcpCanTransport::endpoint` and `IdentityContract::preparation`.
-  - REQ-XCP-UX-010/011/012 are partial. No requirement or task status was promoted.
-  - Owned files:
-    - `crates/canexus-core/src/xcp/{supervised,sessions,virtual_ecu}.rs`
-    - `crates/canexus-core/tests/{xcp_supervised,xcp_sessions}.rs`
-    - `crates/canexus-project/src/xcp_ecu.rs`
-- Local checks (Linux, Rust 1.100.0) passed on the increment: fmt and Clippy with `-D warnings`. `cargo test --locked --workspace --all-targets` reported 2605 passed, 0 failed, 57 ignored before the last two project-crate commits; after them `cargo test -p canexus-core -p canexus-project` reported 1117 passed, 0 failed, and `python scripts/check_project_state.py` was valid.
-- Still open:
-  - The `[daq]` provider schema (events, list selection).
+- In Progress; owner/session: XCP requirements/design follow-up session; branch `claude/kind-wozniak-m76y2d`.
+- Merged into main, each from its exact head after all checks passed:
+
+  | PR | Merge commit | Exact head | Content |
+  |---|---|---|---|
+  | #476 | `0b5cd93` | `de752267` | Connection supervisor |
+  | #478 | `9080263` | `14257b88` | Multi-ECU `Sessions` |
+  | #479 | `1b188e6` | `28fa390` | Typed ECU objects and widget ECU context |
+  | #480 | `5ca06e9` | `4725069` | Per-generation preparation: identity, verified predefined DAQ start, health-check deferral fix, `[identity]` contract |
+
+  Post-merge main CI on `0b5cd93`, `9080263` and `1b188e6` passed. Details: [DEV-017 note](DEV-017-xcp-connection-policy.md) increments 1–6 and the [DEV-025 note](DEV-025-xcp-ecu-context.md).
+- Current increment on base `5ca06e9`:
+  - Widget-local Symbol Explorer rail with Pinned/Auto-hide, Ctrl+Shift+E, kept explorer state and runtime-only lifetime (REQ-XCP-UX-003, partial).
+  - Owned files: `crates/canexus-studio/src/project_pages/xcp.rs` and `xcp/explorer.rs` (rail hunks only).
+  - No requirement or task status promoted.
+- Open:
+  - Docking-level collapse, auto-hide and floating explorer, which need the DEV-024/025 host owner because Craft-next disables collapse.
+  - The `[daq]` provider schema.
   - The page default ECU field (DEV-029).
-  - Desktop binding of `Sessions`, which replaces `send_engine::xcp`.
-  - Plot/recording gap provenance.
+  - Desktop binding of `Sessions`.
+  - Plot and recording gap provenance.
   - Native screenshots, keyboard and DPI evidence.
 
 ## CI — Desktop workflow intermittent-failure hardening (2026-12-15)

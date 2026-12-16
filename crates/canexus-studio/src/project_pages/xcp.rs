@@ -305,6 +305,8 @@ struct Runtime {
     trend: trend::Preview,
     search: String,
     explorer: explorer::Explorer,
+    /// Kept across artifact changes; never persisted.
+    rail: explorer::Rail,
     symbol_generation: u64,
     page: Option<Page>,
     elf_generation: u64,
@@ -1046,7 +1048,27 @@ impl XcpView {
         {
             self.start(state, project, ui.ctx(), 0);
         }
-        self.browser(ui, state, project, current);
+        let widget = ui.max_rect();
+        if ui.rect_contains_pointer(widget)
+            && ui.input_mut(|i| i.consume_shortcut(&explorer::RAIL_SHORTCUT))
+        {
+            state.rail.toggle();
+        }
+        let expanded = state.tab == Tab::Setup && !state.rail.collapsed();
+        let region = ui
+            .scope(|ui| self.browser(ui, state, project, current))
+            .response
+            .rect;
+        if expanded
+            && ui.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|pos| widget.contains(pos) && !region.contains(pos))
+            })
+        {
+            state.rail.click_outside();
+        }
         let Some(opened) = project.open_project() else {
             return;
         };
