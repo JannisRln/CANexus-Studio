@@ -1677,56 +1677,60 @@ pub(crate) fn widget_header_actions(
 ) -> Option<WidgetChromeAction> {
     let mut action = None;
     let title = binding.title();
-    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let side = ui.spacing().interact_size.y.clamp(18.0, 22.0);
-        let (rect, grip) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::drag());
-        grip.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                format!("Move {title} to another page"),
+    // The header shares its parent with the widget body; a dedicated id scope
+    // keeps its automatic ids from colliding with the body's first controls.
+    ui.push_id(("widget-header-actions", &binding.instance.id), |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let side = ui.spacing().interact_size.y.clamp(18.0, 22.0);
+            let (rect, grip) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::drag());
+            grip.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    format!("Move {title} to another page"),
+                )
+            });
+            let color = if grip.hovered() || grip.dragged() {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            paint_icon(
+                ui.painter(),
+                ToolbarIcon::Grip,
+                rect.center(),
+                0.8,
+                egui::Stroke::new(1.5, color),
+            );
+            let grip = grip
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text("Drag onto another page tab to move this widget");
+            grip.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
+                source: page.to_owned(),
+                widget: binding.instance.id.clone(),
+            }));
+            if compact_icon(
+                ui,
+                ToolbarIcon::Maximize,
+                &format!("Maximize {title}"),
+                "Maximize this widget",
             )
+            .clicked()
+            {
+                action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
+            }
+            if compact_icon(
+                ui,
+                ToolbarIcon::Close,
+                &format!("Close widget {title}"),
+                "Close this widget; measurement continues",
+            )
+            .clicked()
+            {
+                action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
+            }
         });
-        let color = if grip.hovered() || grip.dragged() {
-            ui.visuals().strong_text_color()
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        paint_icon(
-            ui.painter(),
-            ToolbarIcon::Grip,
-            rect.center(),
-            0.8,
-            egui::Stroke::new(1.5, color),
-        );
-        let grip = grip
-            .on_hover_cursor(egui::CursorIcon::Grab)
-            .on_hover_text("Drag onto another page tab to move this widget");
-        grip.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
-            source: page.to_owned(),
-            widget: binding.instance.id.clone(),
-        }));
-        if compact_icon(
-            ui,
-            ToolbarIcon::Maximize,
-            &format!("Maximize {title}"),
-            "Maximize this widget",
-        )
-        .clicked()
-        {
-            action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
-        }
-        if compact_icon(
-            ui,
-            ToolbarIcon::Close,
-            &format!("Close widget {title}"),
-            "Close this widget; measurement continues",
-        )
-        .clicked()
-        {
-            action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
-        }
     });
     action
 }
