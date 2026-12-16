@@ -140,6 +140,13 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
             supported: SCHEMA_VERSION,
         });
     }
+    // Obsolete prototype scopes must never silently become all-channel decoding.
+    if root.contains_key("dbc_channels") {
+        return Err(schema_error(
+            "dbc_channels",
+            "obsolete DBC scope table; use ordered dbc lists in logical channels",
+        ));
+    }
     // Schema 1 is the oldest version: there is nothing to migrate yet.
 
     let mut diagnostics = Vec::new();
@@ -153,7 +160,6 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
             "channels",
             "plugins",
             "workspace",
-            "dbc_channels",
         ],
         "",
         &mut diagnostics,
@@ -261,7 +267,7 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
                 };
                 warn_unknown(
                     fields,
-                    &["type", "bitrate", "data_bitrate"],
+                    &["type", "bitrate", "data_bitrate", "dbc"],
                     &path,
                     &mut diagnostics,
                 );
@@ -273,8 +279,8 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
         Some(_) => return Err(schema_error("channels", "must be a table")),
     }
 
-    let dbc_channels = parse_dbc_channels(
-        root.get("dbc_channels"),
+    let dbc_assignments = parse_dbc_assignments(
+        root.get("channels"),
         resources
             .get(&ResourceKind::Dbc)
             .map_or(&[][..], Vec::as_slice),
@@ -295,7 +301,7 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
             name,
             resources,
             channels,
-            dbc_channels,
+            dbc_assignments,
             plugins,
             workspace,
         },
@@ -303,57 +309,61 @@ pub fn parse_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic
     ))
 }
 
-/// Parses `[dbc_channels]`: DBC expression of `resources.dbc` -> declared
-/// logical channel. Invalid or dangling entries are reported and ignored.
-fn parse_dbc_channels(
+/// Parses explicit per-channel priority lists. Invalid entries are
+/// diagnosed and never interpreted as an implicit all-channel assignment.
+fn parse_dbc_assignments(
     value: Option<&Value>,
     dbcs: &[String],
     channels: &BTreeMap<String, ChannelDefinition>,
     out: &mut Vec<Diagnostic>,
-) -> BTreeMap<String, String> {
-    let mut scopes = BTreeMap::new();
-    let Some(value) = value else {
-        return scopes;
+) -> BTreeMap<String, Vec<String>> {
+    let mut assignments = BTreeMap::new();
+    let Some(table) = value.and_then(Value::as_table) else {
+        return assignments;
     };
-    let Value::Table(table) = value else {
-        out.push(Diagnostic::new(
-            Severity::Error,
-            DiagnosticCode::InvalidValue,
-            "dbc_channels",
-            "must be a table of DBC reference to channel name; ignored",
-        ));
-        return scopes;
-    };
-    for (dbc, channel) in table {
-        let path = format!("dbc_channels.{dbc}");
-        let Value::String(channel) = channel else {
+    for name in channels.keys() {
+        let Some(value) = table.get(name).and_then(|fields| fields.get("dbc")) else {
+            continue;
+        };
+        let path = format!("channels.{name}.dbc");
+        let Some(items) = value.as_array() else {
             out.push(Diagnostic::new(
                 Severity::Error,
                 DiagnosticCode::InvalidValue,
                 path,
-                "must be a channel name string; entry ignored",
+                "must be an ordered array of DBC references",
             ));
             continue;
         };
-        if !dbcs.contains(dbc) {
-            out.push(Diagnostic::new(
-                Severity::Warning,
-                DiagnosticCode::InvalidValue,
-                path,
-                "not listed in resources.dbc; entry ignored",
-            ));
-        } else if !channels.contains_key(channel) {
+        if items.len() > MAX_RESOURCES_PER_KIND {
             out.push(Diagnostic::new(
                 Severity::Error,
                 DiagnosticCode::InvalidValue,
                 path,
-                "names an undeclared channel; entry ignored",
+                "too many DBC assignments",
             ));
-        } else {
-            scopes.insert(dbc.clone(), channel.clone());
+            continue;
+        }
+        let mut entries = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            if let Some(entry) = item.as_str() {
+                if dbcs.iter().any(|dbc| dbc == entry) && !entries.iter().any(|old| old == entry) {
+                    entries.push(entry.to_owned());
+                    continue;
+                }
+            }
+            out.push(Diagnostic::new(
+                Severity::Error,
+                DiagnosticCode::InvalidValue,
+                format!("{path}[{index}]"),
+                "unknown, duplicate or invalid DBC reference; entry ignored",
+            ));
+        }
+        if !entries.is_empty() {
+            assignments.insert(name.clone(), entries);
         }
     }
-    scopes
+    assignments
 }
 
 fn rate(fields: &Table, key: &str, path: &str, out: &mut Vec<Diagnostic>) -> Option<Option<u32>> {

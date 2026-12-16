@@ -7649,6 +7649,9 @@ impl eframe::App for App {
         if self.source_choice == SourceChoice::Vector && self.project.hardware_setup().is_err() {
             self.hardware.clear_project_modes();
         }
+        if let Some(disabled) = self.project.take_dbc_overrides() {
+            self.signals.set_project_dbc_overrides(disabled);
+        }
         self.signals.poll();
         self.signals
             .set_active_origin(if self.recording.is_offline_open() {

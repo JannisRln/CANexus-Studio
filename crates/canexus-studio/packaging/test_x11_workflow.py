@@ -1670,6 +1670,52 @@ def choose_project_folder(directory):
         bus.unregister_object(registration)
 
 
+def verify_widget_lifecycle(page):
+    """Minimize keeps a widget and its settings; only a confirmed Delete removes it."""
+
+    def tab_present(name, present):
+        poll(lambda nodes: True if any(
+            r == "page tab" and n == name for r, n, _ in nodes) == present else None,
+             f"{name!r} page tab presence is not {present}")
+
+    title = "Measurement Configuration"
+    click(f"Minimize widget {title}")
+    tab_present(title, False)
+    find("Minimized", "label")
+    find("Engine | 2 widgets", "label")
+    click("Save Project")
+    poll(lambda _: True if "minimized = [" in page.read_text(encoding="utf-8") else None,
+         "minimized widget was not saved in the page file")
+    saved = page.read_text(encoding="utf-8")
+    assert "builtin.measurement_configuration" in saved, saved
+    assert "[[page.anchors]]" in saved, saved
+
+    # The toolbar entry restores the same instance next to its former neighbour.
+    click(title, "button")
+    tab_present(title, True)
+    poll(lambda nodes: True if not any(n == "Minimized" for _, n, _ in nodes) else None,
+         "minimized toolbar stayed visible after restoring the last widget")
+
+    # Delete is explicit: the More menu opens a confirmation first.
+    click(title, "page tab")
+    click(f"More actions for {title}")
+    click("Delete widget…")
+    find("Delete widget?", "label")
+    find("Engine | 2 widgets", "label")
+    click("Cancel")
+    tab_present(title, True)
+    click(f"More actions for {title}")
+    click("Delete widget…")
+    click("Delete widget")
+    tab_present(title, False)
+    find("Engine | 1 widget", "label")
+    click("Save Project")
+    poll(lambda _: True if "builtin.measurement_configuration"
+         not in page.read_text(encoding="utf-8") else None,
+         "deleted widget remained in the page file")
+    print("Passed widget minimize, save, restore, cancelled and confirmed delete")
+
+
 def verify_project_start(restart=False):
     """Normal desktop startup must require explicit project and page creation."""
     state = Path(os.environ["XDG_STATE_HOME"])
@@ -1704,6 +1750,7 @@ def verify_project_start(restart=False):
         click("Measurement Configuration", "page tab")
         find("Drive", "label")
         assert page.is_file()
+        verify_widget_lifecycle(page)
         return
 
     directory.mkdir()

@@ -12,7 +12,7 @@ use crate::page_storage::{writer_lock, PageStore};
 
 use crate::{
     load_str_with_pages, parse_definition, read_project_text, validate_channel_definitions,
-    ChannelDefinition, LoadError, LoadedProject, ProjectDbc, WorkspaceDefinition,
+    ChannelDefinition, LoadError, LoadedProject, ProjectDbcConfiguration, WorkspaceDefinition,
     MAX_PROJECT_FILE_BYTES,
 };
 
@@ -69,9 +69,8 @@ pub struct ProjectSaveDraft {
     pub channels: Option<BTreeMap<String, ChannelDefinition>>,
     /// Changed project-local Python source references, if submitted.
     pub scripts: Option<Vec<String>>,
-    /// Changed DBC references in priority order with their channel scope,
-    /// if submitted.
-    pub dbcs: Option<Vec<ProjectDbc>>,
+    /// Changed shared DBC library and ordered channel assignments, if submitted.
+    pub dbcs: Option<ProjectDbcConfiguration>,
 }
 
 /// Dirty objects relative to the retained save baseline.
@@ -390,7 +389,7 @@ impl WorkspaceEdit {
         } else {
             None
         };
-        let dbc_project = if dirty.dbcs && draft.dbcs.is_some() {
+        let dbc_project = if dirty.dbcs || !dirty.channels.is_empty() {
             Some(load_str_with_pages(
                 &self.path,
                 &edited,
@@ -646,57 +645,39 @@ impl WorkspaceEdit {
         Ok((edited, loaded))
     }
 
-    /// Replaces the DBC priority list and the `[dbc_channels]` scopes.
-    /// New references must be existing project-local `.dbc` files; scopes
-    /// must name channels declared in `original`. No DBC file is modified.
+    /// Replaces the library and ordered channel assignments without changing
+    /// unrelated project data or modifying any DBC file.
     fn prepare_dbcs(
         &self,
         original: &str,
-        dbcs: &[ProjectDbc],
+        dbcs: &ProjectDbcConfiguration,
     ) -> Result<String, WorkspaceSaveError> {
-        use crate::{ProjectInstance, ResourceKind, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN};
+        use crate::{ProjectInstance, ResourceKind};
 
         let (current, diagnostics) = parse_definition(original)?;
         if let Some(diagnostic) = diagnostics.iter().find(|diagnostic| {
             diagnostic.key_path == "resources"
                 || diagnostic.key_path == "resources.dbc"
                 || diagnostic.key_path.starts_with("resources.dbc[")
+                || diagnostic.key_path.ends_with(".dbc")
+                || diagnostic.key_path.contains(".dbc[")
         }) {
             return Err(WorkspaceSaveError::Edit(format!(
                 "repair the existing DBC reference list first: {diagnostic}"
             )));
         }
-        if dbcs.len() > MAX_RESOURCES_PER_KIND {
-            return Err(WorkspaceSaveError::Edit("too many DBC references".into()));
-        }
+        dbcs.validate(&current.channels).map_err(WorkspaceSaveError::Edit)?;
         let previous = current
             .resources
             .get(&ResourceKind::Dbc)
             .map_or(&[][..], Vec::as_slice);
         let instance = ProjectInstance::new(&self.path)?;
-        for (index, dbc) in dbcs.iter().enumerate() {
-            if dbcs[..index].iter().any(|other| other.path == dbc.path) {
-                return Err(WorkspaceSaveError::Edit(format!(
-                    "duplicate DBC reference {}",
-                    dbc.path
-                )));
-            }
-            if let Some(channel) = &dbc.channel {
-                if !current.channels.contains_key(channel) {
-                    return Err(WorkspaceSaveError::Edit(format!(
-                        "{}: channel {channel} is not declared",
-                        dbc.path
-                    )));
-                }
-            }
-            if previous.contains(&dbc.path) {
+        for path in &dbcs.library {
+            if previous.contains(path) {
                 continue;
             }
-            if dbc.path.is_empty() || dbc.path.len() > MAX_RESOURCE_LEN {
-                return Err(WorkspaceSaveError::Edit("invalid DBC reference".into()));
-            }
             let input = instance
-                .input(&dbc.path)
+                .input(path)
                 .map_err(|error| WorkspaceSaveError::Edit(format!("DBC path: {error:?}")))?;
             if !input
                 .path()
@@ -710,9 +691,8 @@ impl WorkspaceEdit {
             }
             input.open()?;
         }
-        let paths: Vec<String> = dbcs.iter().map(|dbc| dbc.path.clone()).collect();
-        let edited = edit_resource_list(original, "dbc", &paths)?;
-        let edited = edit_dbc_channels(&edited, dbcs)?;
+        let edited = edit_resource_list(original, "dbc", &dbcs.library)?;
+        let edited = edit_dbc_assignments(&edited, &dbcs.assignments)?;
         if edited.len() as u64 > MAX_PROJECT_FILE_BYTES {
             return Err(LoadError::TooLarge {
                 limit: MAX_PROJECT_FILE_BYTES,
@@ -720,7 +700,7 @@ impl WorkspaceEdit {
             .into());
         }
         let (definition, _) = parse_definition(&edited)?;
-        if definition.dbcs() != dbcs || without_dbcs(original)? != without_dbcs(&edited)? {
+        if definition.dbcs() != *dbcs || without_dbcs(original)? != without_dbcs(&edited)? {
             return Err(WorkspaceSaveError::Edit(
                 "DBC round-trip failed or unrelated project data would change".into(),
             ));
@@ -795,7 +775,11 @@ fn edit_scripts(original: &str, scripts: &[String]) -> Result<String, WorkspaceS
 /// Removes the DBC list and its channel scopes for unrelated-data checks.
 fn without_dbcs(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
     let mut table = manifest_table(text)?;
-    table.remove("dbc_channels");
+    if let Some(channels) = table.get_mut("channels").and_then(toml::Value::as_table_mut) {
+        for fields in channels.values_mut().filter_map(toml::Value::as_table_mut) {
+            fields.remove("dbc");
+        }
+    }
     if let Some(resources) = table
         .get_mut("resources")
         .and_then(toml::Value::as_table_mut)
@@ -808,26 +792,40 @@ fn without_dbcs(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
     Ok(table)
 }
 
-/// Rewrites `[dbc_channels]` from `dbcs`; removes it when no DBC is scoped.
-fn edit_dbc_channels(original: &str, dbcs: &[ProjectDbc]) -> Result<String, WorkspaceSaveError> {
+/// Updates only each changed channel's ordered DBC list.
+fn edit_dbc_assignments(
+    original: &str,
+    assignments: &BTreeMap<String, Vec<String>>,
+) -> Result<String, WorkspaceSaveError> {
     let bom = original.starts_with('\u{feff}');
     let mut document: DocumentMut = original
         .strip_prefix('\u{feff}')
         .unwrap_or(original)
         .parse()
         .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-    let mut table = Table::new();
-    for dbc in dbcs {
-        if let Some(channel) = &dbc.channel {
-            table.insert(&dbc.path, value(channel.as_str()));
+    if let Some(section) = document.as_table_mut().get_mut("channels").and_then(Item::as_table_like_mut) {
+        let names: Vec<_> = section.iter().map(|(name, _)| name.to_owned()).collect();
+        for name in names {
+            let fields = section
+                .get_mut(&name)
+                .and_then(Item::as_table_like_mut)
+                .ok_or_else(|| WorkspaceSaveError::Edit(format!("missing channel {name}")))?;
+            let Some(entries) = assignments.get(&name) else {
+                fields.remove("dbc");
+                continue;
+            };
+            let unchanged = fields.get("dbc").and_then(Item::as_array).is_some_and(|array| {
+                array.len() == entries.len()
+                    && array.iter().zip(entries).all(|(item, path)| item.as_str() == Some(path.as_str()))
+            });
+            if !unchanged {
+                let mut array = toml_edit::Array::new();
+                for path in entries {
+                    array.push(path.as_str());
+                }
+                set_channel_field(fields, "dbc", value(array));
+            }
         }
-    }
-    if table.is_empty() {
-        document.as_table_mut().remove("dbc_channels");
-    } else {
-        document
-            .as_table_mut()
-            .insert("dbc_channels", Item::Table(table));
     }
     let edited = document.to_string();
     Ok(if bom {
@@ -1243,6 +1241,7 @@ mod project_save_tests {
                 nodes: Vec::new(),
                 floating_groups: Vec::new(),
                 minimized: Vec::new(),
+                anchors: Vec::new(),
             }],
         )
         .unwrap()
@@ -1569,56 +1568,41 @@ mod project_save_tests {
         assert!(!directory.path().join("canexus").exists());
     }
 
-    fn dbc(path: &str, channel: Option<&str>) -> ProjectDbc {
-        ProjectDbc {
-            path: path.into(),
-            channel: channel.map(Into::into),
-        }
-    }
-
     #[test]
-    fn dbc_priority_and_channel_scopes_save_without_touching_other_data() {
+    fn dbc_assignments_save_independent_channel_priorities() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("canexus.toml");
         let text = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\ndbc = ['a.dbc', 'b.dbc'] # keep\nscripts = ['t.py']\n[channels.CAN1]\ntype = 'can'\nbitrate = 500000\n[channels.CAN2]\ntype = 'can'\nbitrate = 250000\n";
         fs::write(&path, text).unwrap();
         for file in ["a.dbc", "b.dbc", "c.DBC", "t.py"] {
-            fs::write(dir.path().join(file), "VERSION \"\"").unwrap();
+            fs::write(dir.path().join(file), "").unwrap();
         }
         let mut editor = WorkspaceEdit::open(&path).unwrap();
         let mut draft = editor.saved_draft().unwrap();
-        assert_eq!(
-            draft.dbcs.as_deref(),
-            Some(&[dbc("a.dbc", None), dbc("b.dbc", None)][..])
-        );
-        // Reorder, scope and add a project-local DBC in one save.
-        let wanted = vec![
-            dbc("c.DBC", Some("CAN2")),
-            dbc("b.dbc", Some("CAN1")),
-            dbc("a.dbc", None),
-        ];
+        let mut wanted = draft.dbcs.clone().unwrap();
+        wanted.library.push("c.DBC".into());
+        wanted.assign("CAN1", "a.dbc");
+        wanted.assign("CAN1", "b.dbc");
+        wanted.assign("CAN2", "b.dbc");
+        wanted.assign("CAN2", "a.dbc");
         draft.dbcs = Some(wanted.clone());
         assert!(editor.dirty_state(&draft).unwrap().dbcs);
-        let report = editor.save_project(&draft).unwrap();
-        assert_eq!(report.manifest, WorkspaceSaveOutcome::Updated);
+        assert_eq!(editor.save_project(&draft).unwrap().manifest, WorkspaceSaveOutcome::Updated);
         let edited = fs::read_to_string(&path).unwrap();
         let (definition, diagnostics) = parse_definition(&edited).unwrap();
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         assert_eq!(definition.dbcs(), wanted);
-        assert!(edited.contains("[dbc_channels]"));
         assert!(edited.contains("scripts = ['t.py']"));
         assert_eq!(without_dbcs(text).unwrap(), without_dbcs(&edited).unwrap());
         assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
+        assert_eq!(editor.save_project(&draft).unwrap().manifest, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
 
-        // Removing every scope drops the table again.
-        draft.dbcs = Some(vec![dbc("a.dbc", None)]);
+        wanted.remove("a.dbc");
+        draft.dbcs = Some(wanted.clone());
         editor.save_project(&draft).unwrap();
-        let edited = fs::read_to_string(&path).unwrap();
-        assert!(!edited.contains("dbc_channels"));
-        assert_eq!(
-            parse_definition(&edited).unwrap().0.dbcs(),
-            [dbc("a.dbc", None)]
-        );
+        assert_eq!(parse_definition(&fs::read_to_string(&path).unwrap()).unwrap().0.dbcs(), wanted);
+        assert!(dir.path().join("a.dbc").is_file());
     }
 
     #[test]
@@ -1631,32 +1615,34 @@ mod project_save_tests {
         fs::write(dir.path().join("notes.txt"), "").unwrap();
         let mut editor = WorkspaceEdit::open(&path).unwrap();
         let base = editor.saved_draft().unwrap();
-        for dbcs in [
-            vec![dbc("a.dbc", Some("CAN9"))],
-            vec![dbc("a.dbc", None), dbc("a.dbc", Some("CAN1"))],
-            vec![dbc("missing.dbc", None)],
-            vec![dbc("notes.txt", None)],
-            vec![dbc("../escape.dbc", None)],
-        ] {
+        let original = base.dbcs.clone().unwrap();
+        let mut wrong_channel = original.clone();
+        wrong_channel.assign("CAN9", "a.dbc");
+        let mut duplicate = original.clone();
+        duplicate.library.push("a.dbc".into());
+        let mut unknown = original.clone();
+        unknown.assignments.insert("CAN1".into(), vec!["unknown.dbc".into()]);
+        let mut cases = vec![wrong_channel, duplicate, unknown];
+        for path in ["missing.dbc", "notes.txt", "../escape.dbc"] {
+            let mut invalid = original.clone();
+            invalid.library.push(path.into());
+            cases.push(invalid);
+        }
+        for dbcs in cases {
             let mut draft = base.clone();
             draft.dbcs = Some(dbcs.clone());
             assert!(editor.save_project(&draft).is_err(), "{dbcs:?}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
-        // A scope may name a channel added in the same save.
         let mut draft = base;
         let mut channels = draft.channels.clone().unwrap();
         channels.insert("CAN2".into(), channels["CAN1"]);
         draft.channels = Some(channels);
-        draft.dbcs = Some(vec![dbc("a.dbc", Some("CAN2"))]);
+        let mut wanted = original;
+        wanted.assign("CAN2", "a.dbc");
+        draft.dbcs = Some(wanted.clone());
         editor.save_project(&draft).unwrap();
-        assert_eq!(
-            parse_definition(&fs::read_to_string(&path).unwrap())
-                .unwrap()
-                .0
-                .dbcs(),
-            [dbc("a.dbc", Some("CAN2"))]
-        );
+        assert_eq!(parse_definition(&fs::read_to_string(&path).unwrap()).unwrap().0.dbcs(), wanted);
     }
 
     #[test]

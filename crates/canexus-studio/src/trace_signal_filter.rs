@@ -308,7 +308,7 @@ pub(crate) fn resolve(syntax: Syntax, slots: &[DbcSlot]) -> Result<Resolved, Str
         let mut found: Vec<(String, String)> = Vec::new();
         let mut qualifier_seen = false;
         for slot in slots.iter().filter(|slot| slot.enabled) {
-            for message in &slot.entry.messages {
+            for message in slot.entry.messages.iter() {
                 let message = &message.message;
                 if let Some(wanted) = &syntax.message {
                     if !same(&message.name, wanted) {

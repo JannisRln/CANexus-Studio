@@ -601,6 +601,7 @@ pub struct SignalWorkspace {
     load_job: Option<DbcLoadJob>,
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
+    project_disabled: HashSet<(PathBuf, ChannelScope)>,
     /// Project DBC files still to be imported, in project order.
     project_queue: VecDeque<crate::project_ui::ProjectDbcInput>,
     /// Incremented per project application; stale project jobs are dropped.
@@ -649,6 +650,7 @@ impl SignalWorkspace {
             library: DbcLibrary::default(),
             load_job: None,
             project_ids: HashSet::new(),
+            project_disabled: HashSet::new(),
             project_queue: VecDeque::new(),
             project_generation: 0,
             job_generation: None,
@@ -767,6 +769,25 @@ impl SignalWorkspace {
         self.project_queue = inputs.into();
     }
 
+    /// Applies temporary project activation state without reimporting a DBC
+    /// or changing its priority or portable binding identity.
+    pub(crate) fn set_project_dbc_overrides(&mut self, disabled: HashSet<(PathBuf, ChannelScope)>) {
+        self.project_disabled = disabled;
+        let changes: Vec<_> = self.library.slots().iter()
+            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
+            .filter_map(|slot| {
+                let enabled = !slot.entry.path.as_ref().is_some_and(|path| self.project_disabled.contains(&(path.clone(), slot.scope)));
+                (enabled != slot.enabled).then_some((slot.entry.id, enabled))
+            })
+            .collect();
+        if !changes.is_empty() {
+            for (id, enabled) in changes {
+                self.library.set_enabled(id, enabled);
+            }
+            self.publish();
+        }
+    }
+
     /// Failures of the current project's DBC imports.
     #[must_use]
     pub fn project_notes(&self) -> &[String] {
@@ -780,7 +801,9 @@ impl SignalWorkspace {
             .slots()
             .iter()
             .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
-            .count()
+            .map(|slot| slot.entry.generation)
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// Polls the background import. Call once per UI frame.
@@ -830,9 +853,11 @@ impl SignalWorkspace {
         match result {
             Ok(entry) => {
                 let (id, label) = (entry.id.get(), entry.label.clone());
+                let enabled = !entry.path.as_ref().is_some_and(|path| self.project_disabled.contains(&(path.clone(), scope)));
                 match self.library.add(entry, scope) {
                     Ok(()) => {
                         self.project_ids.insert(id);
+                        self.library.set_enabled(DbcSourceId::new(id), enabled);
                         self.publish();
                     }
                     Err(error) => self.project_notes.push(format!("{label}: {error}")),
@@ -849,7 +874,17 @@ impl SignalWorkspace {
         let Some((input, scope)) = self.project_queue.pop_front() else {
             return;
         };
-        if self.library.slots().len() >= MAX_DBC_FILES {
+        // Reuse the immutable parsed definitions for another assignment of
+        // the same revision. Each channel still gets a distinct source ID.
+        if let Some(mut entry) = self.library.slots().iter()
+            .find(|slot| self.project_ids.contains(&slot.entry.id.get()) && slot.entry.path.as_deref() == Some(input.path()))
+            .map(|slot| slot.entry.as_ref().clone())
+        {
+            entry.id = self.library.allocate_id();
+            self.finish_project_job(Ok(entry), scope);
+            return;
+        }
+        if self.library.resource_count() >= MAX_DBC_FILES {
             self.project_notes.push(format!(
                 "{}: at most {MAX_DBC_FILES} DBC files can be loaded",
                 input.path().display()
@@ -866,7 +901,7 @@ impl SignalWorkspace {
         if self.load_job.is_some() {
             return;
         }
-        if self.library.slots().len() >= MAX_DBC_FILES {
+        if self.library.resource_count() >= MAX_DBC_FILES {
             self.message = Some(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
             return;
         }
@@ -971,6 +1006,15 @@ impl SignalWorkspace {
                         self.plot
                             .set_display_settings(&key, SignalDisplay::default());
                     }
+                }
+                Action::SetEnabled(id, _)
+                | Action::MoveUp(id)
+                | Action::MoveDown(id)
+                | Action::Remove(id)
+                | Action::SetScope(id, _)
+                    if self.project_ids.contains(&id.get()) =>
+                {
+                    self.message = Some("Manage project DBC assignments in the Database widget.".into());
                 }
                 Action::SetEnabled(id, enabled) => {
                     self.library.set_enabled(id, enabled);

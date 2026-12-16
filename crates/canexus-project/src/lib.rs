@@ -41,7 +41,7 @@ pub use channel_map::{
     MAX_MAP_FILE_BYTES, MAX_PROJECT_KEY_LEN,
 };
 pub use definition::{
-    ChannelDefinition, ChannelKind, ProjectDbc, ProjectDefinition, ResourceKind, MAX_CHANNELS,
+    ChannelDefinition, ChannelKind, ProjectDbcConfiguration, ProjectDefinition, ResourceKind, MAX_CHANNELS,
     MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
@@ -64,11 +64,12 @@ pub use revision::{
 };
 
 pub use workspace::{
-    valid_page_name, DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceDefinition,
-    WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS, WORKSPACE_SCHEMA_VERSION,
+    valid_page_name, DockAxis, DockNode, DockSplit, FloatingGroup, RestoreAnchor, WidgetInstance,
+    WorkspaceDefinition, WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
+    WORKSPACE_SCHEMA_VERSION,
 };
 
-pub use workspace_commands::{DockSplit, WorkspaceCommand};
+pub use workspace_commands::WorkspaceCommand;
 pub use workspace_save::{
     ManifestWatch, ProjectDirtyState, ProjectFileAction, ProjectFileOutcome, ProjectSaveDraft,
     ProjectSaveReport, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
