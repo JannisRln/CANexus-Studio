@@ -570,6 +570,15 @@ impl<'a> CanHost<'a> {
         slot.owner.dynamic_layout()
     }
 
+    /// The endpoint whose dispatched request awaits this adapter report.
+    #[must_use]
+    pub fn awaiting(&self, request: RequestId) -> Option<u64> {
+        self.slots
+            .iter()
+            .find(|slot| slot.owner.awaiting_report() == Some(request))
+            .map(|slot| slot.id)
+    }
+
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
         self.slots

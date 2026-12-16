@@ -22,6 +22,9 @@ pub mod connection_policy;
 /// Supervisor-driven connect, health and generation renewal on the CAN host.
 pub mod supervised;
 
+/// Project-owned multi-ECU sessions on one shared CAN host.
+pub mod sessions;
+
 /// Predefined DAQ control and typed CAN DTO measurement decoding.
 pub mod daq;
 

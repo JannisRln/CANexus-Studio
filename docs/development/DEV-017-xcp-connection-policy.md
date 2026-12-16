@@ -51,3 +51,22 @@ Local Linux, Rust 1.100.0, base main `2a45bdd` (increment 2): `cargo fmt --all -
 ## Increment 3 — best-effort explicit DISCONNECT (2026-12-16)
 
 `SupervisedEndpoint::disconnect` now takes the TX context and gates. With an idle connected host session and all gates satisfied it admits exactly one XCP DISCONNECT through `CanHost::submit` (`Step::DisconnectSubmitted`); retries stay suppressed and a timeout only invalidates the owner. Without authorization, while a command is outstanding or when never connected it fences locally (`Step::LocalOnly`). Tests: `explicit_disconnect_of_connected_session_sends_one_disconnect`, `explicit_disconnect_without_authorization_fences_locally`, updated `explicit_disconnect_stops_retries_of_an_unreachable_ecu`.
+
+## Increment 4 — multi-ECU sessions on one host (2026-12-16)
+
+`canexus_core::xcp::sessions::Sessions` owns one `CanHost` and one `SupervisedEndpoint` per logical ECU (`EcuKey`: 1–64 ASCII letters/digits/`_-.`, the project identity, never an address or runtime handle). `add` assigns host endpoints and rejects duplicate keys and overlapping routes on the same channel (existing `RouteConflict`), bounded by `MAX_ECUS` = host capacity. Measurement Start/Stop, Stop all and `close` fan out; `connect`/`disconnect`/`passive_activity` address one ECU; `poll` evaluates gates and TX context per ECU (a missing or unarmed context only makes that ECU ineligible); `dispatch`/`receive`/`confirm`/`adapter_failed` attribute notices and failures to exactly one ECU (`CanHost::awaiting(request)`); `next_wake` is the earliest host deadline or supervisor wake (`ConnectionSupervisor::next_wake`). Renewal recreates the owner from the stored spec (`Definitions` is now `Clone`). No runtime state is persisted.
+
+Integration tests `crates/canexus-core/tests/xcp_sessions.rs` (two virtual ECUs on one channel, shared scheduler):
+
+| Test | Scenario |
+|---|---|
+| `registration_rejects_duplicates_and_overlapping_routes` | duplicate key, route overlap, unknown key |
+| `opted_in_and_manual_ecus_are_independent` | A02/A10: auto ECU connects, manual ECU never probed; explicit connect leaves the other session untouched |
+| `absent_ecu_does_not_block_or_disturb_the_other` | A10/A11: one ECU off with bounded retries while the other stays connected with one CONNECT; later boot connects |
+| `reset_of_one_ecu_recovers_only_that_session` | A12: new generation only for the reset ECU |
+| `disconnect_of_one_ecu_leaves_the_other_connected` | A02/A11: explicit disconnect is per ECU |
+| `per_ecu_gates_and_stop_all_fan_out` | A11/A12: per-ECU endpoint ownership; Stop all fences both, no frames, no wake-up |
+| `next_wake_tracks_the_earliest_session` | wake scheduling for a runtime loop |
+| `adapter_failure_is_attributed_to_the_dispatching_ecu_only` | adapter TX failure backs off only the dispatching ECU |
+
+Remaining: cross-process/worktree exclusive physical endpoint lease (A02), desktop/service binding replacing the single-session `send_engine::xcp` controller, DAQ start and identity revalidation after (re)connect.
