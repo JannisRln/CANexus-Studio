@@ -191,6 +191,11 @@ pub enum ErrorKind {
     },
 }
 
+/// Two declarations of the same curve or map disagree, so an element
+/// access has no single governing conversion and limit set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmbiguousMetadata;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadError {
     pub source: String,
@@ -518,6 +523,69 @@ impl Definitions {
 
     pub fn metadata_entries(&self) -> impl Iterator<Item = (&SymbolRef, &Semantic)> {
         self.metadata.iter()
+    }
+
+    /// Semantics governing one access. An exact record always wins. A
+    /// direct element selector (`…[i]` or `…[y, x]`) without its own record
+    /// inherits the record of a declared curve or map it addresses, so an
+    /// element write keeps that characteristic's conversion and limits. The
+    /// characteristic may be declared on the direct parent selector or on
+    /// aliases of it; differing declarations are ambiguous and refused.
+    pub fn effective_metadata(
+        &self,
+        symbol: &SymbolRef,
+    ) -> Result<Option<&Semantic>, AmbiguousMetadata> {
+        if let Some(exact) = self.metadata.get(symbol) {
+            return Ok(Some(exact));
+        }
+        let SymbolRef::Direct { selector } = symbol else {
+            return Ok(None);
+        };
+        let Some((Step::Element { .. }, parent_steps)) = selector.steps.split_last() else {
+            return Ok(None);
+        };
+        let parent = SymbolKey {
+            steps: parent_steps.to_vec(),
+            ..selector.clone()
+        };
+        let direct = SymbolRef::Direct {
+            selector: parent.clone(),
+        };
+        let aliases = self
+            .aliases
+            .iter()
+            .filter(|(_, alias)| alias.selector == parent)
+            .map(|(id, _)| SymbolRef::Alias { id: id.clone() });
+        let mut found: Option<&Semantic> = None;
+        for candidate in std::iter::once(direct).chain(aliases) {
+            let Some(semantic) = self.metadata.get(&candidate) else {
+                continue;
+            };
+            if semantic.metadata.characteristic.is_none() {
+                continue;
+            }
+            match found {
+                Some(previous) if previous.metadata != semantic.metadata => {
+                    return Err(AmbiguousMetadata);
+                }
+                Some(_) => {}
+                None => found = Some(semantic),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Direct selector of one value of a characteristic: the symbol's
+    /// selector (an alias is expanded) followed by one element step with the
+    /// given DWARF ordinals. Nothing is resolved here.
+    pub fn element(&self, symbol: &SymbolRef, ordinals: Vec<u64>) -> Option<SymbolRef> {
+        let mut selector = match symbol {
+            SymbolRef::Direct { selector } => selector.clone(),
+            SymbolRef::Alias { id } => self.alias(id)?.selector.clone(),
+        };
+        selector.steps.push(Step::Element { ordinals });
+        let element = SymbolRef::Direct { selector };
+        element.is_valid().then_some(element)
     }
 
     /// Resolves anew against this artifact; no prior-build address is reused.

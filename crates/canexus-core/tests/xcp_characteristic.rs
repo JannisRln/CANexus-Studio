@@ -227,3 +227,114 @@ fn invalid_declarations_are_rejected_when_loading() {
         );
     }
 }
+
+fn element(root: &str, ordinals: &[u64]) -> SymbolRef {
+    serde_json::from_str(&format!(
+        r#"{{"kind":"direct","selector":{{"root":"{root}","steps":[{{"kind":"element","ordinals":{ordinals:?}}}]}}}}"#
+    ))
+    .unwrap()
+}
+
+fn with_aliases(aliases: &str, metadata: &str) -> Definitions {
+    Definitions::load(
+        &[
+            Input {
+                source: "symbols.json",
+                kind: FileKind::Aliases,
+                bytes: aliases.as_bytes(),
+            },
+            Input {
+                source: "metadata.json",
+                kind: FileKind::Metadata,
+                bytes: metadata.as_bytes(),
+            },
+        ],
+        MetadataLimits::default(),
+    )
+    .unwrap()
+}
+
+const CURVE: &str = r#"{"kind":"curve","x":{"kind":"fixed","points":[0,1,2,3]}}"#;
+
+#[test]
+fn elements_inherit_the_declared_characteristic_semantics() {
+    let defs = definitions(&file(&[
+        format!(
+            r#"{{"symbol":{},"metadata":{{"unit":"Nm","min":0,"max":50,"conversion":{{"kind":"linear","scale":0.5,"offset":0}},"characteristic":{CURVE}}}}}"#,
+            direct("idle_curve")
+        ),
+        // An exact element record wins over the inherited one.
+        format!(
+            r#"{{"symbol":{},"metadata":{{"unit":"rpm"}}}}"#,
+            serde_json::to_string(&serde_json::json!({
+                "kind": "direct",
+                "selector": {"root": "idle_curve", "steps": [{"kind": "element", "ordinals": [0]}]}
+            }))
+            .unwrap()
+        ),
+        // A plain array record without a characteristic is not inherited.
+        format!(r#"{{"symbol":{},"metadata":{{"unit":"%"}}}}"#, direct("plain_array")),
+    ]))
+    .unwrap();
+    let inherited = defs
+        .effective_metadata(&element("idle_curve", &[2]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(inherited.metadata.unit.as_deref(), Some("Nm"));
+    assert_eq!(inherited.metadata.max, Some(50.0));
+    let exact = defs
+        .effective_metadata(&element("idle_curve", &[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(exact.metadata.unit.as_deref(), Some("rpm"));
+    assert_eq!(
+        defs.effective_metadata(&element("plain_array", &[1])),
+        Ok(None),
+        "an undeclared array gives its elements no semantics"
+    );
+    assert_eq!(
+        defs.element(&symbol("idle_curve"), vec![3]),
+        Some(element("idle_curve", &[3]))
+    );
+}
+
+#[test]
+fn alias_declarations_are_inherited_and_conflicts_are_refused() {
+    let aliases = r#"{"schema_version":1,"namespace":"engine","symbols":[{"id":"idle","selector":{"root":"idle_curve"}},{"id":"idle_copy","selector":{"root":"idle_curve"}}]}"#;
+    let alias = |id: &str| -> String { format!(r#"{{"kind":"alias","id":"{id}"}}"#) };
+    let one = with_aliases(
+        aliases,
+        &file(&[format!(
+            r#"{{"symbol":{},"metadata":{{"unit":"Nm","characteristic":{CURVE}}}}}"#,
+            alias("engine.idle")
+        )]),
+    );
+    let alias_ref: SymbolRef = serde_json::from_str(&alias("engine.idle")).unwrap();
+    let expanded = one.element(&alias_ref, vec![1]).unwrap();
+    assert_eq!(expanded, element("idle_curve", &[1]));
+    assert_eq!(
+        one.effective_metadata(&expanded)
+            .unwrap()
+            .unwrap()
+            .metadata
+            .unit
+            .as_deref(),
+        Some("Nm")
+    );
+    let conflicting = with_aliases(
+        aliases,
+        &file(&[
+            format!(
+                r#"{{"symbol":{},"metadata":{{"unit":"Nm","characteristic":{CURVE}}}}}"#,
+                alias("engine.idle")
+            ),
+            format!(
+                r#"{{"symbol":{},"metadata":{{"unit":"kNm","characteristic":{CURVE}}}}}"#,
+                alias("engine.idle_copy")
+            ),
+        ]),
+    );
+    assert!(conflicting
+        .effective_metadata(&element("idle_curve", &[1]))
+        .is_err());
+}
