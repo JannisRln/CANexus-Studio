@@ -364,7 +364,7 @@ pub struct Semantic {
 
 /// One project definition set. No static/shared state and no address cache.
 /// Ordering is independent of the order in which the caller supplies files.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Definitions {
     aliases: BTreeMap<String, Alias>,
     metadata: BTreeMap<SymbolRef, Semantic>,

@@ -90,6 +90,11 @@ impl SupervisedEndpoint {
         self.supervisor.status()
     }
 
+    /// Earliest host time this session needs another drive, if any.
+    pub fn next_wake(&self) -> Option<Duration> {
+        self.supervisor.next_wake()
+    }
+
     /// Advance deadlines and execute at most one supervisor action.
     ///
     /// `renew` is called only when a new generation must replace an

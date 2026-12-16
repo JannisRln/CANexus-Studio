@@ -479,6 +479,27 @@ impl ConnectionSupervisor {
         }
     }
 
+    /// Earliest host time at which [`Self::poll`] may produce an action
+    /// with unchanged gates, or `None` when it can only react to new input.
+    /// Suppressed and manual idle sessions need no wake-up.
+    pub fn next_wake(&self) -> Option<Duration> {
+        if let Some(outstanding) = self.outstanding {
+            return Some(outstanding.deadline);
+        }
+        if self.suppression.is_some() {
+            return None;
+        }
+        match self.state {
+            State::WaitingForEcu => Some(self.next_attempt.unwrap_or(self.now)),
+            State::Connected if self.config.health_check && self.health_supported => Some(
+                self.last_activity
+                    .unwrap_or(self.now)
+                    .saturating_add(self.config.health_interval),
+            ),
+            _ => None,
+        }
+    }
+
     /// Retry delay after `failed` consecutive failures (1-based), bounded.
     pub fn retry_delay(&self, failed: u32) -> Duration {
         let shift = failed.saturating_sub(1).min(31);
@@ -957,6 +978,20 @@ mod tests {
         assert_eq!(sup.status().next_attempt, Some(ms(1_050)));
         assert!(!sup.status().last_timeout);
         assert_eq!(sup.connect_failed(g, ms(60)), Err(Error::StaleGeneration));
+    }
+
+    #[test]
+    fn next_wake_reports_deadlines_attempts_and_health_due() {
+        let mut sup = auto();
+        assert_eq!(sup.next_wake(), None, "manual idle: no wake-up");
+        sup.measurement_started(s(2)).unwrap();
+        assert_eq!(sup.next_wake(), Some(s(2)));
+        let g = connect_action(sup.poll(s(2), &READY).unwrap());
+        assert_eq!(sup.next_wake(), Some(s(3)), "command deadline");
+        sup.connect_succeeded(g, ms(2_100), true).unwrap();
+        assert_eq!(sup.next_wake(), Some(ms(3_100)), "health due");
+        sup.stop_all(s(3)).unwrap();
+        assert_eq!(sup.next_wake(), None);
     }
 
     #[test]
