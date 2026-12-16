@@ -4156,9 +4156,15 @@ mod tests {
         harness.wait_for("traffic", |h| h.test_frames().len() >= 2);
         harness.tx.send(TxCommand::StopAll).unwrap();
         harness.wait_for("stop", |h| h.tx.status().active.is_empty());
+        // Fence on the confirmed count: Trace publishes after the status.
+        let stopped = harness.tx.status().rows[&1].clone();
+        let settled = usize::try_from(stopped.confirmed).unwrap();
+        assert!(settled >= 2);
+        harness.wait_for("confirmed frames published", |h| {
+            h.test_frames().len() >= settled
+        });
         thread::sleep(Duration::from_millis(250));
-        let settled = harness.test_frames().len();
-        thread::sleep(Duration::from_millis(250));
+        assert_eq!(harness.tx.status().rows[&1].confirmed, stopped.confirmed);
         assert_eq!(harness.test_frames().len(), settled);
         harness.finish();
     }
@@ -4289,10 +4295,29 @@ mod tests {
         harness.wait_for("cancel", |h| {
             seq_state(&h.tx.status()) == Some(SeqState::Cancelled)
         });
-        thread::sleep(Duration::from_millis(100));
-        let settled = frames_with_id(&harness, 0x7a5).len();
+        // The status is published at once, but a frame executed just before
+        // the cancel reaches the Trace snapshot only after ingest and the
+        // publication delay. Wait for exactly the frames the engine executed
+        // instead of a fixed settle time, which is too short on slow runners.
+        let executed = |status: &TxStatus| {
+            let totals = &status.totals;
+            assert_eq!(
+                totals.pending, 0,
+                "nothing awaits execution after the cancel"
+            );
+            totals.requested - totals.failed - totals.cancelled
+        };
+        let at_cancel = harness.tx.status();
+        let expected = executed(&at_cancel) as usize;
+        harness.wait_for("executed frames in the Trace", |h| {
+            frames_with_id(h, 0x7a5).len() >= expected
+        });
         thread::sleep(Duration::from_millis(250));
-        assert_eq!(frames_with_id(&harness, 0x7a5).len(), settled);
+        // Nothing was requested or sent after the cancel.
+        let later = harness.tx.status();
+        assert_eq!(later.totals, at_cancel.totals);
+        assert_eq!(later.sequences[&1].sent, at_cancel.sequences[&1].sent);
+        assert_eq!(frames_with_id(&harness, 0x7a5).len(), expected);
         harness.finish();
     }
 
@@ -4620,6 +4645,25 @@ mod tests {
         .unwrap();
     }
 
+    /// Waits until Trace shows every frame the stopped row 1 confirmed, then
+    /// checks over a quiet interval that nothing more is confirmed. The TX
+    /// status is published before Trace, so a fixed settle time can expire
+    /// before a delayed publication on a slow runner. Returns the count.
+    fn settle_on_confirmed(tx: &TxLink, snapshot: &Mutex<Snapshot>) -> usize {
+        let confirmed = tx.status().rows[&1].confirmed;
+        let settled = usize::try_from(confirmed).unwrap();
+        wait_until("confirmed frames published", || {
+            tx_frames(snapshot) >= settled
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            tx.status().rows[&1].confirmed,
+            confirmed,
+            "no frames after the stop"
+        );
+        settled
+    }
+
     fn tx_frames(snapshot: &Mutex<Snapshot>) -> usize {
         snapshot
             .lock()
@@ -4726,10 +4770,8 @@ mod tests {
         add_trigger(&link, on_tx_frame);
         wait_until("the stop", || link.status().actions.tx_stopped == 1);
         wait_until("the job to end", || tx.status().active.is_empty());
-        thread::sleep(Duration::from_millis(100));
-        let settled = tx_frames(&snapshot);
+        let settled = settle_on_confirmed(&tx, &snapshot);
         assert!(settled >= 1);
-        thread::sleep(Duration::from_millis(200));
         assert_eq!(tx_frames(&snapshot), settled, "no frames after the stop");
         stop_and_wait(&mut capture);
     }
@@ -4752,9 +4794,8 @@ mod tests {
             let status = tx.status();
             !status.armed && status.active.is_empty()
         });
-        thread::sleep(Duration::from_millis(100));
-        let settled = tx_frames(&snapshot);
-        thread::sleep(Duration::from_millis(200));
+        let settled = settle_on_confirmed(&tx, &snapshot);
+        assert!(settled >= 2);
         assert_eq!(tx_frames(&snapshot), settled);
         stop_and_wait(&mut capture);
     }
