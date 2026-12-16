@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-045 — Isolated Signal Engine and Studio integration (2026-12-16)
+
+- In Progress; owner/session: Claude Code session; branch `claude/ecstatic-ramanujan-9tkjxs`; base PR #502 (`d47b5d8`), merged with main `2fcaa31`. Owned scope: new crates `canexus-firmware-debug` and `canexus-signal-engine`, Core `symbol_search`/`xcp` re-exports and removal of `xcp::hierarchy`, Studio `project_pages/xcp/symbol_index.rs`, `resolution.rs`, `explorer.rs` and XCP tests. No authorization, gate, transport or persistence-format change. Issue #501; REQ-XCP-UX-004/005/014/019, REQ-ELF-002/003. [Architecture and evidence](DEV-045-signal-engine.md).
+- Implemented: isolated engine (compact template index, lazy arrays, interning, exact/prefix/literal/word/fuzzy/regex search, sound prefilters, parallel ranked top-K, incremental reuse, cancellation, generation-bound ids, budgets, persistent cache), standalone `explorer` CLI and benchmark harness (10k–10M). Parity with the former hierarchy walk proven at `3deb7ff` before its removal; Studio uses the engine through a thin adapter.
+- PR #505. Local Linux on the main merge `2016965`: workspace fmt, Clippy, build and tests (141 test binaries) passed; `check_project_state.py` valid. Exact-head CI on `6654f47` (base `2fcaa31`): all 13 checks passed, including rust, desktop and smoke on Linux and Windows ([workspace](https://github.com/JannisRln/CANexus-Studio/actions/runs/49922067852), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49922067688)). All four-worker medians meet the Issue #501 targets; Windows benchmarks, native GUI end-to-end latency and real firmware measurements remain open. No requirement status promoted.
+
 ## DEV-025 — Icon-led action buttons (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/affectionate-bell-oqdi8b`; base `09789a2`. Owned scope: `toolbar_icons.rs`, `design_system/components.rs` button/menu helpers and icon-only call-site conversions in panel modules (no behaviour, command or authorization changes). No overlap with #488 (Trace history) or #492 (firmware docs).
