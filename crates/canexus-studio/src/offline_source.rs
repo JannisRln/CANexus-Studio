@@ -2079,7 +2079,7 @@ mod tests {
         };
         // 100 ms into the recording, not 0 s after the reset.
         assert_eq!(first.t, 0.1);
-        assert_eq!(first.value, 100.0);
+        assert_eq!(first.value(), 100.0);
     }
 
     #[test]
