@@ -19,3 +19,23 @@
 
 - Local Linux, Rust 1.100.0: `xcp_context` unit tests (4); desktop tests `ecu_context_is_optional_compatible_and_never_rewrites_bindings` and `inconsistent_or_invalid_ecu_context_is_rejected`; all 43 desktop `xcp` tests pass.
 - Workspace-wide checks are recorded in STATUS. No native GUI walkthrough has been run.
+
+## Increment — widget-local Symbol Explorer rail (REQ-XCP-UX-003 partial, 2026-12-16)
+
+The `explorer::Rail` runtime state replaces the earlier plain collapse flag in the Setup tab.
+
+- **Rail:** a labeled "› / ⌄ Symbol Explorer" button and a "Pinned / Auto-hide" toggle. Tooltips name the action and the shortcut.
+- **Shortcut:** Ctrl+Shift+E, or Cmd+Shift+E on macOS, while the pointer is over the XCP widget. The rail buttons are also reachable with the keyboard.
+- **Pinned (default):** the explorer stays open and is collapsed only explicitly.
+- **Auto-hide:** a click inside the widget but outside the explorer collapses an unpinned, expanded explorer. Pinning again expands it.
+- **Kept state:** collapsing only stops drawing the explorer body. Search text, filters, list/tree mode, marked selection and tree expansion are unchanged when it is expanded again.
+- **Lifetime:** the rail lives in `Runtime`, not in `Explorer`, so an artifact change does not reset it. It is never persisted. It changes neither the project file nor the measurement draft, subscriptions or ECU state.
+- **Tests:** unit tests `pinned_rail_ignores_outside_clicks_and_toggles_explicitly` and `unpinned_rail_auto_hides_once_and_pinning_reopens`.
+
+Shared docking is not part of this increment. The Craft-next host disables collapse (`collapses(false)`) and rejects collapsed groups in portable layouts. Docking-level collapse is therefore deferred to the DEV-024/025 host owner:
+
+- restoring the previous extent as a dock rail;
+- auto-hide as a docking side panel;
+- floating an independent Symbol Explorer widget.
+
+Native evidence is also still open: screenshots at 100/150/200 %, Light/Dark and a screen-reader name check.
