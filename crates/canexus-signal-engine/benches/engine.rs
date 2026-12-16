@@ -728,36 +728,38 @@ fn run_dataset(bench: &mut Bench, shape: Shape, requested: u64) {
     if bench.enabled("cancel") {
         let options = fields(Mode::Regex);
         let request = SearchQuery::new(r"(a|e|i|o|u)\w*\d$", &options);
-        let mut latencies = Vec::new();
-        for _ in 0..10 {
-            let token = CancellationToken::new();
-            let search = SearchOptions {
-                cancel: Some(token.clone()),
-                ..search_options(0)
-            };
-            engine.clear_cache();
-            let latency = std::thread::scope(|scope| {
-                let handle = scope.spawn(|| {
-                    let result = engine.search(&request, &search);
-                    (Instant::now(), result.is_err())
+        for threads in [1, 0] {
+            let mut latencies = Vec::new();
+            for _ in 0..10 {
+                let token = CancellationToken::new();
+                let search = SearchOptions {
+                    cancel: Some(token.clone()),
+                    ..search_options(threads)
+                };
+                engine.clear_cache();
+                let latency = std::thread::scope(|scope| {
+                    let handle = scope.spawn(|| {
+                        let result = engine.search(&request, &search);
+                        (Instant::now(), result.is_err())
+                    });
+                    std::thread::sleep(Duration::from_micros(500));
+                    let cancelled_at = Instant::now();
+                    token.cancel();
+                    let (returned, cancelled) = handle.join().expect("join");
+                    cancelled.then(|| returned.saturating_duration_since(cancelled_at))
                 });
-                std::thread::sleep(Duration::from_micros(500));
-                let cancelled_at = Instant::now();
-                token.cancel();
-                let (returned, cancelled) = handle.join().expect("join");
-                cancelled.then(|| returned.saturating_duration_since(cancelled_at))
-            });
-            latencies.extend(latency);
-        }
-        if !latencies.is_empty() {
-            let stats = Stats { samples: latencies };
-            bench.once(
-                "cancel",
-                "cancel-to-return latency (max of runs)",
-                &label,
-                stats.quantile(1.0),
-                json!({"median_ms": ms(stats.quantile(0.5)), "runs": stats.samples.len()}),
-            );
+                latencies.extend(latency);
+            }
+            if !latencies.is_empty() {
+                let stats = Stats { samples: latencies };
+                bench.once(
+                    "cancel",
+                    &format!("cancel-to-return latency t{threads} (max of runs)"),
+                    &label,
+                    stats.quantile(1.0),
+                    json!({"median_ms": ms(stats.quantile(0.5)), "runs": stats.samples.len()}),
+                );
+            }
         }
     }
 

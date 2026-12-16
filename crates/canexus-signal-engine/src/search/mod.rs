@@ -202,6 +202,8 @@ pub struct SearchPage {
 pub struct SearchEngine {
     index: Arc<SignalIndex>,
     cache: Mutex<cache::QueryCache>,
+    /// Work partitions per worker count (they depend only on the index).
+    units: Mutex<Vec<(usize, Arc<Vec<scan::Unit>>)>>,
 }
 
 /// Ranking key; lexicographic, unique by ordinal.
@@ -235,7 +237,24 @@ impl SearchEngine {
         Self {
             index,
             cache: Mutex::new(cache::QueryCache::new(bytes)),
+            units: Mutex::new(Vec::new()),
         }
+    }
+
+    fn units(&self, threads: usize) -> Arc<Vec<scan::Unit>> {
+        let Ok(mut cached) = self.units.lock() else {
+            return Arc::new(scan::units(&self.index, threads));
+        };
+        if let Some((_, units)) = cached.iter().find(|(t, _)| *t == threads) {
+            return Arc::clone(units);
+        }
+        let units = Arc::new(scan::units(&self.index, threads));
+        // A handful of worker counts is used in practice; keep at most four.
+        if cached.len() == 4 {
+            cached.remove(0);
+        }
+        cached.push((threads, Arc::clone(&units)));
+        units
     }
 
     /// The index generation searched by this engine.
@@ -322,6 +341,7 @@ impl SearchEngine {
             options,
             window,
             restriction.as_deref(),
+            |threads| self.units(threads),
         )?;
         let mut stats = outcome.stats;
         stats.source = if request.only.is_some() {

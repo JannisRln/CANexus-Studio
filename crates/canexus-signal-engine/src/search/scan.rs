@@ -84,7 +84,10 @@ pub(crate) struct Outcome {
     pub(crate) stats: SearchStats,
 }
 
-enum Unit {
+/// A unit of parallel work; the partition depends only on the index and
+/// the worker count and is cached per engine.
+#[derive(Debug)]
+pub(crate) enum Unit {
     Roots(usize, usize),
     Elements { root: usize, lo: u64, hi: u64 },
     Descriptive,
@@ -446,6 +449,7 @@ impl<'a, 'q> Worker<'a, 'q> {
                     let t = self.ix.roots[r];
                     if !self.subtree(t) {
                         self.stats.pruned += 1;
+                        self.poll()?;
                         continue;
                     }
                     let n = self.start_root(r);
@@ -581,7 +585,7 @@ pub(crate) fn rank_descriptive(
     }
 }
 
-fn units(ix: &SignalIndex, threads: usize) -> Vec<Unit> {
+pub(crate) fn units(ix: &SignalIndex, threads: usize) -> Vec<Unit> {
     let mut units = Vec::new();
     let target = (ix.signal_count() / (threads as u64 * 8)).max(4096);
     let mut start = 0;
@@ -642,6 +646,7 @@ pub(crate) fn ranked(
     options: &SearchOptions,
     window: usize,
     restriction: Option<&Matched>,
+    units: impl FnOnce(usize) -> std::sync::Arc<Vec<Unit>>,
 ) -> Result<Outcome> {
     let restriction = restriction.map(|m| Restriction::new(ix, m));
     let collect = options.incremental;
@@ -651,10 +656,10 @@ pub(crate) fn ranked(
         return Ok(finish(ix, vec![worker], window));
     }
     let threads = thread_count(options, ix.signal_count());
-    let units = units(ix, threads);
+    let units = units(threads);
     if threads <= 1 {
         let mut worker = Worker::new(ix, p, options, restriction.as_ref(), window, collect);
-        for unit in &units {
+        for unit in units.iter() {
             worker.run(unit)?;
         }
         return Ok(finish(ix, vec![worker], window));
