@@ -139,6 +139,19 @@ fn continuity<'a>(
     if previous.timestamp.domain != event.timestamp.domain {
         return Err(Change::Unknown("clock changed".to_owned()));
     }
+    if previous.timestamp.resolution != event.timestamp.resolution {
+        return Err(Change::Unknown("clock resolution changed".to_owned()));
+    }
+    let Some(delta) = event.timestamp.delta_ticks(previous.timestamp) else {
+        return Err(Change::Unknown("clock discontinuity".to_owned()));
+    };
+    // A reference can be newer than the selected occurrence. Check the
+    // direction against capture sequence, not against argument order.
+    if (previous.id.sequence < event.id.sequence && delta < 0)
+        || (previous.id.sequence > event.id.sequence && delta > 0)
+    {
+        return Err(Change::Unknown("timestamp contradicts capture order".to_owned()));
+    }
     Ok(previous)
 }
 
@@ -404,6 +417,55 @@ mod tests {
         ));
         let down = signal_change(&after[..1], &before[..1], 0);
         assert_eq!(down.text(), "Speed 12.5→10 km/h (Δ-2.5)");
+    }
+
+    #[test]
+    fn comparisons_reject_clock_boundaries_for_rows_pins_and_references() {
+        let mut earlier = frame(0x123, &[1, 2]);
+        earlier.timestamp.ticks = 10;
+        let mut later = frame(0x123, &[1, 3]);
+        later.id.sequence = 2;
+        later.timestamp.ticks = 20;
+
+        let mut resolution_changed = later;
+        resolution_changed.timestamp.resolution = TimestampResolution::new(2, 1).unwrap();
+        let mut reset = later;
+        reset.timestamp.quality = TimestampQuality::Discontinuous;
+        let mut earlier_reset = earlier;
+        earlier_reset.timestamp.quality = TimestampQuality::Discontinuous;
+        let mut regressed = later;
+        regressed.timestamp.ticks = 9;
+
+        for (old, new, reason) in [
+            (earlier, resolution_changed, "clock resolution changed"),
+            (earlier, reset, "clock discontinuity"),
+            (earlier_reset, later, "clock discontinuity"),
+            (earlier, regressed, "timestamp contradicts capture order"),
+        ] {
+            let expected = Change::Unknown(reason.to_owned());
+            assert_eq!(compare(&[], Some(&old), &new), expected);
+            assert_eq!(compare(&[], Some(&new), &old), expected);
+
+            let mut row = crate::trace_projection::TraceRow::new(&new);
+            row.previous = Some(&old);
+            assert_eq!(row_change(&[], &row), expected);
+            assert_eq!(signal_row_change(&[], &row, "Message", "Signal"), expected);
+        }
+    }
+
+    #[test]
+    fn comparisons_accept_equal_ticks_and_reverse_reference_order() {
+        let mut earlier = frame(0x123, &[1, 2]);
+        earlier.timestamp.ticks = 10;
+        let mut later = frame(0x123, &[1, 3]);
+        later.id.sequence = 2;
+        later.timestamp.ticks = 20;
+
+        assert!(compare(&[], Some(&earlier), &later).is_changed());
+        assert!(compare(&[], Some(&later), &earlier).is_changed());
+        later.timestamp.ticks = earlier.timestamp.ticks;
+        assert!(compare(&[], Some(&earlier), &later).is_changed());
+        assert!(compare(&[], Some(&later), &earlier).is_changed());
     }
 
     #[test]
