@@ -596,6 +596,268 @@ pub fn status_with_icon(
     .inner
 }
 
+/// A compact pill with icon and text on the semantic container colour, for a
+/// persistent mode or state in a widget header ("Offline", "Session active").
+pub fn status_chip(
+    ui: &mut egui::Ui,
+    kind: StatusKind,
+    icon: ToolbarIcon,
+    label: &str,
+) -> egui::Response {
+    let (fill, text) = kind.container(ui.visuals());
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal(|ui| {
+                let size = crate::toolbar_icons::SMALL_BUTTON_ICON_SIZE;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                crate::toolbar_icons::paint_icon(
+                    ui.painter(),
+                    icon,
+                    rect.center(),
+                    size / 16.0,
+                    egui::Stroke::new(1.5, text),
+                );
+                ui.label(egui::RichText::new(label).color(text).small())
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Read-only property/value rows inside a card: muted property names in a
+/// fixed column, values as selectable text so facts can be copied.
+pub fn property_rows(ui: &mut egui::Ui, rows: &[(&str, String)]) {
+    let muted = theme_for(ui.visuals()).on_surface_variant;
+    let name_width = 120.0_f32.min(ui.available_width() * 0.4);
+    for (name, value) in rows {
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [name_width, ui.spacing().interact_size.y],
+                egui::Label::new(egui::RichText::new(*name).color(muted)).truncate(),
+            );
+            ui.add(egui::Label::new(value.as_str()).selectable(true).truncate());
+        });
+    }
+}
+
+/// A titled card that groups one step or concern of a widget. `step` shows a
+/// numbered badge (for ordered workflows), otherwise `icon` leads the title.
+/// `summary` is an optional one-line status shown right-aligned in the header.
+pub fn section<R>(
+    ui: &mut egui::Ui,
+    step: Option<u8>,
+    icon: ToolbarIcon,
+    title: &str,
+    summary: Option<(StatusKind, &str)>,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let t = theme_for(ui.visuals());
+    let radius = Radius::Default.corner();
+    let pad = Spacing::GutterSm.points() as i8 + 2;
+    egui::Frame::new()
+        .fill(t.surface_container_low)
+        .stroke(egui::Stroke::new(1.0, t.outline_variant))
+        .corner_radius(radius)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // Header band: badge or icon, title and an optional right-aligned summary.
+            egui::Frame::new()
+                .fill(t.surface_container)
+                .corner_radius(egui::CornerRadius {
+                    nw: radius.nw,
+                    ne: radius.ne,
+                    sw: 0,
+                    se: 0,
+                })
+                .inner_margin(egui::Margin::symmetric(pad, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let size = 18.0;
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                        match step {
+                            Some(step) => {
+                                ui.painter().circle_filled(
+                                    rect.center(),
+                                    size / 2.0,
+                                    t.primary_container,
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    step.to_string(),
+                                    TypographyRole::LabelMd.font(),
+                                    t.on_primary_container,
+                                );
+                            }
+                            None => crate::toolbar_icons::paint_icon(
+                                ui.painter(),
+                                icon,
+                                rect.center(),
+                                0.9,
+                                egui::Stroke::new(1.5, t.primary),
+                            ),
+                        }
+                        ui.label(egui::RichText::new(title).strong());
+                        if let Some((kind, text)) = summary {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| status(ui, kind, text),
+                            );
+                        }
+                    });
+                });
+            ui.painter().hline(
+                ui.min_rect().x_range(),
+                ui.min_rect().bottom(),
+                egui::Stroke::new(1.0, t.outline_variant),
+            );
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(pad))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = Spacing::GutterSm.points() / 2.0;
+                    contents(ui)
+                })
+                .inner
+        })
+        .inner
+}
+
+/// Lays out `count` cards side by side when there is room for each to get at
+/// least `min_width`, otherwise stacks them, so card layouts follow the
+/// reference multi-column arrangement without clipping on narrow docks.
+pub fn card_columns(
+    ui: &mut egui::Ui,
+    count: usize,
+    min_width: f32,
+    mut card: impl FnMut(&mut egui::Ui, usize),
+) {
+    let gap = Spacing::GutterSm.points();
+    let fits = count > 1 && ui.available_width() >= count as f32 * min_width + gap;
+    if fits {
+        ui.columns(count, |columns| {
+            for (index, column) in columns.iter_mut().enumerate() {
+                card(column, index);
+            }
+        });
+    } else {
+        for index in 0..count {
+            card(ui, index);
+            ui.add_space(gap);
+        }
+    }
+}
+
+/// A muted explanatory note with an info icon; for secondary guidance that
+/// must stay available without competing with the controls.
+pub fn note(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let color = ui.visuals().weak_text_color();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let size = crate::toolbar_icons::SMALL_BUTTON_ICON_SIZE;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+        crate::toolbar_icons::paint_icon(
+            ui.painter(),
+            ToolbarIcon::Info,
+            rect.center(),
+            size / 16.0,
+            egui::Stroke::new(1.2, color),
+        );
+        ui.add(egui::Label::new(egui::RichText::new(text).small().color(color)).wrap())
+    })
+    .inner
+}
+
+/// One readiness item: a check, warning or neutral marker, a label and an
+/// optional detail. Text carries the state; the icon and colour reinforce it.
+pub fn check_item(
+    ui: &mut egui::Ui,
+    kind: StatusKind,
+    label: &str,
+    detail: &str,
+) -> egui::Response {
+    let icon = match kind {
+        StatusKind::Success => ToolbarIcon::Success,
+        StatusKind::Warning => ToolbarIcon::Warning,
+        StatusKind::Error => ToolbarIcon::Error,
+        StatusKind::Info | StatusKind::Neutral => ToolbarIcon::Info,
+    };
+    let color = kind.foreground(ui.visuals());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let size = crate::toolbar_icons::BUTTON_ICON_SIZE;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+        crate::toolbar_icons::paint_icon(
+            ui.painter(),
+            icon,
+            rect.center(),
+            size / 16.0,
+            egui::Stroke::new(1.5, color),
+        );
+        let response = ui.label(egui::RichText::new(label).strong());
+        if !detail.is_empty() {
+            ui.weak(detail);
+        }
+        response
+    })
+    .inner
+}
+
+/// An empty state with an icon and short guidance, centred in a panel area.
+pub fn empty_state_with_icon(ui: &mut egui::Ui, icon: ToolbarIcon, title: &str, detail: &str) {
+    let color = ui.visuals().weak_text_color();
+    ui.vertical_centered(|ui| {
+        ui.add_space(24.0);
+        let size = 32.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+        crate::toolbar_icons::paint_icon(
+            ui.painter(),
+            icon,
+            rect.center(),
+            size / 16.0,
+            egui::Stroke::new(1.5, color),
+        );
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(title).strong());
+        ui.add(egui::Label::new(egui::RichText::new(detail).color(color)).wrap());
+        ui.add_space(24.0);
+    });
+}
+
+/// [`page_tab`] with a leading shared icon.
+pub fn icon_page_tab(
+    ui: &mut egui::Ui,
+    selected: bool,
+    icon: ToolbarIcon,
+    label: &str,
+) -> egui::Response {
+    ui.scope(|ui| {
+        style_page_tab(ui.visuals_mut(), selected);
+        ui.add(
+            egui::Button::selectable(
+                selected,
+                (
+                    crate::toolbar_icons::icon_atom(
+                        icon,
+                        crate::toolbar_icons::SMALL_BUTTON_ICON_SIZE,
+                    ),
+                    label,
+                ),
+            )
+            .corner_radius(Radius::Default.corner()),
+        )
+    })
+    .inner
+}
+
 /// A persistent inline notification; the host owns dismissal and lifetime.
 pub fn notification<R>(
     ui: &mut egui::Ui,

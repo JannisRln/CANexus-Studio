@@ -179,3 +179,13 @@ Owner decision (chat): move widget actions into the tab strip, replace the two T
 - The global toolbar labels Stop like Start.
 
 Evidence: local Linux fmt, workspace Clippy and `canexus-studio` tests passed; Xvfb screenshot of a capturing Trace page reviewed. The X11/AT-SPI native jobs only run in CI; native Windows and accessibility qualification remain open.
+
+#### Follow-up: XCP widget redesign (2026-12-16)
+
+Owner request (chat): the XCP Measurement & Monitor widget still looked like a prototype; follow the candidate references in `docs/design/xcp-screens` and `docs/design/xcp-workspace.md`. Presentation only; no XCP state machine, TX authorization, DAQ or identity gate was changed, and accessible names of existing actions are kept.
+
+- New shared components: `section` (titled card with header band, optional step badge or icon and right-aligned status), `card_columns` (side by side when wide enough, otherwise stacked), `property_rows`, `status_chip`, `note`, `check_item`, `empty_state_with_icon` and `icon_page_tab`.
+- XCP widget: icon tabs, status chip for the mode, a one-line ECU/channel/route/firmware context, a "CAN route" card with explicit state, "Device and firmware" card, side-by-side "Measurement draft" and "Offline draft check" cards (the check is a semantic checklist with a highlighted next step and a primary "Open ECU session"), cards for the packet monitor (capture facts as property rows), signal preview and physical ECU session, and a two-card Virtual ECU (fixture status/controls and the simulated value).
+- Fix: the dock can lay a group header out more than once in one pass; the widget header actions now take a per-repeat id scope, removing the "Second use of widget ID" overlay that appeared on several XCP tabs.
+
+Evidence: local Linux fmt, workspace Clippy and `canexus-studio` tests (1091 + 36 passed) and project-state validation; Xvfb screenshots of all XCP tabs reviewed against the rendered references (dark theme). Not covered: populated ELF/packet states with real firmware, Light theme, DPI, Windows and native accessibility qualification.

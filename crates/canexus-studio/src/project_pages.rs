@@ -1679,7 +1679,22 @@ pub(crate) fn widget_header_actions(
     let title = binding.title();
     // The header shares its parent with the widget body; a dedicated id scope
     // keeps its automatic ids from colliding with the body's first controls.
-    ui.push_id(("widget-header-actions", &binding.instance.id), |ui| {
+    // The dock may lay a group header out more than once in a single pass, so
+    // each repeat gets its own scope instead of reusing the previous ids.
+    let scope = ui
+        .scope_id()
+        .with(("widget-header-actions", &binding.instance.id));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let repeat = ui.ctx().data_mut(|data| {
+        let seen = data.get_temp_mut_or_insert_with(scope, || (pass, 0_u32));
+        if seen.0 == pass {
+            seen.1 += 1;
+        } else {
+            *seen = (pass, 0);
+        }
+        seen.1
+    });
+    ui.push_id((scope, repeat), |ui| {
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let side = ui.spacing().interact_size.y.clamp(18.0, 22.0);

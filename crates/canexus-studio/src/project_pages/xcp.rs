@@ -349,6 +349,17 @@ pub(super) struct XcpView {
     runtime: Rc<RefCell<Runtime>>,
 }
 
+/// Validated widths and DAQ plan shared from the draft card to the readiness card.
+type DraftFacts = (
+    Option<Vec<usize>>,
+    Option<Result<Vec<Placement>, &'static str>>,
+);
+
+/// Vertical gap between widget cards.
+fn components_gap() -> f32 {
+    design_system::Spacing::GutterSm.points()
+}
+
 /// Persisted spelling of the widget ECU context mode.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -546,6 +557,40 @@ impl XcpView {
         Ok((request, response, source))
     }
 
+    /// One-line session context (REQ-XCP-UX-002 header): ECU context, project
+    /// channel, CAN route and firmware, each stated as configured, never as
+    /// verified ECU state.
+    fn context_line(&self, ui: &mut egui::Ui, project: &ProjectUi) {
+        let ecu = match self.context().unwrap_or_default() {
+            ContextMode::Inherited => "ECU inherited (unassigned)".to_owned(),
+            ContextMode::Explicit(ecu) => format!("ECU {ecu}"),
+            ContextMode::Multiple(ecus) => format!("{} ECUs", ecus.len()),
+        };
+        let channel = self.logical_channel.as_deref().map_or_else(
+            || "No project channel".to_owned(),
+            |name| format!("Channel {name}"),
+        );
+        let route = match self.route() {
+            Ok((master, slave, _)) => format!("CAN {} · M {master:X} / S {slave:X}", self.channel),
+            Err(_) => "No CAN route".to_owned(),
+        };
+        let firmware = match self.artifact.as_deref() {
+            Some(artifact) if project.open_project().is_some() => {
+                let name = artifact.rsplit(['/', '\\']).next().unwrap_or(artifact);
+                format!("{name} · identity unverified")
+            }
+            _ => "No firmware".to_owned(),
+        };
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!("{ecu}  |  {channel}  ·  {route}  ·  {firmware}"))
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .truncate(),
+        );
+    }
+
     fn route_controls(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         // Reject an over-budget edit without destroying the previous portable configuration.
         let before = (
@@ -555,77 +600,98 @@ impl XcpView {
             self.extended,
             self.source.clone(),
         );
-        ui.horizontal_wrapped(|ui| {
-            components::numeric_field(ui, "Channel", egui::DragValue::new(&mut self.channel));
-            components::text_field(
-                ui,
-                "Master CAN ID (hex)",
-                egui::TextEdit::singleline(&mut self.request_id)
-                    .char_limit(8)
-                    .desired_width(80.0),
-                false,
-            );
-            components::text_field(
-                ui,
-                "Slave CAN ID (hex)",
-                egui::TextEdit::singleline(&mut self.response_id)
-                    .char_limit(8)
-                    .desired_width(80.0),
-                false,
-            );
-            components::checkbox(ui, &mut self.extended, "Extended ID (29-bit)");
-        });
-        ui.horizontal_wrapped(|ui| {
-            components::text_field(
-                ui,
-                "Capture source ID (decimal)",
-                egui::TextEdit::singleline(&mut self.source)
-                    .char_limit(20)
-                    .hint_text("Any (monitor only)")
-                    .desired_width(140.0),
-                false,
-            );
-            egui::ComboBox::from_id_salt("xcp-observed-route")
-                .selected_text("Observed routes")
-                .show_ui(ui, |ui| {
-                    if ui
-                        .add(icon_button(
-                            ToolbarIcon::Reveal,
-                            "Any source (monitor only)",
-                        ))
-                        .clicked()
-                    {
-                        self.source.clear();
-                    }
-                    let mut routes = HashSet::new();
-                    for row in snapshot.rows.iter().rev() {
-                        let route = (row.id.source.get(), row.channel.get());
-                        if routes.insert(route) {
+        let route_state = match self.route() {
+            Ok((_, _, Some(_))) => (StatusKind::Success, "Route explicit"),
+            Ok(_) => (StatusKind::Info, "Any source · monitor only"),
+            Err(_) if self.request_id.is_empty() && self.response_id.is_empty() => {
+                (StatusKind::Neutral, "Not configured")
+            }
+            Err(_) => (StatusKind::Warning, "Incomplete"),
+        };
+        components::section(
+            ui,
+            None,
+            ToolbarIcon::Network,
+            "CAN route",
+            Some(route_state),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    components::numeric_field(
+                        ui,
+                        "Channel",
+                        egui::DragValue::new(&mut self.channel),
+                    );
+                    components::text_field(
+                        ui,
+                        "Master CAN ID (hex)",
+                        egui::TextEdit::singleline(&mut self.request_id)
+                            .char_limit(8)
+                            .desired_width(80.0),
+                        false,
+                    );
+                    components::text_field(
+                        ui,
+                        "Slave CAN ID (hex)",
+                        egui::TextEdit::singleline(&mut self.response_id)
+                            .char_limit(8)
+                            .desired_width(80.0),
+                        false,
+                    );
+                    components::checkbox(ui, &mut self.extended, "Extended ID (29-bit)");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    components::text_field(
+                        ui,
+                        "Capture source ID (decimal)",
+                        egui::TextEdit::singleline(&mut self.source)
+                            .char_limit(20)
+                            .hint_text("Any (monitor only)")
+                            .desired_width(140.0),
+                        false,
+                    );
+                    egui::ComboBox::from_id_salt("xcp-observed-route")
+                        .selected_text("Observed routes")
+                        .show_ui(ui, |ui| {
                             if ui
-                                .button(format!("Source {} / channel {}", route.0, route.1))
+                                .add(icon_button(
+                                    ToolbarIcon::Reveal,
+                                    "Any source (monitor only)",
+                                ))
                                 .clicked()
                             {
-                                self.source = route.0.to_string();
-                                self.channel = route.1;
+                                self.source.clear();
                             }
-                            if routes.len() == 32 {
-                                break;
+                            let mut routes = HashSet::new();
+                            for row in snapshot.rows.iter().rev() {
+                                let route = (row.id.source.get(), row.channel.get());
+                                if routes.insert(route) {
+                                    if ui
+                                        .button(format!("Source {} / channel {}", route.0, route.1))
+                                        .clicked()
+                                    {
+                                        self.source = route.0.to_string();
+                                        self.channel = route.1;
+                                    }
+                                    if routes.len() == 32 {
+                                        break;
+                                    }
+                                }
                             }
-                        }
-                    }
-                    if routes.is_empty() {
-                        ui.label("No observed routes on the current page");
+                            if routes.is_empty() {
+                                ui.label("No observed routes on the current page");
+                            }
+                        });
+                    if let Err(message) = self.route() {
+                        let kind = if self.request_id.is_empty() && self.response_id.is_empty() {
+                            StatusKind::Info
+                        } else {
+                            StatusKind::Warning
+                        };
+                        components::status(ui, kind, message);
                     }
                 });
-            if let Err(message) = self.route() {
-                let kind = if self.request_id.is_empty() && self.response_id.is_empty() {
-                    StatusKind::Info
-                } else {
-                    StatusKind::Warning
-                };
-                components::status(ui, kind, message);
-            }
-        });
+            },
+        );
         if (
             self.channel,
             &self.request_id,
@@ -667,19 +733,19 @@ impl XcpView {
         let mut state = runtime.borrow_mut();
         let mut dynamic_active = false;
         components::toolbar_group(ui, |ui| {
-            for (tab, label) in [
-                (Tab::Setup, "DAQ setup"),
-                (Tab::Symbols, "Symbol Explorer"),
-                (Tab::Resolution, "Resolution Manager"),
-                (Tab::Link, "ECU session"),
-                (Tab::Packets, "Packet monitor"),
-                (Tab::Trend, "Signal preview"),
-                (Tab::Simulation, "Virtual ECU"),
+            for (tab, icon, label) in [
+                (Tab::Setup, ToolbarIcon::Table, "DAQ setup"),
+                (Tab::Symbols, ToolbarIcon::Search, "Symbol Explorer"),
+                (Tab::Resolution, ToolbarIcon::Connect, "Resolution Manager"),
+                (Tab::Link, ToolbarIcon::Network, "ECU session"),
+                (Tab::Packets, ToolbarIcon::Columns, "Packet monitor"),
+                (Tab::Trend, ToolbarIcon::Plot, "Signal preview"),
+                (Tab::Simulation, ToolbarIcon::Gauge, "Virtual ECU"),
             ] {
                 if state.dedicated && !matches!(tab, Tab::Symbols | Tab::Resolution | Tab::Setup) {
                     continue;
                 }
-                if components::page_tab(ui, state.tab == tab, label).clicked() {
+                if components::icon_page_tab(ui, state.tab == tab, icon, label).clicked() {
                     state.tab = tab;
                 }
             }
@@ -690,7 +756,12 @@ impl XcpView {
                 dynamic_active = status
                     .probe
                     .is_some_and(|p| matches!(p.mode, crate::send_engine::xcp::Mode::Dynamic(..)));
-                components::status(ui, StatusKind::Warning, "Physical XCP session active");
+                components::status_chip(
+                    ui,
+                    StatusKind::Warning,
+                    ToolbarIcon::Connect,
+                    "Physical XCP session active",
+                );
                 if state.tab != Tab::Link
                     && ui
                         .add(icon_button(ToolbarIcon::Settings, "Manage session"))
@@ -700,13 +771,29 @@ impl XcpView {
                 }
                 state.check.toolbar(ui, link, &status);
             } else if state.tab == Tab::Link {
-                components::status(ui, StatusKind::Warning, "Physical CAN");
+                components::status_chip(
+                    ui,
+                    StatusKind::Warning,
+                    ToolbarIcon::Warning,
+                    "Physical CAN",
+                );
             } else if state.simulation.active() {
-                components::status(ui, StatusKind::Info, state.simulation.label());
+                components::status_chip(
+                    ui,
+                    StatusKind::Success,
+                    ToolbarIcon::Gauge,
+                    state.simulation.label(),
+                );
             } else if state.tab != Tab::Simulation {
-                components::status(ui, StatusKind::Info, "Offline draft / passive only");
+                components::status_chip(
+                    ui,
+                    StatusKind::Info,
+                    ToolbarIcon::Reveal,
+                    "Offline draft / passive only",
+                );
             }
         });
+        self.context_line(ui, project);
         ui.separator();
         self.poll(&mut state, project);
         state.check.dynamic.refresh(project, self);
@@ -715,7 +802,7 @@ impl XcpView {
         }
         if !matches!(state.tab, Tab::Simulation | Tab::Symbols | Tab::Resolution) {
             self.route_controls(ui, snapshot);
-            ui.separator();
+            ui.add_space(components_gap());
         }
         match state.tab {
             Tab::Setup | Tab::Symbols | Tab::Resolution => {
@@ -734,7 +821,14 @@ impl XcpView {
                 if let Some(pid) = egui::ScrollArea::vertical()
                     .id_salt("xcp-link")
                     .show(ui, |ui| {
-                        check.show(ui, self, snapshot.epoch, tx, build_id, project)
+                        components::section(
+                            ui,
+                            None,
+                            ToolbarIcon::Connect,
+                            "Physical ECU · Classic CAN",
+                            None,
+                            |ui| check.show(ui, self, snapshot.epoch, tx, build_id, project),
+                        )
                     })
                     .inner
                 {
@@ -746,7 +840,16 @@ impl XcpView {
             Tab::Trend => {
                 egui::ScrollArea::vertical()
                     .id_salt("xcp-trend")
-                    .show(ui, |ui| state.trend.show(ui, self, snapshot));
+                    .show(ui, |ui| {
+                        components::section(
+                            ui,
+                            None,
+                            ToolbarIcon::Plot,
+                            "Passive signal preview",
+                            Some((StatusKind::Neutral, "Slave RX only · raw")),
+                            |ui| state.trend.show(ui, self, snapshot),
+                        )
+                    });
             }
             Tab::Simulation => {
                 egui::ScrollArea::vertical()
@@ -965,96 +1068,120 @@ impl XcpView {
     }
 
     fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &mut ProjectUi) {
-        if state.tab == Tab::Setup {
-            ui.strong("1  Device and firmware");
-        }
-        let Some(opened) = project.open_project() else {
-            components::empty_state(
+        if project.open_project().is_none() {
+            components::empty_state_with_icon(
                 ui,
+                ToolbarIcon::OpenProject,
+                "No project open",
                 "Open a project containing an ELF resource to select measurement symbols.",
             );
             return;
-        };
-        if state.tab == Tab::Setup {
-            self.context_controls(ui, opened);
-            let old_channel = self.logical_channel.clone();
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Project logical channel");
-                egui::ComboBox::from_id_salt("xcp-logical-channel")
-                    .selected_text(self.logical_channel.as_deref().unwrap_or("Not assigned"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.logical_channel, None, "Not assigned");
-                        for name in opened.definition.channels.keys() {
-                            ui.selectable_value(
-                                &mut self.logical_channel,
-                                Some(name.clone()),
-                                name,
-                            );
+        }
+        let device = state.tab == Tab::Setup;
+        let (current, revision) = components::section(
+            ui,
+            device.then_some(1),
+            ToolbarIcon::Plugin,
+            if device {
+                "Device and firmware"
+            } else {
+                "Firmware"
+            },
+            None,
+            |ui| {
+                let Some(opened) = project.open_project() else {
+                    return (false, None);
+                };
+                if state.tab == Tab::Setup {
+                    self.context_controls(ui, opened);
+                    let old_channel = self.logical_channel.clone();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Project logical channel");
+                        egui::ComboBox::from_id_salt("xcp-logical-channel")
+                            .selected_text(
+                                self.logical_channel.as_deref().unwrap_or("Not assigned"),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.logical_channel,
+                                    None,
+                                    "Not assigned",
+                                );
+                                for name in opened.definition.channels.keys() {
+                                    ui.selectable_value(
+                                        &mut self.logical_channel,
+                                        Some(name.clone()),
+                                        name,
+                                    );
+                                }
+                            });
+                        if self
+                            .logical_channel
+                            .as_ref()
+                            .is_some_and(|name| !opened.definition.channels.contains_key(name))
+                        {
+                            ui.label("Saved logical channel is missing");
                         }
                     });
-                if self
-                    .logical_channel
-                    .as_ref()
-                    .is_some_and(|name| !opened.definition.channels.contains_key(name))
-                {
-                    ui.label("Saved logical channel is missing");
-                }
-            });
-            if old_channel != self.logical_channel && !self.valid() {
-                self.logical_channel = old_channel;
-                state.message =
-                    Some("Logical channel exceeds the portable configuration limit.".into());
-            }
-            ui.small("Logical channel is a portable draft reference. The observed route above is not a verified mapping.");
-        }
-        let has_elf = opened
-            .resources
-            .iter()
-            .any(|resource| resource.kind == ResourceKind::Elf);
-        if !has_elf {
-            components::empty_state(ui, "Add a firmware ELF with DWARF debug information to the project resources and reload the project. Packet monitor works without an ELF.");
-        }
-        let before = self.artifact.clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Firmware");
-            egui::ComboBox::from_id_salt("xcp-elf")
-                .selected_text(self.artifact.as_deref().unwrap_or("Select a project ELF"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.artifact, None, "Select a project ELF");
-                    for resource in &opened.resources {
-                        if resource.kind == ResourceKind::Elf {
-                            ui.selectable_value(
-                                &mut self.artifact,
-                                Some(resource.expression.clone()),
-                                format!("{} ({:?})", resource.expression, resource.status),
-                            );
-                        }
+                    if old_channel != self.logical_channel && !self.valid() {
+                        self.logical_channel = old_channel;
+                        state.message = Some(
+                            "Logical channel exceeds the portable configuration limit.".into(),
+                        );
                     }
+                    components::note(ui, "Logical channel is a portable draft reference. The observed route is not a verified mapping.");
+                }
+                let has_elf = opened
+                    .resources
+                    .iter()
+                    .any(|resource| resource.kind == ResourceKind::Elf);
+                if !has_elf {
+                    components::note(ui, "Add a firmware ELF with DWARF debug information to the project resources and reload the project. Packet monitor works without an ELF.");
+                }
+                let before = self.artifact.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Firmware");
+                    egui::ComboBox::from_id_salt("xcp-elf")
+                        .selected_text(self.artifact.as_deref().unwrap_or("Select a project ELF"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.artifact, None, "Select a project ELF");
+                            for resource in &opened.resources {
+                                if resource.kind == ResourceKind::Elf {
+                                    ui.selectable_value(
+                                        &mut self.artifact,
+                                        Some(resource.expression.clone()),
+                                        format!("{} ({:?})", resource.expression, resource.status),
+                                    );
+                                }
+                            }
+                        });
+                    ui.weak("ELF / DWARF · offline inspection · ECU identity unverified");
                 });
-            ui.small("ELF / DWARF  ·  Offline inspection  ·  ECU identity unverified");
-        });
-        if before != self.artifact {
-            if !self.valid() {
-                self.artifact = before;
-                state.message = Some("Project widget configuration limit reached.".into());
-            } else {
-                state.page = None;
-                state.job = None;
-                state.explorer = Default::default();
-                state.message = None;
-            }
-        }
-        let mut auto_reload = project.auto_reload_elf();
-        components::checkbox(ui, &mut auto_reload, "Automatically reload changed ELF");
-        project.set_auto_reload_elf(auto_reload);
-        let revision = self
-            .current_artifact(project)
-            .and_then(|index| project.elf_revision(index));
-        let current = revision.is_some();
-        if has_elf && self.artifact.is_some() && !current {
-            components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
-        }
+                if before != self.artifact {
+                    if !self.valid() {
+                        self.artifact = before;
+                        state.message = Some("Project widget configuration limit reached.".into());
+                    } else {
+                        state.page = None;
+                        state.job = None;
+                        state.explorer = Default::default();
+                        state.message = None;
+                    }
+                }
+                let mut auto_reload = project.auto_reload_elf();
+                components::checkbox(ui, &mut auto_reload, "Automatically reload changed ELF");
+                project.set_auto_reload_elf(auto_reload);
+                let revision = self
+                    .current_artifact(project)
+                    .and_then(|index| project.elf_revision(index));
+                let current = revision.is_some();
+                if has_elf && self.artifact.is_some() && !current {
+                    components::status(ui, StatusKind::Warning, "ELF unavailable, ambiguous or changed. Reload the project or select a present resource.");
+                }
 
+                (current, revision)
+            },
+        );
         if current && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
         {
             self.start(state, project, ui.ctx(), 0);
@@ -1080,314 +1207,442 @@ impl XcpView {
         {
             state.rail.click_outside();
         }
-        let Some(opened) = project.open_project() else {
-            return;
-        };
-        if state.tab != Tab::Setup {
+        if project.open_project().is_none() || state.tab != Tab::Setup {
             return;
         }
-        ui.separator();
-        ui.strong("2  Measurement draft");
-        ui.small("Event and list IDs are explicit ECU facts; no event period or address mapping is inferred from ELF.");
-        let old_assumptions = (
-            self.event.clone(),
-            self.list.clone(),
-            self.prescaler,
-            self.max_dto,
-            self.timestamp_bytes,
-        );
-        ui.horizontal_wrapped(|ui| {
-            let event = ui.label("Event channel");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.event)
-                    .char_limit(5)
-                    .desired_width(66.0)
-                    .hint_text("Unknown"),
-            )
-            .labelled_by(event.id);
-            let list = ui.label("DAQ list");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.list)
-                    .char_limit(5)
-                    .desired_width(66.0)
-                    .hint_text("Unknown"),
-            )
-            .labelled_by(list.id);
-            let prescaler = ui.label("Prescaler");
-            ui.add(egui::DragValue::new(&mut self.prescaler).range(1..=255))
-                .labelled_by(prescaler.id);
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Assumed MAX_DTO");
-            egui::ComboBox::from_id_salt("xcp-max-dto")
-                .selected_text(if self.max_dto == 8 {
-                    "8 B (Classic / FD)".into()
+        ui.add_space(components_gap());
+        let mut shared: Option<DraftFacts> = None;
+        components::card_columns(ui, 2, 460.0, |ui, card| {
+            if card == 0 {
+                let draft_state = if self.selected.is_empty() {
+                    (StatusKind::Neutral, "Empty")
                 } else {
-                    format!("{} B (FD)", self.max_dto)
-                })
-                .show_ui(ui, |ui| {
-                    for size in DTO_SIZES {
-                        ui.selectable_value(&mut self.max_dto, size, format!("{size} B"));
-                    }
-                });
-            ui.label("First ODT timestamp");
-            egui::ComboBox::from_id_salt("xcp-timestamp")
-                .selected_text(format!("{} B", self.timestamp_bytes))
-                .show_ui(ui, |ui| {
-                    for size in [0, 1, 2, 4] {
-                        ui.selectable_value(&mut self.timestamp_bytes, size, format!("{size} B"));
-                    }
-                });
-        });
-        if (
-            &self.event,
-            &self.list,
-            self.prescaler,
-            self.max_dto,
-            self.timestamp_bytes,
-        ) != (
-            &old_assumptions.0,
-            &old_assumptions.1,
-            old_assumptions.2,
-            old_assumptions.3,
-            old_assumptions.4,
-        ) && !self.valid()
-        {
-            (
-                self.event,
-                self.list,
-                self.prescaler,
-                self.max_dto,
-                self.timestamp_bytes,
-            ) = old_assumptions;
-            ui.label("Draft edit exceeds the portable configuration or input limit.");
-        }
-        ui.small("Absolute PID, 1-byte header; packed scalar entries, no splitting. Assumptions only, not negotiated capabilities.");
-        let facts: Vec<_> = self
-            .selected
-            .iter()
-            .map(|selection| state.page.as_ref().and_then(|page| page.facts(selection)))
-            .collect();
-        let widths: Option<Vec<_>> = facts
-            .iter()
-            .map(|fact| {
-                fact.and_then(|result| result.as_ref().ok())
-                    .map(|fact| fact.bytes)
-            })
-            .collect();
-        let plan = widths
-            .as_ref()
-            .map(|widths| pack(widths, self.max_dto, self.timestamp_bytes));
-        let mut selected_action = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{} / {MAX_SELECTIONS} measurements",
-                self.selected.len()
-            ));
-            if ui
-                .add_enabled(
-                    current && state.job.is_none() && !self.selected.is_empty(),
-                    icon_button(ToolbarIcon::Apply, "Validate selection"),
-                )
-                .clicked()
-            {
-                selected_action = Some(Edit::Validate);
-            }
-            if let Some(index) = state.focus.filter(|&index| index < self.selected.len()) {
-                if ui
-                    .add_enabled(index > 0, icon_button(ToolbarIcon::ArrowUp, "Move up"))
-                    .clicked()
-                {
-                    selected_action = Some(Edit::Move(index, index - 1));
-                }
-                if ui
-                    .add_enabled(
-                        index + 1 < self.selected.len(),
-                        icon_button(ToolbarIcon::ArrowDown, "Move down"),
-                    )
-                    .clicked()
-                {
-                    selected_action = Some(Edit::Move(index, index + 1));
-                }
-                if ui
-                    .add(icon_button(ToolbarIcon::Delete, "Remove selected"))
-                    .clicked()
-                {
-                    selected_action = Some(Edit::Remove(index));
-                }
-            }
-        });
-        if self.selected.is_empty() {
-            ui.label("Add static scalar symbols from the catalog. No target access occurs.");
-        } else {
-            egui::ScrollArea::both()
-                .id_salt("xcp-selected")
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    components::table(ui, "xcp-draft-grid", true, |ui| {
-                        let effective = self.effective_context();
-                        let known = project_ecus(project.open_project());
-                        for heading in [
-                            "Measurement",
-                            "ECU",
-                            "Compilation unit",
-                            "ELF facts",
-                            "ODT",
-                            "Offset",
-                        ] {
-                            components::table_header(ui, heading);
+                    (StatusKind::Neutral, "Draft")
+                };
+                shared = Some(components::section(
+                    ui,
+                    Some(2),
+                    ToolbarIcon::Table,
+                    "Measurement draft",
+                    Some(draft_state),
+                    |ui| {
+                        components::note(ui, "Event and list IDs are explicit ECU facts; no event period or address mapping is inferred from ELF.");
+                        let old_assumptions = (
+                            self.event.clone(),
+                            self.list.clone(),
+                            self.prescaler,
+                            self.max_dto,
+                            self.timestamp_bytes,
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let event = ui.label("Event channel");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.event)
+                                    .char_limit(5)
+                                    .desired_width(84.0)
+                                    .hint_text("Unknown"),
+                            )
+                            .labelled_by(event.id);
+                            let list = ui.label("DAQ list");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.list)
+                                    .char_limit(5)
+                                    .desired_width(84.0)
+                                    .hint_text("Unknown"),
+                            )
+                            .labelled_by(list.id);
+                            let prescaler = ui.label("Prescaler");
+                            ui.add(egui::DragValue::new(&mut self.prescaler).range(1..=255))
+                                .labelled_by(prescaler.id);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Assumed MAX_DTO");
+                            egui::ComboBox::from_id_salt("xcp-max-dto")
+                                .selected_text(if self.max_dto == 8 {
+                                    "8 B (Classic / FD)".into()
+                                } else {
+                                    format!("{} B (FD)", self.max_dto)
+                                })
+                                .show_ui(ui, |ui| {
+                                    for size in DTO_SIZES {
+                                        ui.selectable_value(
+                                            &mut self.max_dto,
+                                            size,
+                                            format!("{size} B"),
+                                        );
+                                    }
+                                });
+                            ui.label("First ODT timestamp");
+                            egui::ComboBox::from_id_salt("xcp-timestamp")
+                                .selected_text(format!("{} B", self.timestamp_bytes))
+                                .show_ui(ui, |ui| {
+                                    for size in [0, 1, 2, 4] {
+                                        ui.selectable_value(
+                                            &mut self.timestamp_bytes,
+                                            size,
+                                            format!("{size} B"),
+                                        );
+                                    }
+                                });
+                        });
+                        if (
+                            &self.event,
+                            &self.list,
+                            self.prescaler,
+                            self.max_dto,
+                            self.timestamp_bytes,
+                        ) != (
+                            &old_assumptions.0,
+                            &old_assumptions.1,
+                            old_assumptions.2,
+                            old_assumptions.3,
+                            old_assumptions.4,
+                        ) && !self.valid()
+                        {
+                            (
+                                self.event,
+                                self.list,
+                                self.prescaler,
+                                self.max_dto,
+                                self.timestamp_bytes,
+                            ) = old_assumptions;
+                            ui.label(
+                                "Draft edit exceeds the portable configuration or input limit.",
+                            );
                         }
-                        ui.end_row();
-                        for (index, selection) in self.selected.iter().enumerate() {
-                            ui.push_id(index, |ui| {
+                        components::note(ui, "Absolute PID, 1-byte header; packed scalar entries, no splitting. Assumptions only, not negotiated capabilities.");
+                        let facts: Vec<_> = self
+                            .selected
+                            .iter()
+                            .map(|selection| {
+                                state.page.as_ref().and_then(|page| page.facts(selection))
+                            })
+                            .collect();
+                        let widths: Option<Vec<_>> = facts
+                            .iter()
+                            .map(|fact| {
+                                fact.and_then(|result| result.as_ref().ok())
+                                    .map(|fact| fact.bytes)
+                            })
+                            .collect();
+                        let plan = widths
+                            .as_ref()
+                            .map(|widths| pack(widths, self.max_dto, self.timestamp_bytes));
+                        let mut selected_action = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "{} / {MAX_SELECTIONS} measurements",
+                                self.selected.len()
+                            ));
+                            if ui
+                                .add_enabled(
+                                    current && state.job.is_none() && !self.selected.is_empty(),
+                                    icon_button(ToolbarIcon::Apply, "Validate selection"),
+                                )
+                                .clicked()
+                            {
+                                selected_action = Some(Edit::Validate);
+                            }
+                            if let Some(index) =
+                                state.focus.filter(|&index| index < self.selected.len())
+                            {
                                 if ui
-                                    .selectable_label(state.focus == Some(index), selection.label())
+                                    .add_enabled(
+                                        index > 0,
+                                        icon_button(ToolbarIcon::ArrowUp, "Move up"),
+                                    )
                                     .clicked()
                                 {
-                                    state.focus = Some(index);
+                                    selected_action = Some(Edit::Move(index, index - 1));
                                 }
-                                ui.label(binding_ecu_label(selection, &effective, &known));
-                                ui.label(&selection.unit);
-                                match facts[index] {
-                                    Some(Ok(fact)) => ui.label(format!(
-                                        "{} B · {}",
-                                        fact.bytes, fact.representation
-                                    )),
-                                    Some(Err(error)) => ui.label(error),
-                                    None => ui.label("Not validated / stale"),
-                                };
-                                let placement = plan
-                                    .as_ref()
-                                    .and_then(|plan| plan.as_ref().ok())
-                                    .and_then(|plan| plan.get(index));
-                                ui.label(
-                                    placement
-                                        .map_or_else(|| "—".into(), |entry| entry.odt.to_string()),
-                                );
-                                ui.label(
-                                    placement.map_or_else(
-                                        || "—".into(),
-                                        |entry| entry.offset.to_string(),
-                                    ),
-                                );
-                            });
-                            ui.end_row();
+                                if ui
+                                    .add_enabled(
+                                        index + 1 < self.selected.len(),
+                                        icon_button(ToolbarIcon::ArrowDown, "Move down"),
+                                    )
+                                    .clicked()
+                                {
+                                    selected_action = Some(Edit::Move(index, index + 1));
+                                }
+                                if ui
+                                    .add(icon_button(ToolbarIcon::Delete, "Remove selected"))
+                                    .clicked()
+                                {
+                                    selected_action = Some(Edit::Remove(index));
+                                }
+                            }
+                        });
+                        if self.selected.is_empty() {
+                            components::empty_state_with_icon(
+                            ui,
+                            ToolbarIcon::Add,
+                            "No measurements yet",
+                            "Add static scalar symbols from the Symbol Explorer above. No target access occurs.",
+                        );
+                        } else {
+                            egui::ScrollArea::both()
+                                .id_salt("xcp-selected")
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    components::table(ui, "xcp-draft-grid", true, |ui| {
+                                        let effective = self.effective_context();
+                                        let known = project_ecus(project.open_project());
+                                        for heading in [
+                                            "Measurement",
+                                            "ECU",
+                                            "Compilation unit",
+                                            "ELF facts",
+                                            "ODT",
+                                            "Offset",
+                                        ] {
+                                            components::table_header(ui, heading);
+                                        }
+                                        ui.end_row();
+                                        for (index, selection) in self.selected.iter().enumerate() {
+                                            ui.push_id(index, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        state.focus == Some(index),
+                                                        selection.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    state.focus = Some(index);
+                                                }
+                                                ui.label(binding_ecu_label(
+                                                    selection, &effective, &known,
+                                                ));
+                                                ui.label(&selection.unit);
+                                                match facts[index] {
+                                                    Some(Ok(fact)) => ui.label(format!(
+                                                        "{} B · {}",
+                                                        fact.bytes, fact.representation
+                                                    )),
+                                                    Some(Err(error)) => ui.label(error),
+                                                    None => ui.label("Not validated / stale"),
+                                                };
+                                                let placement = plan
+                                                    .as_ref()
+                                                    .and_then(|plan| plan.as_ref().ok())
+                                                    .and_then(|plan| plan.get(index));
+                                                ui.label(placement.map_or_else(
+                                                    || "—".into(),
+                                                    |entry| entry.odt.to_string(),
+                                                ));
+                                                ui.label(placement.map_or_else(
+                                                    || "—".into(),
+                                                    |entry| entry.offset.to_string(),
+                                                ));
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                                });
+                        }
+                        match &plan {
+                            Some(Ok(entries)) if !entries.is_empty() => {
+                                let odts = entries.last().map_or(0, |entry| entry.odt + 1);
+                                let bytes: usize =
+                                    widths.as_ref().map_or(0, |widths| widths.iter().sum());
+                                ui.label(format!("Estimated: {odts} ODTs · {bytes} signal bytes per acquisition cycle (excludes PID, clock and CAN padding)."));
+                            }
+                            Some(Err(error)) => {
+                                ui.label(*error);
+                            }
+                            _ => {}
+                        }
+                        match selected_action {
+                            Some(Edit::Validate) => self.start(state, project, ui.ctx(), 0),
+                            Some(Edit::Move(from, to)) => {
+                                self.selected.swap(from, to);
+                                state.focus = Some(to);
+                            }
+                            Some(Edit::Remove(index)) => {
+                                self.selected.remove(index);
+                                state.focus = None;
+                            }
+                            None => {}
+                        }
+                        (widths, plan)
+                    },
+                ));
+                return;
+            }
+            let Some((widths, plan)) = shared.as_ref() else {
+                return;
+            };
+            let (widths, plan) = (widths.clone(), plan.clone());
+            components::section(
+                ui,
+                Some(3),
+                ToolbarIcon::Apply,
+                "Offline draft check",
+                None,
+                |ui| {
+                    let Some(opened) = project.open_project() else {
+                        return;
+                    };
+                    let route = self.route().is_ok_and(|(_, _, source)| source.is_some());
+                    let logical_channel = self
+                        .logical_channel
+                        .as_ref()
+                        .is_some_and(|name| opened.definition.channels.contains_key(name));
+                    let next = if !logical_channel {
+                        Some("Select a project logical channel under Device and firmware.")
+                    } else if !current {
+                        Some("Select an available firmware ELF.")
+                    } else if self.selected.is_empty() {
+                        Some("Inspect the ELF and add at least one measurement.")
+                    } else if widths.is_none() {
+                        Some("Validate selection and resolve any errors in the ELF facts column.")
+                    } else if let Some(Err(message)) = &plan {
+                        Some(*message)
+                    } else if self.event.parse::<u16>().is_err() {
+                        Some("Enter the ECU event channel as a decimal number from 0 to 65535.")
+                    } else if self.list.parse::<u16>().is_err() {
+                        Some("Enter the DAQ list as a decimal number from 0 to 65535.")
+                    } else if !route {
+                        Some("Choose an observed source and enter distinct master and slave IDs.")
+                    } else {
+                        None
+                    };
+                    if let Some(step) = next {
+                        components::status_with_icon(
+                            ui,
+                            StatusKind::Info,
+                            ToolbarIcon::Newer,
+                            &format!("Next: {step}"),
+                        );
+                    } else {
+                        components::status(
+                            ui,
+                            StatusKind::Success,
+                            "Offline inputs complete. ECU compatibility remains unverified.",
+                        );
+                    }
+                    let item = |ok: bool| {
+                        if ok {
+                            StatusKind::Success
+                        } else {
+                            StatusKind::Warning
+                        }
+                    };
+                    components::check_item(
+                        ui,
+                        item(logical_channel),
+                        "Project channel",
+                        if logical_channel {
+                            "selected · runtime mapping not verified"
+                        } else {
+                            "not assigned or missing"
+                        },
+                    );
+                    components::check_item(
+                        ui,
+                        item(current),
+                        "Firmware",
+                        if current {
+                            "ELF available · identity unverified"
+                        } else {
+                            "no available ELF selected"
+                        },
+                    );
+                    let measured = widths.is_some() && !self.selected.is_empty();
+                    components::check_item(
+                        ui,
+                        item(measured),
+                        "Measurements",
+                        if measured {
+                            "validated against the ELF"
+                        } else {
+                            "none added or not validated"
+                        },
+                    );
+                    let target =
+                        self.event.parse::<u16>().is_ok() && self.list.parse::<u16>().is_ok();
+                    components::check_item(
+                        ui,
+                        item(route),
+                        "CAN route",
+                        if route {
+                            "explicit capture source, channel and IDs"
+                        } else {
+                            "incomplete · select exact source and IDs"
+                        },
+                    );
+                    components::check_item(
+                        ui,
+                        item(target),
+                        "List / event",
+                        if target {
+                            "entered · ECU support unknown"
+                        } else {
+                            "not specified"
+                        },
+                    );
+                    components::note(ui, "The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
+                    ui.horizontal_wrapped(|ui| {
+                        if components::icon_button(
+                            ui,
+                            components::ButtonKind::Primary,
+                            ToolbarIcon::Connect,
+                            "Open ECU session",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            state.tab = Tab::Link;
+                        }
+                        if ui
+                            .add(icon_button(ToolbarIcon::Connect, "Open virtual ECU"))
+                            .clicked()
+                        {
+                            state.tab = Tab::Simulation;
                         }
                     });
-                });
-        }
-        match &plan {
-            Some(Ok(entries)) if !entries.is_empty() => {
-                let odts = entries.last().map_or(0, |entry| entry.odt + 1);
-                let bytes: usize = widths.as_ref().map_or(0, |widths| widths.iter().sum());
-                ui.label(format!("Estimated: {odts} ODTs · {bytes} signal bytes per acquisition cycle (excludes PID, clock and CAN padding)."));
-            }
-            Some(Err(error)) => {
-                ui.label(*error);
-            }
-            _ => {}
-        }
-        match selected_action {
-            Some(Edit::Validate) => self.start(state, project, ui.ctx(), 0),
-            Some(Edit::Move(from, to)) => {
-                self.selected.swap(from, to);
-                state.focus = Some(to);
-            }
-            Some(Edit::Remove(index)) => {
-                self.selected.remove(index);
-                state.focus = None;
-            }
-            None => {}
-        }
-
-        ui.separator();
-        ui.strong("3  Offline draft check");
-        let route = self.route().is_ok_and(|(_, _, source)| source.is_some());
-        let logical_channel = self
-            .logical_channel
-            .as_ref()
-            .is_some_and(|name| opened.definition.channels.contains_key(name));
-        let next = if !logical_channel {
-            Some("Select a project logical channel under Device and firmware.")
-        } else if !current {
-            Some("Select an available firmware ELF.")
-        } else if self.selected.is_empty() {
-            Some("Inspect the ELF and add at least one measurement.")
-        } else if widths.is_none() {
-            Some("Validate selection and resolve any errors in the ELF facts column.")
-        } else if let Some(Err(message)) = &plan {
-            Some(*message)
-        } else if self.event.parse::<u16>().is_err() {
-            Some("Enter the ECU event channel as a decimal number from 0 to 65535.")
-        } else if self.list.parse::<u16>().is_err() {
-            Some("Enter the DAQ list as a decimal number from 0 to 65535.")
-        } else if !route {
-            Some("Choose an observed source and enter distinct master and slave IDs.")
-        } else {
-            None
-        };
-        if let Some(step) = next {
-            ui.label(format!("Next step: {step}"));
-        } else {
-            components::status(
-                ui,
-                StatusKind::Success,
-                "Offline inputs complete. ECU compatibility remains unverified.",
+                    components::note(ui, "Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
+                },
             );
-        }
-        ui.label(if logical_channel {
-            "Project channel: selected, runtime mapping not verified"
-        } else {
-            "Project channel: not assigned or missing"
         });
-        let target = self.event.parse::<u16>().is_ok() && self.list.parse::<u16>().is_ok();
-        ui.label(if route {
-            "CAN route: explicit capture source, channel and IDs"
-        } else {
-            "CAN route: incomplete (select exact source and IDs)"
-        });
-        ui.label(if target {
-            "List/event: entered; ECU support unknown"
-        } else {
-            "List/event: not specified"
-        });
-        ui.label("The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(icon_button(ToolbarIcon::Connect, "Open ECU session"))
-                .clicked()
-            {
-                state.tab = Tab::Link;
-            }
-            if ui
-                .add(icon_button(ToolbarIcon::Connect, "Open virtual ECU"))
-                .clicked()
-            {
-                state.tab = Tab::Simulation;
-            }
-        });
-        ui.small("Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
     }
-
     fn packets(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
-        components::status(ui, StatusKind::Info, "Passive CAN / CAN FD packet monitor");
-        ui.small("Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
-        let Ok((request, response, source)) = self.route() else {
+        let route = self.route();
+        let summary = match (&route, snapshot.receiver_loss) {
+            (Err(_), _) => (StatusKind::Neutral, "Route incomplete"),
+            (Ok(_), 0) => (StatusKind::Success, "No capture loss"),
+            (Ok(_), _) => (StatusKind::Warning, "Capture loss"),
+        };
+        components::section(
+            ui,
+            None,
+            ToolbarIcon::Columns,
+            "Passive CAN / CAN FD packet monitor",
+            Some(summary),
+            |ui| {
+                components::note(ui, "Current raw CAN page only. No connection or calibration commands are sent. DTO candidates are not decoded.");
+                if route.is_ok() {
+                    components::property_rows(
+                        ui,
+                        &[
+                            ("Capture generation", snapshot.epoch.to_string()),
+                            ("Receiver loss", snapshot.receiver_loss.to_string()),
+                            ("Page", format!("{} frames", snapshot.rows.len())),
+                        ],
+                    );
+                }
+                if snapshot.receiver_loss != 0 {
+                    components::status(
+                        ui,
+                        StatusKind::Warning,
+                        "Capture loss present: this packet view cannot prove complete ECU state.",
+                    );
+                }
+            },
+        );
+        let Ok((request, response, source)) = route else {
             return;
         };
-        ui.label(format!(
-            "Capture generation {} · receiver loss {} · page {} frames",
-            snapshot.epoch,
-            snapshot.receiver_loss,
-            snapshot.rows.len()
-        ));
-        if snapshot.receiver_loss != 0 {
-            components::status(
-                ui,
-                StatusKind::Warning,
-                "Capture loss present: this packet view cannot prove complete ECU state.",
-            );
-        }
+        ui.add_space(components_gap());
         let mut scan = PacketScan::default();
         let matching: Vec<_> = snapshot
             .rows
@@ -1405,7 +1660,12 @@ impl XcpView {
             .take(128)
             .collect();
         if matching.is_empty() {
-            components::empty_state(ui, scan.empty_hint());
+            components::empty_state_with_icon(
+                ui,
+                ToolbarIcon::Columns,
+                "No packets",
+                scan.empty_hint(),
+            );
             return;
         }
         ui.small(format!("{} matching packets (latest first, max 128). Raw timestamps are source-local; no clock synchronization claimed.", matching.len()));

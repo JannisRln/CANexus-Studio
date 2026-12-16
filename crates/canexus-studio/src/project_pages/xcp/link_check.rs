@@ -89,7 +89,6 @@ impl Check {
         build: Option<&[u8]>,
         project: &super::ProjectUi,
     ) -> Option<u8> {
-        ui.strong("Physical ECU · Classic CAN");
         let Some(link) = tx.filter(|link| link.target().is_physical()) else {
             self.clear_confirmation();
             components::empty_state(ui, "Start a live measurement with a single physical Classic CAN channel. For offline practice use Virtual ECU.");
