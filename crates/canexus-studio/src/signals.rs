@@ -610,18 +610,20 @@ impl ProjectGraphics {
                 view.plot.set_display_settings(key, settings);
             }
         }
-        if let Err(error) = self.subscriptions.replace(
-            requests,
-            |_| Some(Capabilities::passive()),
-            |_| true,
-        ) {
+        if let Err(error) =
+            self.subscriptions
+                .replace(requests, |_| Some(Capabilities::passive()), |_| true)
+        {
             // The previous acquisition set remains applied on failure.
             for view in &mut self.instances {
                 view.resolved.retain(|key| {
-                    self.subscriptions.subscriptions().iter().any(|subscription| {
-                        subscription.request.owner == view.panel
-                            && &subscription.request.key == key
-                    })
+                    self.subscriptions
+                        .subscriptions()
+                        .iter()
+                        .any(|subscription| {
+                            subscription.request.owner == view.panel
+                                && &subscription.request.key == key
+                        })
                 });
                 view.plot.set_selection(view.resolved.clone());
                 view.drop_notice = Some((
