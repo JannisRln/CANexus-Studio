@@ -14,9 +14,10 @@
 
   Post-merge main CI on `0b5cd93`, `9080263` and `1b188e6` passed. Details: [DEV-017 note](DEV-017-xcp-connection-policy.md) increments 1–6 and the [DEV-025 note](DEV-025-xcp-ecu-context.md).
 - #482 merged as `2617287` from exact head `13253c7`: widget-local Symbol Explorer rail (REQ-XCP-UX-003, partial). All six checks passed, including the native desktop workflow on Linux and Windows.
-- Current increment on base `2617287`: explicit curve and map declarations (`canexus_core::xcp::characteristic`, REQ-XCP-UX-009 partial; see [note](xcp-symbol-metadata.md)).
-  - Owned files: `crates/canexus-core/src/xcp/characteristic.rs`, the `characteristic` field in `xcp/metadata.rs`, `crates/canexus-core/tests/xcp_characteristic.rs`.
-  - Local Linux, Rust 1.100.0: `cargo fmt` and Clippy with `-D warnings` passed; `cargo test --locked --workspace --all-targets` 2628 passed, 0 failed, 57 ignored.
+- #484 merged as `7358808` from exact head `374a3b8`: explicit curve and map declarations (`canexus_core::xcp::characteristic`, REQ-XCP-UX-009, partial). All eight checks passed.
+- Current increment on base `7358808`: elements of declared curves and maps inherit the characteristic's conversion and limits in the calibration owner. This fixes a gap where element writes bypassed physical limits. Conflicting declarations are refused. Also adds `Definitions::element`. See [note](xcp-symbol-metadata.md).
+  - Owned files: `crates/canexus-core/src/xcp/{metadata,calibration}.rs` (the effective-metadata hunks), `crates/canexus-core/tests/{xcp_characteristic,xcp_dwarf}.rs`.
+  - Local Linux: workspace tests 2631 passed, 0 failed, 57 ignored.
   - No requirement or task status promoted.
 - Owner decision needed for the page icon bar for collapsed widgets: Craft collapses to icons only `Node::Dock` edge columns, while pages store only split and tab trees (ADR-014). Edge docks in the page model are an architecture change.
 - Open:
@@ -49,11 +50,13 @@
 - Goal: expanded signal rows show a labelled Signal/Previous/Current/Delta subtable when the profile's Change column is visible, retain existing inline rows when hidden, reuse the existing per-profile visibility setting rather than adding a persistence schema. Previous-compatible-occurrence only; pinned reference stays separate. Preserve selection/drag, fixed-height virtualization, and explicit unknown reasons. Decode one previous frame only for visible expanded rows. No capture, query, recording or runtime changes.
 
 - Implemented in `806c22a`, `67052d0`, `1cd063d`, `31d86a9` and `36556da`: shared fenced predecessor, separate virtualized signal comparison cells and two regression fixtures. [Register](DEV-025-semantic-trace.md#expanded-signal-comparison-columns-2026-12-16). Static review only; exact-head fmt, Clippy, build, tests and native gates pending. Stacked PR targets #477 branch until parent integration; retarget to current main and qualify the resulting exact revision before merge. Whole-history predecessors and separate per-column visibility remain open; no requirement promotion.
+- Refreshed stacked candidate against combined #477 `c1ebb73aacc039a4301faa363e786a9184e2cea5` (main `d244a4db`); source blobs unchanged. Retarget #486 to main for early full CI feedback on the combined tree. This is a validation target only: explicit integration hold until #477 is integrated and the resulting current-base/head gates pass. Do not separately merge the parent patch or bypass main verification.
 
 ## DEV-025 — Combined Trace comparison integration (2026-12-16)
 
 - In Progress; owner/session: ChatGPT Trace continuation (integrator); candidate on `codex/dev-025-trace-clock-continuity` / #477 from current main `73588082b197873e22641a7c3ef10cb8759d8bb5`. Preserve the exact individually green heads #477 `5b0ba649efdf2cc739b0601bf50cad99e8fa6ec1`, #481 `0770f266b8a6a59dd76934d783166b85e7bdb74d`, #483 `7d68ae02aa25474745d9fcd468ab0fec354501f3` as merge parents; source overlap limited to combining the clock fence/tests with structured signal comparisons in trace_change.rs. Retain all other source patches and concurrent main STATUS evidence. REQ-TRACE-069 partial; no requirement or task promotion.
 - Fresh combined exact-revision Windows/Linux workspace, desktop and Windows layout recovery gates required; no main merge before those checks pass. Separate signal columns, history-wide predecessor lookup, positional loss/revision fences and reference-host/native manual qualification remain open. Local Rust execution unavailable.
+- Combined exact head `660ad5db` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49759956126), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49759955751) and [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49759955635) against `73588082b197873e22641a7c3ef10cb8759d8bb5`. Main advanced through #485 to `d244a4db2122903ee019ef542d3f18990bde12e5` (its workspace, script and native desktop checks passed). Source changes do not overlap this Trace patch. Reconcile only the new base and additive STATUS evidence; fresh combined checks required. #486 remains stacked and held.
 
 ## DEV-025 — Trace comparison clock continuity (2026-12-16)
 

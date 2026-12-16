@@ -164,3 +164,22 @@ Open gaps:
 - Dataset payloads for arrays, curves and maps.
 - Batch write with readback through the calibration owner.
 - The storage contract's typed dataset schema (DEV-029).
+
+### Element writes of declared characteristics (2026-12-16)
+
+Before this change, the calibration owner looked up conversion and limits only for the exact symbol reference. An element selector of a curve or map (`table[1, 2]`) therefore had identity conversion and no physical limits, and could be written with a raw value outside the characteristic's range. `Definitions::effective_metadata` closes this gap:
+
+- An exact record still wins.
+- A direct element selector without its own record inherits the record of a declared curve or map on its parent selector, or on aliases of it.
+- Differing declarations are refused (`calibration::Error::AmbiguousMetadata`).
+- An undeclared array still gives its elements no semantics.
+
+`Definitions::element(symbol, ordinals)` builds the element selector of one breakpoint value, expanding an alias. Combined with `Shape::ordinals`, editors and dataset apply can address each value through the ordinary single-value write path, including authorization, identity, write-map and readback rules.
+
+Tests:
+
+- `calibration_tests::characteristic_elements_are_written_with_the_declared_conversion_and_limits` (virtual ECU, 2×3 fixture map). It fails without the fix with `Codec(Inexact)` instead of `OutsidePhysicalLimits`.
+- `xcp_characteristic::elements_inherit_the_declared_characteristic_semantics`
+- `xcp_characteristic::alias_declarations_are_inherited_and_conflicts_are_refused`
+
+Local Linux, Rust 1.100.0: fmt and Clippy (`-D warnings`) passed; workspace tests 2631 passed, 0 failed, 57 ignored.
