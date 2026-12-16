@@ -311,6 +311,7 @@ struct Cand<K> {
 struct Agg {
     latest: Observed<CanFrame>,
     previous: Option<Observed<CanFrame>>,
+    latest_before_failed_scan: bool,
     first_sequence: u64,
     count: u64,
     cycle_ticks: Option<u64>,
@@ -459,7 +460,8 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
             std::collections::hash_map::Entry::Occupied(mut slot) => {
                 let agg = slot.get_mut();
                 agg.cycle_ticks = cycle_ms(&agg.latest, event);
-                agg.previous = Some(agg.latest);
+                agg.previous = (!agg.latest_before_failed_scan).then_some(agg.latest);
+                agg.latest_before_failed_scan = false;
                 agg.latest = *event;
                 agg.count = agg.count.saturating_add(1);
             }
@@ -471,6 +473,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                 slot.insert(Agg {
                     latest: *event,
                     previous: None,
+                    latest_before_failed_scan: false,
                     first_sequence: event.id.sequence,
                     count: 1,
                     cycle_ticks: None,
@@ -535,6 +538,7 @@ impl<'a, K: SortKey<'a>> Scanner<'a, K> {
                 // the next observation of an identity crossing this boundary.
                 for aggregate in self.aggregates.values_mut() {
                     aggregate.previous = None;
+                    aggregate.latest_before_failed_scan = true;
                 }
                 notes.push(format!(
                     "Disk history could not be searched ({error:?}); only RAM is included."
