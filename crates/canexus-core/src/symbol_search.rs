@@ -219,13 +219,21 @@ impl Query {
             best = Some(Hit {
                 rank: 2,
                 spans: if details { vec![range] } else { Vec::new() },
-                evidence: if details { "Path".into() } else { String::new() },
+                evidence: if details {
+                    "Path".into()
+                } else {
+                    String::new()
+                },
             });
         } else if let Some((rank, spans)) = self.fuzzy(fields.path, details) {
             best = Some(Hit {
                 rank,
                 spans,
-                evidence: if details { "Fuzzy path".into() } else { String::new() },
+                evidence: if details {
+                    "Fuzzy path".into()
+                } else {
+                    String::new()
+                },
             });
         }
         if best.as_ref().is_some_and(|hit| hit.rank <= 2) {
@@ -262,7 +270,11 @@ impl Query {
                 best = Some(Hit {
                     rank,
                     spans: vec![],
-                    evidence: if details { format!("{label}: {value}") } else { String::new() },
+                    evidence: if details {
+                        format!("{label}: {value}")
+                    } else {
+                        String::new()
+                    },
                 });
             }
         }
@@ -308,21 +320,118 @@ mod tests {
         let aliases = ["motor speed".to_string()];
         for mode in [Mode::Literal, Mode::Word, Mode::Regex, Mode::Fuzzy] {
             for case_sensitive in [false, true] {
-                for input in ["", "rpm", "eng rpm", "tgtRpm", "Éng", "motor", "float", r"\d+", "not found"] {
-                    let query = Query::new(input, &Options {
-                        mode, case_sensitive, types: true, units: true,
-                        descriptions: true, addresses: true,
-                    }).unwrap();
-                    for path in ["Éngine::engine[4].targetRPM", "motor.rpm", "rpm.target", "other"] {
+                for input in [
+                    "",
+                    "rpm",
+                    "eng rpm",
+                    "tgtRpm",
+                    "Éng",
+                    "motor",
+                    "float",
+                    r"\d+",
+                    "not found",
+                ] {
+                    let query = Query::new(
+                        input,
+                        &Options {
+                            mode,
+                            case_sensitive,
+                            types: true,
+                            units: true,
+                            descriptions: true,
+                            addresses: true,
+                        },
+                    )
+                    .unwrap();
+                    for path in [
+                        "Éngine::engine[4].targetRPM",
+                        "motor.rpm",
+                        "rpm.target",
+                        "other",
+                    ] {
                         let fields = Fields {
-                            path, leaf: path.rsplit('.').next().unwrap(),
-                            aliases: &aliases, ty: "float32", unit: "rpm",
-                            address: "0x1234", description: "Speed",
+                            path,
+                            leaf: path.rsplit('.').next().unwrap(),
+                            aliases: &aliases,
+                            ty: "float32",
+                            unit: "rpm",
+                            address: "0x1234",
+                            description: "Speed",
                         };
                         assert_eq!(query.rank(&fields), query.matches(&fields).map(|h| h.rank));
                     }
                 }
             }
+        }
+    }
+
+    /// Local release-mode comparison; no machine-dependent timing assertion.
+    #[test]
+    #[ignore = "manual release-mode benchmark"]
+    fn benchmark_rank_only() {
+        use std::{hint::black_box, time::Instant};
+
+        let paths: Vec<_> = (0..100_000)
+            .map(|i| {
+                let leaf = if i % 10 == 0 {
+                    "targetRPM"
+                } else {
+                    "temperature"
+                };
+                format!("engine[{i}].{leaf}")
+            })
+            .collect();
+        for (mode, input) in [
+            (Mode::Fuzzy, "rpm"),
+            (Mode::Fuzzy, "eng rpm"),
+            (Mode::Fuzzy, "tgtRpm"),
+            (Mode::Regex, r"^engine\[\d+\]\.targetRPM$"),
+        ] {
+            let query = Query::new(
+                input,
+                &Options {
+                    mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let scan = |details: bool| {
+                let start = Instant::now();
+                let mut checksum = (0usize, 0u64);
+                for path in &paths {
+                    let fields = Fields {
+                        path: black_box(path.as_str()),
+                        leaf: path.rsplit('.').next().unwrap(),
+                        ..Default::default()
+                    };
+                    let rank = if details {
+                        query.matches(&fields).map(|hit| hit.rank)
+                    } else {
+                        query.rank(&fields)
+                    };
+                    if let Some(rank) = black_box(rank) {
+                        checksum.0 += 1;
+                        checksum.1 += u64::from(rank);
+                    }
+                }
+                (start.elapsed(), checksum)
+            };
+            assert_eq!(scan(true).1, scan(false).1);
+            let mut detailed = Vec::new();
+            let mut ranks = Vec::new();
+            for _ in 0..20 {
+                let (elapsed, expected) = scan(true);
+                let (rank_elapsed, actual) = scan(false);
+                assert_eq!(actual, expected);
+                detailed.push(elapsed);
+                ranks.push(rank_elapsed);
+            }
+            detailed.sort_unstable();
+            ranks.sort_unstable();
+            eprintln!(
+                "{mode:?} {input:?}: full p95={:?}; rank p95={:?}",
+                detailed[18], ranks[18]
+            );
         }
     }
 
