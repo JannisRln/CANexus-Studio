@@ -348,7 +348,11 @@ mod tests {
 
     fn start(host: &mut AppService, project: ProjectHandle) -> SessionHandle {
         let client = host
-            .connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60))
+            .connect(
+                project,
+                Origin::Gui,
+                Instant::now() + Duration::from_secs(60),
+            )
             .unwrap();
         host.grant(
             client,
@@ -417,10 +421,8 @@ mod tests {
                 "Speed".into(),
             ),
         };
-        let reading = MeasurementReading::dbc(
-            DbcSignalRaw::Integer(DbcRawValue::Unsigned(u64::MAX)),
-            12.5,
-        );
+        let reading =
+            MeasurementReading::dbc(DbcSignalRaw::Integer(DbcRawValue::Unsigned(u64::MAX)), 12.5);
         let observation = MeasurementObservation::from_dbc_frame(&event, reading);
         let sample = MeasurementSample::bind(&key, &key, &observation).unwrap();
         assert_eq!(sample.key(), &key);
@@ -438,11 +440,8 @@ mod tests {
         foreign.source.artifact_revision += 1;
         assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
         foreign = key.clone();
-        foreign.object = MeasurementObjectKey::dbc(
-            DbcSourceId::new(2),
-            event.value.id(),
-            "Speed".into(),
-        );
+        foreign.object =
+            MeasurementObjectKey::dbc(DbcSourceId::new(2), event.value.id(), "Speed".into());
         assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
 
         host.stop_capture(session).unwrap();
