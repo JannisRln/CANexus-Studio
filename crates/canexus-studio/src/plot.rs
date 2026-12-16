@@ -1689,7 +1689,14 @@ mod tests {
         }
         assert_eq!(frame.legend[0].readout, "9 %");
         assert_eq!(frame.legend[1].readout, "52 (Sport)");
-        assert!(frame.legend[0].title.starts_with("EngineStatus.Throttle"));
+        assert_eq!(
+            frame.legend[0].title,
+            format!(
+                "EngineStatus.Throttle [%] @{} · DBC #{}",
+                state.series()[0].bus.label(),
+                id.get()
+            )
+        );
         // Without a cursor the latest value is shown; fresh data is not stale.
         let frame = build_frame(&state, &plot, 50, None);
         assert_eq!(frame.legend[0].readout, "9 %");
