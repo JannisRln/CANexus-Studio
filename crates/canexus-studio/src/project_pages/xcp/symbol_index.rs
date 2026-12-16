@@ -259,7 +259,13 @@ impl Row {
         }
     }
 
-    fn hit(&self, id: usize, owners: &Owners, view: &View, query: &Query) -> Option<Hit> {
+    fn match_with<T>(
+        &self,
+        id: usize,
+        owners: &Owners,
+        view: &View,
+        matcher: impl FnOnce(&Fields<'_>) -> Option<T>,
+    ) -> Option<T> {
         if self.descriptive_ecu.is_some() && self.descriptive_ecu != view.ecu
             || view.only_favorites && !view.favorites.contains(&id)
         {
@@ -275,7 +281,7 @@ impl Row {
             return None;
         }
         let extra = owners.fields(view.ecu.as_deref(), &self.name);
-        query.matches(&Fields {
+        matcher(&Fields {
             path: &self.name,
             leaf: &self.leaf,
             ty: &self.ty,
@@ -330,7 +336,7 @@ impl Window {
         let view = &request.view;
         let filtered =
             !request.filter.is_empty() || view.only_favorites || view.access != Access::All;
-        if let Some(hit) = row.hit(id, owners, view, query) {
+        if let Some(rank) = row.match_with(id, owners, view, |fields| query.rank(fields)) {
             if view.tree(&request.filter) {
                 // Preorder guarantees each ancestor precedes all its matches.
                 for i in 0..self.stack.len() {
@@ -359,17 +365,35 @@ impl Window {
                     e.score(row, owners.fields(view.ecu.as_deref(), &row.name))
                 });
                 self.total += 1;
-                self.ranked.push(Ranked {
-                    rank: hit.rank,
-                    score,
-                    depth: row.depth,
-                    name: row.name.clone(),
-                    unit: row.selection.as_ref().map(|s| s.unit.clone()),
-                    id,
-                    ancestors: self.stack.clone(),
-                });
-                if self.ranked.len() > self.offset.saturating_add(PAGE_SIZE) {
-                    self.ranked.pop();
+                let capacity = self.offset.saturating_add(PAGE_SIZE);
+                let unit = row.selection.as_ref().map(|s| s.unit.as_str());
+                // Compare borrowed keys before cloning the path and ancestors.
+                // IDs are unique, so the final ancestor tie-break cannot differ.
+                let key = (rank, score, row.depth, row.name.as_str(), unit, id);
+                if self.ranked.len() < capacity
+                    || self.ranked.peek().is_some_and(|worst| {
+                        key < (
+                            worst.rank,
+                            worst.score,
+                            worst.depth,
+                            worst.name.as_str(),
+                            worst.unit.as_deref(),
+                            worst.id,
+                        )
+                    })
+                {
+                    if self.ranked.len() == capacity {
+                        self.ranked.pop();
+                    }
+                    self.ranked.push(Ranked {
+                        rank,
+                        score,
+                        depth: row.depth,
+                        name: row.name.clone(),
+                        unit: unit.map(str::to_owned),
+                        id,
+                        ancestors: self.stack.clone(),
+                    });
                 }
             }
         }
@@ -540,7 +564,9 @@ pub(super) fn inspect_with_budget(
                 selection,
                 facts: row.facts.clone(),
                 hit: row
-                    .hit(id, &index.owners, &request.view, &query)
+                    .match_with(id, &index.owners, &request.view, |fields| {
+                        query.matches(fields)
+                    })
                     .unwrap_or_else(|| Hit {
                         rank: 0,
                         spans: vec![],
