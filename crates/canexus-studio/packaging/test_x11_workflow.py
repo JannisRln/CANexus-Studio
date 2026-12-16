@@ -2407,6 +2407,25 @@ def database_action(name):
                     str(rect.y + rect.height // 2), "click", "1"], check=True, timeout=5)
 
 
+def database_assert_vertical(names):
+    """Reject overlapping or horizontally laid-out navigation/table rows."""
+    def geometry(nodes):
+        rects = []
+        for name in names:
+            node = next((node for role, label, node in nodes
+                         if label == name and role in ("button", "toggle button", "check box")), None)
+            if node is None:
+                return None
+            rect = node.get_extents(Atspi.CoordType.SCREEN)
+            if rect.width <= 0 or rect.height <= 0:
+                return None
+            rects.append(rect)
+        return rects if all(a.y + a.height <= b.y and abs(a.x - b.x) <= 8
+                            for a, b in zip(rects, rects[1:])) else None
+
+    poll(geometry, f"database rows must be separate, aligned and visible: {names}")
+
+
 def capture_database_evidence(binary, window, scenario):
     """Capture the real installed app, bind the PNG to exact build and fixture."""
     import hashlib
@@ -2459,8 +2478,16 @@ def verify_database_workbench(binary, window):
     if os.environ["CANEXUS_DATABASE_VARIANT"] == "dark-compact-narrow":
         assert manifest.read_bytes() == original
         return
+    database_assert_vertical(["CAN1", "CAN2", "CAN3", "CAN4"])
+    database_assert_vertical(["Globally activate Powertrain.dbc",
+                              "Globally activate Diagnostics.dbc",
+                              "Globally activate Body.dbc",
+                              "Globally activate Spare.dbc",
+                              "Globally activate Missing.dbc"])
     database_action("CAN1")
     find("1 shadowed", "label")
+    database_assert_vertical(["Activate Powertrain.dbc on CAN1",
+                              "Activate Diagnostics.dbc on CAN1"])
     capture_database_evidence(binary, window, "channel")
     database_action("Activate Powertrain.dbc on CAN1")
     find("Disabled", "label")

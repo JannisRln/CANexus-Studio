@@ -3723,7 +3723,7 @@ mod tests {
         }
         let text = texts.join("\n");
         for expected in [
-            "CAN channels",
+            "CAN CHANNELS",
             "CAN1",
             "CAN2",
             "Database library",

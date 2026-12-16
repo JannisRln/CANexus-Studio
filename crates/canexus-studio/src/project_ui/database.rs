@@ -643,65 +643,66 @@ impl ProjectUi {
                 ds::table_header(ui, "Status");
                 ui.end_row();
                 for row in &filtered {
-                    ui.push_id(&row.path, |ui| {
-                        if channel.is_some() {
-                            ui.monospace(format!("{}", row.priority + 1));
-                        }
-                        let mut enabled = row.enabled;
-                        let activation_label = match &channel {
-                            Some(channel) => format!("Activate {} on {channel}", name(&row.path)),
-                            None => format!("Globally activate {}", name(&row.path)),
-                        };
-                        if ui.add_enabled(editable && row.toggle, egui::Checkbox::new(&mut enabled, ""))
+                    if channel.is_some() {
+                        ui.monospace(format!("{}", row.priority + 1));
+                    }
+                    let mut enabled = row.enabled;
+                    let activation_label = match &channel {
+                        Some(channel) => format!("Activate {} on {channel}", name(&row.path)),
+                        None => format!("Globally activate {}", name(&row.path)),
+                    };
+                    if ui.push_id((&row.path, "activation"), |ui| {
+                        ui.add_enabled(editable && row.toggle, egui::Checkbox::new(&mut enabled, ""))
                             .accessible_name(activation_label.as_str())
                             .on_hover_text("Temporary runtime activation; not written to the project")
-                            .changed()
-                        {
-                            self.toggle_database(channel.as_deref(), &row.path, enabled);
-                            ui.ctx().request_repaint();
-                        }
-                        let selected = view.selected.as_ref() == Some(&row.path);
-                        let response = ui.add_sized(
+                    }).inner.changed()
+                    {
+                        self.toggle_database(channel.as_deref(), &row.path, enabled);
+                        ui.ctx().request_repaint();
+                    }
+                    let selected = view.selected.as_ref() == Some(&row.path);
+                    let response = ui.push_id((&row.path, "name"), |ui| {
+                        ui.add_sized(
                             [name_width, ui.spacing().interact_size.y],
                             egui::Button::selectable(selected, name(&row.path))
                                 .sense(egui::Sense::click_and_drag()),
-                        ).on_hover_text(&row.path);
-                        if response.clicked() {
-                            view.selected = Some(row.path.clone());
-                            view.message = None;
-                        }
-                        if editable {
-                            response.dnd_set_drag_payload(DatabaseDrag {
-                                project: project_path.clone(),
-                                generation: self.watch_generation,
-                                path: row.path.clone(),
-                            });
-                            if let Some(channel) = &channel {
-                                if let Some(drag) = response.dnd_release_payload::<DatabaseDrag>() {
-                                    self.drop_database(&drag, channel, Some(&row.path));
-                                }
+                        )
+                    }).inner.on_hover_text(&row.path);
+                    if response.clicked() {
+                        view.selected = Some(row.path.clone());
+                        view.message = None;
+                    }
+                    if editable {
+                        response.dnd_set_drag_payload(DatabaseDrag {
+                            project: project_path.clone(),
+                            generation: self.watch_generation,
+                            path: row.path.clone(),
+                        });
+                        if let Some(channel) = &channel {
+                            if let Some(drag) = response.dnd_release_payload::<DatabaseDrag>() {
+                                self.drop_database(&drag, channel, Some(&row.path));
                             }
-                            ds::context_menu(&response, |ui| {
-                                self.database_actions(ui, view, &row.path, channels);
-                            });
                         }
-                        ui.monospace(row.entry.as_ref().map_or_else(|| "—".into(), |entry| entry.messages.len().to_string()));
-                        ui.monospace(row.entry.as_ref().map_or_else(|| "—".into(), |entry| entry.signal_count().to_string()));
-                        if channel.is_some() {
-                            let count = view.collisions.count(&row.path);
-                            if count == 0 {
-                                ui.weak("—");
-                            } else {
-                                ds::status(ui, StatusKind::Warning, &format!("{count} shadowed"))
-                                    .on_hover_text("Higher priority enabled database defines the same CAN ID in this draft");
-                            }
+                        ds::context_menu(&response, |ui| {
+                            self.database_actions(ui, view, &row.path, channels);
+                        });
+                    }
+                    ui.monospace(row.entry.as_ref().map_or_else(|| "—".into(), |entry| entry.messages.len().to_string()));
+                    ui.monospace(row.entry.as_ref().map_or_else(|| "—".into(), |entry| entry.signal_count().to_string()));
+                    if channel.is_some() {
+                        let count = view.collisions.count(&row.path);
+                        if count == 0 {
+                            ui.weak("—");
                         } else {
-                            ui.monospace(format!("{}/{}", row.active_count, row.assigned))
-                                .on_hover_text("Active saved assignments / draft assignments");
+                            ds::status(ui, StatusKind::Warning, &format!("{count} shadowed"))
+                                .on_hover_text("Higher priority enabled database defines the same CAN ID in this draft");
                         }
-                        ds::status(ui, row.state.0, row.state.1).on_hover_text(row.error.as_deref().unwrap_or(row.state.1));
-                        ui.end_row();
-                    });
+                    } else {
+                        ui.monospace(format!("{}/{}", row.active_count, row.assigned))
+                            .on_hover_text("Active saved assignments / draft assignments");
+                    }
+                    ds::status(ui, row.state.0, row.state.1).on_hover_text(row.error.as_deref().unwrap_or(row.state.1));
+                    ui.end_row();
                 }
             });
         });
@@ -823,51 +824,60 @@ impl ProjectUi {
                         .contains(&query)
             })
             .collect();
-        ds::table(ui, "database-message-header", false, |ui| {
-            ds::table_header(ui, "CAN ID");
-            ds::table_header(ui, "Message");
-            ds::table_header(ui, "Signals");
-            ds::table_header(ui, "Interpretation");
-            ui.end_row();
-        });
+        let widths = [88.0, (ui.available_width() - 300.0).clamp(120.0, 520.0), 64.0, 116.0];
         let row_height = ds::table_row_content_height(ui);
-        egui::ScrollArea::vertical()
-            .id_salt("database-messages")
-            .max_height(180.0)
+        egui::ScrollArea::horizontal()
+            .id_salt("database-message-columns")
             .auto_shrink([false, true])
-            .show_rows(ui, row_height, messages.len(), |ui, range| {
-                for index in range {
-                    let message = messages[index];
-                    ui.horizontal(|ui| {
-                        ui.monospace(format!(
-                            "0x{:X}{}",
-                            message.can_id.raw(),
-                            if message.can_id.is_extended() {
-                                "x"
-                            } else {
-                                ""
-                            }
-                        ));
-                        if ui
-                            .selectable_label(
-                                view.message == Some(message.can_id),
-                                &message.message.name,
-                            )
-                            .clicked()
-                        {
-                            view.message = Some(message.can_id);
-                        }
-                        ui.weak(format!("{} signals", message.message.signals.len()));
-                        if view
-                            .collisions
-                            .shadowed
-                            .get(path)
-                            .is_some_and(|ids| ids.contains(&message.can_id))
-                        {
-                            ds::status(ui, StatusKind::Warning, "Shadowed");
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (heading, width) in ["CAN ID", "Message", "Signals", "Interpretation"]
+                        .into_iter().zip(widths)
+                    {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, row_height),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| { ds::table_header(ui, heading); },
+                        );
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("database-messages")
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_height, messages.len(), |ui, range| {
+                        for index in range {
+                            let message = messages[index];
+                            ui.horizontal(|ui| {
+                                ui.add_sized([widths[0], row_height], egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "0x{:X}{}", message.can_id.raw(),
+                                        if message.can_id.is_extended() { "x" } else { "" },
+                                    )).monospace(),
+                                ).truncate());
+                                if ui.add_sized(
+                                    [widths[1], row_height],
+                                    egui::Button::selectable(view.message == Some(message.can_id), &message.message.name),
+                                ).clicked() {
+                                    view.message = Some(message.can_id);
+                                }
+                                ui.add_sized([widths[2], row_height], egui::Label::new(
+                                    message.message.signals.len().to_string(),
+                                ));
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(widths[3], row_height),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if view.collisions.shadowed.get(path).is_some_and(|ids| ids.contains(&message.can_id)) {
+                                            ds::status(ui, StatusKind::Warning, "Shadowed");
+                                        } else {
+                                            ui.weak("—");
+                                        }
+                                    },
+                                );
+                            });
                         }
                     });
-                }
             });
         if messages.is_empty() {
             ds::empty_state(ui, "No matching messages");
@@ -988,9 +998,11 @@ impl ProjectUi {
                             .fill(theme.surface_container_low)
                             .inner_margin(egui::Margin::same(Spacing::GutterSm.points() as i8))
                             .show(ui, |ui| {
-                                ui.set_width(180.0);
-                                ui.set_min_height((body_height - 16.0).max(0.0));
-                                self.database_navigation(ui, view, &channels, editable, false);
+                                ui.vertical(|ui| {
+                                    ui.set_width(180.0);
+                                    ui.set_min_height((body_height - 16.0).max(0.0));
+                                    self.database_navigation(ui, view, &channels, editable, false);
+                                });
                             });
                     }
                     ui.vertical(|ui| {
