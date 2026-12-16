@@ -654,6 +654,15 @@ impl XcpView {
                     .as_deref()
                     .map_or_else(|| "Unavailable".into(), crate::diagnostics::hex)
             ));
+            if let Some(error) = index.build_identity_error {
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    &format!(
+                        "ELF build identity: {error:?} · Offline symbols available; operations requiring verified build identity are unavailable."
+                    ),
+                );
+            }
             if let Some(warning) = &index.a2l_warning {
                 components::status(ui, StatusKind::Warning, warning);
             }

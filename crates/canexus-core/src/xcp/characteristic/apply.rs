@@ -88,7 +88,14 @@ pub enum PlanError {
     WrongLength { expected: u64, actual: usize },
     /// An element selector could not be built (e.g. a missing alias).
     InvalidSymbol,
+    /// The symbol at `index` already appears earlier in the set.
+    Duplicate { index: usize },
+    /// More scalar values than [`MAX_SCALAR_VALUES`].
+    TooMany { limit: usize, actual: usize },
 }
+
+/// Upper bound of one scalar value set, matching the largest fixed map.
+pub const MAX_SCALAR_VALUES: usize = super::MAX_MAP_CELLS as usize;
 
 /// Sequence state of one explicit apply.
 #[derive(Clone, Debug)]
@@ -112,35 +119,33 @@ impl Apply {
         shape: Shape,
         values: &[f64],
     ) -> Result<Self, PlanError> {
-        if values.len() as u64 != shape.cells() {
-            return Err(PlanError::WrongLength {
-                expected: shape.cells(),
-                actual: values.len(),
-            });
-        }
-        let rows = shape.y.unwrap_or(1);
-        let mut entries = Vec::with_capacity(values.len());
-        let mut outcomes = Vec::with_capacity(values.len());
-        for y in 0..rows {
-            for x in 0..shape.x {
-                let physical = values[(y * shape.x + x) as usize];
-                let ordinals = shape.ordinals(x, y).ok_or(PlanError::InvalidSymbol)?;
-                let element = definitions
-                    .element(symbol, ordinals)
-                    .ok_or(PlanError::InvalidSymbol)?;
-                let outcome = match validate(definitions, &element, physical) {
+        let entries = shape_entries(definitions, symbol, shape, values)?;
+        Ok(Self::from_entries(definitions, entries))
+    }
+
+    /// Validates a set of independent scalar values, such as a scalar
+    /// calibration dataset, with the same all-or-nothing rule as
+    /// [`Self::plan`]. Values are applied in the given order; an entry's
+    /// `x` is its index and `y` is 0. The same symbol may appear only once,
+    /// and at most [`MAX_SCALAR_VALUES`] values are accepted.
+    pub fn scalars(
+        definitions: &Definitions,
+        values: &[(SymbolRef, f64)],
+    ) -> Result<Self, PlanError> {
+        let entries = scalar_entries(definitions, values)?;
+        Ok(Self::from_entries(definitions, entries))
+    }
+
+    fn from_entries(definitions: &Definitions, entries: Vec<Entry>) -> Self {
+        let outcomes = entries
+            .iter()
+            .map(
+                |entry| match validate(definitions, &entry.symbol, entry.physical) {
                     Ok(()) => Outcome::Pending,
                     Err(rejection) => Outcome::Rejected(rejection),
-                };
-                entries.push(Entry {
-                    x,
-                    y,
-                    symbol: element,
-                    physical,
-                });
-                outcomes.push(outcome);
-            }
-        }
+                },
+            )
+            .collect();
         let mut apply = Self {
             entries,
             outcomes,
@@ -148,17 +153,19 @@ impl Apply {
             stage: Stage::Prepare,
             finished: false,
         };
-        if apply.all_valid() {
+        if apply.entries.is_empty() {
+            apply.finished = true;
+        } else if apply.all_valid() {
             apply.skip_rejected();
         } else {
-            // A partially applied characteristic is inconsistent: nothing is
-            // written unless every value is valid.
+            // A partially applied set is inconsistent: nothing is written
+            // unless every value is valid.
             apply.stop_after_current();
             if matches!(apply.outcomes[0], Outcome::Pending) {
                 apply.outcomes[0] = Outcome::NotAttempted;
             }
         }
-        Ok(apply)
+        apply
     }
 
     /// True when no value was rejected by validation.
@@ -308,6 +315,84 @@ impl Apply {
     }
 }
 
+/// Entries of a characteristic value set in x-fastest order.
+pub(super) fn shape_entries(
+    definitions: &Definitions,
+    symbol: &SymbolRef,
+    shape: Shape,
+    values: &[f64],
+) -> Result<Vec<Entry>, PlanError> {
+    if values.len() as u64 != shape.cells() {
+        return Err(PlanError::WrongLength {
+            expected: shape.cells(),
+            actual: values.len(),
+        });
+    }
+    let rows = shape.y.unwrap_or(1);
+    let mut entries = Vec::with_capacity(values.len());
+    for y in 0..rows {
+        for x in 0..shape.x {
+            let physical = values[(y * shape.x + x) as usize];
+            let ordinals = shape.ordinals(x, y).ok_or(PlanError::InvalidSymbol)?;
+            let symbol = definitions
+                .element(symbol, ordinals)
+                .ok_or(PlanError::InvalidSymbol)?;
+            entries.push(Entry {
+                x,
+                y,
+                symbol,
+                physical,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Entries of a scalar value set in list order; duplicates are refused.
+pub(super) fn scalar_entries(
+    definitions: &Definitions,
+    values: &[(SymbolRef, f64)],
+) -> Result<Vec<Entry>, PlanError> {
+    if values.len() > MAX_SCALAR_VALUES {
+        return Err(PlanError::TooMany {
+            limit: MAX_SCALAR_VALUES,
+            actual: values.len(),
+        });
+    }
+    let mut entries = Vec::with_capacity(values.len());
+    let mut keys: Vec<SymbolRef> = Vec::with_capacity(values.len());
+    for (index, (symbol, physical)) in values.iter().enumerate() {
+        if !symbol.is_valid() {
+            return Err(PlanError::InvalidSymbol);
+        }
+        // The request keeps the caller's reference (an alias carries its
+        // own expected-type contract); duplicates compare canonically.
+        let key = canonical(definitions, symbol).ok_or(PlanError::InvalidSymbol)?;
+        if keys.contains(&key) {
+            return Err(PlanError::Duplicate { index });
+        }
+        keys.push(key);
+        entries.push(Entry {
+            x: index as u64,
+            y: 0,
+            symbol: symbol.clone(),
+            physical: *physical,
+        });
+    }
+    Ok(entries)
+}
+
+/// Expands an alias to its direct selector so that the same object named
+/// twice (by alias and by path) is detected as a duplicate.
+fn canonical(definitions: &Definitions, symbol: &SymbolRef) -> Option<SymbolRef> {
+    match symbol {
+        SymbolRef::Direct { .. } => Some(symbol.clone()),
+        SymbolRef::Alias { id } => Some(SymbolRef::Direct {
+            selector: definitions.alias(id)?.selector.clone(),
+        }),
+    }
+}
+
 fn validate(
     definitions: &Definitions,
     element: &SymbolRef,
@@ -334,7 +419,7 @@ mod tests {
     use crate::xcp::{
         calibration::Observation,
         identity::Compatibility,
-        metadata::{Limits, SymbolKey},
+        metadata::{FileKind, Input, Limits, SymbolKey},
         scalar::RawValue,
     };
 
@@ -461,5 +546,111 @@ mod tests {
                 Outcome::NotAttempted
             ]
         );
+    }
+
+    fn direct(root: &str) -> SymbolRef {
+        SymbolRef::Direct {
+            selector: SymbolKey {
+                root: root.into(),
+                unit: None,
+                scope: None,
+                steps: vec![],
+            },
+        }
+    }
+
+    fn scalar_definitions() -> Definitions {
+        let aliases = br#"{"schema_version":1,"namespace":"engine","symbols":[{"id":"idle","selector":{"root":"idle_speed"}}]}"#;
+        let metadata = br#"{"schema_version":1,"symbols":[{"symbol":{"kind":"alias","id":"engine.idle"},"metadata":{"unit":"rpm","min":500,"max":1200}}]}"#;
+        Definitions::load(
+            &[
+                Input {
+                    source: "aliases.json",
+                    kind: FileKind::Aliases,
+                    bytes: aliases,
+                },
+                Input {
+                    source: "metadata.json",
+                    kind: FileKind::Metadata,
+                    bytes: metadata,
+                },
+            ],
+            Limits::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn scalar_sets_keep_order_and_the_callers_reference() {
+        let definitions = scalar_definitions();
+        let idle = SymbolRef::Alias {
+            id: "engine.idle".into(),
+        };
+        let apply = Apply::scalars(
+            &definitions,
+            &[(direct("gain"), 2.5), (idle.clone(), 800.0)],
+        )
+        .unwrap();
+        assert!(apply.all_valid());
+        assert_eq!(apply.entries()[1].x, 1);
+        assert_eq!(apply.entries()[1].symbol, idle);
+        assert!(matches!(
+            apply.next(),
+            Some(Request::Prepare { physical, .. }) if physical == 2.5
+        ));
+
+        // The alias's limits apply, and one invalid value withholds the set.
+        let apply = Apply::scalars(&definitions, &[(direct("gain"), 2.5), (idle, 1500.0)]).unwrap();
+        assert_eq!(
+            apply.outcomes(),
+            &[
+                Outcome::NotAttempted,
+                Outcome::Rejected(Rejection::Conversion(
+                    ConversionError::OutsidePhysicalLimits
+                )),
+            ]
+        );
+        assert_eq!(apply.next(), None);
+    }
+
+    #[test]
+    fn scalar_sets_refuse_duplicates_unknown_aliases_and_oversize() {
+        let definitions = scalar_definitions();
+        let idle = SymbolRef::Alias {
+            id: "engine.idle".into(),
+        };
+        // The same object named by alias and by path is one duplicate.
+        assert_eq!(
+            Apply::scalars(
+                &definitions,
+                &[(idle, 800.0), (direct("idle_speed"), 900.0)]
+            )
+            .unwrap_err(),
+            PlanError::Duplicate { index: 1 }
+        );
+        assert_eq!(
+            Apply::scalars(
+                &definitions,
+                &[(
+                    SymbolRef::Alias {
+                        id: "engine.missing".into()
+                    },
+                    1.0
+                )]
+            )
+            .unwrap_err(),
+            PlanError::InvalidSymbol
+        );
+        let many = vec![(direct("gain"), 1.0); MAX_SCALAR_VALUES + 1];
+        assert_eq!(
+            Apply::scalars(&definitions, &many).unwrap_err(),
+            PlanError::TooMany {
+                limit: MAX_SCALAR_VALUES,
+                actual: MAX_SCALAR_VALUES + 1
+            }
+        );
+        let empty = Apply::scalars(&definitions, &[]).unwrap();
+        assert!(empty.is_finished());
+        assert_eq!(empty.next(), None);
     }
 }

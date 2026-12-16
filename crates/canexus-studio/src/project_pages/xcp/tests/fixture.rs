@@ -132,3 +132,46 @@ pub(crate) fn identified_fixture(address: u32) -> Vec<u8> {
     elf.extend_from_slice(b"GNU\0\xab\xcd\0\0");
     elf
 }
+
+/// ELF32/DWARF2 with a vendor textual SHT_NOTE, not a GNU build-ID note.
+/// The synthetic payload contains no production firmware or compiler metadata.
+pub(crate) fn vendor_note_fixture(address: u32) -> Vec<u8> {
+    let abbreviations = [
+        1, 0x11, 1, 3, 8, 0x13, 5, 0, 0, // compilation unit
+        2, 0x24, 0, 3, 8, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // base type
+        3, 0x34, 0, 3, 8, 0x49, 0x13, 2, 0x0a, 0, 0, // variable, DW_FORM_block1
+        0,
+    ];
+    let mut info = vec![0; 11];
+    put(&mut info, 4, 2, 2);
+    info[10] = 4;
+    info.push(1);
+    string(&mut info, b"motor.c");
+    info.extend_from_slice(&[2, 0]);
+    let base = info.len() as u32;
+    info.push(2);
+    string(&mut info, b"uint32_t");
+    info.extend_from_slice(&[4, 7]);
+    info.push(3);
+    string(&mut info, b"speed");
+    info.extend_from_slice(&base.to_le_bytes());
+    info.extend_from_slice(&[5, 3]); // expression length and DW_OP_addr
+    info.extend_from_slice(&address.to_le_bytes());
+    info.push(0);
+    let length = info.len() as u64 - 4;
+    put(&mut info, 0, length, 4);
+
+    let names = b"\0.shstrtab\0.debug_info\0.debug_abbrev\0.version_info\0";
+    let mut bytes = elf_header(5, 1);
+    put(&mut bytes, 18, 44, 2); // EM_TRICORE
+    for (index, name, kind, section) in [
+        (1, 1, 3, &names[..]),
+        (2, 11, 1, &info[..]),
+        (3, 23, 1, &abbreviations[..]),
+        (4, 37, 7, &b"Synthetic vendor version text"[..]),
+    ] {
+        append_section(&mut bytes, index, name, kind, section);
+    }
+    put(&mut bytes, 52 + 4 * 40 + 32, 1, 4);
+    bytes
+}

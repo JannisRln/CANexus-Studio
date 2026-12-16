@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-029 / DEV-025 — Offline ELF inspection with unavailable build identity (2026-12-16)
+
+- In Progress; owner/session: ChatGPT owner-reported ELF regression; branch `fix/DEV-029-elf-note-offline-inspection`; base `54f2235d816d48d5db3e40440123ea2e6ef570c6`. Owned scope: `project_pages/xcp/symbol_index.rs`, `explorer.rs`, XCP offline tests and synthetic fixture, this status entry and existing Symbol Explorer register. No runtime authorization or identity-parser changes. #488 concerns Trace only.
+- REQ-XCP-UX-004/005/014/017/019: owner-tested main-ci 0.1.0.1572 (`92ff3a41`) rejects offline indexing before DWARF preparation when GNU build-ID extraction returns InvalidNote. Local read-only inspection of the supplied ELF32 TriCore artifact confirms a textual vendor section typed SHT_NOTE, alignment 1, which readelf also rejects as a standard note. Keep the original artifact private; synthesize a small fixture.
+- Implemented: retain a typed identity error separately from offline DWARF readiness; render it through the existing warning component and supply no build ID to the unchanged verified-operation gates. Synthetic ELF32 TriCore/DWARF2 vendor-note test covers symbol search, typed resolution, cached error retention and clearing on a valid replacement; existing missing-ID dynamic-operation refusal remains intact. Git checkout DNS fails and Cargo/Rustfmt are unavailable locally. Tests and exact-revision CI not yet verified; owner Windows/firmware acceptance remains mandatory. No task or requirement status promotion.
+
 ## DEV-017 / DEV-012 / DEV-025 — XCP runtime sessions, ECU objects and widget ECU context (2026-12-15/16)
 
 - In Progress; owner/session: XCP requirements/design follow-up session; branch `claude/kind-wozniak-m76y2d`.
@@ -16,10 +22,11 @@
 - #482 merged as `2617287` from exact head `13253c7`: widget-local Symbol Explorer rail (REQ-XCP-UX-003, partial). All six checks passed, including the native desktop workflow on Linux and Windows.
 - #484 merged as `7358808` from exact head `374a3b8`: explicit curve and map declarations (`canexus_core::xcp::characteristic`, REQ-XCP-UX-009, partial). All eight checks passed.
 - #485 merged as `d244a4d` from exact head `fa04070`: elements of declared curves and maps inherit the characteristic's conversion and limits; conflicting declarations are refused; `Definitions::element`.
-- Current increment on base `d244a4d`: explicit, verified apply of a complete curve or map value set (`characteristic::apply::Apply`, REQ-XCP-UX-009, partial). See [note](xcp-symbol-metadata.md).
-  - Owned files: `crates/canexus-core/src/xcp/characteristic{.rs,/apply.rs}`, `crates/canexus-core/tests/xcp_dwarf.rs` (apply test).
-  - Local Linux: workspace tests 2636 passed, 0 failed, 57 ignored.
-  - Integrated after PR #486 (including #481 and #483) and #477 per owner order; merged base `aba6739`. Local Linux on the merged tree: 2644 passed, 0 failed, 57 ignored.
+- #487 merged as `3fb6fa4` from exact head `621e4ba`: explicit, verified apply of a complete curve or map value set (`characteristic::apply::Apply`). All eight checks passed. It was integrated after #486 and #477 per owner order.
+- #489 merged as `171a320` from exact head `4667d1d`. It added `Apply::scalars` for verified scalar value sets. By owner request it also included a test-only fence on executed/confirmed counts for four TX stop/disarm tests in `capture.rs`, replacing fixed settle times that raced Trace publication on Windows. All ten checks passed, including the desktop checks.
+- Current increment on base `171a320`: read-only `characteristic::compare::Compare` of a stored curve, map or scalar set with the ECU. It compares physical values exactly, a rejected read continues, and a refusal or interruption stops. See [note](xcp-symbol-metadata.md).
+  - Owned files: `crates/canexus-core/src/xcp/characteristic/{apply,compare}.rs`, `crates/canexus-core/tests/xcp_dwarf.rs` (apply test).
+  - Local Linux: workspace tests 2648 passed, 0 failed, 57 ignored.
   - No requirement or task status promoted.
 - Owner decision needed for the page icon bar for collapsed widgets: Craft collapses to icons only `Node::Dock` edge columns, while pages store only split and tab trees (ADR-014). Edge docks in the page model are an architecture change.
 - Open:
@@ -53,6 +60,7 @@
 
 - Implemented across query scan, result, page stats, append and desktop projection; fixtures for filtered/sorted page evidence, spill-gap rejection, append/full scan parity and desktop propagation. [Register](DEV-025-semantic-trace.md#fixed-whole-history-predecessor-evidence-2026-12-16). Static review only; local Rust checkout/toolchain unavailable. Exact-head workspace/native/layout CI pending. No new task/requirement status. Prior #477/#481/#483 and #486 merged as `d5a3f596` and `92ff3a41` respectively. Integrate once the current candidate meets all gates; pending main CI alone is not a hold (DEV-DEC-039).
 - Exact head `02a78b6c`: [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49780356045) failed only the observed formatting step on both platforms; project state passed. [Native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49780356109) and [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49780355917) passed. Applied both exact rustfmt hunks in trace_query/tests.rs; refreshed onto main `3fb6fa414c3b879a4bc234faaa859cece5c3cc74` after #487, preserving all non-formatting source blobs and concurrent STATUS evidence. Fresh exact-candidate checks required.
+- Corrected exact head `26c526a7` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49788526296), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49788526305) and [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49788526424). Refresh against main `09789a231c11b2c0fc1a399890c7ecfff5337786` because intervening capture and XCP changes require current-candidate qualification. All tested Trace source blobs and concurrent main changes retained. No separate wait for post-merge main CI under DEV-DEC-039.
 
 ## DEV-025 — Expanded signal comparison columns (2026-12-16)
 

@@ -4,6 +4,8 @@ Use **Widgets → Symbol Explorer**, **Symbol Resolution Manager** or the corres
 
 ## Search and identity
 
+A GNU build-ID extraction error is independent of offline DWARF readiness. The Symbol Explorer keeps the typed diagnostic with its immutable artifact index, displays a warning, and supplies no build ID to operations requiring verified identity. The strict live identity checks are unchanged. A missing build ID is distinct from a malformed note. A replaced artifact is inspected under its new revision. Actual owner firmware and native Windows acceptance remain open until verified.
+
 The interaction follows [search, collapse and resolution screens 03, 04 and 15](../design/xcp-screens/README.md) and [A04 and A16](../requirements/xcp-acceptance.md).
 
 On wide surfaces, the ranked results, virtualized filtered tree and actions with selection details share a single query and selection. The tree includes the current hit page and its ancestor chains. Ranking covers the full hierarchy before paging. On smaller surfaces, switch between List and Tree. Below 620 points the inspector stacks beneath the results. Dedicated widgets inspect an explicitly configured ELF on open. The embedded setup uses manual inspection.
