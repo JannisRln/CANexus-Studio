@@ -1353,7 +1353,16 @@ mod tests {
                 query
                     .stats
                     .iter()
-                    .map(|s| (s.first_sequence, s.count, s.cycle_ticks, s.delta_ns))
+                    .map(|s| {
+                        (
+                            s.first_sequence,
+                            s.count,
+                            s.cycle_ticks,
+                            s.delta_ns,
+                            s.previous,
+                            s.gap_since_previous,
+                        )
+                    })
                     .collect::<Vec<_>>()
             };
             assert_eq!(stats(query), stats(expected_query));
