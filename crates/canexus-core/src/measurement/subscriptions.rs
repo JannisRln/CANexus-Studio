@@ -306,9 +306,9 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         }
         let same_configuration = active.len() == self.active.len()
             && active.iter().all(|candidate| {
-                self.active.iter().any(|old| {
-                    old.key == candidate.key && old.acquisition == candidate.acquisition
-                })
+                self.active
+                    .iter()
+                    .any(|old| old.key == candidate.key && old.acquisition == candidate.acquisition)
             });
         if !same_configuration && !apply(&active) {
             return Err(PlanError::ApplyFailed);
@@ -353,7 +353,11 @@ mod tests {
         let plot = request(1, RequestedRate::AtLeast(hz(1000)), DeliveryMode::History);
         let mut numeric = request(2, RequestedRate::AtLeast(hz(20)), DeliveryMode::Latest);
         numeric.delivery_hz = Some(hz(20));
-        let recorder = request(3, RequestedRate::AtLeast(hz(100)), DeliveryMode::EverySample);
+        let recorder = request(
+            3,
+            RequestedRate::AtLeast(hz(100)),
+            DeliveryMode::EverySample,
+        );
         registry
             .replace(
                 vec![plot.clone(), numeric.clone(), recorder.clone()],
@@ -374,7 +378,9 @@ mod tests {
         assert_eq!(registry.active()[0].acquisition, Acquisition::Daq(hz(1000)));
         assert_eq!(registry.active()[0].subscriptions.len(), 2);
         assert_eq!(registry.subscriptions()[1].id, recorder_id);
-        registry.replace(Vec::new(), capabilities, |_| true).unwrap();
+        registry
+            .replace(Vec::new(), capabilities, |_| true)
+            .unwrap();
         assert!(registry.active().is_empty());
     }
 
@@ -396,7 +402,10 @@ mod tests {
             .replace(vec![first, second], capabilities, |_| true)
             .unwrap();
         assert_eq!(registry.active().len(), 2);
-        assert_eq!(registry.active()[1].acquisition, Acquisition::Polling(hz(10)));
+        assert_eq!(
+            registry.active()[1].acquisition,
+            Acquisition::Polling(hz(10))
+        );
         let impossible = request(3, RequestedRate::Exact(hz(999)), DeliveryMode::History);
         assert_eq!(
             registry.replace(vec![impossible], capabilities, |_| true),
