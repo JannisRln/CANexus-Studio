@@ -639,6 +639,7 @@ pub(crate) fn build_layout(
     rows: &[TraceRow<'_>],
     merged: &Merged<'_, '_>,
     slots: &[DbcSlot],
+    comparison_columns: bool,
 ) -> LineLayout {
     if !expansion.active() {
         return LineLayout::default();
@@ -652,7 +653,7 @@ pub(crate) fn build_layout(
         let estimate = estimated_child_lines(slots, row.event.channel, row.event.value.id());
         blocks.push(Block {
             merged_index: merged.position_of_frame(index),
-            children: expansion.child_count(&key, estimate),
+            children: expansion.child_count(&key, estimate) + usize::from(comparison_columns),
         });
     }
     LineLayout::new(blocks)
@@ -693,16 +694,128 @@ pub(crate) struct ChildResponse {
     pub(crate) signal_selected: bool,
 }
 
+/// Physical value with its unit, or symbolic value-table text with the
+/// physical value retained. Invalid current values stay explicit.
+fn comparison_value(entry: &SignalEntry, unrounded: bool) -> String {
+    match &entry.outcome {
+        Ok(value) => {
+            let number = if unrounded {
+                value.numeric.to_string()
+            } else {
+                value.physical.clone()
+            };
+            let unit = if entry.unit.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", entry.unit)
+            };
+            match &value.label {
+                Some(label) => format!("{number}{unit} ({label})"),
+                None => format!("{number}{unit}"),
+            }
+        }
+        Err(reason) => format!("Unavailable: {reason}"),
+    }
+}
+
+/// Separate cells for an active current signal and its compatible predecessor.
+/// The previous decode is shared by all visible children of this frame.
+fn comparison_cells(current: &SignalEntry, previous: Result<&[SignalEntry], &str>) -> [String; 3] {
+    use crate::trace_change::{compare_signal_entries, SignalDelta};
+
+    let old = match previous {
+        Ok(entries) => entries
+            .iter()
+            .find(|entry| entry.name == current.name)
+            .ok_or("signal inactive or missing"),
+        Err(reason) => Err(reason),
+    };
+    let old = match old {
+        Ok(old) => old,
+        Err(reason) => {
+            return [
+                format!("Unavailable: {reason}"),
+                comparison_value(current, false),
+                "Unknown".to_owned(),
+            ];
+        }
+    };
+    let comparison = match compare_signal_entries(old, current) {
+        Ok(comparison) => comparison,
+        Err(reason) => {
+            return [
+                comparison_value(old, false),
+                comparison_value(current, false),
+                format!("Unknown: {reason}"),
+            ];
+        }
+    };
+    let unrounded = matches!(comparison.delta, SignalDelta::Numeric(delta) if delta != 0.0)
+        && comparison.previous.physical == comparison.current.physical;
+    let delta = match comparison.delta {
+        SignalDelta::Symbolic if !comparison.changed => "Unchanged".to_owned(),
+        SignalDelta::Symbolic => {
+            let previous = comparison
+                .previous
+                .label
+                .as_deref()
+                .unwrap_or(&comparison.previous.physical);
+            let current = comparison
+                .current
+                .label
+                .as_deref()
+                .unwrap_or(&comparison.current.physical);
+            format!("{previous} → {current}")
+        }
+        SignalDelta::Numeric(delta) => {
+            let sign = if delta > 0.0 { "+" } else { "" };
+            let unit = if comparison.unit.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", comparison.unit)
+            };
+            let raw = if delta == 0.0 && comparison.changed {
+                " (raw changed)"
+            } else {
+                ""
+            };
+            format!("{sign}{}{unit}{raw}", crate::plot::format_value(delta))
+        }
+    };
+    [
+        comparison_value(old, unrounded),
+        comparison_value(current, unrounded),
+        delta,
+    ]
+}
+
+fn comparison_widths(width: f32) -> [f32; 4] {
+    let width = (width - DISCLOSURE_WIDTH * 2.0).max(480.0);
+    [width * 0.3, width * 0.225, width * 0.225, width * 0.25]
+}
+
+fn comparison_cell(ui: &mut egui::Ui, width: f32, height: f32, text: &str, header: bool) {
+    let text_style = if header {
+        egui::RichText::new(text).strong()
+    } else {
+        egui::RichText::new(text).monospace()
+    };
+    ui.add_sized([width, height], egui::Label::new(text_style).truncate())
+        .on_hover_text(text);
+}
+
 /// Draws the visible child lines belonging to one merged item. The frame
 /// is decoded only when at least one of its child lines is visible.
 pub(crate) fn draw_children(
     ui: &mut egui::Ui,
     lines: &[Line],
-    event: &Observed<CanFrame>,
-    key: FrameKey,
+    row: &TraceRow<'_>,
     slots: &[DbcSlot],
     expansion: &mut Expansion,
+    comparison_width: Option<f32>,
 ) -> ChildResponse {
+    let event = row.event;
+    let key = (event.id.source, row.first_sequence);
     let mut result = ChildResponse::default();
     let mut visible = lines
         .iter()
@@ -715,6 +828,25 @@ pub(crate) fn draw_children(
         return result;
     }
     let decoded = decode_frame(slots, event, MAX_CHILD_LINES + 1);
+    let widths = comparison_width.map(comparison_widths);
+    let previous = widths.map(|_| {
+        crate::trace_change::comparable_previous(row)
+            .map(|event| decode_frame(slots, event, MAX_CHILD_LINES + 1))
+            .map_err(|change| change.text())
+    });
+    let previous_entries = match &previous {
+        Some(Ok(FrameSignals::Matched {
+            entries,
+            frame_error: None,
+            ..
+        })) => Ok(entries.as_slice()),
+        Some(Ok(FrameSignals::Matched {
+            frame_error: Some(reason),
+            ..
+        })) => Err(reason.as_str()),
+        Some(Err(reason)) => Err(reason.as_str()),
+        _ => Err("no compatible previous interpretation"),
+    };
     let text = child_lines(&decoded);
     let entries = match &decoded {
         FrameSignals::Matched {
@@ -733,7 +865,26 @@ pub(crate) fn draw_children(
     let target = |index: usize| signal_target(event, slots, entries.get(index)?.name.as_str());
     result.layout_changed = expansion.record_count(&key, text.len());
     let height = line_height(ui);
-    for index in visible {
+    for display_index in visible {
+        let index = if let Some(widths) = widths {
+            let Some(index) = display_index.checked_sub(1) else {
+                let id = ui.make_persistent_id(("signal-comparison-header", key));
+                let builder = row_builder(ui, id);
+                ui.scope_builder(builder, |ui| {
+                    ui.add_space(DISCLOSURE_WIDTH * 2.0);
+                    for (width, label) in widths
+                        .into_iter()
+                        .zip(["Signal", "Previous", "Current", "Delta"])
+                    {
+                        comparison_cell(ui, width, height, label, true);
+                    }
+                });
+                continue;
+            };
+            index
+        } else {
+            display_index
+        };
         let id = ui.make_persistent_id(("signal-child", key, index));
         let builder = row_builder(ui, id);
         ui.scope_builder(builder, |ui| {
@@ -741,12 +892,15 @@ pub(crate) fn draw_children(
             let line = text.get(index).map_or("", String::as_str);
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
+                let entry = &entries[index];
+                let (name, name_width) =
+                    widths.map_or((line, width), |widths| (entry.name.as_str(), widths[0]));
                 let response = ui
                     .add_sized(
-                        [width, height],
+                        [name_width, height],
                         egui::Button::selectable(
                             selection.revision == revision && selection.contains(index),
-                            egui::RichText::new(line).monospace(),
+                            egui::RichText::new(name).monospace(),
                         )
                         .truncate()
                         .frame_when_inactive(false)
@@ -763,6 +917,12 @@ pub(crate) fn draw_children(
                     if let Some(focus) = SignalFocus::new(event, slots, &entries[index].name) {
                         expansion.focused_signal = Some(focus);
                         result.signal_selected = true;
+                    }
+                }
+                if let Some(widths) = widths {
+                    let cells = comparison_cells(entry, previous_entries);
+                    for (width, text) in widths[1..].iter().copied().zip(&cells) {
+                        comparison_cell(ui, width, height, text, false);
                     }
                 }
             } else {

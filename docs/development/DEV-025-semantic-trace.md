@@ -238,3 +238,13 @@ Verification: static review only; local cargo/rustfmt unavailable and clone DNS 
 ## Combined integration checkpoint (2026-12-16)
 
 The three source heads passed their individual applicable CI checks (see STATUS.md). Candidate #477 combines all three histories against current main `73588082b197873e22641a7c3ef10cb8759d8bb5`; combined CI still required. Separate expanded-row columns and whole-history comparison remain open.
+
+## Expanded signal comparison columns (2026-12-16)
+
+Stacked on combined #477 `660ad5db`, branch `codex/dev-025-trace-expanded-comparison-columns`. REQ-TRACE-069 partial.
+
+- When the built-in profile displays Change, expanded decoded signal rows show a child table with a fixed-height Signal/Previous/Current/Delta header and separate cells. Hiding Change restores the original compact signal lines and skips previous-frame decoding. No new persisted layout field. The minimum child-table width is 480 logical points plus the existing indentation; narrow views use horizontal scrolling.
+- Previous means the compatible previous occurrence on the loaded page, not the pinned reference. Reuses the shared clock, identity and known spill-gap fences. Missing/inactive/invalid values and incompatible units remain explicit; symbolic transitions have no numeric delta. Numeric differences use the shared unrounded comparison model. A zero physical delta with different raw value is labelled raw changed.
+- The current and predecessor are decoded once per visible expanded block, subject to the existing child-line bounds. Cached data-line counts exclude the optional header; layout reserves exactly one extra virtual line. Existing selection and typed drag/drop remain on the signal-name cell. No acquisition, recording, query or public SDK changes.
+
+Regression fixtures: `trace_signals::tests::separate_comparison_cells_show_numeric_symbolic_and_unknown_values`, `trace_signals::tests::comparison_header_counts_as_one_virtual_line_without_changing_cached_count`. Static source review only; compile, formatting, Clippy, tests, native desktop and layout gates pending. No requirement or task promotion. Cross-page/whole-history comparison, individually configurable comparison columns, reference-based child cells, positional upstream-loss and decoder-revision fencing remain open.

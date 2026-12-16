@@ -160,6 +160,64 @@ fn child_lines_are_capped_and_bounded() {
 }
 
 #[test]
+fn separate_comparison_cells_show_numeric_symbolic_and_unknown_values() {
+    let dbc = slots(ChannelScope::All, true);
+    let (_, _, old) = entries(decode_frame(&dbc, &event(256, 0, &[0; 8]), 64));
+    let (_, _, new) = entries(decode_frame(
+        &dbc,
+        &event(256, 0, &[2, 0, 1, 0, 0, 0, 0, 0]),
+        64,
+    ));
+    assert_eq!(
+        comparison_cells(&new[0], Ok(&old)),
+        ["-10 degC", "-9 degC", "+1 degC"]
+    );
+    assert_eq!(
+        comparison_cells(&new[1], Ok(&old)),
+        ["0 (Off)", "1 (On)", "Off → On"]
+    );
+    assert_eq!(
+        comparison_cells(&new[0], Err("history gap")),
+        ["Unavailable: history gap", "-9 degC", "Unknown"]
+    );
+    let (_, _, old_mux) = entries(decode_frame(&dbc, &event(512, 0, &[0, 7, 0, 0]), 64));
+    let (_, _, new_mux) = entries(decode_frame(&dbc, &event(512, 0, &[1, 7, 0, 0]), 64));
+    assert_eq!(
+        comparison_cells(&new_mux[1], Ok(&old_mux)),
+        [
+            "Unavailable: signal inactive or missing",
+            "14 B_u",
+            "Unknown"
+        ]
+    );
+}
+
+#[test]
+fn comparison_header_counts_as_one_virtual_line_without_changing_cached_count() {
+    let dbc = slots(ChannelScope::All, true);
+    let event = event(256, 0, &[0; 8]);
+    let rows = [TraceRow::new(&event)];
+    let merged = Merged::new(&rows, &[], false);
+    let key = (event.id.source, event.id.sequence);
+    let mut expansion = Expansion::default();
+    expansion.toggle(key);
+    expansion.record_count(&key, 3);
+
+    let plain = build_layout(&expansion, &rows, &merged, &dbc, false);
+    let compared = build_layout(&expansion, &rows, &merged, &dbc, true);
+    assert_eq!(plain.total(1), 4);
+    assert_eq!(compared.total(1), 5);
+    assert_eq!(
+        compared.visible_lines(1, 1..3),
+        [
+            Line::Child { item: 0, index: 0 },
+            Line::Child { item: 0, index: 1 },
+        ]
+    );
+    assert_eq!(expansion.child_count(&key, 1), 3);
+}
+
+#[test]
 fn expansion_is_bounded_and_cleared() {
     let mut state = Expansion::default();
     for sequence in 0..(MAX_EXPANDED as u64 + 10) {
