@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-044 — Runtime identity and typed observations (2026-12-16)
+
+- In Progress; owner/session: ChatGPT; branch `feat/DEV-044-measurement-sample-model`; base `00c27b5d0ebaca10b29581eaa74eb6294efa558d` (dependent on PR #499). Owned scope: Core measurement key/observation contract and tests, desktop DBC sample representation and its Graphics/Numeric projections. No capture service, offline player, authorization, project storage or XCP changes.
+- REQ-MEAS-002/003/020/021/023/024: reuse actual AppService session/project handles and original event timestamp/provenance; explicit provider artifact/data revisions; typed readings. Do not claim runtime lifecycle fencing until producers are bound to service-owned scopes. First increment CI failed formatting only; the precise `plot.rs` formatting corrections are in base, new CI pending.
+
 ## DEV-044 — Common measurement object identity (2026-12-16)
 
 - In Progress; owner/session: ChatGPT; branch `feat/DEV-044-measurement-object-key`; base `3081634b4c2eae14646d39f3338ba9c7c9fa0d88`. Owned scope: Core measurement identity, desktop signal store/Graphics/Numeric selection keys, tests and this status entry. ADR-008 / DEV-DEC-042; DEV-028 Done, DEV-011 remains In Progress. This independently executable increment preserves DBC decoding, UI and persisted bindings; no new protocol acquisition or authorization.
