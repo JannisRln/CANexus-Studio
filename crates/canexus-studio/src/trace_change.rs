@@ -150,7 +150,9 @@ fn continuity<'a>(
     if (previous.id.sequence < event.id.sequence && delta < 0)
         || (previous.id.sequence > event.id.sequence && delta > 0)
     {
-        return Err(Change::Unknown("timestamp contradicts capture order".to_owned()));
+        return Err(Change::Unknown(
+            "timestamp contradicts capture order".to_owned(),
+        ));
     }
     Ok(previous)
 }
