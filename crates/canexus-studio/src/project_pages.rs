@@ -1382,7 +1382,13 @@ pub(crate) fn show_widget_dialog(
                             widget: widget.clone(),
                         });
                     }
-                    close |= ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                    let cancel = ds::button(ui, ButtonKind::Secondary, "Cancel", true);
+                    // Keyboard focus starts on the safe choice. A focused widget also
+                    // keeps Escape in egui's input, so Escape cancels like the button.
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    close |= cancel.clicked();
                 });
             }
         }
@@ -4926,5 +4932,49 @@ mod tests {
         assert!(taken.is_some(), "an unanswered dialog stays open");
         pages.return_dialog(taken);
         assert!(pages.take_dialog().is_some());
+    }
+
+    #[test]
+    fn escape_cancels_widget_dialogs_without_a_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let (pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let model = pages.model().clone();
+        let widget = model.pages()[0].widgets[0].id.clone();
+        for dialog in [
+            WidgetDialog::Delete {
+                widget: widget.clone(),
+            },
+            WidgetDialog::Rename {
+                widget: widget.clone(),
+                draft: "Renamed".into(),
+            },
+        ] {
+            let mut pending = Some(dialog);
+            let context = egui::Context::default();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                assert!(show_widget_dialog(&mut pending, &model, ui.ctx()).is_none());
+            });
+            output.textures_delta.clear();
+            assert!(pending.is_some());
+            let escape = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut output = context.run_ui(escape, |ui| {
+                assert!(show_widget_dialog(&mut pending, &model, ui.ctx()).is_none());
+            });
+            output.textures_delta.clear();
+            assert!(pending.is_none(), "Escape closes the dialog");
+        }
     }
 }
