@@ -717,13 +717,20 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         } else {
             format!(" [{}]", series.meta.unit)
         };
-        let bus = format!(" @{} · {}", series.bus.label(), series.meta.key.source_label());
+        let bus = format!(
+            " @{} · {}",
+            series.bus.label(),
+            series.meta.key.source_label()
+        );
         legend.push(LegendEntry {
             key: series.meta.key.clone(),
             color: series.meta.color,
             title: format!(
                 "{}.{}{}{}",
-                series.meta.message_name, series.meta.key.name(), unit, bus
+                series.meta.message_name,
+                series.meta.key.name(),
+                unit,
+                bus
             ),
             unit: series.meta.unit.clone(),
             readout: readout(series, shown),
