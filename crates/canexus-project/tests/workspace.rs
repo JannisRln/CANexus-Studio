@@ -65,6 +65,7 @@ fn page() -> WorkspacePage {
             height: 600,
         }],
         minimized: Vec::new(),
+        anchors: Vec::new(),
     }
 }
 
@@ -82,6 +83,7 @@ fn calibration() -> WorkspacePage {
         }],
         floating_groups: Vec::new(),
         minimized: Vec::new(),
+        anchors: Vec::new(),
     }
 }
 
@@ -450,18 +452,18 @@ fn minimized_widgets_keep_identity_and_settings_until_explicit_removal() {
             widget: "monitor".into(),
         })
         .unwrap();
+    assert_eq!(workspace.pages()[0].anchors.len(), 1);
     workspace
         .apply(Command::RestoreWidget {
             widget: "monitor".into(),
-            tabs: "left".into(),
-            split: None,
         })
         .unwrap();
     let page = &workspace.pages()[0];
     assert!(page.minimized.is_empty());
+    assert!(page.anchors.is_empty());
     assert_eq!(page.widgets[2].id, "monitor");
     assert!(page.nodes.iter().any(|node| matches!(node,
-        DockNode::Tabs { id, widgets, .. } if id == "left" && widgets.contains(&"monitor".to_string()))));
+        DockNode::Tabs { widgets, .. } if widgets == &["monitor".to_string()])));
 
     // A minimized widget can be removed explicitly.
     workspace
@@ -519,28 +521,75 @@ fn minimized_widgets_persist_and_invalid_placement_is_rejected() {
 }
 
 #[test]
-fn restore_can_split_beside_an_existing_group() {
-    use canexus_project::{DockSplit, WorkspaceCommand as Command};
+fn restore_anchors_return_widgets_to_their_former_place_and_persist() {
+    use canexus_project::{DockSplit, RestoreAnchor, WorkspaceCommand as Command};
 
-    let mut workspace = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
-    workspace
-        .apply(Command::MinimizeWidget {
-            widget: "monitor".into(),
-        })
-        .unwrap();
-    // "right" was pruned; split "monitor" back to the right of "left".
-    workspace
-        .apply(Command::RestoreWidget {
-            widget: "monitor".into(),
-            tabs: "left".into(),
-            split: Some(DockSplit {
-                axis: DockAxis::Horizontal,
-                ratio_per_mille: 600,
-                first: false,
-            }),
-        })
-        .unwrap();
+    let mut workspace =
+        WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
+    // "monitor" is alone right of "left"; "trace-b" shares "left" with "trace-a".
+    for widget in ["monitor", "trace-b"] {
+        workspace
+            .apply(Command::MinimizeWidget {
+                widget: widget.into(),
+            })
+            .unwrap();
+    }
     let page = &workspace.pages()[0];
+    assert_eq!(
+        page.anchors,
+        [
+            RestoreAnchor {
+                widget: "monitor".into(),
+                peer: "trace-a".into(),
+                split: Some(DockSplit {
+                    axis: DockAxis::Horizontal,
+                    ratio_per_mille: 600,
+                    first: false,
+                }),
+            },
+            RestoreAnchor {
+                widget: "trace-b".into(),
+                peer: "trace-a".into(),
+                split: None,
+            },
+        ]
+    );
+
+    // The anchors survive save and reload.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("canexus.toml");
+    std::fs::write(&path, PROJECT).unwrap();
+    canexus_project::WorkspaceEdit::open(&path)
+        .unwrap()
+        .save(Some(&workspace))
+        .unwrap();
+    let mut workspace = canexus_project::load(&path)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
+    assert_eq!(workspace.pages()[0].anchors.len(), 2);
+
+    for widget in ["monitor", "trace-b"] {
+        workspace
+            .apply(Command::RestoreWidget {
+                widget: widget.into(),
+            })
+            .unwrap();
+    }
+    let page = &workspace.pages()[0];
+    let tabs = |widget: &str| {
+        page.nodes
+            .iter()
+            .find_map(|node| match node {
+                DockNode::Tabs { id, widgets, .. } if widgets.iter().any(|w| w == widget) => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(tabs("trace-b"), tabs("trace-a"));
     let root = page.root.as_deref().unwrap();
     let Some(DockNode::Split {
         axis,
@@ -553,26 +602,53 @@ fn restore_can_split_beside_an_existing_group() {
         panic!("root must be the restored split");
     };
     assert_eq!((*axis, *ratio_per_mille), (DockAxis::Horizontal, 600));
-    assert_eq!(first, "left");
-    assert!(
-        page.nodes.iter().any(|node| matches!(node,
-        DockNode::Tabs { id, widgets, .. } if id == second && widgets == &["monitor".to_string()]))
-    );
-    // A split target must be a tabs node.
+    assert_eq!(first, &tabs("trace-a"));
+    assert_eq!(second, &tabs("monitor"));
+    assert!(page.anchors.is_empty());
+}
+
+#[test]
+fn stale_or_invalid_anchors_fall_back_or_are_rejected() {
+    use canexus_project::{RestoreAnchor, WorkspaceCommand as Command};
+
+    let mut workspace = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
     workspace
         .apply(Command::MinimizeWidget {
-            widget: "monitor".into(),
+            widget: "trace-b".into(),
         })
         .unwrap();
-    assert!(workspace
-        .apply(Command::RestoreWidget {
-            widget: "monitor".into(),
-            tabs: "missing".into(),
-            split: Some(DockSplit {
-                axis: DockAxis::Vertical,
-                ratio_per_mille: 500,
-                first: true,
-            }),
+    // Deleting the peer drops the anchor; restore falls back to the first group.
+    workspace
+        .apply(Command::RemoveWidget {
+            widget: "trace-a".into(),
         })
-        .is_err());
+        .unwrap();
+    assert!(workspace.pages()[0].anchors.is_empty());
+    workspace
+        .apply(Command::RestoreWidget {
+            widget: "trace-b".into(),
+        })
+        .unwrap();
+    assert!(workspace.pages()[0].minimized.is_empty());
+
+    // An anchor must belong to a minimized widget and name another widget.
+    let mut docked = page();
+    docked.anchors = vec![RestoreAnchor {
+        widget: "monitor".into(),
+        peer: "trace-a".into(),
+        split: None,
+    }];
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![docked]).is_err());
+    let mut unknown = page();
+    unknown.minimized = vec!["monitor".into()];
+    unknown
+        .nodes
+        .retain(|node| node.id() != "right" && node.id() != "split");
+    unknown.root = Some("left".into());
+    unknown.anchors = vec![RestoreAnchor {
+        widget: "monitor".into(),
+        peer: "missing".into(),
+        split: None,
+    }];
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![unknown]).is_err());
 }

@@ -2102,6 +2102,7 @@ mod tests {
                 }],
                 floating_groups: Vec::new(),
                 minimized: Vec::new(),
+                anchors: Vec::new(),
             }],
         )
         .unwrap();
