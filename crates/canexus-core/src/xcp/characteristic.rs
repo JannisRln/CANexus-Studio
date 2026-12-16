@@ -8,6 +8,9 @@
 
 use serde::Deserialize;
 
+/// Explicit, verified application of a complete value set.
+pub mod apply;
+
 use super::{
     dwarf::Catalog,
     metadata::{Definitions, ResolutionError, SymbolRef},

@@ -162,7 +162,7 @@ Open gaps:
 - A2L import of curves and maps (`AXIS_PTS`, `COM_AXIS`).
 - Curve and map editors and the Graphics integration.
 - Dataset payloads for arrays, curves and maps.
-- Batch write with readback through the calibration owner.
+- ~~Batch write with readback through the calibration owner.~~ See *Explicit apply of a value set* below.
 - The storage contract's typed dataset schema (DEV-029).
 
 ### Element writes of declared characteristics (2026-12-16)
@@ -183,3 +183,36 @@ Tests:
 - `xcp_characteristic::alias_declarations_are_inherited_and_conflicts_are_refused`
 
 Local Linux, Rust 1.100.0: fmt and Clippy (`-D warnings`) passed; workspace tests 2631 passed, 0 failed, 57 ignored.
+
+### Explicit apply of a value set (2026-12-16)
+
+`canexus_core::xcp::characteristic::apply::Apply` applies a complete curve or map value set explicitly (REQ-XCP-UX-009). It is a sans-I/O sequence: it emits `Request::{Prepare, Commit, Read}` and the caller maps each request to the calibration owner's ordinary single-value operations. TX authorization, identity gates, write maps, conversion and limits are therefore not duplicated or bypassed.
+
+- **Value order.** Values are passed with x varying fastest (`values[y * x_len + x]`). `Shape::ordinals` maps each breakpoint to the declared storage order, so a y-major map is never transposed.
+- **All or nothing before the first write.** Every value is checked (finite, effective metadata unambiguous, physical-to-raw conversion within limits). If any value fails, the plan is finished immediately: invalid values are `Rejected`, all others `NotAttempted`, and nothing is sent.
+- **Verified per value.** A value is `Verified` only after its readback equals the requested physical value exactly. Otherwise it is `Mismatch`.
+- **Stop at the first failure.** The following all end the sequence: a mismatch, an ECU negative response (`EcuRejected`), a local refusal by the owner (`Refused`), or a transport or session interruption (`Interrupted`). An explicit stop ends it too. Values not reached become `NotAttempted`. A value that was committed but not verified is never reported as not attempted.
+- **No automatic recovery.** There is no retry, no rollback and no re-apply after reconnect.
+
+Tests:
+
+- Four unit tests in `xcp::characteristic::apply`:
+  - Request order.
+  - Ignored foreign events.
+  - Mismatch stop.
+  - Refusal, interruption and stop after commit.
+  - ECU rejection.
+- `calibration_tests::characteristic_value_set_is_applied_and_verified_element_by_element` (virtual ECU, 2×3 y-major fixture map):
+  - All six values are verified, and element (x=2, y=1) holds raw 200.
+  - An invalid set (above the limit and NaN) is withheld completely.
+  - A wrong length is refused.
+  - An explicit stop after two values leaves the rest not attempted.
+  - An ECU without writable memory rejects the first download, and the sequence stops.
+
+Open gaps:
+
+- The dataset storage schema for arrays (DEV-029).
+- The desktop binding of the sequence and the editor UI.
+- A2L import.
+
+Local Linux, Rust 1.100.0: fmt and Clippy (`-D warnings`) passed; workspace tests 2636 passed, 0 failed, 57 ignored.
