@@ -27,6 +27,7 @@ use std::{
 };
 
 use canexus_core::{
+    app_service::SessionHandle,
     can::{CanFrame, CanId},
     dbc::{
         import::{DbcMessage, DbcSignal, DbcValueEntry},
@@ -36,8 +37,9 @@ use canexus_core::{
     event::{ChannelId, Observed, RawEventId},
     measurement::{
         history::{fair_capacity, HistorySample, LiveHistory, PushOutcome, DEFAULT_HISTORY_BYTES},
-        MeasurementObjectKey as SignalKey, MeasurementObservation, MeasurementReading,
-        MeasurementScalar,
+        MeasurementKey, MeasurementObjectKey as SignalKey, MeasurementObservation,
+        MeasurementReading, MeasurementSample, MeasurementScalar, MeasurementSessionId,
+        MeasurementSourceId, ReplaySessionId,
     },
     time::ClockDomainId,
     SourceId,
@@ -156,18 +158,26 @@ pub struct Series {
     pub meta: SeriesMeta,
     /// Source and channel the samples were observed on.
     pub bus: Bus,
+    key: Option<MeasurementKey>,
     history: LiveHistory<Sample>,
 }
 
 impl Series {
     /// Creates an empty ring of `capacity` samples (at least one).
     #[must_use]
-    pub fn new(meta: SeriesMeta, bus: Bus, capacity: usize) -> Self {
+    fn new(meta: SeriesMeta, bus: Bus, capacity: usize, key: Option<MeasurementKey>) -> Self {
         Self {
             meta,
             bus,
+            key,
             history: LiveHistory::new(capacity),
         }
+    }
+
+    /// The qualified identity assigned by the active acquisition owner.
+    #[must_use]
+    pub fn measurement_key(&self) -> Option<&MeasurementKey> {
+        self.key.as_ref()
     }
 
     /// Appends a sample, keeping the ring bounded and time-ordered.
@@ -252,6 +262,8 @@ pub fn classify(age_s: Option<f64>, stale_after_s: f64) -> Freshness {
 /// Loss and activity counters; all monotonic until the next reset.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counters {
+    /// Decoded observations rejected by the qualified source check.
+    pub foreign_samples: u64,
     /// Samples stored.
     pub decoded_samples: u64,
     /// Samples overwritten because a ring was full.
@@ -316,6 +328,8 @@ pub struct StoreState {
     last_frame: Option<Instant>,
     revision: u64,
     data_generation: u64,
+    artifact_revision: u64,
+    session: Option<MeasurementSessionId>,
     dbc: Arc<DbcSet>,
 }
 
@@ -334,6 +348,8 @@ impl StoreState {
             last_frame: None,
             revision: 0,
             data_generation: 0,
+            artifact_revision: 0,
+            session: None,
             dbc: Arc::new(Vec::new()),
         }
     }
@@ -462,6 +478,14 @@ impl StoreState {
 
     /// Replaces the DBC snapshot used for decoding.
     pub fn set_dbc(&mut self, dbc: Arc<DbcSet>) {
+        if Arc::ptr_eq(&self.dbc, &dbc) {
+            return;
+        }
+        // A catalog replacement changes the interpretation context. Do not
+        // blend observations decoded under different artifact revisions.
+        self.series.clear();
+        self.data_generation = self.data_generation.wrapping_add(1);
+        self.artifact_revision = self.artifact_revision.wrapping_add(1);
         self.dbc = dbc;
         self.revision += 1;
     }
@@ -476,6 +500,7 @@ impl StoreState {
     pub fn reset_data(&mut self) {
         self.data_generation = self.data_generation.wrapping_add(1);
         self.series.clear();
+        self.session = None;
         self.counters = Counters::default();
         self.origin = None;
         self.newest_t = None;
@@ -507,7 +532,18 @@ impl StoreState {
                 .find(|slot| self.series.iter().all(|series| series.meta.color != *slot))
                 .unwrap_or(0);
         }
-        self.series.push(Series::new(meta, bus, self.capacity));
+        let qualified = self.session.map(|session| MeasurementKey {
+            source: MeasurementSourceId {
+                session,
+                source: SourceId::new(bus.source),
+                channel: ChannelId::new(bus.channel),
+                artifact_revision: self.artifact_revision,
+                data_generation: self.data_generation,
+            },
+            object: key.clone(),
+        });
+        self.series
+            .push(Series::new(meta, bus, self.capacity, qualified));
         Some(self.series.len() - 1)
     }
 }
@@ -665,6 +701,14 @@ impl Decoder {
                             }
                         }
                     };
+                    // Production chunks are owner-qualified before decoding;
+                    // retain only observations matching that series' source.
+                    if series.measurement_key().is_some_and(|key| {
+                        MeasurementSample::bind(key, key, &sample.observation).is_none()
+                    }) {
+                        state.counters.foreign_samples += 1;
+                        continue;
+                    }
                     match series.push(sample) {
                         PushOutcome::Stored => state.counters.decoded_samples += 1,
                         PushOutcome::Evicted => {
@@ -683,8 +727,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[derive(Clone, Copy)]
+struct Producer {
+    id: u64,
+    session: MeasurementSessionId,
+}
+
 struct Chunk {
     epoch: u64,
+    origin: FeedOrigin,
+    producer: Producer,
     events: Vec<Observed<CanFrame>>,
     /// Optional caller-defined time axis in nanoseconds, one per event.
     timeline_ns: Option<Vec<u64>>,
@@ -695,83 +747,194 @@ struct Shared {
     epoch: AtomicU64,
     selected: AtomicUsize,
     active: AtomicU8,
+    next_producer: AtomicU64,
+    producers: [AtomicU64; 2],
     queue_dropped: AtomicU64,
     shutdown: AtomicBool,
 }
 
 impl Shared {
-    fn reset(&self) {
-        // Bump first so chunks queued before the reset are discarded.
+    fn reset_locked(&self, state: &mut StoreState) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.queue_dropped.store(0, Ordering::SeqCst);
-        lock(&self.state).reset_data();
+        state.reset_data();
+    }
+
+    fn reset(&self) {
+        self.reset_locked(&mut lock(&self.state));
+    }
+
+    fn owns(&self, origin: FeedOrigin, producer: Producer) -> bool {
+        self.producers[origin as usize].load(Ordering::SeqCst) == producer.id
+    }
+
+    fn active_origin(&self, origin: FeedOrigin) -> bool {
+        self.active.load(Ordering::SeqCst) == origin as u8
+    }
+
+    fn register(
+        &self,
+        origin: FeedOrigin,
+        session: MeasurementSessionId,
+    ) -> Result<Producer, String> {
+        let mut state = lock(&self.state);
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err("Measurement store is closed".into());
+        }
+        let id = self
+            .next_producer
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| id.checked_add(1))
+            .map_err(|_| "Measurement producer identity exhausted".to_owned())?;
+        self.producers[origin as usize].store(id, Ordering::SeqCst);
+        if self.active_origin(origin) {
+            self.reset_locked(&mut state);
+        }
+        Ok(Producer { id, session })
     }
 }
 
-/// Cheap, cloneable handle used by acquisition threads to deliver frames.
+/// Cheap handle used by an acquisition owner to deliver frames.
+///
+/// A hub issues an unbound template. Capture and replay owners must bind it
+/// to their actual session before submitting. Clones retain that identity;
+/// they never silently join a replacement session.
 #[derive(Clone)]
 pub struct SignalFeed {
     shared: Arc<Shared>,
     sender: SyncSender<Chunk>,
     origin: FeedOrigin,
+    producer: Option<Producer>,
 }
 
 impl SignalFeed {
+    fn bind(&self, session: MeasurementSessionId) -> Result<Self, String> {
+        if self.producer.is_some() {
+            return Err("Measurement producer is already bound".into());
+        }
+        let producer = self.shared.register(self.origin, session)?;
+        Ok(Self {
+            shared: Arc::clone(&self.shared),
+            sender: self.sender.clone(),
+            origin: self.origin,
+            producer: Some(producer),
+        })
+    }
+
+    /// Binds a live producer to the actual service-owned capture session.
+    pub fn bind_live(&self, session: SessionHandle) -> Result<Self, String> {
+        if self.origin != FeedOrigin::Live {
+            return Err("Live measurement requires a live feed".into());
+        }
+        self.bind(MeasurementSessionId::Live(session))
+    }
+
+    /// Binds a new passive replay owner without opening a hardware session.
+    pub fn bind_replay(&self) -> Result<Self, String> {
+        if self.origin != FeedOrigin::Replay {
+            return Err("Replay measurement requires a replay feed".into());
+        }
+        let session = ReplaySessionId::allocate()
+            .ok_or_else(|| "Replay measurement identity exhausted".to_owned())?;
+        self.bind(MeasurementSessionId::Replay(session))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_fixture(&self) -> Self {
+        self.bind(MeasurementSessionId::Replay(
+            ReplaySessionId::allocate().unwrap(),
+        ))
+        .unwrap()
+    }
+
     /// Offers frames to the decoder; never blocks and never allocates when no
-    /// signal is selected or another origin is active.
+    /// signal is selected, another origin is active, or this owner is stale.
     pub fn submit(&self, events: &[Observed<CanFrame>]) {
         self.submit_iter(events.iter().copied());
     }
 
     /// Like [`submit`](Self::submit) for an iterator of frames.
     pub fn submit_iter(&self, events: impl Iterator<Item = Observed<CanFrame>>) {
-        self.send(events.collect(), None);
+        let Some((producer, epoch)) = self.admission() else {
+            return;
+        };
+        self.send(producer, epoch, events.collect(), None);
     }
 
     /// Delivers replayed frames with their time in nanoseconds relative to
     /// the recording start, so the plot axis stays recording-relative
     /// across seeks.
     pub fn submit_timeline(&self, events: impl Iterator<Item = (Observed<CanFrame>, u64)>) {
-        if !self.accepting() {
+        let Some((producer, epoch)) = self.admission() else {
             return;
-        }
+        };
         let (events, times): (Vec<_>, Vec<_>) = events.unzip();
-        self.send(events, Some(times));
+        self.send(producer, epoch, events, Some(times));
     }
 
-    fn accepting(&self) -> bool {
-        self.shared.selected.load(Ordering::Relaxed) != 0
-            && self.shared.active.load(Ordering::Relaxed) == self.origin as u8
+    fn accepts(&self, producer: Producer, epoch: u64) -> bool {
+        !self.shared.shutdown.load(Ordering::SeqCst)
+            && self.shared.selected.load(Ordering::Relaxed) != 0
+            && self.shared.active_origin(self.origin)
+            && self.shared.owns(self.origin, producer)
+            && self.shared.epoch.load(Ordering::SeqCst) == epoch
     }
 
-    fn send(&self, events: Vec<Observed<CanFrame>>, timeline_ns: Option<Vec<u64>>) {
-        if self.shared.selected.load(Ordering::Relaxed) == 0
-            || self.shared.active.load(Ordering::Relaxed) != self.origin as u8
-        {
-            return;
-        }
-        if events.is_empty() {
+    fn admission(&self) -> Option<(Producer, u64)> {
+        let producer = self.producer?;
+        let epoch = self.shared.epoch.load(Ordering::SeqCst);
+        self.accepts(producer, epoch).then_some((producer, epoch))
+    }
+
+    fn send(
+        &self,
+        producer: Producer,
+        epoch: u64,
+        events: Vec<Observed<CanFrame>>,
+        timeline_ns: Option<Vec<u64>>,
+    ) {
+        if events.is_empty() || !self.accepts(producer, epoch) {
             return;
         }
         let count = events.len() as u64;
         let chunk = Chunk {
-            epoch: self.shared.epoch.load(Ordering::SeqCst),
+            epoch,
+            origin: self.origin,
+            producer,
             events,
             timeline_ns,
         };
         match self.sender.try_send(chunk) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.shared
-                    .queue_dropped
-                    .fetch_add(count, Ordering::Relaxed);
+                if self.accepts(producer, epoch) {
+                    self.shared
+                        .queue_dropped
+                        .fetch_add(count, Ordering::Relaxed);
+                }
             }
         }
     }
 
-    /// Discards all samples, e.g. after a replay seek.
+    /// Discards samples only if this acquisition owner is still active.
     pub fn reset(&self) {
-        self.shared.reset();
+        let Some(producer) = self.producer else {
+            return;
+        };
+        let mut state = lock(&self.shared.state);
+        if self.shared.active_origin(self.origin) && self.shared.owns(self.origin, producer) {
+            self.shared.reset_locked(&mut state);
+        }
+    }
+
+    /// Revokes an offline owner before its detached worker can submit again.
+    pub fn retire(&self) {
+        let Some(producer) = self.producer else {
+            return;
+        };
+        let _state = lock(&self.shared.state);
+        if self.shared.owns(self.origin, producer) {
+            self.shared.producers[self.origin as usize].store(0, Ordering::SeqCst);
+        }
     }
 }
 
@@ -795,6 +958,8 @@ impl SignalHub {
             epoch: AtomicU64::new(0),
             selected: AtomicUsize::new(0),
             active: AtomicU8::new(FeedOrigin::Live as u8),
+            next_producer: AtomicU64::new(1),
+            producers: [AtomicU64::new(0), AtomicU64::new(0)],
             queue_dropped: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
@@ -817,15 +982,17 @@ impl SignalHub {
             shared: Arc::clone(&self.shared),
             sender: self.sender.clone(),
             origin,
+            producer: None,
         }
     }
 
     /// Chooses which acquisition path is decoded; switching clears samples.
     /// Returns true when the origin changed.
     pub fn set_active_origin(&self, origin: FeedOrigin) -> bool {
+        let mut state = lock(&self.shared.state);
         let changed = self.shared.active.swap(origin as u8, Ordering::SeqCst) != origin as u8;
         if changed {
-            self.shared.reset();
+            self.shared.reset_locked(&mut state);
         }
         changed
     }
@@ -838,7 +1005,13 @@ impl SignalHub {
     /// Runs `f` with the locked store. Keep it short: the decode thread waits.
     pub fn with_state<R>(&self, f: impl FnOnce(&mut StoreState) -> R) -> R {
         let mut state = lock(&self.shared.state);
+        let artifact_revision = state.artifact_revision;
         let result = f(&mut state);
+        if state.artifact_revision != artifact_revision {
+            // In-flight frames from a retired catalog must not enter the
+            // replacement interpretation context.
+            self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.shared
             .selected
             .store(state.selection.len(), Ordering::Relaxed);
@@ -874,9 +1047,13 @@ fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let mut state = lock(&shared.state);
-        if chunk.epoch != shared.epoch.load(Ordering::SeqCst) {
+        if chunk.epoch != shared.epoch.load(Ordering::SeqCst)
+            || !shared.active_origin(chunk.origin)
+            || !shared.owns(chunk.origin, chunk.producer)
+        {
             continue;
         }
+        state.session = Some(chunk.producer.session);
         decoder.process_timed(&mut state, &chunk.events, chunk.timeline_ns.as_deref());
     }
 }
@@ -1353,8 +1530,8 @@ mod tests {
             )
             .unwrap();
         let snapshot = library.snapshot();
-        let live = hub.feed(FeedOrigin::Live);
-        let replay = hub.feed(FeedOrigin::Replay);
+        let live = hub.feed(FeedOrigin::Live).bind_fixture();
+        let replay = hub.feed(FeedOrigin::Replay).bind_replay().unwrap();
         // Nothing selected: submit is a no-op.
         live.submit(&virtual_frames(1));
         assert_eq!(hub.counters(), Counters::default());
@@ -1408,6 +1585,8 @@ mod tests {
             epoch: AtomicU64::new(0),
             selected: AtomicUsize::new(1),
             active: AtomicU8::new(FeedOrigin::Live as u8),
+            next_producer: AtomicU64::new(1),
+            producers: [AtomicU64::new(0), AtomicU64::new(0)],
             queue_dropped: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
@@ -1415,7 +1594,9 @@ mod tests {
             shared: Arc::clone(&shared),
             sender,
             origin: FeedOrigin::Live,
-        };
+            producer: None,
+        }
+        .bind_fixture();
         let frames = virtual_frames(1);
         feed.submit(&frames); // fills the single slot
         feed.submit(&frames);
