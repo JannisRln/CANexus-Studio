@@ -1115,8 +1115,8 @@ impl SignalWorkspace {
                         valid: false,
                     },
                     Some(sample) => {
-                        let text = if sample.valid && sample.value.is_finite() {
-                            let mut text = format_value(sample.value);
+                        let text = if sample.valid() && sample.value().is_finite() {
+                            let mut text = format_value(sample.value());
                             if !series.meta.unit.is_empty() {
                                 text.push(' ');
                                 text.push_str(&series.meta.unit);
@@ -1130,10 +1130,10 @@ impl SignalWorkspace {
                         };
                         LatestView {
                             text,
-                            raw: sample.raw.display(),
+                            raw: sample.raw_display(),
                             freshness: classify(age_s, STALE_AFTER_S),
                             age_s,
-                            valid: sample.valid && sample.value.is_finite(),
+                            valid: sample.valid() && sample.value().is_finite(),
                         }
                     }
                 };
@@ -1820,8 +1820,8 @@ fn numeric_rows(
             let age_s = state.effective_age(series);
             let sample = series.latest;
             let value = match sample {
-                Some(sample) if sample.valid && sample.value.is_finite() => {
-                    let mut text = numeric_value(sample.value, precision);
+                Some(sample) if sample.valid() && sample.value().is_finite() => {
+                    let mut text = numeric_value(sample.value(), precision);
                     if !meta.unit.is_empty() {
                         text.push(' ');
                         text.push_str(&meta.unit);
@@ -1839,11 +1839,11 @@ fn numeric_rows(
                 name: name.clone(),
                 bus: series.bus.label(),
                 value,
-                raw: sample.map_or_else(String::new, |sample| sample.raw.display()),
+                raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
                 freshness: classify(age_s, STALE_AFTER_S),
-                valid: sample.is_some_and(|sample| sample.valid && sample.value.is_finite()),
+                valid: sample.is_some_and(|sample| sample.valid() && sample.value().is_finite()),
                 age_s,
-                sample: sample.map(|sample| (sample.event_id, sample.t)),
+                sample: sample.and_then(|sample| Some((sample.event_id()?, sample.t))),
             });
         }
         if rows.len() == start {
