@@ -627,7 +627,7 @@ impl ProjectUi {
             .instance
             .project_file()
             .to_owned();
-        let name_width = (ui.available_width() - 490.0).clamp(150.0, 520.0);
+        let name_width = (ui.available_width() - 470.0).clamp(150.0, 700.0);
         egui::ScrollArea::horizontal().id_salt("database-columns").auto_shrink([false, true]).show(ui, |ui| {
             ds::table(ui, "database-table", true, |ui| {
                 if channel.is_some() {
@@ -635,6 +635,7 @@ impl ProjectUi {
                 }
                 ds::table_header(ui, if channel.is_some() { "On" } else { "Global" });
                 ui.allocate_ui_with_layout(egui::vec2(name_width, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_width(name_width);
                     ds::table_header(ui, "Database");
                 });
                 ds::table_header(ui, "Messages");
@@ -662,8 +663,8 @@ impl ProjectUi {
                     }
                     let selected = view.selected.as_ref() == Some(&row.path);
                     let response = ui.push_id((&row.path, "name"), |ui| {
-                        ui.add_sized(
-                            [name_width, ui.spacing().interact_size.y],
+                        ui.set_width(name_width);
+                        ui.add(
                             egui::Button::selectable(selected, name(&row.path))
                                 .sense(egui::Sense::click_and_drag()),
                         )
@@ -844,6 +845,7 @@ impl ProjectUi {
                             egui::vec2(width, row_height),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
+                                ui.set_min_width(width);
                                 ds::table_header(ui, heading);
                             },
                         );
@@ -857,10 +859,12 @@ impl ProjectUi {
                         for index in range {
                             let message = messages[index];
                             ui.horizontal(|ui| {
-                                ui.add_sized(
-                                    [widths[0], row_height],
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(widths[0], row_height),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(widths[0]);
+                                        ui.monospace(format!(
                                             "0x{:X}{}",
                                             message.can_id.raw(),
                                             if message.can_id.is_extended() {
@@ -868,26 +872,32 @@ impl ProjectUi {
                                             } else {
                                                 ""
                                             },
-                                        ))
-                                        .monospace(),
-                                    )
-                                    .truncate(),
+                                        ));
+                                    },
                                 );
-                                if ui
-                                    .add_sized(
-                                        [widths[1], row_height],
-                                        egui::Button::selectable(
-                                            view.message == Some(message.can_id),
-                                            &message.message.name,
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    view.message = Some(message.can_id);
-                                }
-                                ui.add_sized(
-                                    [widths[2], row_height],
-                                    egui::Label::new(message.message.signals.len().to_string()),
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(widths[1], row_height),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_width(widths[1]);
+                                        if ui
+                                            .selectable_label(
+                                                view.message == Some(message.can_id),
+                                                &message.message.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            view.message = Some(message.can_id);
+                                        }
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(widths[2], row_height),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(widths[2]);
+                                        ui.label(message.message.signals.len().to_string());
+                                    },
                                 );
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(widths[3], row_height),
@@ -1052,15 +1062,31 @@ impl ProjectUi {
                         self.database_table(ui, view, &rows, &channels, editable);
                         ui.add_space(Spacing::GutterSm.points());
                         ui.separator();
-                        self.database_inspector(ui, view, signals);
-                        if let Some(row) = rows
+                        let selected = rows
                             .iter()
-                            .find(|row| view.selected.as_ref() == Some(&row.path))
-                        {
-                            if let Some(entry) = &row.entry {
+                            .find(|row| view.selected.as_ref() == Some(&row.path));
+                        let definition = selected
+                            .and_then(|row| row.entry.as_ref().map(|entry| (entry, &row.path)));
+                        if let Some((entry, path)) = definition {
+                            if ui.available_width() >= 860.0 {
+                                ui.horizontal_top(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(300.0);
+                                        self.database_inspector(ui, view, signals);
+                                    });
+                                    ui.separator();
+                                    ui.vertical(|ui| {
+                                        ui.set_width(ui.available_width());
+                                        Self::database_messages(ui, view, entry, path);
+                                    });
+                                });
+                            } else {
+                                self.database_inspector(ui, view, signals);
                                 ui.separator();
-                                Self::database_messages(ui, view, entry, &row.path);
+                                Self::database_messages(ui, view, entry, path);
                             }
+                        } else {
+                            self.database_inspector(ui, view, signals);
                         }
                     });
                 });

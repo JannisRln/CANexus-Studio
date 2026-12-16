@@ -2489,6 +2489,9 @@ def verify_database_workbench(binary, window):
     database_assert_vertical(["Activate Powertrain.dbc on CAN1",
                               "Activate Diagnostics.dbc on CAN1"])
     capture_database_evidence(binary, window, "channel")
+    database_action("Powertrain")
+    find("Speed", "label")
+    capture_database_evidence(binary, window, "signal-details")
     database_action("Activate Powertrain.dbc on CAN1")
     find("Disabled", "label")
     poll(lambda nodes: True if not any(n == "1 shadowed" for _, n, _ in nodes) else None,
@@ -2496,6 +2499,8 @@ def verify_database_workbench(binary, window):
     capture_database_evidence(binary, window, "disabled")
     database_action("CAN3")
     find("missing", "label")
+    database_action("Missing.dbc")
+    find("Unavailable", "label")
     capture_database_evidence(binary, window, "missing")
     assert manifest.read_bytes() == original, "runtime activation wrote portable project file"
     database_action("Database library")
