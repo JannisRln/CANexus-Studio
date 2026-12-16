@@ -1347,6 +1347,7 @@ pub(crate) fn show_widget_dialog(
                 }
                 let changed = valid && title != instance.title;
                 let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.add_space(design_system::Spacing::GutterSm.points());
                 ui.horizontal(|ui| {
                     if (ds::button(ui, ButtonKind::Primary, "Rename", changed).clicked() || enter)
                         && changed
@@ -1366,6 +1367,7 @@ pub(crate) fn show_widget_dialog(
                          widget instead. The page file changes when the project is saved.",
                     instance.title
                 ));
+                ui.add_space(design_system::Spacing::GutterSm.points());
                 ui.horizontal(|ui| {
                     if ds::icon_button(
                         ui,
