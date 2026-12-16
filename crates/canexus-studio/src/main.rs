@@ -2799,7 +2799,16 @@ impl Panels<'_> {
             // a manual scroll away from the live end and pause Follow.
             // Expanded frames add fixed-height child lines to the row total; the
             // layout is empty when no frame is expanded.
-            let layout = trace_signals::build_layout(&trace.expansion, &rows, &merged, dbc);
+            let comparison_width = row_columns
+                .iter()
+                .any(|(column, _, _)| *column == Column::Change)
+                .then(|| {
+                    trace_signals::DISCLOSURE_WIDTH
+                        + row_columns.iter().map(|(_, _, width)| width).sum::<f32>()
+                });
+            let layout = trace_signals::build_layout(
+                &trace.expansion, &rows, &merged, dbc, comparison_width.is_some(),
+            );
             let total_lines = layout.total(merged.len());
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt(trace_scroll_id_salt(mode))
@@ -2851,8 +2860,9 @@ impl Panels<'_> {
                     if !matches!(item_lines.first(), Some(trace_signals::Line::Item(_))) {
                         // Only child lines of this frame are on screen.
                         if let trace_bus_events::Item::Frame(row) = item {
-                            let key = (row.event.id.source, row.first_sequence);
-                            let child = trace_signals::draw_children(ui, item_lines, row.event, key, dbc, &mut trace.expansion);
+                            let child = trace_signals::draw_children(
+                                ui, item_lines, row, dbc, &mut trace.expansion, comparison_width,
+                            );
                             if child.signal_selected {
                                 trace.select(*row.event);
                                 *inspector_source = *panel;
@@ -3222,8 +3232,9 @@ impl Panels<'_> {
                         ui.painter()
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
-                    let key = (event.id.source, row.first_sequence);
-                    let child = trace_signals::draw_children(ui, item_lines, event, key, dbc, &mut trace.expansion);
+                    let child = trace_signals::draw_children(
+                        ui, item_lines, row, dbc, &mut trace.expansion, comparison_width,
+                    );
                     if child.signal_selected {
                         trace.select(*event);
                         *inspector_source = *panel;
