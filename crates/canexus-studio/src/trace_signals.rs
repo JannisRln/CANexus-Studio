@@ -720,10 +720,7 @@ fn comparison_value(entry: &SignalEntry, unrounded: bool) -> String {
 
 /// Separate cells for an active current signal and its compatible predecessor.
 /// The previous decode is shared by all visible children of this frame.
-fn comparison_cells(
-    current: &SignalEntry,
-    previous: Result<&[SignalEntry], &str>,
-) -> [String; 3] {
+fn comparison_cells(current: &SignalEntry, previous: Result<&[SignalEntry], &str>) -> [String; 3] {
     use crate::trace_change::{compare_signal_entries, SignalDelta};
 
     let old = match previous {
@@ -869,18 +866,17 @@ pub(crate) fn draw_children(
     result.layout_changed = expansion.record_count(&key, text.len());
     let height = line_height(ui);
     for display_index in visible {
-        let index = if widths.is_some() {
+        let index = if let Some(widths) = widths {
             let Some(index) = display_index.checked_sub(1) else {
                 let id = ui.make_persistent_id(("signal-comparison-header", key));
                 let builder = row_builder(ui, id);
                 ui.scope_builder(builder, |ui| {
                     ui.add_space(DISCLOSURE_WIDTH * 2.0);
-                    if let Some(widths) = widths {
-                        for (width, label) in
-                            widths.into_iter().zip(["Signal", "Previous", "Current", "Delta"])
-                        {
-                            comparison_cell(ui, width, height, label, true);
-                        }
+                    for (width, label) in widths
+                        .into_iter()
+                        .zip(["Signal", "Previous", "Current", "Delta"])
+                    {
+                        comparison_cell(ui, width, height, label, true);
                     }
                 });
                 continue;
@@ -897,9 +893,8 @@ pub(crate) fn draw_children(
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
-                let (name, name_width) = widths.map_or((line, width), |widths| {
-                    (entry.name.as_str(), widths[0])
-                });
+                let (name, name_width) =
+                    widths.map_or((line, width), |widths| (entry.name.as_str(), widths[0]));
                 let response = ui
                     .add_sized(
                         [name_width, height],
