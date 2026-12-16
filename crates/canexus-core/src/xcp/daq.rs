@@ -5,6 +5,7 @@
 //! Commands use the existing single-CTO session and CAN scheduler. No STIM,
 //! dynamic allocation, seed/key, implicit start, or timestamp correlation.
 
+use super::ByteOrderCodec;
 use crate::{can::CanFrame, event::Observed};
 
 use super::{

@@ -58,14 +58,16 @@ pub mod virtual_ecu;
 /// Exact target scalar representation and explicit address mapping.
 pub mod scalar;
 
-/// Byte order advertised in CONNECT.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ByteOrder {
-    LittleEndian,
-    BigEndian,
+/// Byte order advertised in CONNECT, shared with the firmware readers.
+pub use canexus_firmware_debug::ByteOrder;
+
+/// Wire codec helpers for the shared byte-order type.
+trait ByteOrderCodec {
+    fn decode_u16(self, bytes: [u8; 2]) -> u16;
+    fn encode_u32(self, value: u32) -> [u8; 4];
 }
 
-impl ByteOrder {
+impl ByteOrderCodec for ByteOrder {
     fn decode_u16(self, bytes: [u8; 2]) -> u16 {
         match self {
             Self::LittleEndian => u16::from_le_bytes(bytes),

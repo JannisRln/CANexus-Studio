@@ -11,6 +11,7 @@ rust-version.workspace = true
 publication-benchmark = []
 
 [dependencies]
+canexus-firmware-debug = { path = "../canexus-firmware-debug" }
 gimli = { version = "=0.32.3", default-features = false, features = ["read"] }
 memchr = "=2.8.3"
 serde = { version = "=1.0.229", features = ["derive"] }

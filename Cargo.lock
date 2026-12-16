@@ -650,6 +650,7 @@ dependencies = [
 name = "canexus-core"
 version = "0.1.0"
 dependencies = [
+ "canexus-firmware-debug",
  "gimli",
  "memchr",
  "miniz_oxide 0.9.1",
@@ -658,6 +659,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "canexus-firmware-debug"
+version = "0.1.0"
+dependencies = [
+ "gimli",
+ "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -706,6 +716,10 @@ dependencies = [
  "toml",
  "toml_edit",
 ]
+
+[[package]]
+name = "canexus-signal-engine"
+version = "0.1.0"
 
 [[package]]
 name = "canexus-studio"
