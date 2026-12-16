@@ -1,5 +1,7 @@
 # Measurement, Dashboards and Time Synchronization
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Accepted product decisions, Proposed implementation details
 
 ## Accepted requirements
@@ -15,13 +17,13 @@
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-PLOT-006 | Proposed | Live/replay/offline data sources expose source and time provenance; mode changes preserve compatible plot configuration and do not silently blend datasets. |
-| REQ-PLOT-007 | Proposed | Basic statistics define treatment of gaps, invalid samples, NaN, sample versus time-weighted means and units. |
-| REQ-PLOT-008 | Proposed | Plot rendering uses bounded caches and level-of-detail; analytics compute on appropriate original data rather than reduced visual samples. |
-| REQ-DASH-002 | Proposed | Widget SDK exposes versioned inputs, data bindings, commands, lifecycle and supported rendering capabilities. |
-| REQ-DASH-003 | Proposed | Plugins cannot silently bypass Slint UI-thread ownership, permission checks or per-frame update budgets. |
-| REQ-TIME-002 | Proposed | Every timestamp carries clock domain, source (hardware/software), resolution and mapping quality; absence of synchronization is visible. |
-| REQ-TIME-003 | Proposed | Clock correlation accounts for drift, offset, device reset and discontinuities without pretending unsynchronized sources have precise global ordering. |
+| REQ-PLOT-006 | Accepted | Live/replay/offline data sources expose source and time provenance; mode changes preserve compatible plot configuration and do not silently blend datasets. |
+| REQ-PLOT-007 | Accepted | Basic statistics define treatment of gaps, invalid samples, NaN, sample versus time-weighted means and units. |
+| REQ-PLOT-008 | Accepted | Plot rendering uses bounded caches and level-of-detail; analytics compute on appropriate original data rather than reduced visual samples. |
+| REQ-DASH-002 | Accepted | Widget SDK exposes versioned inputs, data bindings, commands, lifecycle and supported rendering capabilities. |
+| REQ-DASH-003 | Accepted | Plugins cannot silently bypass Slint UI-thread ownership, permission checks or per-frame update budgets. |
+| REQ-TIME-002 | Accepted | Every timestamp carries clock domain, source (hardware/software), resolution and mapping quality; absence of synchronization is visible. |
+| REQ-TIME-003 | Accepted | Clock correlation accounts for drift, offset, device reset and discontinuities without pretending unsynchronized sources have precise global ordering. |
 
 ## Acceptance criteria
 

@@ -1024,6 +1024,7 @@ mod tests {
             widgets: vec![],
             nodes: vec![],
             floating_groups: vec![],
+            minimized: Vec::new(),
         }
     }
 

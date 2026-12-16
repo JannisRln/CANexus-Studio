@@ -1,5 +1,7 @@
 # Multi-Network and Protocol Extensibility
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Mixed: extension goal confirmed, implementation design proposed
 
 ## Confirmed direction
@@ -31,18 +33,18 @@ Core services own time correlation, session lifecycle, event routing, backpressu
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
 | REQ-NET-001 | P0 | Accepted | The architecture shall allow new transport/network types, including future Ethernet, without replacing the entire core or UI framework. |
-| REQ-NET-002 | P0 | Proposed | Represent captured data via typed event envelopes containing source, transport type, timestamp provenance, sequence and payload type. |
-| REQ-NET-003 | P0 | Proposed | Keep CAN-specific hot-path types efficient; generic abstraction must not force costly per-frame polymorphic allocation. |
-| REQ-NET-004 | P0 | Proposed | Transport plugins declare capabilities: capture, transmit, timestamp, filtering, link configuration and errors. |
-| REQ-NET-005 | P1 | Proposed | Protocol plugins consume transport/session capabilities via the plugin host and do not directly open OS devices. |
-| REQ-NET-006 | P1 | Proposed | Trace, plots, scripts and recording support typed events and protocol-specific columns/decoders without hardcoded CAN-only APIs. |
-| REQ-NET-007 | P1 | Proposed | Independent network clock domains expose synchronization state and uncertainty; no false global ordering is implied. |
-| REQ-NET-008 | P1 | Proposed | Project config expresses abstract logical networks and mapping to machine-local hardware without embedding machine-specific paths. |
-| REQ-NET-009 | P1 | Proposed | Optional modules register protocol-specific inspectors, signal providers, filters, TX tools and scripting namespaces. |
-| REQ-NET-010 | P1 | Proposed | Core services and UI remain usable when optional network/protocol plugins are absent. |
-| REQ-NET-011 | P2 | Proposed | Add Ethernet interface discovery and PCAP-based packet capture as a separate implementation milestone. |
-| REQ-NET-012 | P2 | Proposed | Enable future DoIP, SOME/IP, XCP on Ethernet and TCP/UDP packet inspection via separately scoped plugins. |
-| REQ-NET-013 | P2 | Proposed | Support mixed CAN/Ethernet time views when synchronization/provenance is sufficient. |
+| REQ-NET-002 | P0 | Accepted | Represent captured data via typed event envelopes containing source, transport type, timestamp provenance, sequence and payload type. |
+| REQ-NET-003 | P0 | Accepted | Keep CAN-specific hot-path types efficient; generic abstraction must not force costly per-frame polymorphic allocation. |
+| REQ-NET-004 | P0 | Accepted | Transport plugins declare capabilities: capture, transmit, timestamp, filtering, link configuration and errors. |
+| REQ-NET-005 | P1 | Accepted | Protocol plugins consume transport/session capabilities via the plugin host and do not directly open OS devices. |
+| REQ-NET-006 | P1 | Accepted | Trace, plots, scripts and recording support typed events and protocol-specific columns/decoders without hardcoded CAN-only APIs. |
+| REQ-NET-007 | P1 | Accepted | Independent network clock domains expose synchronization state and uncertainty; no false global ordering is implied. |
+| REQ-NET-008 | P1 | Accepted | Project config expresses abstract logical networks and mapping to machine-local hardware without embedding machine-specific paths. |
+| REQ-NET-009 | P1 | Accepted | Optional modules register protocol-specific inspectors, signal providers, filters, TX tools and scripting namespaces. |
+| REQ-NET-010 | P1 | Accepted | Core services and UI remain usable when optional network/protocol plugins are absent. |
+| REQ-NET-011 | P2 | Accepted | Add Ethernet interface discovery and PCAP-based packet capture as a separate implementation milestone. |
+| REQ-NET-012 | P2 | Accepted | Enable future DoIP, SOME/IP, XCP on Ethernet and TCP/UDP packet inspection via separately scoped plugins. |
+| REQ-NET-013 | P2 | Accepted | Support mixed CAN/Ethernet time views when synchronization/provenance is sufficient. |
 | REQ-NET-014 | P0 | Accepted | Before stabilizing the public transport/plugin SDK, prove network-independent capture with a deterministic synthetic Ethernet source using the same headless session, capability registration, typed batch routing, bounded memory and consumer contracts as CAN, without requiring physical hardware or changing the CAN frame representation. |
 
 ## Synthetic Ethernet architecture gate (REQ-NET-014)

@@ -1,8 +1,10 @@
 # Project Model & Portability
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Owner clarification 2026-12-09:** [ADR-014](29-adr-014-modular-project-storage.md) supersedes the single-file layout constraint. No migration or compatibility converter for old prototype files is required.
 
-**Status:** Proposed · **Revision:** 0.6
+**Status:** Accepted (owner review 2026-12-16) · **Revision:** 0.6
 
 ## Confirmed product behavior
 
@@ -42,16 +44,16 @@ The root filename is decided by DEV-DEC-015; the modular format follows [ADR-014
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-PROJ-001 | P0 | Proposed | All internal resource paths resolve relative to the CANexus project file, never the process working directory. |
-| REQ-PROJ-002 | P0 | Proposed | Moving or copying an ECU directory with its existing resources must not require path edits. |
-| REQ-PROJ-003 | P0 | Proposed | An ECU Git checkout/worktree must load resources belonging to that checkout, not another copy. |
-| REQ-PROJ-004 | P0 | Proposed | Only the root manifest is mandatory; optional page files are automatically discovered without a central include list. |
-| REQ-PROJ-005 | P0 | Proposed | CANexus binaries, plugins, caches, logs, trace recordings and personal settings live outside ECU repositories by default. Exception (owner change 2026-12-14, DEV-DEC-033): a user-initiated Trace export defaults to the open project's folder; the target is shown and can be changed before writing. |
-| REQ-PROJ-006 | P0 | Proposed | Shared project files are human-readable, independently versioned, deterministic to serialize, and Git-diff-friendly (ADR-014). |
-| REQ-PROJ-007 | P1 | Proposed | Missing files are reported individually with clear path and resolution actions; no fallback to files in other clones. |
-| REQ-PROJ-008 | P1 | Proposed | External file dependencies, when permitted, are explicitly identified as non-portable. |
-| REQ-PROJ-009 | P1 | Proposed | Project settings can be opened and edited without changing ECU source files. |
-| REQ-PROJ-010 | P1 | Proposed | Optional resource discovery suggests existing resources without silently copying or modifying them. |
+| REQ-PROJ-001 | P0 | Accepted | All internal resource paths resolve relative to the CANexus project file, never the process working directory. |
+| REQ-PROJ-002 | P0 | Accepted | Moving or copying an ECU directory with its existing resources must not require path edits. |
+| REQ-PROJ-003 | P0 | Accepted | An ECU Git checkout/worktree must load resources belonging to that checkout, not another copy. |
+| REQ-PROJ-004 | P0 | Accepted | Only the root manifest is mandatory; optional page files are automatically discovered without a central include list. |
+| REQ-PROJ-005 | P0 | Accepted | CANexus binaries, plugins, caches, logs, trace recordings and personal settings live outside ECU repositories by default. Exception (owner change 2026-12-14, DEV-DEC-033): a user-initiated Trace export defaults to the open project's folder; the target is shown and can be changed before writing. |
+| REQ-PROJ-006 | P0 | Accepted | Shared project files are human-readable, independently versioned, deterministic to serialize, and Git-diff-friendly (ADR-014). |
+| REQ-PROJ-007 | P1 | Accepted | Missing files are reported individually with clear path and resolution actions; no fallback to files in other clones. |
+| REQ-PROJ-008 | P1 | Accepted | External file dependencies, when permitted, are explicitly identified as non-portable. |
+| REQ-PROJ-009 | P1 | Accepted | Project settings can be opened and edited without changing ECU source files. |
+| REQ-PROJ-010 | P1 | Accepted | Optional resource discovery suggests existing resources without silently copying or modifying them. |
 
 ## Acceptance scenarios
 

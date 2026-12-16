@@ -5875,6 +5875,12 @@ impl App {
     }
 
     fn apply_page_action(&mut self, action: project_pages::PageAction) {
+        if let project_pages::PageAction::Dialog(dialog) = action {
+            if let Some(pages) = &mut self.project_pages {
+                pages.open_dialog(dialog);
+            }
+            return;
+        }
         if self.project.workspace_busy() {
             self.layout_message =
                 Some("Wait for the current layout save before editing pages.".into());
@@ -5889,6 +5895,12 @@ impl App {
                 project_pages::PageAction::Workspace(command) => pages.apply(command),
                 project_pages::PageAction::Window(command) => pages.apply_window(command),
                 project_pages::PageAction::AddXcpWorkspace => pages.add_xcp_workspace(),
+                project_pages::PageAction::DuplicateWidget(widget) => {
+                    pages.duplicate_widget(&widget)
+                }
+                project_pages::PageAction::Dialog(_) => {
+                    Err("Widget dialogs do not change the workspace".into())
+                }
             }
         });
         match result {
@@ -7888,6 +7900,13 @@ impl eframe::App for App {
                 });
             });
         }
+        if let Some(command) = self
+            .project_pages
+            .as_mut()
+            .and_then(|pages| pages.widget_dialog(ui.ctx()))
+        {
+            self.apply_page_command(command);
+        }
         self.plugins.window(ui.ctx());
         self.setup_window(ui.ctx(), &snapshot);
         self.recording.dialogs(ui.ctx());
@@ -8315,10 +8334,8 @@ impl eframe::App for App {
                             window.maximized = (window.maximized != Some(panel)).then_some(panel);
                             context.request_repaint_of(viewport);
                         }
-                        project_pages::WidgetChromeAction::Close(widget) => {
-                            detached_commands.push(project_pages::PageAction::Workspace(
-                                canexus_project::WorkspaceCommand::RemoveWidget { widget },
-                            ));
+                        project_pages::WidgetChromeAction::Page(action) => {
+                            detached_commands.push(action);
                         }
                     }
                 }
@@ -8376,10 +8393,8 @@ impl eframe::App for App {
                         pages.toggle_maximized(panel, &self.layout);
                     }
                 }
-                project_pages::WidgetChromeAction::Close(widget) => {
-                    self.apply_page_command(canexus_project::WorkspaceCommand::RemoveWidget {
-                        widget,
-                    });
+                project_pages::WidgetChromeAction::Page(action) => {
+                    self.apply_page_action(action);
                 }
             }
             ui.ctx().request_repaint();

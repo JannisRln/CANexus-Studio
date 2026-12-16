@@ -1,6 +1,8 @@
 # Protocols & Description Formats
 
-**Status:** Proposed · **Revision:** 0.7
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
+**Status:** Accepted (owner review 2026-12-16) except REQ-OPEN-005 · **Revision:** 0.7
 
 ## Shared principles
 
@@ -12,41 +14,41 @@ See [Multi-network Extensibility](09-network-extensibility.md) for future Ethern
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-DBC-001 | P0 | Proposed | Import DBC files by relative project reference. |
-| REQ-DBC-002 | P1 | Proposed | Decode/encode signals including bit order, signedness, scaling, multiplexing and value tables. |
-| REQ-DBC-003 | P1 | Proposed | Show message/signal browser, search, description and source file locations. |
-| REQ-DBC-004 | P2 | Proposed | Detect/report invalid or conflicting definitions without blocking unrelated networks. |
+| REQ-DBC-001 | P0 | Accepted | Import DBC files by relative project reference. |
+| REQ-DBC-002 | P1 | Accepted | Decode/encode signals including bit order, signedness, scaling, multiplexing and value tables. |
+| REQ-DBC-003 | P1 | Accepted | Show message/signal browser, search, description and source file locations. |
+| REQ-DBC-004 | P2 | Accepted | Detect/report invalid or conflicting definitions without blocking unrelated networks. |
 | REQ-DBC-005 | P2 | Accepted | DBC files are read-only initially; a DBC editor is planned for a later milestone. |
 
 ## Diagnostics (ISO-TP and UDS)
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-DIAG-001 | P1 | Proposed | Provide standalone ISO-TP transport handling with configurable addressing and flow control. |
-| REQ-DIAG-002 | P1 | Proposed | UDS service framework with request/response handling and configurable timeouts. |
-| REQ-DIAG-003 | P1 | Proposed | Diagnostic sessions, Tester Present, Read/WriteDataByIdentifier and DTC operations. |
-| REQ-DIAG-004 | P1 | Proposed | Show raw UDS/ISO-TP frames and interpreted service results together. |
-| REQ-DIAG-005 | P2 | Proposed | Security Access through a configured authorized provider; sensitive secrets do not enter versioned ECU project files. |
-| REQ-DIAG-006 | P2 | Proposed | Reusable diagnostic sequences and automation with explicit bus-transmission authorization. |
+| REQ-DIAG-001 | P1 | Accepted | Provide standalone ISO-TP transport handling with configurable addressing and flow control. |
+| REQ-DIAG-002 | P1 | Accepted | UDS service framework with request/response handling and configurable timeouts. |
+| REQ-DIAG-003 | P1 | Accepted | Diagnostic sessions, Tester Present, Read/WriteDataByIdentifier and DTC operations. |
+| REQ-DIAG-004 | P1 | Accepted | Show raw UDS/ISO-TP frames and interpreted service results together. |
+| REQ-DIAG-005 | P2 | Accepted | Security Access through a configured authorized provider; sensitive secrets do not enter versioned ECU project files. |
+| REQ-DIAG-006 | P2 | Accepted | Reusable diagnostic sequences and automation with explicit bus-transmission authorization. |
 
 ## XCP measurement and calibration
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-XCP-001 | P1 | Proposed | XCP on CAN with an independent transport abstraction. |
-| REQ-XCP-002 | P1 | Proposed | Load referenced ELF/DWARF and optional versionable symbol/semantic metadata to expose measurement and calibration objects; support optional A2L import for interoperability; no A2L file is required for the ELF workflow (ADR-007). |
-| REQ-XCP-003 | P1 | Proposed | DAQ measurement and synchronized visualization with other CAN signals. |
-| REQ-XCP-004 | P1 | Proposed | Calibration read/write workflows with visible state, validation and operator safeguards. |
-| REQ-XCP-005 | P2 | Proposed | XCP on Ethernet via an additional transport plugin. |
+| REQ-XCP-001 | P1 | Accepted | XCP on CAN with an independent transport abstraction. |
+| REQ-XCP-002 | P1 | Accepted | Load referenced ELF/DWARF and optional versionable symbol/semantic metadata to expose measurement and calibration objects; support optional A2L import for interoperability; no A2L file is required for the ELF workflow (ADR-007). |
+| REQ-XCP-003 | P1 | Accepted | DAQ measurement and synchronized visualization with other CAN signals. |
+| REQ-XCP-004 | P1 | Accepted | Calibration read/write workflows with visible state, validation and operator safeguards. |
+| REQ-XCP-005 | P2 | Accepted | XCP on Ethernet via an additional transport plugin. |
 
 ## CANopen
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-OPEN-001 | P1 | Proposed | Provide CiA 301 CANopen node state, NMT, Heartbeat and error monitoring. |
-| REQ-OPEN-002 | P1 | Proposed | SDO upload/download with explicit timeout and abort-code diagnostics. |
-| REQ-OPEN-003 | P1 | Proposed | PDO and EMCY decoding; expose device Object Dictionary. |
-| REQ-OPEN-004 | P1 | Proposed | Parse EDS/DCF resource files referenced from the ECU project. |
+| REQ-OPEN-001 | P1 | Accepted | Provide CiA 301 CANopen node state, NMT, Heartbeat and error monitoring. |
+| REQ-OPEN-002 | P1 | Accepted | SDO upload/download with explicit timeout and abort-code diagnostics. |
+| REQ-OPEN-003 | P1 | Accepted | PDO and EMCY decoding; expose device Object Dictionary. |
+| REQ-OPEN-004 | P1 | Accepted | Parse EDS/DCF resource files referenced from the ECU project. |
 | REQ-OPEN-005 | P2 | Proposed | Support active device configuration/commissioning and CANopen profiles to be selected. |
 
 ## Open decisions
@@ -60,7 +62,7 @@ Precise supported UDS service list, addressing modes and diagnostic database for
 | REQ-DBC-005 | Accepted | Initial DBC support is read-only; a DBC editor is planned for a later milestone. |
 | REQ-DBC-006 | Accepted | Default interpretation of colliding CAN identifiers follows configurable DBC priority order. |
 | REQ-DBC-007 | Accepted | Additional applicable DBC interpretations can be enabled/disabled and filtered independently. |
-| REQ-DBC-008 | Proposed | Decoding tracks channel/network, standard/extended ID, DBC source and definition, avoiding ambiguous identity. |
+| REQ-DBC-008 | Accepted | Decoding tracks channel/network, standard/extended ID, DBC source and definition, avoiding ambiguous identity. |
 
 Acceptance: load two DBCs defining CAN 0x123 differently; first wins as default and both interpretations remain available; disable the first to select the next enabled one; reverse order to change default; neither activity alters original frames or DBC files.
 
@@ -84,12 +86,12 @@ stabilization remain subject to DEV-DEC-021 and REQ-NET-014.
 
 | ID | Priority | Status | Requirement / acceptance |
 |---|---|---|---|
-| REQ-J1939-001 | P1 | Proposed | Decode and encode 29-bit identifiers with canonical PDU1/PDU2 PGNs, priority, source and destination; verify identifier round trips and reject invalid inputs. |
-| REQ-J1939-002 | P1 | Proposed | Provide bounded passive J1939-21 BAM reassembly; verify exact payload, parallel senders, maximum size, timeout, malformed sequence and capture-loss invalidation. |
-| REQ-J1939-003 | P1 | Proposed | Decode global Address Claimed NAME, requested PGN and DM1 modern DTCs, retaining original capture provenance and reporting unsupported encodings. |
-| REQ-J1939-004 | P1 | Proposed | Expose route-scoped J1939 via the protocol host, with independent lifecycle and no transmit authority; verify discovery, disabled and stale handles and foreign-route exclusion. |
-| REQ-J1939-005 | P1 | Proposed | Integrate explicit logical-channel configuration, passive live/replay/Trace inspection, PGN-aware DBC/SPN definitions and diagnostic views; verify independent sessions and Windows/Linux workflows. |
-| REQ-J1939-006 | P2 | Proposed | Provide passive destination-specific RTS/CTS analysis, address-management and active requests; active operations only through authorized service and scheduler contracts. Qualify protocol timing and hardware interoperability separately. |
+| REQ-J1939-001 | P1 | Accepted | Decode and encode 29-bit identifiers with canonical PDU1/PDU2 PGNs, priority, source and destination; verify identifier round trips and reject invalid inputs. |
+| REQ-J1939-002 | P1 | Accepted | Provide bounded passive J1939-21 BAM reassembly; verify exact payload, parallel senders, maximum size, timeout, malformed sequence and capture-loss invalidation. |
+| REQ-J1939-003 | P1 | Accepted | Decode global Address Claimed NAME, requested PGN and DM1 modern DTCs, retaining original capture provenance and reporting unsupported encodings. |
+| REQ-J1939-004 | P1 | Accepted | Expose route-scoped J1939 via the protocol host, with independent lifecycle and no transmit authority; verify discovery, disabled and stale handles and foreign-route exclusion. |
+| REQ-J1939-005 | P1 | Accepted | Integrate explicit logical-channel configuration, passive live/replay/Trace inspection, PGN-aware DBC/SPN definitions and diagnostic views; verify independent sessions and Windows/Linux workflows. |
+| REQ-J1939-006 | P2 | Accepted | Provide passive destination-specific RTS/CTS analysis, address-management and active requests; active operations only through authorized service and scheduler contracts. Qualify protocol timing and hardware interoperability separately. |
 
 J1939-22/CAN FD, ETP, the full J1939-73 diagnostic catalogue and licensed
 SAE Digital Annex data are outside this first increment.

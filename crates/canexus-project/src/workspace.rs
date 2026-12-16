@@ -81,6 +81,10 @@ pub struct WorkspacePage {
     pub widgets: Vec<WidgetInstance>,
     pub nodes: Vec<DockNode>,
     pub floating_groups: Vec<FloatingGroup>,
+    /// Widgets parked in the page toolbar, in toolbar order. A widget is
+    /// either docked exactly once or minimized; it keeps its identity and
+    /// configuration until explicitly removed.
+    pub minimized: Vec<String>,
 }
 
 /// Validated project workspace. Replace it transactionally via `new`.
@@ -145,7 +149,8 @@ fn valid_label(label: &str) -> bool {
 }
 
 impl WorkspaceDefinition {
-    /// Validates identities, resource bounds, and exactly-once dock placement.
+    /// Validates identities, resource bounds, and exactly-once placement of
+    /// every widget, either in a dock tree or in the minimized toolbar.
     pub fn new(active_page: String, pages: Vec<WorkspacePage>) -> Result<Self, LoadError> {
         if pages.is_empty() || pages.len() > MAX_WORKSPACE_PAGES {
             return Err(invalid("workspace must contain 1 to 32 pages"));
@@ -261,6 +266,16 @@ pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> Strin
     if let Some(root) = &page.root {
         string_field(out, "root", root);
     }
+    if !page.minimized.is_empty() {
+        out.push_str("minimized = [");
+        for (index, widget) in page.minimized.iter().enumerate() {
+            if index != 0 {
+                out.push_str(", ");
+            }
+            quote(out, widget);
+        }
+        out.push_str("]\n");
+    }
     for widget in &page.widgets {
         out.push_str("\n[[page.widgets]]\n");
         string_field(out, "id", &widget.id);
@@ -359,6 +374,14 @@ fn validate_page(page: &WorkspacePage) -> Result<(), LoadError> {
             ));
         }
         visit(&group.root, &nodes, &widgets, &mut visited, &mut placed, 1)?;
+    }
+    if page.minimized.len() > MAX_WORKSPACE_WIDGETS {
+        return Err(invalid("page exceeds workspace limits"));
+    }
+    for widget in &page.minimized {
+        if !widgets.contains(widget.as_str()) || !placed.insert(widget.as_str()) {
+            return Err(invalid("unknown or multiply placed minimized widget"));
+        }
     }
     if visited.len() != nodes.len() || placed.len() != widgets.len() {
         return Err(invalid("orphaned dock nodes or unplaced widgets"));
@@ -537,6 +560,7 @@ pub(crate) fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
             "widgets",
             "nodes",
             "floating_groups",
+            "minimized",
         ],
     )?;
     let floating = match t.get("floating") {
@@ -549,6 +573,19 @@ pub(crate) fn parse_page(value: &Value) -> Result<WorkspacePage, LoadError> {
         name: string(t, "name")?,
         floating,
         root: optional_string(t, "root")?,
+        minimized: match t.get("minimized") {
+            None => Vec::new(),
+            Some(Value::Array(values)) if values.len() <= MAX_WORKSPACE_WIDGETS => values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("minimized entries must be widget IDs"))
+                })
+                .collect::<Result<_, _>>()?,
+            _ => return Err(invalid("page minimized must be a bounded array")),
+        },
         widgets: array(t, "widgets", MAX_WORKSPACE_WIDGETS)?
             .iter()
             .map(parse_widget)

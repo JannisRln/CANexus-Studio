@@ -1,5 +1,7 @@
 # ADR-014 — Modular Git-friendly project storage
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Date:** 2026-12-09 · **Status:** Accepted owner direction for independently discovered pages and direct prototype cutover; detailed design and verification requirements proposed.
 
 ## Decision
@@ -39,20 +41,20 @@ Retain baseline bytes and typed model per file. Track dirty objects, save only c
 
 Validate the candidate graph before publishing. Use synced same-directory temporary files, optimistic baseline checks, atomic per-file replacement and no-clobber creation. Coordinate cooperating writers with a lock outside the checkout; no claim of protection against uncooperative external writers racing rename. Multi-file edits need preflight, deterministic write order and explicit per-file outcomes; filesystem rename does not give atomic multi-file transactions. On partial failure preserve drafts and report completed writes with retry/reload/recovery; never blindly roll back a colleague's changes. Ordinary page creation/editing should affect one file. No implicit writes on open, navigation, external refresh or monitor recovery.
 
-## Requirements (proposed detail)
+## Requirements (accepted detail, owner review 2026-12-16)
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-GIT-001 | P0 | Proposed | Automatically discover independently stored pages; adding a page changes only its new file. |
-| REQ-GIT-002 | P0 | Proposed | Required unique user-defined stable page names (no generated UUIDs), independent widget IDs and deterministic order; additions, renames and reorders do not rewrite unrelated objects. |
-| REQ-GIT-003 | P0 | Proposed | Minimal format-preserving field edits; no-op byte identity and deterministic generated text across platforms. |
-| REQ-GIT-004 | P0 | Proposed | One authoritative location per object; no global counters, timestamps, absolute checkout paths or redundant inventories. |
-| REQ-GIT-005 | P0 | Proposed | Bounded safe discovery and typed cross-file validation; reject duplicates, unsupported schemas and dangling references without destructive writes. |
-| REQ-GIT-006 | P0 | Proposed | Detect external changes; protect dirty drafts; merge independent fields only and surface unresolved conflicts. |
-| REQ-GIT-007 | P0 | Proposed | Atomic scoped writes, no-clobber creation, honest partial-failure reporting and recovery. |
-| REQ-GIT-008 | P0 | Proposed | Real Git diff and three-way merge regression tests on Windows/Linux; application runs without Git. |
-| REQ-GIT-009 | P0 | Proposed | Keep transient interaction, physical mapping, credentials and runtime state local; shared defaults explicit. |
-| REQ-GIT-010 | P0 | Proposed | Direct prototype cutover without migration; unsupported old layouts diagnosed, never silently converted or deleted. |
+| REQ-GIT-001 | P0 | Accepted | Automatically discover independently stored pages; adding a page changes only its new file. |
+| REQ-GIT-002 | P0 | Accepted | Required unique user-defined stable page names (no generated UUIDs), independent widget IDs and deterministic order; additions, renames and reorders do not rewrite unrelated objects. |
+| REQ-GIT-003 | P0 | Accepted | Minimal format-preserving field edits; no-op byte identity and deterministic generated text across platforms. |
+| REQ-GIT-004 | P0 | Accepted | One authoritative location per object; no global counters, timestamps, absolute checkout paths or redundant inventories. |
+| REQ-GIT-005 | P0 | Accepted | Bounded safe discovery and typed cross-file validation; reject duplicates, unsupported schemas and dangling references without destructive writes. |
+| REQ-GIT-006 | P0 | Accepted | Detect external changes; protect dirty drafts; merge independent fields only and surface unresolved conflicts. |
+| REQ-GIT-007 | P0 | Accepted | Atomic scoped writes, no-clobber creation, honest partial-failure reporting and recovery. |
+| REQ-GIT-008 | P0 | Accepted | Real Git diff and three-way merge regression tests on Windows/Linux; application runs without Git. |
+| REQ-GIT-009 | P0 | Accepted | Keep transient interaction, physical mapping, credentials and runtime state local; shared defaults explicit. |
+| REQ-GIT-010 | P0 | Accepted | Direct prototype cutover without migration; unsupported old layouts diagnosed, never silently converted or deleted. |
 
 ## Acceptance
 

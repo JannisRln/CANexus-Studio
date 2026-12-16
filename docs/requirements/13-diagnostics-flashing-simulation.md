@@ -1,5 +1,7 @@
 # Diagnostics, Flashing and ECU Simulation
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Accepted long-term product scope; detailed design proposed
 
 ## Accepted requirements
@@ -11,19 +13,19 @@
 | REQ-FLASH-001 | P2 | Accepted | Provide an extensible flashing framework supporting UDS and additional protocol/vendor flashing strategies through modules. |
 | REQ-SIM-001 | P2 | Accepted | Support a fully stateful virtual UDS ECU with configurable sessions, DIDs, DTCs, security state and script-driven behavior. |
 
-## Proposed detailed requirements
+## Detailed requirements (accepted 2026-12-16)
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-DIAG-009 | Proposed | Form and raw views operate on one request/session model and display source ECU, addressing, timings, NRC and transport frames. |
-| REQ-DIAG-010 | Proposed | Format importers normalize diagnostic descriptions into a typed internal diagnostic model and report unsupported features explicitly. |
-| REQ-DIAG-011 | Proposed | Manufacturer-proprietary format parsers are optional plugins; no compatibility promise until validated against licensed reference files. |
-| REQ-FLASH-002 | Proposed | Flash providers expose preconditions, image validation, transfer operations, timing, progress, cancellation boundaries, verification and post-flash validation. |
-| REQ-FLASH-003 | Proposed | Active flashing requires explicit approval of target ECU and firmware image, supported preflight checks and exclusive ownership of critical communication resources. |
-| REQ-FLASH-004 | Proposed | Interrupted flashing reports last known stage and recovery guidance; never imply that reset/cancellation is always safe. |
-| REQ-FLASH-005 | Proposed | Security material and unlock algorithms remain in authorized providers and local secret stores, not Git-versioned project files. |
-| REQ-SIM-002 | Proposed | Virtual ECU behavior has deterministic state transitions, service responses, timers, fault injection and traceability. |
-| REQ-SIM-003 | Proposed | Simulator can reset, snapshot configuration and run against Virtual CAN/ISO-TP for headless regression tests. |
+| REQ-DIAG-009 | Accepted | Form and raw views operate on one request/session model and display source ECU, addressing, timings, NRC and transport frames. |
+| REQ-DIAG-010 | Accepted | Format importers normalize diagnostic descriptions into a typed internal diagnostic model and report unsupported features explicitly. |
+| REQ-DIAG-011 | Accepted | Manufacturer-proprietary format parsers are optional plugins; no compatibility promise until validated against licensed reference files. |
+| REQ-FLASH-002 | Accepted | Flash providers expose preconditions, image validation, transfer operations, timing, progress, cancellation boundaries, verification and post-flash validation. |
+| REQ-FLASH-003 | Accepted | Active flashing requires explicit approval of target ECU and firmware image, supported preflight checks and exclusive ownership of critical communication resources. |
+| REQ-FLASH-004 | Accepted | Interrupted flashing reports last known stage and recovery guidance; never imply that reset/cancellation is always safe. |
+| REQ-FLASH-005 | Accepted | Security material and unlock algorithms remain in authorized providers and local secret stores, not Git-versioned project files. |
+| REQ-SIM-002 | Accepted | Virtual ECU behavior has deterministic state transitions, service responses, timers, fault injection and traceability. |
+| REQ-SIM-003 | Accepted | Simulator can reset, snapshot configuration and run against Virtual CAN/ISO-TP for headless regression tests. |
 
 ## Acceptance criteria
 

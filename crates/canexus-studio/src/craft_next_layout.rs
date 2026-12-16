@@ -262,6 +262,7 @@ mod tests {
                 width: 400,
                 height: 300,
             }],
+            minimized: Vec::new(),
         }
     }
 

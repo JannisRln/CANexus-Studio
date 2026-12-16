@@ -322,7 +322,7 @@ Share underlying runtime source identity, timestamps, service lifecycle and qual
 - Reader/writer capabilities of the selected standard recording format.
 - Operational observability/UI design for provider-capacity and quality diagnostics.
 
-**Status:** Recommended architecture recorded; detailed REQ-MEAS requirements remain Proposed, not Implemented or Verified.
+**Status:** Architecture and REQ-MEAS-001–030 accepted by the owner on 2026-12-16 (DEV-DEC-042); not Implemented or Verified.
 
 ## Owner refinement (2026-12-15)
 

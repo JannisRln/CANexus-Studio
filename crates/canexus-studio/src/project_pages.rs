@@ -908,9 +908,12 @@ fn project(
 ) -> Result<Projection, String> {
     let mut used = HashSet::new();
     let mut trace_count = 0;
+    // Minimized widgets keep their portable instance but get no renderer,
+    // view state or subscriptions until restored.
     let bindings = page
         .widgets
         .iter()
+        .filter(|instance| !page.minimized.contains(&instance.id))
         .cloned()
         .map(|instance| {
             if instance.kind == "builtin.trace" {
@@ -981,6 +984,7 @@ fn empty_page(id: &str, name: &str) -> WorkspacePage {
         widgets: Vec::new(),
         nodes: Vec::new(),
         floating_groups: Vec::new(),
+        minimized: Vec::new(),
     }
 }
 
@@ -1265,6 +1269,112 @@ pub(crate) enum PageAction {
     Window(WindowCommand),
     /// Insert the editable XCP page template (REQ-XCP-UX-001) and select it.
     AddXcpWorkspace,
+    /// Duplicate a widget next to the original on its own page.
+    DuplicateWidget(String),
+    /// Ask for a widget name or a delete confirmation; changes nothing yet.
+    Dialog(WidgetDialog),
+}
+
+/// Modal widget dialogs, shown once per frame by the main window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum WidgetDialog {
+    Rename { widget: String, draft: String },
+    Delete { widget: String },
+}
+
+/// Validate a draft against the portable workspace label contract.
+fn valid_widget_title(title: &str) -> bool {
+    !title.trim().is_empty() && title.len() <= 256 && !title.chars().any(char::is_control)
+}
+
+/// Shared "More" menu entries of a widget: rename, duplicate and the only
+/// path to permanent deletion. Used by the tab strip, the maximized chrome
+/// row and the minimized-widget toolbar.
+fn widget_more_entries(
+    ui: &mut egui::Ui,
+    widget: &WidgetInstance,
+    restore: Option<&WorkspacePage>,
+) -> Option<PageAction> {
+    let mut action = None;
+    if let Some(page) = restore {
+        if ui
+            .add(icon_button(ToolbarIcon::Restore, "Restore widget"))
+            .clicked()
+        {
+            action = Some(PageAction::Workspace(WorkspaceCommand::RestoreWidget {
+                widget: widget.id.clone(),
+                tabs: target_tabs(page),
+            }));
+            ui.close();
+        }
+    }
+    if ui.add(icon_button(ToolbarIcon::Edit, "Rename…")).clicked() {
+        action = Some(PageAction::Dialog(WidgetDialog::Rename {
+            widget: widget.id.clone(),
+            draft: widget.title.clone(),
+        }));
+        ui.close();
+    }
+    if ui
+        .add(icon_button(ToolbarIcon::Copy, "Duplicate"))
+        .clicked()
+    {
+        action = Some(PageAction::DuplicateWidget(widget.id.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui
+        .add(icon_button(ToolbarIcon::Delete, "Delete widget…"))
+        .on_hover_text("Permanently remove this widget and its settings from the page")
+        .clicked()
+    {
+        action = Some(PageAction::Dialog(WidgetDialog::Delete {
+            widget: widget.id.clone(),
+        }));
+        ui.close();
+    }
+    action
+}
+
+/// Toolbar of the page's minimized widgets. A click restores a widget; its
+/// context menu offers the shared widget actions. Hidden when empty.
+fn minimized_toolbar(ui: &mut egui::Ui, page: &WorkspacePage) -> Option<PageAction> {
+    if page.minimized.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    egui::ScrollArea::horizontal()
+        .id_salt(("minimized-widgets", &page.id))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.weak("Minimized");
+                for id in &page.minimized {
+                    let Some(widget) = page.widgets.iter().find(|widget| &widget.id == id) else {
+                        continue;
+                    };
+                    ui.push_id(id, |ui| {
+                        let chip = ui
+                            .add(icon_button(widget_icon(&widget.kind), &widget.title))
+                            .on_hover_text(
+                                "Click to restore this widget; right-click for more actions",
+                            );
+                        if chip.clicked() {
+                            action = Some(PageAction::Workspace(WorkspaceCommand::RestoreWidget {
+                                widget: widget.id.clone(),
+                                tabs: target_tabs(page),
+                            }));
+                        }
+                        ds::form_context_menu(&chip, |ui| {
+                            if let Some(chosen) = widget_more_entries(ui, widget, Some(page)) {
+                                action = Some(chosen);
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    action
 }
 
 fn drop_on_page(
@@ -1680,7 +1790,14 @@ fn page_menu(
 /// Presentation-only requests emitted by widget chrome.
 pub(crate) enum WidgetChromeAction {
     ToggleMaximize(Panel),
-    Close(String),
+    /// A workspace action: minimize, duplicate or a widget dialog.
+    Page(PageAction),
+}
+
+fn minimize_action(binding: &Binding) -> WidgetChromeAction {
+    WidgetChromeAction::Page(PageAction::Workspace(WorkspaceCommand::MinimizeWidget {
+        widget: binding.instance.id.clone(),
+    }))
 }
 
 /// Side length of one square chrome icon button (matches `toolbar_icon`).
@@ -1688,9 +1805,9 @@ fn widget_chrome_icon_side(ui: &egui::Ui) -> f32 {
     ui.spacing().interact_size.y.max(24.0)
 }
 
-/// Width reserved for the two icon actions at the right edge of the chrome.
+/// Width reserved for the three icon actions at the right edge of the chrome.
 fn widget_chrome_actions_width(ui: &egui::Ui) -> f32 {
-    2.0 * widget_chrome_icon_side(ui) + 2.0 * ui.spacing().item_spacing.x
+    3.0 * widget_chrome_icon_side(ui) + 3.0 * ui.spacing().item_spacing.x
 }
 
 pub(crate) fn widget_chrome(
@@ -1714,6 +1831,18 @@ pub(crate) fn widget_chrome(
             source: page.to_owned(),
             widget: binding.instance.id.clone(),
         }));
+        if toolbar_icon(
+            ui,
+            ToolbarIcon::Minimize,
+            &format!("Minimize widget {}", binding.title()),
+            "Minimize to the page toolbar; settings and measurement are kept",
+            None,
+            true,
+        )
+        .clicked()
+        {
+            action = Some(minimize_action(binding));
+        }
         let (icon, label) = if maximized {
             (ToolbarIcon::Restore, "Restore")
         } else {
@@ -1731,18 +1860,19 @@ pub(crate) fn widget_chrome(
         {
             action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
         }
-        if toolbar_icon(
+        let more = toolbar_icon(
             ui,
-            ToolbarIcon::Close,
-            &format!("Close widget {}", binding.title()),
-            "Close this widget; measurement continues",
+            ToolbarIcon::More,
+            &format!("More actions for {}", binding.title()),
+            "Rename, duplicate or delete this widget",
             None,
             true,
-        )
-        .clicked()
-        {
-            action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
-        }
+        );
+        egui::Popup::menu(&more).show(|ui| {
+            if let Some(chosen) = widget_more_entries(ui, &binding.instance, None) {
+                action = Some(WidgetChromeAction::Page(chosen));
+            }
+        });
     });
     action
 }
@@ -1807,6 +1937,16 @@ pub(crate) fn widget_header_actions(
             }));
             if compact_icon(
                 ui,
+                ToolbarIcon::Minimize,
+                &format!("Minimize widget {title}"),
+                "Minimize to the page toolbar; settings and measurement are kept",
+            )
+            .clicked()
+            {
+                action = Some(minimize_action(binding));
+            }
+            if compact_icon(
+                ui,
                 ToolbarIcon::Maximize,
                 &format!("Maximize {title}"),
                 "Maximize this widget",
@@ -1815,16 +1955,17 @@ pub(crate) fn widget_header_actions(
             {
                 action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
             }
-            if compact_icon(
+            let more = compact_icon(
                 ui,
-                ToolbarIcon::Close,
-                &format!("Close widget {title}"),
-                "Close this widget; measurement continues",
-            )
-            .clicked()
-            {
-                action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
-            }
+                ToolbarIcon::More,
+                &format!("More actions for {title}"),
+                "Rename, duplicate or delete this widget",
+            );
+            egui::Popup::menu(&more).show(|ui| {
+                if let Some(chosen) = widget_more_entries(ui, &binding.instance, None) {
+                    action = Some(WidgetChromeAction::Page(chosen));
+                }
+            });
         });
     });
     action
@@ -1843,6 +1984,8 @@ pub(crate) struct ProjectPages {
     widget_title: String,
     target_page: String,
     widget_transfer_open: bool,
+    /// Pending rename or delete confirmation; never changes the model itself.
+    dialog: Option<WidgetDialog>,
     maximized: Option<Panel>,
     windows: WindowPlacement,
     pub(crate) detached: Vec<DetachedPage>,
@@ -1857,7 +2000,18 @@ fn capture_projection(
     directory: &Path,
 ) -> Result<(WorkspacePage, Vec<Binding>, Graph), String> {
     let mut bindings = old_bindings.to_vec();
-    bindings.retain(|binding| layout.contains(&binding.panel));
+    // A widget that left the dock without an explicit command is minimized,
+    // never silently dropped: only an explicit delete removes an instance.
+    let mut minimized = old_page.minimized.clone();
+    let mut parked = Vec::new();
+    bindings.retain(|binding| {
+        let docked = layout.contains(&binding.panel);
+        if !docked && old_page.widgets.iter().any(|w| w.id == binding.instance.id) {
+            minimized.push(binding.instance.id.clone());
+            parked.push(binding.instance.clone());
+        }
+        docked
+    });
     // Preserve the model's instance order; append newly opened legacy widgets.
     for panel in layout.panels().into_iter().copied() {
         if bindings.iter().any(|binding| binding.panel == panel) {
@@ -1921,10 +2075,30 @@ fn capture_projection(
     }
     let graph = graph(layout, &bindings)?;
     let mut page = old_page.clone();
-    page.widgets = bindings
+    // Keep the page's instance order; minimized instances stay unchanged.
+    let mut widgets: Vec<WidgetInstance> = old_page
+        .widgets
         .iter()
-        .map(|binding| binding.instance.clone())
+        .filter_map(|old| {
+            bindings
+                .iter()
+                .map(|binding| &binding.instance)
+                .chain(&parked)
+                .find(|instance| instance.id == old.id)
+                .cloned()
+                .or_else(|| old_page.minimized.contains(&old.id).then(|| old.clone()))
+        })
         .collect();
+    for binding in &bindings {
+        if !widgets
+            .iter()
+            .any(|widget| widget.id == binding.instance.id)
+        {
+            widgets.push(binding.instance.clone());
+        }
+    }
+    page.widgets = widgets;
+    page.minimized = minimized;
     if &graph != old_graph {
         page.root.clone_from(&graph.root);
         page.nodes.clone_from(&graph.nodes);
@@ -1970,6 +2144,7 @@ impl ProjectPages {
                 widget_title: String::new(),
                 target_page: String::new(),
                 widget_transfer_open: false,
+                dialog: None,
                 maximized: None,
                 windows,
                 detached,
@@ -2331,6 +2506,126 @@ impl ProjectPages {
         let mut model = self.model.clone();
         windows.apply(&mut model, command)?;
         self.install_model(model, windows, false)
+    }
+
+    /// Open a widget dialog; the model changes only when it is confirmed.
+    pub(crate) fn open_dialog(&mut self, dialog: WidgetDialog) {
+        self.dialog = Some(dialog);
+    }
+
+    /// Duplicate a widget, docked next to the original on its own page.
+    pub(crate) fn duplicate_widget(
+        &mut self,
+        widget: &str,
+    ) -> Result<(Layout<Panel>, Views), String> {
+        let (page, instance) = self
+            .model
+            .pages()
+            .iter()
+            .find_map(|page| {
+                page.widgets
+                    .iter()
+                    .find(|instance| instance.id == widget)
+                    .map(|instance| (page, instance))
+            })
+            .ok_or("Unknown widget")?;
+        let command = WorkspaceCommand::DuplicateWidget {
+            widget: widget.to_owned(),
+            new_id: fresh_id()?,
+            title: format!("{} copy", instance.title),
+            page: page.id.clone(),
+            tabs: target_tabs(page),
+        };
+        self.apply(command)
+    }
+
+    /// Render the pending widget dialog once per frame. Returns the confirmed
+    /// workspace command: a rename, or the explicit permanent deletion.
+    pub(crate) fn widget_dialog(&mut self, ctx: &egui::Context) -> Option<WorkspaceCommand> {
+        let dialog = self.dialog.as_mut()?;
+        let widget = match dialog {
+            WidgetDialog::Rename { widget, .. } | WidgetDialog::Delete { widget } => widget.clone(),
+        };
+        let Some(instance) = self
+            .model
+            .pages()
+            .iter()
+            .flat_map(|page| &page.widgets)
+            .find(|instance| instance.id == widget)
+            .cloned()
+        else {
+            self.dialog = None;
+            return None;
+        };
+        let mut command = None;
+        let mut close = false;
+        let modal =
+            egui::Modal::new(egui::Id::unique("widget-dialog").with(&widget)).show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                match dialog {
+                    WidgetDialog::Rename { draft, .. } => {
+                        ui.heading("Rename widget");
+                        let field = ds::text_field(
+                            ui,
+                            "Widget name",
+                            egui::TextEdit::singleline(draft).char_limit(256),
+                            false,
+                        );
+                        if !field.has_focus() && ui.memory(|memory| memory.focused().is_none()) {
+                            field.request_focus();
+                        }
+                        let title = draft.trim().to_owned();
+                        let valid = valid_widget_title(&title);
+                        if !valid {
+                            ds::note(ui, "Enter a nonempty name of at most 256 bytes.");
+                        }
+                        let changed = valid && title != instance.title;
+                        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        ui.horizontal(|ui| {
+                            if (ds::button(ui, ButtonKind::Primary, "Rename", changed).clicked()
+                                || enter)
+                                && changed
+                            {
+                                command = Some(WorkspaceCommand::RenameWidget {
+                                    widget: widget.clone(),
+                                    title,
+                                });
+                            }
+                            close |=
+                                ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                        });
+                    }
+                    WidgetDialog::Delete { .. } => {
+                        ui.heading("Delete widget?");
+                        ui.label(format!(
+                            "\"{}\" and its settings are removed from the page. Minimize keeps a \
+                         widget instead. The page file changes when the project is saved.",
+                            instance.title
+                        ));
+                        ui.horizontal(|ui| {
+                            if ds::icon_button(
+                                ui,
+                                ButtonKind::Destructive,
+                                ToolbarIcon::Delete,
+                                "Delete widget",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                command = Some(WorkspaceCommand::RemoveWidget {
+                                    widget: widget.clone(),
+                                });
+                            }
+                            close |=
+                                ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                        });
+                    }
+                }
+            });
+        if close || command.is_some() || modal.should_close() {
+            self.dialog = None;
+        }
+        command
     }
 
     /// Add an ordinary, editable page preconfigured with the XCP tool widgets.
@@ -2768,6 +3063,11 @@ impl ProjectPages {
                 });
             });
         });
+        if self.has_root_pages() {
+            if let Some(chosen) = minimized_toolbar(ui, active_page(&self.model)) {
+                window_action = Some(chosen);
+            }
+        }
         if self.has_root_pages() && self.widget_transfer_open && self.model.pages().len() > 1 {
             let page = active_page(&self.model);
             ui.label("Drag a widget to another page tab, or use Manage widget with the keyboard.");
@@ -3153,6 +3453,9 @@ impl DetachedPage {
                 });
             });
         });
+        if let Some(chosen) = minimized_toolbar(ui, page) {
+            action = Some(chosen);
+        }
         action
     }
 }
@@ -4305,5 +4608,151 @@ mod tests {
             .panel();
         assert!(restored.layout.floating[0].contains(&restored_inspector));
         assert!(restored.layout.floating[0].native.is_none());
+    }
+
+    #[test]
+    fn minimizing_keeps_identity_and_settings_and_restores_the_same_widget() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let before = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.instance.id == "signals-1")
+            .unwrap()
+            .clone();
+        let (layout, _) = pages
+            .apply(WorkspaceCommand::MinimizeWidget {
+                widget: "signals-1".into(),
+            })
+            .unwrap();
+        assert!(!layout.contains(&before.panel()));
+        assert!(pages
+            .bindings
+            .iter()
+            .all(|binding| binding.instance.id != "signals-1"));
+        let page = active_page(pages.model());
+        assert_eq!(page.minimized, ["signals-1"]);
+        let kept = page.widgets.iter().find(|w| w.id == "signals-1").unwrap();
+        assert_eq!(kept, &before.instance);
+
+        // Capturing the layout while minimized never drops the instance.
+        let views = Views::default();
+        pages.capture(&layout, &views).unwrap();
+        assert!(active_page(pages.model())
+            .widgets
+            .iter()
+            .any(|w| w.id == "signals-1"));
+
+        let page = active_page(pages.model()).clone();
+        let (layout, _) = pages
+            .apply(WorkspaceCommand::RestoreWidget {
+                widget: "signals-1".into(),
+                tabs: target_tabs(&page),
+            })
+            .unwrap();
+        let after = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.instance.id == "signals-1")
+            .unwrap();
+        assert_eq!(after.panel(), before.panel());
+        assert_eq!(after.instance, before.instance);
+        assert!(layout.contains(&after.panel()));
+        assert!(active_page(pages.model()).minimized.is_empty());
+    }
+
+    #[test]
+    fn a_widget_leaving_the_dock_without_a_command_is_minimized_not_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, mut layout, views) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let panel = pages
+            .bindings
+            .iter()
+            .find(|binding| binding.instance.id == "stats-1")
+            .unwrap()
+            .panel();
+        layout
+            .apply(craft_ui::docking::Action::Close { panel })
+            .unwrap();
+        pages.capture(&layout, &views).unwrap();
+        let page = active_page(pages.model());
+        assert_eq!(page.minimized, ["stats-1"]);
+        assert!(page.widgets.iter().any(|w| w.id == "stats-1"));
+    }
+
+    #[test]
+    fn duplicate_and_explicit_delete_are_separate_from_minimize() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let count = active_page(pages.model()).widgets.len();
+        pages.duplicate_widget("trigger-1").unwrap();
+        let page = active_page(pages.model());
+        assert_eq!(page.widgets.len(), count + 1);
+        let copy = page.widgets.last().unwrap();
+        assert_eq!(copy.kind, "builtin.trigger");
+        assert_eq!(copy.title, "Trigger copy");
+        assert_ne!(copy.id, "trigger-1");
+
+        // A dialog alone never changes the model.
+        pages.open_dialog(WidgetDialog::Delete {
+            widget: "trigger-1".into(),
+        });
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            assert!(pages.widget_dialog(ui.ctx()).is_none());
+        });
+        output.textures_delta.clear();
+        assert!(active_page(pages.model())
+            .widgets
+            .iter()
+            .any(|w| w.id == "trigger-1"));
+        pages
+            .apply(WorkspaceCommand::MinimizeWidget {
+                widget: "trigger-1".into(),
+            })
+            .unwrap();
+        pages
+            .apply(WorkspaceCommand::RemoveWidget {
+                widget: "trigger-1".into(),
+            })
+            .unwrap();
+        let page = active_page(pages.model());
+        assert!(page.minimized.is_empty());
+        assert!(page.widgets.iter().all(|w| w.id != "trigger-1"));
+    }
+
+    #[test]
+    fn minimized_toolbar_lists_widgets_and_is_hidden_when_empty() {
+        let mut page = sample_project_workspace().unwrap().pages()[0].clone();
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            assert!(minimized_toolbar(ui, &page).is_none());
+        });
+        output.textures_delta.clear();
+        let mut workspace = WorkspaceDefinition::new(page.id.clone(), vec![page]).unwrap();
+        workspace
+            .apply(WorkspaceCommand::MinimizeWidget {
+                widget: "send-1".into(),
+            })
+            .unwrap();
+        page = workspace.pages()[0].clone();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            let top = ui.cursor().top();
+            assert!(minimized_toolbar(ui, &page).is_none());
+            assert!(ui.cursor().top() > top);
+        });
+        output.textures_delta.clear();
     }
 }

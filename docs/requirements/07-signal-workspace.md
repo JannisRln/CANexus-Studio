@@ -1,5 +1,7 @@
 # Unified Signal Explorer and Module-Specific Views
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Mixed
 
 ## Confirmed interaction model
@@ -16,16 +18,16 @@ A signal/object reference must include source module/plugin, network/session, so
 |---|---|---|---|
 | REQ-SIG-001 | P0 | Accepted | One Signal Explorer can discover and search data objects from all enabled modules. |
 | REQ-SIG-002 | P0 | Accepted | Modules can provide their own specialized detail panes, editors and actions. |
-| REQ-SIG-003 | P0 | Proposed | Explorer entries expose source, hierarchy, name, type, unit and availability, with optional live value. |
-| REQ-SIG-004 | P1 | Proposed | Browse by module, network, ECU/node, message, group or user favorites; search and filter incrementally. |
-| REQ-SIG-005 | P1 | Proposed | A typed capability model describes streamable, on-demand readable, writable, calibratable and diagnosable objects. |
-| REQ-SIG-006 | P1 | Proposed | Drag an appropriate object into a plot, value monitor or compatible panel; incompatible actions explain why. |
-| REQ-SIG-007 | P1 | Proposed | Multiple signals from different transports can share a plot or time cursor when clock correlation is known; uncertain correlation is reported. |
-| REQ-SIG-008 | P1 | Proposed | Objects are linked back to their DBC/ELF-DWARF/optional A2L/EDS/DCF or diagnostic description without changing source files. |
-| REQ-SIG-009 | P1 | Proposed | Each value retains validity/quality state (fresh, stale, unavailable, invalid) and source timestamp. |
-| REQ-SIG-010 | P1 | Proposed | Common explorer and plots remain functional when an optional protocol plugin is not installed; unavailable objects are signaled. |
-| REQ-SIG-011 | P1 | Proposed | Module-specific contextual operations are registered through capability-based commands, with explicit permission checks for writes. |
-| REQ-SIG-012 | P1 | Proposed | Favorites, recent objects and personal visualization preferences are user-local by default, not extra files in an ECU project. |
+| REQ-SIG-003 | P0 | Accepted | Explorer entries expose source, hierarchy, name, type, unit and availability, with optional live value. |
+| REQ-SIG-004 | P1 | Accepted | Browse by module, network, ECU/node, message, group or user favorites; search and filter incrementally. |
+| REQ-SIG-005 | P1 | Accepted | A typed capability model describes streamable, on-demand readable, writable, calibratable and diagnosable objects. |
+| REQ-SIG-006 | P1 | Accepted | Drag an appropriate object into a plot, value monitor or compatible panel; incompatible actions explain why. |
+| REQ-SIG-007 | P1 | Accepted | Multiple signals from different transports can share a plot or time cursor when clock correlation is known; uncertain correlation is reported. |
+| REQ-SIG-008 | P1 | Accepted | Objects are linked back to their DBC/ELF-DWARF/optional A2L/EDS/DCF or diagnostic description without changing source files. |
+| REQ-SIG-009 | P1 | Accepted | Each value retains validity/quality state (fresh, stale, unavailable, invalid) and source timestamp. |
+| REQ-SIG-010 | P1 | Accepted | Common explorer and plots remain functional when an optional protocol plugin is not installed; unavailable objects are signaled. |
+| REQ-SIG-011 | P1 | Accepted | Module-specific contextual operations are registered through capability-based commands, with explicit permission checks for writes. |
+| REQ-SIG-012 | P1 | Accepted | Favorites, recent objects and personal visualization preferences are user-local by default, not extra files in an ECU project. |
 | REQ-SIG-013 | P1 | Accepted | Formula and Python-computed signals are supported with defined units, timestamps and quality propagation. |
 
 ## Module-specific UX proposals
@@ -54,8 +56,8 @@ Mandatory module-specific widgets for MVP; polling rate controls; derived signal
 |---|---|---|
 | REQ-SIG-013 | Accepted | Users can create formula-based and Python-script-computed signals, respecting timestamp, unit and quality semantics. |
 | REQ-PLOT-001 | Accepted | Provide a professional signal plotter with multiple axes, synchronized timeline, zoom/pan, measurement cursors and markers. |
-| REQ-PLOT-002 | Proposed | Support large histories via downsampling/level-of-detail without discarding underlying measurements. |
-| REQ-PLOT-003 | Proposed | Plot configuration and cross-module time synchronization report unavailable or uncertain timing. |
+| REQ-PLOT-002 | Accepted | Support large histories via downsampling/level-of-detail without discarding underlying measurements. |
+| REQ-PLOT-003 | Accepted | Plot configuration and cross-module time synchronization report unavailable or uncertain timing. |
 
 Acceptance: plot DBC/XCP values on separate axes, use two cursors to read delta time and values; calculate a derived signal; a slow Python calculation never blocks acquisition; cyclic dependencies and invalid units show errors; zooming millions of samples remains responsive.
 

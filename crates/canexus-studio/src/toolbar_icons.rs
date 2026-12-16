@@ -70,6 +70,7 @@ pub enum ToolbarIcon {
     Terminal,
     Grip,
     FixedMode,
+    Minimize,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -640,6 +641,7 @@ pub fn paint_icon(
                 (-5.0, -5.0),
             ]);
         }
+        ToolbarIcon::Minimize => line(&[(-6.0, 5.0), (6.0, 5.0)]),
         ToolbarIcon::Maximize => {
             line(&[
                 (-6.0, -6.0),

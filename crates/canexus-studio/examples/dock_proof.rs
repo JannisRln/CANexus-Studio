@@ -194,6 +194,7 @@ fn fixture_page() -> WorkspacePage {
             },
         ],
         floating_groups: Vec::new(),
+        minimized: Vec::new(),
     }
 }
 

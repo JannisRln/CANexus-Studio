@@ -1,5 +1,7 @@
 # ADR-010 — Unified Measurement & Calibration Workspace UX
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Decision direction:** Confirmed in discussion (2026-11-08)  
 **Detailed requirements:** Proposed · **Revision:** 1.0  
 **Related:** [UX & Performance](02-ux-performance.md), [Signal Explorer](07-signal-workspace.md), [Measurement/Dashboards/Time](12-measurement-dashboard-time.md), [XCP](14-xcp-canopen.md), [Dockable Plugin Panels](16-ui-plugins-commands.md), [ADR-007 Modular Symbol/Metadata/Dashboard Files](19-adr-007-elf-dwarf-symbol-calibration.md), [ADR-009 Trace](20-adr-009-high-performance-can-trace.md)
@@ -176,48 +178,48 @@ Proposed logical Rust modules, not necessarily separate Cargo crates:
 
 UI panel code must not own XCP sessions or call blocking hardware I/O on the UI thread. A provider can be reused in GUI and headless contexts. Native plugin ABI is not the internal Rust trait ABI.
 
-## 9. Requirements (proposed detail)
+## 9. Requirements (accepted detail, owner review 2026-12-16)
 
 Earlier accepted requirements retain their original IDs and status. The following items are **Proposed**; all priority levels are also proposed until ratified.
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-WORK-001 | P0 | Proposed | Measurement and calibration panels can be independently docked, moved and reopened. |
-| REQ-WORK-002 | P0 | Proposed | Measurement/calibration session state is independent of transient panel lifecycle. |
-| REQ-WORK-003 | P0 | Proposed | Each shared dashboard is persisted in one dedicated file, per ADR-007. |
-| REQ-WORK-004 | P0 | Proposed | Compatible consumers of a measurement share an acquisition through the central measurement service. |
-| REQ-WORK-005 | P1 | Proposed | Live, replay and offline modes use common visualization models with source-specific capabilities. |
-| REQ-WORK-006 | P1 | Proposed | Panels can synchronize time cursors and markers with declared time-correlation quality. |
-| REQ-WORK-007 | P0 | Proposed | Closing a panel cannot stop an acquisition still needed by another panel, script or recorder. |
-| REQ-WORK-008 | P1 | Proposed | Saving one dashboard changes only that file; shared and personal state have distinct storage. |
-| REQ-WORK-009 | P1 | Proposed | Missing symbol references remain present and show actionable diagnostics. |
-| REQ-VIEW-001 | P0 | Proposed | Numeric Display supports multiple scalar/enum values, units, formats and data-quality states. |
-| REQ-VIEW-002 | P1 | Proposed | Bar/Gauge Display supports scaling and visible thresholds. |
-| REQ-VIEW-003 | P0 | Proposed | Time Plot provides multiple axes, zoom/pan, auto-follow, cursors and markers. |
-| REQ-VIEW-004 | P1 | Proposed | XY Plot defines sample pairing and uncertainty for differently timed input signals. |
-| REQ-VIEW-005 | P0 | Proposed | Displays distinguish fresh/stale/invalid/unavailable values and show age when relevant. |
-| REQ-VIEW-006 | P0 | Proposed | Visualization refresh is decoupled from capture and recording rates. |
-| REQ-VIEW-007 | P1 | Proposed | Plot cursors display value/time and interpolation or source quality at the chosen position. |
-| REQ-VIEW-008 | P1 | Proposed | Plot time navigation can synchronize with CAN Trace and other compatible views. |
-| REQ-CAL-001 | P0 | Proposed | Read, locally edit and explicitly write supported XCP scalar calibration parameters. |
-| REQ-CAL-002 | P0 | Proposed | Preserve separate last-read ECU value and user-edited draft value. |
-| REQ-CAL-003 | P1 | Proposed | Provide a 1D characteristic curve editor. |
-| REQ-CAL-004 | P1 | Proposed | Provide a map editor with value table and heatmap. |
-| REQ-CAL-005 | P2 | Proposed | Provide optional 3D map rendering. |
-| REQ-CAL-006 | P1 | Proposed | Support undo/redo of local calibration edits. |
-| REQ-CAL-007 | P1 | Proposed | Compare calibration datasets and highlight changed values. |
-| REQ-CAL-008 | P0 | Proposed | Distinguish XCP write response, error, optional readback and persistence state. |
-| REQ-CAL-009 | P1 | Proposed | Curve/map semantics derive axes, layout and conversions from explicitly validated metadata. |
-| REQ-CAL-010 | P0 | Proposed | No implicit ECU writes occur during editing, dashboard loading or source switching. |
-| REQ-CAL-011 | P0 | Proposed | Validate target data type, conversion, bounds and session binding before each write. |
-| REQ-CAL-012 | P0 | Proposed | Failed writes retain local draft values and display errors without false success. |
-| REQ-CAL-013 | P1 | Proposed | Optional readback compares observed ECU value with the desired target representation. |
-| REQ-CAL-014 | P1 | Proposed | Parameter tables can edit multiple parameters locally and issue explicit writes. |
-| REQ-CAL-015 | P1 | Proposed | Successful protocol write is not displayed as verified NVM persistence. |
-| REQ-UX-SYM-001 | P0 | Proposed | Provide fast search and hierarchical navigation across discoverable symbols. |
-| REQ-UX-SYM-002 | P1 | Proposed | Assign symbols to compatible measurement/calibration panels; precise gesture remains undecided. |
-| REQ-UX-SYM-003 | P1 | Proposed | Available actions derive from object capabilities such as readable, writable or streamable. |
-| REQ-UX-SYM-004 | P1 | Proposed | Common operations are accessible without unnecessary intermediate dialogs. |
+| REQ-WORK-001 | P0 | Accepted | Measurement and calibration panels can be independently docked, moved and reopened. |
+| REQ-WORK-002 | P0 | Accepted | Measurement/calibration session state is independent of transient panel lifecycle. |
+| REQ-WORK-003 | P0 | Accepted | Each shared dashboard is persisted in one dedicated file, per ADR-007. |
+| REQ-WORK-004 | P0 | Accepted | Compatible consumers of a measurement share an acquisition through the central measurement service. |
+| REQ-WORK-005 | P1 | Accepted | Live, replay and offline modes use common visualization models with source-specific capabilities. |
+| REQ-WORK-006 | P1 | Accepted | Panels can synchronize time cursors and markers with declared time-correlation quality. |
+| REQ-WORK-007 | P0 | Accepted | Closing a panel cannot stop an acquisition still needed by another panel, script or recorder. |
+| REQ-WORK-008 | P1 | Accepted | Saving one dashboard changes only that file; shared and personal state have distinct storage. |
+| REQ-WORK-009 | P1 | Accepted | Missing symbol references remain present and show actionable diagnostics. |
+| REQ-VIEW-001 | P0 | Accepted | Numeric Display supports multiple scalar/enum values, units, formats and data-quality states. |
+| REQ-VIEW-002 | P1 | Accepted | Bar/Gauge Display supports scaling and visible thresholds. |
+| REQ-VIEW-003 | P0 | Accepted | Time Plot provides multiple axes, zoom/pan, auto-follow, cursors and markers. |
+| REQ-VIEW-004 | P1 | Accepted | XY Plot defines sample pairing and uncertainty for differently timed input signals. |
+| REQ-VIEW-005 | P0 | Accepted | Displays distinguish fresh/stale/invalid/unavailable values and show age when relevant. |
+| REQ-VIEW-006 | P0 | Accepted | Visualization refresh is decoupled from capture and recording rates. |
+| REQ-VIEW-007 | P1 | Accepted | Plot cursors display value/time and interpolation or source quality at the chosen position. |
+| REQ-VIEW-008 | P1 | Accepted | Plot time navigation can synchronize with CAN Trace and other compatible views. |
+| REQ-CAL-001 | P0 | Accepted | Read, locally edit and explicitly write supported XCP scalar calibration parameters. |
+| REQ-CAL-002 | P0 | Accepted | Preserve separate last-read ECU value and user-edited draft value. |
+| REQ-CAL-003 | P1 | Accepted | Provide a 1D characteristic curve editor. |
+| REQ-CAL-004 | P1 | Accepted | Provide a map editor with value table and heatmap. |
+| REQ-CAL-005 | P2 | Accepted | Provide optional 3D map rendering. |
+| REQ-CAL-006 | P1 | Accepted | Support undo/redo of local calibration edits. |
+| REQ-CAL-007 | P1 | Accepted | Compare calibration datasets and highlight changed values. |
+| REQ-CAL-008 | P0 | Accepted | Distinguish XCP write response, error, optional readback and persistence state. |
+| REQ-CAL-009 | P1 | Accepted | Curve/map semantics derive axes, layout and conversions from explicitly validated metadata. |
+| REQ-CAL-010 | P0 | Accepted | No implicit ECU writes occur during editing, dashboard loading or source switching. |
+| REQ-CAL-011 | P0 | Accepted | Validate target data type, conversion, bounds and session binding before each write. |
+| REQ-CAL-012 | P0 | Accepted | Failed writes retain local draft values and display errors without false success. |
+| REQ-CAL-013 | P1 | Accepted | Optional readback compares observed ECU value with the desired target representation. |
+| REQ-CAL-014 | P1 | Accepted | Parameter tables can edit multiple parameters locally and issue explicit writes. |
+| REQ-CAL-015 | P1 | Accepted | Successful protocol write is not displayed as verified NVM persistence. |
+| REQ-UX-SYM-001 | P0 | Accepted | Provide fast search and hierarchical navigation across discoverable symbols. |
+| REQ-UX-SYM-002 | P1 | Accepted | Assign symbols to compatible measurement/calibration panels; precise gesture remains undecided. |
+| REQ-UX-SYM-003 | P1 | Accepted | Available actions derive from object capabilities such as readable, writable or streamable. |
+| REQ-UX-SYM-004 | P1 | Accepted | Common operations are accessible without unnecessary intermediate dialogs. |
 
 ## 10. Acceptance tests
 

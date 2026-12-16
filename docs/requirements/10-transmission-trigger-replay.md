@@ -1,5 +1,7 @@
 # Transmission, Triggers, Logging and Replay
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.6 · **Status:** Mixed: send modes confirmed, details proposed
 
 ## Confirmed decisions
@@ -19,24 +21,24 @@ Rationale: ordinary CAN analysis and diagnostics should not require redundant in
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
 | REQ-TX-001 | P0 | Accepted | Send one-shot, cyclic, sequence-based, signal-value-driven and trigger-initiated CAN transmissions. |
-| REQ-TX-002 | P1 | Proposed | A Send panel has an editable frame list with channel, ID, CAN/FD flags, DLC/data, enable state and descriptive name. |
-| REQ-TX-003 | P1 | Proposed | Configure cyclic interval, initial delay, repetition count, start/stop conditions and scheduling status. |
-| REQ-TX-004 | P1 | Proposed | Sequence steps may wait for a timer, matching RX frame, decoded signal expression or protocol response, with timeout/error branch. |
-| REQ-TX-005 | P1 | Proposed | Users can edit a DBC signal's physical/raw value and see resulting encoded payload, range checks and DLC/endianness before send. |
-| REQ-TX-006 | P1 | Proposed | Scheduler orders jobs predictably with documented timing limits; it never promises real-time guarantees beyond OS/adapter capability. |
-| REQ-TX-007 | P0 | Proposed | Distinguish read-only observation from active bus transmission. Active jobs are visible and can be stopped centrally. |
-| REQ-TX-008 | P1 | Proposed | Project open does not implicitly start transmissions; explicit enable/start required for automated sending. |
-| REQ-TX-009 | P1 | Proposed | TX jobs are stopped or safely disposed on project close, adapter disconnect, script cancellation and ownership loss. |
-| REQ-TX-010 | P1 | Proposed | All send operations emit observable TX request/result/error events for Trace and log; display whether timestamp reflects request or hardware confirmation. |
-| REQ-TX-011 | P1 | Proposed | Trigger builder combines time, frame, signal, bus error and logical AND/OR conditions. |
-| REQ-TX-012 | P1 | Proposed | Trigger actions may bookmark, notify, start/stop logging, start/stop a TX sequence or invoke permitted scripts. Owner change 2026-12-14 (DEV-DEC-034): a trigger may start a project script under the same gates as a manual script start; triggers may also evaluate the frames of an offline replay, but only after the user explicitly enables it (default off), and a replay firing never transmits or records. |
-| REQ-TX-013 | P1 | Proposed | Pre-trigger ring buffers preserve configured history and reveal truncation/drop conditions. |
-| REQ-TX-014 | P1 | Proposed | Logging and display filters have separately visible and independently configured scopes. |
-| REQ-TX-015 | P1 | Proposed | Recorder exposes file path, written events, dropped events, rate and storage errors; writes asynchronously. |
-| REQ-TX-016 | P1 | Proposed | Replay offers play/pause/seek/speed and loop over a time range; source timestamps are preserved. |
-| REQ-TX-017 | P1 | Proposed | Replay targets a virtual channel by default; transmission to real hardware requires a distinct user-confirmed action. |
-| REQ-TX-018 | P2 | Proposed | Users can export selected or filtered trace sections and import supported recording formats. |
-| REQ-TX-019 | P2 | Proposed | Automation can inject deterministic virtual traffic into a simulation session and capture machine-readable test evidence. |
+| REQ-TX-002 | P1 | Accepted | A Send panel has an editable frame list with channel, ID, CAN/FD flags, DLC/data, enable state and descriptive name. |
+| REQ-TX-003 | P1 | Accepted | Configure cyclic interval, initial delay, repetition count, start/stop conditions and scheduling status. |
+| REQ-TX-004 | P1 | Accepted | Sequence steps may wait for a timer, matching RX frame, decoded signal expression or protocol response, with timeout/error branch. |
+| REQ-TX-005 | P1 | Accepted | Users can edit a DBC signal's physical/raw value and see resulting encoded payload, range checks and DLC/endianness before send. |
+| REQ-TX-006 | P1 | Accepted | Scheduler orders jobs predictably with documented timing limits; it never promises real-time guarantees beyond OS/adapter capability. |
+| REQ-TX-007 | P0 | Accepted | Distinguish read-only observation from active bus transmission. Active jobs are visible and can be stopped centrally. |
+| REQ-TX-008 | P1 | Accepted | Project open does not implicitly start transmissions; explicit enable/start required for automated sending. |
+| REQ-TX-009 | P1 | Accepted | TX jobs are stopped or safely disposed on project close, adapter disconnect, script cancellation and ownership loss. |
+| REQ-TX-010 | P1 | Accepted | All send operations emit observable TX request/result/error events for Trace and log; display whether timestamp reflects request or hardware confirmation. |
+| REQ-TX-011 | P1 | Accepted | Trigger builder combines time, frame, signal, bus error and logical AND/OR conditions. |
+| REQ-TX-012 | P1 | Accepted | Trigger actions may bookmark, notify, start/stop logging, start/stop a TX sequence or invoke permitted scripts. Owner change 2026-12-14 (DEV-DEC-034): a trigger may start a project script under the same gates as a manual script start; triggers may also evaluate the frames of an offline replay, but only after the user explicitly enables it (default off), and a replay firing never transmits or records. |
+| REQ-TX-013 | P1 | Accepted | Pre-trigger ring buffers preserve configured history and reveal truncation/drop conditions. |
+| REQ-TX-014 | P1 | Accepted | Logging and display filters have separately visible and independently configured scopes. |
+| REQ-TX-015 | P1 | Accepted | Recorder exposes file path, written events, dropped events, rate and storage errors; writes asynchronously. |
+| REQ-TX-016 | P1 | Accepted | Replay offers play/pause/seek/speed and loop over a time range; source timestamps are preserved. |
+| REQ-TX-017 | P1 | Accepted | Replay targets a virtual channel by default; transmission to real hardware requires a distinct user-confirmed action. |
+| REQ-TX-018 | P2 | Accepted | Users can export selected or filtered trace sections and import supported recording formats (at least the REQ-CAN-014 set: ASC, BLF, CSV, MDF4). |
+| REQ-TX-019 | P2 | Accepted | Automation can inject deterministic virtual traffic into a simulation session and capture machine-readable test evidence. |
 | REQ-TX-020 | P0 | Accepted | Starting a measurement makes each successfully opened transmit-capable channel ready for ordinary authorized TX without a separate user-visible arm action or per-session physical-channel confirmation. Listen-only, capture-only, unavailable and faulted channels remain unable to transmit. |
 | REQ-TX-021 | P0 | Accepted | Interactive Generator (IG) is a normal built-in widget in the common catalog. Add, duplicate, move, float, maximize, redock and restore multiple independently configured instances on arbitrary pages and supported native windows. The legacy Send panel is consolidated into this widget, preserving manual, cyclic, trigger and sequence workflows and existing send-list import/export. |
 | REQ-TX-022 | P0 | Accepted | Each IG has a stable project widget identity and independently identified rows/sequence definitions. Use one measurement-owned TX service for IG, triggers, sequences and authorized protocol clients. Runtime identities and statuses cannot collide across widgets or measurement generations. No widget or window owns a scheduler, hardware connection or permission. |
@@ -73,10 +75,10 @@ Selection and validation of direct-write standard format, send scheduler jitter 
 | ID | Status | Requirement |
 |---|---|---|
 | REQ-LOG-001 | Accepted | Recording writes directly to an interoperable standard format, without mandatory conversion from a proprietary native format. |
-| REQ-LOG-002 | Proposed | Evaluate MDF4 against CAN/CAN FD data, stream writing, metadata, seek, replay, independent-reader compatibility and future network support. |
-| REQ-LOG-003 | Proposed | Bounded asynchronous recorder buffering reports drops/disk errors and keeps memory bounded across long recordings. |
-| REQ-LOG-004 | Proposed | Once started, the recorder writes a continuous stream of format-native chunks to the chosen destination. A recording may exceed the configured RAM budget and span multiple GiB. |
-| REQ-LOG-005 | Proposed | Users select a recording destination and may configure time- or size-based rollover. Recording storage settings are independent of the temporary Trace cache and its eviction policy. |
+| REQ-LOG-002 | Accepted | Evaluate MDF4 against CAN/CAN FD data, stream writing, metadata, seek, replay, independent-reader compatibility and future network support. |
+| REQ-LOG-003 | Accepted | Bounded asynchronous recorder buffering reports drops/disk errors and keeps memory bounded across long recordings. |
+| REQ-LOG-004 | Accepted | Once started, the recorder writes a continuous stream of format-native chunks to the chosen destination. A recording may exceed the configured RAM budget and span multiple GiB. |
+| REQ-LOG-005 | Accepted | Users select a recording destination and may configure time- or size-based rollover. Recording storage settings are independent of the temporary Trace cache and its eviction policy. |
 | REQ-LOG-006 | Accepted | Starting a measurement supports RAM-only analysis. Temporary disk-backed Trace history and durable file logging are independently optional. Either, both or neither can be enabled. |
 
 Acceptance: record sustained synthetic CAN FD traffic directly to the selected standard; reopen in CANexus and independent compatible software; compare IDs, payloads, flags and timestamps; interrupt recording and verify explicit recovery/error status; filtering only the display does not filter recorded frames. The specific standard and recovery strategy are still open.

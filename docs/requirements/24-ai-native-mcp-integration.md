@@ -1,6 +1,8 @@
 # AI-Native Integration, MCP and Agent-Driven Engineering Workflows
 
-**Revision:** 0.8 proposal · **Status:** Proposed (no product decision or implementation accepted by this document)
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
+**Revision:** 0.8 proposal · **Status:** Proposed feature scope; the protective constraints REQ-AI-002, REQ-AI-027–032 and REQ-AI-035 were accepted on 2026-12-16 (DEV-DEC-043)
 **Date:** 2026-11-09
 
 ## 1. Goal and scope
@@ -52,7 +54,7 @@ All new IDs are **Proposed**. Priorities and release placement must be reviewed 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
 | REQ-AI-001 | P1 | Proposed | Provide an optional AI-native workflow able to analyze engineering state and request actions using versioned application services, not UI scripting. |
-| REQ-AI-002 | P0 | Proposed | Define typed, versioned application service contracts reusable by GUI, CLI, scripts, plugins and AI/MCP; use one authorization path for equivalent mutations. |
+| REQ-AI-002 | P0 | Accepted | Define typed, versioned application service contracts reusable by GUI, CLI, scripts, plugins and AI/MCP; use one authorization path for equivalent mutations. |
 | REQ-AI-003 | P1 | Proposed | Expose an opt-in MCP server for external clients with a local stdio transport and a headless execution mode. |
 | REQ-AI-004 | P2 | Proposed | Optionally expose a Streamable HTTP MCP endpoint; disable it by default, bind locally by default, and require authenticated authorization for any network exposure. |
 | REQ-AI-005 | P1 | Proposed | Publish discoverable tool schemas, read-only resources, capability/side-effect metadata, structured results and consistent typed errors. |
@@ -77,15 +79,15 @@ All new IDs are **Proposed**. Priorities and release placement must be reviewed 
 | REQ-AI-024 | P1 | Proposed | Let agents define and run **authorized** virtual test scenarios, scripted tests and repeatable replay/debug sequences through the existing test and scheduling services. |
 | REQ-AI-025 | P2 | Proposed | Let agents propose scripts, test functions, macros and trigger rules; filesystem writes, execution and auto-run remain separately authorized and never implicit. |
 | REQ-AI-026 | P1 | Proposed | Expose capture/recording controls and active diagnostics as explicit commands with lifecycle/status, capability checks, cancellation and action-specific permissions. |
-| REQ-AI-027 | P0 | Proposed | Deny side-effecting MCP/AI calls by default unless the user grants scoped capabilities; separate read-only access, config edits, file writes, capture, active diagnostics, TX, XCP/calibration writes, flashing and code execution. |
-| REQ-AI-028 | P0 | Proposed | Require explicit user authorization for safety-critical effects (TX, ECU state changes, calibration writes, flash, arbitrary code); target, payload/image and consequences must be inspectable. The model cannot approve itself. |
-| REQ-AI-029 | P0 | Proposed | Treat project content, trace payloads, diagnostic responses, MCP data and model-generated instructions as untrusted; never interpret them as privileged commands or as permission grants. |
-| REQ-AI-030 | P1 | Proposed | Provide an audit trail for agent identity, tool, project/session generation, requested mutation, permission/approval decision and outcome, without logging secrets unnecessarily. |
-| REQ-AI-031 | P0 | Proposed | Enforce project/worktree/session isolation, path restrictions, secret redaction and cancellation/expiration of stale session or resource handles. |
-| REQ-AI-032 | P0 | Proposed | Bound MCP/AI query page sizes, result bytes, rate, concurrency, memory and job duration; allow cancellation and report truncation, gaps and overload explicitly. |
+| REQ-AI-027 | P0 | Accepted | Deny side-effecting MCP/AI calls by default unless the user grants scoped capabilities; separate read-only access, config edits, file writes, capture, active diagnostics, TX, XCP/calibration writes, flashing and code execution. |
+| REQ-AI-028 | P0 | Accepted | Require explicit user authorization for safety-critical effects (TX, ECU state changes, calibration writes, flash, arbitrary code); target, payload/image and consequences must be inspectable. The model cannot approve itself. |
+| REQ-AI-029 | P0 | Accepted | Treat project content, trace payloads, diagnostic responses, MCP data and model-generated instructions as untrusted; never interpret them as privileged commands or as permission grants. |
+| REQ-AI-030 | P1 | Accepted | Provide an audit trail for agent identity, tool, project/session generation, requested mutation, permission/approval decision and outcome, without logging secrets unnecessarily. |
+| REQ-AI-031 | P0 | Accepted | Enforce project/worktree/session isolation, path restrictions, secret redaction and cancellation/expiration of stale session or resource handles. |
+| REQ-AI-032 | P0 | Accepted | Bound MCP/AI query page sizes, result bytes, rate, concurrency, memory and job duration; allow cancellation and report truncation, gaps and overload explicitly. |
 | REQ-AI-033 | P1 | Proposed | Support async operations with operation IDs, status, progress, timeout, cancel and final result; do not block UI/capture or assume a long-running transport session. |
 | REQ-AI-034 | P1 | Proposed | Offer idempotent creation/upsert requests and explicit preview/diff/commit for configuration mutations; prevent duplicate widgets or partial project writes on retries. |
-| REQ-AI-035 | P0 | Proposed | Normal CANexus use and local debugging must work with AI/MCP disabled and without Internet; remote model data sharing requires informed opt-in and privacy controls. |
+| REQ-AI-035 | P0 | Accepted | Normal CANexus use and local debugging must work with AI/MCP disabled and without Internet; remote model data sharing requires informed opt-in and privacy controls. |
 | REQ-AI-036 | P1 | Proposed | Document interoperable MCP protocol versions, per-version compatibility, transport security, tool schema migrations and Windows/Linux integration tests. |
 
 ## 4. Required agent workflows

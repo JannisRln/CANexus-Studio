@@ -1,5 +1,7 @@
 # Scripting and Automation
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Proposed architecture, confirmed need for a scripting system
 
 ## Purpose
@@ -14,24 +16,24 @@ A scripting system complements the native **plugin system**. Native plugins prov
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-SCR-001 | P1 | Proposed | Scripts can be loaded, started, stopped, inspected and rerun from a dedicated Script Console/Manager. |
-| REQ-SCR-002 | P1 | Proposed | Script execution cannot block the UI event loop or core receive/recording pipeline. |
-| REQ-SCR-003 | P1 | Proposed | Scripts subscribe to typed events: CAN frame RX/TX, signal update, timer, channel state, recording state and module-specific events. |
-| REQ-SCR-004 | P1 | Proposed | Core services expose versioned APIs for channel discovery, receive subscriptions, safe send, logging, time and configuration. |
-| REQ-SCR-005 | P1 | Proposed | Module plugins may register additional script namespaces, types, events and commands (UDS, XCP, CANopen, future Ethernet). |
-| REQ-SCR-006 | P1 | Proposed | Scripts can send one-shot/cyclic frames, manage sequences and evaluate triggers through a shared transmission service when authorized. |
-| REQ-SCR-007 | P1 | Proposed | Script Manager shows running state, current tasks, outputs, error traces, cancellation and resource usage. |
-| REQ-SCR-008 | P1 | Proposed | Subscriptions use bounded queues with explicit overflow/drop reporting; slow scripts do not stall capture. |
-| REQ-SCR-009 | P1 | Proposed | Script timers, async operations and cancellation have documented lifecycle behavior on measurement stop, project close and device disconnect. |
-| REQ-SCR-010 | P1 | Proposed | An explicit permission model covers active transmission, calibration writes, ECU diagnostic writes, filesystem and network access. |
-| REQ-SCR-011 | P1 | Proposed | Script execution and auto-run are opt-in; project files never silently execute untrusted scripts on open. |
-| REQ-SCR-012 | P1 | Proposed | Script paths in the ECU project configuration are relative to the single CANexus project file; no mandatory CANexus script directory. |
-| REQ-SCR-013 | P1 | Proposed | Scripts use portable logical channel names, not machine-specific hardware paths. |
-| REQ-SCR-014 | P2 | Proposed | Scripts can run against virtual adapters/replay for deterministic regression tests without hardware. |
-| REQ-SCR-015 | P2 | Proposed | Test scripts can emit assertions, structured results and CI-compatible reports with source trace references. |
+| REQ-SCR-001 | P1 | Accepted | Scripts can be loaded, started, stopped, inspected and rerun from a dedicated Script Console/Manager. |
+| REQ-SCR-002 | P1 | Accepted | Script execution cannot block the UI event loop or core receive/recording pipeline. |
+| REQ-SCR-003 | P1 | Accepted | Scripts subscribe to typed events: CAN frame RX/TX, signal update, timer, channel state, recording state and module-specific events. |
+| REQ-SCR-004 | P1 | Accepted | Core services expose versioned APIs for channel discovery, receive subscriptions, safe send, logging, time and configuration. |
+| REQ-SCR-005 | P1 | Accepted | Module plugins may register additional script namespaces, types, events and commands (UDS, XCP, CANopen, future Ethernet). |
+| REQ-SCR-006 | P1 | Accepted | Scripts can send one-shot/cyclic frames, manage sequences and evaluate triggers through a shared transmission service when authorized. |
+| REQ-SCR-007 | P1 | Accepted | Script Manager shows running state, current tasks, outputs, error traces, cancellation and resource usage. |
+| REQ-SCR-008 | P1 | Accepted | Subscriptions use bounded queues with explicit overflow/drop reporting; slow scripts do not stall capture. |
+| REQ-SCR-009 | P1 | Accepted | Script timers, async operations and cancellation have documented lifecycle behavior on measurement stop, project close and device disconnect. |
+| REQ-SCR-010 | P1 | Accepted | An explicit permission model covers active transmission, calibration writes, ECU diagnostic writes, filesystem and network access. |
+| REQ-SCR-011 | P1 | Accepted | Script execution and auto-run are opt-in; project files never silently execute untrusted scripts on open. |
+| REQ-SCR-012 | P1 | Accepted | Script paths in the ECU project configuration are relative to the single CANexus project file; no mandatory CANexus script directory. |
+| REQ-SCR-013 | P1 | Accepted | Scripts use portable logical channel names, not machine-specific hardware paths. |
+| REQ-SCR-014 | P2 | Accepted | Scripts can run against virtual adapters/replay for deterministic regression tests without hardware. |
+| REQ-SCR-015 | P2 | Accepted | Test scripts can emit assertions, structured results and CI-compatible reports with source trace references. |
 | REQ-SCR-016 | P2 | Superseded | An optional full in-app editor was proposed but is superseded by external editor integration (REQ-SCR-023); only external editing is required. |
-| REQ-SCR-017 | P2 | Proposed | User scripts can subscribe to decoded signal updates and create user-defined signal calculations or triggers. |
-| REQ-SCR-018 | P2 | Proposed | A script API can register scoped commands/context menu actions; full custom UI widgets remain governed by the plugin SDK. |
+| REQ-SCR-017 | P2 | Accepted | User scripts can subscribe to decoded signal updates and create user-defined signal calculations or triggers. |
+| REQ-SCR-018 | P2 | Accepted | A script API can register scoped commands/context menu actions; full custom UI widgets remain governed by the plugin SDK. |
 
 ## Two extension layers
 
@@ -75,7 +77,7 @@ Supported CPython version/build and runtime packaging, exact cache representatio
 |---|---|---|
 | REQ-SCR-019 | Accepted | Python is the primary scripting language. |
 | REQ-SCR-020 | Accepted | Test automation supports both GUI execution and a headless CLI using the same core capabilities. |
-| REQ-SCR-021 | Proposed | CLI returns deterministic exit codes, machine-readable results and uses virtual hardware without opening Slint. |
+| REQ-SCR-021 | Accepted | CLI returns deterministic exit codes, machine-readable results and uses virtual hardware without opening Slint. |
 
 Acceptance: equivalent virtual-CAN script tests run in GUI and CLI with comparable outputs and matching pass/fail; slow Python callbacks cannot delay recording; opening an ECU project never executes untrusted scripts automatically. CPython version, dependencies and distribution remain design decisions; per-session process isolation and CPython are accepted.
 
@@ -98,10 +100,10 @@ Acceptance: equivalent virtual-CAN script tests run in GUI and CLI with comparab
 | REQ-SCR-028 | P1 | Accepted | Validate and compile script sources to reusable CPython bytecode before measurement start; prepare authorized workers, imports, callbacks, dependencies, bounded buffers and logical bindings before activation. Measurement-bound code must not require source compilation or interpreter startup on the measurement hot path. |
 | REQ-SCR-029 | P1 | Accepted | Python submits typed engineering jobs to existing Rust services; native Rust owns cyclic transmission, sequences, timers, filters, triggers, protocol timing and acquisition/recording operations. A submitted native job must not require a Python callback for each step or period. Use hardware scheduling when supported and qualified. |
 | REQ-SCR-030 | P1 | Accepted | Support CAPL-like typed event registration, with core-side subscription/filter preparation, batching, bounded delivery and explicit loss accounting. Script processing must not block acquisition or recording, and active jobs remain session-, client- and endpoint-authorized. |
-| REQ-SCR-031 | P1 | Proposed | A versioned, bounded native execution plan can express send, wait/deadline, typed event/signal conditions, bounded loops, branches, assertions, permitted protocol operations, logging and result reporting; validate and bind it before activation, without executing arbitrary Python in Rust. |
-| REQ-SCR-032 | P1 | Proposed | Separate command/control transport from a batched typed data transport behind stable service contracts; retain bounded JSON control initially and qualify binary IPC or shared memory only if benchmarks justify the complexity. |
-| REQ-SCR-033 | P1 | Proposed | Optimize supported numeric expressions, reductions and derived signals using native Rust kernels over typed batches; offer optional native Python extensions for isolated compute-only functions where profiling justifies them. |
-| REQ-SCR-034 | P1 | Proposed | Qualify preparation, native job scheduling, IPC and callback throughput/latency, cancellation and memory/CPU isolation with reproducible Windows/Linux measurements; publish reference workloads, configurations and results. |
+| REQ-SCR-031 | P1 | Accepted | A versioned, bounded native execution plan can express send, wait/deadline, typed event/signal conditions, bounded loops, branches, assertions, permitted protocol operations, logging and result reporting; validate and bind it before activation, without executing arbitrary Python in Rust. |
+| REQ-SCR-032 | P1 | Accepted | Separate command/control transport from a batched typed data transport behind stable service contracts; retain bounded JSON control initially and qualify binary IPC or shared memory only if benchmarks justify the complexity. |
+| REQ-SCR-033 | P1 | Accepted | Optimize supported numeric expressions, reductions and derived signals using native Rust kernels over typed batches; offer optional native Python extensions for isolated compute-only functions where profiling justifies them. |
+| REQ-SCR-034 | P1 | Accepted | Qualify preparation, native job scheduling, IPC and callback throughput/latency, cancellation and memory/CPU isolation with reproducible Windows/Linux measurements; publish reference workloads, configurations and results. |
 | REQ-SCR-035 | P1 | Accepted | Full standard Python programming semantics remain available in the supported CPython environment. A normal Python SDK is the primary authoring interface; native execution plans and declarative expressions are strictly optional optimizations, never prerequisites for scripts or tests. |
 | REQ-SCR-036 | P1 | Accepted | Provide event-driven, bounded script delivery without requiring periodic polling during live measurement. Support both individual callbacks and opt-in typed batches, with configurable maximum batch size/bytes and maximum flush delay, explicit ordering, timestamp provenance and consumer-specific loss. |
 | REQ-SCR-037 | P1 | Accepted | Design a low-copy typed buffer path for high-rate CAN, signal, XCP and future transport streams; support read-only buffer views and optional NumPy interoperability. Qualify binary IPC/shared memory and worker-local native SDK acceleration against a bounded baseline before making them required. |
