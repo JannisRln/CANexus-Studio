@@ -79,6 +79,7 @@ impl TraceProfile {
                 Column::Delta,
                 Column::Name,
                 Column::Interpretation,
+                Column::Change,
                 Column::Channel,
                 Column::Dir,
                 Column::Id,
@@ -102,6 +103,7 @@ impl TraceProfile {
                 Column::Delta,
                 Column::Name,
                 Column::Interpretation,
+                Column::Change,
                 Column::Channel,
                 Column::Dir,
                 Column::Id,
@@ -134,6 +136,7 @@ impl TraceProfile {
                 Column::Dlc,
                 Column::Length,
                 Column::Data,
+                Column::Change,
             ]),
             (Self::Raw, TraceMode::Fixed) => Some(&[
                 Column::Sequence,
@@ -932,6 +935,7 @@ mod tests {
                 let columns = profile.columns(mode).unwrap();
                 assert_eq!(columns[0], Column::Sequence, "{profile:?} {mode:?}");
                 assert!(columns.iter().all(|column| column.applies_in(mode)));
+                assert!(columns.contains(&Column::Change));
                 let mut unique = columns.to_vec();
                 unique.sort_by_key(|column| format!("{column:?}"));
                 unique.dedup();
