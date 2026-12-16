@@ -121,28 +121,35 @@ impl Query {
         None
     }
 
-    fn fuzzy(&self, value: &str) -> Option<(u32, Vec<Range<usize>>)> {
+    fn fuzzy(&self, value: &str, details: bool) -> Option<(u32, Vec<Range<usize>>)> {
         if self.subsequence.is_empty() {
             return None;
         }
         if !self.terms.is_empty() {
             let mut cursor = 0;
             let mut spans = Vec::new();
+            let mut matched = 0;
+            let mut matched_bytes = 0;
             for term in &self.terms {
                 let Some(m) = term.find_at(value, cursor) else {
                     break;
                 };
                 cursor = m.end();
-                spans.push(m.range());
+                matched += 1;
+                matched_bytes += m.len();
+                if details {
+                    spans.push(m.range());
+                }
             }
-            if spans.len() == self.terms.len() {
-                let gap = cursor - spans.iter().map(Range::len).sum::<usize>();
+            if matched == self.terms.len() {
+                let gap = cursor - matched_bytes;
                 return Some((4 + gap.min(4096) as u32, spans));
             }
         }
         let mut chars = value.char_indices();
         let mut spans: Vec<Range<usize>> = Vec::new();
         let mut gap = 0usize;
+        let mut previous_end = None;
         for &wanted in &self.subsequence {
             let (at, ch) = chars.find(|&(_, ch)| {
                 ch == wanted
@@ -150,19 +157,33 @@ impl Query {
                         && (ch.eq_ignore_ascii_case(&wanted)
                             || (!ch.is_ascii() && ch.to_lowercase().eq(wanted.to_lowercase()))))
             })?;
-            if let Some(last) = spans.last_mut() {
-                if at == last.end {
-                    last.end += ch.len_utf8();
-                    continue;
-                }
-                gap += at - last.end;
+            let end = at + ch.len_utf8();
+            if let Some(previous) = previous_end {
+                gap += at - previous;
             }
-            spans.push(at..at + ch.len_utf8());
+            if details {
+                if let Some(last) = spans.last_mut().filter(|last| at == last.end) {
+                    last.end = end;
+                } else {
+                    spans.push(at..end);
+                }
+            }
+            previous_end = Some(end);
         }
         Some((10 + gap.min(4096) as u32, spans))
     }
 
+    /// Match and collect display evidence for a visible result.
     pub fn matches(&self, fields: &Fields<'_>) -> Option<Hit> {
+        self.match_inner(fields, true)
+    }
+
+    /// Return the same rank without allocating highlight spans or evidence.
+    pub fn rank(&self, fields: &Fields<'_>) -> Option<u32> {
+        self.match_inner(fields, false).map(|hit| hit.rank)
+    }
+
+    fn match_inner(&self, fields: &Fields<'_>, details: bool) -> Option<Hit> {
         if self.pattern.is_none() {
             return Some(Hit {
                 rank: 0,
@@ -173,29 +194,38 @@ impl Query {
         let mut best = None;
         if let Some(range) = self.direct(fields.leaf) {
             let exact = range.len() == fields.leaf.len();
-            let spans = fields
-                .path
-                .strip_suffix(fields.leaf)
-                .map(|prefix| {
-                    std::iter::once(prefix.len() + range.start..prefix.len() + range.end).collect()
-                })
-                .unwrap_or_default();
+            let spans = if details {
+                fields
+                    .path
+                    .strip_suffix(fields.leaf)
+                    .map(|prefix| {
+                        std::iter::once(prefix.len() + range.start..prefix.len() + range.end)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             best = Some(Hit {
                 rank: if exact { 0 } else { 1 },
                 spans,
-                evidence: if exact { "Exact leaf" } else { "Leaf" }.into(),
+                evidence: if details {
+                    if exact { "Exact leaf" } else { "Leaf" }.into()
+                } else {
+                    String::new()
+                },
             });
         } else if let Some(range) = self.direct(fields.path) {
             best = Some(Hit {
                 rank: 2,
-                spans: vec![range],
-                evidence: "Path".into(),
+                spans: if details { vec![range] } else { Vec::new() },
+                evidence: if details { "Path".into() } else { String::new() },
             });
-        } else if let Some((rank, spans)) = self.fuzzy(fields.path) {
+        } else if let Some((rank, spans)) = self.fuzzy(fields.path, details) {
             best = Some(Hit {
                 rank,
                 spans,
-                evidence: "Fuzzy path".into(),
+                evidence: if details { "Fuzzy path".into() } else { String::new() },
             });
         }
         if best.as_ref().is_some_and(|hit| hit.rank <= 2) {
@@ -223,7 +253,7 @@ impl Query {
             }
             let rank = if self.direct(value).is_some() {
                 3
-            } else if let Some((score, _)) = self.fuzzy(value) {
+            } else if let Some((score, _)) = self.fuzzy(value, false) {
                 score + 1
             } else {
                 continue;
@@ -232,7 +262,7 @@ impl Query {
                 best = Some(Hit {
                     rank,
                     spans: vec![],
-                    evidence: format!("{label}: {value}"),
+                    evidence: if details { format!("{label}: {value}") } else { String::new() },
                 });
             }
         }
@@ -271,6 +301,29 @@ mod tests {
             leaf: path.rsplit('.').next().unwrap(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn rank_only_matches_full_evidence() {
+        let aliases = ["motor speed".to_string()];
+        for mode in [Mode::Literal, Mode::Word, Mode::Regex, Mode::Fuzzy] {
+            for case_sensitive in [false, true] {
+                for input in ["", "rpm", "eng rpm", "tgtRpm", "Éng", "motor", "float", r"\d+", "not found"] {
+                    let query = Query::new(input, &Options {
+                        mode, case_sensitive, types: true, units: true,
+                        descriptions: true, addresses: true,
+                    }).unwrap();
+                    for path in ["Éngine::engine[4].targetRPM", "motor.rpm", "rpm.target", "other"] {
+                        let fields = Fields {
+                            path, leaf: path.rsplit('.').next().unwrap(),
+                            aliases: &aliases, ty: "float32", unit: "rpm",
+                            address: "0x1234", description: "Speed",
+                        };
+                        assert_eq!(query.rank(&fields), query.matches(&fields).map(|h| h.rank));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
