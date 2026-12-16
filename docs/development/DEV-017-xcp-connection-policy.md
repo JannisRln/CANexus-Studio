@@ -1,0 +1,53 @@
+# DEV-017 / DEV-012 — Headless XCP connection policy supervisor
+
+2026-12-15 · Increment of the [XCP lifecycle contract](../requirements/xcp-session-lifecycle.md) for REQ-XCP-UX-010, REQ-XCP-UX-011 and REQ-XCP-UX-012 (all Accepted; no status promoted). Acceptance scenarios A10–A12 in [xcp-acceptance.md](../requirements/xcp-acceptance.md) remain open.
+
+## Scope
+
+`canexus_core::xcp::connection_policy::ConnectionSupervisor` is a deterministic, I/O-free per-ECU policy that decides when an active CONNECT or GET_STATUS may be *attempted*. It emits `Action::Connect`/`HealthCheck`/`Fence` with a session generation. Every action still passes the existing TX authorization and dispatch path (`can_lifecycle::CanCalibration`, `can_host`, TX scheduler). It owns no worker, timer, endpoint or permission. The runtime supplies monotonic time and current `Eligibility` gates on each call.
+
+| Contract rule | Implementation | Test |
+|---|---|---|
+| Manual connection default; passive activity is only a hint | `PolicyConfig::default().auto_connect == false`; `passive_activity` sets `Status::passive_hint` only | `manual_default_never_emits_requests` |
+| Active requests need running measurement, TX authorization, owned endpoint, healthy route, not listen-only; denied probes do not consume attempts | `Eligibility::blocker`; denied `request_connect` leaves the state unchanged; `poll` records `blocked_by` | `ineligible_requests_are_denied_without_state_change`, `auto_connect_waits_for_eligibility_without_consuming_attempts`, `connected_session_emits_no_health_check_when_gates_close` |
+| Fresh generation per attempt; stale results never revive a session | strictly increasing `Generation`; `StaleGeneration` / `UnexpectedResult` errors | `explicit_connect_opens_generation_and_rejects_stale_results`, `health_timeout_loses_session_and_auto_recovery_uses_new_generation` |
+| At most one outstanding control command | `Busy`; `poll` emits nothing while a command is outstanding | `retries_back_off_exponentially_and_are_capped`, `health_checks_are_suppressed_by_fresh_traffic_and_bounded` |
+| Opt-in auto-connect, bounded exponential backoff 1 s → 10 s (design values) | `retry_delay`, `next_attempt` in status | `retries_back_off_exponentially_and_are_capped`, `negative_connect_response_backs_off` |
+| Explicit disconnect suppresses retries until deliberate reconnect, also across a new measurement | `Suppression::ExplicitDisconnect` | `explicit_disconnect_suppresses_retries_until_deliberate_connect` |
+| Stop all latches suppression for the measurement; Measurement Stop revokes; both fence outstanding work | `Suppression::StopAll` / `MeasurementStopped`, `Action::Fence` | `stop_all_latches_suppression_until_new_measurement`, `stop_all_fences_outstanding_health_check`, `measurement_stop_revokes_and_does_not_resume_without_new_start` |
+| Health check only when connected and supported; suppressed by fresh traffic; timeout means loss | `health_interval`, `traffic`, `health_supported` | `health_checks_are_suppressed_by_fresh_traffic_and_bounded`, `health_unsupported_or_disabled_emits_nothing`, `manual_session_loss_is_not_retried` |
+| Recovery only when opted in; otherwise Lost/manual | `auto_reconnect`, `State::Lost` | `loss_without_auto_reconnect_stays_lost` |
+| Status instead of repeated modal errors | `Status` snapshot (`last_timeout`, `failed_attempts`, `next_attempt`, `blocked_by`) | covered by the tests above |
+
+## Increment 2 — host binding and virtual-ECU scenarios (2026-12-16)
+
+`canexus_core::xcp::supervised::SupervisedEndpoint` executes supervisor actions through `CanHost::submit` (scheduler admission and live `TxAuthorization` unchanged), maps host notices (`Connected`, `Status`, `Rejected`, `Disconnected`, other traffic) and failures (tick timeout, receive/confirm/submit errors) back to the supervisor, and fences the host owner on Stop all, Measurement Stop, explicit disconnect and supervisor timeouts. A new generation replaces the invalidated owner with `CanHost::renew` (DEV-DEC-037): same route reservation and endpoint, current artifact, idle recovery-required owner, and one response budget without routed traffic since the last dispatch/confirmation/response.
+
+Integration tests `crates/canexus-core/tests/xcp_supervised.rs` (real `CanHost`, `TxScheduler`, virtual ECU; partial A10–A12):
+
+| Test | Scenario |
+|---|---|
+| `manual_default_sends_nothing_while_measurement_runs` | A10: manual default, passive hint, zero frames over 10 s |
+| `unauthorized_or_listen_only_routes_never_transmit` | A11: no TX and no consumed attempts without authorization or in listen-only |
+| `explicit_connect_then_bounded_health_checks` | A11: one CONNECT, at most one GET_STATUS per health interval |
+| `auto_connect_joins_after_ecu_boot_with_fresh_generations` | A10/A11: ECU off → bounded backoff; ECU boots → renewed owner connects in a newer generation |
+| `ecu_reset_is_detected_and_recovered_in_a_new_generation` | A12: reset → GET_STATUS timeout → loss → renewed CONNECT |
+| `stop_all_fences_host_and_suppresses_until_new_measurement` | A12: Stop all fences the host owner, no frames until a new measurement |
+| `explicit_disconnect_stops_retries_of_an_unreachable_ecu` | A11: explicit disconnect cancels retries |
+| `renewal_requires_invalidated_owner_same_route_and_quiet_wire` | DEV-DEC-037 gates: `NotRecovering`, `RenewalMismatch`, `RouteNotQuiet` |
+
+## Boundaries and remaining gaps
+
+- Not yet wired into the desktop XCP widgets or the service dispatcher (the desktop does not yet run a production `CanHost`). Explicit disconnect sends one best-effort DISCONNECT only for an idle connected session under current gates (increment 3); otherwise it fences locally and reports `Step::LocalOnly` (remote state uncertain).
+- Recording/plot gap provenance, identity/DAQ revalidation after renewal and passive capture independence on real capture remain open (A10/A12 remainder).
+- Artifact change and ECU reset are reported by the runtime via `link_lost`; identity, address, capability and DAQ revalidation stay with the existing calibration owner.
+- Default durations are design values from the lifecycle contract and are not qualified bounds. No virtual-ECU end-to-end run, native GUI, hardware or timing evidence is claimed.
+- Next action: production desktop/service binding of `SupervisedEndpoint` to measurement Start/Stop/Stop all and the XCP Session Manager status.
+
+## Evidence
+
+Local Linux, Rust 1.100.0, base main `2a45bdd` (increment 2): `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2573 passed, 0 failed, 57 ignored (18 unit tests in `xcp::connection_policy`, 8 integration tests in `xcp_supervised`); `python scripts/check_project_state.py` valid. Windows CI pending.
+
+## Increment 3 — best-effort explicit DISCONNECT (2026-12-16)
+
+`SupervisedEndpoint::disconnect` now takes the TX context and gates. With an idle connected host session and all gates satisfied it admits exactly one XCP DISCONNECT through `CanHost::submit` (`Step::DisconnectSubmitted`); retries stay suppressed and a timeout only invalidates the owner. Without authorization, while a command is outstanding or when never connected it fences locally (`Step::LocalOnly`). Tests: `explicit_disconnect_of_connected_session_sends_one_disconnect`, `explicit_disconnect_without_authorization_fences_locally`, updated `explicit_disconnect_stops_retries_of_an_unreachable_ecu`.

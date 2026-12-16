@@ -141,6 +141,14 @@ pub enum Error {
     /// A project resource owner revoked the immutable artifact snapshot.
     ArtifactChanged,
     DuplicateTerminal,
+    /// Renewal needs an invalidated (recovery-required) owner.
+    NotRecovering,
+    /// Renewal needs the same route reservation and logical endpoint.
+    RenewalMismatch,
+    /// The route carried traffic too recently to exclude a stale response.
+    RouteNotQuiet {
+        until: Duration,
+    },
     Lifecycle(can_lifecycle::Error),
 }
 
@@ -262,6 +270,10 @@ struct Slot<'a> {
     route: CanEndpoint,
     owner: CanCalibration<'a>,
     validity: Option<ArtifactValidity>,
+    timeouts: Timeouts,
+    // Last host time an authorized request or a routed response touched the
+    // wire. Renewal waits one response budget after it (no transaction ID).
+    last_wire: Option<Duration>,
     // At most one terminal packet can precede its adapter report. A second
     // is a correlation failure, not another queue entry.
     early: Option<Observed<CanFrame>>,
@@ -288,6 +300,10 @@ impl Slot<'_> {
             return Err(error);
         }
         Ok(())
+    }
+
+    fn touch(&mut self, now: Duration) {
+        self.last_wire = Some(self.last_wire.map_or(now, |last| last.max(now)));
     }
 
     fn invalidate(&mut self, scheduler: &mut TxScheduler) {
@@ -324,9 +340,10 @@ impl Slot<'_> {
 
 /// Session-scoped routing table. The caller owns the immutable input
 /// artifacts, the scheduler and the physical route reservation. There is
-/// deliberately no route removal/reuse API: recovery requires a fresh host
-/// after draining the old adapter/capture boundary. Explicitly invalidate
-/// this host before dropping it.
+/// deliberately no route removal API. A new session generation on the same
+/// reserved route is only possible through [`CanHost::renew`] after the old
+/// owner was invalidated and the route stayed quiet for a response budget.
+/// Explicitly invalidate this host before dropping it.
 #[derive(Default)]
 pub struct CanHost<'a> {
     slots: Vec<Slot<'a>>,
@@ -416,8 +433,108 @@ impl<'a> CanHost<'a> {
             route,
             owner,
             validity,
+            timeouts,
+            last_wire: None,
             early: None,
         });
+        Ok(())
+    }
+
+    /// Fence and permanently invalidate one owner, withdrawing its queued
+    /// work. Other owners and route reservations are unaffected.
+    pub fn invalidate_endpoint(
+        &mut self,
+        endpoint: u64,
+        scheduler: &mut TxScheduler,
+    ) -> Result<(), Failure> {
+        self.slot(endpoint)?.invalidate(scheduler);
+        Ok(())
+    }
+
+    /// Replace an invalidated owner with a fresh one on the identical route
+    /// reservation, for an explicit or opted-in new session generation.
+    /// Requires one full response budget without routed traffic since the
+    /// last dispatch or response, so a late reply of the old generation
+    /// cannot be correlated with the new one. No pending command, write,
+    /// DAQ layout or consent of the old owner is carried over.
+    pub fn renew(
+        &mut self,
+        route: CanEndpoint,
+        artifact: &'a [u8],
+        definitions: Definitions,
+        config: calibration::Config<'a>,
+        timeouts: Timeouts,
+        now: Duration,
+    ) -> Result<(), Failure> {
+        self.renew_inner(route, artifact, None, definitions, config, timeouts, now)
+    }
+
+    /// Guarded variant of [`Self::renew`]; a revoked artifact is refused.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Mirrors register_guarded plus time"
+    )]
+    pub fn renew_guarded(
+        &mut self,
+        route: CanEndpoint,
+        artifact: GuardedArtifact<'a>,
+        definitions: Definitions,
+        config: calibration::Config<'a>,
+        timeouts: Timeouts,
+        now: Duration,
+    ) -> Result<(), Failure> {
+        self.renew_inner(
+            route,
+            artifact.bytes,
+            Some(artifact.validity),
+            definitions,
+            config,
+            timeouts,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "Shared renewal path")]
+    fn renew_inner(
+        &mut self,
+        route: CanEndpoint,
+        artifact: &'a [u8],
+        validity: Option<ArtifactValidity>,
+        definitions: Definitions,
+        config: calibration::Config<'a>,
+        timeouts: Timeouts,
+        now: Duration,
+    ) -> Result<(), Failure> {
+        let id = config.endpoint;
+        let slot = self.slot(id)?;
+        if slot.route != route {
+            return Err(Failure::at(id, Error::RenewalMismatch));
+        }
+        if slot.owner.state() != State::RecoveryRequired || slot.owner.phase() != Phase::Idle {
+            return Err(Failure::at(id, Error::NotRecovering));
+        }
+        if let Some(last) = slot.last_wire {
+            let quiet = slot.timeouts.response.max(timeouts.response);
+            let until = last.checked_add(quiet).ok_or(Failure::lifecycle(
+                id,
+                can_lifecycle::Error::DeadlineOverflow,
+            ))?;
+            if now < until {
+                return Err(Failure::at(id, Error::RouteNotQuiet { until }));
+            }
+        }
+        if validity.as_ref().is_some_and(|token| !token.is_current()) {
+            return Err(Failure::at(id, Error::ArtifactChanged));
+        }
+        let owner = CanCalibration::new(route, artifact, definitions, config, timeouts)
+            .map_err(|error| Failure::lifecycle(id, error))?;
+        if validity.as_ref().is_some_and(|token| !token.is_current()) {
+            return Err(Failure::at(id, Error::ArtifactChanged));
+        }
+        slot.owner = owner;
+        slot.validity = validity;
+        slot.timeouts = timeouts;
+        slot.early = None;
         Ok(())
     }
 
@@ -535,6 +652,7 @@ impl<'a> CanHost<'a> {
                 .authorize_dispatch(request, context, scheduler, auth, now)
             {
                 Ok(true) => {
+                    slot.touch(now);
                     slot.check_artifact(scheduler)?;
                     Ok(Dispatch::Xcp { endpoint: slot.id })
                 }
@@ -578,6 +696,7 @@ impl<'a> CanHost<'a> {
         }) else {
             return Ok(Receive::Unrelated);
         };
+        slot.touch(now);
         slot.check_artifact(scheduler)?;
         if let Err(error) = slot.owner.tick(scheduler, now) {
             slot.invalidate(scheduler);
@@ -624,6 +743,7 @@ impl<'a> CanHost<'a> {
         else {
             return Ok(Report::Unrelated);
         };
+        slot.touch(now);
         slot.check_artifact(scheduler)?;
         match slot.owner.confirm(request, scheduler, now, at, origin) {
             Ok(true) => {}
