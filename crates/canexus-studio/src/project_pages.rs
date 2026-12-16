@@ -44,6 +44,8 @@ struct Builtin {
     kind: &'static str,
     label: &'static str,
     measurement: bool,
+    /// Catalog submenu; `None` lists the widget at the top level.
+    group: Option<&'static str>,
 }
 
 impl Builtin {
@@ -52,7 +54,13 @@ impl Builtin {
             kind,
             label,
             measurement: false,
+            group: None,
         }
+    }
+
+    const fn in_group(mut self, group: &'static str) -> Self {
+        self.group = Some(group);
+        self
     }
 
     const fn in_measurement(mut self) -> Self {
@@ -60,6 +68,9 @@ impl Builtin {
         self
     }
 }
+
+/// Catalog submenu of the XCP tool widgets and the XCP page template.
+const XCP_GROUP: &str = "XCP";
 
 /// Display participation is opt-in and does not establish a data route.
 const CATALOG: &[Builtin] = &[
@@ -74,9 +85,14 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.signals", "Signal Explorer"),
     Builtin::new("builtin.canopen.monitor", "CANopen Monitor"),
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
-    Builtin::new("builtin.xcp.symbols", "Symbol Explorer"),
-    Builtin::new("builtin.xcp.resolution", "Symbol Resolution Manager"),
-    Builtin::new("builtin.xcp.monitor", "XCP Measurement & Monitor"),
+    Builtin::new("builtin.xcp.daq", "DAQ Configuration").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.symbols", "Symbol Explorer").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.resolution", "Symbol Resolution Manager").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.session", "XCP Session Manager").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.packets", "XCP Packet Monitor").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.virtual_ecu", "Virtual ECU").in_group(XCP_GROUP),
+    Builtin::new("builtin.xcp.monitor", "XCP Measurement & Monitor").in_group(XCP_GROUP),
     Builtin::new("builtin.diagnostics", "Diagnostics"),
     Builtin::new("builtin.send", "Transmit"),
     Builtin::new("builtin.trigger", "Trigger"),
@@ -93,7 +109,11 @@ fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.measurement_configuration" => ToolbarIcon::Settings,
         "builtin.inspector" => ToolbarIcon::Properties,
         "builtin.graphics" => ToolbarIcon::Plot,
-        "builtin.numeric" | "builtin.xcp.monitor" => ToolbarIcon::Gauge,
+        "builtin.numeric" | "builtin.xcp.monitor" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
+        "builtin.xcp.daq" => ToolbarIcon::Table,
+        "builtin.xcp.session" => ToolbarIcon::Network,
+        "builtin.xcp.packets" => ToolbarIcon::Columns,
+        "builtin.xcp.preview" => ToolbarIcon::Plot,
         "builtin.signals" => ToolbarIcon::Tree,
         "builtin.canopen.monitor" => ToolbarIcon::Reveal,
         "builtin.canopen" => ToolbarIcon::Network,
@@ -307,6 +327,7 @@ impl Binding {
     pub(crate) fn render_extra(
         &mut self,
         ui: &mut egui::Ui,
+        page: &str,
         snapshot: &Snapshot,
         canopen: (&crate::canopen_live::Snapshot, bool),
         tx: Option<&crate::capture::TxLink>,
@@ -319,7 +340,7 @@ impl Binding {
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen.0, canopen.1, &mut view.timeout_ms)
             }
-            View::Xcp(view) => view.show(ui, snapshot, project, tx),
+            View::Xcp(view) => view.show(ui, page, snapshot, project, tx),
             View::Scripts => project.show_scripts(ui),
             View::Native(binding) => plugins.render_docked(ui, &self.instance.id, binding),
             View::Unavailable(reason) => {
@@ -482,7 +503,7 @@ fn read_view(
             if !(100..=10_000).contains(&value.timeout_ms) { return Err("Invalid heartbeat timeout".into()); }
             Ok(View::Monitor(value))
         }
-        "builtin.xcp.monitor" | "builtin.xcp.symbols" | "builtin.xcp.resolution" => {
+        kind if kind.starts_with("builtin.xcp.") && builtin(kind).is_some() => {
             let value: XcpView = decode(config)?;
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
             value.open_tool(&instance.kind);
@@ -998,6 +1019,61 @@ fn tab_page(id: &str, name: &str, widgets: Vec<WidgetInstance>) -> WorkspacePage
     }
 }
 
+/// Page file stem of the XCP page template; `xcp-2`, ... when taken.
+const XCP_PAGE_ID: &str = "xcp";
+
+/// Editable XCP page template: Symbol Explorer on the left, DAQ Configuration
+/// and Resolution Manager in the centre, session and monitoring tools below.
+/// Every widget is an ordinary catalog instance with fresh IDs; the page is
+/// saved like any other page and nothing connects or transmits on creation.
+fn xcp_workspace_page(id: &str) -> Result<WorkspacePage, String> {
+    let mut widgets = Vec::new();
+    let mut add = |kind: &str| -> Result<String, String> {
+        let entry = builtin(kind).ok_or("Unknown XCP widget kind")?;
+        let mut instance = widget("", kind, entry.label);
+        instance.id = fresh_id()?;
+        let id = instance.id.clone();
+        widgets.push(instance);
+        Ok(id)
+    };
+    let symbols = add("builtin.xcp.symbols")?;
+    let daq = add("builtin.xcp.daq")?;
+    let resolution = add("builtin.xcp.resolution")?;
+    let session = add("builtin.xcp.session")?;
+    let packets = add("builtin.xcp.packets")?;
+    let preview = add("builtin.xcp.preview")?;
+    let virtual_ecu = add("builtin.xcp.virtual_ecu")?;
+    let group = |id: &str, widgets: Vec<String>| DockNode::Tabs {
+        id: id.into(),
+        widgets,
+        active: 0,
+    };
+    Ok(WorkspacePage {
+        root: Some("root".into()),
+        widgets,
+        nodes: vec![
+            DockNode::Split {
+                id: "root".into(),
+                axis: DockAxis::Horizontal,
+                ratio_per_mille: 300,
+                first: "explorer".into(),
+                second: "work".into(),
+            },
+            group("explorer", vec![symbols]),
+            DockNode::Split {
+                id: "work".into(),
+                axis: DockAxis::Vertical,
+                ratio_per_mille: 580,
+                first: "configuration".into(),
+                second: "runtime".into(),
+            },
+            group("configuration", vec![daq, resolution]),
+            group("runtime", vec![session, packets, preview, virtual_ecu]),
+        ],
+        ..empty_page(id, "XCP Workspace")
+    })
+}
+
 /// Representative multi-page fixture for renderer and lifecycle regressions.
 #[cfg(test)]
 pub(crate) fn sample_project_workspace() -> Result<WorkspaceDefinition, String> {
@@ -1151,6 +1227,11 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.xcp.symbols"
         | "builtin.xcp.resolution"
         | "builtin.xcp.monitor"
+        | "builtin.xcp.daq"
+        | "builtin.xcp.session"
+        | "builtin.xcp.packets"
+        | "builtin.xcp.preview"
+        | "builtin.xcp.virtual_ecu"
         | "builtin.measurement_configuration"
         | "builtin.scripts" => true,
         _ => count == 0 || builtin(&widget.kind).is_none(),
@@ -1185,6 +1266,8 @@ fn move_widget_on_tab(
 pub(crate) enum PageAction {
     Workspace(WorkspaceCommand),
     Window(WindowCommand),
+    /// Insert the editable XCP page template (REQ-XCP-UX-001) and select it.
+    AddXcpWorkspace,
 }
 
 fn drop_on_page(
@@ -2253,6 +2336,37 @@ impl ProjectPages {
         self.install_model(model, windows, false)
     }
 
+    /// Add an ordinary, editable page preconfigured with the XCP tool widgets.
+    pub(crate) fn add_xcp_workspace(&mut self) -> Result<(Layout<Panel>, Views), String> {
+        let existing: Vec<WorkspacePage> = if self.unconfigured {
+            Vec::new()
+        } else {
+            self.model.pages().to_vec()
+        };
+        if existing.len() >= MAX_WORKSPACE_PAGES {
+            return Err("Page limit reached".into());
+        }
+        let taken = |id: &str| existing.iter().any(|page| page.id == id);
+        let id = std::iter::once(XCP_PAGE_ID.to_owned())
+            .chain((2..=MAX_WORKSPACE_PAGES + 1).map(|index| format!("{XCP_PAGE_ID}-{index}")))
+            .find(|id| !taken(id))
+            .ok_or("No free XCP page file name")?;
+        let page = xcp_workspace_page(&id)?;
+        let total: usize = existing.iter().map(|page| page.widgets.len()).sum();
+        if total + page.widgets.len() > MAX_WORKSPACE_WIDGETS {
+            return Err("Widget or workspace instance limit reached.".into());
+        }
+        let mut pages = existing;
+        pages.push(page);
+        let model = if self.unconfigured {
+            WorkspaceDefinition::new(id, pages)
+        } else {
+            self.model.replace_layout(id, pages)
+        }
+        .map_err(|error| error.to_string())?;
+        self.install_model(model, self.windows.clone(), false)
+    }
+
     fn install_model(
         &mut self,
         mut model: WorkspaceDefinition,
@@ -2340,7 +2454,7 @@ impl ProjectPages {
         busy: bool,
     ) -> Option<PageAction> {
         let page = self.has_root_pages().then(|| active_page(&self.model));
-        widgets_menu(ui, &self.model, page, native, busy).map(PageAction::Workspace)
+        widgets_menu(ui, &self.model, page, native, busy)
     }
 
     /// Body of the "Manage widget" form: rename, move or duplicate a widget.
@@ -2695,7 +2809,7 @@ fn widgets_menu(
     page: Option<&WorkspacePage>,
     native: &[NativeWidgetType],
     busy: bool,
-) -> Option<WorkspaceCommand> {
+) -> Option<PageAction> {
     let Some(page) = page else {
         ds::button(ui, ButtonKind::Quiet, "Widgets", false)
             .on_disabled_hover_text("Create or select a page in this window first.");
@@ -2731,33 +2845,77 @@ fn widgets_menu(
         });
         let total = model.pages().iter().map(|page| page.widgets.len()).sum();
         let mut matches = 0;
-        for &Builtin { kind, label, .. } in CATALOG {
-            if !catalog_matches(kind, label, &query) {
-                continue;
-            }
-            matches += 1;
-            let instance = widget("", kind, label);
-            if ds::icon_button(
+        let searching = !query.trim().is_empty();
+        let offer = |ui: &mut egui::Ui, entry: &Builtin| -> Option<WorkspaceCommand> {
+            let instance = widget("", entry.kind, entry.label);
+            let clicked = ds::icon_button(
                 ui,
                 ButtonKind::Quiet,
-                widget_icon(kind),
-                label,
+                widget_icon(entry.kind),
+                entry.label,
                 total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
             )
             .on_disabled_hover_text("Widget or workspace instance limit reached.")
-            .clicked()
-            {
-                match builtin_add_command(page, total, kind, label) {
-                    Ok(add) => {
-                        command = Some(add);
-                        query.clear();
-                        ui.close();
-                    }
-                    Err(error) => {
-                        ui.label(error);
-                    }
+            .clicked();
+            if !clicked {
+                return None;
+            }
+            match builtin_add_command(page, total, entry.kind, entry.label) {
+                Ok(add) => {
+                    ui.close();
+                    Some(add)
+                }
+                Err(error) => {
+                    ui.label(error);
+                    None
                 }
             }
+        };
+        for entry in CATALOG
+            .iter()
+            .filter(|entry| entry.group.is_none() || searching)
+        {
+            if !catalog_matches(entry.kind, entry.label, &query) {
+                continue;
+            }
+            matches += 1;
+            if let Some(add) = offer(ui, entry) {
+                command = Some(PageAction::Workspace(add));
+            }
+        }
+        let template = catalog_matches("xcp template page", XCP_TEMPLATE_LABEL, &query);
+        if searching && template {
+            matches += 1;
+            if xcp_template_button(ui, model, total) {
+                command = Some(PageAction::AddXcpWorkspace);
+                ui.close();
+            }
+        }
+        if !searching {
+            ui.separator();
+            ds::icon_menu(ui, ToolbarIcon::Network, XCP_GROUP, |ui| {
+                if xcp_template_button(ui, model, total) {
+                    command = Some(PageAction::AddXcpWorkspace);
+                    ui.close();
+                }
+                ui.separator();
+                ui.weak(format!("Insert into {}", page.name));
+                for entry in CATALOG
+                    .iter()
+                    .filter(|entry| entry.group == Some(XCP_GROUP))
+                {
+                    if entry.kind == "builtin.xcp.monitor" {
+                        ui.separator();
+                    }
+                    if let Some(add) = offer(ui, entry) {
+                        command = Some(PageAction::Workspace(add));
+                    }
+                }
+            });
+            matches += 1;
+        }
+        if command.is_some() {
+            query.clear();
         }
         if native
             .iter()
@@ -2772,7 +2930,7 @@ fn widgets_menu(
             }
             matches += 1;
             if let Some(add) = native_add_button(ui, item, page, total) {
-                command = Some(add);
+                command = Some(PageAction::Workspace(add));
                 query.clear();
             }
         }
@@ -2782,6 +2940,24 @@ fn widgets_menu(
         ui.ctx().data_mut(|data| data.insert_temp(query_id, query));
     });
     command
+}
+
+/// Visible name of the XCP page template in the catalog.
+const XCP_TEMPLATE_LABEL: &str = "XCP Workspace (new page)";
+
+/// Catalog entry that creates the editable XCP page template.
+fn xcp_template_button(ui: &mut egui::Ui, model: &WorkspaceDefinition, total: usize) -> bool {
+    let room = model.pages().len() < MAX_WORKSPACE_PAGES && total + 7 <= MAX_WORKSPACE_WIDGETS;
+    ds::icon_button(
+        ui,
+        ButtonKind::Quiet,
+        ToolbarIcon::NewProject,
+        XCP_TEMPLATE_LABEL,
+        room,
+    )
+    .on_hover_text("New page with Symbol Explorer, DAQ Configuration, Resolution Manager, Session Manager, Packet Monitor, Signal Preview and Virtual ECU. Edit it like any page; nothing connects automatically.")
+    .on_disabled_hover_text("Page or widget limit reached.")
+    .clicked()
 }
 
 /// Build an instance command without changing the selected page or renderer state.
@@ -2863,7 +3039,7 @@ impl DetachedPage {
             .pages()
             .iter()
             .find(|page| page.id == self.window.active);
-        widgets_menu(ui, model, page, native, busy).map(PageAction::Workspace)
+        widgets_menu(ui, model, page, native, busy)
     }
 
     pub(crate) fn controls(
@@ -2990,6 +3166,53 @@ impl DetachedPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xcp_template_is_a_valid_page_of_independent_catalog_widgets() {
+        let page = xcp_workspace_page("xcp").unwrap();
+        let model = WorkspaceDefinition::new("xcp".into(), vec![page.clone()]).unwrap();
+        assert_eq!(model.pages()[0].name, "XCP Workspace");
+        let kinds: Vec<_> = page.widgets.iter().map(|w| w.kind.as_str()).collect();
+        let grouped: Vec<_> = CATALOG
+            .iter()
+            .filter(|entry| entry.group == Some(XCP_GROUP) && entry.kind != "builtin.xcp.monitor")
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(kinds.len(), grouped.len());
+        assert!(grouped.iter().all(|kind| kinds.contains(kind)));
+        let ids: HashSet<_> = page.widgets.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids.len(), page.widgets.len());
+        for instance in &page.widgets {
+            assert!(widget_room(instance, &page), "{}", instance.kind);
+            assert!(matches!(
+                read_view(instance, Path::new("."), None),
+                Ok(View::Xcp(_))
+            ));
+            assert_ne!(widget_icon(&instance.kind), ToolbarIcon::Plugin);
+        }
+    }
+
+    #[test]
+    fn xcp_widgets_are_grouped_and_found_by_search() {
+        assert!(CATALOG
+            .iter()
+            .filter(|entry| entry.kind.starts_with("builtin.xcp."))
+            .all(|entry| entry.group == Some(XCP_GROUP)));
+        assert!(CATALOG
+            .iter()
+            .filter(|entry| !entry.kind.starts_with("builtin.xcp."))
+            .all(|entry| entry.group.is_none()));
+        assert!(catalog_matches(
+            "builtin.xcp.packets",
+            "XCP Packet Monitor",
+            "xcp packet"
+        ));
+        assert!(catalog_matches(
+            "xcp template page",
+            XCP_TEMPLATE_LABEL,
+            "xcp workspace"
+        ));
+    }
 
     #[test]
     fn measurement_inventory_is_opt_in_and_preserves_instances_across_pages() {

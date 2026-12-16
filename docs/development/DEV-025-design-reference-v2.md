@@ -189,3 +189,19 @@ Owner request (chat): the XCP Measurement & Monitor widget still looked like a p
 - Fix: the dock can lay a group header out more than once in one pass; the widget header actions now take a per-repeat id scope, removing the "Second use of widget ID" overlay that appeared on several XCP tabs.
 
 Evidence: local Linux fmt, workspace Clippy and `canexus-studio` tests (1091 + 36 passed) and project-state validation; Xvfb screenshots of all XCP tabs reviewed against the rendered references (dark theme). Not covered: populated ELF/packet states with real firmware, Light theme, DPI, Windows and native accessibility qualification.
+
+#### Follow-up: independent XCP tool widgets and XCP page template (2026-12-16)
+
+Owner request (chat): per REQ-XCP-UX-001 the XCP tabs become independent widgets; the Widgets catalog opens an XCP submenu with the XCP widgets and an XCP Workspace, a page preconfigured for XCP.
+
+| Requirement element (REQ-XCP-UX-001/002) | Implementation | State |
+|---|---|---|
+| Optional editable XCP page template | Widgets > XCP > "XCP Workspace (new page)" adds an ordinary page `xcp` (`xcp-2`, ...) named "XCP Workspace": Symbol Explorer left, DAQ Configuration + Symbol Resolution Manager centre, Session Manager, Packet Monitor, Signal Preview and Virtual ECU below. Fresh widget IDs, saved, renamed, edited and deleted like any page; nothing connects or transmits on creation. | Implemented |
+| Session Manager, Symbol Explorer, DAQ Configuration, Packet Monitor, Symbol Resolution Manager, Virtual ECU widgets in the shared catalog | `builtin.xcp.session`, `.symbols`, `.daq`, `.packets`, `.resolution`, `.virtual_ecu`, grouped under the XCP submenu; search across the catalog still finds them and the template. Each is a single-tool view of the existing XCP renderer (no tab bar), usable on any page, movable, duplicable and floatable through the shared docking host. | Implemented; native float/redock/save-reopen acceptance (A01) open |
+| Measurement, Calibration and Variable Table, Firmware Comparison, Calibration Dataset, Curve, Map, Calibration Controls | No implementation exists yet; no placeholder widgets are offered. | Gap |
+| Existing passive Signal Preview | Offered as "XCP Signal Preview" because the tool already exists; REQ-XCP-UX-006 asks plots to use the shared Graphics consumers, so its long-term place needs an owner decision. | Retained, decision open |
+| Combined "XCP Measurement & Monitor" | Kept in the submenu and fully loadable, so saved pages are unchanged. | Compatibility |
+| Shared context between widgets (REQ-XCP-UX-002) | XCP widgets on the same page and ECU context share route, firmware, logical channel and measurement draft at runtime (`xcp/link.rs`); each widget still persists the full set, so a widget moved to another page keeps working. A widget whose saved set differs stays independent until "Use page settings" is pressed; a fresh widget joins silently. Session Manager hands a probed PID to linked Signal Preview widgets. Project-owned ECU sessions with stable logical IDs remain open. | Partial |
+
+Evidence: local Linux fmt, workspace Clippy and `canexus-studio` tests (1102 + 36 passed, including template validity, catalog grouping, single-tool kinds, page linking and explicit adoption); Xvfb check of the XCP submenu, template creation and live route sharing between DAQ Configuration and Session Manager. Not covered: save/reopen, float/redock in a native window, Windows, Light theme, DPI and accessibility.
+

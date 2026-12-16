@@ -1114,6 +1114,7 @@ impl DockContent<Panel> for Panels<'_> {
                         } else {
                             binding.render_extra(
                                 ui,
+                                self.project_page.unwrap_or_default(),
                                 self.raw_snapshot,
                                 (self.canopen_live, self.canopen_capture_active),
                                 self.tx.as_ref(),
@@ -5887,6 +5888,7 @@ impl App {
             match action {
                 project_pages::PageAction::Workspace(command) => pages.apply(command),
                 project_pages::PageAction::Window(command) => pages.apply_window(command),
+                project_pages::PageAction::AddXcpWorkspace => pages.add_xcp_workspace(),
             }
         });
         match result {

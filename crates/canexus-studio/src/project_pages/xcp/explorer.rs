@@ -485,7 +485,7 @@ impl XcpView {
     ) {
         let now = ui.input(|i| i.time);
         let mut go = None;
-        if state.dedicated
+        if state.tool.is_some()
             && current
             && ui.is_enabled()
             && state.page.is_none()
@@ -740,7 +740,7 @@ impl XcpView {
                             Err(e) => explorer.notice = Some(e),
                         }
                     }
-                    if !state.dedicated
+                    if state.tool.is_none()
                         && state.tab != Tab::Resolution
                         && ui
                             .add(icon_button(ToolbarIcon::Connect, "Resolve bindings"))

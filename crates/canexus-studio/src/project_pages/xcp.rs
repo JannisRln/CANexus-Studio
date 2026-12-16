@@ -4,6 +4,7 @@
 
 mod dynamic;
 mod explorer;
+mod link;
 mod link_check;
 mod resolution;
 mod simulation;
@@ -299,8 +300,12 @@ enum Tab {
 /// this instance only; reloading or duplicating a widget starts a new runtime.
 #[derive(Debug, Default)]
 struct Runtime {
-    dedicated: bool,
+    /// Fixed tool of a single-tool widget kind; `None` shows the tab bar of
+    /// the combined legacy "XCP Measurement & Monitor" widget.
+    tool: Option<Tab>,
     tab: Tab,
+    /// Page-local working-set link (see [`link`]).
+    link: link::Membership,
     simulation: simulation::Demo,
     check: link_check::Check,
     trend: trend::Preview,
@@ -401,6 +406,49 @@ impl Default for XcpView {
     }
 }
 
+/// Shared part of an XCP widget configuration (see [`link`]).
+#[derive(Clone, Debug, PartialEq)]
+struct WorkingSet {
+    channel: u32,
+    request_id: String,
+    response_id: String,
+    extended: bool,
+    artifact: Option<String>,
+    selected: Vec<Selection>,
+    source: String,
+    logical_channel: Option<String>,
+    event: String,
+    list: String,
+    prescaler: u8,
+    max_dto: u8,
+    timestamp_bytes: u8,
+}
+
+impl Default for WorkingSet {
+    fn default() -> Self {
+        XcpView::default().working_set()
+    }
+}
+
+thread_local! {
+    static LINKS: RefCell<link::Registry<WorkingSet, Runtime>> =
+        RefCell::new(link::Registry::default());
+}
+
+/// Fixed tool of a single-tool XCP widget kind.
+fn tool_for_kind(kind: &str) -> Option<Tab> {
+    match kind {
+        "builtin.xcp.symbols" => Some(Tab::Symbols),
+        "builtin.xcp.resolution" => Some(Tab::Resolution),
+        "builtin.xcp.daq" => Some(Tab::Setup),
+        "builtin.xcp.session" => Some(Tab::Link),
+        "builtin.xcp.packets" => Some(Tab::Packets),
+        "builtin.xcp.preview" => Some(Tab::Trend),
+        "builtin.xcp.virtual_ecu" => Some(Tab::Simulation),
+        _ => None,
+    }
+}
+
 const DTO_SIZES: [u8; 8] = [8, 12, 16, 20, 24, 32, 48, 64];
 
 #[derive(Default)]
@@ -434,12 +482,148 @@ impl PacketScan {
 impl XcpView {
     pub(super) fn open_tool(&self, kind: &str) {
         let mut state = self.runtime.borrow_mut();
-        state.dedicated = matches!(kind, "builtin.xcp.symbols" | "builtin.xcp.resolution");
-        state.tab = match kind {
-            "builtin.xcp.symbols" => Tab::Symbols,
-            "builtin.xcp.resolution" => Tab::Resolution,
-            _ => Tab::Setup,
+        state.tool = tool_for_kind(kind);
+        state.tab = state.tool.unwrap_or(Tab::Setup);
+    }
+
+    /// Shared part of the configuration; the ECU context is the link key.
+    fn working_set(&self) -> WorkingSet {
+        WorkingSet {
+            channel: self.channel,
+            request_id: self.request_id.clone(),
+            response_id: self.response_id.clone(),
+            extended: self.extended,
+            artifact: self.artifact.clone(),
+            selected: self.selected.clone(),
+            source: self.source.clone(),
+            logical_channel: self.logical_channel.clone(),
+            event: self.event.clone(),
+            list: self.list.clone(),
+            prescaler: self.prescaler,
+            max_dto: self.max_dto,
+            timestamp_bytes: self.timestamp_bytes,
+        }
+    }
+
+    fn adopt(&mut self, set: WorkingSet) {
+        let WorkingSet {
+            channel,
+            request_id,
+            response_id,
+            extended,
+            artifact,
+            selected,
+            source,
+            logical_channel,
+            event,
+            list,
+            prescaler,
+            max_dto,
+            timestamp_bytes,
+        } = set;
+        self.channel = channel;
+        self.request_id = request_id;
+        self.response_id = response_id;
+        self.extended = extended;
+        self.artifact = artifact;
+        self.selected = selected;
+        self.source = source;
+        self.logical_channel = logical_channel;
+        self.event = event;
+        self.list = list;
+        self.prescaler = prescaler;
+        self.max_dto = max_dto;
+        self.timestamp_bytes = timestamp_bytes;
+    }
+
+    fn link_key(&self, page: &str) -> Option<link::LinkKey> {
+        if page.is_empty() {
+            return None;
+        }
+        let context = match self.context()? {
+            ContextMode::Inherited => "inherited".to_owned(),
+            ContextMode::Explicit(ecu) => format!("ecu:{ecu}"),
+            ContextMode::Multiple(ecus) => {
+                format!(
+                    "multiple:{}",
+                    ecus.into_iter().collect::<Vec<_>>().join(",")
+                )
+            }
         };
+        Some(link::LinkKey {
+            page: page.to_owned(),
+            context,
+        })
+    }
+
+    /// Adopt newer page edits before drawing; join or switch slots as needed.
+    fn link_before(&mut self, page: &str) {
+        let key = self.link_key(page);
+        let runtime = Rc::clone(&self.runtime);
+        LINKS.with_borrow_mut(|links| {
+            let mut state = runtime.borrow_mut();
+            if state.link.key != key {
+                if let Some(old) = state.link.key.take() {
+                    links.leave(&old, &runtime);
+                }
+                state.link = link::Membership::default();
+                let Some(key) = key else {
+                    return;
+                };
+                drop(state);
+                let joined = links.join(&key, &self.working_set(), &runtime);
+                let mut state = runtime.borrow_mut();
+                match joined {
+                    link::Join::Founded => state.link.linked = true,
+                    link::Join::Adopt(set) => {
+                        drop(state);
+                        self.adopt(set);
+                        state = runtime.borrow_mut();
+                        state.link.linked = true;
+                    }
+                    link::Join::Differs => {}
+                }
+                state.link.seen = links.generation(&key).unwrap_or(0);
+                state.link.key = Some(key);
+                return;
+            }
+            let (Some(key), true) = (key, state.link.linked) else {
+                return;
+            };
+            if let Some((generation, set)) = links.newer(&key, state.link.seen) {
+                state.link.seen = generation;
+                drop(state);
+                self.adopt(set);
+            }
+        });
+    }
+
+    /// Publish this widget's edits made while drawing.
+    fn link_after(&self) {
+        let mut state = self.runtime.borrow_mut();
+        let Some(key) = state.link.key.clone().filter(|_| state.link.linked) else {
+            return;
+        };
+        if let Some(generation) =
+            LINKS.with_borrow_mut(|links| links.publish(&key, self.working_set()))
+        {
+            state.link.seen = generation;
+        }
+    }
+
+    /// Explicit adoption of the page working set after a stored difference.
+    fn link_adopt(&mut self) {
+        let runtime = Rc::clone(&self.runtime);
+        let Some(key) = runtime.borrow().link.key.clone() else {
+            return;
+        };
+        if let Some((generation, set)) = LINKS.with_borrow_mut(|links| links.adopt(&key, &runtime))
+        {
+            self.adopt(set);
+            let mut state = runtime.borrow_mut();
+            state.link.linked = true;
+            state.link.seen = generation;
+        }
     }
 
     /// Typed context; `None` for an inconsistent stored combination.
@@ -560,6 +744,39 @@ impl XcpView {
     /// One-line session context (REQ-XCP-UX-002 header): ECU context, project
     /// channel, CAN route and firmware, each stated as configured, never as
     /// verified ECU state.
+    /// Shows whether this widget shares the page working set; returns `true`
+    /// when the user explicitly adopts the page set.
+    fn link_status(&self, ui: &mut egui::Ui, state: &Runtime) -> bool {
+        let Some(key) = state.link.key.as_ref() else {
+            return false;
+        };
+        let members = LINKS.with_borrow_mut(|links| links.members(key));
+        if state.link.linked {
+            if members > 1 {
+                components::note(
+                    ui,
+                    "Linked: route, firmware and measurement draft are shared with the XCP widgets on this page and ECU context.",
+                );
+            }
+            return false;
+        }
+        let mut adopt = false;
+        ui.horizontal_wrapped(|ui| {
+            components::status_chip(
+                ui,
+                StatusKind::Warning,
+                ToolbarIcon::Warning,
+                "Independent settings",
+            );
+            ui.weak("This widget's saved route, firmware or draft differs from the other XCP widgets on this page.");
+            adopt = ui
+                .add(icon_button(ToolbarIcon::Import, "Use page settings"))
+                .on_hover_text("Replace this widget's route, firmware and draft with the page's shared XCP settings")
+                .clicked();
+        });
+        adopt
+    }
+
     fn context_line(&self, ui: &mut egui::Ui, project: &ProjectUi) {
         let ecu = match self.context().unwrap_or_default() {
             ContextMode::Inherited => "ECU inherited (unassigned)".to_owned(),
@@ -715,16 +932,20 @@ impl XcpView {
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
+        page: &str,
         snapshot: &Snapshot,
         project: &mut ProjectUi,
         tx: Option<&crate::capture::TxLink>,
     ) {
-        design_system::native_scope(ui, |ui| self.show_contents(ui, snapshot, project, tx));
+        self.link_before(page);
+        design_system::native_scope(ui, |ui| self.show_contents(ui, page, snapshot, project, tx));
+        self.link_after();
     }
 
     fn show_contents(
         &mut self,
         ui: &mut egui::Ui,
+        page: &str,
         snapshot: &Snapshot,
         project: &mut ProjectUi,
         tx: Option<&crate::capture::TxLink>,
@@ -742,8 +963,8 @@ impl XcpView {
                 (Tab::Trend, ToolbarIcon::Plot, "Signal preview"),
                 (Tab::Simulation, ToolbarIcon::Gauge, "Virtual ECU"),
             ] {
-                if state.dedicated && !matches!(tab, Tab::Symbols | Tab::Resolution | Tab::Setup) {
-                    continue;
+                if state.tool.is_some() {
+                    break;
                 }
                 if components::icon_page_tab(ui, state.tab == tab, icon, label).clicked() {
                     state.tab = tab;
@@ -762,7 +983,8 @@ impl XcpView {
                     ToolbarIcon::Connect,
                     "Physical XCP session active",
                 );
-                if state.tab != Tab::Link
+                if state.tool.is_none()
+                    && state.tab != Tab::Link
                     && ui
                         .add(icon_button(ToolbarIcon::Settings, "Manage session"))
                         .clicked()
@@ -794,7 +1016,13 @@ impl XcpView {
             }
         });
         self.context_line(ui, project);
+        let adopt = self.link_status(ui, &state);
         ui.separator();
+        if adopt {
+            drop(state);
+            self.link_adopt();
+            state = runtime.borrow_mut();
+        }
         self.poll(&mut state, project);
         state.check.dynamic.refresh(project, self);
         if state.tab != Tab::Link {
@@ -816,8 +1044,12 @@ impl XcpView {
                     .inner
             }
             Tab::Link => {
-                let Runtime { check, page, .. } = &mut *state;
-                let build_id = page.as_ref().and_then(|page| page.build_id.as_deref());
+                let Runtime {
+                    check,
+                    page: elf_page,
+                    ..
+                } = &mut *state;
+                let build_id = elf_page.as_ref().and_then(|elf| elf.build_id.as_deref());
                 if let Some(pid) = egui::ScrollArea::vertical()
                     .id_salt("xcp-link")
                     .show(ui, |ui| {
@@ -832,12 +1064,25 @@ impl XcpView {
                     })
                     .inner
                 {
-                    state.trend.select_classic_pid(pid);
-                    state.tab = Tab::Trend;
+                    if state.tool.is_none() {
+                        state.trend.select_classic_pid(pid);
+                        state.tab = Tab::Trend;
+                    } else if let Some(key) = self.link_key(page) {
+                        LINKS.with_borrow_mut(|links| links.request_preview(&key, pid));
+                    }
                 }
             }
             Tab::Packets => self.packets(ui, snapshot),
             Tab::Trend => {
+                if let Some(key) = state.link.key.clone().filter(|_| state.link.linked) {
+                    let seen = state.link.preview_seen;
+                    if let Some((generation, pid)) =
+                        LINKS.with_borrow(|links| links.preview(&key, seen))
+                    {
+                        state.link.preview_seen = generation;
+                        state.trend.select_classic_pid(pid);
+                    }
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("xcp-trend")
                     .show(ui, |ui| {
@@ -1186,26 +1431,30 @@ impl XcpView {
         {
             self.start(state, project, ui.ctx(), 0);
         }
-        let widget = ui.max_rect();
-        if ui.rect_contains_pointer(widget)
-            && ui.input_mut(|i| i.consume_shortcut(&explorer::RAIL_SHORTCUT))
-        {
-            state.rail.toggle();
-        }
-        let expanded = state.tab == Tab::Setup && !state.rail.collapsed();
-        let region = ui
-            .scope(|ui| self.browser(ui, state, project, current))
-            .response
-            .rect;
-        if expanded
-            && ui.input(|i| {
-                i.pointer.any_click()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|pos| widget.contains(pos) && !region.contains(pos))
-            })
-        {
-            state.rail.click_outside();
+        // The DAQ Configuration tool widget relies on a linked Symbol Explorer
+        // widget instead of embedding a second browser.
+        if state.tool != Some(Tab::Setup) {
+            let widget = ui.max_rect();
+            if ui.rect_contains_pointer(widget)
+                && ui.input_mut(|i| i.consume_shortcut(&explorer::RAIL_SHORTCUT))
+            {
+                state.rail.toggle();
+            }
+            let expanded = state.tab == Tab::Setup && !state.rail.collapsed();
+            let region = ui
+                .scope(|ui| self.browser(ui, state, project, current))
+                .response
+                .rect;
+            if expanded
+                && ui.input(|i| {
+                    i.pointer.any_click()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|pos| widget.contains(pos) && !region.contains(pos))
+                })
+            {
+                state.rail.click_outside();
+            }
         }
         if project.open_project().is_none() || state.tab != Tab::Setup {
             return;
@@ -1374,11 +1623,15 @@ impl XcpView {
                         });
                         if self.selected.is_empty() {
                             components::empty_state_with_icon(
-                            ui,
-                            ToolbarIcon::Add,
-                            "No measurements yet",
-                            "Add static scalar symbols from the Symbol Explorer above. No target access occurs.",
-                        );
+                                ui,
+                                ToolbarIcon::Add,
+                                "No measurements yet",
+                                if state.tool.is_some() {
+                                    "Add static scalar symbols from a Symbol Explorer widget on this page (Widgets > XCP). No target access occurs."
+                                } else {
+                                    "Add static scalar symbols from the Symbol Explorer above. No target access occurs."
+                                },
+                            );
                         } else {
                             egui::ScrollArea::both()
                                 .id_salt("xcp-selected")
@@ -1581,25 +1834,29 @@ impl XcpView {
                         },
                     );
                     components::note(ui, "The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
-                    ui.horizontal_wrapped(|ui| {
-                        if components::icon_button(
-                            ui,
-                            components::ButtonKind::Primary,
-                            ToolbarIcon::Connect,
-                            "Open ECU session",
-                            true,
-                        )
-                        .clicked()
-                        {
-                            state.tab = Tab::Link;
-                        }
-                        if ui
-                            .add(icon_button(ToolbarIcon::Connect, "Open virtual ECU"))
+                    if state.tool.is_some() {
+                        components::note(ui, "Connect with an XCP Session Manager widget; practise with a Virtual ECU widget. Both are in Widgets > XCP.");
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if components::icon_button(
+                                ui,
+                                components::ButtonKind::Primary,
+                                ToolbarIcon::Connect,
+                                "Open ECU session",
+                                true,
+                            )
                             .clicked()
-                        {
-                            state.tab = Tab::Simulation;
-                        }
-                    });
+                            {
+                                state.tab = Tab::Link;
+                            }
+                            if ui
+                                .add(icon_button(ToolbarIcon::Connect, "Open virtual ECU"))
+                                .clicked()
+                            {
+                                state.tab = Tab::Simulation;
+                            }
+                        });
+                    }
                     components::note(ui, "Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
                 },
             );
@@ -1916,7 +2173,7 @@ mod tests {
         let render = |view: &mut XcpView, project: &mut ProjectUi, ctx: &egui::Context| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.set_min_size(egui::vec2(640.0, 420.0));
-                view.show(ui, &snapshot, project, None);
+                view.show(ui, "page", &snapshot, project, None);
             });
             output.textures_delta.clear();
         };
@@ -2127,6 +2384,81 @@ mod tests {
                 .bytes,
             4
         );
+    }
+
+    #[test]
+    fn single_tool_kinds_fix_their_tool_and_the_combined_widget_keeps_tabs() {
+        for (kind, tab) in [
+            ("builtin.xcp.daq", Tab::Setup),
+            ("builtin.xcp.symbols", Tab::Symbols),
+            ("builtin.xcp.resolution", Tab::Resolution),
+            ("builtin.xcp.session", Tab::Link),
+            ("builtin.xcp.packets", Tab::Packets),
+            ("builtin.xcp.preview", Tab::Trend),
+            ("builtin.xcp.virtual_ecu", Tab::Simulation),
+        ] {
+            let view = XcpView::default();
+            view.open_tool(kind);
+            let state = view.runtime.borrow();
+            assert_eq!((state.tool, state.tab), (Some(tab), tab), "{kind}");
+        }
+        let combined = XcpView::default();
+        combined.open_tool("builtin.xcp.monitor");
+        assert_eq!(combined.runtime.borrow().tool, None);
+    }
+
+    #[test]
+    fn tool_widgets_on_one_page_share_route_firmware_and_draft() {
+        let mut daq = XcpView {
+            request_id: "7E0".into(),
+            response_id: "7E8".into(),
+            ..XcpView::default()
+        };
+        daq.link_before("xcp-share");
+        // A freshly added widget adopts the live page set.
+        let mut packets = XcpView::default();
+        packets.link_before("xcp-share");
+        assert_eq!(packets.request_id, "7E0");
+        assert!(packets.runtime.borrow().link.linked);
+        // An edit in one widget reaches the other on its next frame.
+        packets.response_id = "7E9".into();
+        packets.link_after();
+        daq.link_before("xcp-share");
+        assert_eq!(daq.response_id, "7E9");
+        // Another page or another explicit ECU context is a separate set.
+        let mut other = XcpView::default();
+        other.link_before("other-page");
+        assert!(other.request_id.is_empty());
+        let mut explicit = XcpView {
+            context_mode: Some(ContextKind::Explicit),
+            context_ecu: Some("motor".into()),
+            ..XcpView::default()
+        };
+        explicit.link_before("xcp-share");
+        assert!(explicit.request_id.is_empty());
+    }
+
+    #[test]
+    fn differing_saved_widget_stays_independent_until_explicit_adoption() {
+        let mut first = XcpView {
+            request_id: "600".into(),
+            ..XcpView::default()
+        };
+        first.link_before("xcp-differs");
+        let mut second = XcpView {
+            request_id: "700".into(),
+            ..XcpView::default()
+        };
+        second.link_before("xcp-differs");
+        assert_eq!(second.request_id, "700");
+        assert!(!second.runtime.borrow().link.linked);
+        // Its edits do not leak into the page set.
+        second.link_after();
+        first.link_before("xcp-differs");
+        assert_eq!(first.request_id, "600");
+        second.link_adopt();
+        assert_eq!(second.request_id, "600");
+        assert!(second.runtime.borrow().link.linked);
     }
 
     #[test]
