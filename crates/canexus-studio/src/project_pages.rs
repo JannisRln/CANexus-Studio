@@ -1633,10 +1633,8 @@ pub(crate) fn widget_chrome(
                 egui::Stroke::new(1.5, ui.visuals().text_color()),
             );
         }
-        let kind = builtin(&binding.instance.kind).map_or(
-            binding.instance.kind.as_str(),
-            |entry| entry.label,
-        );
+        let kind = builtin(&binding.instance.kind)
+            .map_or(binding.instance.kind.as_str(), |entry| entry.label);
         let handle = handle.on_hover_text(format!(
             "{} — {kind}\nDrag to another page tab to move this widget",
             binding.title()
@@ -1694,7 +1692,7 @@ pub(crate) fn widget_chrome(
 
 /// Validate a draft against the portable workspace label contract.
 fn valid_widget_title(title: &str) -> bool {
-    !title.is_empty() && title.len() <= 256 && !title.chars().any(char::is_control)
+    !title.trim().is_empty() && title.len() <= 256 && !title.chars().any(char::is_control)
 }
 
 /// Keep rename drafts tied to the originating widget and viewport.
@@ -2983,7 +2981,7 @@ mod tests {
                 ("measurement", "graphics-1")
             ]
         );
-        assert!(!Builtin::new("example", "Example").measurement);
+        assert!(!Builtin::new("example", "Example", ToolbarIcon::Plugin).measurement);
         assert!(builtin("builtin.numeric").unwrap().measurement);
         assert!(
             !builtin("builtin.measurement_configuration")
@@ -3369,7 +3367,10 @@ mod tests {
         assert_eq!(after.title(), "Powertrain CAN");
         assert_eq!(after.panel(), before.panel());
         assert_eq!(after.instance.kind, before.instance.kind);
-        assert_eq!(after.instance.configuration, before.instance.configuration);
+        assert_eq!(
+            after.instance.configuration,
+            before.instance.configuration
+        );
         assert_eq!(widget_icon(&after.instance.kind), ToolbarIcon::Columns);
     }
 
@@ -3377,6 +3378,7 @@ mod tests {
     fn widget_rename_title_respects_portable_label_bounds() {
         assert!(valid_widget_title("Engine CAN"));
         assert!(!valid_widget_title(""));
+        assert!(!valid_widget_title("   "));
         assert!(!valid_widget_title("a\nb"));
         assert!(valid_widget_title(&"ä".repeat(128)));
         assert!(!valid_widget_title(&"ä".repeat(129)));
