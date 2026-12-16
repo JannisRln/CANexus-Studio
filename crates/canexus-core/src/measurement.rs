@@ -445,6 +445,14 @@ mod tests {
         );
         assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
 
+        host.stop_capture(session).unwrap();
+        let restarted = start(&mut host, project);
+        assert_eq!(restarted.project(), session.project());
+        assert_ne!(restarted.generation(), session.generation());
+        foreign = key.clone();
+        foreign.source.session = restarted;
+        assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
+
         // Reopening the same logical source in another project cannot alias
         // the previous project/session, even if the remaining IDs are equal.
         host.close_project(project);
