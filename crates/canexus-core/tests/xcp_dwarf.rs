@@ -1011,6 +1011,113 @@ mod calibration_tests {
     }
 
     #[test]
+    fn characteristic_elements_are_written_with_the_declared_conversion_and_limits() {
+        // `table` is a 2x3 array of uint32 at 0x2020 in the fixture.
+        let bytes = firmware([1, 2, 3, 4], false);
+        let maps = [MemoryMap {
+            mapping: ElementMap::new(0x2020, 24, 2, 0x100, AddressGranularity::Byte).unwrap(),
+            readable: true,
+            writable: true,
+        }];
+        let memory = [0; 24];
+        let regions = [MemoryRegion {
+            extension: 2,
+            base: 0x100,
+            data: &memory,
+            access: ReadAccess::Allowed,
+        }];
+        let mut ecu = VirtualEcu::new(
+            EcuConfig {
+                byte_order: ByteOrder::LittleEndian,
+                granularity: AddressGranularity::Byte,
+                max_cto: 8,
+                max_dto: 8,
+                calibration_locked: false,
+            },
+            &regions,
+        )
+        .unwrap()
+        .with_writable_regions(&[0], 24)
+        .unwrap();
+        let declared = |characteristic: &str| {
+            let metadata = format!(
+                r#"{{"schema_version":1,"symbols":[{{"symbol":{{"kind":"direct","selector":{{"root":"table","scope":[]}}}},"metadata":{{"unit":"Nm","min":0,"max":100,"conversion":{{"kind":"linear","scale":0.5,"offset":0}}{characteristic}}}}}]}}"#
+            );
+            Definitions::load(
+                &[Input {
+                    source: "metadata.json",
+                    kind: FileKind::Metadata,
+                    bytes: metadata.as_bytes(),
+                }],
+                MetadataLimits::default(),
+            )
+            .unwrap()
+        };
+        let map = r#","characteristic":{"kind":"map","order":"y_major","x":{"kind":"fixed","points":[0,1,2]},"y":{"kind":"fixed","points":[0,1]}}"#;
+        let unprotected = Config {
+            identity_contract: None,
+            ..config(&maps, TX.endpoint)
+        };
+        let mut owner = CalibrationSession::new(&bytes, declared(map), unprotected).unwrap();
+        connect(&mut owner, &mut ecu, TX);
+        let element = SymbolRef::Direct {
+            selector: SymbolKey {
+                root: "table".into(),
+                unit: None,
+                scope: Some(vec![]),
+                steps: vec![Step::Element {
+                    ordinals: vec![1, 2],
+                }],
+            },
+        };
+        assert_eq!(
+            owner.prepare_physical_write(&element, 100.5, TX),
+            Err(Error::Conversion(ConversionError::OutsidePhysicalLimits))
+        );
+        assert_eq!(
+            owner.prepare_raw_write(&element, RawValue::Unsigned(201), TX),
+            Err(Error::PhysicalLimit)
+        );
+        // 60 Nm is raw 120; element (y=1, x=2) is at byte 20.
+        let command = owner.prepare_physical_write(&element, 60.0, TX).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf6, 0, 0, 2, 0x14, 1, 0, 0]);
+        let reply = ecu.process(command.as_bytes()).unwrap();
+        assert_eq!(
+            owner.receive(TX.endpoint, reply.as_bytes()),
+            Ok(Event::WritePrepared)
+        );
+        let command = owner.commit_write(TX).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf0, 4, 120, 0, 0, 0]);
+        owner.discard_write().ok();
+
+        // Without a declaration the array is plain: its record is not
+        // inherited by elements, so no conversion or limit applies.
+        let mut plain = CalibrationSession::new(
+            &bytes,
+            declared(""),
+            Config {
+                identity_contract: None,
+                ..config(&maps, TX.endpoint)
+            },
+        )
+        .unwrap();
+        let mut fresh = VirtualEcu::new(
+            EcuConfig {
+                byte_order: ByteOrder::LittleEndian,
+                granularity: AddressGranularity::Byte,
+                max_cto: 8,
+                max_dto: 8,
+                calibration_locked: false,
+            },
+            &regions,
+        )
+        .unwrap();
+        connect(&mut plain, &mut fresh, TX);
+        let command = plain.prepare_physical_write(&element, 60.0, TX).unwrap();
+        assert_eq!(command.as_bytes(), &[0xf6, 0, 0, 2, 0x14, 1, 0, 0]);
+    }
+
+    #[test]
     fn confirmed_mismatch_survives_failed_refresh_and_requires_acknowledgement() {
         let bytes = firmware([0xab, 0xcd, 0xef, 1], false);
         let maps = [mapping(true)];

@@ -75,6 +75,8 @@ pub enum Error {
     DynamicDaqConsentRequired,
     DynamicDaqIdentityRequired,
     PhysicalLimit,
+    /// An element of a curve or map has conflicting declarations.
+    AmbiguousMetadata,
 }
 
 impl From<super::Error> for Error {
@@ -632,15 +634,16 @@ impl<'a> CalibrationSession<'a> {
                     if !write && !map.readable {
                         return Err(Error::ReadDenied);
                     }
-                    let metadata = self.definitions.metadata(symbol).map_or_else(
-                        Metadata::default,
-                        |semantic| Metadata {
+                    let metadata = self
+                        .definitions
+                        .effective_metadata(symbol)
+                        .map_err(|_| Error::AmbiguousMetadata)?
+                        .map_or_else(Metadata::default, |semantic| Metadata {
                             min: semantic.metadata.min,
                             max: semantic.metadata.max,
                             conversion: semantic.metadata.conversion,
                             ..Metadata::default()
-                        },
-                    );
+                        });
                     return Ok(Target { mapped, metadata });
                 }
                 Err(MapError::OutsideRange) => {}
