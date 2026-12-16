@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-045 — Isolated Signal Engine and Studio integration (2026-12-16)
+
+- In Progress; owner/session: Claude Code session; branch `claude/ecstatic-ramanujan-9tkjxs`; base PR #502 (`d47b5d8`), merged with main `2fcaa31`. Owned scope: new crates `canexus-firmware-debug` and `canexus-signal-engine`, Core `symbol_search`/`xcp` re-exports and removal of `xcp::hierarchy`, Studio `project_pages/xcp/symbol_index.rs`, `resolution.rs`, `explorer.rs` and XCP tests. No authorization, gate, transport or persistence-format change. Issue #501; REQ-XCP-UX-004/005/014/019, REQ-ELF-002/003. [Architecture and evidence](DEV-045-signal-engine.md).
+- Implemented: isolated engine (compact template index, lazy arrays, interning, exact/prefix/literal/word/fuzzy/regex search, sound prefilters, parallel ranked top-K, incremental reuse, cancellation, generation-bound ids, budgets, persistent cache), standalone `explorer` CLI and benchmark harness (10k–10M). Parity with the former hierarchy walk proven at `3deb7ff` before its removal; Studio uses the engine through a thin adapter.
+- Local Linux at `fc2587b` + main merge: engine tests and Clippy passed; workspace fmt, Clippy, build and tests passed at `c638ceb` (re-run after the merge pending in this entry's PR). All four-worker medians meet the Issue #501 targets; Windows, native GUI end-to-end latency and real firmware measurements remain open. No requirement status promoted.
+
 ## DEV-025 — Icon-led action buttons (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/affectionate-bell-oqdi8b`; base `09789a2`. Owned scope: `toolbar_icons.rs`, `design_system/components.rs` button/menu helpers and icon-only call-site conversions in panel modules (no behaviour, command or authorization changes). No overlap with #488 (Trace history) or #492 (firmware docs).
