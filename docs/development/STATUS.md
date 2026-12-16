@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-029 / DEV-025 — Offline ELF inspection with unavailable build identity (2026-12-16)
+
+- In Progress; owner/session: ChatGPT owner-reported ELF regression; branch `fix/DEV-029-elf-note-offline-inspection`; base `54f2235d816d48d5db3e40440123ea2e6ef570c6`. Owned scope: `project_pages/xcp/symbol_index.rs`, `explorer.rs`, XCP offline tests and synthetic fixture, this status entry and existing Symbol Explorer register. No runtime authorization or identity-parser changes. #488 concerns Trace only.
+- REQ-XCP-UX-004/005/014/017/019: owner-tested main-ci 0.1.0.1572 (`92ff3a41`) rejects offline indexing before DWARF preparation when GNU build-ID extraction returns InvalidNote. Local read-only inspection of the supplied ELF32 TriCore artifact confirms a textual vendor section typed SHT_NOTE, alignment 1, which readelf also rejects as a standard note. Keep the original artifact private; synthesize a small fixture.
+- Planned: retain a typed identity diagnostic separately from offline DWARF readiness; preserve no-ID state for existing verified operations; verify cached and reloaded generations and the existing live identity gates. Git checkout DNS fails and Cargo/Rustfmt are unavailable locally. Exact-revision CI and owner Windows/firmware acceptance remain mandatory; no task or requirement status promotion.
+
 ## DEV-017 / DEV-012 / DEV-025 — XCP runtime sessions, ECU objects and widget ECU context (2026-12-15/16)
 
 - In Progress; owner/session: XCP requirements/design follow-up session; branch `claude/kind-wozniak-m76y2d`.
