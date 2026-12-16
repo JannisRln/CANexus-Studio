@@ -43,6 +43,11 @@
 - Root observation implementation and four additional tests committed; existing two-second single-worker scan checks root-only projects, separates external edit/unavailable state from dirty drafts, fences old root-baseline scan results after save, conservatively revokes tracked XCP monitors after root changes. Combined merge candidate incorporates main `61aa3d7bae73c1acb2466a21d37279e5ebddc06d` without replacing its STATUS entries. Eight new tests total; no local Rust execution. Modular/YAML monitoring, clean-object adoption, three-way root merge, conflict/resource UI, UNC and full XCP qualification remain open.
 
 
+## DEV-025 — Expanded signal comparison columns (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-expanded-comparison-columns`, base combined #477 `660ad5dbd5c1dd93b97e308f42c34795279f123c`. REQ-TRACE-069 partial. Owned scope: `trace_signals.rs` child layout/rendering and tests, `trace_change.rs` shared predecessor helper, `main.rs` Trace table integration only, scoped register and STATUS. Depends on combined #477/#481/#483; stacked work, no separate early merge.
+- Goal: expanded signal rows show a labelled Signal/Previous/Current/Delta subtable when the profile's Change column is visible, retain existing inline rows when hidden, reuse the existing per-profile visibility setting rather than adding a persistence schema. Previous-compatible-occurrence only; pinned reference stays separate. Preserve selection/drag, fixed-height virtualization, and explicit unknown reasons. Decode one previous frame only for visible expanded rows. No capture, query, recording or runtime changes.
+
 ## DEV-025 — Combined Trace comparison integration (2026-12-16)
 
 - In Progress; owner/session: ChatGPT Trace continuation (integrator); candidate on `codex/dev-025-trace-clock-continuity` / #477 from current main `73588082b197873e22641a7c3ef10cb8759d8bb5`. Preserve the exact individually green heads #477 `5b0ba649efdf2cc739b0601bf50cad99e8fa6ec1`, #481 `0770f266b8a6a59dd76934d783166b85e7bdb74d`, #483 `7d68ae02aa25474745d9fcd468ab0fec354501f3` as merge parents; source overlap limited to combining the clock fence/tests with structured signal comparisons in trace_change.rs. Retain all other source patches and concurrent main STATUS evidence. REQ-TRACE-069 partial; no requirement or task promotion.
