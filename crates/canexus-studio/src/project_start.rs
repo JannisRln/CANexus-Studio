@@ -78,6 +78,16 @@ fn linked(metadata: &fs::Metadata) -> bool {
 
 /// Creates only the root manifest. Never overwrites an existing file.
 pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, String> {
+    create_manifest_with_channels(directory, name, &[])
+}
+
+/// Creates the root manifest with optional initial logical CAN channels.
+/// Hardware identity is deliberately not included in portable project files.
+pub(crate) fn create_manifest_with_channels(
+    directory: &Path,
+    name: &str,
+    channels: &[String],
+) -> Result<PathBuf, String> {
     let name = name.trim();
     if name.is_empty()
         || name.len() > canexus_project::MAX_NAME_LEN
@@ -96,8 +106,24 @@ pub(crate) fn create_manifest(directory: &Path, name: &str) -> Result<PathBuf, S
         toml::Value::Integer(i64::from(canexus_project::SCHEMA_VERSION)),
     );
     document.insert("project".into(), toml::Value::Table(project));
+    if !channels.is_empty() {
+        let mut definitions = toml::Table::new();
+        for channel in channels {
+            let mut definition = toml::Table::new();
+            definition.insert("type".into(), toml::Value::String("can".into()));
+            // The same editable default as adding a classic CAN channel.
+            // Discovery cannot determine the connected bus's actual bitrate.
+            definition.insert("bitrate".into(), toml::Value::Integer(500_000));
+            definitions.insert(channel.clone(), toml::Value::Table(definition));
+        }
+        document.insert("channels".into(), toml::Value::Table(definitions));
+    }
     let bytes = toml::to_string(&document).map_err(|error| error.to_string())?;
-    canexus_project::parse_definition(&bytes).map_err(|error| error.to_string())?;
+    let (_, diagnostics) =
+        canexus_project::parse_definition(&bytes).map_err(|error| error.to_string())?;
+    if let Some(diagnostic) = diagnostics.first() {
+        return Err(diagnostic.to_string());
+    }
     let create = || -> io::Result<PathBuf> {
         fs::create_dir_all(directory)?;
         let directory = fs::canonicalize(directory)?;
