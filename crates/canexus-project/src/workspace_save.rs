@@ -776,8 +776,10 @@ fn edit_scripts(original: &str, scripts: &[String]) -> Result<String, WorkspaceS
 fn without_dbcs(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
     let mut table = manifest_table(text)?;
     if let Some(channels) = table.get_mut("channels").and_then(toml::Value::as_table_mut) {
-        for fields in channels.values_mut().filter_map(toml::Value::as_table_mut) {
-            fields.remove("dbc");
+        for (_, fields) in channels.iter_mut() {
+            if let Some(fields) = fields.as_table_mut() {
+                fields.remove("dbc");
+            }
         }
     }
     if let Some(resources) = table
