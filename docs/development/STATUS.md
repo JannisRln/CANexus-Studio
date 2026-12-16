@@ -4,6 +4,8 @@
 
 - In Progress; owner/session: ChatGPT; branch `feat/DEV-044-measurement-object-key`; base `3081634b4c2eae14646d39f3338ba9c7c9fa0d88`. Owned scope: Core measurement identity, desktop signal store/Graphics/Numeric selection keys, tests and this status entry. ADR-008 / DEV-DEC-042; DEV-028 Done, DEV-011 remains In Progress. This independently executable increment preserves DBC decoding, UI and persisted bindings; no new protocol acquisition or authorization.
 - REQ-MEAS-001/002/021: object identity foundation only; full project/session/artifact-generation fencing, typed samples, shared acquisition and provider routing remain open. No requirement promotion. Local Git checkout cannot resolve GitHub; Cargo/Rustfmt unavailable. Exact-head CI required.
+- Implemented: `canexus_core::measurement::MeasurementObjectKey` with typed DBC catalog/message/name identity, reused by decoder, Graphics and Numeric. Existing store/bus and generation handling, priority selection, persisted DBC bindings and plot presentation are unchanged; decoder reuses prepared target keys instead of cloning names per decoded observation. Added headless identity/hash tests, a competing DBC priority/removal regression and exact Graphics legend assertion. No fake XCP/UDS provider or parallel store. These tests are written, not yet executed.
+- Remaining acceptance gates: workspace and native desktop CI on Windows/Linux at exact PR revision; review and integration after green checks. Full runtime source key must reuse existing AppService session/project handles in a subsequent increment; no claim of REQ-MEAS-002/020/021 completion.
 
 ## DEV-025 — Icon-led action buttons (2026-12-16)
 
