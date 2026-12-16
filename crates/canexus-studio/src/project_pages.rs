@@ -289,7 +289,7 @@ enum View {
     Stateless,
     Inspector,
     MeasurementConfiguration,
-    Database,
+    Database(crate::project_ui::DatabaseViewState),
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
     Scripts,
@@ -327,6 +327,13 @@ impl Binding {
         matches!(self.view, View::MeasurementConfiguration)
     }
 
+    pub(crate) fn database_view(&self) -> Option<&crate::project_ui::DatabaseViewState> {
+        match &self.view {
+            View::Database(view) => Some(view),
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_extra(
         &mut self,
@@ -338,11 +345,15 @@ impl Binding {
         project: &mut crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
         console: &mut crate::write_console::Host,
+        signals: &crate::signals::SignalWorkspace,
+        inspector_source: &mut Panel,
     ) {
         match &mut self.view {
             View::WriteConsole => console.show(ui),
-            View::Database => {
-                egui::ScrollArea::vertical().show(ui, |ui| project.database_configuration(ui));
+            View::Database(view) => {
+                if project.database_configuration(ui, view, signals) {
+                    *inspector_source = self.panel;
+                }
             }
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen.0, canopen.1, &mut view.timeout_ms)
@@ -495,7 +506,7 @@ fn read_view(
         "builtin.measurement_configuration" => {
             Err("Measurement Configuration does not accept instance settings".into())
         }
-        "builtin.database" if config.is_empty() => Ok(View::Database),
+        "builtin.database" if config.is_empty() => Ok(View::Database(Default::default())),
         "builtin.database" => Err("Database does not accept instance settings".into()),
         "builtin.inspector" if config.is_empty() => Ok(View::Inspector),
         "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
@@ -567,7 +578,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         | View::Stateless
         | View::Inspector
         | View::MeasurementConfiguration
-        | View::Database
+        | View::Database(_)
         | View::Unavailable(_) => Ok(String::new()),
     }
 }
@@ -623,7 +634,7 @@ fn projected_binding(
         View::Unavailable(_)
         | View::Monitor(_)
         | View::MeasurementConfiguration
-        | View::Database
+        | View::Database(_)
         | View::Inspector
         | View::Xcp(_)
         | View::Scripts
@@ -3933,7 +3944,7 @@ mod tests {
         let mut instance = widget("database", kind, entry.label);
         let directory = tempfile::tempdir().unwrap();
         let view = read_view(&instance, directory.path(), None).unwrap();
-        assert!(matches!(view, View::Database));
+        assert!(matches!(view, View::Database(_)));
         assert!(encode_view(&view, directory.path()).unwrap().is_empty());
         instance.configuration = "{}".into();
         assert!(read_view(&instance, directory.path(), None).is_err());

@@ -39,6 +39,9 @@ use eframe::egui;
 #[cfg(test)]
 use canexus_project::load;
 
+mod database;
+pub(crate) use database::DatabaseViewState;
+
 use crate::channel_map_ui::{initial_vector_assignments, save_initial_assignments, ChannelMapUi};
 use crate::dbc_library::ChannelScope;
 use crate::hardware_source::{self, ChannelRow, Discovered};
@@ -440,12 +443,14 @@ pub struct ProjectUi {
     initial_discovery: Option<Discovered>,
     scripts: RefCell<crate::script_ui::ScriptUi>,
     script_draft: Option<Vec<String>>,
-    /// DBC priority list with channel scopes; equals the saved list until edited.
+    /// Shared project database library and ordered channel assignment draft.
     dbc_draft: ProjectDbcConfiguration,
     dbc_disabled: HashSet<(String, String)>,
     dbc_disabled_files: HashSet<String>,
     dbc_activation_dirty: bool,
     dbc_picker: crate::file_picker::FilePicker,
+    dbc_replace: Option<String>,
+    dbc_reload: Option<mpsc::Receiver<Result<LoadedProject, String>>>,
     dbc_message: Option<String>,
     /// DBC inputs to republish once a saved DBC edit has been published.
     saved_dbcs: Option<Vec<ProjectDbcInput>>,
@@ -522,6 +527,8 @@ impl ProjectUi {
             dbc_disabled_files: HashSet::new(),
             dbc_activation_dirty: false,
             dbc_picker: crate::file_picker::FilePicker::default(),
+            dbc_replace: None,
+            dbc_reload: None,
             dbc_message: None,
             saved_dbcs: None,
             symbol_draft: None,
@@ -800,6 +807,7 @@ impl ProjectUi {
 
     pub(crate) fn workspace_busy(&self) -> bool {
         self.workspace_save.is_some()
+            || self.dbc_reload.is_some()
             || self.scripts.borrow().pending_reference_edit()
             || self.job.is_some()
             || self.close_pending
@@ -1454,6 +1462,7 @@ impl ProjectUi {
         }
         self.recent.poll();
         self.poll_workspace_save();
+        self.poll_database_reload();
         self.stage_script_references();
         self.poll_navigation_save();
         if self.close_pending {
@@ -1466,6 +1475,7 @@ impl ProjectUi {
             self.workspace_edit = None;
             self.script_draft = None;
             self.dbc_picker = Default::default();
+            self.dbc_replace = None;
             self.dbc_draft = ProjectDbcConfiguration::default();
             self.dbc_disabled.clear();
             self.dbc_disabled_files.clear();
@@ -1531,6 +1541,7 @@ impl ProjectUi {
                     self.save_status = StatusKind::Neutral;
                     self.channel_draft = project.definition.channels.clone();
                     self.dbc_picker = Default::default();
+                    self.dbc_replace = None;
                     self.dbc_draft = project.definition.dbcs();
                     self.dbc_disabled.clear();
                     self.dbc_disabled_files.clear();
@@ -2186,16 +2197,22 @@ impl ProjectUi {
         });
     }
 
-    /// Renders the project-owned library and channel assignments.
-    pub(crate) fn database_configuration(&mut self, ui: &mut egui::Ui) {
+    /// Renders a production Database widget with instance-local view state.
+    pub(crate) fn database_configuration(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &mut DatabaseViewState,
+        signals: &crate::signals::SignalWorkspace,
+    ) -> bool {
         if self.open.is_none() || self.close_pending {
-            ui.label("Open a project to configure databases.");
-            return;
+            ds::empty_state(ui, "Open a project to configure databases.");
+            return false;
         }
+        let previous = (view.channel.clone(), view.selected.clone());
         design_system::native_scope(ui, |ui| {
-            let editable = !self.navigation_busy() && !self.workspace_busy();
-            ui.add_enabled_ui(editable, |ui| self.dbc_databases(ui));
+            self.database_view(ui, view, signals);
         });
+        previous != (view.channel.clone(), view.selected.clone())
     }
 
     /// Runtime-only exclusions, resolved against saved logical channels.
@@ -2225,196 +2242,6 @@ impl ProjectUi {
             }
         }
         Some(disabled)
-    }
-
-    fn dbc_databases(&mut self, ui: &mut egui::Ui) {
-        let Some(project) = &self.open else {
-            return;
-        };
-        let project_dir = project.instance.context().project_dir().to_path_buf();
-        let saved = project.definition.dbcs();
-        let statuses: BTreeMap<_, _> = project
-            .resources
-            .iter()
-            .filter(|resource| resource.kind == ResourceKind::Dbc)
-            .map(|resource| (resource.expression.clone(), resource.status))
-            .collect();
-        let mut channels: Vec<_> = self.channel_draft.keys().cloned().collect();
-        for name in self.dbc_draft.assignments.keys() {
-            if !self.channel_draft.contains_key(name) {
-                channels.push(name.clone());
-            }
-        }
-        let dirty = self.dbc_draft_dirty();
-        ui.horizontal(|ui| {
-            ui.strong("Channel assignments");
-            if dirty {
-                ui.weak("· unsaved");
-            }
-        });
-        ui.weak("First matching database wins on each channel. Activation is temporary; Save Project applies assignments.");
-        if channels.is_empty() {
-            ui.label("Create a logical CAN channel in Measurement Configuration.");
-        }
-        for channel in channels {
-            let declared = self.channel_draft.contains_key(&channel);
-            let entries = self
-                .dbc_draft
-                .assignments
-                .get(&channel)
-                .cloned()
-                .unwrap_or_default();
-            let title = format!(
-                "{} · {} databases{}",
-                channel,
-                entries.len(),
-                if declared { "" } else { " (not declared)" }
-            );
-            egui::CollapsingHeader::new(title)
-                .id_salt(("dbc-channel", &channel))
-                .default_open(true)
-                .show(ui, |ui| {
-                    for (index, path) in entries.iter().enumerate() {
-                        ui.push_id(path, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.weak(format!("{}", index + 1));
-                                let key = (channel.clone(), path.clone());
-                                let persisted = saved.assignments.get(&channel).is_some_and(|list| list.contains(path));
-                                let global = self.dbc_disabled_files.contains(path);
-                                let mut active = !global && !self.dbc_disabled.contains(&key);
-                                if ui.add_enabled(persisted && !global, egui::Checkbox::new(&mut active, ""))
-                                    .on_hover_text("Temporarily enable or disable this saved channel assignment")
-                                    .changed()
-                                {
-                                    if active {
-                                        self.dbc_disabled.remove(&key);
-                                    } else {
-                                        self.dbc_disabled.insert(key);
-                                    }
-                                    self.dbc_activation_dirty = true;
-                                    ui.ctx().request_repaint();
-                                }
-                                ui.label(path);
-                                if !persisted {
-                                    ui.weak("pending save");
-                                } else if global {
-                                    ui.weak("globally disabled");
-                                }
-                                if ui.add_enabled(index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up")).clicked() {
-                                    self.dbc_draft.move_priority(&channel, index, index - 1);
-                                }
-                                if ui.add_enabled(index + 1 < entries.len(), small_icon_button(ToolbarIcon::ArrowDown, "Down")).clicked() {
-                                    self.dbc_draft.move_priority(&channel, index, index + 1);
-                                }
-                                if ui.add(small_icon_button(ToolbarIcon::Delete, "Unassign")).on_hover_text("Remove assignment, keep database").clicked() {
-                                    self.dbc_draft.unassign(&channel, path);
-                                }
-                            });
-                        });
-                    }
-                    let available: Vec<_> = self.dbc_draft.library.iter()
-                        .filter(|path| !entries.contains(path))
-                        .cloned().collect();
-                    ui.add_enabled_ui(declared && !available.is_empty(), |ui| {
-                        ui.menu_button("Assign database…", |ui| {
-                            for path in available {
-                                if ui.button(&path).clicked() {
-                                    self.dbc_draft.assign(&channel, &path);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    });
-                    if entries.is_empty() {
-                        ui.weak("No database assigned");
-                    }
-                });
-        }
-        ui.separator();
-        ui.strong("Database library");
-        for path in self.dbc_draft.library.clone() {
-            ui.push_id(&path, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let mut enabled = !self.dbc_disabled_files.contains(&path);
-                    if ui
-                        .add_enabled(
-                            saved.library.contains(&path),
-                            egui::Checkbox::new(&mut enabled, ""),
-                        )
-                        .on_hover_text(
-                            "Temporarily enable or disable this database on every assigned channel",
-                        )
-                        .changed()
-                    {
-                        if enabled {
-                            self.dbc_disabled_files.remove(&path);
-                        } else {
-                            self.dbc_disabled_files.insert(path.clone());
-                        }
-                        self.dbc_activation_dirty = true;
-                        ui.ctx().request_repaint();
-                    }
-                    ui.label(&path);
-                    if let Some(status) = statuses.get(&path) {
-                        if *status != ResourceStatus::Present {
-                            ui.colored_label(ui.visuals().warn_fg_color, status_label(*status));
-                        }
-                    } else {
-                        ui.weak("new");
-                    }
-                    let count = self
-                        .dbc_draft
-                        .assignments
-                        .values()
-                        .filter(|entries| entries.contains(&path))
-                        .count();
-                    ui.weak(format!("{count} channels"));
-                    if ds::button(
-                        ui,
-                        ButtonKind::Quiet,
-                        "Assign to all",
-                        !self.channel_draft.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        for channel in self.channel_draft.keys() {
-                            self.dbc_draft.assign(channel, &path);
-                        }
-                    }
-                    if ui
-                        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
-                        .on_hover_text("Remove project reference and assignments; keep file")
-                        .clicked()
-                    {
-                        self.dbc_draft.remove(&path);
-                    }
-                });
-            });
-        }
-        if ds::button(ui, ButtonKind::Secondary, "Add DBC…", true).clicked() {
-            self.dbc_picker.open(
-                ui,
-                "Choose a project DBC",
-                crate::signals::DBC_FILTER,
-                "",
-                Some(&project_dir),
-            );
-        }
-        if let Some(file) = self.dbc_picker.ui(ui) {
-            self.dbc_message = match project_relative(&project_dir, &file) {
-                None => Some("Choose a DBC inside the project folder; copy it there first.".into()),
-                Some(path) if self.dbc_draft.library.contains(&path) => {
-                    Some(format!("{path} is already in the project"))
-                }
-                Some(path) => {
-                    self.dbc_draft.library.push(path);
-                    None
-                }
-            };
-        }
-        if let Some(message) = &self.dbc_message {
-            ui.label(message);
-        }
     }
 
     /// First diagnostic that blocks editing the portable channel section.
@@ -2925,7 +2752,7 @@ fn project_relative(project_dir: &Path, file: &Path) -> Option<String> {
 }
 
 /// A present project DBC and the channels it decodes.
-pub(crate) type ProjectDbcInput = (RevisionedInput, ChannelScope);
+pub(crate) type ProjectDbcInput = (RevisionedInput, Option<ChannelScope>);
 
 /// Desktop channel of a logical project channel: its position among the
 /// declared channels, the same index a project capture assigns
@@ -2964,8 +2791,29 @@ fn present_dbcs(project: &LoadedProject) -> Vec<ProjectDbcInput> {
                 .ok()
                 .and_then(|input| input.at_revision(resource.revision))
             {
-                inputs.push((input, scope));
+                inputs.push((input, Some(scope)));
             }
+        }
+    }
+    // Unassigned databases still have a real library entry and diagnostics,
+    // but no decoder slot. Assigned inputs retain their channel-local order.
+    for resource in &project.resources {
+        if resource.kind != ResourceKind::Dbc
+            || resource.status != ResourceStatus::Present
+            || definition
+                .dbc_assignments
+                .values()
+                .any(|entries| entries.contains(&resource.expression))
+        {
+            continue;
+        }
+        if let Some(input) = project
+            .instance
+            .input(&resource.expression)
+            .ok()
+            .and_then(|input| input.at_revision(resource.revision))
+        {
+            inputs.push((input, None));
         }
     }
     inputs
@@ -3767,7 +3615,11 @@ mod tests {
         let a = "${workspaceFolder}/a.dbc";
         let b = "${workspaceFolder}/b.dbc";
         assert!(ui.dbc_draft.assignments.is_empty());
-        assert!(present_dbcs(ui.open_project().unwrap()).is_empty());
+        assert!(present_dbcs(ui.open_project().unwrap())
+            .iter()
+            .all(|(_, scope)| scope.is_none()));
+        assert_eq!(signals.project_dbc_count(), 2);
+        assert!(signals.dbc_library().slots().is_empty());
         ui.dbc_draft.assign("CAN9", a);
         assert!(ui.save_unavailable().unwrap().contains("not declared"));
         ui.dbc_draft.unassign("CAN9", a);
@@ -3789,10 +3641,10 @@ mod tests {
         assert_eq!(
             scopes,
             [
-                ChannelScope::Channel(0),
-                ChannelScope::Channel(0),
-                ChannelScope::Channel(1),
-                ChannelScope::Channel(1)
+                Some(ChannelScope::Channel(0)),
+                Some(ChannelScope::Channel(0)),
+                Some(ChannelScope::Channel(1)),
+                Some(ChannelScope::Channel(1))
             ]
         );
         signals.apply_project_dbcs(inputs);
@@ -3848,6 +3700,7 @@ mod tests {
         let mut project = ProjectUi::with_store_path(None);
         let mut signals = SignalWorkspace::new();
         open(&mut project, &mut signals, &file);
+        let mut view = DatabaseViewState::default();
         let context = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -3858,7 +3711,9 @@ mod tests {
         };
         let mut texts = Vec::new();
         for _ in 0..3 {
-            let mut output = context.run_ui(input.clone(), |ui| project.database_configuration(ui));
+            let mut output = context.run_ui(input.clone(), |ui| {
+                project.database_configuration(ui, &mut view, &signals);
+            });
             output.textures_delta.clear();
             texts.clear();
             for shape in &output.shapes {
@@ -3867,12 +3722,12 @@ mod tests {
         }
         let text = texts.join("\n");
         for expected in [
-            "Channel assignments",
+            "CAN channels",
             "CAN1",
             "CAN2",
             "Database library",
-            "${workspaceFolder}/a.dbc",
-            "${workspaceFolder}/b.dbc",
+            "a.dbc",
+            "b.dbc",
             "Add DBC…",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text}");
@@ -4690,7 +4545,7 @@ mod tests {
             .into_iter()
             .map(|(_, scope)| scope)
             .collect();
-        assert_eq!(scopes, [ChannelScope::Channel(1)]);
+        assert_eq!(scopes, [Some(ChannelScope::Channel(1)), None]);
     }
 
     #[test]

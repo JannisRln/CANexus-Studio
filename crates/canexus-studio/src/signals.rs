@@ -13,6 +13,7 @@ use crate::toolbar_icons::{icon_button, small_icon_button, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use canexus_core::{
@@ -32,7 +33,7 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{
-        shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot, SignalDoc,
+        shadowed_by, ChannelScope, DbcEntry, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot, SignalDoc,
         MAX_DBC_FILES,
     },
     file_picker::{browse_button, FileFilter, FilePicker},
@@ -601,6 +602,9 @@ pub struct SignalWorkspace {
     load_job: Option<DbcLoadJob>,
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
+    project_entries: HashMap<PathBuf, Arc<DbcEntry>>,
+    project_errors: HashMap<PathBuf, String>,
+    project_job: Option<(PathBuf, Option<ChannelScope>)>,
     project_disabled: HashSet<(PathBuf, ChannelScope)>,
     /// Project DBC files still to be imported, in project order.
     project_queue: VecDeque<crate::project_ui::ProjectDbcInput>,
@@ -650,6 +654,9 @@ impl SignalWorkspace {
             library: DbcLibrary::default(),
             load_job: None,
             project_ids: HashSet::new(),
+            project_entries: HashMap::new(),
+            project_errors: HashMap::new(),
+            project_job: None,
             project_disabled: HashSet::new(),
             project_queue: VecDeque::new(),
             project_generation: 0,
@@ -766,6 +773,8 @@ impl SignalWorkspace {
         }
         self.project_generation += 1;
         self.project_notes.clear();
+        self.project_entries.clear();
+        self.project_errors.clear();
         self.project_queue = inputs.into();
     }
 
@@ -799,16 +808,29 @@ impl SignalWorkspace {
         &self.project_notes
     }
 
-    /// Number of loaded DBCs that came from the open project.
+    /// Imported definitions, including library-only resources.
+    pub(crate) fn project_dbc_entry(&self, path: &Path) -> Option<&Arc<DbcEntry>> {
+        self.project_entries.get(path)
+    }
+
+    /// Last import failure of a project resource, if any.
+    pub(crate) fn project_dbc_error(&self, path: &Path) -> Option<&str> {
+        self.project_errors.get(path).map(String::as_str)
+    }
+
+    /// Runtime assignment status for the exact project resource and channel.
+    pub(crate) fn project_dbc_slot(&self, path: &Path, scope: ChannelScope) -> Option<&DbcSlot> {
+        self.library.slots().iter().find(|slot| {
+            self.project_ids.contains(&slot.entry.id.get())
+                && slot.entry.path.as_deref() == Some(path)
+                && slot.scope == scope
+        })
+    }
+
+    /// Number of imported project resources, independently of assignments.
     #[must_use]
     pub fn project_dbc_count(&self) -> usize {
-        self.library
-            .slots()
-            .iter()
-            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
-            .map(|slot| slot.entry.generation)
-            .collect::<HashSet<_>>()
-            .len()
+        self.project_entries.len()
     }
 
     /// Polls the background import. Call once per UI frame.
@@ -818,9 +840,25 @@ impl SignalWorkspace {
                 .load_job
                 .take()
                 .map_or(ChannelScope::All, |job| job.scope);
+            let project_job = self.project_job.take();
             match self.job_generation.take() {
                 Some(generation) if generation != self.project_generation => {}
-                Some(_) => self.finish_project_job(result, scope),
+                Some(_) => {
+                    if let Some((path, assignment)) = project_job {
+                        match result {
+                            Ok(entry) => {
+                                self.project_entries.insert(path, Arc::new(entry.clone()));
+                                if let Some(scope) = assignment {
+                                    self.finish_project_job(entry, scope);
+                                }
+                            }
+                            Err(error) => {
+                                self.project_errors.insert(path, error.clone());
+                                self.project_notes.push(error);
+                            }
+                        }
+                    }
+                }
                 None => self.finish_manual_job(result, scope),
             }
         }
@@ -850,29 +888,30 @@ impl SignalWorkspace {
         }
     }
 
-    fn finish_project_job(
-        &mut self,
-        result: crate::dbc_library::DbcLoadResult,
-        scope: ChannelScope,
-    ) {
-        match result {
-            Ok(entry) => {
-                let (id, label) = (entry.id.get(), entry.label.clone());
-                let enabled = !entry
-                    .path
-                    .as_ref()
-                    .is_some_and(|path| self.project_disabled.contains(&(path.clone(), scope)));
-                match self.library.add(entry, scope) {
-                    Ok(()) => {
-                        self.project_ids.insert(id);
-                        self.library.set_enabled(DbcSourceId::new(id), enabled);
-                        self.publish();
-                    }
-                    Err(error) => self.project_notes.push(format!("{label}: {error}")),
-                }
+    fn finish_project_job(&mut self, entry: DbcEntry, scope: ChannelScope) {
+        let (id, label) = (entry.id.get(), entry.label.clone());
+        let enabled = !entry
+            .path
+            .as_ref()
+            .is_some_and(|path| self.project_disabled.contains(&(path.clone(), scope)));
+        match self.library.add(entry, scope) {
+            Ok(()) => {
+                self.project_ids.insert(id);
+                self.library.set_enabled(DbcSourceId::new(id), enabled);
+                self.publish();
             }
-            Err(error) => self.project_notes.push(error),
+            Err(error) => self.project_notes.push(format!("{label}: {error}")),
         }
+    }
+
+    fn import_count(&self) -> usize {
+        self.project_entries.len()
+            + self
+                .library
+                .slots()
+                .iter()
+                .filter(|slot| !self.project_ids.contains(&slot.entry.id.get()))
+                .count()
     }
 
     fn start_next_project_job(&mut self) {
@@ -882,46 +921,51 @@ impl SignalWorkspace {
         let Some((input, scope)) = self.project_queue.pop_front() else {
             return;
         };
-        // Reuse the immutable parsed definitions for another assignment of
-        // the same revision. Each channel still gets a distinct source ID.
-        if let Some(mut entry) = self
-            .library
-            .slots()
-            .iter()
-            .find(|slot| {
-                self.project_ids.contains(&slot.entry.id.get())
-                    && slot.entry.path.as_deref() == Some(input.path())
-            })
-            .map(|slot| slot.entry.as_ref().clone())
-        {
-            entry.id = self.library.allocate_id();
-            self.finish_project_job(Ok(entry), scope);
+        // One verified parse per project file. Library-only definitions never
+        // enter the decoder, and every assignment gets a distinct source ID.
+        if let Some(cached) = self.project_entries.get(input.path()) {
+            if let Some(scope) = scope {
+                let mut entry = cached.as_ref().clone();
+                entry.id = self.library.allocate_id();
+                self.finish_project_job(entry, scope);
+            }
             return;
         }
-        if self.library.resource_count() >= MAX_DBC_FILES {
-            self.project_notes.push(format!(
+        if self.project_errors.contains_key(input.path()) {
+            return;
+        }
+        if self.import_count() >= MAX_DBC_FILES {
+            let error = format!(
                 "{}: at most {MAX_DBC_FILES} DBC files can be loaded",
                 input.path().display()
-            ));
+            );
+            self.project_errors
+                .insert(input.path().to_path_buf(), error.clone());
+            self.project_notes.push(error);
             return;
         }
         let id = self.library.allocate_id();
         self.job_generation = Some(self.project_generation);
-        // The project's scope, never the manual-import selection.
-        self.load_job = Some(DbcLoadJob::start_project_file(id, input, scope));
+        self.project_job = Some((input.path().to_path_buf(), scope));
+        self.load_job = Some(DbcLoadJob::start_project_file(
+            id,
+            input,
+            scope.unwrap_or(ChannelScope::All),
+        ));
     }
 
     fn start_load(&mut self, job: impl FnOnce(DbcSourceId, ChannelScope) -> DbcLoadJob) {
         if self.load_job.is_some() {
             return;
         }
-        if self.library.resource_count() >= MAX_DBC_FILES {
+        if self.import_count() >= MAX_DBC_FILES {
             self.message = Some(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
             return;
         }
         let id = self.library.allocate_id();
         self.message = None;
         self.job_generation = None;
+        self.project_job = None;
         self.load_job = Some(job(id, self.load_scope));
     }
 
