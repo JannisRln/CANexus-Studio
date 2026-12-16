@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 /// Explicit, verified application of a complete value set.
 pub mod apply;
+pub mod compare;
 
 use super::{
     dwarf::Catalog,

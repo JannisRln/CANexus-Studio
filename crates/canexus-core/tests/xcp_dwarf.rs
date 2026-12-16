@@ -758,6 +758,9 @@ mod calibration_tests {
     use canexus_core::xcp::characteristic::apply::{
         Apply, Outcome, PlanError, Rejection, Request as ApplyRequest,
     };
+    use canexus_core::xcp::characteristic::compare::{
+        Compare, Difference, Summary as CompareSummary,
+    };
     use canexus_core::xcp::characteristic::{MapOrder, Shape};
     use canexus_core::xcp::identity::{BuildIdContract, Compatibility, UnknownReason};
     use canexus_core::xcp::metadata::{
@@ -1159,6 +1162,20 @@ mod calibration_tests {
         }
     }
 
+    /// Drives a read-only comparison through the owner and ECU.
+    fn run_compare(
+        compare: &mut Compare,
+        owner: &mut CalibrationSession<'_>,
+        ecu: &mut VirtualEcu<'_>,
+    ) {
+        while let Some(symbol) = compare.next() {
+            let command = owner.read(symbol, TX).unwrap();
+            let reply = ecu.process(command.as_bytes()).unwrap();
+            let event = owner.receive(TX.endpoint, reply.as_bytes()).unwrap();
+            assert!(compare.on_event(&event));
+        }
+    }
+
     #[test]
     fn characteristic_value_set_is_applied_and_verified_element_by_element() {
         let bytes = firmware([1, 2, 3, 4], false);
@@ -1273,6 +1290,26 @@ mod calibration_tests {
             PlanError::WrongLength {
                 expected: 6,
                 actual: 5
+            }
+        );
+
+        // A read-only comparison finds the applied set equal, and reports
+        // the actual ECU value where a stored set differs; nothing is written.
+        let mut compare = Compare::plan(&defs, &table, shape, &values).unwrap();
+        run_compare(&mut compare, &mut owner, &mut ecu);
+        assert_eq!(compare.summary().equal, 6);
+        let mut changed = values;
+        changed[1] = 12.0;
+        let mut compare = Compare::plan(&defs, &table, shape, &changed).unwrap();
+        run_compare(&mut compare, &mut owner, &mut ecu);
+        assert_eq!(compare.results()[1], Difference::Differs { ecu: 10.5 });
+        assert_eq!(
+            compare.summary(),
+            CompareSummary {
+                equal: 5,
+                differs: 1,
+                unknown: 0,
+                pending: 0
             }
         );
 

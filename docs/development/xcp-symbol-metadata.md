@@ -234,3 +234,30 @@ Tests:
 
 - Two unit tests: order and caller reference, alias limits withholding the set, duplicates by alias and path, unknown alias, oversize, empty set.
 - The virtual-ECU apply test also runs a two-value scalar set through the owner, and both values are verified.
+
+### Read-only comparison with the ECU (2026-12-16)
+
+`canexus_core::xcp::characteristic::compare::Compare` compares a stored curve, map or scalar value set with the values the ECU holds. It uses the same value order and planning rules as `Apply`, but it only issues the owner's ordinary `read`, one value at a time. Nothing is written.
+
+Each value gets one result:
+
+| Result | Meaning |
+|---|---|
+| `Equal` | The exact physical value matches. |
+| `Differs { ecu }` | The ECU holds a different value, which is reported. |
+| `Unconvertible` | The ECU raw value has no physical value under the current metadata. |
+| `EcuRejected` | The ECU rejected the read of this value. The comparison continues with the next value. |
+| `Refused` | The calibration owner refused the read locally. The comparison stops. |
+| `Interrupted` | Transport or session loss. The comparison stops. |
+| `NotRead` | Not reached after a stop. |
+
+Stored values are compared even when they fall outside the current limits, so an offline set shows its actual difference. `summary()` counts the equal, differing, unknown and pending values.
+
+Tests:
+
+- Two unit tests in `xcp::characteristic::compare`:
+  - Order and classification.
+  - Rejection continues; refusal, interruption and stop end the comparison.
+- The virtual-ECU apply test now also compares:
+  - After the apply, the set reads as six equal values.
+  - A changed set reports `Differs { ecu: 10.5 }` for the changed value, with the other five equal.
