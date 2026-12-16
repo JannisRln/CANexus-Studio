@@ -16,10 +16,15 @@
 - #482 merged as `2617287` from exact head `13253c7`: widget-local Symbol Explorer rail (REQ-XCP-UX-003, partial). All six checks passed, including the native desktop workflow on Linux and Windows.
 - #484 merged as `7358808` from exact head `374a3b8`: explicit curve and map declarations (`canexus_core::xcp::characteristic`, REQ-XCP-UX-009, partial). All eight checks passed.
 - #485 merged as `d244a4d` from exact head `fa04070`: elements of declared curves and maps inherit the characteristic's conversion and limits; conflicting declarations are refused; `Definitions::element`.
-- Current increment on base `d244a4d`: explicit, verified apply of a complete curve or map value set (`characteristic::apply::Apply`, REQ-XCP-UX-009, partial). See [note](xcp-symbol-metadata.md).
-  - Owned files: `crates/canexus-core/src/xcp/characteristic{.rs,/apply.rs}`, `crates/canexus-core/tests/xcp_dwarf.rs` (apply test).
-  - Local Linux: workspace tests 2636 passed, 0 failed, 57 ignored.
-  - Integrated after PR #486 (including #481 and #483) and #477 per owner order; merged base `aba6739`. Local Linux on the merged tree: 2644 passed, 0 failed, 57 ignored.
+- #487 merged as `3fb6fa4` from exact head `621e4ba`: explicit, verified apply of a complete curve or map value set (`characteristic::apply::Apply`). All eight checks passed. It was integrated after #486 and #477 per owner order.
+- Current increment on base `3fb6fa4`: `Apply::scalars` for independent scalar value sets. It uses the same all-or-nothing validation, readback and stop rules, refuses duplicates by alias or path, and has a bounded size. See [note](xcp-symbol-metadata.md).
+  - Owned files: `crates/canexus-core/src/xcp/characteristic/apply.rs`, `crates/canexus-core/tests/xcp_dwarf.rs` (apply test).
+  - Test-only fix by owner request, in `crates/canexus-studio/src/capture.rs`:
+    - Problem: `disarm_cancels_a_looping_sequence_without_the_command_queue` failed on Windows CI (3 frames counted, 2 expected; run 49781764483). The TX status is published in every worker pass, but an executed frame reaches the Trace snapshot only after ingest and `PUBLISH_DELAY`. A fixed 100 ms settle time could expire first.
+    - Fix: the test now waits for exactly the frames the engine executed (`requested - failed - cancelled`). It then asserts that the TX totals, the sequence `sent` count and the Trace count stay unchanged over 250 ms.
+    - The same fence on the `confirmed` count replaces the fixed settle time in `stop_all_command_ends_cyclic_traffic`, `stop_tx_stops_a_trigger_started_job_and_is_ungated` and `disarming_stops_a_trigger_started_job`.
+    - No production code changed. Local check: the four tests ran 20 times each on two CPUs under load, all passed.
+  - Local Linux: workspace tests 2646 passed, 0 failed, 57 ignored.
   - No requirement or task status promoted.
 - Owner decision needed for the page icon bar for collapsed widgets: Craft collapses to icons only `Node::Dock` edge columns, while pages store only split and tab trees (ADR-014). Edge docks in the page model are an architecture change.
 - Open:

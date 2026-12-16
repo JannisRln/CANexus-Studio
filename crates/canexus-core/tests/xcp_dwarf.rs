@@ -1291,6 +1291,16 @@ mod calibration_tests {
             ]
         );
 
+        // A scalar value set takes the same verified path in list order.
+        let first = apply.entries()[0].symbol.clone();
+        let last = apply.entries()[5].symbol.clone();
+        let mut scalars = Apply::scalars(&defs, &[(last, 50.0), (first, 0.5)]).unwrap();
+        run_apply(&mut scalars, &mut owner, &mut ecu, None);
+        assert!(scalars
+            .outcomes()
+            .iter()
+            .all(|outcome| *outcome == Outcome::Verified));
+
         // An ECU without writable memory rejects the first download; the
         // sequence stops there without retry.
         let mut owner = session();

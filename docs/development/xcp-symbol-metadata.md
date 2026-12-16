@@ -216,3 +216,21 @@ Open gaps:
 - A2L import.
 
 Local Linux, Rust 1.100.0: fmt and Clippy (`-D warnings`) passed; workspace tests 2636 passed, 0 failed, 57 ignored.
+
+### Scalar value sets (2026-12-16)
+
+`Apply::scalars(definitions, &[(SymbolRef, physical)])` applies an independent scalar value set, such as the current scalar calibration dataset baseline (`[values]`). It uses the same all-or-nothing validation, verified readback and stop rules as a characteristic.
+
+- **Order.** Values are applied in the given order. The entry's `x` is the list index and `y` is 0.
+- **References.** The caller's reference is kept for the request, so an alias's expected-type contract and its metadata still apply.
+- **Duplicates.** Duplicates are compared canonically, with aliases expanded: the same object named by alias and by path is refused (`PlanError::Duplicate`).
+- **Unknown aliases.** An unknown alias is refused (`InvalidSymbol`).
+- **Size limit.** At most `MAX_SCALAR_VALUES` (65 536) values are accepted (`TooMany`).
+- **Empty set.** An empty set is finished immediately.
+
+Mapping the stored text keys of a dataset to `SymbolRef` is not defined yet; it belongs to the dataset schema owner (DEV-029).
+
+Tests:
+
+- Two unit tests: order and caller reference, alias limits withholding the set, duplicates by alias and path, unknown alias, oversize, empty set.
+- The virtual-ECU apply test also runs a two-value scalar set through the owner, and both values are verified.
