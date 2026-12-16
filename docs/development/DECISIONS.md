@@ -63,6 +63,8 @@ Product architecture ADRs remain in docs/requirements. Append superseding decisi
 
 | DEV-DEC-038 | 2026-12-15 | Accepted (owner direction) | Supersede only DEV-DEC-020's prohibition of automatic device assignment. Automatically persist a complete unambiguous mapping of missing logical channels from supported hardware discovery, preserving saved assignments and manual drafts. On explicit new-project creation, one unambiguous supported adapter may seed portable CAN1…CANn logical channels in stable controller order and matching machine-local selectors. For initial Vector support, use editable Classic CAN / 500 kbit/s defaults, not inferred bus timing; multiple adapters without a pinned identity, duplicates and unresolved choices require manual configuration. No automatic measurement, endpoint open, TX authorization or hardware action. | Owner requests automatic assignment including new projects when hardware is detected. Keep CR-007, REQ-HAL-008, REQ-PROJ-012, REQ-TX-020 and existing local store/identity guarantees; no product requirement status promotion. |
 
+| DEV-DEC-039 | 2026-12-16 | Accepted (owner direction) | Continue running post-merge CI on main, but its pending or running status is not an additional prerequisite for integrating another otherwise eligible PR. This includes dependent PRs once their dependency is integrated and the current candidate meets all required gates. Continue post-merge verification and block affected merges on known relevant failures. | Owner removes unnecessary serial waiting; exact-revision CI, current-base checks, required reviews, branch protection and all acceptance/safety gates remain unchanged. No requirement or task status promotion. |
+
 ## Pending
 
 - Precise v1 release feature matrix.
