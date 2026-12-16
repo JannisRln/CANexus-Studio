@@ -710,7 +710,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                     .find(|sample| sample.event_id() == Some(id))
             }
             (None, Some(t)) => series.sample_at(t),
-            (_, None) => series.latest.as_ref(),
+            (_, None) => series.latest(),
         };
         let unit = if series.meta.unit.is_empty() {
             String::new()
@@ -736,8 +736,8 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             readout: readout(series, shown),
             sample: shown.and_then(|sample| Some((sample.event_id()?, sample.t))),
             samples: series.len(),
-            invalid: series.invalid,
-            evicted: series.evicted,
+            invalid: series.invalid(),
+            evicted: series.evicted(),
             freshness: classify(state.effective_age(series), STALE_AFTER_S),
         });
     }
