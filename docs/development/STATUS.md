@@ -1,12 +1,5 @@
 # Implementation status
 
-## DEV-025 — Trace comparison clock continuity (2026-12-16)
-
-- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-clock-continuity`, base `2a45bdd70b5733f8c18f87c183de6d3831c233b8`. Owned scope: `crates/canexus-studio/src/trace_change.rs`, focused comparison fixtures and semantic Trace register. REQ-TRACE-069 partial. No capture, query, timing monitor or project schema changes. Dependencies: existing #473 comparison implementation and core timestamp contract; #432 and #447 remain independent.
-- Goal: reject incompatible clock resolution, discontinuous timestamps and contradictory timestamp/sequence ordering in comparisons, while preserving valid reverse reference comparisons and equal-tick events. Local checkout DNS and Rust toolchain unavailable; exact-head CI required. No requirement or task promotion.
-- Implemented in `5957eb3834f5b9a5e2cd74af42f6f0aeac15e094`: shared comparison clock fence, two regression tests covering row, signal and reference comparisons. [Semantic Trace register](DEV-025-semantic-trace.md#increment-16--clock-continuity-in-change-comparisons-2026-12-16). Static review only; rustfmt, Clippy, build, tests and native CI pending. Remaining: upstream positional loss, reference history gaps, revision/stale qualification, whole-history/chronological comparisons and separate delta columns. Integration handoff: merge only after exact-head checks and current base/review gates pass, then verify main CI.
-
-
 ## CI — Desktop workflow intermittent-failure hardening (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/ci-desktop-flakes`, base main `d0933079` (after #473). Owned scope: `.github/workflows/craft-desktop-proof.yml` (Linux test packages), `crates/canexus-studio/packaging/test_windows_accessibility.ps1` (docking command enable wait, keyboard traversal budget), `crates/canexus-studio/packaging/test_x11_workflow.py` (portal request detection). No product code, assertion or requirement change.
@@ -22,6 +15,13 @@
 - #374 and #456 integrated. #462 and #466 own overlapping XCP project UI and artifact lifecycle; #447 owns hardware mapping. Do not duplicate those changes. Reconcile shared files and require combined CI before integration. Actual user project TOML/YAML and native reproduction unavailable; local clone DNS failure and no Cargo. Exact-head Windows/Linux and native desktop checks required.
 - Root observation implementation and four additional tests committed; existing two-second single-worker scan checks root-only projects, separates external edit/unavailable state from dirty drafts, fences old root-baseline scan results after save, conservatively revokes tracked XCP monitors after root changes. Combined merge candidate incorporates main `61aa3d7bae73c1acb2466a21d37279e5ebddc06d` without replacing its STATUS entries. Eight new tests total; no local Rust execution. Modular/YAML monitoring, clean-object adoption, three-way root merge, conflict/resource UI, UNC and full XCP qualification remain open.
 
+
+## DEV-025 — Trace comparison clock continuity (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-clock-continuity`, base `2a45bdd70b5733f8c18f87c183de6d3831c233b8`. Owned scope: `crates/canexus-studio/src/trace_change.rs`, focused comparison fixtures and semantic Trace register. REQ-TRACE-069 partial. No capture, query, timing monitor or project schema changes. Dependencies: existing #473 comparison implementation and core timestamp contract; #432 and #447 remain independent.
+- Goal: reject incompatible clock resolution, discontinuous timestamps and contradictory timestamp/sequence ordering in comparisons, while preserving valid reverse reference comparisons and equal-tick events. Local checkout DNS and Rust toolchain unavailable; exact-head CI required. No requirement or task promotion.
+- Implemented in `5957eb3834f5b9a5e2cd74af42f6f0aeac15e094`: shared comparison clock fence, two regression tests covering row, signal and reference comparisons. [Semantic Trace register](DEV-025-semantic-trace.md#increment-16--clock-continuity-in-change-comparisons-2026-12-16). Static review only; rustfmt, Clippy, build, tests and native CI pending. Remaining: upstream positional loss, reference history gaps, revision/stale qualification, whole-history/chronological comparisons and separate delta columns. Integration handoff: merge only after exact-head checks and current base/review gates pass, then verify main CI.
+- Initial CI run [49724935438](https://github.com/JannisRln/CANexus-Studio/actions/runs/49724935438) failed formatting on both platforms; project-state passed. Exact rustfmt hunk applied in `2b168044`; native desktop run [49724935427](https://github.com/JannisRln/CANexus-Studio/actions/runs/49724935427) passed on the original head only. Repositioned this entry next to existing Trace evidence to avoid conflicting top-of-file additions on main. Fresh exact-head CI still required.
 
 ## DEV-025 — Semantic Trace change highlighting/Changed only per visual contract (2026-12-15)
 
