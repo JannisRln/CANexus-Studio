@@ -2,17 +2,20 @@
 //! the XCP runtime (REQ-XCP-UX-002/010/011, REQ-GIT-011/012).
 //!
 //! Interprets the candidate provider fields `[transport]` (`kind =
-//! "xcp_can"`) and `[connection]` of the storage contract. The result is
+//! "xcp_can"`), `[identity]` and `[connection]` of the storage contract.
+//! The result is
 //! configuration only: it never grants TX permission, opens a device or
 //! changes the file. A logical transport channel must still be mapped to a
 //! physical channel by the local mapping and authorized at runtime. Tables
-//! this version does not interpret (for example `[identity]`, `[daq]`) are
+//! this version does not interpret (for example `[daq]`) are
 //! reported as uninterpreted and stay offline. Unknown keys inside an
 //! interpreted table make the definition invalid rather than guessed.
 
 use std::time::Duration;
 
-use canexus_core::xcp::{can_lifecycle::Timeouts, connection_policy::PolicyConfig};
+use canexus_core::xcp::{
+    can_lifecycle::Timeouts, connection_policy::PolicyConfig, identity::BuildIdContract,
+};
 use toml::{Table, Value};
 
 use crate::{
@@ -105,6 +108,30 @@ impl ConnectionSettings {
     }
 }
 
+/// Configured build-identity contract of an ECU (`[identity]`). Unknown
+/// identity is never a mismatch, and GET_ID bytes are only interpreted
+/// through an explicitly configured contract.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IdentityContract {
+    /// No identity check (also when `[identity]` is absent).
+    #[default]
+    None,
+    /// GET_ID of the explicitly configured vendor type (128–255) returns
+    /// the build ID of the loaded ELF. The type is never guessed.
+    VendorGetIdBuildId { get_id_type: u8 },
+}
+
+impl IdentityContract {
+    /// Runtime contract for the calibration owner, if any.
+    #[must_use]
+    pub fn build_id_contract(self) -> Option<BuildIdContract> {
+        match self {
+            Self::None => None,
+            Self::VendorGetIdBuildId { get_id_type } => BuildIdContract::new(get_id_type),
+        }
+    }
+}
+
 /// Typed ECU object. Paths are project-relative expressions as written.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EcuDefinition {
@@ -113,6 +140,7 @@ pub struct EcuDefinition {
     pub elf: Option<String>,
     pub a2l: Option<String>,
     pub transport: Option<XcpCanTransport>,
+    pub identity: IdentityContract,
     pub connection: ConnectionSettings,
     /// Top-level tables kept offline because this version does not
     /// interpret them, in sorted order.
@@ -139,13 +167,14 @@ pub enum EcuErrorReason {
     InvalidValue,
 }
 
-const TOP_LEVEL: [&str; 7] = [
+const TOP_LEVEL: [&str; 8] = [
     "schema_version",
     "id",
     "name",
     "elf",
     "a2l",
     "transport",
+    "identity",
     "connection",
 ];
 
@@ -170,6 +199,11 @@ pub fn parse_ecu(id: &str, text: &str) -> Result<EcuDefinition, EcuError> {
         Some(Value::Table(t)) => Some(parse_transport(t, &err)?),
         Some(_) => return Err(err("transport", EcuErrorReason::WrongType)),
     };
+    let identity = match table.get("identity") {
+        None => IdentityContract::None,
+        Some(Value::Table(t)) => parse_identity(t, &err)?,
+        Some(_) => return Err(err("identity", EcuErrorReason::WrongType)),
+    };
     let connection = match table.get("connection") {
         None => ConnectionSettings::default(),
         Some(Value::Table(t)) => parse_connection(t, &err)?,
@@ -186,6 +220,7 @@ pub fn parse_ecu(id: &str, text: &str) -> Result<EcuDefinition, EcuError> {
         elf: string("elf")?,
         a2l: string("a2l")?,
         transport,
+        identity,
         connection,
         uninterpreted,
     })
@@ -309,6 +344,32 @@ fn parse_transport(table: &Table, err: ErrFn) -> Result<XcpCanTransport, EcuErro
     })
 }
 
+fn parse_identity(table: &Table, err: ErrFn) -> Result<IdentityContract, EcuError> {
+    const S: &str = "identity";
+    let kind = text(table, S, "kind", err)?;
+    match kind {
+        None => Err(err("identity.kind", EcuErrorReason::Missing)),
+        Some("none") => {
+            reject_unknown(table, S, &["kind"], err)?;
+            Ok(IdentityContract::None)
+        }
+        Some("vendor_get_id_build_id") => {
+            reject_unknown(table, S, &["kind", "get_id_type"], err)?;
+            let value = integer(table, S, "get_id_type", err)?
+                .ok_or_else(|| err("identity.get_id_type", EcuErrorReason::Missing))?;
+            // Types below 128 are standard/descriptive and cannot carry this
+            // contract.
+            match u8::try_from(value) {
+                Ok(get_id_type) if get_id_type >= 128 => {
+                    Ok(IdentityContract::VendorGetIdBuildId { get_id_type })
+                }
+                _ => Err(err("identity.get_id_type", EcuErrorReason::OutOfRange)),
+            }
+        }
+        Some(_) => Err(err("identity.kind", EcuErrorReason::InvalidValue)),
+    }
+}
+
 fn parse_connection(table: &Table, err: ErrFn) -> Result<ConnectionSettings, EcuError> {
     const S: &str = "connection";
     reject_unknown(
@@ -393,6 +454,7 @@ extended = false
 timeout_ms = 250
 [identity]
 kind = "vendor_get_id_build_id"
+get_id_type = 200
 [connection]
 mode = "auto"
 detection = "hybrid"
@@ -432,7 +494,12 @@ mode = "automatic"
             }
         );
         assert_eq!(transport.timeouts().response, Duration::from_millis(250));
-        assert_eq!(ecu.uninterpreted, ["daq", "identity"]);
+        assert_eq!(ecu.uninterpreted, ["daq"]);
+        assert_eq!(
+            ecu.identity,
+            IdentityContract::VendorGetIdBuildId { get_id_type: 200 }
+        );
+        assert_eq!(ecu.identity.build_id_contract(), BuildIdContract::new(200));
         let policy = ecu.connection.policy(ecu.transport.as_ref());
         assert!(policy.auto_connect);
         assert!(policy.auto_reconnect);
@@ -455,6 +522,57 @@ mode = "automatic"
         let policy = ecu.connection.policy(None);
         assert!(!policy.auto_connect);
         assert_eq!(policy, PolicyConfig::default());
+    }
+
+    #[test]
+    fn identity_validation() {
+        let identity =
+            |body: &str| format!("schema_version = 1\nid = \"motor\"\n[identity]\n{body}\n");
+        assert_eq!(
+            parse_ecu("motor", &identity("kind = \"none\""))
+                .unwrap()
+                .identity,
+            IdentityContract::None
+        );
+        for (body, field, expected) in [
+            ("", "identity.kind", EcuErrorReason::Missing),
+            (
+                "kind = \"vendor_get_id_build_id\"",
+                "identity.get_id_type",
+                EcuErrorReason::Missing,
+            ),
+            (
+                "kind = \"vendor_get_id_build_id\"\nget_id_type = 1",
+                "identity.get_id_type",
+                EcuErrorReason::OutOfRange,
+            ),
+            (
+                "kind = \"vendor_get_id_build_id\"\nget_id_type = 256",
+                "identity.get_id_type",
+                EcuErrorReason::OutOfRange,
+            ),
+            (
+                "kind = \"vendor_get_id_build_id\"\nget_id_type = 200\nbytes = 8",
+                "identity.bytes",
+                EcuErrorReason::UnknownField,
+            ),
+            (
+                "kind = \"none\"\nget_id_type = 200",
+                "identity.get_id_type",
+                EcuErrorReason::UnknownField,
+            ),
+            (
+                "kind = \"serial\"",
+                "identity.kind",
+                EcuErrorReason::InvalidValue,
+            ),
+        ] {
+            assert_eq!(reason(&identity(body)), (field.into(), expected), "{body}");
+        }
+        assert_eq!(
+            reason("schema_version = 1\nid = \"motor\"\nidentity = \"x\"\n"),
+            ("identity".into(), EcuErrorReason::WrongType)
+        );
     }
 
     #[test]

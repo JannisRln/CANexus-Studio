@@ -104,7 +104,7 @@ New tests in `xcp_supervised` (module `preparation` plus one deferral test):
 Integration and remaining gaps:
 
 - `EcuSpec::preparation` and `Sessions::readiness` carry this per ECU (test `preparation_is_per_ecu_and_repeated_only_for_the_reset_ecu` in `xcp_sessions`).
-- Project `[daq]`/`[identity]` tables stay uninterpreted.
+- `xcp_ecu` now interprets `[identity]`: `kind = "none"`, or `kind = "vendor_get_id_build_id"` with an explicit `get_id_type` of 128–255. The type is never guessed. `IdentityContract::build_id_contract()` gives the runtime `BuildIdContract`. Test: `identity_validation`. `[daq]` stays uninterpreted until events and predefined lists have a typed provider schema (no guessed events).
 - Desktop binding and plot/recording gap provenance are open.
 
 Local Linux evidence: fmt, Clippy (`-D warnings`) and `cargo test --locked --workspace --all-targets` passed: 2605 passed, 0 failed, 57 ignored.
