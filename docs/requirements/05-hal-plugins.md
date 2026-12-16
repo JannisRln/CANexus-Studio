@@ -60,3 +60,7 @@ Acceptance: an external developer builds a protocol or device plugin without mod
 **Accepted REQ-PLG-012:** Public plugin SDK must allow external plugins to contribute their own dockable Slint panels. The panel lifecycle and ABI, trust model, state persistence, and limitations of dynamic Slint components require a Windows/Linux proof of concept before SDK freeze. See [Dockable UI Plugins and Commands](16-ui-plugins-commands.md).
 
 **Accepted REQ-CMD-001:** A fully customizable command system shall expose built-in and plugin commands, shortcuts, macros, context menus, and toolbar actions through one permission-aware dispatcher. Command and macro definitions must not bypass TX/flash authorization.
+
+## Owner extension — firmware interpretation providers (2026-12-16)
+
+[REQ-FW-011–013/017/020](firmware-providers.md) extend the existing SDK and plugin lifecycle to independently installed firmware providers, with explicit version/capability contracts and isolated untrusted executable extensions. Firmware interpretation alone grants no hardware access or additional trust. Exact executable ABI/isolation and distribution policy remain subject to review; no competing plugin manager or SDK freeze.

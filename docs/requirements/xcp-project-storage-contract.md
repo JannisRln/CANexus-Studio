@@ -133,3 +133,7 @@ artifact_fingerprint = "fixture-build-a"
 ```
 
 An unsupported or unvalidated extension is offline-only; never convert it into TX or write authority. Versioned consuming schema must define compatibility, encode/decode and unknown-field preservation tests before native editors publish it. No type conversion or cross-ECU remap solely from a matching name. Rich dataset and aggregate-profile schema version/encoding must be coordinated with existing owners rather than silently introduced into the active storage PR.
+
+## Firmware provider configuration extension (2026-12-16)
+
+REQ-FW-014/015 in [firmware providers](firmware-providers.md) define optional per-ECU/artifact toolchain/provider selection and semantic options, provenance and generation invalidation. Reuse the current typed modular project store, root-only compatibility, conflict/no-op semantics and local installation/trust state. Exact versioned field encoding is a DEV-029/043 implementation contract; no new supported TOML keys are claimed here.

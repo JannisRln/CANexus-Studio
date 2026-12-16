@@ -30,3 +30,7 @@
 | REQ-GIT-015 | DEV-029/025 | G15: real Git independent branch add/edit ECU/page/alias/metadata/dataset/profile, merge clean without root change; same-file conflict surfaced, 10k relocations/missing symbol clean working tree, alias single diff; cross-platform deterministic discovery; application without Git. |
 
 Detailed provider behavior: [lifecycle and missing-symbol matrix](xcp-session-lifecycle.md). Storage fixtures: [examples](examples/xcp/README.md). Visual cases: [Design V2 screen catalog](../design/xcp-screens/README.md). Existing DEV tasks remain open; #456 supplies candidate headless storage evidence, not native UX or full provider validation. DEV-025 owns shared search and screens, DEV-029 storage and artifact generations, DEV-022 docking, DEV-017/012 authorization, DEV-013 recording continuity, DEV-042 scripts/tests, DEV-009 responsiveness. No separate plotter/runtime/store. No implementation status promoted by this plan.
+
+## Firmware provider acceptance extension (2026-12-16)
+
+The F01–F12 acceptance matrix in [firmware providers](firmware-providers.md#acceptance-and-evidence) covers REQ-FW-001–020. DEV-043 coordinates Core/DEV-029/017/025/026/042/009 delivery. Existing A01–A19 and G11–G15 remain required; no acceptance promotion.

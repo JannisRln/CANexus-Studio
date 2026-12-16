@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-043 — Firmware provider and target ABI requirements (2026-12-16)
+
+- Requirements/specification increment; owner/session: ChatGPT, branch `feat/DEV-043-firmware-provider-requirements`, base `09789a231c11b2c0fc1a399890c7ecfff5337786`. Implementation remains Planned. Own only the firmware-provider specification, linked existing requirement documents and task/decision/status records; #488 Trace scope unaffected. [REQ-FW-001–020 and F01–F12](../requirements/firmware-providers.md), [delivery](DEV-043-firmware-providers.md).
+- Owner requests extensible manufacturer/compiler support including bitfields and enums. Accepted product direction: common type graph, generic standards support, independent per-unit detection, after-installable providers, validated codecs and independent access capabilities. Exact ABI/runtime mechanism and compiler qualification sequence remain proposed, not frozen. No runtime code, permission or schema change in this increment.
+- #491 verified merged as `09789a2`; exact PR head `33a5305` [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49794648793) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49794648799) succeeded. Post-merge main CI was running at inspection; actual owner ELF processing remains unqualified. Local readelf confirms TriCore textual NOTE case; no owner firmware uploaded. No requirement implementation/verification status promoted.
+
 ## DEV-029 / DEV-025 — Offline ELF inspection with unavailable build identity (2026-12-16)
 
 - In Progress; owner/session: ChatGPT owner-reported ELF regression; branch `fix/DEV-029-elf-note-offline-inspection`; base `54f2235d816d48d5db3e40440123ea2e6ef570c6`. Owned scope: `project_pages/xcp/symbol_index.rs`, `explorer.rs`, XCP offline tests and synthetic fixture, this status entry and existing Symbol Explorer register. No runtime authorization or identity-parser changes. #488 concerns Trace only.
