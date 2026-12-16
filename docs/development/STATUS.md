@@ -4,6 +4,7 @@
 
 - In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-clock-continuity`, base `2a45bdd70b5733f8c18f87c183de6d3831c233b8`. Owned scope: `crates/canexus-studio/src/trace_change.rs`, focused comparison fixtures and semantic Trace register. REQ-TRACE-069 partial. No capture, query, timing monitor or project schema changes. Dependencies: existing #473 comparison implementation and core timestamp contract; #432 and #447 remain independent.
 - Goal: reject incompatible clock resolution, discontinuous timestamps and contradictory timestamp/sequence ordering in comparisons, while preserving valid reverse reference comparisons and equal-tick events. Local checkout DNS and Rust toolchain unavailable; exact-head CI required. No requirement or task promotion.
+- Implemented in `5957eb3834f5b9a5e2cd74af42f6f0aeac15e094`: shared comparison clock fence, two regression tests covering row, signal and reference comparisons. [Semantic Trace register](DEV-025-semantic-trace.md#increment-16--clock-continuity-in-change-comparisons-2026-12-16). Static review only; rustfmt, Clippy, build, tests and native CI pending. Remaining: upstream positional loss, reference history gaps, revision/stale qualification, whole-history/chronological comparisons and separate delta columns. Integration handoff: merge only after exact-head checks and current base/review gates pass, then verify main CI.
 
 
 ## CI — Desktop workflow intermittent-failure hardening (2026-12-15)
