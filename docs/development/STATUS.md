@@ -198,6 +198,11 @@ Native Linux X11 checks passed locally using Xvfb with AT-SPI and the debug buil
 - In Progress, Codex on `codex/dev-025-active-trace-filters` from `ecb74146`. Trace summary and per-field actions in main.rs. REQ-TRACE-059/060 and proposed REQ-TRACE-011. PR #433 passed all post-merge workflows.
 - Collapsed field and group shortcuts open the corresponding editor. Field removal shows the expression, bypass remains visible, and the collapsed clear action only appears for field filters. Linux Rust 1.100.0 desktop build, Clippy, project state and 1,036 tests passed (8 ignored). Focused X11 run with a stopped demo capture passed individual removal, bypass navigation and field retention. Full CI pending.
 
+## DEV-025 — Structured signal comparison values (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-signal-comparison-values`, base `2617287683300c261484ba5c4a7f3171109565ca`. REQ-TRACE-069 partial. Owned scope: `trace_signals.rs` numeric decode display model, `trace_change.rs` signal comparison/formatting only (not the clock continuity body owned by #477), focused comparison tests and register. Coordinate integration after #477 and #481; no competing projection, UI or schema changes.
+- Goal: separate previous/current values and numeric versus symbolic delta, reject incompatible units and invalid values, compute numeric differences from decoded values rather than rounded display strings. Reuse existing pin and message comparison paths. This is the data foundation for future separate expanded-row columns; UI column rendering is not part of this increment. Local cargo/rustfmt unavailable and clone DNS failure reproduced. Exact-head CI required.
+
 ## DEV-025 — Trace filter dock (2026-12-14)
 
 - In Progress, Codex on `codex/dev-025-trace-filter-dock` from `c914b54`. REQ-TRACE-059/060, REQ-UX-025. Trace editor placement, icons, rule controls and project widget preferences. No query or capture changes.
