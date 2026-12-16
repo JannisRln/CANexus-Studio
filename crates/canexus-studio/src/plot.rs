@@ -15,6 +15,7 @@ use std::{
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{Observed, RawEventId},
+    measurement::MeasurementObjectKey as SignalKey,
     statistics::{summarize, SampleStatistics},
 };
 use canexus_studio::design_system::{
@@ -26,7 +27,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stro
 use serde::{Deserialize, Serialize};
 
 use crate::signal_store::{
-    classify, Freshness, Sample, Series, SignalHub, SignalKey, StoreState, STALE_AFTER_S,
+    classify, Freshness, Sample, Series, SignalHub, StoreState, STALE_AFTER_S,
 };
 
 /// Shortest and longest visible time span in seconds.
@@ -716,13 +717,13 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         } else {
             format!(" [{}]", series.meta.unit)
         };
-        let bus = format!(" @{} · DBC #{}", series.bus.label(), series.meta.key.dbc);
+        let bus = format!(" @{} · {}", series.bus.label(), series.meta.key.source_label());
         legend.push(LegendEntry {
             key: series.meta.key.clone(),
             color: series.meta.color,
             title: format!(
                 "{}.{}{}{}",
-                series.meta.message_name, series.meta.key.signal, unit, bus
+                series.meta.message_name, series.meta.key.name(), unit, bus
             ),
             unit: series.meta.unit.clone(),
             readout: readout(series, shown),
@@ -757,8 +758,10 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             key: meta.key.clone(),
             color: meta.color,
             title: format!(
-                "{}.{} · DBC #{}",
-                meta.message_name, meta.key.signal, meta.key.dbc
+                "{}.{} · {}",
+                meta.message_name,
+                meta.key.name(),
+                meta.key.source_label()
             ),
             unit: meta.unit.clone(),
             readout: "no data".to_owned(),
