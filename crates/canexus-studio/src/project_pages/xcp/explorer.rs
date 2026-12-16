@@ -5,6 +5,7 @@ use super::{
     symbol_index::{Access, Candidate, Page, View},
     Ordering, ProjectUi, Runtime, Selection, StatusKind, Tab, XcpView, MAX_SELECTIONS, PAGE_SIZE,
 };
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,7 +282,10 @@ impl Explorer {
             }
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Possible replacements");
-                if ui.button("Keep unresolved").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Pin, "Keep unresolved"))
+                    .clicked()
+                {
                     self.clear_target();
                     changed = true;
                 }
@@ -417,7 +421,10 @@ impl XcpView {
             ui.monospace(format!("− {}\n+ {}", target.path(), row.name));
             ui.small("Staged changes are published only by Save Project.");
         });
-        if ui.button("Cancel preview").clicked() {
+        if ui
+            .add(icon_button(ToolbarIcon::Close, "Cancel preview"))
+            .clicked()
+        {
             explorer.preview = None;
             return Ok(false);
         }
@@ -431,7 +438,13 @@ impl XcpView {
                     return Err("Cannot change ECU while resolving a binding".into());
                 }
                 before.compatible(row.facts.as_ref().map_err(Clone::clone)?)?;
-                if !ui.button("Rebind this measurement only").clicked() {
+                if !ui
+                    .add(icon_button(
+                        ToolbarIcon::Connect,
+                        "Rebind this measurement only",
+                    ))
+                    .clicked()
+                {
                     return Ok(false);
                 }
                 self.selected[*i] = selection;
@@ -498,7 +511,10 @@ impl XcpView {
                 } else {
                     format!("Inspecting ELF · {} entries", scanned)
                 });
-                if ui.button("Cancel indexing").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Close, "Cancel indexing"))
+                    .clicked()
+                {
                     state.job = None;
                     state.message = Some("Inspection cancelled".into());
                 }
@@ -691,7 +707,7 @@ impl XcpView {
                 let offset = page.request.offset;
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(offset > 0, egui::Button::new("Previous"))
+                        .add_enabled(offset > 0, icon_button(ToolbarIcon::Older, "Previous"))
                         .clicked()
                     {
                         go = Some(offset.saturating_sub(PAGE_SIZE));
@@ -703,7 +719,10 @@ impl XcpView {
                         page.total
                     ));
                     if ui
-                        .add_enabled(offset + PAGE_SIZE < page.total, egui::Button::new("Next"))
+                        .add_enabled(
+                            offset + PAGE_SIZE < page.total,
+                            icon_button(ToolbarIcon::Newer, "Next"),
+                        )
                         .clicked()
                     {
                         go = Some(offset + PAGE_SIZE);
@@ -723,7 +742,9 @@ impl XcpView {
                     }
                     if !state.dedicated
                         && state.tab != Tab::Resolution
-                        && ui.button("Resolve bindings").clicked()
+                        && ui
+                            .add(icon_button(ToolbarIcon::Connect, "Resolve bindings"))
+                            .clicked()
                     {
                         state.tab = Tab::Resolution;
                     }
@@ -961,26 +982,35 @@ impl Explorer {
                         self.focus = Some(id);
                     }
                     response.context_menu(|ui| {
-                        if ui.button("Copy qualified path").clicked() {
+                        if ui
+                            .add(icon_button(ToolbarIcon::Copy, "Copy qualified path"))
+                            .clicked()
+                        {
                             ui.ctx().copy_text(c.name.clone());
                             ui.close();
                         }
                         if ui
                             .add_enabled(
                                 !row.address.is_empty(),
-                                egui::Button::new("Copy ELF address"),
+                                icon_button(ToolbarIcon::Copy, "Copy ELF address"),
                             )
                             .clicked()
                         {
                             ui.ctx().copy_text(row.address.clone());
                             ui.close();
                         }
-                        if ui.button("Reveal in Tree").clicked() {
+                        if ui
+                            .add(icon_button(ToolbarIcon::Tree, "Reveal in Tree"))
+                            .clicked()
+                        {
                             actions.reveal = Some(id);
                             ui.close();
                         }
                         if ui
-                            .add_enabled(c.facts.is_ok(), egui::Button::new("Add to Measurement"))
+                            .add_enabled(
+                                c.facts.is_ok(),
+                                icon_button(ToolbarIcon::Add, "Add to Measurement"),
+                            )
                             .clicked()
                         {
                             actions.add = Some(id);
@@ -1037,7 +1067,10 @@ impl Explorer {
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Reveal in Tree").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Tree, "Reveal in Tree"))
+                    .clicked()
+                {
                     actions.reveal = Some(id);
                 }
                 let favorite = self.view.favorites.contains(&id);
@@ -1061,11 +1094,17 @@ impl Explorer {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Copy path").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Copy, "Copy path"))
+                    .clicked()
+                {
                     ui.ctx().copy_text(row.name.clone());
                 }
                 if ui
-                    .add_enabled(!row.address.is_empty(), egui::Button::new("Copy address"))
+                    .add_enabled(
+                        !row.address.is_empty(),
+                        icon_button(ToolbarIcon::Copy, "Copy address"),
+                    )
                     .clicked()
                 {
                     ui.ctx().copy_text(row.address.clone());

@@ -78,6 +78,7 @@ mod write_console;
 #[path = "project_pages/xcp/tests/fixture.rs"]
 mod xcp_fixture;
 
+use crate::toolbar_icons::{icon_button, small_icon_button};
 use canexus_core::{
     can::{CanFormat, CanFrame},
     event::{EventDirection, Observed, RawEventId},
@@ -1670,7 +1671,7 @@ impl Panels<'_> {
                         action = Some((index, 1));
                     }
                     if ui
-                        .add(egui::Button::new("Unpin").small())
+                        .add(small_icon_button(ToolbarIcon::Pin, "Unpin"))
                         .accessible_name(format!("Unpin {name}"))
                         .clicked()
                     {
@@ -1914,7 +1915,10 @@ impl Panels<'_> {
                     }
                 }
                 ui.separator();
-                if ui.button("Show all columns").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Columns, "Show all columns"))
+                    .clicked()
+                {
                     trace_profile::show_all_columns(layouts, profile, mode);
                 }
             })
@@ -2373,7 +2377,7 @@ impl Panels<'_> {
                 if ui
                     .add_enabled(
                         selected_preset.is_some(),
-                        egui::Button::new("Delete preset"),
+                        icon_button(ToolbarIcon::Delete, "Delete preset"),
                     )
                     .clicked()
                 {
@@ -2450,7 +2454,10 @@ impl Panels<'_> {
                 trace.columns = workspace_layout::TraceColumns::analysis();
                 trace.selected_preset.clear();
             }
-            if ui.button("Reset columns").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Reset, "Reset columns"))
+                .clicked()
+            {
                 trace.reset_columns();
             } else {
                 ui.horizontal_wrapped(|ui| {
@@ -3052,20 +3059,20 @@ impl Panels<'_> {
                                         ui.close();
                                     }
                                 }
-                                if ui.button("Clear column filter").clicked() {
+                                if ui.add(icon_button(ToolbarIcon::ClearFilter, "Clear column filter")).clicked() {
                                     controls.clear_column_filter(column);
                                     ui.close();
                                 }
                                 ui.separator();
-                                if ui.button("Copy cell").clicked() {
+                                if ui.add(icon_button(ToolbarIcon::Copy, "Copy cell")).clicked() {
                                     ui.ctx().copy_text(cell.clone());
                                     ui.close();
                                 }
-                                if ui.button("Copy displayed row (TSV)").clicked() {
+                                if ui.add(icon_button(ToolbarIcon::Copy, "Copy displayed row (TSV)")).clicked() {
                                     ui.ctx().copy_text(trace_row_tsv(row, &row_columns, &view));
                                     ui.close();
                                 }
-                                if ui.button("Select for Inspector").clicked() {
+                                if ui.add(icon_button(ToolbarIcon::Properties, "Select for Inspector")).clicked() {
                                     trace.expansion.clear_signal_focus();
                                     trace.select(*event);
                                     *inspector_source = *panel;
@@ -3096,7 +3103,7 @@ impl Panels<'_> {
                                     ui.close();
                                 }
                                 if trace.diff_reference.is_some()
-                                    && ui.button("Clear comparison reference").clicked()
+                                    && ui.add(icon_button(ToolbarIcon::Close, "Clear comparison reference")).clicked()
                                 {
                                     trace.diff_reference = None;
                                     ui.close();
@@ -3134,7 +3141,7 @@ impl Panels<'_> {
                                             }
                                             ui.separator();
                                             if ui
-                                                .add_enabled(!chosen.is_empty(), egui::Button::new("Default summary"))
+                                                .add_enabled(!chosen.is_empty(), icon_button(ToolbarIcon::Reset, "Default summary"))
                                                 .on_hover_text("Show the first defined signals again")
                                                 .clicked()
                                             {
@@ -3518,11 +3525,14 @@ fn column_filter_menu(
     } else {
         ui.label(egui::RichText::new(column_filter_help(column)).small());
     }
-    if ui.button("Clear column filter").clicked() {
+    if ui
+        .add(icon_button(ToolbarIcon::ClearFilter, "Clear column filter"))
+        .clicked()
+    {
         controls.clear_column_filter(column);
         ui.close();
     }
-    if ui.button("Done").clicked() {
+    if ui.add(icon_button(ToolbarIcon::Apply, "Done")).clicked() {
         ui.close();
     }
 }
@@ -4646,7 +4656,9 @@ impl App {
                     self.menu_command(ui, CommandId::ShowBusStatistics, "Show Bus Statistics");
                     self.menu_command(ui, CommandId::ShowAccessAudit, "Show Access & Audit");
                     if self.project.open_project().is_none()
-                        && ui.button("Manage workspace panels").clicked()
+                        && ui
+                            .add(icon_button(ToolbarIcon::Dock, "Manage workspace panels"))
+                            .clicked()
                     {
                         self.workspace_panels_open = !self.workspace_panels_open;
                         ui.close();
@@ -4709,7 +4721,7 @@ impl App {
             } else {
                 // Preserve the explicit standalone fixture's accessible control.
                 ui.separator();
-                let about = ui.button("About");
+                let about = ui.add(icon_button(ToolbarIcon::Info, "About"));
                 if std::mem::take(&mut self.about_restore_focus) {
                     about.request_focus();
                 }
@@ -5030,7 +5042,7 @@ impl App {
         recorder_budget: Option<canexus_core::ingest::BatchBudget>,
         project_dirty: bool,
     ) {
-        ds::menu(ui, "More", |ui| {
+        ds::icon_menu(ui, ToolbarIcon::More, "More", |ui| {
             for group in overflow {
                 ui.strong(group.label());
                 self.render_toolbar_group(
@@ -5133,7 +5145,12 @@ impl App {
         } else {
             "Diagnostics"
         };
-        ds::menu(ui, label, |ui| {
+        let icon = if has_error {
+            ToolbarIcon::Error
+        } else {
+            ToolbarIcon::Pulse
+        };
+        ds::icon_menu(ui, icon, label, |ui| {
             ui.label("Current application diagnostics");
             if let Some(error) = self.error.as_deref() {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -5429,10 +5446,13 @@ impl App {
             );
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Copy build information").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Copy, "Copy build information"))
+                    .clicked()
+                {
                     ui.ctx().copy_text(build_identity::details());
                 }
-                let close = ui.button("Close About");
+                let close = ui.add(icon_button(ToolbarIcon::Close, "Close About"));
                 if focus {
                     close.request_focus();
                 }
@@ -6024,7 +6044,11 @@ impl App {
         }
         // Hidden by default and absent from the toolbar until opened (from
         // the palette); only then does it offer a way to hide it again.
-        if self.layout.contains(&Panel::AccessAudit) && ui.button("Hide Access & Audit").clicked() {
+        if self.layout.contains(&Panel::AccessAudit)
+            && ui
+                .add(icon_button(ToolbarIcon::Close, "Hide Access & Audit"))
+                .clicked()
+        {
             if let Err(error) = self.layout.apply_with_permissions(
                 Action::Close {
                     panel: Panel::AccessAudit,
@@ -6076,7 +6100,7 @@ impl App {
                         }
                     }
                     ui.separator();
-                    close_requested = ui.button("Close setup").clicked();
+                    close_requested = ui.add(icon_button(ToolbarIcon::Close, "Close setup")).clicked();
                 });
                 ui.separator();
                 ui.push_id(section.tab(), |ui| match section {
@@ -6092,13 +6116,13 @@ impl App {
                                 ui.horizontal_wrapped(|ui| {
                                     let busy = self.project.workspace_busy();
                                     if ui
-                                        .add_enabled(!busy, egui::Button::new("Save Project"))
+                                        .add_enabled(!busy, icon_button(ToolbarIcon::Save, "Save Project"))
                                         .clicked()
                                     {
                                         self.save_project_workspace();
                                     }
                                     if ui
-                                        .add_enabled(!busy, egui::Button::new("Discard Project Changes"))
+                                        .add_enabled(!busy, icon_button(ToolbarIcon::Reset, "Discard Project Changes"))
                                         .clicked()
                                     {
                                         self.restore_project_workspace();
@@ -7692,14 +7716,20 @@ impl eframe::App for App {
                 ui.separator();
                 self.source_control(ui, false);
                 let start_reason = self.command_availability(CommandId::StartCapture);
-                let start = ui.add_enabled(start_reason.is_none(), egui::Button::new("Start"));
+                let start = ui.add_enabled(
+                    start_reason.is_none(),
+                    icon_button(ToolbarIcon::Start, "Start"),
+                );
                 if let Some(reason) = start_reason {
                     start.on_disabled_hover_text(reason);
                 } else if start.clicked() {
                     self.execute_command(CommandId::StartCapture);
                 }
                 let stop_reason = self.command_availability(CommandId::StopCapture);
-                let stop = ui.add_enabled(stop_reason.is_none(), egui::Button::new("Stop"));
+                let stop = ui.add_enabled(
+                    stop_reason.is_none(),
+                    icon_button(ToolbarIcon::Stop, "Stop"),
+                );
                 if let Some(reason) = stop_reason {
                     stop.on_disabled_hover_text(reason);
                 } else if stop.clicked() {
@@ -7735,7 +7765,10 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Workspace");
                 self.layout_controls(ui);
-                if ui.button("Plugins").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Plugin, "Plugins"))
+                    .clicked()
+                {
                     self.execute_command(CommandId::PluginManager);
                 }
                 ui.separator();

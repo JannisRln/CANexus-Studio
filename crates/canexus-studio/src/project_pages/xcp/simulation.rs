@@ -1,5 +1,6 @@
 //! Per-widget, in-process XCP exercise. No project, capture or transport handles.
 use super::{components, egui, StatusKind};
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::xcp::{
     virtual_ecu::{Config, Delivery, LinkError, MemoryRegion, ReadAccess, VirtualEcu, VirtualLink},
     AddressGranularity, ByteOrder, Response, State,
@@ -97,14 +98,20 @@ impl Demo {
         let mut action = None;
         if let Some(message) = &self.message {
             components::status(ui, StatusKind::Warning, message);
-            if ui.button("Reset simulation").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Reset, "Reset simulation"))
+                .clicked()
+            {
                 action = Some(Action::Reset);
             }
         } else {
             match self.state() {
                 State::Disconnected => {
                     components::status(ui, StatusKind::Neutral, self.label());
-                    if ui.button("Connect virtual ECU").clicked() {
+                    if ui
+                        .add(icon_button(ToolbarIcon::Connect, "Connect virtual ECU"))
+                        .clicked()
+                    {
                         action = Some(Action::Connect);
                     }
                 }
@@ -122,21 +129,30 @@ impl Demo {
                         ui.label("Read a sample to display the engine speed.");
                     }
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Read sample").clicked() {
+                        if ui
+                            .add(icon_button(ToolbarIcon::Import, "Read sample"))
+                            .clicked()
+                        {
                             action = Some(Action::Read);
                         }
-                        if ui.button("Disconnect").clicked() {
+                        if ui
+                            .add(icon_button(ToolbarIcon::Disconnect, "Disconnect"))
+                            .clicked()
+                        {
                             action = Some(Action::Disconnect);
                         }
                     });
                     ui.separator();
                     ui.collapsing("Test connection loss", |ui| {
                         ui.label("Drop one status reply to test timeout recovery. The displayed sample will be cleared.");
-                        if ui.button("Simulate lost reply").clicked() { action = Some(Action::LoseReply); }
+                        if ui.add(icon_button(ToolbarIcon::Warning, "Simulate lost reply")).clicked() { action = Some(Action::LoseReply); }
                     });
                 }
                 State::RecoveryRequired => {
-                    if ui.button("Reset simulation").clicked() {
+                    if ui
+                        .add(icon_button(ToolbarIcon::Reset, "Reset simulation"))
+                        .clicked()
+                    {
                         action = Some(Action::Reset);
                     }
                 }

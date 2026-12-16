@@ -1,6 +1,7 @@
 //! egui adapter for named Trace filters. Drag payloads carry typed targets or
 //! stable rule IDs; filter state is modified only after a successful drop.
 
+use crate::toolbar_icons::icon_button;
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
@@ -420,14 +421,17 @@ impl GroupEditor<'_> {
                 group.name = name;
             }
             components::menu(ui, "…", |ui| {
-                if ui.button("Duplicate (disabled)").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Copy, "Duplicate (disabled)"))
+                    .clicked()
+                {
                     self.actions.push(Action::Duplicate(key));
                     ui.close();
                 }
                 if ui
                     .add_enabled(
                         !self.selection.selected.is_empty(),
-                        egui::Button::new("Move selected rules here"),
+                        icon_button(ToolbarIcon::Import, "Move selected rules here"),
                     )
                     .clicked()
                 {
@@ -440,7 +444,10 @@ impl GroupEditor<'_> {
                     ));
                     ui.close();
                 }
-                if ui.button("Delete group").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Delete, "Delete group"))
+                    .clicked()
+                {
                     self.actions.push(Action::RemoveGroup(key));
                     ui.close();
                 }

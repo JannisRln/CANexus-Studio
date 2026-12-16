@@ -16,6 +16,7 @@
 //! the file draw into the existing Trace toolbar, row and Inspector without
 //! adding focusable controls while no bookmark exists.
 
+use crate::toolbar_icons::{icon_button, small_icon_button, ToolbarIcon};
 use crate::{trace_export, Panel};
 use canexus_core::{can::CanFrame, event::Observed};
 use eframe::egui;
@@ -1040,13 +1041,22 @@ impl BookmarkStore {
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.small_button("Jump").clicked() {
+                            if ui
+                                .add(small_icon_button(ToolbarIcon::Target, "Jump"))
+                                .clicked()
+                            {
                                 jump = Some(key);
                             }
-                            if ui.small_button("Edit note").clicked() {
+                            if ui
+                                .add(small_icon_button(ToolbarIcon::Edit, "Edit note"))
+                                .clicked()
+                            {
                                 begin_edit = Some((key, bookmark.note.clone()));
                             }
-                            if ui.small_button("Delete").clicked() {
+                            if ui
+                                .add(small_icon_button(ToolbarIcon::Delete, "Delete"))
+                                .clicked()
+                            {
                                 delete = Some(key);
                             }
                         });
@@ -1060,10 +1070,17 @@ impl BookmarkStore {
                                     );
                                     let enter = field.lost_focus()
                                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                                    if ui.small_button("Save").clicked() || enter {
+                                    if ui
+                                        .add(small_icon_button(ToolbarIcon::Save, "Save"))
+                                        .clicked()
+                                        || enter
+                                    {
                                         commit = Some((key, text.clone()));
                                     }
-                                    if ui.small_button("Cancel").clicked() {
+                                    if ui
+                                        .add(small_icon_button(ToolbarIcon::Close, "Cancel"))
+                                        .clicked()
+                                    {
                                         cancel = true;
                                     }
                                 });
@@ -1103,7 +1120,7 @@ impl BookmarkStore {
             ui.checkbox(&mut self.export_overwrite, "Replace");
             let ready = !self.export_path.trim().is_empty() && self.export_job.is_none();
             if ui
-                .add_enabled(ready, egui::Button::new("Export CSV"))
+                .add_enabled(ready, icon_button(ToolbarIcon::Export, "Export CSV"))
                 .clicked()
             {
                 self.start_export();

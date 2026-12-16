@@ -6,6 +6,7 @@
 //! definition on the UI thread and queued as one command. The worker enforces
 //! authorization independently of this panel.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::collections::BTreeMap;
 
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
@@ -441,17 +442,20 @@ fn steps_ui(
                     filter,
                     (&name, number),
                 );
-                let up = ui.add_enabled(index > 0, egui::Button::new("Up"));
+                let up = ui.add_enabled(index > 0, icon_button(ToolbarIcon::ArrowUp, "Up"));
                 let up = up.accessible_name(format!("Move step {number} of {name} up"));
                 if up.clicked() {
                     action = Some((index, StepAction::Up));
                 }
-                let down = ui.add_enabled(index + 1 < count, egui::Button::new("Down"));
+                let down = ui.add_enabled(
+                    index + 1 < count,
+                    icon_button(ToolbarIcon::ArrowDown, "Down"),
+                );
                 let down = down.accessible_name(format!("Move step {number} of {name} down"));
                 if down.clicked() {
                     action = Some((index, StepAction::Down));
                 }
-                let remove = ui.button("Remove");
+                let remove = ui.add(icon_button(ToolbarIcon::Delete, "Remove"));
                 let remove = remove.accessible_name(format!("Remove step {number} of {name}"));
                 if remove.clicked() {
                     action = Some((index, StepAction::Remove));

@@ -7,6 +7,7 @@
 //! when the spill handle is dropped, including at application exit.
 
 use crate::capture::SpillRequest;
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::trace_spill::{SpillStats, TraceSpill};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -564,7 +565,10 @@ impl SpillUi {
         };
         if self.confirm_clear && reason.is_none() {
             ui.label("Delete all spilled Trace history?");
-            if ui.button("Confirm clear").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Delete, "Confirm clear"))
+                .clicked()
+            {
                 self.confirm_clear = false;
                 if let Some(spill) = spill {
                     if let Err(error) = self.begin_clear(capturing, spill) {
@@ -572,13 +576,16 @@ impl SpillUi {
                     }
                 }
             }
-            if ui.button("Cancel").clicked() {
+            if ui.add(icon_button(ToolbarIcon::Close, "Cancel")).clicked() {
                 self.confirm_clear = false;
             }
             return;
         }
         self.confirm_clear = false;
-        let response = ui.add_enabled(reason.is_none(), egui::Button::new("Clear cache…"));
+        let response = ui.add_enabled(
+            reason.is_none(),
+            icon_button(ToolbarIcon::Delete, "Clear cache…"),
+        );
         if let Some(reason) = reason {
             response.on_disabled_hover_text(reason);
         } else if response.clicked() {

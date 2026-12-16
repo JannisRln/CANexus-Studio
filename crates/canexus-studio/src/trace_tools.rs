@@ -11,6 +11,7 @@
 //! Find button, Ctrl+F or the context menu and sits between the column
 //! headers and rows. The export dialog exists only while open.
 
+use crate::toolbar_icons::icon_button;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -462,14 +463,17 @@ impl TraceTools {
         view: &ViewContext<'_>,
     ) {
         ui.separator();
-        if ui.button("Copy displayed rows (TSV)").clicked() {
+        if ui
+            .add(icon_button(ToolbarIcon::Copy, "Copy displayed rows (TSV)"))
+            .clicked()
+        {
             self.copy_rows(ui.ctx(), rows, columns, view, false);
             ui.close();
         }
         if ui
             .add_enabled(
                 !self.selection.is_empty(),
-                egui::Button::new("Copy selected rows (TSV)"),
+                icon_button(ToolbarIcon::Copy, "Copy selected rows (TSV)"),
             )
             .clicked()
         {
@@ -479,18 +483,27 @@ impl TraceTools {
         if ui
             .add_enabled(
                 !self.selection.is_empty(),
-                egui::Button::new("Clear selection"),
+                icon_button(ToolbarIcon::Close, "Clear selection"),
             )
             .clicked()
         {
             self.selection.clear();
             ui.close();
         }
-        if ui.button("Find in loaded rows (Ctrl+F)").clicked() {
+        if ui
+            .add(icon_button(
+                ToolbarIcon::Search,
+                "Find in loaded rows (Ctrl+F)",
+            ))
+            .clicked()
+        {
             self.search.open();
             ui.close();
         }
-        if ui.button("Export…").clicked() {
+        if ui
+            .add(icon_button(ToolbarIcon::Export, "Export…"))
+            .clicked()
+        {
             self.export.open = true;
             ui.close();
         }
@@ -905,18 +918,18 @@ impl TraceTools {
                 }
                 ui.horizontal(|ui| {
                     if export.job.is_some() {
-                        if ui.button("Cancel export").clicked() {
+                        if ui.add(icon_button(ToolbarIcon::Close, "Cancel export")).clicked() {
                             cancel = true;
                         }
                     } else {
                         let ready = !export.path.trim().is_empty();
                         if ui
-                            .add_enabled(ready, egui::Button::new("Start export"))
+                            .add_enabled(ready, icon_button(ToolbarIcon::Export, "Start export"))
                             .clicked()
                         {
                             start = true;
                         }
-                        if ui.button("Close").clicked() {
+                        if ui.add(icon_button(ToolbarIcon::Close, "Close")).clicked() {
                             close = true;
                         }
                     }

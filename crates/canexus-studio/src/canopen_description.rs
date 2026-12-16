@@ -1,6 +1,7 @@
 //! Read-only EDS/DCF workbench. Imports and semantic validation run off the UI
 //! thread; a draft PDO mapping never changes the resource or sends a frame.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::{
     can::{CanFrame, CanFrameFlags},
     event::{ChannelId, EventDirection, Observed, RawEventId},
@@ -416,7 +417,10 @@ impl PdoEditor {
             if changed || old != self.kind {
                 self.invalidate();
             }
-            if ui.button("Load configured mapping").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Import, "Load configured mapping"))
+                .clicked()
+            {
                 self.invalidate();
                 let result = self
                     .number
@@ -466,14 +470,17 @@ impl PdoEditor {
                 if ui
                     .add_enabled(
                         draft.granularity != 0,
-                        egui::Button::new("Validate mapping draft"),
+                        icon_button(ToolbarIcon::Apply, "Validate mapping draft"),
                     )
                     .clicked()
                 {
                     self.decoded = None;
                     self.error = draft.compile(&loaded.description).err();
                 }
-                if ui.button("Restore original mapping").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Reset, "Restore original mapping"))
+                    .clicked()
+                {
                     draft.restore();
                     self.decoded = None;
                     self.error = None;
@@ -528,7 +535,7 @@ impl PdoEditor {
                 if ui
                     .add_enabled(
                         draft.mapping().is_some(),
-                        egui::Button::new("Decode test payload"),
+                        icon_button(ToolbarIcon::Apply, "Decode test payload"),
                     )
                     .clicked()
                 {
@@ -1081,13 +1088,16 @@ impl DescriptionWorkbench {
                         ui.strong("Active");
                     }
                     if ui
-                        .add_enabled(self.job.is_none(), egui::Button::new("Load"))
+                        .add_enabled(self.job.is_none(), icon_button(ToolbarIcon::Import, "Load"))
                         .clicked()
                     {
                         load = Some(binding.clone());
                     }
                     if ui
-                        .add_enabled(self.job.is_none(), egui::Button::new("Remove"))
+                        .add_enabled(
+                            self.job.is_none(),
+                            icon_button(ToolbarIcon::Delete, "Remove"),
+                        )
                         .clicked()
                     {
                         remove = Some(binding.clone());

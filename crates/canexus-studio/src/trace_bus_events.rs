@@ -13,6 +13,7 @@
 //! the rows are sorted by a column other than Sequence or Time, because they
 //! have no identifier, payload or message identity to filter, sort or group by.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::ops::Range;
 
 use canexus_core::{
@@ -297,7 +298,13 @@ pub(crate) fn toolbar(
     comparison: bool,
 ) {
     let fixed = mode == TraceMode::Fixed;
-    let response = components::toggle_button(ui, view.show && !fixed, "Bus events", !fixed);
+    let response = components::icon_toggle_button(
+        ui,
+        view.show && !fixed,
+        ToolbarIcon::Bolt,
+        "Bus events",
+        !fixed,
+    );
     let response = if fixed {
         response.on_disabled_hover_text(
             "Bus events (error frames, controller state changes) are only shown in \
@@ -466,7 +473,8 @@ pub(crate) fn inspector(
         }
     }
     ui.label("Bus events are shown in this Trace only; they are not recorded yet.");
-    ui.button("Clear selection").clicked()
+    ui.add(icon_button(ToolbarIcon::Close, "Clear selection"))
+        .clicked()
 }
 
 #[cfg(test)]

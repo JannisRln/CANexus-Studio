@@ -1,6 +1,7 @@
 //! Project-owned page tabs and the adapter to the existing Craft renderers.
 //! The portable model is authoritative. Dynamic renderer keys remain stable for the open project.
 
+use crate::toolbar_icons::{icon_atom, icon_button, BUTTON_ICON_SIZE};
 use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
@@ -84,6 +85,30 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.scripts", "Script Manager"),
     Builtin::new("builtin.write_console", "Write Console"),
 ];
+
+/// Shared icon for a built-in widget kind, used wherever widgets are offered.
+fn widget_icon(kind: &str) -> ToolbarIcon {
+    match kind {
+        "builtin.trace" => ToolbarIcon::Table,
+        "builtin.measurement_configuration" => ToolbarIcon::Settings,
+        "builtin.inspector" => ToolbarIcon::Properties,
+        "builtin.graphics" => ToolbarIcon::Plot,
+        "builtin.numeric" | "builtin.xcp.monitor" => ToolbarIcon::Gauge,
+        "builtin.signals" => ToolbarIcon::Tree,
+        "builtin.canopen.monitor" => ToolbarIcon::Reveal,
+        "builtin.canopen" => ToolbarIcon::Network,
+        "builtin.xcp.symbols" => ToolbarIcon::Search,
+        "builtin.xcp.resolution" => ToolbarIcon::Connect,
+        "builtin.diagnostics" => ToolbarIcon::Pulse,
+        "builtin.send" => ToolbarIcon::Send,
+        "builtin.trigger" => ToolbarIcon::Bolt,
+        "builtin.bus_statistics" => ToolbarIcon::Bars,
+        "builtin.access_audit" => ToolbarIcon::Shield,
+        "builtin.scripts" => ToolbarIcon::Code,
+        "builtin.write_console" => ToolbarIcon::Terminal,
+        _ => ToolbarIcon::Plugin,
+    }
+}
 
 /// Page file name and title used by "Create first page".
 const FIRST_PAGE_ID: &str = "main";
@@ -1194,7 +1219,11 @@ fn drop_on_page(
 fn window_menu(ui: &mut egui::Ui, page: &str, windows: &WindowPlacement) -> Option<WindowCommand> {
     let source = windows.window_for(page);
     let mut command = None;
-    if source.is_some() && ui.button("Return page to main window").clicked() {
+    if source.is_some()
+        && ui
+            .add(icon_button(ToolbarIcon::Dock, "Return page to main window"))
+            .clicked()
+    {
         command = Some(WindowCommand::Move {
             page: page.to_owned(),
             target: WindowTarget::Main,
@@ -1202,7 +1231,13 @@ fn window_menu(ui: &mut egui::Ui, page: &str, windows: &WindowPlacement) -> Opti
         });
         ui.close();
     }
-    if ui.button("Detach page to new window").clicked() {
+    if ui
+        .add(icon_button(
+            ToolbarIcon::Detach,
+            "Detach page to new window",
+        ))
+        .clicked()
+    {
         command = Some(WindowCommand::Move {
             page: page.to_owned(),
             target: WindowTarget::New,
@@ -1423,7 +1458,7 @@ fn page_menu(
             copy: String::new(),
         });
     let mut action = None;
-    ds::menu(ui, "Rename", |ui| {
+    ds::icon_menu(ui, ToolbarIcon::Edit, "Rename", |ui| {
         ds::text_field(
             ui,
             "Display title",
@@ -1474,7 +1509,7 @@ fn page_menu(
             && model.pages().len() < MAX_WORKSPACE_PAGES
             && widget_count + page.widgets.len() <= MAX_WORKSPACE_WIDGETS,
         |ui| {
-            ds::menu(ui, "Duplicate page", |ui| {
+            ds::icon_menu(ui, ToolbarIcon::Copy, "Duplicate page", |ui| {
                 let valid = canexus_project::valid_page_name(&draft.copy)
                     && model.pages().iter().all(|other| other.id != draft.copy);
                 let invalid = !draft.copy.is_empty() && !valid;
@@ -1520,7 +1555,7 @@ fn page_menu(
         .position(|other| other.id == page.id)
         .expect("page in model");
     if ui
-        .add_enabled(index > 0, egui::Button::new("Move page left"))
+        .add_enabled(index > 0, icon_button(ToolbarIcon::Older, "Move page left"))
         .clicked()
     {
         action = Some(PageAction::Workspace(WorkspaceCommand::ReorderPage {
@@ -1532,7 +1567,7 @@ fn page_menu(
     if ui
         .add_enabled(
             index + 1 < model.pages().len(),
-            egui::Button::new("Move page right"),
+            icon_button(ToolbarIcon::Newer, "Move page right"),
         )
         .clicked()
     {
@@ -1543,7 +1578,7 @@ fn page_menu(
         ui.close();
     }
     ui.separator();
-    ds::menu(ui, "Delete page", |ui| {
+    ds::icon_menu(ui, ToolbarIcon::Delete, "Delete page", |ui| {
         ui.label(format!("Remove {} and its widgets?", page.name));
         if ds::button(ui, ButtonKind::Destructive, "Confirm delete", true).clicked() {
             action = Some(PageAction::Workspace(WorkspaceCommand::RemovePage {
@@ -1894,8 +1929,13 @@ impl ProjectPages {
                         } else {
                             ButtonKind::Secondary
                         };
-                        let response =
-                            ds::button(ui, style, entry.label, !busy && unavailable.is_none());
+                        let response = ds::icon_button(
+                            ui,
+                            style,
+                            widget_icon(kind),
+                            entry.label,
+                            !busy && unavailable.is_none(),
+                        );
                         let response = match unavailable {
                             Some(reason) => response.on_disabled_hover_text(reason),
                             None => response.on_disabled_hover_text(
@@ -2273,7 +2313,7 @@ impl ProjectPages {
         if ui
             .add_enabled(
                 !self.selected_widget.is_empty(),
-                egui::Button::new("Rename widget"),
+                icon_button(ToolbarIcon::Edit, "Rename widget"),
             )
             .clicked()
         {
@@ -2303,7 +2343,7 @@ impl ProjectPages {
             if ui
                 .add_enabled(
                     room && target.id != page.id,
-                    egui::Button::new("Move widget"),
+                    icon_button(ToolbarIcon::Detach, "Move widget"),
                 )
                 .clicked()
             {
@@ -2315,7 +2355,7 @@ impl ProjectPages {
                 ui.close();
             }
             if ui
-                .add_enabled(room, egui::Button::new("Duplicate widget"))
+                .add_enabled(room, icon_button(ToolbarIcon::Copy, "Duplicate widget"))
                 .clicked()
             {
                 let new_id = match fresh_id() {
@@ -2413,19 +2453,41 @@ impl ProjectPages {
             });
             return;
         }
-        ds::form_menu(ui, "Manage widget", |ui| {
-            self.manage_widget_contents(ui, command)
-        });
+        ds::form_menu(
+            ui,
+            (
+                icon_atom(ToolbarIcon::Properties, BUTTON_ICON_SIZE),
+                "Manage widget",
+            ),
+            |ui| self.manage_widget_contents(ui, command),
+        );
         ui.add_enabled_ui(can_move, |ui| {
-            ui.toggle_value(&mut self.widget_transfer_open, "Move widgets")
+            let toggle = ui
+                .add(egui::Button::selectable(
+                    self.widget_transfer_open,
+                    (
+                        icon_atom(ToolbarIcon::Detach, BUTTON_ICON_SIZE),
+                        "Move widgets",
+                    ),
+                ))
                 .on_hover_text("Show drag handles for moving widgets to another page");
-        });
-        ds::form_menu(ui, "Manage page", |ui| {
-            let page = active_page(&self.model);
-            if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
-                *window_action = Some(action);
+            if toggle.clicked() {
+                self.widget_transfer_open = !self.widget_transfer_open;
             }
         });
+        ds::form_menu(
+            ui,
+            (
+                icon_atom(ToolbarIcon::Settings, BUTTON_ICON_SIZE),
+                "Manage page",
+            ),
+            |ui| {
+                let page = active_page(&self.model);
+                if let Some(action) = page_menu(ui, page, &self.model, &self.windows) {
+                    *window_action = Some(action);
+                }
+            },
+        );
         if detached {
             ui.menu_button("Detached windows", |ui| {
                 self.detached_windows_contents(ui, window_action);
@@ -2592,9 +2654,10 @@ fn widgets_menu(
             }
             matches += 1;
             let instance = widget("", kind, label);
-            if ds::button(
+            if ds::icon_button(
                 ui,
                 ButtonKind::Quiet,
+                widget_icon(kind),
                 label,
                 total < MAX_WORKSPACE_WIDGETS && widget_room(&instance, page),
             )
@@ -2663,9 +2726,10 @@ fn native_add_button(
     page: &WorkspacePage,
     total: usize,
 ) -> Option<WorkspaceCommand> {
-    if !ds::button(
+    if !ds::icon_button(
         ui,
         ButtonKind::Quiet,
+        ToolbarIcon::Plugin,
         &widget.title,
         total < MAX_WORKSPACE_WIDGETS,
     )
@@ -2808,14 +2872,20 @@ impl DetachedPage {
                             ui.collapsing("Move widget", |ui| {
                                 detached_move_contents(ui, page, model, &mut action);
                             });
-                            if ui.button("Return all pages to main").clicked() {
+                            if ui
+                                .add(icon_button(ToolbarIcon::Dock, "Return all pages to main"))
+                                .clicked()
+                            {
                                 action = Some(PageAction::Window(WindowCommand::Close(window_id)));
                                 ui.close();
                             }
                         });
                         return;
                     }
-                    if ui.button("Return all pages to main").clicked() {
+                    if ui
+                        .add(icon_button(ToolbarIcon::Dock, "Return all pages to main"))
+                        .clicked()
+                    {
                         action = Some(PageAction::Window(WindowCommand::Close(window_id)));
                     }
                     ui.menu_button("Move widget", |ui| {

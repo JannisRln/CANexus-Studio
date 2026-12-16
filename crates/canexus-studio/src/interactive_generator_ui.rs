@@ -2,6 +2,7 @@
 //! stable identities, DBC encoding, session authorization and scheduler jobs.
 //! Rendering only emits user intents; it never accesses a bus or a file.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::collections::BTreeSet;
 
 use crate::design_system::{
@@ -670,7 +671,7 @@ impl GeneratorUi {
                     .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             focus_ids.push(paste.id);
-            let select_all = ui.button("Select all");
+            let select_all = ui.add(icon_button(ToolbarIcon::Apply, "Select all"));
             if select_all.clicked() {
                 self.selected.clone_from(ids);
             }
@@ -699,19 +700,25 @@ impl GeneratorUi {
             if ui
                 .add_enabled(
                     !self.new_group.trim().is_empty() && view.groups.len() < MAX_ROWS,
-                    egui::Button::new("+ Group"),
+                    icon_button(ToolbarIcon::Add, "+ Group"),
                 )
                 .clicked()
             {
                 actions.push(Action::CreateGroup(std::mem::take(&mut self.new_group)));
             }
             if ui
-                .add_enabled(!keys.is_empty(), egui::Button::new("Assign group"))
+                .add_enabled(
+                    !keys.is_empty(),
+                    icon_button(ToolbarIcon::Tree, "Assign group"),
+                )
                 .clicked()
             {
                 actions.push(Action::SetGroup(keys, self.group.clone()));
             }
-            if ui.button("Select group").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Apply, "Select group"))
+                .clicked()
+            {
                 self.selected = view
                     .rows
                     .iter()
@@ -719,10 +726,16 @@ impl GeneratorUi {
                     .map(|row| row.id.clone())
                     .collect();
             }
-            if ui.button("Clear selection").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Close, "Clear selection"))
+                .clicked()
+            {
                 self.selected.clear();
             }
-            if ui.button("Original order").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Reset, "Original order"))
+                .clicked()
+            {
                 self.sort = Sort::Original;
                 self.descending = false;
             }
@@ -877,7 +890,10 @@ impl GeneratorUi {
                     self.select(row.id.clone(), order, view.rows, ui.input(|i| i.modifiers));
                 }
                 response.context_menu(|ui| {
-                    if ui.button("Select message group").clicked() {
+                    if ui
+                        .add(icon_button(ToolbarIcon::Apply, "Select message group"))
+                        .clicked()
+                    {
                         self.selected = view
                             .rows
                             .iter()
@@ -886,18 +902,27 @@ impl GeneratorUi {
                             .collect();
                         ui.close();
                     }
-                    if ui.button("Copy message").clicked() {
+                    if ui
+                        .add(icon_button(ToolbarIcon::Copy, "Copy message"))
+                        .clicked()
+                    {
                         actions.push(Action::Copy(vec![row.id.clone()]));
                         ui.close();
                     }
                     if ui
-                        .add_enabled(view.rows.len() < MAX_ROWS, egui::Button::new("Duplicate"))
+                        .add_enabled(
+                            view.rows.len() < MAX_ROWS,
+                            icon_button(ToolbarIcon::Copy, "Duplicate"),
+                        )
                         .clicked()
                     {
                         actions.push(Action::Duplicate(vec![row.id.clone()]));
                         ui.close();
                     }
-                    if ui.add_enabled(idle, egui::Button::new("Delete")).clicked() {
+                    if ui
+                        .add_enabled(idle, icon_button(ToolbarIcon::Delete, "Delete"))
+                        .clicked()
+                    {
                         actions.push(Action::Delete(vec![row.id.clone()]));
                         ui.close();
                     }

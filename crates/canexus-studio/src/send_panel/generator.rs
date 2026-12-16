@@ -4,6 +4,7 @@
 //! The immutable result is sent through the ordinary row start command,
 //! never a separate scheduler or hardware route.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
     num::NonZeroU32,
     sync::{mpsc, Arc},
@@ -394,7 +395,7 @@ impl GeneratorPanel {
             }
             if ui.add_enabled(
                 current && self.pending.is_none() && !self.waves.is_empty(),
-                egui::Button::new("Build generator preview"),
+                icon_button(ToolbarIcon::Reveal, "Build generator preview"),
             ).clicked() {
                 self.invalidate();
                 if let Err(error) = self.begin_preview() {
@@ -426,7 +427,7 @@ impl GeneratorPanel {
                 && link.is_some_and(|link| !link.target().is_physical() && link.target().channel_problem(row.channel).is_none());
             let mut command = None;
             ui.horizontal(|ui| {
-                if ui.add_enabled(startable, egui::Button::new("Start generator")).clicked() {
+                if ui.add_enabled(startable, icon_button(ToolbarIcon::Start, "Start generator")).clicked() {
                     if let Some(program) = &self.preview {
                         command = Some(TxCommand::Start {
                             row: row.id,
@@ -440,7 +441,7 @@ impl GeneratorPanel {
                         });
                     }
                 }
-                if ui.add_enabled(link.is_some(), egui::Button::new("Stop row")).clicked() {
+                if ui.add_enabled(link.is_some(), icon_button(ToolbarIcon::Stop, "Stop row")).clicked() {
                     command = Some(TxCommand::Stop(row.id));
                 }
             });

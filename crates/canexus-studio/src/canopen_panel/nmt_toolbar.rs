@@ -1,5 +1,6 @@
 //! Selection-driven NMT controls. No hardware commands are dispatched here.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::event::ChannelId;
 use canexus_plugin_canopen::canopen::{NmtCommand, NmtTarget, NodeId};
 use eframe::egui;
@@ -156,11 +157,14 @@ impl Toolbar {
                     ui.visuals().warn_fg_color,
                     format!("Confirm {command:?} to every node on the selected channel."),
                 );
-                if ui.button("Confirm broadcast").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Send, "Confirm broadcast"))
+                    .clicked()
+                {
                     requested = Some((NmtTarget::All, command));
                     self.pending = None;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.add(icon_button(ToolbarIcon::Close, "Cancel")).clicked() {
                     self.pending = None;
                 }
             });

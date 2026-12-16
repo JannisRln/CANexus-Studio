@@ -1,5 +1,6 @@
 //! Dockable CANopen network explorer using a separate virtual controller.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_plugin_canopen::canopen::{
     dictionary::Address, Heartbeat, NmtTarget, NodeId, Presence,
 };
@@ -231,11 +232,17 @@ impl CanopenPanel {
             reason,
             |ui| {
                 ui.menu_button("Network", |ui| {
-                    if ui.button("Simulation").clicked() {
+                    if ui
+                        .add(icon_button(ToolbarIcon::Plugin, "Simulation"))
+                        .clicked()
+                    {
                         self.show_live = false;
                         ui.close();
                     }
-                    if ui.button("EDS / DCF setup").clicked() {
+                    if ui
+                        .add(icon_button(ToolbarIcon::Settings, "EDS / DCF setup"))
+                        .clicked()
+                    {
                         self.show_live = false;
                         self.show_descriptions = true;
                         ui.close();
@@ -412,7 +419,10 @@ impl CanopenPanel {
             );
             return;
         }
-        if ui.button("Back to network").clicked() {
+        if ui
+            .add(icon_button(ToolbarIcon::Older, "Back to network"))
+            .clicked()
+        {
             self.virtual_nmt.cancel();
             self.show_descriptions = false;
             self.show_live = true;
@@ -491,7 +501,7 @@ impl CanopenPanel {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(format!("Virtual time: {} ms", network.now().as_millis()));
-                    if ui.button("Advance 100 ms").clicked() {
+                    if ui.add(icon_button(ToolbarIcon::Newer, "Advance 100 ms")).clicked() {
                         self.message = Some(outcome(network.advance(), |()| "Virtual time advanced.".into()));
                     }
                 });
@@ -543,17 +553,17 @@ impl CanopenPanel {
                     ui.label("Last EMCY: none observed");
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(row.connected, egui::Button::new("Inject virtual EMCY")).clicked() {
+                    if ui.add_enabled(row.connected, icon_button(ToolbarIcon::Warning, "Inject virtual EMCY")).clicked() {
                         self.message = Some(outcome(network.emergency(node, false), |()| "Virtual emergency observed.".into()));
                     }
-                    if ui.add_enabled(row.connected, egui::Button::new("Inject EMCY reset")).clicked() {
+                    if ui.add_enabled(row.connected, icon_button(ToolbarIcon::Reset, "Inject EMCY reset")).clicked() {
                         self.message = Some(outcome(network.emergency(node, true), |()| "Virtual emergency reset observed.".into()));
                     }
                     if row.connected {
-                        if ui.button("Disconnect virtual node").clicked() {
+                        if ui.add(icon_button(ToolbarIcon::Disconnect, "Disconnect virtual node")).clicked() {
                             self.message = Some(outcome(network.disconnect(node), |()| "Disconnected; authorization revoked.".into()));
                         }
-                    } else if ui.button("Reconnect virtual node").clicked() {
+                    } else if ui.add(icon_button(ToolbarIcon::Connect, "Reconnect virtual node")).clicked() {
                         self.message = Some(outcome(network.reconnect(node), |()| "Reconnected; authorize again.".into()));
                     }
                 });
@@ -595,7 +605,7 @@ impl CanopenPanel {
                     if components::button(ui, ButtonKind::Primary, "Read SDO", enabled).clicked() {
                         self.message = Some(outcome(network.read(node, self.address), |value| format!("SDO upload verified: {value}")));
                     }
-                    if ui.add_enabled(enabled, egui::Button::new("Test unknown-object abort")).clicked() {
+                    if ui.add_enabled(enabled, icon_button(ToolbarIcon::Warning, "Test unknown-object abort")).clicked() {
                         self.message = Some(outcome(network.read(node, Address::new(0x2999, 0)), |value| format!("Unexpected read: {value}")));
                     }
                 });

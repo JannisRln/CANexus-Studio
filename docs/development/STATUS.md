@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Icon-led action buttons (2026-12-16)
+
+- In Progress; owner/session: Claude Code session; branch `claude/affectionate-bell-oqdi8b`; base `09789a2`. Owned scope: `toolbar_icons.rs`, `design_system/components.rs` button/menu helpers and icon-only call-site conversions in panel modules (no behaviour, command or authorization changes). No overlap with #488 (Trace history) or #492 (firmware docs).
+- Implemented shared icon buttons, verb-to-icon mapping, widget-type icons and 24 new vector symbols. [Register](DEV-025-design-reference-v2.md#icon-led-action-buttons-2026-12-16). Local Linux fmt, workspace Clippy and `canexus-studio` tests passed; exact-head CI, Windows and native visual qualification pending. No requirement promotion.
+
 ## DEV-029 / DEV-025 — Offline ELF inspection with unavailable build identity (2026-12-16)
 
 - In Progress; owner/session: ChatGPT owner-reported ELF regression; branch `fix/DEV-029-elf-note-offline-inspection`; base `54f2235d816d48d5db3e40440123ea2e6ef570c6`. Owned scope: `project_pages/xcp/symbol_index.rs`, `explorer.rs`, XCP offline tests and synthetic fixture, this status entry and existing Symbol Explorer register. No runtime authorization or identity-parser changes. #488 concerns Trace only.

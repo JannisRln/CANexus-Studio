@@ -7,6 +7,7 @@
 //! through [`crate::signals::SignalWorkspace::apply_project_dbcs`]; the other
 //! kinds are listed with their status.
 
+use crate::toolbar_icons::{icon_button, small_icon_button};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -2266,20 +2267,26 @@ impl ProjectUi {
                             });
                         ui.horizontal(|ui| {
                             if ui
-                                .add_enabled(index > 0, egui::Button::new("Up").small())
+                                .add_enabled(
+                                    index > 0,
+                                    small_icon_button(ToolbarIcon::ArrowUp, "Up"),
+                                )
                                 .on_hover_text("Higher priority wins ID collisions")
                                 .clicked()
                             {
                                 action = Some(DbcAction::Move(index, index - 1));
                             }
                             if ui
-                                .add_enabled(index + 1 < count, egui::Button::new("Down").small())
+                                .add_enabled(
+                                    index + 1 < count,
+                                    small_icon_button(ToolbarIcon::ArrowDown, "Down"),
+                                )
                                 .clicked()
                             {
                                 action = Some(DbcAction::Move(index, index + 1));
                             }
                             if ui
-                                .small_button("Remove")
+                                .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
                                 .on_hover_text("Remove from the project; the file is kept")
                                 .clicked()
                             {
@@ -2669,7 +2676,10 @@ impl ProjectUi {
                                             .speed(10_000),
                                     )
                                     .labelled_by(data.id);
-                                } else if ui.button("Set data bitrate").clicked() {
+                                } else if ui
+                                    .add(icon_button(ToolbarIcon::Settings, "Set data bitrate"))
+                                    .clicked()
+                                {
                                     channel.data_bitrate = Some(2_000_000);
                                 } else {
                                     ui.label("Data bitrate not configured");

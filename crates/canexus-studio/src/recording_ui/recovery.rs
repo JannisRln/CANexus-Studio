@@ -2,6 +2,7 @@
 //! Filesystem validation, scanning, copying and publication run off the UI
 //! thread. Recovery never modifies the original or creates a completion marker.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -238,7 +239,7 @@ impl RecoveryUi {
                 && !self.source.trim().is_empty()
                 && !self.destination.trim().is_empty();
             if ui
-                .add_enabled(ready, egui::Button::new("Recover copy"))
+                .add_enabled(ready, icon_button(ToolbarIcon::Reset, "Recover copy"))
                 .clicked()
             {
                 self.message = None;
@@ -257,7 +258,10 @@ impl RecoveryUi {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Recovering on worker");
-                if ui.button("Cancel recovery").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Close, "Cancel recovery"))
+                    .clicked()
+                {
                     job.cancel();
                 }
             });

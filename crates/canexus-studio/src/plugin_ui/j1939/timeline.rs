@@ -1,5 +1,6 @@
 //! Bounded history of diagnostic observations, not a fault-state inference engine.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use canexus_core::protocol_plugin::j1939::{Dtc, Message, Monitor, Name, Provenance};
 use canexus_studio::design_system::components::{self as ds, StatusKind};
 use eframe::egui;
@@ -369,7 +370,10 @@ fn detail(ui: &mut egui::Ui, event: &Event) {
                 evidence.flash
             ));
             ui.small(format!("Original capture clock: {:?}", last.timestamp));
-            if ui.button("Copy observation as TSV").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Copy, "Copy observation as TSV"))
+                .clicked()
+            {
                 use std::fmt::Write as _;
                 let mut text = format!(
                     "Type\tSA\tFirst event\tLast event\tUncertain\n{}\t{}\t{}\t{}\t{}\nSPN\tFMI\tOccurrence\n",

@@ -16,6 +16,7 @@
 //! capture ends or restarts, and the engine refuses starts while disarmed even
 //! if the UI were wrong (REQ-TX-007/008; authorization defaults are OPEN).
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -615,16 +616,25 @@ impl SendPanel {
                                 self.selected_row = Some(row.id);
                             }
                             components::context_menu(&name, |ui| {
-                                if ui.button("Copy name").clicked() {
+                                if ui
+                                    .add(icon_button(ToolbarIcon::Copy, "Copy name"))
+                                    .clicked()
+                                {
                                     ui.ctx().copy_text(row.name.clone());
                                     ui.close();
                                 }
                                 if let Ok(frame) = &frame {
-                                    if ui.button("Copy CAN ID").clicked() {
+                                    if ui
+                                        .add(icon_button(ToolbarIcon::Copy, "Copy CAN ID"))
+                                        .clicked()
+                                    {
                                         ui.ctx().copy_text(format!("0x{:X}", frame.id().raw()));
                                         ui.close();
                                     }
-                                    if ui.button("Copy draft payload").clicked() {
+                                    if ui
+                                        .add(icon_button(ToolbarIcon::Copy, "Copy draft payload"))
+                                        .clicked()
+                                    {
                                         ui.ctx().copy_text(hex(frame.data()));
                                         ui.close();
                                     }
@@ -800,7 +810,7 @@ impl SendPanel {
                     None,
                 );
             }
-            if ui.button("Save as…").clicked() {
+            if ui.add(icon_button(ToolbarIcon::Save, "Save as…")).clicked() {
                 self.picker.save(ui, "Choose send list destination", "toml", &self.list_path);
             }
             if let Some(path) = self.picker.ui(ui) {
@@ -808,7 +818,7 @@ impl SendPanel {
             }
             let has_path = !self.list_path.trim().is_empty();
             if ui
-                .add_enabled(has_path, egui::Button::new("Save list"))
+                .add_enabled(has_path, icon_button(ToolbarIcon::Save, "Save list"))
                 .on_hover_text("Write rows and sequences to the file; an unreadable existing file is never overwritten")
                 .accessible_name("Save send list to file")
                 .clicked()
@@ -817,7 +827,7 @@ impl SendPanel {
                 self.save_list(&path);
             }
             if ui
-                .add_enabled(has_path && link.is_none(), egui::Button::new("Load list"))
+                .add_enabled(has_path && link.is_none(), icon_button(ToolbarIcon::Import, "Load list"))
                 .on_hover_text("Replace rows and sequences outside a measurement")
                 .on_disabled_hover_text("Stop the measurement before loading a send list")
                 .accessible_name("Load send list from file")

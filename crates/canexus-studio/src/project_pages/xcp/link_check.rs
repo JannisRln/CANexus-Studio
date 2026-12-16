@@ -1,5 +1,6 @@
 //! Explicit, route-bound consent. No queued operation or approval is persisted.
 use super::{components, egui, ButtonKind, StatusKind, XcpView};
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use crate::{
     capture::TxLink,
     send_engine::{
@@ -263,7 +264,10 @@ impl Check {
                 egui::DragValue::new(&mut self.prescaler).range(1..=255),
             );
             components::checkbox(ui, &mut self.timestamp, "Timestamp enabled");
-            if ui.button("Copy draft settings").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Copy, "Copy draft settings"))
+                .clicked()
+            {
                 self.list.clone_from(&view.list);
                 self.event.clone_from(&view.event);
                 self.prescaler = view.prescaler;
@@ -436,7 +440,10 @@ fn session(
                     && route.master == target.master
                     && route.slave == target.slave
             }) {
-                if ui.button("Preview PID on raw page").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Reveal, "Preview PID on raw page"))
+                    .clicked()
+                {
                     return Some(*first_pid);
                 }
                 ui.small("Signal preview includes the whole current raw page, including packets from before START.");

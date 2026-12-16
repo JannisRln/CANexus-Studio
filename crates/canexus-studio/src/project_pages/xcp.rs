@@ -10,6 +10,7 @@ mod simulation;
 mod symbol_index;
 mod trend;
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -587,7 +588,13 @@ impl XcpView {
             egui::ComboBox::from_id_salt("xcp-observed-route")
                 .selected_text("Observed routes")
                 .show_ui(ui, |ui| {
-                    if ui.button("Any source (monitor only)").clicked() {
+                    if ui
+                        .add(icon_button(
+                            ToolbarIcon::Reveal,
+                            "Any source (monitor only)",
+                        ))
+                        .clicked()
+                    {
                         self.source.clear();
                     }
                     let mut routes = HashSet::new();
@@ -684,7 +691,11 @@ impl XcpView {
                     .probe
                     .is_some_and(|p| matches!(p.mode, crate::send_engine::xcp::Mode::Dynamic(..)));
                 components::status(ui, StatusKind::Warning, "Physical XCP session active");
-                if state.tab != Tab::Link && ui.button("Manage session").clicked() {
+                if state.tab != Tab::Link
+                    && ui
+                        .add(icon_button(ToolbarIcon::Settings, "Manage session"))
+                        .clicked()
+                {
                     state.tab = Tab::Link;
                 }
                 state.check.toolbar(ui, link, &status);
@@ -1176,7 +1187,7 @@ impl XcpView {
             if ui
                 .add_enabled(
                     current && state.job.is_none() && !self.selected.is_empty(),
-                    egui::Button::new("Validate selection"),
+                    icon_button(ToolbarIcon::Apply, "Validate selection"),
                 )
                 .clicked()
             {
@@ -1184,7 +1195,7 @@ impl XcpView {
             }
             if let Some(index) = state.focus.filter(|&index| index < self.selected.len()) {
                 if ui
-                    .add_enabled(index > 0, egui::Button::new("Move up"))
+                    .add_enabled(index > 0, icon_button(ToolbarIcon::ArrowUp, "Move up"))
                     .clicked()
                 {
                     selected_action = Some(Edit::Move(index, index - 1));
@@ -1192,13 +1203,16 @@ impl XcpView {
                 if ui
                     .add_enabled(
                         index + 1 < self.selected.len(),
-                        egui::Button::new("Move down"),
+                        icon_button(ToolbarIcon::ArrowDown, "Move down"),
                     )
                     .clicked()
                 {
                     selected_action = Some(Edit::Move(index, index + 1));
                 }
-                if ui.button("Remove selected").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Delete, "Remove selected"))
+                    .clicked()
+                {
                     selected_action = Some(Edit::Remove(index));
                 }
             }
@@ -1339,10 +1353,16 @@ impl XcpView {
         });
         ui.label("The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Open ECU session").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Connect, "Open ECU session"))
+                .clicked()
+            {
                 state.tab = Tab::Link;
             }
-            if ui.button("Open virtual ECU").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Connect, "Open virtual ECU"))
+                .clicked()
+            {
                 state.tab = Tab::Simulation;
             }
         });

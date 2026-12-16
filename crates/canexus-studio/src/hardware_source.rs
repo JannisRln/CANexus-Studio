@@ -20,6 +20,7 @@
 //! never persisted; it is dropped on stop, disconnect, fault and new session.
 //! No part of the setup (channels, bitrates, modes) is persisted either.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 #[cfg(test)]
 use std::path::PathBuf;
 use std::{sync::mpsc, thread, time::Duration};
@@ -1538,7 +1539,10 @@ impl HardwareUi {
         }
         ui.horizontal_wrapped(|ui| {
             let busy = self.is_discovering();
-            let discover = ui.add_enabled(!locked && !busy, egui::Button::new("Discover"));
+            let discover = ui.add_enabled(
+                !locked && !busy,
+                icon_button(ToolbarIcon::Search, "Discover"),
+            );
             if discover
                 .on_hover_text("Loads the Vector driver and lists channels on a worker thread")
                 .clicked()

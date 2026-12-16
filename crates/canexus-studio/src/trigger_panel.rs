@@ -16,6 +16,7 @@
 //! starts from zero while definitions are kept. After a capture stops, the
 //! last status stays visible until the next session starts.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{collections::VecDeque, sync::Arc};
 
 use canexus_core::{
@@ -662,7 +663,9 @@ impl TriggerPanel {
                         });
                     if leaf_count > 2
                         && editor.draft.combine != Combine::Single
-                        && ui.button("Remove condition").clicked()
+                        && ui
+                            .add(icon_button(ToolbarIcon::Delete, "Remove condition"))
+                            .clicked()
                     {
                         remove = Some(index);
                     }
@@ -677,7 +680,7 @@ impl TriggerPanel {
             && ui
                 .add_enabled(
                     editor.draft.leaves.len() < MAX_GROUP_LEAVES,
-                    egui::Button::new("Add condition"),
+                    icon_button(ToolbarIcon::Add, "Add condition"),
                 )
                 .clicked()
         {
@@ -752,10 +755,13 @@ impl TriggerPanel {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         ui.horizontal(|ui| {
-            if ui.button("Apply trigger").clicked() {
+            if ui
+                .add(icon_button(ToolbarIcon::Apply, "Apply trigger"))
+                .clicked()
+            {
                 apply = true;
             }
-            if ui.button("Cancel").clicked() {
+            if ui.add(icon_button(ToolbarIcon::Close, "Cancel")).clicked() {
                 cancel = true;
             }
         });
@@ -1021,7 +1027,10 @@ fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(R
                 if action.start {
                     ui.weak("needs TX readiness");
                 }
-                if ui.button("Remove TX action").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Delete, "Remove TX action"))
+                    .clicked()
+                {
                     remove = Some(index);
                 }
             });
@@ -1033,7 +1042,7 @@ fn tx_actions_ui(ui: &mut egui::Ui, actions: &mut Vec<TxActionDraft>, rows: &[(R
     if ui
         .add_enabled(
             actions.len() < MAX_TX_ACTIONS,
-            egui::Button::new("Add TX action"),
+            icon_button(ToolbarIcon::Add, "Add TX action"),
         )
         .clicked()
     {

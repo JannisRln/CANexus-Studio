@@ -1,5 +1,6 @@
 //! Explicit, per-Trace reference-frame comparisons for the analysis workflow.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::collections::HashMap;
 
 use canexus_core::{can::CanFrame, event::Observed};
@@ -47,10 +48,17 @@ pub(crate) fn show(
     dbc: &[DbcSlot],
 ) {
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Set comparison reference").clicked() {
+        if ui
+            .add(icon_button(ToolbarIcon::Pin, "Set comparison reference"))
+            .clicked()
+        {
             *reference = Some(*event);
         }
-        if reference.is_some() && ui.button("Clear reference").clicked() {
+        if reference.is_some()
+            && ui
+                .add(icon_button(ToolbarIcon::Close, "Clear reference"))
+                .clicked()
+        {
             *reference = None;
         }
     });

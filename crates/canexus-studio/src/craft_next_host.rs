@@ -3,6 +3,7 @@
 //! Every floating workspace has a complete root tree. Existing portable and
 //! machine-local persistence formats remain authoritative during model migration.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -201,7 +202,10 @@ impl Host {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
-                let dock = close || ui.button("Dock workspace").clicked();
+                let dock = close
+                    || ui
+                        .add(icon_button(ToolbarIcon::Dock, "Dock workspace"))
+                        .clicked();
                 if dock {
                     return (
                         true,

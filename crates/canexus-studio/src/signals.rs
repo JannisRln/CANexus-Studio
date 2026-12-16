@@ -9,6 +9,7 @@
 //! Decoding runs on the store's own thread ([`crate::signal_store`]); this
 //! module only reads small per-frame snapshots from it.
 
+use crate::toolbar_icons::{icon_button, small_icon_button, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -935,7 +936,7 @@ impl SignalWorkspace {
                         binding.signal
                     ));
                 }
-                if ui.button("Forget unresolved bindings").clicked() {
+                if ui.add(icon_button(ToolbarIcon::Delete, "Forget unresolved bindings")).clicked() {
                     self.pending_bindings.clear();
                     self.pending_display.clear();
                 }
@@ -1637,7 +1638,7 @@ impl SignalWorkspace {
                 for binding in &view.unresolved {
                     ui.label(format!("{} · 0x{:X} · {}", binding.path.as_ref().map_or_else(|| "Bundled demo".into(), |path| path.display().to_string()), binding.message, binding.signal));
                 }
-                if ui.button("Forget unresolved bindings").clicked() {
+                if ui.add(icon_button(ToolbarIcon::Delete, "Forget unresolved bindings")).clicked() {
                     view.bindings.retain(|binding| !view.unresolved.contains(binding));
                 }
             });
@@ -2234,19 +2235,25 @@ fn dbc_header(
         actions.push(Action::SetScope(id, scope));
     }
     if ui
-        .add_enabled(index > 0, egui::Button::new("Up").small())
+        .add_enabled(index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
         .on_hover_text("Higher priority wins ID collisions")
         .clicked()
     {
         actions.push(Action::MoveUp(id));
     }
     if ui
-        .add_enabled(index + 1 < count, egui::Button::new("Down").small())
+        .add_enabled(
+            index + 1 < count,
+            small_icon_button(ToolbarIcon::ArrowDown, "Down"),
+        )
         .clicked()
     {
         actions.push(Action::MoveDown(id));
     }
-    if ui.small_button("Remove").clicked() {
+    if ui
+        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+        .clicked()
+    {
         actions.push(Action::Remove(id));
     }
     let diagnostics = slot.entry.diagnostics.len();

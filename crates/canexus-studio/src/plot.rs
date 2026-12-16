@@ -6,6 +6,7 @@
 //! retained windows (plus edge neighbours); decimation outside the lock
 //! bounds drawing cost by the plot width and number of series.
 
+use crate::toolbar_icons::{small_icon_button, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -1003,7 +1004,10 @@ impl PlotState {
                             .on_hover_text(format!("{} samples retained", entry.samples));
                         if let Some((id, time)) = entry.sample {
                             ui.weak(format!("sample {} s", format_value(time)));
-                            if ui.small_button("Inspect sample").clicked() {
+                            if ui
+                                .add(small_icon_button(ToolbarIcon::Search, "Inspect sample"))
+                                .clicked()
+                            {
                                 self.inspection =
                                     self.data_generation.map(|generation| (generation, id));
                             }

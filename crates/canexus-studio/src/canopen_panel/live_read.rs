@@ -1,5 +1,6 @@
 //! Nonblocking, explicit single-read UI over the capture-owned TX link.
 
+use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use crate::{
     canopen_description::DescriptionWorkbench,
     capture::TxLink,
@@ -491,7 +492,10 @@ impl Form {
         }
         if status.busy() {
             if let Some(link) = tx {
-                if ui.button("Cancel SDO (Stop all TX)").clicked() {
+                if ui
+                    .add(icon_button(ToolbarIcon::Stop, "Cancel SDO (Stop all TX)"))
+                    .clicked()
+                {
                     link.request_stop_all();
                 }
             }

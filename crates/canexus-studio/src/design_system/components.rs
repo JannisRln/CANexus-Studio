@@ -7,6 +7,8 @@ use std::{any::Any, sync::Arc};
 
 use eframe::egui;
 
+use crate::toolbar_icons::ToolbarIcon;
+
 use super::{
     chrome_metrics, control_outline_for, current_density, theme_for, Radius, Spacing,
     TypographyRole,
@@ -22,12 +24,86 @@ pub enum ButtonKind {
 }
 
 /// Renders a native button with shared state styling and keyboard semantics.
+///
+/// Common engineering verbs ("Copy", "Delete", "Start", …) receive the shared
+/// icon from [`action_icon`], so the same action reads the same everywhere.
+/// Use [`icon_button`] to choose the icon explicitly.
 pub fn button(ui: &mut egui::Ui, kind: ButtonKind, label: &str, enabled: bool) -> egui::Response {
+    match action_icon(label) {
+        Some(icon) => icon_button(ui, kind, icon, label, enabled),
+        None => {
+            ui.scope(|ui| {
+                style_button(ui.visuals_mut(), kind);
+                ui.add_enabled(enabled, egui::Button::new(label))
+            })
+            .inner
+        }
+    }
+}
+
+/// [`button`] with an explicit leading icon. The visible label stays the
+/// accessible name; the icon follows the button's state colours.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    kind: ButtonKind,
+    icon: ToolbarIcon,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     ui.scope(|ui| {
         style_button(ui.visuals_mut(), kind);
-        ui.add_enabled(enabled, egui::Button::new(label))
+        ui.add_enabled(enabled, crate::toolbar_icons::icon_button(icon, label))
     })
     .inner
+}
+
+/// Shared icon for a button label that starts with a common action verb.
+///
+/// The mapping is deliberately conservative: it matches the leading verb only
+/// and returns `None` for labels without an established symbol, which then
+/// render as text-only buttons.
+#[must_use]
+pub fn action_icon(label: &str) -> Option<ToolbarIcon> {
+    let label = label.trim_start_matches(['+', ' ']);
+    let verb = label
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let icon = match verb.as_str() {
+        "copy" | "duplicate" => ToolbarIcon::Copy,
+        "delete" | "remove" | "uninstall" | "discard" | "forget" | "revoke" => ToolbarIcon::Delete,
+        "cancel" | "close" | "dismiss" => ToolbarIcon::Close,
+        "start" | "run" | "replay" | "resume" => ToolbarIcon::Start,
+        "stop" => ToolbarIcon::Stop,
+        "pause" => ToolbarIcon::Freeze,
+        "save" => ToolbarIcon::Save,
+        "add" | "create" | "new" => ToolbarIcon::Add,
+        "reset" | "restore" | "undo" | "re-arm" => ToolbarIcon::Reset,
+        "browse" | "open" => ToolbarIcon::OpenProject,
+        "load" | "install" | "import" | "paste" | "read" => ToolbarIcon::Import,
+        "export" => ToolbarIcon::Export,
+        "edit" | "rename" => ToolbarIcon::Edit,
+        "pin" | "unpin" => ToolbarIcon::Pin,
+        "show" | "reveal" | "inspect" | "preview" => ToolbarIcon::Reveal,
+        "send" | "write" => ToolbarIcon::Send,
+        "record" => ToolbarIcon::Record,
+        "apply" | "confirm" | "validate" | "enable" => ToolbarIcon::Apply,
+        "search" | "find" | "discover" => ToolbarIcon::Search,
+        "connect" | "reconnect" => ToolbarIcon::Connect,
+        "disconnect" | "deactivate" | "disable" => ToolbarIcon::Disconnect,
+        "settings" | "configure" | "application" => ToolbarIcon::Settings,
+        "refresh" | "reload" | "redo" => ToolbarIcon::Refresh,
+        "earlier" | "previous" | "back" => ToolbarIcon::Older,
+        "later" | "next" | "newest" => ToolbarIcon::Newer,
+        "clear" if label.to_ascii_lowercase().contains("filter") => ToolbarIcon::ClearFilter,
+        "clear" => ToolbarIcon::Close,
+        "measure" | "fit" | "zoom" => ToolbarIcon::Plot,
+        "bookmark" | "keep" => ToolbarIcon::Pin,
+        "jump" => ToolbarIcon::Target,
+        _ => return None,
+    };
+    Some(icon)
 }
 
 fn style_button(v: &mut egui::Visuals, kind: ButtonKind) {
@@ -73,6 +149,26 @@ pub fn toggle_button(
     enabled: bool,
 ) -> egui::Response {
     ui.add_enabled(enabled, egui::Button::selectable(selected, label))
+}
+
+/// [`toggle_button`] with a leading shared icon.
+pub fn icon_toggle_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    icon: ToolbarIcon,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    ui.add_enabled(
+        enabled,
+        egui::Button::selectable(
+            selected,
+            (
+                crate::toolbar_icons::icon_atom(icon, crate::toolbar_icons::BUTTON_ICON_SIZE),
+                label,
+            ),
+        ),
+    )
 }
 
 /// A slider whose rail stays visible on every surface container.
@@ -224,13 +320,29 @@ pub fn menu<R>(
     ui.menu_button(label, contents)
 }
 
+/// [`menu`] with a leading shared icon; inside another menu it opens a submenu.
+pub fn icon_menu<R>(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    ui.menu_button(
+        (
+            crate::toolbar_icons::icon_atom(icon, crate::toolbar_icons::BUTTON_ICON_SIZE),
+            label,
+        ),
+        contents,
+    )
+}
+
 /// A menu that contains editable fields. Clicking inside keeps it open (a
 /// click into a text field must not dismiss the form); actions close it
 /// explicitly with `ui.close()`, and clicking outside or Escape dismisses it.
 /// Submenus inherit this behavior from the root menu configuration.
-pub fn form_menu<R>(
+pub fn form_menu<'a, R>(
     ui: &mut egui::Ui,
-    label: &str,
+    label: impl egui::IntoAtoms<'a>,
     contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
     let (response, inner) = egui::containers::menu::MenuButton::new(label)
@@ -541,6 +653,40 @@ pub fn drop_area<P: Any + Send + Sync, R>(
 mod tests {
     use super::*;
     use crate::design_system::{configure_density, configure_theme, Density};
+
+    #[test]
+    fn action_icons_follow_the_leading_verb_only() {
+        assert_eq!(action_icon("Copy JSON report"), Some(ToolbarIcon::Copy));
+        assert_eq!(action_icon("Delete"), Some(ToolbarIcon::Delete));
+        assert_eq!(action_icon("+ Frame"), None);
+        assert_eq!(action_icon("Add channel"), Some(ToolbarIcon::Add));
+        assert_eq!(
+            action_icon("Browse folders…"),
+            Some(ToolbarIcon::OpenProject)
+        );
+        assert_eq!(action_icon("Clear filters"), Some(ToolbarIcon::ClearFilter));
+        assert_eq!(action_icon("Clear search"), Some(ToolbarIcon::Close));
+        assert_eq!(action_icon("Re-arm"), Some(ToolbarIcon::Reset));
+        assert_eq!(action_icon("Stop all scripts"), Some(ToolbarIcon::Stop));
+        // Nouns and unknown verbs stay text-only rather than guessing.
+        assert_eq!(action_icon("Overlay"), None);
+        assert_eq!(action_icon("Widgets"), None);
+        assert_eq!(action_icon(""), None);
+    }
+
+    #[test]
+    fn icon_buttons_keep_the_label_as_accessible_text_and_follow_enablement() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        frame_with_click(&ctx, None, |ui| {
+            let plain = button(ui, ButtonKind::Secondary, "Overlay", true);
+            let iconic = button(ui, ButtonKind::Secondary, "Copy", false);
+            assert!(!iconic.enabled());
+            assert!(plain.enabled());
+            // The icon adds width but never height.
+            assert!((iconic.rect.height() - plain.rect.height()).abs() < 0.5);
+        });
+    }
 
     #[test]
     fn slider_rail_contrasts_with_chrome_rows_in_both_themes() {

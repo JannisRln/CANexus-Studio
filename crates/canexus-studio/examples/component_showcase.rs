@@ -592,6 +592,30 @@ impl App {
                 (ToolbarIcon::Tree, "Tree", true),
                 (ToolbarIcon::Properties, "Properties", true),
                 (ToolbarIcon::Plugin, "Plugin", true),
+                (ToolbarIcon::Copy, "Copy", true),
+                (ToolbarIcon::Delete, "Delete", true),
+                (ToolbarIcon::Edit, "Edit", true),
+                (ToolbarIcon::ArrowUp, "Move up", true),
+                (ToolbarIcon::ArrowDown, "Move down", true),
+                (ToolbarIcon::Reset, "Reset", true),
+                (ToolbarIcon::Connect, "Connect", true),
+                (ToolbarIcon::Disconnect, "Disconnect", true),
+                (ToolbarIcon::Target, "Jump", true),
+                (ToolbarIcon::Reveal, "Reveal", true),
+                (ToolbarIcon::Import, "Import", true),
+                (ToolbarIcon::Send, "Send", true),
+                (ToolbarIcon::Record, "Record", true),
+                (ToolbarIcon::Expand, "Expand", true),
+                (ToolbarIcon::Collapse, "Collapse", true),
+                (ToolbarIcon::Table, "Trace", true),
+                (ToolbarIcon::Gauge, "Gauge", true),
+                (ToolbarIcon::Network, "Network", true),
+                (ToolbarIcon::Pulse, "Diagnostics", true),
+                (ToolbarIcon::Bolt, "Trigger", true),
+                (ToolbarIcon::Bars, "Statistics", true),
+                (ToolbarIcon::Shield, "Access", true),
+                (ToolbarIcon::Code, "Script", true),
+                (ToolbarIcon::Terminal, "Console", true),
             ] {
                 let selected = match icon {
                     ToolbarIcon::Filter => Some(false),
@@ -682,6 +706,21 @@ impl App {
                 }
             }
             controls::button(ui, controls::ButtonKind::Primary, "Disabled primary", false);
+        });
+        ui.horizontal_wrapped(|ui| {
+            // Labelled actions resolve their shared icon from the leading verb.
+            for (kind, label, enabled) in [
+                (controls::ButtonKind::Primary, "Start generator", true),
+                (controls::ButtonKind::Secondary, "Copy payload", true),
+                (controls::ButtonKind::Secondary, "Export CSV", true),
+                (controls::ButtonKind::Destructive, "Delete row", true),
+                (controls::ButtonKind::Quiet, "Reset view", true),
+                (controls::ButtonKind::Secondary, "Save list", false),
+            ] {
+                if controls::button(ui, kind, label, enabled).clicked() {
+                    self.notice = Some(label);
+                }
+            }
         });
         ui.label("Use Tab to inspect focus; Enter or Space activates the sample only.");
         ui.horizontal_wrapped(|ui| {

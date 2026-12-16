@@ -3,7 +3,7 @@
 use eframe::egui;
 
 /// Font-independent toolbar symbols, shared by desktop engineering panels.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarIcon {
     Older,
     Newer,
@@ -44,6 +44,30 @@ pub enum ToolbarIcon {
     Pin,
     Maximize,
     Restore,
+    Copy,
+    Delete,
+    Edit,
+    ArrowUp,
+    ArrowDown,
+    Reset,
+    Connect,
+    Disconnect,
+    Target,
+    Reveal,
+    Import,
+    Send,
+    Record,
+    Expand,
+    Collapse,
+    Table,
+    Gauge,
+    Network,
+    Pulse,
+    Bolt,
+    Bars,
+    Shield,
+    Code,
+    Terminal,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -87,6 +111,42 @@ pub fn toolbar_icon(
     response
         .on_hover_text(tooltip)
         .on_disabled_hover_text(tooltip)
+}
+
+/// Logical size of an icon leading a regular text button.
+pub const BUTTON_ICON_SIZE: f32 = 14.0;
+/// Logical size of an icon leading a compact (`small`) text button.
+pub const SMALL_BUTTON_ICON_SIZE: f32 = 12.0;
+
+/// An inline atom that paints a shared vector icon in the text colour of its
+/// containing widget, so hover, selection and disabled states follow the
+/// native widget styling automatically.
+#[must_use]
+pub fn icon_atom<'a>(icon: ToolbarIcon, size: f32) -> egui::Atom<'a> {
+    egui::Atom::paint(egui::vec2(size, size), move |ui, args| {
+        paint_icon(
+            ui.painter(),
+            icon,
+            args.rect.center(),
+            size / 16.0,
+            egui::Stroke::new(1.5, args.fallback_text_color),
+        );
+    })
+}
+
+/// A regular egui button with a leading shared icon and a visible label. The
+/// label remains the accessible name; callers keep `add`/`add_enabled`, sizing
+/// and the command they bind, so converting a text button is a local change.
+pub fn icon_button<'a>(icon: ToolbarIcon, label: impl Into<egui::WidgetText>) -> egui::Button<'a> {
+    egui::Button::new((icon_atom(icon, BUTTON_ICON_SIZE), label.into()))
+}
+
+/// Compact variant of [`icon_button`] for dense rows and inline row actions.
+pub fn small_icon_button<'a>(
+    icon: ToolbarIcon,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Button<'a> {
+    egui::Button::new((icon_atom(icon, SMALL_BUTTON_ICON_SIZE), label.into())).small()
 }
 
 /// Optional semantic accent for a labelled toolbar button.
@@ -362,7 +422,120 @@ pub fn paint_icon(
             line(&[(5.0, 0.0), (1.0, 0.0), (3.0, -2.0)]);
             line(&[(1.0, 0.0), (3.0, 2.0)]);
         }
-        ToolbarIcon::Settings | ToolbarIcon::Properties => {
+        ToolbarIcon::Properties => {
+            line(&[
+                (-6.0, -7.0),
+                (6.0, -7.0),
+                (6.0, 7.0),
+                (-6.0, 7.0),
+                (-6.0, -7.0),
+            ]);
+            for y in [-3.0, 0.5, 4.0] {
+                painter.circle_filled(point((-3.0, y)), 0.9 * icon_scale, stroke.color);
+                line(&[(-1.0, y), (4.0, y)]);
+            }
+        }
+        ToolbarIcon::Table => {
+            line(&[
+                (-7.0, -6.0),
+                (7.0, -6.0),
+                (7.0, 6.0),
+                (-7.0, 6.0),
+                (-7.0, -6.0),
+            ]);
+            line(&[(-7.0, -2.0), (7.0, -2.0)]);
+            line(&[(-7.0, 2.0), (7.0, 2.0)]);
+            line(&[(-3.0, -6.0), (-3.0, 6.0)]);
+        }
+        ToolbarIcon::Gauge => {
+            line(&[
+                (-7.0, 4.0),
+                (-6.5, 0.0),
+                (-5.0, -3.5),
+                (-2.5, -5.5),
+                (0.0, -6.0),
+                (2.5, -5.5),
+                (5.0, -3.5),
+                (6.5, 0.0),
+                (7.0, 4.0),
+            ]);
+            line(&[(0.0, 4.0), (4.0, -2.0)]);
+            painter.circle_filled(point((0.0, 4.0)), 1.5 * icon_scale, stroke.color);
+        }
+        ToolbarIcon::Network => {
+            // Three nodes on one shared bus line.
+            line(&[(-8.0, 5.0), (8.0, 5.0)]);
+            for x in [-5.0, 0.0, 5.0] {
+                line(&[(x, 5.0), (x, -1.0)]);
+                line(&[
+                    (x - 2.0, -1.0),
+                    (x + 2.0, -1.0),
+                    (x + 2.0, -5.0),
+                    (x - 2.0, -5.0),
+                    (x - 2.0, -1.0),
+                ]);
+            }
+        }
+        ToolbarIcon::Pulse => line(&[
+            (-8.0, 0.0),
+            (-4.0, 0.0),
+            (-2.0, -6.0),
+            (1.0, 6.0),
+            (3.0, -2.0),
+            (4.5, 0.0),
+            (8.0, 0.0),
+        ]),
+        ToolbarIcon::Bolt => line(&[
+            (2.0, -8.0),
+            (-5.0, 1.0),
+            (0.0, 1.0),
+            (-2.0, 8.0),
+            (5.0, -1.0),
+            (0.0, -1.0),
+            (2.0, -8.0),
+        ]),
+        ToolbarIcon::Bars => {
+            line(&[(-7.0, 7.0), (7.0, 7.0)]);
+            for (x, top) in [(-4.5, 1.0), (0.0, -6.0), (4.5, -2.0)] {
+                line(&[
+                    (x - 1.5, 7.0),
+                    (x - 1.5, top),
+                    (x + 1.5, top),
+                    (x + 1.5, 7.0),
+                ]);
+            }
+        }
+        ToolbarIcon::Shield => {
+            line(&[
+                (0.0, -7.0),
+                (6.0, -5.0),
+                (6.0, 0.0),
+                (3.0, 5.0),
+                (0.0, 7.0),
+                (-3.0, 5.0),
+                (-6.0, 0.0),
+                (-6.0, -5.0),
+                (0.0, -7.0),
+            ]);
+            line(&[(-3.0, 0.0), (-1.0, 2.0), (3.0, -2.0)]);
+        }
+        ToolbarIcon::Code => {
+            line(&[(-3.0, -5.0), (-7.0, 0.0), (-3.0, 5.0)]);
+            line(&[(3.0, -5.0), (7.0, 0.0), (3.0, 5.0)]);
+            line(&[(1.5, -6.0), (-1.5, 6.0)]);
+        }
+        ToolbarIcon::Terminal => {
+            line(&[
+                (-7.0, -6.0),
+                (7.0, -6.0),
+                (7.0, 6.0),
+                (-7.0, 6.0),
+                (-7.0, -6.0),
+            ]);
+            line(&[(-4.0, -2.5), (-1.0, 0.0), (-4.0, 2.5)]);
+            line(&[(1.0, 3.0), (4.5, 3.0)]);
+        }
+        ToolbarIcon::Settings => {
             for (y, x) in [(-5.0, -2.0), (0.0, 3.0), (5.0, -3.0)] {
                 line(&[(-6.0, y), (6.0, y)]);
                 painter.circle_filled(point((x, y)), 2.0 * icon_scale, stroke.color);
@@ -453,6 +626,114 @@ pub fn paint_icon(
             line(&[(-6.0, -1.0), (6.0, -1.0)]);
             line(&[(0.0, -1.0), (0.0, 7.0)]);
         }
+        ToolbarIcon::Copy => {
+            line(&[
+                (-3.0, -3.0),
+                (7.0, -3.0),
+                (7.0, 7.0),
+                (-3.0, 7.0),
+                (-3.0, -3.0),
+            ]);
+            line(&[(-7.0, 3.0), (-7.0, -7.0), (3.0, -7.0)]);
+        }
+        ToolbarIcon::Delete => {
+            line(&[(-7.0, -4.0), (7.0, -4.0)]);
+            line(&[(-3.0, -4.0), (-3.0, -7.0), (3.0, -7.0), (3.0, -4.0)]);
+            line(&[(-5.0, -4.0), (-4.0, 7.0), (4.0, 7.0), (5.0, -4.0)]);
+            line(&[(-1.5, -1.0), (-1.5, 4.0)]);
+            line(&[(1.5, -1.0), (1.5, 4.0)]);
+        }
+        ToolbarIcon::Edit => {
+            line(&[
+                (-6.0, 7.0),
+                (-6.0, 3.0),
+                (4.0, -7.0),
+                (8.0, -3.0),
+                (-2.0, 7.0),
+                (-6.0, 7.0),
+            ]);
+            line(&[(1.0, -4.0), (5.0, 0.0)]);
+        }
+        ToolbarIcon::ArrowUp => {
+            line(&[(0.0, 7.0), (0.0, -6.0)]);
+            line(&[(-5.0, -1.0), (0.0, -6.0), (5.0, -1.0)]);
+        }
+        ToolbarIcon::ArrowDown => {
+            line(&[(0.0, -7.0), (0.0, 6.0)]);
+            line(&[(-5.0, 1.0), (0.0, 6.0), (5.0, 1.0)]);
+        }
+        ToolbarIcon::Reset => {
+            line(&[
+                (-6.0, -2.0),
+                (-3.0, -6.0),
+                (3.0, -6.0),
+                (6.0, -3.0),
+                (6.0, 3.0),
+                (3.0, 6.0),
+                (-3.0, 6.0),
+                (-6.0, 3.0),
+            ]);
+            line(&[(-1.0, -2.0), (-6.0, -2.0), (-6.0, -7.0)]);
+        }
+        ToolbarIcon::Connect | ToolbarIcon::Disconnect => {
+            // Plug: two prongs, a body and a cable.
+            line(&[(-3.0, -7.0), (-3.0, -3.0)]);
+            line(&[(3.0, -7.0), (3.0, -3.0)]);
+            line(&[
+                (-6.0, -3.0),
+                (6.0, -3.0),
+                (6.0, 1.0),
+                (3.0, 4.0),
+                (-3.0, 4.0),
+                (-6.0, 1.0),
+                (-6.0, -3.0),
+            ]);
+            line(&[(0.0, 4.0), (0.0, 8.0)]);
+            if matches!(icon, ToolbarIcon::Disconnect) {
+                line(&[(-8.0, -8.0), (8.0, 8.0)]);
+            }
+        }
+        ToolbarIcon::Target => {
+            painter.circle_stroke(center, 5.0 * icon_scale, stroke);
+            painter.circle_filled(center, 1.5 * icon_scale, stroke.color);
+            line(&[(0.0, -8.0), (0.0, -5.0)]);
+            line(&[(0.0, 5.0), (0.0, 8.0)]);
+            line(&[(-8.0, 0.0), (-5.0, 0.0)]);
+            line(&[(5.0, 0.0), (8.0, 0.0)]);
+        }
+        ToolbarIcon::Reveal => {
+            line(&[
+                (-8.0, 0.0),
+                (-4.0, -4.0),
+                (4.0, -4.0),
+                (8.0, 0.0),
+                (4.0, 4.0),
+                (-4.0, 4.0),
+                (-8.0, 0.0),
+            ]);
+            painter.circle_stroke(center, 2.5 * icon_scale, stroke);
+        }
+        ToolbarIcon::Import => {
+            line(&[(0.0, 2.0), (0.0, -7.0)]);
+            line(&[(-4.0, -3.0), (0.0, -7.0), (4.0, -3.0)]);
+            line(&[(-7.0, 2.0), (-7.0, 7.0), (7.0, 7.0), (7.0, 2.0)]);
+        }
+        ToolbarIcon::Send => {
+            line(&[
+                (-7.0, -6.0),
+                (7.0, 0.0),
+                (-7.0, 6.0),
+                (-4.0, 0.0),
+                (-7.0, -6.0),
+            ]);
+            line(&[(-4.0, 0.0), (2.0, 0.0)]);
+        }
+        ToolbarIcon::Record => {
+            painter.circle_stroke(center, 6.5 * icon_scale, stroke);
+            painter.circle_filled(center, 3.5 * icon_scale, stroke.color);
+        }
+        ToolbarIcon::Expand => line(&[(-5.0, -3.0), (0.0, 2.0), (5.0, -3.0)]),
+        ToolbarIcon::Collapse => line(&[(-5.0, 2.0), (0.0, -3.0), (5.0, 2.0)]),
         ToolbarIcon::ClearFilter => {
             line(&[
                 (-7.0, -6.0),
