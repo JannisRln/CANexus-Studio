@@ -187,10 +187,6 @@ fn stale_missing_and_oversized_artifacts_are_refused() {
         Err(ElfArtifactError::InvalidLimit)
     ));
     assert!(matches!(
-        ElfArtifact::load(&loaded, 0, MAX_ELF_BYTES + 1),
-        Err(ElfArtifactError::InvalidLimit)
-    ));
-    assert!(matches!(
         ElfArtifact::load(&loaded, 0, 32),
         Err(ElfArtifactError::TooLarge {
             actual: 64,
@@ -211,14 +207,46 @@ fn stale_missing_and_oversized_artifacts_are_refused() {
 }
 
 #[test]
+fn on_demand_catalog_is_shared_by_project_clones_not_independent_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let loaded = project(dir.path());
+    let first = ElfArtifact::load(&loaded, 0, MAX_ELF_BYTES).unwrap();
+    let catalog = first.prepare_catalog().unwrap();
+    let bytes = first.bytes().as_ptr();
+    drop(first);
+    let cloned = loaded.clone();
+    let second = ElfArtifact::load(&cloned, 0, MAX_ELF_BYTES).unwrap();
+    assert_eq!(bytes, second.bytes().as_ptr());
+    assert!(std::sync::Arc::ptr_eq(
+        &catalog,
+        &second.prepare_catalog().unwrap()
+    ));
+    let reopened = load(loaded.instance.project_file()).unwrap();
+    let independent = ElfArtifact::load(&reopened, 0, MAX_ELF_BYTES).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(
+        &catalog,
+        &independent.prepare_catalog().unwrap()
+    ));
+    let peer = ElfArtifact::load(&loaded, 0, MAX_ELF_BYTES).unwrap();
+    second.monitor().invalidate();
+    assert!(peer.monitor().is_current());
+    assert!(independent.monitor().is_current());
+    fs::write(dir.path().join("firmware.elf"), b"changed").unwrap();
+    assert!(!peer.monitor().check());
+    assert!(!second.monitor().is_current());
+}
+
+#[test]
 fn failed_byte_verification_permanently_revokes_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let loaded = project(dir.path());
     let artifact = ElfArtifact::load(&loaded, 0, 1024).unwrap();
     let monitor = artifact.monitor();
+    let peer = ElfArtifact::load(&loaded, 0, 1024).unwrap();
     fs::write(monitor.path(), [0; 64]).unwrap();
     assert!(artifact.verify_contents().is_err());
     assert!(!monitor.is_current());
+    assert!(!peer.monitor().is_current());
     assert!(!monitor.check());
 }
 

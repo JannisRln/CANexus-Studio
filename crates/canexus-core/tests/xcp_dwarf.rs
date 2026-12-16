@@ -188,6 +188,27 @@ fn elf(info: &[u8], ab: &[u8], wide: bool, big: bool, file_type: u16) -> Vec<u8>
 }
 
 #[test]
+fn default_catalog_accepts_more_than_the_former_die_limit() {
+    let mut ab = Vec::new();
+    abbrev(&mut ab, 1, 0x11, true, &[]);
+    abbrev(&mut ab, 2, 0x24, false, &[]);
+    ab.push(0);
+
+    let mut info = vec![0; 4];
+    push(&mut info, 4, 2, false);
+    push(&mut info, 0, 4, false);
+    info.extend_from_slice(&[4, 1]);
+    info.resize(info.len() + 500_001, 2);
+    info.push(0);
+    let length = info.len() as u64 - 4;
+    put(&mut info, 0, length, 4, false);
+
+    let bytes = elf(&info, &ab, true, false, 2);
+    let catalog = Catalog::parse(&bytes, Limits::default()).unwrap();
+    assert_eq!(catalog.nodes().len(), 500_002);
+}
+
+#[test]
 fn dwarf_versions_classes_and_byte_orders_preserve_types_and_layout() {
     for version in [4, 5] {
         for wide in [false, true] {
@@ -240,6 +261,11 @@ fn dwarf_versions_classes_and_byte_orders_preserve_types_and_layout() {
                 let Fact::Value(array) = array.type_ref else {
                     panic!("expected array");
                 };
+                assert_eq!(cat.array_extents(array), Ok(vec![2, 3]));
+                assert_eq!(
+                    cat.array_extents(pointer.id),
+                    Err(ResolveError::Unsupported)
+                );
                 let element = cat.array_element_layout(array, &[1, 2]).unwrap();
                 assert_eq!((element.byte_offset, element.byte_size), (20, 4));
                 assert_eq!(
@@ -325,6 +351,32 @@ fn absent_debug_data_and_malformed_sections_have_distinct_results() {
         Catalog::parse(&bytes, Limits::default()),
         Err(Error::Dwarf(_))
     ));
+}
+
+#[test]
+fn unused_macro_sections_do_not_consume_the_dwarf_budget() {
+    let mut bytes = elf(&[], &[0; 4096], true, false, 2);
+    let name_offset = bytes.len() as u64;
+    let names = b"\0.shstrtab\0.debug_info\0.debug_macinfo\0";
+    bytes.extend_from_slice(names);
+    put(&mut bytes, 64 + 64 + 24, name_offset, 8, false);
+    put(&mut bytes, 64 + 64 + 32, names.len() as u64, 8, false);
+    let limits = Limits {
+        max_debug_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(Catalog::parse(&bytes, limits).unwrap().nodes().is_empty());
+}
+
+#[test]
+fn default_catalog_limits_do_not_impose_fixed_firmware_ceilings() {
+    let limits = Limits::default();
+    assert_eq!(limits.max_debug_bytes, usize::MAX);
+    assert_eq!(limits.max_units, usize::MAX);
+    assert_eq!(limits.max_entries, usize::MAX);
+    assert_eq!(limits.max_depth, usize::MAX);
+    assert_eq!(limits.max_name_bytes, usize::MAX);
+    assert_eq!(limits.max_total_name_bytes, usize::MAX);
 }
 
 #[test]
@@ -798,6 +850,36 @@ mod calibration_tests {
             dwarf_limits: Limits::default(),
             ieee754_and_canonical_bool: false,
         }
+    }
+
+    #[test]
+    fn prepared_catalog_must_match_exact_firmware_and_parser_policy() {
+        let bytes = firmware([1, 2, 3, 4], false);
+        let other = bytes.clone();
+        let catalog = super::Catalog::parse(&bytes, Limits::default()).unwrap();
+        let maps = [];
+        assert!(CalibrationSession::new_prepared(
+            &bytes,
+            &catalog,
+            Definitions::default(),
+            config(&maps, 1),
+        )
+        .is_ok());
+        assert!(matches!(
+            CalibrationSession::new_prepared(
+                &other,
+                &catalog,
+                Definitions::default(),
+                config(&maps, 1),
+            ),
+            Err(Error::PreparedCatalogMismatch)
+        ));
+        let mut limited = config(&maps, 1);
+        limited.dwarf_limits.max_entries = 1;
+        assert!(matches!(
+            CalibrationSession::new_prepared(&bytes, &catalog, Definitions::default(), limited),
+            Err(Error::PreparedCatalogMismatch)
+        ));
     }
 
     fn ecu<'a>(regions: &'a [MemoryRegion<'a>], id: &'a [u8]) -> VirtualEcu<'a> {
@@ -3130,4 +3212,107 @@ mod calibration_tests {
             assert_eq!(scheduler.drain_cancelled(), vec![request.request]);
         }
     }
+}
+
+#[test]
+fn offline_hierarchy_keeps_logical_steps_and_never_follows_pointers() {
+    use canexus_core::xcp::{hierarchy::walk, metadata::resolve};
+    let (info, ab) = fixture_sections(4, false);
+    let bytes = elf(&info, &ab, false, false, 2);
+    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+    let mut rows = Vec::new();
+    assert!(walk(&cat, |row| {
+        rows.push(row);
+        true
+    }));
+    for (path, address) in [("motor.speed", 0x2004), ("table[1][2]", 0x2034)] {
+        let row = rows.iter().find(|row| row.path == path).unwrap();
+        assert_eq!(row.depth, 1);
+        assert_eq!(row.address, Some(address));
+        assert_eq!(
+            resolve(&cat, row.key.as_ref().unwrap())
+                .unwrap()
+                .address_candidate(),
+            address
+        );
+    }
+    assert!(rows.iter().all(|row| !row.path.starts_with("active.")));
+    assert!(rows
+        .iter()
+        .filter(|row| matches!(
+            row.path.as_str(),
+            "duplicate" | "motor.flags" | "register_only"
+        ))
+        .all(|row| row.address.is_none()));
+    let mut count = 0;
+    assert!(!walk(&cat, |_| {
+        count += 1;
+        count < 3
+    }));
+    assert_eq!(count, 3);
+}
+
+#[test]
+fn hierarchy_walks_namespaced_record_arrays_and_stops_recursive_layouts() {
+    use canexus_core::xcp::hierarchy::walk;
+    let (mut info, mut ab) = fixture_sections(4, false);
+    ab.pop();
+    abbrev(&mut ab, 13, 0x39, true, &[(3, 8)]);
+    ab.push(0);
+    info.pop();
+    let record = info.windows(6).position(|w| w == b"Motor\0").unwrap() - 1;
+    let array = info.len();
+    info.push(6);
+    push(&mut info, record as u64, 4, false);
+    info.extend_from_slice(&[32, 7, 2, 0, 13]);
+    string(&mut info, b"Engine");
+    info.push(10);
+    string(&mut info, b"motors");
+    push(&mut info, array as u64, 4, false);
+    info.extend_from_slice(&[5, 3]);
+    push(&mut info, 0x3000, 4, false);
+    info.extend_from_slice(&[0, 0]);
+    let length = info.len() - 4;
+    put(&mut info, 0, length as u64, 4, false);
+    let bytes = elf(&info, &ab, false, false, 2);
+    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+    let mut address = None;
+    assert!(walk(&cat, |e| {
+        if e.path == "Engine::motors[1].speed" {
+            address = e.address;
+        }
+        true
+    }));
+    assert_eq!(address, Some(0x3014));
+    let speed = info.windows(6).position(|w| w == b"speed\0").unwrap();
+    put(&mut info, speed + 6, record as u64, 4, false);
+    let bytes = elf(&info, &ab, false, false, 2);
+    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+    let mut count = 0;
+    assert!(!walk(&cat, |_| {
+        count += 1;
+        true
+    }));
+    assert!(count < 40);
+}
+
+#[test]
+fn array_shape_identifies_equal_size_reshapes_and_rejects_bad_sizes() {
+    let (mut info, ab) = fixture_sections(4, false);
+    let at = info
+        .windows(6)
+        .position(|w| w == [24, 7, 2, 7, 3, 0])
+        .unwrap();
+    let shape = |info: &[u8]| {
+        let bytes = elf(info, &ab, false, false, 2);
+        let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
+        let Fact::Value(id) = cat.variables(b"table").next().unwrap().type_ref else {
+            panic!("expected array")
+        };
+        cat.array_extents(id)
+    };
+    info.swap(at + 2, at + 4);
+    assert_eq!(shape(&info), Ok(vec![3, 2]));
+    info[at + 2] = 4;
+    assert_eq!(shape(&info), Err(ResolveError::InvalidBounds));
 }

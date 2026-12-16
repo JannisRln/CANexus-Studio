@@ -51,6 +51,8 @@ pub struct Config<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Dwarf(dwarf::Error),
+    /// A supplied catalog belongs to different bytes or a different policy.
+    PreparedCatalogMismatch,
     Identity(identity::ElfIdentityError),
     Resolve(ResolutionError),
     Mapping(MapError),
@@ -273,12 +275,27 @@ impl PreparedDaq {
     }
 }
 
+#[derive(Debug)]
+enum CatalogStorage<'a> {
+    Owned(Catalog<'a>),
+    Borrowed(&'a Catalog<'a>),
+}
+
+impl<'a> CatalogStorage<'a> {
+    fn get(&self) -> &Catalog<'a> {
+        match self {
+            Self::Owned(catalog) => catalog,
+            Self::Borrowed(catalog) => catalog,
+        }
+    }
+}
+
 /// An exclusive calibration owner. Logical references are re-resolved for
 /// every operation; no externally reusable bound address is returned.
 #[derive(Debug)]
 pub struct CalibrationSession<'a> {
     config: Config<'a>,
-    catalog: Catalog<'a>,
+    catalog: CatalogStorage<'a>,
     definitions: Definitions,
     artifact_id: Option<&'a [u8]>,
     compatibility: Compatibility,
@@ -294,6 +311,39 @@ impl<'a> CalibrationSession<'a> {
         definitions: Definitions,
         config: Config<'a>,
     ) -> Result<Self, Error> {
+        Self::validate_maps(&config)?;
+        let artifact_id = identity::elf_build_id(artifact).map_err(Error::Identity)?;
+        let catalog = Catalog::parse(artifact, config.dwarf_limits).map_err(Error::Dwarf)?;
+        Self::from_catalog(
+            artifact_id,
+            CatalogStorage::Owned(catalog),
+            definitions,
+            config,
+        )
+    }
+
+    /// Reuse a prepared catalog without copying or reparsing it. The catalog
+    /// must borrow the exact same immutable bytes and parser policy.
+    pub fn new_prepared(
+        artifact: &'a [u8],
+        catalog: &'a Catalog<'a>,
+        definitions: Definitions,
+        config: Config<'a>,
+    ) -> Result<Self, Error> {
+        Self::validate_maps(&config)?;
+        if !catalog.matches_source(artifact, config.dwarf_limits) {
+            return Err(Error::PreparedCatalogMismatch);
+        }
+        let artifact_id = identity::elf_build_id(artifact).map_err(Error::Identity)?;
+        Self::from_catalog(
+            artifact_id,
+            CatalogStorage::Borrowed(catalog),
+            definitions,
+            config,
+        )
+    }
+
+    fn validate_maps(config: &Config<'_>) -> Result<(), Error> {
         if config.maps.len() > MAX_MAPS
             || config.maps.iter().enumerate().any(|(i, map)| {
                 (!map.readable && !map.writable)
@@ -304,8 +354,15 @@ impl<'a> CalibrationSession<'a> {
         {
             return Err(Error::InvalidMaps);
         }
-        let artifact_id = identity::elf_build_id(artifact).map_err(Error::Identity)?;
-        let catalog = Catalog::parse(artifact, config.dwarf_limits).map_err(Error::Dwarf)?;
+        Ok(())
+    }
+
+    fn from_catalog(
+        artifact_id: Option<&'a [u8]>,
+        catalog: CatalogStorage<'a>,
+        definitions: Definitions,
+        config: Config<'a>,
+    ) -> Result<Self, Error> {
         let session = Session::new(config.max_cto, config.max_dto, config.padding)?;
         let mut owner = Self {
             config,
@@ -541,7 +598,7 @@ impl<'a> CalibrationSession<'a> {
     fn target(&self, symbol: &SymbolRef, write: bool) -> Result<Target, Error> {
         let resolved = self
             .definitions
-            .resolve(&self.catalog, symbol)
+            .resolve(self.catalog.get(), symbol)
             .map_err(Error::Resolve)?;
         if write && resolved.read_only() {
             return Err(Error::WriteDenied);

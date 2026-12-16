@@ -31,6 +31,9 @@ pub mod ethernet_transport;
 /// DWARF type and location catalog.
 pub mod dwarf;
 
+/// Bounded, offline traversal of logical DWARF symbol paths.
+pub mod hierarchy;
+
 /// Build identity comparison independent of artifact and metadata file formats.
 pub mod identity;
 

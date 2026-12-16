@@ -89,3 +89,11 @@ DEV-025 package F — XCP offline DAQ draft and passive packet monitor: branch `
 ## XCP design review completion — 2026-12-15
 
 Existing DEV-025/029/022/017/012/013/042/009 scope refined by [storage contract](../requirements/xcp-project-storage-contract.md), [lifecycle/search/missing-symbol contract](../requirements/xcp-session-lifecycle.md), [23-ID acceptance/ownership matrix](../requirements/xcp-acceptance.md) and [design screens](../design/xcp-screens/README.md). DEV-029 #456 is integrated at 82b24f9; use its baseline, coordinate provider schema extension and scripts/tests with DEV-042. No competing implementation or task promotion.
+
+## DEV-025/029 · Symbol Explorer and resolution
+
+[Native implementation and verification notes](DEV-025-029-symbol-explorer.md) cover A04 and the current-widget and shared-owner paths of A16. Remaining related work includes cross-page widget consumers and typed drag/drop (A05), advanced firmware comparison (A15) and reference-system UI latency qualification. No parent task promotion.
+
+### Resident ELF/DWARF resource follow-up (2026-12-15)
+
+DEV-029 / DEV-025 / DEV-009: REQ-XCP-UX-019 owner-approved. On-demand project-owned resident ELF/catalog, no fixed import ceilings, checked parsing, ignore unused debug sections, share by immutable revision. Coordinate hierarchy projection and per-resource reload integration with #462; runtime trace/history/queue bounds unchanged. Branch `fix/DEV-029-elf-resident-catalog`; remaining native and performance gates in STATUS.

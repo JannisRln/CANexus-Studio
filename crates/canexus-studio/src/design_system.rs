@@ -10,6 +10,7 @@ use serde_json::Value;
 pub mod components;
 pub mod craft_next;
 pub mod legacy_host;
+pub mod symbol_search;
 
 const SOURCE: &str = include_str!("../../../docs/design/design-tokens.json");
 

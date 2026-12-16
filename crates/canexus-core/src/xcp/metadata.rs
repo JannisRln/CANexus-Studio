@@ -51,7 +51,7 @@ pub struct SymbolKey {
 }
 
 /// Static member or packed array navigation. Ordinals are zero-based.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, Hash, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     Member { name: String },
