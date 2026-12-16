@@ -82,6 +82,8 @@ pub(crate) struct SignalEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SignalValue {
     pub(crate) physical: String,
+    /// Decoded physical value before display rounding.
+    pub(crate) numeric: f64,
     pub(crate) raw: String,
     pub(crate) label: Option<String>,
 }
@@ -179,6 +181,7 @@ fn decode_message(
             outcome: match outcome.result {
                 Ok(value) => Ok(SignalValue {
                     physical: format_physical(value.physical),
+                    numeric: value.physical,
                     raw: format_raw(value.raw),
                     label: value.label.map(str::to_owned),
                 }),
