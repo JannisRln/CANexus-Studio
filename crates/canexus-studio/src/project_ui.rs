@@ -577,6 +577,7 @@ impl ProjectUi {
         self.close_pending
             || self.job.is_some()
             || self.workspace_save.is_some()
+            || self.dbc_reload.is_some()
             || self.navigation_busy()
             || self.scripts.borrow().pending_reference_edit()
             || self.channels.is_busy()

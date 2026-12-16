@@ -2379,7 +2379,7 @@ fn dbc_header(
     }
 }
 
-fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
+pub(crate) fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
     let message = diagnostic
         .message
         .map_or(String::new(), |id| format!(" 0x{:X}", id.raw()));

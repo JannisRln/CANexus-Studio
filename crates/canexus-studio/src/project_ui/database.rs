@@ -246,7 +246,7 @@ impl ProjectUi {
 
     fn valid_database_drag(&self, drag: &DatabaseDrag) -> bool {
         self.open.as_ref().is_some_and(|project| {
-            project.instance.project_file() == drag.project
+            project.instance.project_file() == drag.project.as_path()
                 && self.watch_generation == drag.generation
                 && self.dbc_draft.library.contains(&drag.path)
         })
@@ -290,7 +290,7 @@ impl ProjectUi {
                     Self::choose_database_scope(view, None);
                 }
                 for channel in channels {
-                    if ui.selectable_label(view.channel.as_ref() == Some(channel), channel).clicked() {
+                    if ui.selectable_label(view.channel.as_ref() == Some(channel), channel.as_str()).clicked() {
                         Self::choose_database_scope(view, Some(channel.clone()));
                     }
                 }
@@ -312,7 +312,7 @@ impl ProjectUi {
             let label = format!("{channel}  ·  {count}");
             let response = ds::icon_page_tab(
                 ui, view.channel.as_ref() == Some(channel), ToolbarIcon::Network, &label,
-            ).accessible_name(channel).on_hover_text("Select channel; drop a database here to assign it");
+            ).accessible_name(channel.as_str()).on_hover_text("Select channel; drop a database here to assign it");
             if response.clicked() {
                 Self::choose_database_scope(view, Some(channel.clone()));
             }
@@ -412,7 +412,7 @@ impl ProjectUi {
             let mut assigned = self.dbc_draft.assignments.get(channel).is_some_and(|entries| entries.iter().any(|entry| entry == path));
             if ui.add_enabled(
                 self.channel_draft.contains_key(channel) || assigned,
-                egui::Checkbox::new(&mut assigned, channel),
+                egui::Checkbox::new(&mut assigned, channel.as_str()),
             ).changed() {
                 if assigned {
                     self.dbc_draft.assign(channel, path);
@@ -511,7 +511,7 @@ impl ProjectUi {
                             None => format!("Globally activate {}", name(&row.path)),
                         };
                         if ui.add_enabled(editable && row.toggle, egui::Checkbox::new(&mut enabled, ""))
-                            .accessible_name(&activation_label)
+                            .accessible_name(activation_label.as_str())
                             .on_hover_text("Temporary runtime activation; not written to the project")
                             .changed()
                         {
@@ -598,7 +598,7 @@ impl ProjectUi {
         }
         if let Some(entry) = row.entry {
             for diagnostic in entry.diagnostics.iter().take(32) {
-                ui.label(format!("{diagnostic:?}"));
+                ui.label(crate::signals::describe_diagnostic(diagnostic));
             }
             if entry.diagnostics.len() > 32 || entry.diagnostics_truncated {
                 ui.weak("Additional import diagnostics omitted.");
@@ -651,15 +651,16 @@ impl ProjectUi {
             ui.separator();
             ui.strong(&message.message.name);
             ds::table(ui, "database-message-signals", true, |ui| {
-                for heading in ["Signal", "Unit", "Start bit", "Length"] {
+                for heading in ["Signal", "Unit", "Bits", "Minimum", "Maximum"] {
                     ds::table_header(ui, heading);
                 }
                 ui.end_row();
                 for signal in &message.message.signals {
                     ui.label(&signal.name);
                     ui.label(&signal.unit);
-                    ui.monospace(format!("{}", signal.start_bit));
-                    ui.monospace(format!("{}", signal.bit_length));
+                    ui.monospace(format!("{}", signal.layout.bit_length()));
+                    ui.monospace(format!("{}", signal.minimum));
+                    ui.monospace(format!("{}", signal.maximum));
                     ui.end_row();
                 }
             });
@@ -735,7 +736,8 @@ impl ProjectUi {
                             view.selected = rows.first().map(|row| row.path.clone());
                             view.message = None;
                         }
-                        view.collisions.update(&rows, view.channel.is_some());
+                        let channel_selected = view.channel.is_some();
+                        view.collisions.update(&rows, channel_selected);
                         self.database_table(ui, view, &rows, &channels, editable);
                         ui.add_space(Spacing::GutterSm.points());
                         ui.separator();

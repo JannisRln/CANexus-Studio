@@ -128,6 +128,7 @@ pub struct DbcEntry {
     pub path: Option<PathBuf>,
     /// Messages sorted by identifier.
     pub messages: Arc<[DbcMessageRef]>,
+    signal_count: usize,
     /// Import findings, at most the core limit.
     pub diagnostics: Arc<[DbcDiagnostic]>,
     /// More findings existed than were retained.
@@ -143,10 +144,7 @@ impl DbcEntry {
     /// Number of signals over all messages.
     #[must_use]
     pub fn signal_count(&self) -> usize {
-        self.messages
-            .iter()
-            .map(|message| message.message.signals.len())
-            .sum()
+        self.signal_count
     }
 
     /// Finds a message by identifier.
@@ -352,11 +350,13 @@ pub fn import_text(
         })
         .collect();
     messages.sort_by_key(|message| sort_key(message.can_id));
+    let signal_count = messages.iter().map(|message| message.message.signals.len()).sum();
     Ok(DbcEntry {
         id,
         label,
         path,
         messages: messages.into(),
+        signal_count,
         diagnostics: diagnostics.into(),
         diagnostics_truncated,
         lossy_text,
