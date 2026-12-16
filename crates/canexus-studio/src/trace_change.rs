@@ -330,7 +330,10 @@ impl SignalComparison<'_> {
                             self.current.numeric.to_string(),
                         )
                     } else {
-                        (self.previous.physical.clone(), self.current.physical.clone())
+                        (
+                            self.previous.physical.clone(),
+                            self.current.physical.clone(),
+                        )
                     };
                 let sign = if delta > 0.0 { "+" } else { "" };
                 format!(
