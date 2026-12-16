@@ -5898,6 +5898,7 @@ impl App {
                 project_pages::PageAction::DuplicateWidget(widget) => {
                     pages.duplicate_widget(&widget)
                 }
+                project_pages::PageAction::RestoreWidget(widget) => pages.restore_widget(&widget),
                 project_pages::PageAction::Dialog(_) => {
                     Err("Widget dialogs do not change the workspace".into())
                 }
@@ -8181,8 +8182,19 @@ impl eframe::App for App {
             let placement = pages.windows().clone();
             let busy = self.project.workspace_busy();
             let context = ui.ctx().clone();
+            // A widget dialog opens in the window showing its widget's page.
+            let mut dialog = pages.take_dialog();
             for window in &mut pages.detached {
                 let page = window.window.active.clone();
+                let owns_dialog = dialog.as_ref().is_some_and(|pending| {
+                    model.pages().iter().any(|candidate| {
+                        candidate.id == page
+                            && candidate
+                                .widgets
+                                .iter()
+                                .any(|instance| instance.id == pending.widget())
+                    })
+                });
                 let window_id = window.window.id;
                 let viewport = egui::ViewportId::from_hash_of((namespace, window_id));
                 let area = egui::Id::unique((namespace, window_id, &page));
@@ -8218,6 +8230,14 @@ impl eframe::App for App {
                         }
                         if class == egui::ViewportClass::EmbeddedWindow {
                             ui.label("Native windows are unavailable on this backend; using an embedded window.");
+                        }
+                        if owns_dialog {
+                            if let Some(command) =
+                                project_pages::show_widget_dialog(&mut dialog, &model, ui.ctx())
+                            {
+                                detached_commands
+                                    .push(project_pages::PageAction::Workspace(command));
+                            }
                         }
                         let menu_command = design_system::native_scope(ui, |ui| {
                             ds::chrome(ui, ChromeKind::Menu, |ui| {
@@ -8340,6 +8360,7 @@ impl eframe::App for App {
                     }
                 }
             }
+            pages.return_dialog(dialog);
             for (id, size, position) in geometries {
                 pages.observe_window(id, size, position);
             }

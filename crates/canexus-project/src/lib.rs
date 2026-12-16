@@ -68,7 +68,7 @@ pub use workspace::{
     WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS, WORKSPACE_SCHEMA_VERSION,
 };
 
-pub use workspace_commands::WorkspaceCommand;
+pub use workspace_commands::{DockSplit, WorkspaceCommand};
 pub use workspace_save::{
     ManifestWatch, ProjectDirtyState, ProjectFileAction, ProjectFileOutcome, ProjectSaveDraft,
     ProjectSaveReport, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,

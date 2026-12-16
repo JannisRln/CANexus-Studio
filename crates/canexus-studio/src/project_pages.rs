@@ -8,8 +8,8 @@ use std::{
 };
 
 use canexus_project::{
-    DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
-    WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
+    DockAxis, DockNode, DockSplit, FloatingGroup, WidgetInstance, WorkspaceCommand,
+    WorkspaceDefinition, WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
 };
 use canexus_studio::design_system::{
     self,
@@ -1271,6 +1271,8 @@ pub(crate) enum PageAction {
     AddXcpWorkspace,
     /// Duplicate a widget next to the original on its own page.
     DuplicateWidget(String),
+    /// Dock a minimized widget again, where it was when minimized if possible.
+    RestoreWidget(String),
     /// Ask for a widget name or a delete confirmation; changes nothing yet.
     Dialog(WidgetDialog),
 }
@@ -1280,6 +1282,168 @@ pub(crate) enum PageAction {
 pub(crate) enum WidgetDialog {
     Rename { widget: String, draft: String },
     Delete { widget: String },
+}
+
+impl WidgetDialog {
+    pub(crate) fn widget(&self) -> &str {
+        match self {
+            Self::Rename { widget, .. } | Self::Delete { widget } => widget,
+        }
+    }
+}
+
+/// Where a minimized widget was docked, expressed through a neighbouring
+/// widget because dock node IDs are regenerated on every capture.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RestoreHint {
+    /// It shared a tabs group with `peer`.
+    Tab(String),
+    /// It was alone in a group split beside the group holding `peer`.
+    Split { peer: String, split: DockSplit },
+}
+
+fn tabs_of<'a>(page: &'a WorkspacePage, widget: &str) -> Option<(&'a str, &'a [String])> {
+    page.nodes.iter().find_map(|node| match node {
+        DockNode::Tabs { id, widgets, .. } if widgets.iter().any(|w| w == widget) => {
+            Some((id.as_str(), widgets.as_slice()))
+        }
+        _ => None,
+    })
+}
+
+/// A widget of the subtree `node`, nearest to its `first` or second edge.
+fn edge_widget(page: &WorkspacePage, node: &str, first: bool) -> Option<String> {
+    match page.nodes.iter().find(|candidate| candidate.id() == node)? {
+        DockNode::Tabs { widgets, .. } => widgets.first().cloned(),
+        DockNode::Split {
+            first: a,
+            second: b,
+            ..
+        } => edge_widget(page, if first { a } else { b }, first),
+    }
+}
+
+fn restore_hint(page: &WorkspacePage, widget: &str) -> Option<RestoreHint> {
+    let (tabs, members) = tabs_of(page, widget)?;
+    if let Some(peer) = members.iter().find(|member| *member != widget) {
+        return Some(RestoreHint::Tab(peer.clone()));
+    }
+    let (axis, ratio_per_mille, first, sibling) =
+        page.nodes.iter().find_map(|node| match node {
+            DockNode::Split {
+                axis,
+                ratio_per_mille,
+                first,
+                second,
+                ..
+            } if first == tabs => Some((*axis, *ratio_per_mille, true, second)),
+            DockNode::Split {
+                axis,
+                ratio_per_mille,
+                first,
+                second,
+                ..
+            } if second == tabs => Some((*axis, *ratio_per_mille, false, first)),
+            _ => None,
+        })?;
+    // The neighbour touching the widget's side of the split.
+    let peer = edge_widget(page, sibling, first)?;
+    Some(RestoreHint::Split {
+        peer,
+        split: DockSplit {
+            axis,
+            ratio_per_mille,
+            first,
+        },
+    })
+}
+
+/// Render a pending widget dialog in the viewport of `ctx`. Returns the
+/// confirmed workspace command: a rename, or the explicit permanent deletion.
+pub(crate) fn show_widget_dialog(
+    pending: &mut Option<WidgetDialog>,
+    model: &WorkspaceDefinition,
+    ctx: &egui::Context,
+) -> Option<WorkspaceCommand> {
+    let dialog = pending.as_mut()?;
+    let widget = match dialog {
+        WidgetDialog::Rename { widget, .. } | WidgetDialog::Delete { widget } => widget.clone(),
+    };
+    let Some(instance) = model
+        .pages()
+        .iter()
+        .flat_map(|page| &page.widgets)
+        .find(|instance| instance.id == widget)
+        .cloned()
+    else {
+        *pending = None;
+        return None;
+    };
+    let mut command = None;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("widget-dialog").with(&widget)).show(ctx, |ui| {
+        ui.set_min_width(320.0);
+        match dialog {
+            WidgetDialog::Rename { draft, .. } => {
+                ui.heading("Rename widget");
+                let field = ds::text_field(
+                    ui,
+                    "Widget name",
+                    egui::TextEdit::singleline(draft).char_limit(256),
+                    false,
+                );
+                if !field.has_focus() && ui.memory(|memory| memory.focused().is_none()) {
+                    field.request_focus();
+                }
+                let title = draft.trim().to_owned();
+                let valid = valid_widget_title(&title);
+                if !valid {
+                    ds::note(ui, "Enter a nonempty name of at most 256 bytes.");
+                }
+                let changed = valid && title != instance.title;
+                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    if (ds::button(ui, ButtonKind::Primary, "Rename", changed).clicked() || enter)
+                        && changed
+                    {
+                        command = Some(WorkspaceCommand::RenameWidget {
+                            widget: widget.clone(),
+                            title,
+                        });
+                    }
+                    close |= ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                });
+            }
+            WidgetDialog::Delete { .. } => {
+                ui.heading("Delete widget?");
+                ui.label(format!(
+                    "\"{}\" and its settings are removed from the page. Minimize keeps a \
+                         widget instead. The page file changes when the project is saved.",
+                    instance.title
+                ));
+                ui.horizontal(|ui| {
+                    if ds::icon_button(
+                        ui,
+                        ButtonKind::Destructive,
+                        ToolbarIcon::Delete,
+                        "Delete widget",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        command = Some(WorkspaceCommand::RemoveWidget {
+                            widget: widget.clone(),
+                        });
+                    }
+                    close |= ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
+                });
+            }
+        }
+    });
+    if close || command.is_some() || modal.should_close() {
+        *pending = None;
+    }
+    command
 }
 
 /// Validate a draft against the portable workspace label contract.
@@ -1293,20 +1457,16 @@ fn valid_widget_title(title: &str) -> bool {
 fn widget_more_entries(
     ui: &mut egui::Ui,
     widget: &WidgetInstance,
-    restore: Option<&WorkspacePage>,
+    minimized: bool,
 ) -> Option<PageAction> {
     let mut action = None;
-    if let Some(page) = restore {
-        if ui
+    if minimized
+        && ui
             .add(icon_button(ToolbarIcon::Restore, "Restore widget"))
             .clicked()
-        {
-            action = Some(PageAction::Workspace(WorkspaceCommand::RestoreWidget {
-                widget: widget.id.clone(),
-                tabs: target_tabs(page),
-            }));
-            ui.close();
-        }
+    {
+        action = Some(PageAction::RestoreWidget(widget.id.clone()));
+        ui.close();
     }
     if ui.add(icon_button(ToolbarIcon::Edit, "Rename…")).clicked() {
         action = Some(PageAction::Dialog(WidgetDialog::Rename {
@@ -1360,13 +1520,10 @@ fn minimized_toolbar(ui: &mut egui::Ui, page: &WorkspacePage) -> Option<PageActi
                                 "Click to restore this widget; right-click for more actions",
                             );
                         if chip.clicked() {
-                            action = Some(PageAction::Workspace(WorkspaceCommand::RestoreWidget {
-                                widget: widget.id.clone(),
-                                tabs: target_tabs(page),
-                            }));
+                            action = Some(PageAction::RestoreWidget(widget.id.clone()));
                         }
                         ds::form_context_menu(&chip, |ui| {
-                            if let Some(chosen) = widget_more_entries(ui, widget, Some(page)) {
+                            if let Some(chosen) = widget_more_entries(ui, widget, true) {
                                 action = Some(chosen);
                             }
                         });
@@ -1869,7 +2026,7 @@ pub(crate) fn widget_chrome(
             true,
         );
         egui::Popup::menu(&more).show(|ui| {
-            if let Some(chosen) = widget_more_entries(ui, &binding.instance, None) {
+            if let Some(chosen) = widget_more_entries(ui, &binding.instance, false) {
                 action = Some(WidgetChromeAction::Page(chosen));
             }
         });
@@ -1962,7 +2119,7 @@ pub(crate) fn widget_header_actions(
                 "Rename, duplicate or delete this widget",
             );
             egui::Popup::menu(&more).show(|ui| {
-                if let Some(chosen) = widget_more_entries(ui, &binding.instance, None) {
+                if let Some(chosen) = widget_more_entries(ui, &binding.instance, false) {
                     action = Some(WidgetChromeAction::Page(chosen));
                 }
             });
@@ -1986,6 +2143,9 @@ pub(crate) struct ProjectPages {
     widget_transfer_open: bool,
     /// Pending rename or delete confirmation; never changes the model itself.
     dialog: Option<WidgetDialog>,
+    /// Session-local placement of minimized widgets, keyed by widget ID.
+    /// Not persisted: after reopening, restore uses the page's first group.
+    restore_hints: HashMap<String, RestoreHint>,
     maximized: Option<Panel>,
     windows: WindowPlacement,
     pub(crate) detached: Vec<DetachedPage>,
@@ -2145,6 +2305,7 @@ impl ProjectPages {
                 target_page: String::new(),
                 widget_transfer_open: false,
                 dialog: None,
+                restore_hints: HashMap::new(),
                 maximized: None,
                 windows,
                 detached,
@@ -2477,6 +2638,22 @@ impl ProjectPages {
                 }
             }
         }
+        match &command {
+            WorkspaceCommand::MinimizeWidget { widget } => {
+                let hint = self
+                    .model
+                    .pages()
+                    .iter()
+                    .find_map(|page| restore_hint(page, widget));
+                if let Some(hint) = hint {
+                    self.restore_hints.insert(widget.clone(), hint);
+                }
+            }
+            WorkspaceCommand::RemoveWidget { widget } => {
+                self.restore_hints.remove(widget);
+            }
+            _ => {}
+        }
         let mut windows = self.windows.clone();
         if let WorkspaceCommand::RenamePageFile { page, new_id } = &command {
             windows.rename_page(page, new_id);
@@ -2513,6 +2690,36 @@ impl ProjectPages {
         self.dialog = Some(dialog);
     }
 
+    /// Dock a minimized widget again: beside its former neighbour when that
+    /// is still docked on the page, otherwise in the page's first group.
+    pub(crate) fn restore_widget(
+        &mut self,
+        widget: &str,
+    ) -> Result<(Layout<Panel>, Views), String> {
+        let page = self
+            .model
+            .pages()
+            .iter()
+            .find(|page| page.widgets.iter().any(|instance| instance.id == widget))
+            .ok_or("Unknown widget")?;
+        let hinted = self.restore_hints.get(widget).and_then(|hint| match hint {
+            RestoreHint::Tab(peer) => tabs_of(page, peer).map(|(tabs, _)| (tabs.to_owned(), None)),
+            RestoreHint::Split { peer, split } => {
+                tabs_of(page, peer).map(|(tabs, _)| (tabs.to_owned(), Some(*split)))
+            }
+        });
+        let (tabs, split) = hinted.unwrap_or_else(|| (target_tabs(page), None));
+        let result = self.apply(WorkspaceCommand::RestoreWidget {
+            widget: widget.to_owned(),
+            tabs,
+            split,
+        });
+        if result.is_ok() {
+            self.restore_hints.remove(widget);
+        }
+        result
+    }
+
     /// Duplicate a widget, docked next to the original on its own page.
     pub(crate) fn duplicate_widget(
         &mut self,
@@ -2539,93 +2746,33 @@ impl ProjectPages {
         self.apply(command)
     }
 
-    /// Render the pending widget dialog once per frame. Returns the confirmed
-    /// workspace command: a rename, or the explicit permanent deletion.
+    /// Render the pending widget dialog in the main window, unless its widget
+    /// belongs to a page shown in a detached window, which renders it there.
     pub(crate) fn widget_dialog(&mut self, ctx: &egui::Context) -> Option<WorkspaceCommand> {
-        let dialog = self.dialog.as_mut()?;
-        let widget = match dialog {
-            WidgetDialog::Rename { widget, .. } | WidgetDialog::Delete { widget } => widget.clone(),
-        };
-        let Some(instance) = self
-            .model
-            .pages()
-            .iter()
-            .flat_map(|page| &page.widgets)
-            .find(|instance| instance.id == widget)
-            .cloned()
-        else {
-            self.dialog = None;
+        let widget = self.dialog.as_ref().map(WidgetDialog::widget)?;
+        let detached = self.model.pages().iter().any(|page| {
+            page.widgets.iter().any(|instance| instance.id == widget)
+                && self
+                    .detached
+                    .iter()
+                    .any(|window| window.window.active == page.id)
+        });
+        if detached {
             return None;
-        };
-        let mut command = None;
-        let mut close = false;
-        let modal =
-            egui::Modal::new(egui::Id::unique("widget-dialog").with(&widget)).show(ctx, |ui| {
-                ui.set_min_width(320.0);
-                match dialog {
-                    WidgetDialog::Rename { draft, .. } => {
-                        ui.heading("Rename widget");
-                        let field = ds::text_field(
-                            ui,
-                            "Widget name",
-                            egui::TextEdit::singleline(draft).char_limit(256),
-                            false,
-                        );
-                        if !field.has_focus() && ui.memory(|memory| memory.focused().is_none()) {
-                            field.request_focus();
-                        }
-                        let title = draft.trim().to_owned();
-                        let valid = valid_widget_title(&title);
-                        if !valid {
-                            ds::note(ui, "Enter a nonempty name of at most 256 bytes.");
-                        }
-                        let changed = valid && title != instance.title;
-                        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        ui.horizontal(|ui| {
-                            if (ds::button(ui, ButtonKind::Primary, "Rename", changed).clicked()
-                                || enter)
-                                && changed
-                            {
-                                command = Some(WorkspaceCommand::RenameWidget {
-                                    widget: widget.clone(),
-                                    title,
-                                });
-                            }
-                            close |=
-                                ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
-                        });
-                    }
-                    WidgetDialog::Delete { .. } => {
-                        ui.heading("Delete widget?");
-                        ui.label(format!(
-                            "\"{}\" and its settings are removed from the page. Minimize keeps a \
-                         widget instead. The page file changes when the project is saved.",
-                            instance.title
-                        ));
-                        ui.horizontal(|ui| {
-                            if ds::icon_button(
-                                ui,
-                                ButtonKind::Destructive,
-                                ToolbarIcon::Delete,
-                                "Delete widget",
-                                true,
-                            )
-                            .clicked()
-                            {
-                                command = Some(WorkspaceCommand::RemoveWidget {
-                                    widget: widget.clone(),
-                                });
-                            }
-                            close |=
-                                ds::button(ui, ButtonKind::Secondary, "Cancel", true).clicked();
-                        });
-                    }
-                }
-            });
-        if close || command.is_some() || modal.should_close() {
-            self.dialog = None;
         }
-        command
+        show_widget_dialog(&mut self.dialog, &self.model, ctx)
+    }
+
+    /// Hand the pending dialog to the detached-window pass; give it back
+    /// with [`Self::return_dialog`].
+    pub(crate) fn take_dialog(&mut self) -> Option<WidgetDialog> {
+        self.dialog.take()
+    }
+
+    pub(crate) fn return_dialog(&mut self, dialog: Option<WidgetDialog>) {
+        if self.dialog.is_none() {
+            self.dialog = dialog;
+        }
     }
 
     /// Add an ordinary, editable page preconfigured with the XCP tool widgets.
@@ -4652,6 +4799,7 @@ mod tests {
             .apply(WorkspaceCommand::RestoreWidget {
                 widget: "signals-1".into(),
                 tabs: target_tabs(&page),
+                split: None,
             })
             .unwrap();
         let after = pages
@@ -4754,5 +4902,123 @@ mod tests {
             assert!(ui.cursor().top() > top);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn restore_returns_a_widget_to_its_former_group_or_split_side() {
+        let page = WorkspacePage {
+            root: Some("split".into()),
+            widgets: vec![
+                widget("a", "builtin.signals", "A"),
+                widget("b", "builtin.bus_statistics", "B"),
+                widget("c", "builtin.trigger", "C"),
+            ],
+            nodes: vec![
+                DockNode::Split {
+                    id: "split".into(),
+                    axis: DockAxis::Horizontal,
+                    ratio_per_mille: 700,
+                    first: "left".into(),
+                    second: "right".into(),
+                },
+                tabs("left", &["a", "b"]),
+                tabs("right", &["c"]),
+            ],
+            ..empty_page("main", "Main")
+        };
+        let model = WorkspaceDefinition::new("main".into(), vec![page]).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) =
+            ProjectPages::open(Some(model), directory.path().to_path_buf()).unwrap();
+
+        // Alone in the right group: comes back as a split to the right.
+        for widget in ["c", "b"] {
+            pages
+                .apply(WorkspaceCommand::MinimizeWidget {
+                    widget: widget.into(),
+                })
+                .unwrap();
+        }
+        assert_eq!(active_page(pages.model()).root.as_deref(), Some("left"));
+        pages.restore_widget("c").unwrap();
+        let page = active_page(pages.model());
+        let root = page.root.clone().unwrap();
+        let Some(DockNode::Split {
+            axis,
+            ratio_per_mille,
+            first,
+            second,
+            ..
+        }) = page.nodes.iter().find(|node| node.id() == root)
+        else {
+            panic!("restored split expected");
+        };
+        assert_eq!((*axis, *ratio_per_mille), (DockAxis::Horizontal, 700));
+        assert_eq!(tabs_of(page, "a").unwrap().0, first);
+        assert_eq!(tabs_of(page, "c").unwrap().0, second);
+
+        // Shared a group with "a": comes back as a tab there.
+        pages.restore_widget("b").unwrap();
+        let page = active_page(pages.model());
+        assert_eq!(tabs_of(page, "b").unwrap().0, tabs_of(page, "a").unwrap().0);
+        assert!(page.minimized.is_empty());
+
+        // Without a hint (e.g. after reopening) it joins the first group.
+        pages
+            .apply(WorkspaceCommand::MinimizeWidget { widget: "c".into() })
+            .unwrap();
+        pages.restore_hints.clear();
+        pages.restore_widget("c").unwrap();
+        let page = active_page(pages.model());
+        assert_eq!(tabs_of(page, "c").unwrap().0, tabs_of(page, "a").unwrap().0);
+    }
+
+    #[test]
+    fn widget_dialogs_open_in_the_window_that_shows_the_widget() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut pages, _, _) = ProjectPages::open(
+            Some(sample_project_workspace().unwrap()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        pages
+            .apply_window(WindowCommand::Move {
+                page: "analysis".into(),
+                target: WindowTarget::New,
+                onto: None,
+            })
+            .unwrap();
+        let detached = pages.detached[0].window.active.clone();
+        let widget = pages
+            .model()
+            .pages()
+            .iter()
+            .find(|page| page.id == detached)
+            .unwrap()
+            .widgets[0]
+            .id
+            .clone();
+        pages.open_dialog(WidgetDialog::Delete {
+            widget: widget.clone(),
+        });
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            // The main window leaves it to the detached window.
+            assert!(pages.widget_dialog(ui.ctx()).is_none());
+        });
+        output.textures_delta.clear();
+        let mut taken = pages.take_dialog();
+        assert_eq!(
+            taken.as_ref().map(WidgetDialog::widget),
+            Some(widget.as_str())
+        );
+        let model = pages.model().clone();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            assert!(show_widget_dialog(&mut taken, &model, ui.ctx()).is_none());
+        });
+        output.textures_delta.clear();
+        assert!(taken.is_some(), "an unanswered dialog stays open");
+        pages.return_dialog(taken);
+        assert!(pages.take_dialog().is_some());
     }
 }

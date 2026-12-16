@@ -1,6 +1,16 @@
 //! Transactional mutations of the portable workspace graph.
 
-use crate::{DockNode, LoadError, WidgetInstance, WorkspaceDefinition, WorkspacePage};
+use crate::{DockAxis, DockNode, LoadError, WidgetInstance, WorkspaceDefinition, WorkspacePage};
+
+/// Docks a restored widget in a new tabs group split beside an existing one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DockSplit {
+    pub axis: DockAxis,
+    /// Share of the first child, 1..=999.
+    pub ratio_per_mille: u16,
+    /// Whether the restored widget takes the first (left/top) side.
+    pub first: bool,
+}
 
 /// One portable workspace edit. No command starts an acquisition or a protocol.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -64,10 +74,12 @@ pub enum WorkspaceCommand {
     MinimizeWidget {
         widget: String,
     },
-    /// Docks a minimized widget again on its own page.
+    /// Docks a minimized widget again on its own page: as a tab of `tabs`,
+    /// or, with `split`, in a new group split beside the `tabs` group.
     RestoreWidget {
         widget: String,
         tabs: String,
+        split: Option<DockSplit>,
     },
     /// Permanently deletes a docked or minimized widget instance.
     RemoveWidget {
@@ -260,7 +272,11 @@ impl WorkspaceDefinition {
                 undock(page, &widget)?;
                 page.minimized.push(widget);
             }
-            WorkspaceCommand::RestoreWidget { widget, tabs } => {
+            WorkspaceCommand::RestoreWidget {
+                widget,
+                tabs,
+                split,
+            } => {
                 let (page, index) = widget_index(&pages, &widget)?;
                 let page = &mut pages[page];
                 let Some(slot) = page.minimized.iter().position(|id| id == &widget) else {
@@ -270,7 +286,10 @@ impl WorkspaceDefinition {
                 // Re-dock in place: the instance keeps its position in the
                 // page's widget order.
                 let instance = page.widgets.remove(index);
-                insert_widget(page, tabs, instance)?;
+                match split {
+                    Some(split) => split_beside(page, &tabs, split, instance)?,
+                    None => insert_widget(page, tabs, instance)?,
+                }
                 if let Some(restored) = page.widgets.pop() {
                     page.widgets.insert(index, restored);
                 }
@@ -340,6 +359,70 @@ fn insert_widget(
     } else {
         return Err(invalid("unknown widget destination tabs"));
     }
+    page.widgets.push(widget);
+    Ok(())
+}
+
+/// Replaces the `tabs` group with a split of itself and a new group holding
+/// `widget`, keeping the group's position in its parent or window.
+fn split_beside(
+    page: &mut WorkspacePage,
+    tabs: &str,
+    split: DockSplit,
+    widget: WidgetInstance,
+) -> Result<(), LoadError> {
+    if !page
+        .nodes
+        .iter()
+        .any(|node| matches!(node, DockNode::Tabs { id, .. } if id == tabs))
+    {
+        return Err(invalid("split target must be a tabs node"));
+    }
+    if !(1..=999).contains(&split.ratio_per_mille) {
+        return Err(invalid("split ratio must be 1..=999 per mille"));
+    }
+    let fresh = |stem: &str| {
+        (0..=page.nodes.len())
+            .map(|n| format!("{stem}-{n}"))
+            .find(|id| page.nodes.iter().all(|node| node.id() != id))
+            .unwrap_or_else(|| stem.to_owned())
+    };
+    let group = fresh("restored");
+    let parent = fresh("restored-split");
+    for node in &mut page.nodes {
+        if let DockNode::Split { first, second, .. } = node {
+            for child in [first, second] {
+                if child == tabs {
+                    child.clone_from(&parent);
+                }
+            }
+        }
+    }
+    if page.root.as_deref() == Some(tabs) {
+        page.root = Some(parent.clone());
+    }
+    for floating in &mut page.floating_groups {
+        if floating.root == tabs {
+            floating.root.clone_from(&parent);
+        }
+    }
+    let (first, second) = if split.first {
+        (group.clone(), tabs.to_owned())
+    } else {
+        (tabs.to_owned(), group.clone())
+    };
+    page.nodes.push(DockNode::Split {
+        id: parent,
+        axis: split.axis,
+        ratio_per_mille: split.ratio_per_mille,
+        first,
+        second,
+    });
+    page.nodes.push(DockNode::Tabs {
+        id: group,
+        widgets: vec![widget.id.clone()],
+        active: 0,
+    });
     page.widgets.push(widget);
     Ok(())
 }

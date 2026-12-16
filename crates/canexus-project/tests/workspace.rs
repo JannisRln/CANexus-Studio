@@ -454,6 +454,7 @@ fn minimized_widgets_keep_identity_and_settings_until_explicit_removal() {
         .apply(Command::RestoreWidget {
             widget: "monitor".into(),
             tabs: "left".into(),
+            split: None,
         })
         .unwrap();
     let page = &workspace.pages()[0];
@@ -515,4 +516,63 @@ fn minimized_widgets_persist_and_invalid_placement_is_rejected() {
     let mut orphan = page();
     orphan.widgets.push(widget("orphan", "builtin.trace", ""));
     assert!(WorkspaceDefinition::new("analysis".into(), vec![orphan]).is_err());
+}
+
+#[test]
+fn restore_can_split_beside_an_existing_group() {
+    use canexus_project::{DockSplit, WorkspaceCommand as Command};
+
+    let mut workspace = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    workspace
+        .apply(Command::MinimizeWidget {
+            widget: "monitor".into(),
+        })
+        .unwrap();
+    // "right" was pruned; split "monitor" back to the right of "left".
+    workspace
+        .apply(Command::RestoreWidget {
+            widget: "monitor".into(),
+            tabs: "left".into(),
+            split: Some(DockSplit {
+                axis: DockAxis::Horizontal,
+                ratio_per_mille: 600,
+                first: false,
+            }),
+        })
+        .unwrap();
+    let page = &workspace.pages()[0];
+    let root = page.root.as_deref().unwrap();
+    let Some(DockNode::Split {
+        axis,
+        ratio_per_mille,
+        first,
+        second,
+        ..
+    }) = page.nodes.iter().find(|node| node.id() == root)
+    else {
+        panic!("root must be the restored split");
+    };
+    assert_eq!((*axis, *ratio_per_mille), (DockAxis::Horizontal, 600));
+    assert_eq!(first, "left");
+    assert!(
+        page.nodes.iter().any(|node| matches!(node,
+        DockNode::Tabs { id, widgets, .. } if id == second && widgets == &["monitor".to_string()]))
+    );
+    // A split target must be a tabs node.
+    workspace
+        .apply(Command::MinimizeWidget {
+            widget: "monitor".into(),
+        })
+        .unwrap();
+    assert!(workspace
+        .apply(Command::RestoreWidget {
+            widget: "monitor".into(),
+            tabs: "missing".into(),
+            split: Some(DockSplit {
+                axis: DockAxis::Vertical,
+                ratio_per_mille: 500,
+                first: true,
+            }),
+        })
+        .is_err());
 }
