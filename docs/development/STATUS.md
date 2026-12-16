@@ -191,6 +191,11 @@ Native Linux X11 checks passed locally using Xvfb with AT-SPI and the debug buil
 - Owner report (2026-12-14): first hardware traces with a Vector interface were captured in CANexus Studio; receive/trace only. **Transmission was not tested.** Recorded here as owner evidence for the RX/trace part of `first-hardware-test.md` (discovery, listen-only RX into Trace); the owner did not state the device model, bitrate, channel count, platform or which optional steps (DBC, bus statistics, bus events, export) were covered.
 - Still open: Receive + Transmit, measurement-bound TX readiness and Send/sequence steps (DEV-012), multi-channel and bus-event steps, PCAN TX and Linux VN16xx. DEV-010 stays In Progress; no requirement promoted.
 
+## DEV-025 — Chronological Trace change column (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-chronological-change`, base `5ca06e9c5d938b6050ba61ae6da063cd192f674e`. REQ-TRACE-069 partial. Owned scope: `trace_projection.rs`, `trace_profile.rs`, `trace_controls.rs` column applicability, `main.rs` Trace page projection and focused fixtures, semantic Trace register and this status entry. Coordinate integration with #477 (shared comparison clock fence, no overlapping Rust file changes). Existing whole-history query and Fixed Changed-only semantics remain unchanged.
+- Goal: compare chronological occurrences using full raw identity before view filtering/sorting, on the bounded current page only; explicit unknown across history gaps. Only when a built-in profile displays Change. No capture, recording, project schema or public SDK changes. Local toolchain unavailable and checkout DNS failure confirmed; exact-head CI required.
+
 ## DEV-025 — Active Trace filter summary
 
 - In Progress, Codex on `codex/dev-025-active-trace-filters` from `ecb74146`. Trace summary and per-field actions in main.rs. REQ-TRACE-059/060 and proposed REQ-TRACE-011. PR #433 passed all post-merge workflows.
