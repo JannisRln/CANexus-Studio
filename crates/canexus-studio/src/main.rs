@@ -11267,7 +11267,7 @@ mod tests {
     fn chronological_change_column_uses_capture_order_before_view_filters() {
         let older = trace_projection::test_event(1);
         let unrelated = Observed {
-            channel: ChannelId::new(1),
+            channel: canexus_core::event::ChannelId::new(1),
             ..trace_projection::test_event(2)
         };
         let newer = trace_projection::test_event(3);
