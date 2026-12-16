@@ -195,6 +195,17 @@ Tests: `trace_change_marks::tests::highlights_last_for_presentation_time_after_a
 
 Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing, comparison across page boundaries/whole-history queries, Chronological change indication; native usability check of the durations.
 
+## Increment 16 — Clock continuity in change comparisons (2026-12-16)
+
+Branch `codex/dev-025-trace-clock-continuity`, based on main `2a45bdd7` (REQ-TRACE-069 partial).
+
+- The shared `trace_change::continuity` check now rejects a changed clock resolution, a discontinuous timestamp at either endpoint and a timestamp direction that contradicts capture sequence. It uses the existing core `EventTimestamp::delta_ticks` contract and retains the distinct clock-domain error. Fixed row changes, pinned signal changes and reference comparisons all use this check.
+- Reference comparisons in reverse capture order remain valid, and equal ticks remain comparable. Incompatible observations report Unknown rather than a misleading change or unchanged result; no capture or recording semantics change.
+
+Regression fixtures: `comparisons_reject_clock_boundaries_for_rows_pins_and_references` and `comparisons_accept_equal_ticks_and_reverse_reference_order`. Local Rust toolchain/checkout unavailable; CI evidence pending. No requirement or task promotion.
+
+Remaining: positional upstream loss and reference history-gap fencing, DBC revision/stale-value qualification, whole-history and chronological comparisons, separate previous/current/delta columns, native acceptance.
+
 ### Next increments
 
 1. Migrate the native workflow checks and switch the new-widget default to Semantic.
