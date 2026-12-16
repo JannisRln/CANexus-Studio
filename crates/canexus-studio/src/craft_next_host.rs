@@ -23,7 +23,7 @@ use craft_ui::{
 };
 use craft_ui_next::{
     contract::{Bind, BodyCx, PlainData, Tracked},
-    docking::{DockConfig, DockPanels, PanelSpec, PanelSpecs},
+    docking::{DockConfig, DockPanels, HeaderPlace, PanelSpec, PanelSpecs},
     fonts::{I18nScripts, UiFonts},
     patterns::dock::DockArea,
     runtime::{env::RootEnv, frame::FrameInput, InstallError, InstallSpec},
@@ -77,6 +77,23 @@ impl<C: DockContent<Panel>> DockPanels<Panel> for Bodies<'_, C> {
         if ui.is_rect_visible(ui.min_rect()) {
             self.1.insert(*panel);
         }
+    }
+
+    fn group_header(
+        &mut self,
+        panels: &[Panel],
+        active: usize,
+        ui: &mut egui::Ui,
+        _: &mut BodyCx<'_>,
+    ) {
+        if let Some(panel) = panels.get(active) {
+            self.0.group_header(ui, panels, panel, false);
+        }
+    }
+
+    fn header_place(&self, _: &[Panel], _: usize) -> HeaderPlace {
+        // Widget actions follow the tabs, like window controls.
+        HeaderPlace::end(0.4)
     }
 }
 

@@ -3,6 +3,7 @@
 ## DEV-025 — Icon-led action buttons (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/affectionate-bell-oqdi8b`; base `09789a2`. Owned scope: `toolbar_icons.rs`, `design_system/components.rs` button/menu helpers and icon-only call-site conversions in panel modules (no behaviour, command or authorization changes). No overlap with #488 (Trace history) or #492 (firmware docs).
+- Follow-up (owner request): widget actions in the tab strip, single Trace mode toggle, distinct Export icon, status strip emphasis, RTR/DLC-0 data markers and a labelled Stop; native AT-SPI/X11 scripts adapted. Also owns `craft_next_host.rs` group header, `packaging/check_atspi.py` and `packaging/test_x11_workflow.py` mode clicks.
 - Implemented shared icon buttons, verb-to-icon mapping, widget-type icons and 24 new vector symbols. [Register](DEV-025-design-reference-v2.md#icon-led-action-buttons-2026-12-16). Local Linux fmt, workspace Clippy and `canexus-studio` tests passed; exact-head CI, Windows and native visual qualification pending. No requirement promotion.
 
 ## DEV-029 / DEV-025 — Offline ELF inspection with unavailable build identity (2026-12-16)

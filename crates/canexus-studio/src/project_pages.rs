@@ -1,7 +1,7 @@
 //! Project-owned page tabs and the adapter to the existing Craft renderers.
 //! The portable model is authoritative. Dynamic renderer keys remain stable for the open project.
 
-use crate::toolbar_icons::{icon_atom, icon_button, BUTTON_ICON_SIZE};
+use crate::toolbar_icons::{compact_icon, icon_atom, icon_button, paint_icon, BUTTON_ICON_SIZE};
 use std::{
     collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
@@ -1658,6 +1658,70 @@ pub(crate) fn widget_chrome(
             "Close this widget; measurement continues",
             None,
             true,
+        )
+        .clicked()
+        {
+            action = Some(WidgetChromeAction::Close(binding.instance.id.clone()));
+        }
+    });
+    action
+}
+
+/// Widget actions shown at the end of the dock tab strip: a drag grip for
+/// moving the widget to another page tab, Maximize and Close. They replace the
+/// separate chrome row, so the widget body starts directly under its tab.
+pub(crate) fn widget_header_actions(
+    ui: &mut egui::Ui,
+    binding: &Binding,
+    page: &str,
+) -> Option<WidgetChromeAction> {
+    let mut action = None;
+    let title = binding.title();
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let side = ui.spacing().interact_size.y.clamp(18.0, 22.0);
+        let (rect, grip) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::drag());
+        grip.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("Move {title} to another page"),
+            )
+        });
+        let color = if grip.hovered() || grip.dragged() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        paint_icon(
+            ui.painter(),
+            ToolbarIcon::Grip,
+            rect.center(),
+            0.8,
+            egui::Stroke::new(1.5, color),
+        );
+        let grip = grip
+            .on_hover_cursor(egui::CursorIcon::Grab)
+            .on_hover_text("Drag onto another page tab to move this widget");
+        grip.dnd_set_drag_payload(PageDrop::Widget(WidgetTabDrag {
+            source: page.to_owned(),
+            widget: binding.instance.id.clone(),
+        }));
+        if compact_icon(
+            ui,
+            ToolbarIcon::Maximize,
+            &format!("Maximize {title}"),
+            "Maximize this widget",
+        )
+        .clicked()
+        {
+            action = Some(WidgetChromeAction::ToggleMaximize(binding.panel));
+        }
+        if compact_icon(
+            ui,
+            ToolbarIcon::Close,
+            &format!("Close widget {title}"),
+            "Close this widget; measurement continues",
         )
         .clicked()
         {

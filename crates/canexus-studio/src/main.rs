@@ -916,12 +916,36 @@ impl DockContent<Panel> for Panels<'_> {
         panel_permissions(panel)
     }
 
-    fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
+    fn group_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        _panels: &[Panel],
+        active: &Panel,
+        _floating: bool,
+    ) {
         if let Some((page, binding)) = self.project_page.zip(
             self.project_bindings
                 .as_deref()
-                .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel)),
+                .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *active)),
         ) {
+            if let Some(action) = project_pages::widget_header_actions(ui, binding, page) {
+                *self.widget_chrome_action = Some(action);
+            }
+        }
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, panel: &Panel) {
+        // Docked widgets carry their actions in the tab strip (`group_header`);
+        // only a maximized widget, shown without tabs, keeps the chrome row.
+        if let Some((page, binding)) = self
+            .project_page
+            .zip(
+                self.project_bindings
+                    .as_deref()
+                    .and_then(|bindings| bindings.iter().find(|binding| binding.panel() == *panel)),
+            )
+            .filter(|_| self.maximized_panel == Some(*panel))
+        {
             if let Some(action) = project_pages::widget_chrome(
                 ui,
                 binding,
@@ -1946,12 +1970,33 @@ impl Panels<'_> {
             // Keep the existing scope so later controls retain stable ids.
             ui.scope(|ui| Self::page_controls(ui, snapshot, trace, page_index, frozen));
             ui.separator();
-            let chronological =
-                ui.selectable_value(&mut trace.mode, TraceMode::Chronological, "Chronological");
-            let fixed = ui.selectable_value(&mut trace.mode, TraceMode::Fixed, "Fixed");
-            if *panel == Panel::ComparisonTrace {
-                chronological.accessible_name("Comparison Chronological");
-                fixed.accessible_name("Comparison Fixed");
+            // One toggle switches between chronological and fixed-position
+            // display, like the mode button of established bus analyzers.
+            let is_fixed = trace.mode == TraceMode::Fixed;
+            let fixed = toolbar_icon(
+                ui,
+                ToolbarIcon::FixedMode,
+                if *panel == Panel::ComparisonTrace {
+                    "Comparison Fixed"
+                } else {
+                    "Fixed"
+                },
+                if is_fixed {
+                    "Fixed position: one row per message, updated in place. \
+                     Click for chronological order."
+                } else {
+                    "Chronological: every frame in arrival order. \
+                     Click for fixed position (one row per message)."
+                },
+                Some(is_fixed),
+                true,
+            );
+            if fixed.clicked() {
+                trace.mode = if is_fixed {
+                    TraceMode::Chronological
+                } else {
+                    TraceMode::Fixed
+                };
             }
             Self::profile_controls(ui, trace, panel);
             let jump = toolbar_icon(
@@ -2935,7 +2980,16 @@ impl Panels<'_> {
                         }
                         for &(column, _, width) in &row_columns {
                             let cell = trace_cell(row, column, &view);
-                            let text = egui::RichText::new(&cell);
+                            // A frame without payload shows a muted marker
+                            // instead of a blank cell; copy, filters and export
+                            // keep the empty value.
+                            let empty_data = column == Column::Data && cell.is_empty();
+                            let text = if empty_data {
+                                egui::RichText::new(empty_data_marker(&event.value))
+                                    .color(ui.visuals().weak_text_color())
+                            } else {
+                                egui::RichText::new(&cell)
+                            };
                             let text = if matches!(
                                 column,
                                 Column::Sequence
@@ -3646,6 +3700,16 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Cycle => row
             .cycle_ticks
             .map_or_else(|| "—".to_owned(), |ticks| ticks.to_string()),
+    }
+}
+
+/// Display marker for a Data cell without payload bytes: `RTR` for a remote
+/// request, otherwise an em dash (DLC 0).
+fn empty_data_marker(frame: &canexus_core::can::CanFrame) -> &'static str {
+    if frame.flags().remote {
+        "RTR"
+    } else {
+        "\u{2014}"
     }
 }
 
@@ -4935,6 +4999,9 @@ impl App {
                     &[TOOLBAR_RUNNING_LABEL],
                     accent,
                 );
+            } else if id == CommandId::StopCapture {
+                // Stop is a safety-relevant action: label it like Start.
+                self.toolbar_labeled_command(ui, (id, icon, label), label, &[], None);
             } else {
                 self.toolbar_command(ui, id, icon, label);
             }
@@ -4965,10 +5032,11 @@ impl App {
         let recording_width = text_width + 2.0 * ui.spacing().button_padding.x + 2.0 * gap;
         let save_width = toolbar_icons::labeled_width(ui, TOOLBAR_SAVE_DIRTY_LABEL, None);
         let start_width = toolbar_icons::labeled_width(ui, TOOLBAR_RUNNING_LABEL, None);
+        let stop_width = toolbar_icons::labeled_width(ui, "Stop", None);
         let palette_width = toolbar_icons::labeled_width(ui, "Command Palette…", Some("Ctrl+K"));
         let widths = [
             2.0 * button + save_width + 3.0 * gap,
-            button + start_width + 2.0 * gap,
+            stop_width + start_width + 2.0 * gap,
             recording_width,
         ];
         // Reserve the palette entry and the overflow menu on the right.
@@ -5267,22 +5335,28 @@ impl App {
                 Some(_) => "Capturing",
                 None => "Stopped",
             };
-            match state {
-                "Capturing" => {
-                    if self.project_first {
-                        ds::status(ui, StatusKind::Success, state);
-                    } else {
+            if self.project_first {
+                // Icon plus colour plus text for the measurement state.
+                let (kind, icon) = match state {
+                    "Capturing" => (StatusKind::Success, ToolbarIcon::Record),
+                    "Stopping" => (StatusKind::Warning, ToolbarIcon::Warning),
+                    _ => (StatusKind::Neutral, ToolbarIcon::Stop),
+                };
+                ds::status_with_icon(ui, kind, icon, state);
+            } else {
+                match state {
+                    "Capturing" => {
                         ui.colored_label(
                             design_system::legacy_host::success_color(ui.visuals()),
                             state,
                         );
                     }
-                }
-                "Stopping" => {
-                    ui.colored_label(ui.visuals().warn_fg_color, state);
-                }
-                _ => {
-                    ui.strong(state);
+                    "Stopping" => {
+                        ui.colored_label(ui.visuals().warn_fg_color, state);
+                    }
+                    _ => {
+                        ui.strong(state);
+                    }
                 }
             }
             if snapshot.waiting_for_release {
@@ -5295,15 +5369,18 @@ impl App {
             let loss = snapshot.rejected != 0 || snapshot.receiver_loss != 0;
             if self.project_first {
                 // Essential facts only; engineering details live in the tooltip and Diagnostics.
-                let counters = essential_counters_text(snapshot);
-                let mut text = egui::RichText::new(counters).monospace();
-                if loss {
-                    text = text.color(ui.visuals().warn_fg_color);
-                }
-                let counter_response = counter_slot(ui, text);
+                let counter_response = counter_slot(ui, essential_counters_job(ui, snapshot));
+                counter_response
+                    .clone()
+                    .accessible_name(essential_counters_text(snapshot));
                 if loss {
                     // Non-color cue for observable acquisition loss (REQ-UX-024).
-                    ui.colored_label(ui.visuals().warn_fg_color, "Loss detected");
+                    ds::status_with_icon(
+                        ui,
+                        StatusKind::Warning,
+                        ToolbarIcon::Warning,
+                        "Loss detected",
+                    );
                 }
                 if snapshot.evicted != 0 {
                     // Eviction is retention, not acquisition loss, but must stay observable.
@@ -8401,6 +8478,31 @@ fn essential_counters_text(snapshot: &Snapshot) -> String {
     )
 }
 
+/// [`essential_counters_text`] with emphasis: names are muted, the accepted
+/// count stands out, and a loss counter turns to the warning colour only when it
+/// is non-zero. The text itself is unchanged, so its accessible name is too.
+fn essential_counters_job(ui: &egui::Ui, snapshot: &Snapshot) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let muted = ui.visuals().weak_text_color();
+    let strong = ui.visuals().strong_text_color();
+    let warn = ui.visuals().warn_fg_color;
+    let mut job = egui::text::LayoutJob::default();
+    let mut push = |text: &str, color: egui::Color32| {
+        job.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
+    };
+    push("Accepted ", muted);
+    push(&snapshot.accepted.to_string(), strong);
+    for (name, value) in [
+        ("   RAM rejected ", snapshot.rejected),
+        ("   Queue lost ", snapshot.receiver_loss),
+    ] {
+        let color = if value == 0 { muted } else { warn };
+        push(name, color);
+        push(&value.to_string(), if value == 0 { muted } else { warn });
+    }
+    job
+}
+
 /// Secondary engineering details shown in the counter tooltip.
 fn secondary_details_text(snapshot: &Snapshot) -> String {
     let mut text = format!(
@@ -8417,7 +8519,7 @@ fn secondary_details_text(snapshot: &Snapshot) -> String {
 
 /// Show a monospace counter label in a slot that only ever grows, so digits changing
 /// never shift the controls after it.
-fn counter_slot(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+fn counter_slot(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
     let id = ui.scope_id().with("counter-slot-width");
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
@@ -8668,6 +8770,12 @@ mod tests {
         };
         let essential = essential_counters_text(&snapshot);
         assert_eq!(essential, "Accepted 61   RAM rejected 0   Queue lost 0");
+        let context = egui::Context::default();
+        let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+            // The emphasized strip shows exactly the accessible text.
+            assert_eq!(essential_counters_job(ui, &snapshot).text, essential);
+        });
+        output.textures_delta.clear();
         assert!(!essential.contains("evicted") && !essential.contains("Receiver"));
         let secondary = secondary_details_text(&snapshot);
         assert!(secondary.contains("Trace evicted 3"));

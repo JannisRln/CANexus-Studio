@@ -571,6 +571,31 @@ pub fn status(ui: &mut egui::Ui, kind: StatusKind, label: &str) -> egui::Respons
     ui.colored_label(kind.foreground(ui.visuals()), label)
 }
 
+/// [`status`] with a leading shared icon in the same semantic colour, so the
+/// state never relies on colour alone. The label stays the accessible text.
+pub fn status_with_icon(
+    ui: &mut egui::Ui,
+    kind: StatusKind,
+    icon: ToolbarIcon,
+    label: &str,
+) -> egui::Response {
+    let color = kind.foreground(ui.visuals());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let size = crate::toolbar_icons::BUTTON_ICON_SIZE;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+        crate::toolbar_icons::paint_icon(
+            ui.painter(),
+            icon,
+            rect.center(),
+            size / 16.0,
+            egui::Stroke::new(1.5, color),
+        );
+        ui.colored_label(color, label)
+    })
+    .inner
+}
+
 /// A persistent inline notification; the host owns dismissal and lifetime.
 pub fn notification<R>(
     ui: &mut egui::Ui,

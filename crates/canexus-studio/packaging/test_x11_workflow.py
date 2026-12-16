@@ -199,7 +199,7 @@ def verify_workflow():
     enter("CAN ID", "123")
     poll(lambda nodes: True if [(i, fmt) for i, fmt, _ in fixed_rows(nodes)] == [("123", "Classic")] else None,
          "CAN ID filter should leave 123 Classic")
-    click("Chronological", "toggle button")
+    click("Fixed", "toggle button")  # single mode toggle: back to Chronological
     find("Sequence ↑", "button")
     find("Clear filters", "button")
     click("Fixed", "toggle button")
@@ -241,7 +241,7 @@ def verify_workflow():
         click(f"{header} ↑")
         find(f"{header} ↓", "button")
 
-    click("Chronological", "toggle button")
+    click("Fixed", "toggle button")  # single mode toggle: back to Chronological
     enter("Time (ms) filter", "0..0")
     find("0", "toggle button")
     visible = poll(lambda nodes: [n for r, n, _ in nodes if r == "toggle button" and n.isdigit()],
@@ -1014,8 +1014,8 @@ def verify_trace_preferences(app):
     click("Restore layout")
     wait_for_trace_preferences(*fixed)
 
-    click("Chronological", "toggle button")
-    click("Comparison Chronological", "toggle button")
+    click("Fixed", "toggle button")  # single mode toggle: back to Chronological
+    click("Comparison Fixed", "toggle button")  # back to Chronological
     wait_for_trace_preferences(*chronological)
     print("Passed Trace preference save/restore across independent panels")
 

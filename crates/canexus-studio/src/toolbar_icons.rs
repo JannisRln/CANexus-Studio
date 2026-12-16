@@ -68,6 +68,8 @@ pub enum ToolbarIcon {
     Shield,
     Code,
     Terminal,
+    Grip,
+    FixedMode,
 }
 
 /// A normal egui button with a compact vector icon, stable geometry and an
@@ -147,6 +149,25 @@ pub fn small_icon_button<'a>(
     label: impl Into<egui::WidgetText>,
 ) -> egui::Button<'a> {
     egui::Button::new((icon_atom(icon, SMALL_BUTTON_ICON_SIZE), label.into())).small()
+}
+
+/// A frameless square icon action for dense chrome such as a dock tab strip.
+/// It shows a frame only on hover or focus, keeps `name` as its accessible
+/// name and explains itself with `tooltip`.
+pub fn compact_icon(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    name: &str,
+    tooltip: &str,
+) -> egui::Response {
+    let side = ui.spacing().interact_size.y.clamp(18.0, 22.0);
+    let response = ui.add(
+        egui::Button::new(icon_atom(icon, SMALL_BUTTON_ICON_SIZE + 1.0))
+            .frame_when_inactive(false)
+            .min_size(egui::vec2(side, side)),
+    );
+    response.clone().accessible_name(name.to_owned());
+    response.on_hover_text(tooltip)
 }
 
 /// Optional semantic accent for a labelled toolbar button.
@@ -338,8 +359,9 @@ pub fn paint_icon(
             line(&[(2.0, -6.0), (2.0, 6.0)]);
         }
         ToolbarIcon::Export => {
-            line(&[(0.0, -7.0), (0.0, 2.0)]);
-            line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]);
+            // The arrow leaves the tray, distinct from Live's arrow onto a bar.
+            line(&[(0.0, 2.0), (0.0, -7.0)]);
+            line(&[(-4.0, -3.0), (0.0, -7.0), (4.0, -3.0)]);
             line(&[(-7.0, 2.0), (-7.0, 7.0), (7.0, 7.0), (7.0, 2.0)]);
         }
         ToolbarIcon::Apply => line(&[(-6.0, 0.0), (-2.0, 4.0), (6.0, -5.0)]),
@@ -535,6 +557,30 @@ pub fn paint_icon(
             line(&[(-4.0, -2.5), (-1.0, 0.0), (-4.0, 2.5)]);
             line(&[(1.0, 3.0), (4.5, 3.0)]);
         }
+        ToolbarIcon::FixedMode => {
+            // One row per message, updated in place.
+            for y in [-5.0, 0.0, 5.0] {
+                line(&[(-7.0, y), (0.0, y)]);
+            }
+            line(&[
+                (7.0, 0.0),
+                (6.2, 2.4),
+                (4.0, 3.5),
+                (1.8, 2.4),
+                (1.0, 0.0),
+                (1.8, -2.4),
+                (4.0, -3.5),
+                (6.2, -2.4),
+            ]);
+            line(&[(6.2, -5.0), (6.2, -2.4), (8.6, -2.4)]);
+        }
+        ToolbarIcon::Grip => {
+            for x in [-2.5, 2.5] {
+                for y in [-5.0, 0.0, 5.0] {
+                    painter.circle_filled(point((x, y)), 1.3 * icon_scale, stroke.color);
+                }
+            }
+        }
         ToolbarIcon::Settings => {
             for (y, x) in [(-5.0, -2.0), (0.0, 3.0), (5.0, -3.0)] {
                 line(&[(-6.0, y), (6.0, y)]);
@@ -714,8 +760,8 @@ pub fn paint_icon(
             painter.circle_stroke(center, 2.5 * icon_scale, stroke);
         }
         ToolbarIcon::Import => {
-            line(&[(0.0, 2.0), (0.0, -7.0)]);
-            line(&[(-4.0, -3.0), (0.0, -7.0), (4.0, -3.0)]);
+            line(&[(0.0, -7.0), (0.0, 2.0)]);
+            line(&[(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)]);
             line(&[(-7.0, 2.0), (-7.0, 7.0), (7.0, 7.0), (7.0, 2.0)]);
         }
         ToolbarIcon::Send => {

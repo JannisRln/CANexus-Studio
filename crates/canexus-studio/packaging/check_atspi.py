@@ -337,9 +337,7 @@ def verify_trace_control_names(find_app, click_app):
     for name, role in (
         ("CAN ID", pyatspi.ROLE_ENTRY),
         ("Comparison CAN ID", pyatspi.ROLE_ENTRY),
-        ("Chronological", pyatspi.ROLE_TOGGLE_BUTTON),
         ("Fixed", pyatspi.ROLE_TOGGLE_BUTTON),
-        ("Comparison Chronological", pyatspi.ROLE_TOGGLE_BUTTON),
         ("Comparison Fixed", pyatspi.ROLE_TOGGLE_BUTTON),
     ):
         find_app(name, role)
@@ -406,7 +404,8 @@ def main():
     click_app("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
     find_app("Cycle (ms)", pyatspi.ROLE_PUSH_BUTTON)
     find_app("DLC 15 · 64 payload bytes", pyatspi.ROLE_LABEL)
-    click_app("Chronological", pyatspi.ROLE_TOGGLE_BUTTON)
+    # The single mode toggle returns to Chronological on a second press.
+    click_app("Fixed", pyatspi.ROLE_TOGGLE_BUTTON)
     find_app("Cycle (ms)", absent=True)
     click_app("Stop", pyatspi.ROLE_PUSH_BUTTON)
     find_app("Stopped", pyatspi.ROLE_LABEL)
