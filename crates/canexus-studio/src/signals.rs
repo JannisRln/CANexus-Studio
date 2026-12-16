@@ -22,6 +22,7 @@ use canexus_core::{
         DbcSourceId,
     },
     event::{Observed, RawEventId},
+    measurement::MeasurementObjectKey as SignalKey,
 };
 use canexus_studio::design_system::{
     self,
@@ -41,7 +42,7 @@ use crate::{
     },
     signal_store::{
         classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
-        SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
+        SignalHub, MAX_SELECTED, STALE_AFTER_S,
     },
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
@@ -343,6 +344,10 @@ enum Action {
 /// Returns an exact machine-local resource identity. Failure to resolve an
 /// absolute path is not a match for the bundled demo.
 fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
+    let key = key.as_dbc()?;
+    if key.dbc != slot.entry.id {
+        return None;
+    }
     let path = match &slot.entry.path {
         Some(path) => Some(std::path::absolute(path).ok()?),
         None => None,
@@ -362,11 +367,7 @@ fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
 fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesMeta> {
     let id = binding.can_id()?;
     let mut matching = slots.iter().filter(|slot| {
-        let key = SignalKey {
-            dbc: slot.entry.id.get(),
-            message: id,
-            signal: binding.signal.clone(),
-        };
+        let key = SignalKey::dbc(slot.entry.id, id, binding.signal.clone());
         binding_for(slot, &key).as_ref() == Some(binding)
     });
     let slot = matching.next()?;
@@ -522,10 +523,11 @@ impl ProjectGraphics {
             };
             let meta = resolve_binding(slots, &binding)
                 .ok_or("Signal resource is missing or ambiguous.")?;
+            let key = meta.key.as_dbc().ok_or("Select DBC signals only.")?;
             let message_matches = slots
                 .iter()
-                .find(|slot| slot.entry.id.get() == meta.key.dbc)
-                .and_then(|slot| slot.entry.message(meta.key.message))
+                .find(|slot| slot.entry.id == key.dbc)
+                .and_then(|slot| slot.entry.message(key.message))
                 .is_some_and(|message| message.message.name == dbc.message);
             if !message_matches {
                 return Err("The selected DBC message has changed.");
@@ -740,7 +742,7 @@ impl SignalWorkspace {
                     .filter_map(|meta| {
                         let slot = self.library.slots().iter().find(|slot| {
                             old.contains(&slot.entry.id.get())
-                                && slot.entry.id.get() == meta.key.dbc
+                                && Some(slot.entry.id) == meta.key.dbc_source()
                         })?;
                         let binding = binding_for(slot, &meta.key)?;
                         Some((binding, self.plot.display_settings(&meta.key)))
@@ -958,7 +960,7 @@ impl SignalWorkspace {
                                 .library
                                 .slots()
                                 .iter()
-                                .find(|slot| slot.entry.id.get() == key.dbc)
+                                .find(|slot| Some(slot.entry.id) == key.dbc_source())
                             {
                                 if let Some(binding) = binding_for(slot, &key) {
                                     view.bindings.retain(|candidate| candidate != &binding);
@@ -1669,7 +1671,7 @@ impl SignalWorkspace {
                 .library
                 .slots()
                 .iter()
-                .find(|slot| slot.entry.id.get() == key.dbc)
+                .find(|slot| Some(slot.entry.id) == key.dbc_source())
             {
                 if let Some(binding) = binding_for(slot, &key) {
                     view.bindings.retain(|candidate| candidate != &binding);
@@ -1714,7 +1716,7 @@ impl SignalWorkspace {
                         .library
                         .slots()
                         .iter()
-                        .find(|slot| slot.entry.id.get() == meta.key.dbc);
+                        .find(|slot| Some(slot.entry.id) == meta.key.dbc_source());
                     if let Some(binding) = slot.and_then(|slot| binding_for(slot, &meta.key)) {
                         push(binding, self.plot.display_settings(&meta.key));
                     }
@@ -1809,7 +1811,7 @@ fn numeric_rows(
         .filter(|meta| keys.contains(&meta.key))
     {
         let start = rows.len();
-        let name = format!("{}.{}", meta.message_name, meta.key.signal);
+        let name = format!("{}.{}", meta.message_name, meta.key.name());
         for series in state
             .series()
             .iter()
@@ -1910,7 +1912,9 @@ fn show_numeric(
         let tokens = design_system::theme_for(ui.visuals());
         egui::ScrollArea::vertical().show(ui, |ui| {
             for row in rows {
-                let source = slots.iter().find(|slot| slot.entry.id.get() == row.key.dbc);
+                let source = slots
+                    .iter()
+                    .find(|slot| Some(slot.entry.id) == row.key.dbc_source());
                 egui::Frame::new()
                     .fill(tokens.surface_container_lowest)
                     .stroke(egui::Stroke::new(1.0, tokens.outline_variant))
@@ -2116,11 +2120,7 @@ fn row_ui(
             let Some(signal) = message_ref.message.signals.get(signal_index) else {
                 return;
             };
-            let key = SignalKey {
-                dbc: slot.entry.id.get(),
-                message: message_ref.can_id,
-                signal: signal.name.clone(),
-            };
+            let key = SignalKey::dbc(slot.entry.id, message_ref.can_id, signal.name.clone());
             let live = latest.views.get(&key);
             ui.add_space(Spacing::GutterLg.points() * 3.0);
             let mut checked = latest.selected.contains(&key);
