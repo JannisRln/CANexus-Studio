@@ -470,15 +470,9 @@ impl StoreState {
     /// Removes every signal of a DBC that is no longer loaded.
     pub fn retain_dbcs(&mut self, loaded: impl Fn(u64) -> bool) {
         let before = self.selection.len();
-        self.selection
-            .retain(|meta| meta.key.dbc_source().is_none_or(|id| loaded(id.get())));
-        self.series.retain(|series| {
-            series
-                .meta
-                .key
-                .dbc_source()
-                .is_none_or(|id| loaded(id.get()))
-        });
+        let keep = |key: &SignalKey| key.dbc_source().is_none_or(|id| loaded(id.get()));
+        self.selection.retain(|meta| keep(&meta.key));
+        self.series.retain(|series| keep(&series.meta.key));
         if self.selection.len() != before {
             self.revision += 1;
         }
@@ -634,10 +628,8 @@ impl Decoder {
                 continue;
             };
             let dbc_id = interpretation.dbc_source;
-            if !targets
-                .iter()
-                .any(|target| target.dbc_source() == Some(dbc_id))
-            {
+            let matches_resource = |target: &SignalKey| target.dbc_source() == Some(dbc_id);
+            if !targets.iter().any(matches_resource) {
                 continue;
             }
             let Ok(outcomes) = interpretation.definition.decode_signals(frame) else {
@@ -1172,22 +1164,39 @@ mod tests {
 
     #[test]
     fn removing_one_dbc_preserves_other_provider_qualified_selections() {
-        let (mut state, _library, dbc) = demo_state(4);
+        let (mut state, mut library, dbc) = demo_state(4);
         let id = CanId::standard(0x123).unwrap();
         let key = select(&mut state, &dbc, id, "Throttle");
+        let other_id = library.allocate_id();
+        library
+            .add(
+                import_text(other_id, "other".into(), None, DEMO_DBC, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        state.set_dbc(library.snapshot());
         let mut other = state.selection()[0].clone();
-        other.key = SignalKey::dbc(DbcSourceId::new(99), id, "Throttle".into());
+        other.key = SignalKey::dbc(other_id, id, "Throttle".into());
         let other_key = other.key.clone();
         state.select(other).unwrap();
-        Decoder::default().process(&mut state, &virtual_frames(1));
 
+        let mut decoder = Decoder::default();
+        decoder.process(&mut state, &virtual_frames(1));
         assert_eq!(series(&state, &key).len(), 1);
         assert!(state.is_selected(&other_key));
         assert_eq!(state.series().len(), 1);
-        state.retain_dbcs(|id| id == 99);
+
+        // Only the higher-priority DBC was decoded. Removing it must not
+        // discard the other selection or transfer the old samples to it.
+        library.remove(dbc[0].entry.id);
+        state.retain_dbcs(|id| id == other_id.get());
+        state.set_dbc(library.snapshot());
         assert!(!state.is_selected(&key));
         assert!(state.is_selected(&other_key));
         assert!(state.series().is_empty());
+        decoder.process(&mut state, &virtual_frames(2));
+        assert_eq!(series(&state, &other_key).len(), 2);
+        assert_eq!(series(&state, &other_key).latest.unwrap().value, 9.0);
     }
 
     #[test]
