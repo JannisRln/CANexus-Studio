@@ -203,17 +203,11 @@ pub fn resolve<'catalog, 'elf>(
     catalog: &'catalog Catalog<'elf>,
     selector: &SymbolKey,
 ) -> Result<Resolved<'catalog, 'elf>, ResolutionError> {
-    if !selector.is_valid() {
-        return Err(ResolutionError::InvalidSelector);
+    let mut cursor = Cursor::for_selector(catalog, selector)?;
+    for step in &selector.steps {
+        cursor = cursor.step(catalog, step)?;
     }
-    let mut candidates = catalog
-        .variables(selector.root.as_bytes())
-        .filter(|node| matches_context(catalog, node, selector));
-    let root = candidates.next().ok_or(ResolutionError::MissingVariable)?;
-    if candidates.next().is_some() {
-        return Err(ResolutionError::AmbiguousVariable);
-    }
-    resolve_root(catalog, root, &selector.steps)
+    cursor.resolved(catalog)
 }
 
 /// Resolve an already uniquely identified variable from the same catalog.
@@ -223,73 +217,148 @@ pub fn resolve_root<'catalog, 'elf>(
     root: &'catalog Node<'elf>,
     steps: &[Step],
 ) -> Result<Resolved<'catalog, 'elf>, ResolutionError> {
-    if root.kind != Kind::Variable {
-        return Err(ResolutionError::InvalidSelector);
-    }
-    if matches!(root.declaration, Fact::Value(true) | Fact::Unsupported)
-        || root.address_class != Fact::Missing
-        || root.endianity != Fact::Missing
-        || root.bit_size != Fact::Missing
-        || root.data_bit_offset != Fact::Missing
-        || root.legacy_bit_offset != Fact::Missing
-    {
-        return Err(ResolutionError::UnavailableLocation);
-    }
-    let Location::StaticCandidate(base) = root.location else {
-        return Err(ResolutionError::UnavailableLocation);
-    };
-    let max_address = match root.address_size {
-        1 => u64::from(u8::MAX),
-        2 => u64::from(u16::MAX),
-        4 => u64::from(u32::MAX),
-        8 => u64::MAX,
-        _ => return Err(ResolutionError::UnavailableLocation),
-    };
-    let mut id = reference(root)?;
-    let mut read_only = const_qualified(catalog, id)?;
-    let root_size = catalog.type_byte_size(id)?;
-    if !base
-        .checked_add(root_size - 1)
-        .is_some_and(|end| end <= max_address)
-    {
-        return Err(ResolutionError::AddressOverflow);
-    }
-    let mut offset = 0u64;
-    let mut size = root_size;
+    let mut cursor = Cursor::root(catalog, root)?;
     for step in steps {
+        cursor = cursor.step(catalog, step)?;
+    }
+    cursor.resolved(catalog)
+}
+
+/// Incremental static resolution state after a prefix of selector steps.
+///
+/// Applying the steps of a selector one by one yields exactly the result of
+/// [`resolve_root`]; hierarchy walkers use it to resolve every node of a
+/// tree with one layout lookup per edge instead of one full resolution per
+/// node.
+#[derive(Clone, Copy, Debug)]
+pub struct Cursor<'catalog, 'elf> {
+    root: &'catalog Node<'elf>,
+    base: u64,
+    id: DieId,
+    offset: u64,
+    size: u64,
+    read_only: bool,
+}
+
+impl<'catalog, 'elf> Cursor<'catalog, 'elf> {
+    /// Cursor at the unique variable selected by `selector` (its steps are
+    /// not applied). Fails like [`resolve`] for invalid, missing or
+    /// ambiguous selectors.
+    pub fn for_selector(
+        catalog: &'catalog Catalog<'elf>,
+        selector: &SymbolKey,
+    ) -> Result<Self, ResolutionError> {
+        if !selector.is_valid() {
+            return Err(ResolutionError::InvalidSelector);
+        }
+        let mut candidates = catalog
+            .variables(selector.root.as_bytes())
+            .filter(|node| matches_context(catalog, node, selector));
+        let root = candidates.next().ok_or(ResolutionError::MissingVariable)?;
+        if candidates.next().is_some() {
+            return Err(ResolutionError::AmbiguousVariable);
+        }
+        Self::root(catalog, root)
+    }
+
+    /// Cursor at an already uniquely identified variable.
+    pub fn root(
+        catalog: &'catalog Catalog<'elf>,
+        root: &'catalog Node<'elf>,
+    ) -> Result<Self, ResolutionError> {
+        if root.kind != Kind::Variable {
+            return Err(ResolutionError::InvalidSelector);
+        }
+        if matches!(root.declaration, Fact::Value(true) | Fact::Unsupported)
+            || root.address_class != Fact::Missing
+            || root.endianity != Fact::Missing
+            || root.bit_size != Fact::Missing
+            || root.data_bit_offset != Fact::Missing
+            || root.legacy_bit_offset != Fact::Missing
+        {
+            return Err(ResolutionError::UnavailableLocation);
+        }
+        let Location::StaticCandidate(base) = root.location else {
+            return Err(ResolutionError::UnavailableLocation);
+        };
+        let max_address = match root.address_size {
+            1 => u64::from(u8::MAX),
+            2 => u64::from(u16::MAX),
+            4 => u64::from(u32::MAX),
+            8 => u64::MAX,
+            _ => return Err(ResolutionError::UnavailableLocation),
+        };
+        let id = reference(root)?;
+        let read_only = const_qualified(catalog, id)?;
+        let root_size = catalog.type_byte_size(id)?;
+        if !base
+            .checked_add(root_size - 1)
+            .is_some_and(|end| end <= max_address)
+        {
+            return Err(ResolutionError::AddressOverflow);
+        }
+        Ok(Self {
+            root,
+            base,
+            id,
+            offset: 0,
+            size: root_size,
+            read_only,
+        })
+    }
+
+    /// Applies one member or element step.
+    pub fn step(
+        &self,
+        catalog: &'catalog Catalog<'elf>,
+        step: &Step,
+    ) -> Result<Self, ResolutionError> {
         let (next, relative, next_size) = match step {
             Step::Member { name } => {
-                let layout = catalog.member_layout(id, name.as_bytes())?;
+                let layout = catalog.member_layout(self.id, name.as_bytes())?;
                 (layout.type_id, layout.byte_offset, layout.byte_size)
             }
             Step::Element { ordinals } => {
-                let layout = catalog.array_element_layout(id, ordinals)?;
+                let layout = catalog.array_element_layout(self.id, ordinals)?;
                 (layout.type_id, layout.byte_offset, layout.byte_size)
             }
         };
         if !relative
             .checked_add(next_size)
-            .is_some_and(|end| end <= size)
+            .is_some_and(|end| end <= self.size)
         {
             return Err(ResolutionError::AddressOverflow);
         }
-        offset = offset
-            .checked_add(relative)
-            .ok_or(ResolutionError::AddressOverflow)?;
-        id = next;
-        read_only |= const_qualified(catalog, id)?;
-        size = next_size;
+        Ok(Self {
+            root: self.root,
+            base: self.base,
+            id: next,
+            offset: self
+                .offset
+                .checked_add(relative)
+                .ok_or(ResolutionError::AddressOverflow)?,
+            size: next_size,
+            read_only: self.read_only | const_qualified(catalog, next)?,
+        })
     }
-    let ty = catalog.underlying_type(id)?;
-    Ok(Resolved {
-        root,
-        ty,
-        selected_type: id,
-        address: base
-            .checked_add(offset)
-            .ok_or(ResolutionError::AddressOverflow)?,
-        byte_size: size,
-        byte_order: catalog.byte_order(),
-        read_only,
-    })
+
+    /// Completes the resolution at the current step.
+    pub fn resolved(
+        &self,
+        catalog: &'catalog Catalog<'elf>,
+    ) -> Result<Resolved<'catalog, 'elf>, ResolutionError> {
+        let ty = catalog.underlying_type(self.id)?;
+        Ok(Resolved {
+            root: self.root,
+            ty,
+            selected_type: self.id,
+            address: self
+                .base
+                .checked_add(self.offset)
+                .ok_or(ResolutionError::AddressOverflow)?,
+            byte_size: self.size,
+            byte_order: catalog.byte_order(),
+            read_only: self.read_only,
+        })
+    }
 }

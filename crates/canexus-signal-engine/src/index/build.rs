@@ -10,7 +10,7 @@ use super::*;
 use crate::mask;
 use crate::sync::CancellationToken;
 use canexus_firmware_debug::dwarf::{dimension_length, Catalog, DieId, Fact, Kind, Node};
-use canexus_firmware_debug::selector::{self, Step, SymbolKey};
+use canexus_firmware_debug::selector::{self, Cursor, Resolved, Step, SymbolKey};
 use canexus_firmware_debug::ByteOrder;
 use std::time::Instant;
 
@@ -149,8 +149,11 @@ fn kind_code(kind: Kind) -> u8 {
     }
 }
 
-struct Item {
-    key: Option<SymbolKey>,
+struct Item<'c, 'e> {
+    /// True if [`Walk::key`] holds this item's selector.
+    keyed: bool,
+    /// Incremental resolution of `key`, present while addresses resolve.
+    cursor: Option<Cursor<'c, 'e>>,
     reference: Fact<DieId>,
     resolve_address: bool,
     kind: u8,
@@ -168,9 +171,12 @@ struct Walk<'c, 'e, 'o> {
     type_lookup: std::collections::HashMap<(Sym, u8, u16, u64), u32>,
     ancestors: Vec<DieId>,
     shape_scratch: Vec<u64>,
+    /// Selector of the current item, extended and truncated in walk order
+    /// so that no per-node selector clone is needed.
+    key: SymbolKey,
 }
 
-impl Walk<'_, '_, '_> {
+impl<'c, 'e> Walk<'c, 'e, '_> {
     fn intern(&mut self, text: &str) -> Result<Sym> {
         self.ix
             .strings
@@ -240,7 +246,7 @@ impl Walk<'_, '_, '_> {
     fn classify(
         &self,
         key: Option<&SymbolKey>,
-        address: Option<u64>,
+        resolved: Option<&Resolved<'_, '_>>,
         depth: usize,
         expandable: bool,
         few_root_duplicates: bool,
@@ -249,16 +255,13 @@ impl Walk<'_, '_, '_> {
             return classify(&TemplateFacts {
                 catalog: self.catalog,
                 key,
-                address,
+                address: resolved.map(Resolved::address_candidate),
                 depth,
                 expandable,
                 few_root_duplicates,
             });
         }
-        let Some(key) = key.filter(|_| address.is_some()) else {
-            return TemplateClass::default();
-        };
-        let Ok(resolved) = selector::resolve(self.catalog, key) else {
+        let Some(resolved) = resolved else {
             return TemplateClass::default();
         };
         let ty = resolved.ty();
@@ -270,7 +273,7 @@ impl Walk<'_, '_, '_> {
         }
     }
 
-    fn descend(&mut self, mut item: Item) -> Result<u32> {
+    fn descend(&mut self, mut item: Item<'c, 'e>) -> Result<u32> {
         self.admit()?;
         let catalog = self.catalog;
         let ty = match item.reference {
@@ -290,15 +293,14 @@ impl Walk<'_, '_, '_> {
             )
         });
         item.resolve_address &= bounded_layout(catalog, ty);
-        let address = item
-            .key
-            .as_ref()
-            .filter(|_| item.resolve_address)
-            .and_then(|key| selector::resolve(catalog, key).ok())
-            .map(|resolved| resolved.address_candidate());
+        if !item.resolve_address || !item.keyed {
+            item.cursor = None;
+        }
+        let resolved = item.cursor.and_then(|cursor| cursor.resolved(catalog).ok());
+        let address = resolved.as_ref().map(Resolved::address_candidate);
         let class = self.classify(
-            item.key.as_ref(),
-            address,
+            item.keyed.then_some(&self.key),
+            resolved.as_ref(),
             item.depth,
             expandable,
             item.few_root_duplicates,
@@ -321,7 +323,7 @@ impl Walk<'_, '_, '_> {
         if expandable {
             flags |= FLAG_EXPANDABLE;
         }
-        if item.key.is_some() {
+        if item.keyed {
             flags |= FLAG_KEY;
         }
         if address.is_some() {
@@ -398,7 +400,7 @@ impl Walk<'_, '_, '_> {
         Ok(template)
     }
 
-    fn members(&mut self, ty: &Node<'_>, item: &Item, template: u32) -> Result<()> {
+    fn members(&mut self, ty: &Node<'_>, item: &Item<'c, 'e>, template: u32) -> Result<()> {
         let catalog = self.catalog;
         // member_layout checks duplicate names by scanning siblings. Avoid
         // repeated scans for unusually wide records during bulk discovery.
@@ -411,13 +413,26 @@ impl Walk<'_, '_, '_> {
                 self.ix.complete = false;
                 continue;
             };
-            let mut key = item.key.clone();
-            if let Some(k) = key.as_mut() {
-                k.steps.push(Step::Member { name: label.into() });
+            // Equivalent to validating the extended selector: the parent's
+            // selector is valid, so only the new step and count can fail.
+            let keyed = item.keyed
+                && self.key.steps.len() < MAX_STEPS
+                && selector::text_valid(label, selector::MAX_NAME);
+            if keyed {
+                self.key.steps.push(Step::Member { name: label.into() });
             }
+            let cursor = match (keyed, item.cursor) {
+                (true, Some(cursor)) if resolve_address => self
+                    .key
+                    .steps
+                    .last()
+                    .and_then(|step| cursor.step(catalog, step).ok()),
+                _ => None,
+            };
             let name = self.intern(label)?;
-            self.descend(Item {
-                key: key.filter(SymbolKey::is_valid),
+            let result = self.descend(Item {
+                keyed,
+                cursor,
                 reference: member.type_ref,
                 resolve_address,
                 kind: KIND_MEMBER,
@@ -426,12 +441,16 @@ impl Walk<'_, '_, '_> {
                 depth: item.depth + 1,
                 few_root_duplicates: false,
                 scope: None,
-            })?;
+            });
+            if keyed {
+                self.key.steps.pop();
+            }
+            result?;
         }
         Ok(())
     }
 
-    fn array(&mut self, ty: &Node<'_>, item: &Item, template: u32) -> Result<()> {
+    fn array(&mut self, ty: &Node<'_>, item: &Item<'c, 'e>, template: u32) -> Result<()> {
         let catalog = self.catalog;
         let mut lengths = Vec::new();
         let c = catalog.c_language(ty).unwrap_or(false);
@@ -453,15 +472,26 @@ impl Walk<'_, '_, '_> {
             self.ix.complete = false;
             return Ok(());
         }
-        let mut key = item.key.clone();
-        if let Some(k) = key.as_mut() {
-            k.steps.push(Step::Element {
+        if item.keyed {
+            self.key.steps.push(Step::Element {
                 ordinals: vec![0; lengths.len()],
             });
         }
         self.shape_scratch = lengths;
-        self.descend(Item {
-            key,
+        let cursor = match item.cursor {
+            Some(cursor)
+                if item.keyed && item.resolve_address && self.key.steps.len() <= MAX_STEPS =>
+            {
+                self.key
+                    .steps
+                    .last()
+                    .and_then(|step| cursor.step(catalog, step).ok())
+            }
+            _ => None,
+        };
+        let result = self.descend(Item {
+            keyed: item.keyed,
+            cursor,
             reference: ty.type_ref,
             resolve_address: item.resolve_address,
             kind: KIND_ELEMENT,
@@ -470,8 +500,11 @@ impl Walk<'_, '_, '_> {
             depth: item.depth + 1,
             few_root_duplicates: false,
             scope: None,
-        })?;
-        Ok(())
+        });
+        if item.keyed {
+            self.key.steps.pop();
+        }
+        result.map(drop)
     }
 }
 
@@ -493,6 +526,12 @@ impl SignalIndex {
             type_lookup: std::collections::HashMap::new(),
             ancestors: Vec::new(),
             shape_scratch: Vec::new(),
+            key: SymbolKey {
+                root: String::new(),
+                unit: None,
+                scope: None,
+                steps: Vec::new(),
+            },
         };
         for node in catalog.nodes().iter().filter(|n| n.kind == Kind::Variable) {
             let Some(raw) = node.name else { continue };
@@ -520,8 +559,20 @@ impl SignalIndex {
                 None => (Sym::NONE, Sym::NONE, Vec::new()),
             };
             let few = catalog.variables(raw).nth(64).is_none();
+            let cursor = key
+                .as_ref()
+                .filter(|_| few)
+                .and_then(|k| Cursor::for_selector(catalog, k).ok());
+            let keyed = key.is_some();
+            walk.key = key.unwrap_or_else(|| SymbolKey {
+                root: String::new(),
+                unit: None,
+                scope: None,
+                steps: Vec::new(),
+            });
             walk.descend(Item {
-                key,
+                keyed,
+                cursor,
                 reference: node.type_ref,
                 resolve_address: few,
                 kind: KIND_ROOT,

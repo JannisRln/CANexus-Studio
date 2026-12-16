@@ -3592,6 +3592,47 @@ fn offline_hierarchy_keeps_logical_steps_and_never_follows_pointers() {
         count < 3
     }));
     assert_eq!(count, 3);
+    assert_engine_parity(&bytes);
+}
+
+/// The isolated signal engine enumerates exactly the legacy hierarchy rows.
+fn assert_engine_parity(bytes: &[u8]) {
+    use canexus_core::xcp::hierarchy::walk;
+    use canexus_signal_engine::{BuildOptions, ElfArtifact};
+    let cat = Catalog::parse(bytes, Limits::default()).unwrap();
+    let mut rows = Vec::new();
+    let complete = walk(&cat, |row| {
+        rows.push(row);
+        true
+    });
+    let index = ElfArtifact::from_bytes(bytes.to_vec())
+        .build_index(&BuildOptions::default())
+        .unwrap();
+    assert_eq!(index.is_complete(), complete);
+    assert_eq!(index.signal_count(), rows.len() as u64);
+    for (ordinal, row) in rows.iter().enumerate() {
+        let meta = index
+            .metadata(index.signal(ordinal as u64).unwrap())
+            .unwrap();
+        assert_eq!(
+            (
+                &meta.path,
+                meta.type_name.as_str(),
+                meta.depth,
+                meta.expandable,
+                meta.address,
+                &meta.selector
+            ),
+            (
+                &row.path,
+                row.ty.as_str(),
+                row.depth,
+                row.expandable,
+                row.address,
+                &row.key
+            )
+        );
+    }
 }
 
 #[test]
@@ -3626,6 +3667,7 @@ fn hierarchy_walks_namespaced_record_arrays_and_stops_recursive_layouts() {
         true
     }));
     assert_eq!(address, Some(0x3014));
+    assert_engine_parity(&bytes);
     let speed = info.windows(6).position(|w| w == b"speed\0").unwrap();
     put(&mut info, speed + 6, record as u64, 4, false);
     let bytes = elf(&info, &ab, false, false, 2);
@@ -3636,6 +3678,7 @@ fn hierarchy_walks_namespaced_record_arrays_and_stops_recursive_layouts() {
         true
     }));
     assert!(count < 40);
+    assert_engine_parity(&bytes);
 }
 
 #[test]

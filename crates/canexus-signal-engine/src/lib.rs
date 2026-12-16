@@ -47,6 +47,7 @@ mod sync;
 
 pub use annotations::{Annotation, Annotations, AnnotationsBuilder, ContextId};
 pub use artifact::{source_identity, DwarfCatalog, ElfArtifact};
+pub use canexus_firmware_debug::dwarf::Limits as DwarfLimits;
 pub use canexus_firmware_debug::selector::{Step as SelectorStep, SymbolKey as SignalSelector};
 pub use error::{EngineError, Result};
 pub use index::{
