@@ -1914,7 +1914,9 @@ mod tests {
             }
         };
         let live_frames: Vec<_> = (0..700).map(frame).collect();
-        hub.feed(FeedOrigin::Live).submit(&live_frames);
+        hub.feed(FeedOrigin::Live)
+            .bind_fixture()
+            .submit(&live_frames);
         let live = collect();
         let mut plot = PlotState {
             measurement: Some((0.0, 0.7)),
@@ -1936,7 +1938,9 @@ mod tests {
         )
         .unwrap();
         let mut player = OfflinePlayer::new(opened.source, opened.frames, POLL_BATCH).unwrap();
-        player.set_signal_feed(Some(hub.feed(FeedOrigin::Replay)));
+        player
+            .set_signal_feed(Some(hub.feed(FeedOrigin::Replay)))
+            .unwrap();
         player.set_speed(Duration::ZERO, Speed::Unbounded);
         player.play(Duration::ZERO);
         for _ in 0..10_000 {
