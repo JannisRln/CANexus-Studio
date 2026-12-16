@@ -319,6 +319,171 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    use crate::{
+        app_service::{
+            AppService, Command, Origin, Permission, ProjectHandle, Reply, Scope, SERVICE_VERSION,
+        },
+        can::CanFrameFlags,
+        ingest::{BatchBudget, IngestConfig},
+        session::{
+            provider::{CaptureProviders, ProviderId},
+            FlushClock, SessionConfig,
+        },
+        time::{ClockDomainId, TimestampOrigin, TimestampQuality, TimestampResolution},
+    };
+    use std::time::{Duration, Instant};
+
+    fn service() -> AppService {
+        AppService::new(
+            CaptureProviders::new(false),
+            SessionConfig {
+                ingest: IngestConfig::new(1, 4, 2).unwrap(),
+                flush_after: Duration::from_millis(10),
+                stop_grace: Duration::ZERO,
+                clock: FlushClock::Manual,
+            },
+            BatchBudget::new(64 * 1024),
+        )
+    }
+
+    fn start(host: &mut AppService, project: ProjectHandle) -> SessionHandle {
+        let client = host
+            .connect(project, Origin::Gui, Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        host.grant(
+            client,
+            Scope::Project(project),
+            Permission::StartCapture(ProviderId::VirtualCan),
+        )
+        .unwrap();
+        let Reply::Started(session) = host
+            .dispatch(
+                client,
+                SERVICE_VERSION,
+                Command::StartCapture {
+                    project,
+                    provider: ProviderId::VirtualCan,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected virtual capture session");
+        };
+        session
+    }
+
+    fn frame() -> Observed<CanFrame> {
+        Observed {
+            id: RawEventId {
+                source: SourceId::new(1),
+                sequence: 42,
+            },
+            channel: ChannelId::new(2),
+            timestamp: EventTimestamp::new(
+                1234,
+                ClockDomainId::new(3),
+                TimestampResolution::new(1000, 1).unwrap(),
+                TimestampOrigin::Hardware,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: CanFrame::new(
+                CanId::standard(0x123).unwrap(),
+                CanFrameFlags::CLASSIC,
+                0,
+                &[],
+            )
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn qualified_samples_reject_foreign_project_session_and_provider_generations() {
+        let mut host = service();
+        let project = host.open_project(&[SourceId::new(1)]).unwrap();
+        let session = start(&mut host, project);
+        let event = frame();
+        let key = MeasurementKey {
+            source: MeasurementSourceId {
+                session,
+                source: event.id.source,
+                channel: event.channel,
+                artifact_revision: 10,
+                data_generation: 20,
+            },
+            object: MeasurementObjectKey::dbc(
+                DbcSourceId::new(1),
+                event.value.id(),
+                "Speed".into(),
+            ),
+        };
+        let reading = MeasurementReading::dbc(
+            DbcSignalRaw::Integer(DbcRawValue::Unsigned(u64::MAX)),
+            12.5,
+        );
+        let observation = MeasurementObservation::from_dbc_frame(&event, reading);
+        let sample = MeasurementSample::bind(&key, &key, &observation).unwrap();
+        assert_eq!(sample.key(), &key);
+        assert_eq!(sample.observation(), &observation);
+        assert_eq!(observation.timestamp, event.timestamp);
+        assert_eq!(observation.provenance.can_event_id(), Some(event.id));
+        assert_eq!(reading.raw(), Some(MeasurementScalar::Unsigned(u64::MAX)));
+        assert_eq!(reading.physical(), Some(MeasurementScalar::Float(12.5)));
+        assert_eq!(reading.raw().unwrap().integer_key(), None);
+
+        let mut foreign = key.clone();
+        foreign.source.data_generation += 1;
+        assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
+        foreign = key.clone();
+        foreign.source.artifact_revision += 1;
+        assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
+        foreign = key.clone();
+        foreign.object = MeasurementObjectKey::dbc(
+            DbcSourceId::new(2),
+            event.value.id(),
+            "Speed".into(),
+        );
+        assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
+
+        // Reopening the same logical source in another project cannot alias
+        // the previous project/session, even if the remaining IDs are equal.
+        host.close_project(project);
+        let other_project = host.open_project(&[SourceId::new(1)]).unwrap();
+        let other_session = start(&mut host, other_project);
+        assert_ne!(other_session.project(), session.project());
+        foreign = key.clone();
+        foreign.source.session = other_session;
+        assert!(MeasurementSample::bind(&key, &foreign, &observation).is_none());
+        host.close_project(other_project);
+
+        let mut wrong_event = event;
+        wrong_event.channel = ChannelId::new(99);
+        let wrong = MeasurementObservation::from_dbc_frame(&wrong_event, reading);
+        assert!(MeasurementSample::bind(&key, &key, &wrong).is_none());
+        wrong_event = event;
+        wrong_event.id.source = SourceId::new(99);
+        let wrong = MeasurementObservation::from_dbc_frame(&wrong_event, reading);
+        assert!(MeasurementSample::bind(&key, &key, &wrong).is_none());
+    }
+
+    #[test]
+    fn quality_states_never_invent_raw_or_physical_values() {
+        for reading in [
+            MeasurementReading::Invalid,
+            MeasurementReading::Stale,
+            MeasurementReading::Unavailable,
+            MeasurementReading::Gap,
+        ] {
+            assert_eq!(reading.raw(), None);
+            assert_eq!(reading.physical(), None);
+        }
+        let event = frame();
+        let observation =
+            MeasurementObservation::from_dbc_frame(&event, MeasurementReading::Invalid);
+        assert_eq!(observation.timestamp, event.timestamp);
+        assert_eq!(observation.provenance.can_event_id(), Some(event.id));
+    }
+
     #[test]
     fn dbc_identity_includes_resource_typed_message_and_signal() {
         let standard = CanId::standard(0x123).unwrap();
