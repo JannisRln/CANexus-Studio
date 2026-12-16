@@ -276,12 +276,13 @@ impl<'a> MeasurementSample<'a> {
     #[must_use]
     pub fn bind(
         key: &'a MeasurementKey,
-        observed_source: MeasurementSourceId,
+        observed_key: &MeasurementKey,
         observation: &'a MeasurementObservation,
     ) -> Option<Self> {
-        if key.source != observed_source {
+        if key != observed_key {
             return None;
         }
+        let observed_source = observed_key.source;
         let matches = match (&key.object, observation.provenance) {
             (
                 MeasurementObjectKey::Dbc(object),
