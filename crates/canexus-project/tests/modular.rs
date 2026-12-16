@@ -32,6 +32,7 @@ fn page(id: &str, title: &str) -> WorkspaceDefinition {
             widgets: vec![],
             nodes: vec![],
             floating_groups: vec![],
+            minimized: Vec::new(),
         }],
     )
     .unwrap()

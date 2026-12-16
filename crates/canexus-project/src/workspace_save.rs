@@ -1242,6 +1242,7 @@ mod project_save_tests {
                 widgets: Vec::new(),
                 nodes: Vec::new(),
                 floating_groups: Vec::new(),
+                minimized: Vec::new(),
             }],
         )
         .unwrap()

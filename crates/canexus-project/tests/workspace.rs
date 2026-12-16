@@ -64,6 +64,7 @@ fn page() -> WorkspacePage {
             width: 800,
             height: 600,
         }],
+        minimized: Vec::new(),
     }
 }
 
@@ -80,6 +81,7 @@ fn calibration() -> WorkspacePage {
             active: 0,
         }],
         floating_groups: Vec::new(),
+        minimized: Vec::new(),
     }
 }
 
@@ -425,4 +427,92 @@ fn duplicate_page_remaps_every_widget_and_is_transactional() {
     let before = model.clone();
     assert!(model.apply(duplicate(mapping)).is_err());
     assert_eq!(model, before);
+}
+
+#[test]
+fn minimized_widgets_keep_identity_and_settings_until_explicit_removal() {
+    use canexus_project::WorkspaceCommand as Command;
+
+    let mut workspace = WorkspaceDefinition::new("analysis".into(), vec![page()]).unwrap();
+    workspace
+        .apply(Command::MinimizeWidget {
+            widget: "monitor".into(),
+        })
+        .unwrap();
+    let page = &workspace.pages()[0];
+    assert_eq!(page.minimized, ["monitor"]);
+    assert!(page.widgets.iter().any(|widget| widget.id == "monitor"));
+    // The emptied "right" tabs node and its split are pruned.
+    assert_eq!(page.root.as_deref(), Some("left"));
+    // Minimizing twice is a no-op; restoring docks it again in place.
+    workspace
+        .apply(Command::MinimizeWidget {
+            widget: "monitor".into(),
+        })
+        .unwrap();
+    workspace
+        .apply(Command::RestoreWidget {
+            widget: "monitor".into(),
+            tabs: "left".into(),
+        })
+        .unwrap();
+    let page = &workspace.pages()[0];
+    assert!(page.minimized.is_empty());
+    assert_eq!(page.widgets[2].id, "monitor");
+    assert!(page.nodes.iter().any(|node| matches!(node,
+        DockNode::Tabs { id, widgets, .. } if id == "left" && widgets.contains(&"monitor".to_string()))));
+
+    // A minimized widget can be removed explicitly.
+    workspace
+        .apply(Command::MinimizeWidget {
+            widget: "trace-b".into(),
+        })
+        .unwrap();
+    workspace
+        .apply(Command::RemoveWidget {
+            widget: "trace-b".into(),
+        })
+        .unwrap();
+    let page = &workspace.pages()[0];
+    assert!(page.minimized.is_empty());
+    assert!(!page.widgets.iter().any(|widget| widget.id == "trace-b"));
+}
+
+#[test]
+fn minimized_widgets_persist_and_invalid_placement_is_rejected() {
+    use canexus_project::WorkspaceCommand as Command;
+
+    let mut workspace =
+        WorkspaceDefinition::new(PAGE_A.into(), vec![portable_page(page(), PAGE_A)]).unwrap();
+    workspace
+        .apply(Command::MinimizeWidget {
+            widget: "trace-a".into(),
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("canexus.toml");
+    std::fs::write(&path, PROJECT).unwrap();
+    canexus_project::WorkspaceEdit::open(&path)
+        .unwrap()
+        .save(Some(&workspace))
+        .unwrap();
+    let loaded = canexus_project::load(&path)
+        .unwrap()
+        .definition
+        .workspace
+        .unwrap();
+    assert!(loaded.same_portable_layout(&workspace));
+    assert_eq!(loaded.pages()[0].minimized, ["trace-a"]);
+
+    // Docked and minimized at once, or unknown, is invalid.
+    let mut both = page();
+    both.minimized = vec!["monitor".into()];
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![both]).is_err());
+    let mut unknown = page();
+    unknown.minimized = vec!["missing".into()];
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![unknown]).is_err());
+    // An unplaced widget is still invalid: every widget is visible somewhere.
+    let mut orphan = page();
+    orphan.widgets.push(widget("orphan", "builtin.trace", ""));
+    assert!(WorkspaceDefinition::new("analysis".into(), vec![orphan]).is_err());
 }

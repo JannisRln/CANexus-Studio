@@ -59,6 +59,17 @@ pub enum WorkspaceCommand {
         page: String,
         tabs: String,
     },
+    /// Parks a docked widget in its page toolbar, keeping identity and
+    /// configuration.
+    MinimizeWidget {
+        widget: String,
+    },
+    /// Docks a minimized widget again on its own page.
+    RestoreWidget {
+        widget: String,
+        tabs: String,
+    },
+    /// Permanently deletes a docked or minimized widget instance.
     RemoveWidget {
         widget: String,
     },
@@ -94,6 +105,7 @@ impl WorkspaceDefinition {
                     widgets: Vec::new(),
                     nodes: Vec::new(),
                     floating_groups: Vec::new(),
+                    minimized: Vec::new(),
                 });
             }
             WorkspaceCommand::DuplicatePage {
@@ -133,6 +145,12 @@ impl WorkspaceDefinition {
                         }
                         *active = 0;
                     }
+                }
+                for widget in &mut copy.minimized {
+                    *widget = ids
+                        .get(widget)
+                        .ok_or_else(|| invalid("missing minimized widget ID mapping"))?
+                        .clone();
                 }
                 copy.id.clone_from(&id);
                 copy.name = name;
@@ -233,6 +251,30 @@ impl WorkspaceDefinition {
                 let instance = detach_widget(&mut pages[source], index)?;
                 insert_widget(&mut pages[target], tabs, instance)?;
             }
+            WorkspaceCommand::MinimizeWidget { widget } => {
+                let (page, _) = widget_index(&pages, &widget)?;
+                let page = &mut pages[page];
+                if page.minimized.contains(&widget) {
+                    return Ok(());
+                }
+                undock(page, &widget)?;
+                page.minimized.push(widget);
+            }
+            WorkspaceCommand::RestoreWidget { widget, tabs } => {
+                let (page, index) = widget_index(&pages, &widget)?;
+                let page = &mut pages[page];
+                let Some(slot) = page.minimized.iter().position(|id| id == &widget) else {
+                    return Ok(());
+                };
+                page.minimized.remove(slot);
+                // Re-dock in place: the instance keeps its position in the
+                // page's widget order.
+                let instance = page.widgets.remove(index);
+                insert_widget(page, tabs, instance)?;
+                if let Some(restored) = page.widgets.pop() {
+                    page.widgets.insert(index, restored);
+                }
+            }
             WorkspaceCommand::RemoveWidget { widget } => {
                 let (page, index) = widget_index(&pages, &widget)?;
                 detach_widget(&mut pages[page], index)?;
@@ -304,6 +346,17 @@ fn insert_widget(
 
 fn detach_widget(page: &mut WorkspacePage, index: usize) -> Result<WidgetInstance, LoadError> {
     let instance = page.widgets.remove(index);
+    if let Some(slot) = page.minimized.iter().position(|id| id == &instance.id) {
+        page.minimized.remove(slot);
+    } else {
+        undock(page, &instance.id)?;
+    }
+    Ok(instance)
+}
+
+/// Removes a widget's dock placement and prunes the emptied tabs node,
+/// leaving the instance itself on the page.
+fn undock(page: &mut WorkspacePage, widget: &str) -> Result<(), LoadError> {
     let mut empty_tabs = None;
     let mut found = false;
     for node in &mut page.nodes {
@@ -315,7 +368,7 @@ fn detach_widget(page: &mut WorkspacePage, index: usize) -> Result<WidgetInstanc
         else {
             continue;
         };
-        if let Some(index) = widgets.iter().position(|widget| widget == &instance.id) {
+        if let Some(index) = widgets.iter().position(|id| id == widget) {
             found = true;
             widgets.remove(index);
             if widgets.is_empty() {
@@ -334,7 +387,7 @@ fn detach_widget(page: &mut WorkspacePage, index: usize) -> Result<WidgetInstanc
     if let Some(id) = empty_tabs {
         prune_empty_tabs(page, &id)?;
     }
-    Ok(instance)
+    Ok(())
 }
 
 fn prune_empty_tabs(page: &mut WorkspacePage, id: &str) -> Result<(), LoadError> {

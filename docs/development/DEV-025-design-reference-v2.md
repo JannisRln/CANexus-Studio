@@ -205,3 +205,19 @@ Owner request (chat): per REQ-XCP-UX-001 the XCP tabs become independent widgets
 
 Evidence: local Linux fmt, workspace Clippy and `canexus-studio` tests (1102 + 36 passed, including template validity, catalog grouping, single-tool kinds, page linking and explicit adoption); Xvfb check of the XCP submenu, template creation and live route sharing between DAQ Configuration and Session Manager. Not covered: save/reopen, float/redock in a native window, Windows, Light theme, DPI and accessibility.
 
+#### Follow-up: persistent widgets, minimize and explicit delete (2026-12-16)
+
+Owner decision [DEV-DEC-045](DECISIONS.md): every created widget keeps its identity and settings until the user explicitly deletes it.
+
+| Element | Implementation | State |
+|---|---|---|
+| Portable model | `WorkspacePage::minimized` (page file key `minimized = [ids]`); every widget is docked exactly once or minimized. Commands `MinimizeWidget`, `RestoreWidget`; `RemoveWidget` deletes docked or minimized instances; page duplication remaps minimized IDs. | Implemented |
+| Tab chrome | Grip, Minimize, Maximize, More (⋯). The maximized chrome row offers the same. No one-click close. | Implemented |
+| More menu | Rename… (modal, validated, Enter/Cancel; from draft #493), Duplicate, Delete… (confirmation naming the widget). | Implemented |
+| Minimized-widget toolbar | Row below the page strip (root and detached windows), icon plus title per widget; click restores into the page's first tabs group, context menu offers Restore/Rename/Duplicate/Delete. Hidden when empty. | Implemented; flyout preview open |
+| No silent loss | A panel removed from the dock without a command is captured as minimized. Minimized widgets get no renderer binding or view subscriptions. | Implemented |
+| Restore location | Restores into the page's first tabs group, not the exact former split position. | Gap |
+| TX-owning widgets | No TX-owning widget is in the studio catalog yet; REQ-UX-028 status badge pending with it. | Not applicable yet |
+
+Evidence: `canexus-project` tests (new minimize/restore/delete and persistence/validation tests) and `canexus-studio` tests (minimize/restore identity, capture without loss, duplicate and explicit delete, toolbar rendering) passed locally on Linux; Xvfb check of the tab chrome, More menu, rename, delete confirmation, minimize and restore. Not covered: Windows, detached-window dialogs (they open in the main window), keyboard-only flow, Light theme, DPI and accessibility tree.
+
