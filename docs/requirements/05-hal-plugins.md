@@ -50,7 +50,7 @@ Native dynamic ABI choice; plugin discovery locations; signed/verified plugin po
 | ID | Status | Requirement |
 |---|---|---|
 | REQ-PLG-010 | Accepted | Provide a publicly documented, versioned plugin SDK for independent external developers. |
-| REQ-HAL-008 | Accepted | Portable ECU project logical channels are mapped to concrete hardware in user/machine-local settings. |
+| REQ-HAL-008 | Accepted | Portable ECU project logical channels are mapped to concrete hardware in user/machine-local settings. Automatically fill missing mappings when supported discovery determines an unambiguous assignment; on explicit new-project creation, seed matching logical channels and local mappings when hardware is unambiguous. Preserve saved mappings, allow manual correction, and leave ambiguous cases unresolved. Discovery and assignment do not start measurement or authorize TX. |
 | REQ-PLG-011 | Proposed | Publish example plugins, compatibility diagnostics, SDK migration guidance and a test harness. |
 
 Acceptance: an external developer builds a protocol or device plugin without modifying CANexus source; incompatible plugin fails with clear diagnostics; the same project maps logical CAN1 to different physical adapters on Windows/Linux; unresolved mapping cannot silently transmit.

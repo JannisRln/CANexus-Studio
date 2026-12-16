@@ -1,5 +1,30 @@
 # Implementation status
 
+## DEV-017 / DEV-012 / DEV-025 — XCP runtime sessions, ECU objects and widget ECU context (2026-12-15/16)
+
+- In Progress; owner/session: XCP requirements/design follow-up session; branch `claude/kind-wozniak-m76y2d`.
+- Merged into main, each from its exact head after all checks passed:
+
+  | PR | Merge commit | Exact head | Content |
+  |---|---|---|---|
+  | #476 | `0b5cd93` | `de752267` | Connection supervisor |
+  | #478 | `9080263` | `14257b88` | Multi-ECU `Sessions` |
+  | #479 | `1b188e6` | `28fa390` | Typed ECU objects and widget ECU context |
+  | #480 | `5ca06e9` | `4725069` | Per-generation preparation: identity, verified predefined DAQ start, health-check deferral fix, `[identity]` contract |
+
+  Post-merge main CI on `0b5cd93`, `9080263` and `1b188e6` passed. Details: [DEV-017 note](DEV-017-xcp-connection-policy.md) increments 1–6 and the [DEV-025 note](DEV-025-xcp-ecu-context.md).
+- Current increment on base `5ca06e9`:
+  - Widget-local Symbol Explorer rail with Pinned/Auto-hide, Ctrl+Shift+E, kept explorer state and runtime-only lifetime (REQ-XCP-UX-003, partial).
+  - Owned files: `crates/canexus-studio/src/project_pages/xcp.rs` and `xcp/explorer.rs` (rail hunks only).
+  - No requirement or task status promoted.
+- Open:
+  - Docking-level collapse, auto-hide and floating explorer, which need the DEV-024/025 host owner because Craft-next disables collapse.
+  - The `[daq]` provider schema.
+  - The page default ECU field (DEV-029).
+  - Desktop binding of `Sessions`.
+  - Plot and recording gap provenance.
+  - Native screenshots, keyboard and DPI evidence.
+
 ## CI — Desktop workflow intermittent-failure hardening (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/ci-desktop-flakes`, base main `d0933079` (after #473). Owned scope: `.github/workflows/craft-desktop-proof.yml` (Linux test packages), `crates/canexus-studio/packaging/test_windows_accessibility.ps1` (docking command enable wait, keyboard traversal budget), `crates/canexus-studio/packaging/test_x11_workflow.py` (portal request detection). No product code, assertion or requirement change.
@@ -22,6 +47,7 @@
 - Goal: reject incompatible clock resolution, discontinuous timestamps and contradictory timestamp/sequence ordering in comparisons, while preserving valid reverse reference comparisons and equal-tick events. Local checkout DNS and Rust toolchain unavailable; exact-head CI required. No requirement or task promotion.
 - Implemented in `5957eb3834f5b9a5e2cd74af42f6f0aeac15e094`: shared comparison clock fence, two regression tests covering row, signal and reference comparisons. [Semantic Trace register](DEV-025-semantic-trace.md#increment-16--clock-continuity-in-change-comparisons-2026-12-16). Static review only; rustfmt, Clippy, build, tests and native CI pending. Remaining: upstream positional loss, reference history gaps, revision/stale qualification, whole-history/chronological comparisons and separate delta columns. Integration handoff: merge only after exact-head checks and current base/review gates pass, then verify main CI.
 - Initial CI run [49724935438](https://github.com/JannisRln/CANexus-Studio/actions/runs/49724935438) failed formatting on both platforms; project-state passed. Exact rustfmt hunk applied in `2b168044`; native desktop run [49724935427](https://github.com/JannisRln/CANexus-Studio/actions/runs/49724935427) passed on the original head only. Repositioned this entry next to existing Trace evidence to avoid conflicting top-of-file additions on main. Fresh exact-head CI still required.
+- Exact-head workspace CI [49734856188](https://github.com/JannisRln/CANexus-Studio/actions/runs/49734856188) and native desktop [49734856254](https://github.com/JannisRln/CANexus-Studio/actions/runs/49734856254) passed on `5708c1bc`. Reconciled current main `2617287683300c261484ba5c4a7f3171109565ca` without changing the product patch; fresh combined-revision checks required before integration.
 
 ## DEV-025 — Semantic Trace change highlighting/Changed only per visual contract (2026-12-15)
 
@@ -1164,3 +1190,52 @@ Owner-authorized integration of #466, #462 and #469 against main `d0933079`: sha
 - Fix-and-merge checkpoint (2026-12-15 20:10 CET): head `ff4e2eeb` workspace CI [49585385601](https://github.com/JannisRln/CANexus-Studio/actions/runs/49585385601) failed Formatting on both OSes; project-state passed. Exact import layout corrected in `b98e46fb`. Native [49585385570](https://github.com/JannisRln/CANexus-Studio/actions/runs/49585385570) Windows passed, Linux failed CANopen EDS/PDO virtual SDO write/readback (Unauthorized), outside project-open fixture; cause not established, no authorization or test weakening. Windows recovery and script engine passed that revision. Main `d0933079b93ca424d23bb32bb7ed394b40bef33b` incorporated; only shared STATUS overlaps. Fresh exact-combined checks required; no claim of merge readiness or completed acceptance.
 
 Integration candidate: prior combined head `8636376f` failed only the two reported Rustfmt hunks in xcp.rs before Clippy/build/test. Both corrected at `7b8f43d8`; added combined stale-root/ELF-rebuild regression. PR #469 advanced to `c9540368` with current-main reconciliation and evidence only; integrated its complete history and retained its evidence. Original PRs #466/#462/#469 remain open until combined exact-head checks pass and main integration is confirmed.
+
+## DEV-001 — Project-state dependency validation follow-up (2026-12-15)
+
+- In Progress; owner/session: ChatGPT dependency-validation session; branch `fix/DEV-001-validate-task-dependencies`, base `34bd4078`. Owned scope: `scripts/check_project_state.py`, `tests/test_project_state_graph.py`, dependency-graph documentation in `docs/development/README.md`. No product requirement, Rust, DBC or recording changes; DEV-001's previously verified baseline remains Done.
+- Acceptance: reject unknown task references and dependency cycles in the canonical backlog with actionable diagnostics, keep named external prerequisites and the valid graph/output unchanged, and exercise positive and negative regression fixtures in the existing cross-platform project-state CI. No integration claimed until exact-revision CI passes.
+- Implementation: `graphlib.TopologicalSorter` checks all tracked task dependencies; unknown references include the referring task and ID, and cycle diagnostics follow the dependency-graph arrow direction. Seven focused Python 3.13.5 tests passed locally on Linux using SHA-verified copies of the original and updated source/test files (five new regression tests, two existing tests); `py_compile` passed. Full repository checkout unavailable (DNS), so canonical repository validation and Windows/Linux CI remain pending. No Rust files changed.
+- All four workspace jobs of CI 49452914457 passed on the previous candidate; main subsequently advanced to eb4c53f3. Preserved the new autonomous-development rules and concurrent status entries; fresh combined-revision workspace CI required before integration.
+- Pre-integration evidence: CI 49459496942 passed for previous candidate at head `98dff1f65ab3567d00901b16cb1577783562562b`; not evidence for the combined revision.
+
+
+## DEV-029 — Local channel map failure atomicity (2026-12-15)
+
+- In Progress; owner/session: ChatGPT local-channel-map session; branch `fix/DEV-029-local-map-transaction`, base `7d256e0b`. Owns `crates/canexus-project/src/channel_map.rs` and `crates/canexus-project/tests/channel_map.rs` only, plus this evidence entry. No overlap with open PRs at selection. REQ-PROJ-012, REQ-HAL-008 and DEV-DEC-020. Existing mapping identity, TX authorization, local store schema and last-writer-wins policy remain unchanged.
+- Acceptance: rejected oversized mutations and missing-entry removals preserve the complete prior map, including existing label-only projects; reject non-regular store targets before reading, retain documented regular-file symlink replacement behavior, and test each regression. DEV-029 remains In Progress; no requirement status promotion.
+- Implemented rollback preservation for pre-existing label-only projects and no-op missing-channel removal, plus metadata checks before opening and on the file handle, retaining bounded reads and regular-file symlink semantics. Five Rust regression tests added. Linux Python fixture verification: 1,048,576-byte TOML, 257 project entries, no free bytes; regular-file symlink replacement and socket/FIFO metadata checks passed. These are not Rust test results. DNS prevents local repository clone, no Rust toolchain. Exact-head workspace and native CI pending; [native validation note](native-validation/DEV-029-local-map-transaction.md). No task or requirement promoted.
+- CI repair: workspace run 49454432121 stopped at Rustfmt on both platforms; project-state, script engine 49454432087 and native desktop 49454432237 passed on the previous candidate. Applied both exact formatting hunks and reconciled concurrent main eb4c53f3 without source overlap. Fresh combined-revision checks required.
+- Pre-integration evidence: CI 49459429290; Script engine 49459429177; Virtual desktop app 49459429145 passed for previous candidate at head `dba578f651d7e3a2d6f6721269a94d3c881cbab7`; not evidence for the combined revision.
+
+
+## DEV-029 — Automatic hardware mapping (2026-12-15)
+
+- In Progress; owner/session: ChatGPT hardware auto-mapping; branch `feat/DEV-029-automatic-hardware-mapping`, base `7d256e0b`. Owner direction: automatically assign discovered hardware, including new projects. REQ-HAL-008, REQ-PROJ-012, CR-007; supersede the no-automatic-assignment clause of DEV-DEC-020, not its storage/identity or TX boundaries. Scope: desktop project creation, discovery event, channel-map worker and deterministic fixtures. No DBC, recording, capture or TX engine changes. #445 separately owns the headless local map failure-atomicity correction; no dependency on that increment.
+- Acceptance: one unambiguous Vector adapter can seed a newly created project's logical channels and machine-local mappings; existing projects may fill missing mappings only when all candidates resolve uniquely and saved assignments/drafts are retained. No default automatic transmit/start, no guessed bus timing, no ambiguity fallback. Discovery/IO stay on workers. Existing no-hardware root-only flow remains. Workspace and native CI required; physical-device acceptance separate.
+
+- Implemented: read-only discovery in the new-project worker, generated portable CAN channels and persisted local selectors, one-shot automatic discovery/mapping on project open and successful discovery, worker-side revalidation against the current local store. Existing mappings and unsaved drafts remain authoritative; ambiguous/incompatible or multi-adapter discovery without a pinned identity does not guess. Initial Vector-only scope; classic CAN at 500 kbit/s is an editable default, not measured bus timing. No hardware open, automatic capture or TX. Five new Rust tests (four mapping fixtures, one complete creation worker fixture); existing no-hardware creation test injects an empty/failing discovery. Source review performed via connector; local checkout unavailable (DNS), Cargo/Rustfmt/Clippy/build/tests not executed locally. Exact-revision workspace/native CI and physical qualification pending.
+- CI repair: workspace run 49455401975 stopped at Rustfmt on both platforms; project-state passed and native desktop run 49455401964 and Windows layout recovery 49455402018 passed on the previous candidate. Applied the exact logged formatting hunks and reconciled concurrent main eb4c53f3 without source overlap. Fresh combined-revision checks required.
+- Pre-integration evidence: CI 49459381094; Virtual desktop app 49459381102; Windows layout recovery 49459381108 passed for previous candidate at head `9405fd4fe3d6e558fa8d8a8dc2268f35ee0b1710`; not evidence for the combined revision.
+
+## Combined integration checkpoint — DEV-001 / DEV-029 (2026-12-15)
+
+- Combine previously green independent increments #442, #445 and #447 in existing PR #447, preserving all original commits and scopes. Base `45c63bb96e4cd3cba200c30f36a12fae57d4542f`. No source overlap with intervening main changes or between increments; only append-only STATUS reconciled. Full combined workspace, script, native desktop and layout recovery gates required; physical hardware remains unqualified. No merge or task completion claimed.
+
+## DEV-039 — Diagnostics panel authorization hint and readable state (2026-12-14)
+
+- In Progress; owner/session: Diagnostics UX session; branch `claude/dev-039-diagnostics-ux`, base `ebb79138`. Owned scope: `canexus-studio/src/diagnostics_panel.rs`, `diagnostics.rs` (`blocked_reason`, `session_label`, blocked message text). No overlap with open PR #432.
+- UX fixes (REQ-DIAG-006/007, REQ-UX-025): the request editor now warns "Not authorized: …" before sending when the current toggles would block the request, using the same `Authorization::permits` check as the send path; sending still records the blocked attempt without transmitting. History entries no longer read "Blocked: Blocked: …". The session is shown as Default/Programming/Extended/0xNN instead of the Rust debug name. Raw hex input marks unparsable text as invalid and sends on Enter. A blocked attempt is no longer repeated as a red error below the editor; it is selected in the history. Authorization semantics are unchanged; no requirement promoted.
+- Local: `rustfmt` (stable) only; the pinned Rust 1.100.0 toolchain and crates.io are not reachable from this session, so build, Clippy and tests are not run locally. Exact-head CI pending; no native GUI session.
+
+## DEV-009 — Explicit long diagnostic dispatch (2026-12-14)
+
+- In Progress; owner/session: M1 diagnostic qualification; branch `feat/DEV-009-dispatch-long-diagnostics`, base `c914b541`. Scope: existing DEV-009 diagnostic workflow, report-runner evidence validation/tests and DEV-009 benchmark documentation; no desktop or Core changes. PR #429 and the widget-search scope do not overlap; no competing capture implementation.
+- REQ-ARCH-035 / REQ-CORE-005: expose the existing sustained and burst diagnostic profiles as explicit manual Actions choices, preserve PR smoke and improve report evidence. Hosted diagnostics are not dedicated reference-host qualification. Local checkout DNS and Cargo unavailable; no Rust or performance test results claimed.
+- Initial PR #432 head `c24884a1` passed the DEV-009 diagnostic smoke and workspace CI workflows. Updated against `ecb74146` to reconcile parallel STATUS edits; new exact-revision CI required before integration. No long-run results claimed.
+
+## Combined non-XCP integration checkpoint — DEV-001 / DEV-009 / DEV-029 / DEV-039 (2026-12-16)
+
+- Owner requested review and integration of open non-XCP PRs; XCP PRs and existing XCP changes are excluded. Integration candidate #447 preserves the original heads of #442 and #445 (already ancestors), #435 and #432 and incorporates current main `2a45bdd70b5733f8c18f87c183de6d3831c233b8`. Previous exact-head workspace, desktop, layout-recovery, script and diagnostic smoke workflows passed as applicable; those results do not qualify this new combined revision.
+- Reconcile only the two overlapping desktop contexts (retain Trace-provider sync and XCP symbol cleanup) and append all STATUS evidence. Assign hardware-mapping decision DEV-DEC-038 because main already owns DEV-DEC-036 for Semantic Trace and the concurrent excluded XCP PR #476 uses DEV-DEC-037; preserve both unchanged. No XCP implementation, authorization policy or requirement-status promotion.
+- Fresh Windows/Linux workspace, native desktop, Windows layout recovery, script engine and DEV-009 diagnostic smoke gates required before merge. Physical hardware, manual GUI and long-run/reference-host qualification remain open. No local Rust execution claimed.

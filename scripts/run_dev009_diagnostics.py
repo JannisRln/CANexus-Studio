@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+from statistics import median
 import time
 from datetime import datetime, timezone
 
@@ -135,6 +136,37 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True, timeout=30).strip()
 
 
+def summarize_memory_windows(samples):
+    """Report sampled RSS medians, never infer missing time-window evidence."""
+    windows = ((300, 600), (1500, 1800))
+    values = [[], []]
+    first = [None, None]
+    last = [None, None]
+    for elapsed, rss in samples:
+        for index, (start, end) in enumerate(windows):
+            if start <= elapsed < end:
+                values[index].append(rss)
+                first[index] = elapsed if first[index] is None else first[index]
+                last[index] = elapsed
+    summaries = []
+    for index, (start, end) in enumerate(windows):
+        # Allow one second of edge sampling jitter. Counts and covered span
+        # remain visible; this does not assert continuous sampling.
+        covered = (first[index] is not None and first[index] <= start + 1
+                   and last[index] >= end - 1)
+        summaries.append({
+            "start_s": start, "end_s_exclusive": end,
+            "samples": len(values[index]), "first_sample_s": first[index],
+            "last_sample_s": last[index], "edge_coverage": covered,
+            "median_rss_bytes": median(values[index]) if values[index] else None,
+        })
+    early, late = summaries
+    growth = None
+    if early["edge_coverage"] and late["edge_coverage"]:
+        growth = late["median_rss_bytes"] - early["median_rss_bytes"]
+    return {"early": early, "late": late, "sampled_median_growth_bytes": growth}
+
+
 def run_trial(binary, directory, rate, duration_ms, queue, check_rate, workload):
     import psutil
 
@@ -144,6 +176,7 @@ def run_trial(binary, directory, rate, duration_ms, queue, check_rate, workload)
     timed_out = False
     samples = 0
     peak_rss = None
+    memory_samples = []
     last_cpu = None
     timeout = duration_ms / 1000 * 2 + 60
     with (directory / "stdout.txt").open("w") as out, (directory / "stderr.txt").open("w") as err, (directory / "resources.jsonl").open("w") as resource:
@@ -163,6 +196,8 @@ def run_trial(binary, directory, rate, duration_ms, queue, check_rate, workload)
                     resource.write(json.dumps({"elapsed_s": elapsed, "rss_bytes": memory,
                                                "cpu_seconds": last_cpu}) + "\n")
                     samples += 1
+                    if 300 <= elapsed < 600 or 1500 <= elapsed < 1800:
+                        memory_samples.append((elapsed, memory))
                 except psutil.NoSuchProcess:
                     break
                 time.sleep(0.25)
@@ -188,6 +223,7 @@ def run_trial(binary, directory, rate, duration_ms, queue, check_rate, workload)
         "command": args, "exit_code": process.returncode, "timeout": timed_out,
         "elapsed_s": elapsed, "resource_samples": samples,
         "sampled_peak_rss_bytes": peak_rss, "last_sampled_cpu_seconds": last_cpu,
+        "memory_windows": summarize_memory_windows(memory_samples),
         "metrics": metrics, "failures": failures,
         "diagnostic_pass": not failures, "reference_qualification": False,
     }

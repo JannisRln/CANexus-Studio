@@ -1044,8 +1044,8 @@ fn run_discovery(service: &mut AppService, driver: DriverSource) -> Result<Disco
             std::time::Instant::now() + Duration::from_secs(60),
         )
         .map_err(|error| describe_refusal(&error))?;
-    // The Discover button is the explicit user action; the grant is project
-    // scoped, read-only and never implies a capture start.
+    // Discover and explicit new-project creation both permit read-only discovery.
+    // The grant is project scoped and never implies a capture start.
     service
         .grant(client, Scope::Project(project), Permission::Discover)
         .map_err(|error| describe_refusal(&error))?;
@@ -1349,13 +1349,17 @@ impl HardwareUi {
         };
     }
 
-    /// Adopts a finished discovery. Cheap and non-blocking.
-    pub fn poll(&mut self) {
+    /// Adopts a finished discovery. Returns true on a successful new result.
+    /// Cheap and non-blocking.
+    pub fn poll(&mut self) -> bool {
         let Discovery::Running(receiver) = &self.discovery else {
-            return;
+            return false;
         };
         match receiver.try_recv() {
-            Ok(Ok(found)) => self.adopt(found),
+            Ok(Ok(found)) => {
+                self.adopt(found);
+                return true;
+            }
             Ok(Err(message)) => {
                 self.setups.clear();
                 self.discovery = Discovery::Failed(message);
@@ -1366,9 +1370,10 @@ impl HardwareUi {
                 self.discovery = Discovery::Failed("Discovery thread ended unexpectedly".into());
             }
         }
+        false
     }
 
-    fn adopt(&mut self, found: Discovered) {
+    pub(crate) fn adopt(&mut self, found: Discovered) {
         self.clear_project_modes();
         self.setups = (0..found.channels.len().min(MAX_DISCOVERED))
             .map(ChannelSetup::initial)

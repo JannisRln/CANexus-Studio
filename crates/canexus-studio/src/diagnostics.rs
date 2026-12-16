@@ -409,13 +409,24 @@ fn describe_error(error: &UdsError) -> String {
 fn blocked_message(request: &Request) -> String {
     match request {
         Request::Raw { sid, .. } => format!(
-            "Blocked: unmodelled raw service 0x{sid:02X} needs \"Allow unmodelled raw services\". Nothing was sent."
+            "Unmodelled raw service 0x{sid:02X} needs \"Allow unmodelled raw services\". Nothing was sent."
         ),
         other => format!(
-            "Blocked: {} (SID 0x{:02X}) is state-changing. Enable \"Allow state-changing requests\" to send it. Nothing was sent.",
+            "{} (SID 0x{:02X}) is state-changing. Enable \"Allow state-changing requests\" to send it. Nothing was sent.",
             service_name(other),
             other.sid()
         ),
+    }
+}
+
+/// Human-readable name of a diagnostic session for status display.
+#[must_use]
+pub fn session_label(session: SessionType) -> String {
+    match session {
+        SessionType::Default => "Default".into(),
+        SessionType::Programming => "Programming".into(),
+        SessionType::Extended => "Extended".into(),
+        SessionType::Other(code) => format!("0x{code:02X}"),
     }
 }
 
@@ -705,6 +716,14 @@ impl Diagnostics {
     #[must_use]
     pub fn ecu_session(&self) -> SessionType {
         self.server.session()
+    }
+
+    /// Explains why `request` would be blocked by the current authorization,
+    /// or `None` when it may be sent. Uses the same check as [`Self::submit`],
+    /// so the editor can warn before anything is attempted.
+    #[must_use]
+    pub fn blocked_reason(&self, request: &Request) -> Option<String> {
+        (!self.authorization().permits(request)).then(|| blocked_message(request))
     }
 
     /// Configured DIDs with their current data.
@@ -1112,6 +1131,43 @@ mod tests {
         assert_eq!(written.p2_used(), written.p2_star);
         let did = diag.dids().into_iter().find(|d| d.did == 0x0100).unwrap();
         assert_eq!(did.data, [9, 9, 9]);
+    }
+
+    #[test]
+    fn blocked_reason_matches_the_send_gate_without_sending() {
+        let mut diag = Diagnostics::new();
+        let write = FormState {
+            service: Service::WriteDid,
+            did: "0100".into(),
+            data: "01".into(),
+            ..FormState::default()
+        };
+        let request = write.build().unwrap();
+        let reason = diag
+            .blocked_reason(&request)
+            .expect("write needs authorization");
+        assert!(reason.contains("Allow state-changing"), "{reason}");
+        assert!(
+            !reason.starts_with("Blocked"),
+            "outcome text adds the prefix"
+        );
+        assert!(diag.history().is_empty(), "checking must not send");
+        let read = request_from_bytes(&[0x22, 0xf1, 0x90]).unwrap();
+        assert_eq!(diag.blocked_reason(&read), None);
+        diag.set_allow_state_changing(true);
+        assert_eq!(diag.blocked_reason(&request), None);
+        let raw = request_from_bytes(&[0x85, 0x01]).unwrap();
+        assert!(diag
+            .blocked_reason(&raw)
+            .is_some_and(|m| m.contains("Allow unmodelled raw services")));
+    }
+
+    #[test]
+    fn session_labels_are_readable() {
+        assert_eq!(session_label(SessionType::Default), "Default");
+        assert_eq!(session_label(SessionType::Programming), "Programming");
+        assert_eq!(session_label(SessionType::Extended), "Extended");
+        assert_eq!(session_label(SessionType::Other(0x40)), "0x40");
     }
 
     #[test]

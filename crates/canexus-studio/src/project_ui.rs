@@ -38,8 +38,9 @@ use eframe::egui;
 #[cfg(test)]
 use canexus_project::load;
 
-use crate::channel_map_ui::ChannelMapUi;
+use crate::channel_map_ui::{initial_vector_assignments, save_initial_assignments, ChannelMapUi};
 use crate::dbc_library::ChannelScope;
+use crate::hardware_source::{self, ChannelRow, Discovered};
 use crate::project_navigation::{self, Navigation};
 use crate::project_start::{self, PathInput, RecentEdit, RecentProject, RecentProjects};
 
@@ -129,7 +130,14 @@ type OpenedProject = (
     Option<Navigation>,
     Option<String>,
     Result<Vec<RecentProject>, String>,
+    Option<Discovered>,
 );
+
+struct CreateRequest {
+    name: String,
+    mapping_store: Option<PathBuf>,
+    discover: fn() -> Result<Discovered, String>,
+}
 
 struct ProjectJob {
     receiver: mpsc::Receiver<Result<OpenedProject, String>>,
@@ -159,7 +167,7 @@ impl ProjectJob {
         typed: PathBuf,
         navigation_dir: Option<PathBuf>,
         recent_store: Option<PathBuf>,
-        create_name: Option<String>,
+        create: Option<CreateRequest>,
     ) -> Self {
         let label = typed.display().to_string();
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -167,10 +175,31 @@ impl ProjectJob {
         let spawned = thread::Builder::new()
             .name("project-load".into())
             .spawn(move || {
-                let candidate = match create_name {
-                    Some(name) => project_start::create_manifest(&typed, &name),
-                    None if typed.is_dir() => Ok(typed.join("canexus.toml")),
-                    None => Ok(typed),
+                let (candidate, assignments, discovery, mapping_store) = match create {
+                    Some(request) => {
+                        // Discovery is read-only and stays on the project worker.
+                        let discovery = (request.discover)().ok();
+                        let assignments = discovery
+                            .as_ref()
+                            .map(|found| initial_vector_assignments(&found.channels))
+                            .unwrap_or_default();
+                        let names: Vec<_> =
+                            assignments.iter().map(|(name, _)| name.clone()).collect();
+                        let candidate = if names.is_empty() {
+                            project_start::create_manifest(&typed, &request.name)
+                        } else {
+                            project_start::create_manifest_with_channels(
+                                &typed,
+                                &request.name,
+                                &names,
+                            )
+                        };
+                        (candidate, assignments, discovery, request.mapping_store)
+                    }
+                    None if typed.is_dir() => {
+                        (Ok(typed.join("canexus.toml")), Vec::new(), None, None)
+                    }
+                    None => (Ok(typed), Vec::new(), None, None),
                 };
                 let result = candidate
                     .and_then(|path| {
@@ -181,7 +210,7 @@ impl ProjectJob {
                     .and_then(|file| {
                         let (project, editor) = WorkspaceEdit::open_project(&file)
                             .map_err(|error| error.to_string())?;
-                        let (navigation, warning) = match navigation_dir.as_deref() {
+                        let (navigation, mut warning) = match navigation_dir.as_deref() {
                             Some(dir) => match project_navigation::load(dir, &file) {
                                 Ok(navigation) => (navigation, None),
                                 Err(error) => {
@@ -190,12 +219,46 @@ impl ProjectJob {
                             },
                             None => (None, None),
                         };
+                        let mapping_note = if assignments.is_empty() {
+                            discovery
+                                .as_ref()
+                                .filter(|found| !found.channels.is_empty())
+                                .map(|_| {
+                                    "Detected hardware is ambiguous or exceeds the supported channel limit; configure channels manually.".to_owned()
+                                })
+                        } else {
+                            let outcome = match mapping_store.as_deref() {
+                                Some(path) => {
+                                    match save_initial_assignments(path, &project, &assignments) {
+                                        Ok(true) => "Local hardware assignments saved.".to_owned(),
+                                        Ok(false) => {
+                                            "Existing local assignments retained; review them."
+                                                .to_owned()
+                                        }
+                                        Err(error) => {
+                                            format!("Local hardware assignments not saved: {error}")
+                                        }
+                                    }
+                                }
+                                None => "No per-user mapping store is available.".to_owned(),
+                            };
+                            Some(format!(
+                                "Created {} logical CAN channels at the editable 500 kbit/s default; verify bus timing before Start. {outcome}",
+                                assignments.len()
+                            ))
+                        };
+                        if let Some(note) = mapping_note {
+                            warning = Some(match warning {
+                                Some(previous) => format!("{previous} {note}"),
+                                None => note,
+                            });
+                        }
                         let recent = project_start::remember(
                             recent_store.as_deref(),
                             &file,
                             &project.definition.name,
                         );
-                        Ok((project, editor, navigation, warning, recent))
+                        Ok((project, editor, navigation, warning, recent, discovery))
                     });
                 let _ = sender.send(result);
             });
@@ -373,6 +436,7 @@ pub struct ProjectUi {
     recent_query: String,
     job: Option<ProjectJob>,
     open: Option<LoadedProject>,
+    initial_discovery: Option<Discovered>,
     scripts: RefCell<crate::script_ui::ScriptUi>,
     script_draft: Option<Vec<String>>,
     /// DBC priority list with channel scopes; equals the saved list until edited.
@@ -441,6 +505,7 @@ impl ProjectUi {
             recent_query: String::new(),
             job: None,
             open: None,
+            initial_discovery: None,
             scripts: RefCell::new(crate::script_ui::ScriptUi::with_store(
                 store_path
                     .as_deref()
@@ -532,6 +597,19 @@ impl ProjectUi {
             return Err(error.to_owned());
         }
         Ok(Some((project, self.channels.rows())))
+    }
+
+    /// Supplies a completed new-project discovery to the hardware setup host.
+    pub(crate) fn take_initial_discovery(&mut self) -> Option<Discovered> {
+        self.initial_discovery.take()
+    }
+
+    /// Offers a discovery snapshot to the local mapping worker without
+    /// modifying the portable project or any unsaved channel definitions.
+    pub(crate) fn offer_auto_mapping(&mut self, devices: &[ChannelRow]) {
+        if !self.workspace_busy() && !self.channel_draft_dirty() && !self.save_recovery_required {
+            self.channels.offer_auto_mapping(devices);
+        }
     }
 
     /// Identity of the currently loaded/saved mapping state.
@@ -1283,8 +1361,17 @@ impl ProjectUi {
         }
     }
 
-    /// Starts creating a root-only project in the selected folder on a worker.
+    /// Creates a root manifest, optionally seeded by read-only hardware discovery.
     pub(crate) fn request_create(&mut self, directory: &str, name: &str) {
+        self.request_create_with_discovery(directory, name, hardware_source::discover);
+    }
+
+    fn request_create_with_discovery(
+        &mut self,
+        directory: &str,
+        name: &str,
+        discover: fn() -> Result<Discovered, String>,
+    ) {
         let directory = directory.trim();
         if self.workspace_busy()
             || self.configuration_dirty()
@@ -1303,7 +1390,11 @@ impl ProjectUi {
             PathBuf::from(directory),
             self.navigation_dir.clone(),
             self.recent.store.clone(),
-            Some(name.to_owned()),
+            Some(CreateRequest {
+                name: name.to_owned(),
+                mapping_store: self.channels.store_path().map(Path::to_path_buf),
+                discover,
+            }),
         ));
     }
 
@@ -1363,6 +1454,7 @@ impl ProjectUi {
             self.symbol_draft = None;
             self.symbol_generation = self.symbol_generation.wrapping_add(1);
             self.open = None;
+            self.initial_discovery = None;
             self.workspace_edit = None;
             self.script_draft = None;
             self.dbc_picker = Default::default();
@@ -1403,7 +1495,8 @@ impl ProjectUi {
         if let Some(result) = self.job.as_ref().and_then(ProjectJob::poll) {
             self.job = None;
             match result {
-                Ok((project, editor, navigation, warning, recent)) => {
+                Ok((project, editor, navigation, warning, recent, discovery)) => {
+                    self.initial_discovery = discovery;
                     self.recent.opened(
                         recent,
                         project.instance.project_file(),
@@ -1651,7 +1744,9 @@ impl ProjectUi {
                         Some(self.creating),
                         true,
                     )
-                    .on_hover_text("Create a root-only canexus.toml in a project folder")
+                    .on_hover_text(
+                        "Create canexus.toml; automatically assign unambiguous detected hardware",
+                    )
                     .clicked()
                     {
                         self.show_new_project(true);
@@ -4388,7 +4483,9 @@ mod tests {
         let directory = root.path().join("fresh");
         let store = root.path().join("local").join("channel-map.toml");
         let mut ui = ProjectUi::with_store_path(Some(store));
-        ui.request_create(directory.to_str().unwrap(), "Fresh ECU");
+        ui.request_create_with_discovery(directory.to_str().unwrap(), "Fresh ECU", || {
+            Err("No fixture hardware".into())
+        });
         let deadline = Instant::now() + Duration::from_secs(10);
         while ui.poll().is_none() {
             assert!(Instant::now() < deadline, "project creation timed out");
@@ -4399,6 +4496,76 @@ mod tests {
         assert!(project.definition.workspace.is_none());
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
         assert_eq!(ui.recent.entries[0].name, "Fresh ECU");
+    }
+
+    #[test]
+    fn new_project_with_detected_hardware_creates_portable_channels_and_local_assignments() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("fresh");
+        let store = root.path().join("local").join("channel-map.toml");
+        let mut ui = ProjectUi::with_store_path(Some(store.clone()));
+        ui.request_create_with_discovery(directory.to_str().unwrap(), "Fresh ECU", || {
+            Ok(Discovered {
+                driver: hardware_source::DriverSource::VectorDriver,
+                channels: vec![
+                    ChannelRow {
+                        device: canexus_hardware::Device {
+                            device_id: 4711,
+                            channel: 4,
+                            controller: 2,
+                            capabilities: 1,
+                        },
+                    },
+                    ChannelRow {
+                        device: canexus_hardware::Device {
+                            device_id: 4711,
+                            channel: 7,
+                            controller: 0,
+                            capabilities: 0,
+                        },
+                    },
+                ],
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.poll().is_none() {
+            assert!(Instant::now() < deadline, "project creation timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let found = ui.take_initial_discovery().unwrap();
+        assert_eq!(found.channels.len(), 2);
+        while ui.channels.is_busy() {
+            ui.poll();
+            assert!(Instant::now() < deadline, "mapping load timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let (project, mappings) = ui.hardware_setup().unwrap().unwrap();
+        assert!(project.definition.workspace.is_none());
+        assert_eq!(project.definition.channels.len(), 2);
+        for name in ["CAN1", "CAN2"] {
+            let channel = &project.definition.channels[name];
+            assert_eq!(channel.kind, ChannelKind::Can);
+            assert_eq!(channel.bitrate, 500_000);
+            assert_eq!(channel.data_bitrate, None);
+        }
+        let expected = ["controller:0", "controller:2"];
+        for (row, controller) in mappings.iter().zip(expected) {
+            assert_eq!(row.label, crate::channel_map_ui::StateLabel::Mapped);
+            let selector = row.selector.as_ref().unwrap();
+            assert_eq!(selector.device(), "4711");
+            assert_eq!(selector.channel(), Some(controller));
+        }
+        assert!(
+            hardware_source::project_channels(project, mappings, &found.channels)
+                .unwrap()
+                .iter()
+                .all(|request| !request.transmit())
+        );
+        let manifest = std::fs::read_to_string(directory.join("canexus.toml")).unwrap();
+        assert!(!manifest.contains("4711"));
+        assert!(!manifest.contains("controller:"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        assert!(store.is_file());
     }
 
     #[test]
