@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-044 — Common measurement object identity (2026-12-16)
+
+- In Progress; owner/session: ChatGPT; branch `feat/DEV-044-measurement-object-key`; base `3081634b4c2eae14646d39f3338ba9c7c9fa0d88`. Owned scope: Core measurement identity, desktop signal store/Graphics/Numeric selection keys, tests and this status entry. ADR-008 / DEV-DEC-042; DEV-028 Done, DEV-011 remains In Progress. This independently executable increment preserves DBC decoding, UI and persisted bindings; no new protocol acquisition or authorization.
+- REQ-MEAS-001/002/021: object identity foundation only; full project/session/artifact-generation fencing, typed samples, shared acquisition and provider routing remain open. No requirement promotion. Local Git checkout cannot resolve GitHub; Cargo/Rustfmt unavailable. Exact-head CI required.
+
 ## DEV-025 — Icon-led action buttons (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/affectionate-bell-oqdi8b`; base `09789a2`. Owned scope: `toolbar_icons.rs`, `design_system/components.rs` button/menu helpers and icon-only call-site conversions in panel modules (no behaviour, command or authorization changes). No overlap with #488 (Trace history) or #492 (firmware docs).
