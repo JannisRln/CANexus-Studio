@@ -35,6 +35,7 @@ use canexus_core::{
     },
     event::{ChannelId, Observed, RawEventId},
     measurement::{
+        history::{fair_capacity, HistorySample, LiveHistory, PushOutcome, DEFAULT_HISTORY_BYTES},
         MeasurementObjectKey as SignalKey, MeasurementObservation, MeasurementReading,
         MeasurementScalar,
     },
@@ -109,6 +110,16 @@ impl Sample {
     }
 }
 
+impl HistorySample for Sample {
+    fn time(&self) -> f64 {
+        self.t
+    }
+
+    fn is_valid(&self) -> bool {
+        self.valid()
+    }
+}
+
 /// Static description of a selected signal.
 #[derive(Clone, Debug)]
 pub struct SeriesMeta {
@@ -145,88 +156,66 @@ pub struct Series {
     pub meta: SeriesMeta,
     /// Source and channel the samples were observed on.
     pub bus: Bus,
-    samples: VecDeque<Sample>,
-    capacity: usize,
-    /// Samples overwritten because the ring was full.
-    pub evicted: u64,
-    /// Invalid samples stored so far.
-    pub invalid: u64,
-    /// Most recent sample, valid or not.
-    pub latest: Option<Sample>,
-}
-
-/// Result of [`Series::push`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PushOutcome {
-    /// Stored without losing data.
-    Stored,
-    /// Stored; the oldest sample was overwritten.
-    Evicted,
-    /// Rejected: older than the newest stored sample.
-    OutOfOrder,
+    history: LiveHistory<Sample>,
 }
 
 impl Series {
     /// Creates an empty ring of `capacity` samples (at least one).
     #[must_use]
     pub fn new(meta: SeriesMeta, bus: Bus, capacity: usize) -> Self {
-        let capacity = capacity.max(1);
         Self {
             meta,
             bus,
-            samples: VecDeque::with_capacity(capacity.min(1024)),
-            capacity,
-            evicted: 0,
-            invalid: 0,
-            latest: None,
+            history: LiveHistory::new(capacity),
         }
     }
 
     /// Appends a sample, keeping the ring bounded and time-ordered.
     pub fn push(&mut self, sample: Sample) -> PushOutcome {
-        if self.samples.back().is_some_and(|last| sample.t < last.t) {
-            return PushOutcome::OutOfOrder;
-        }
-        let mut outcome = PushOutcome::Stored;
-        if self.samples.len() == self.capacity {
-            self.samples.pop_front();
-            self.evicted += 1;
-            outcome = PushOutcome::Evicted;
-        }
-        if !sample.valid() {
-            self.invalid += 1;
-        }
-        self.samples.push_back(sample);
-        self.latest = Some(sample);
-        outcome
+        self.history.push(sample)
+    }
+
+    /// Independent most recent sample, valid or not.
+    #[must_use]
+    pub fn latest(&self) -> Option<&Sample> {
+        self.history.latest()
+    }
+
+    /// Samples evicted from this series, not capture loss.
+    #[must_use]
+    pub fn evicted(&self) -> u64 {
+        self.history.evicted()
+    }
+
+    /// Invalid samples admitted so far.
+    #[must_use]
+    pub fn invalid(&self) -> u64 {
+        self.history.invalid()
     }
 
     /// Retained samples in time order.
     #[must_use]
     pub fn samples(&self) -> &VecDeque<Sample> {
-        &self.samples
+        self.history.samples()
     }
 
     /// Number of retained samples.
     #[allow(clippy::len_without_is_empty)]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.samples.len()
+        self.samples().len()
     }
 
     /// Oldest and newest retained sample time.
     #[must_use]
     pub fn time_range(&self) -> Option<(f64, f64)> {
-        Some((self.samples.front()?.t, self.samples.back()?.t))
+        self.history.time_range()
     }
 
     /// Last sample at or before `t` (zero-order hold).
     #[must_use]
     pub fn sample_at(&self, t: f64) -> Option<&Sample> {
-        let after = self.samples.partition_point(|sample| sample.t <= t);
-        after
-            .checked_sub(1)
-            .and_then(|index| self.samples.get(index))
+        self.history.sample_at(t)
     }
 
     /// Value-table label of a sample.
@@ -337,7 +326,8 @@ impl StoreState {
         Self {
             selection: Vec::new(),
             series: Vec::new(),
-            capacity,
+            capacity: fair_capacity::<Sample>(DEFAULT_HISTORY_BYTES, MAX_SERIES, capacity)
+                .expect("default history budget covers the bounded series count"),
             counters: Counters::default(),
             origin: None,
             newest_t: None,
@@ -417,7 +407,7 @@ impl StoreState {
     /// (data time only).
     #[must_use]
     pub fn age_of(&self, series: &Series) -> Option<f64> {
-        let latest = series.latest?;
+        let latest = series.latest()?;
         Some((self.newest_t? - latest.t).max(0.0))
     }
 
@@ -1018,12 +1008,12 @@ mod tests {
         let throttle = series(&state, &throttle);
         let last_event = &events[12];
         assert_eq!(
-            throttle.latest.unwrap().observation.timestamp,
+            throttle.latest().unwrap().observation.timestamp,
             last_event.timestamp
         );
-        assert_eq!(throttle.latest.unwrap().event_id(), Some(last_event.id));
+        assert_eq!(throttle.latest().unwrap().event_id(), Some(last_event.id));
         assert_eq!(throttle.len(), 4);
-        let sample = throttle.latest.unwrap();
+        let sample = throttle.latest().unwrap();
         assert_eq!(sample.value(), 9.0); // 0x12 * 0.5 %
         assert!(sample.valid());
         assert_eq!(
@@ -1034,7 +1024,7 @@ mod tests {
         assert_eq!(throttle.samples()[0].t, 0.0);
 
         let mode = series(&state, &mode);
-        let sample = mode.latest.unwrap();
+        let sample = mode.latest().unwrap();
         assert_eq!(
             sample.observation.reading.raw(),
             Some(MeasurementScalar::Unsigned(0x34))
@@ -1042,12 +1032,12 @@ mod tests {
         assert_eq!(mode.label_of(&sample), Some("Sport"));
 
         let selector = series(&state, &selector);
-        let sample = selector.latest.unwrap();
+        let sample = selector.latest().unwrap();
         assert_eq!(selector.label_of(&sample), Some("Block A"));
         // Multiplexing: m165 is active for 0xA5, m3 is not.
-        assert_eq!(series(&state, &temp).latest.unwrap().value(), 125.0);
+        assert_eq!(series(&state, &temp).latest().unwrap().value(), 125.0);
         assert!(state.series().iter().all(|s| s.meta.key != other));
-        assert_eq!(series(&state, &word).latest.unwrap().value(), 4240.5);
+        assert_eq!(series(&state, &word).latest().unwrap().value(), 4240.5);
         // The FD frame is the second of each round, 75 ms after the first.
         assert_eq!(series(&state, &temp).samples()[0].t, 0.075);
         let counters = state.counters();
@@ -1075,11 +1065,11 @@ mod tests {
         .unwrap();
         Decoder::default().process(&mut state, &[observed(short, 0, 0, 0)]);
         let series = series(&state, &key);
-        let sample = series.latest.unwrap();
+        let sample = series.latest().unwrap();
         assert!(!sample.valid() && sample.value().is_nan());
         assert_eq!(sample.observation.reading, MeasurementReading::Invalid);
         assert_eq!(sample.observation.reading.raw(), None);
-        assert_eq!(series.invalid, 1);
+        assert_eq!(series.invalid(), 1);
         assert_eq!(state.counters().decode_errors, 1);
     }
 
@@ -1095,7 +1085,7 @@ mod tests {
         Decoder::default().process(&mut state, &virtual_frames(12));
         let series = series(&state, &key);
         assert_eq!(series.len(), 5);
-        assert_eq!(series.evicted, 7);
+        assert_eq!(series.evicted(), 7);
         assert_eq!(state.counters().evicted_samples, 7);
         assert_eq!(state.counters().decoded_samples, 12);
         // The ring keeps the newest samples.
@@ -1202,7 +1192,7 @@ mod tests {
         assert!(state.series().is_empty());
         decoder.process(&mut state, &virtual_frames(2));
         assert_eq!(series(&state, &other_key).len(), 2);
-        assert_eq!(series(&state, &other_key).latest.unwrap().value(), 9.0);
+        assert_eq!(series(&state, &other_key).latest().unwrap().value(), 9.0);
     }
 
     #[test]
