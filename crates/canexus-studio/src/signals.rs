@@ -22,7 +22,10 @@ use canexus_core::{
         DbcSourceId,
     },
     event::{Observed, RawEventId},
-    measurement::MeasurementObjectKey as SignalKey,
+    measurement::{
+        subscriptions::{Capabilities, DeliveryMode, Registry, Request, RequestedRate},
+        MeasurementObjectKey as SignalKey,
+    },
 };
 use canexus_studio::design_system::{
     self,
@@ -459,12 +462,27 @@ impl GraphicsInstance {
     }
 }
 
-#[derive(Default)]
 struct ProjectGraphics {
     instances: Vec<GraphicsInstance>,
     active: Vec<(Panel, String, bool)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
+    subscriptions: Registry<SignalKey, Panel>,
+}
+
+impl Default for ProjectGraphics {
+    fn default() -> Self {
+        Self {
+            instances: Vec::new(),
+            active: Vec::new(),
+            target: None,
+            navigation_target: None,
+            subscriptions: Registry::new(
+                canexus_project::MAX_WORKSPACE_WIDGETS * MAX_SELECTED,
+                MAX_SELECTED,
+            ),
+        }
+    }
 }
 
 impl ProjectGraphics {
@@ -548,7 +566,17 @@ impl ProjectGraphics {
     fn reconcile(&mut self, slots: &[DbcSlot], hub: Option<&SignalHub>) {
         let mut wanted = Vec::<SeriesMeta>::new();
         let mut keys = HashSet::new();
+        let mut requests = Vec::new();
         for view in &mut self.instances {
+            let delivery = if self
+                .active
+                .iter()
+                .any(|(panel, _, numeric)| *panel == view.panel && *numeric)
+            {
+                DeliveryMode::Latest
+            } else {
+                DeliveryMode::History
+            };
             view.resolved.clear();
             view.unresolved.clear();
             view.resolved_bindings.clear();
@@ -557,7 +585,15 @@ impl ProjectGraphics {
             for binding in &view.bindings {
                 if let Some(meta) = resolve_binding(slots, binding) {
                     if keys.contains(&meta.key) || keys.len() < MAX_SELECTED {
-                        view.resolved.insert(meta.key.clone());
+                        if view.resolved.insert(meta.key.clone()) {
+                            requests.push(Request {
+                                owner: view.panel,
+                                key: meta.key.clone(),
+                                rate: RequestedRate::Passive,
+                                delivery,
+                                delivery_hz: None,
+                            });
+                        }
                         view.resolved_bindings
                             .insert(meta.key.clone(), binding.clone());
                         if keys.insert(meta.key.clone()) {
@@ -574,19 +610,46 @@ impl ProjectGraphics {
                 view.plot.set_display_settings(key, settings);
             }
         }
+        if let Err(error) = self.subscriptions.replace(
+            requests,
+            |_| Some(Capabilities::passive()),
+            |_| true,
+        ) {
+            // The previous acquisition set remains applied on failure.
+            for view in &mut self.instances {
+                view.resolved.retain(|key| {
+                    self.subscriptions.subscriptions().iter().any(|subscription| {
+                        subscription.request.owner == view.panel
+                            && &subscription.request.key == key
+                    })
+                });
+                view.plot.set_selection(view.resolved.clone());
+                view.drop_notice = Some((
+                    StatusKind::Error,
+                    format!("Measurement subscription rejected: {error:?}"),
+                ));
+            }
+            return;
+        }
+        let acquired: HashSet<_> = self
+            .subscriptions
+            .active()
+            .iter()
+            .map(|acquisition| &acquisition.key)
+            .collect();
         if let Some(hub) = hub {
             hub.with_state(|state| {
                 let unused: Vec<_> = state
                     .selection()
                     .iter()
-                    .filter(|meta| !keys.contains(&meta.key))
+                    .filter(|meta| !acquired.contains(&meta.key))
                     .map(|meta| meta.key.clone())
                     .collect();
                 for key in unused {
                     state.deselect(&key);
                 }
                 for meta in wanted {
-                    if !state.is_selected(&meta.key) {
+                    if acquired.contains(&meta.key) && !state.is_selected(&meta.key) {
                         let _ = state.select(meta);
                     }
                 }
