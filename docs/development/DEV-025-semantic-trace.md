@@ -201,3 +201,13 @@ Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for ex
 2. Remaining row context actions (Compare, Add to Graphics/Numeric); pin quality/timing (REQ-TRACE-063/065).
 3. Protocol-provider semantic grouping (UDS transactions, REQ-TRACE-064) with DEV-039.
 4. Extend the Trace View contract (signal/identity fields, hierarchies, settings UI) and qualify reload/over-budget behaviour natively with DEV-026.
+
+## Structured signal comparison values (2026-12-16)
+
+Branch `codex/dev-025-trace-signal-comparison-values`, based on main `26172876`. REQ-TRACE-069 partial. Integrate after #477 (clock continuity) and #481 (chronological page comparison).
+
+- `trace_signals::SignalValue` retains the unrounded decoded physical value alongside the existing display strings. Numeric deltas use the decoded floating-point values, not the rounded text. If rounded endpoints would conceal a nonzero delta, the compact transition displays the unrounded endpoints.
+- `trace_change::compare_signal_entries` returns borrowed previous/current values, unit, typed numeric or symbolic delta and raw-value change state. Both existing message summaries and signal-pin comparisons consume this model. Differing signal names/units, invalid or nonfinite values, and nonrepresentable numeric deltas are not comparable. Existing frame-continuity checks remain separate and unchanged in this branch.
+- Regression fixtures: `signal_comparison_preserves_unrounded_physical_delta` and `signal_comparison_separates_symbolic_and_incompatible_values`; existing comparison/pin tests retained. This prepares separate Previous/Current/Delta cells but does not yet add columns or change the persisted layout. No capture, query, recording or runtime changes.
+
+Verification: static review only; local cargo/rustfmt unavailable and clone DNS failure reproduced. Exact-head workspace, desktop and applicable platform CI required. No requirement or task promotion.
