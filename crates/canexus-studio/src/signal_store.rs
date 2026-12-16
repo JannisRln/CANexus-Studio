@@ -991,6 +991,9 @@ impl SignalHub {
     /// Chooses which acquisition path is decoded; switching clears samples.
     /// Returns true when the origin changed.
     pub fn set_active_origin(&self, origin: FeedOrigin) -> bool {
+        if self.shared.active_origin(origin) {
+            return false;
+        }
         let mut state = lock(&self.shared.state);
         let changed = self.shared.active.swap(origin as u8, Ordering::SeqCst) != origin as u8;
         if changed {
@@ -1577,6 +1580,82 @@ mod tests {
             hub.with_state(|state| state.series().first().map_or(0, Series::len)),
             0
         );
+    }
+
+    #[test]
+    fn replaced_producer_and_queued_old_epoch_cannot_enter_new_session() {
+        let hub = SignalHub::with_capacity(8).unwrap();
+        let (_, _, dbc) = demo_state(8);
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&dbc));
+            select(
+                state,
+                &dbc,
+                CanId::standard(0x123).unwrap(),
+                "Throttle",
+            );
+        });
+        let template = hub.feed(FeedOrigin::Live);
+        let old = template.bind_fixture();
+        let (old_producer, old_epoch) = old.admission().unwrap();
+        let fresh = template.bind_fixture();
+        assert!(old.admission().is_none());
+        let before = hub.with_state(|state| state.data_generation());
+        old.reset();
+        old.retire();
+        assert_eq!(hub.with_state(|state| state.data_generation()), before);
+
+        // Model a producer that passed admission immediately before replacement.
+        old.sender
+            .try_send(Chunk {
+                epoch: old_epoch,
+                origin: FeedOrigin::Live,
+                producer: old_producer,
+                events: virtual_frames(2),
+                timeline_ns: None,
+            })
+            .unwrap_or_else(|_| panic!("fixture queue full"));
+        fresh.submit(&virtual_frames(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let count = hub.with_state(|state| state.series().first().map_or(0, Series::len));
+            if count != 0 {
+                assert_eq!(count, 1);
+                break;
+            }
+            assert!(Instant::now() < deadline, "decoder did not run");
+            thread::sleep(Duration::from_millis(2));
+        }
+        hub.with_state(|state| {
+            let series = &state.series()[0];
+            let key = series.measurement_key().unwrap();
+            assert_eq!(key.source.session, fresh.producer.unwrap().session);
+            assert_eq!(key.source.data_generation, before);
+        });
+    }
+
+    #[test]
+    fn catalog_replacement_retires_old_series_and_changes_generation() {
+        let (mut state, library, dbc) = demo_state(8);
+        let key = select(
+            &mut state,
+            &dbc,
+            CanId::standard(0x123).unwrap(),
+            "Throttle",
+        );
+        let mut decoder = Decoder::default();
+        decoder.process(&mut state, &virtual_frames(1));
+        assert_eq!(series(&state, &key).len(), 1);
+        let revision = state.artifact_revision;
+        let generation = state.data_generation();
+        state.set_dbc(Arc::clone(&dbc));
+        assert_eq!(state.artifact_revision, revision);
+        assert_eq!(series(&state, &key).len(), 1);
+        state.set_dbc(library.snapshot());
+        assert_ne!(state.artifact_revision, revision);
+        assert_ne!(state.data_generation(), generation);
+        assert!(state.series().is_empty());
+        assert!(state.is_selected(&key));
     }
 
     #[test]
