@@ -1106,7 +1106,7 @@ impl SignalWorkspace {
             };
             for series in state.series() {
                 let age_s = state.effective_age(series);
-                let view = match series.latest {
+                let view = match series.latest().copied() {
                     None => LatestView {
                         text: "no data".to_owned(),
                         raw: String::new(),
@@ -1818,7 +1818,7 @@ fn numeric_rows(
             .filter(|series| series.meta.key == meta.key)
         {
             let age_s = state.effective_age(series);
-            let sample = series.latest;
+            let sample = series.latest().copied();
             let value = match sample {
                 Some(sample) if sample.valid() && sample.value().is_finite() => {
                     let mut text = numeric_value(sample.value(), precision);
