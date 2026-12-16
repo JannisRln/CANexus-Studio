@@ -2172,11 +2172,24 @@ impl ProjectUi {
             });
             ui.add_space(Spacing::GutterSm.points());
             ui.separator();
-            // Decoding scopes do not touch hardware, so they stay editable
-            // while measuring.
-            let dbc_editable = !self.navigation_busy() && !self.workspace_busy();
-            ui.add_enabled_ui(dbc_editable, |ui| self.dbc_databases(ui));
+            self.show_database_editor(ui);
         });
+    }
+
+    /// Renders the project-owned DBC draft in an independent dockable widget.
+    pub(crate) fn database_configuration(&mut self, ui: &mut egui::Ui) {
+        if self.open.is_none() || self.close_pending {
+            ui.label("Open a project to configure databases.");
+            return;
+        }
+        design_system::native_scope(ui, |ui| self.show_database_editor(ui));
+    }
+
+    fn show_database_editor(&mut self, ui: &mut egui::Ui) {
+        // Decoding scopes do not touch hardware, so they stay editable
+        // while measuring. Both entry points share the same edit gates.
+        let editable = !self.navigation_busy() && !self.workspace_busy();
+        ui.add_enabled_ui(editable, |ui| self.dbc_databases(ui));
     }
 
     /// Project DBC list: priority order, channel scope, add and remove.
@@ -3741,6 +3754,15 @@ mod tests {
 
     #[test]
     fn measurement_configuration_lists_project_dbcs_with_their_channel() {
+        assert_database_listing(false);
+    }
+
+    #[test]
+    fn database_widget_lists_project_dbcs_with_their_channel() {
+        assert_database_listing(true);
+    }
+
+    fn assert_database_listing(database_only: bool) {
         fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
@@ -3769,7 +3791,11 @@ mod tests {
         let mut texts = Vec::new();
         for _ in 0..3 {
             let mut output = context.run_ui(input.clone(), |ui| {
-                project.measurement_configuration(ui, &[], false);
+                if database_only {
+                    project.database_configuration(ui);
+                } else {
+                    project.measurement_configuration(ui, &[], false);
+                }
             });
             output.textures_delta.clear();
             texts.clear();

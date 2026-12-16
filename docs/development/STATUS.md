@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-025 / DEV-029 — Database widget (2026-12-16)
+
+- In Progress; owner/session: ChatGPT, branch `feat/DEV-025-database-widget`, base `3081634b`. Owned scope: `project_pages.rs` catalog/view/lifecycle tests, `project_ui.rs` shared DBC editor/render tests and this status entry. Open PR #497 (J1939 scope/design) does not overlap.
+- Owner requests a dockable Database widget for CAN-channel DBC management. `builtin.database` version 1 uses the existing project-owned DBC draft and DEV-DEC-032 priority/channel scope editor, including project-relative file selection, reorder, reference removal, validation and explicit unified Save Project. The Measurement Configuration retains the same shared view under the accepted decision. No duplicate configuration, provider, session or DBC parser; no schema change or implicit writes. Multiple widget instances use independent workspace IDs, with no DBC data stored in their instance payloads. REQ-DBC-006, REQ-PROJ-011/012, REQ-UX-015/016/017/019/022/023 and REQ-GIT-004 remain at their existing status.
+- Added catalog/configuration and shared lifecycle fixtures, plus a render fixture for DBC paths and channel assignment in the standalone view. Existing priority/channel save/reload fixture remains applicable. Local checkout DNS and Cargo/Rustfmt unavailable; exact-head CI and native interaction qualification outstanding. No task or requirement promoted.
+
 ## DEV-025 — Icon-led action buttons (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/affectionate-bell-oqdi8b`; base `09789a2`. Owned scope: `toolbar_icons.rs`, `design_system/components.rs` button/menu helpers and icon-only call-site conversions in panel modules (no behaviour, command or authorization changes). No overlap with #488 (Trace history) or #492 (firmware docs).
