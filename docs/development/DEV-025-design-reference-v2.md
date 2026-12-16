@@ -211,12 +211,12 @@ Owner decision [DEV-DEC-045](DECISIONS.md): every created widget keeps its ident
 
 | Element | Implementation | State |
 |---|---|---|
-| Portable model | `WorkspacePage::minimized` (page file key `minimized = [ids]`); every widget is docked exactly once or minimized. Commands `MinimizeWidget`, `RestoreWidget`; `RemoveWidget` deletes docked or minimized instances; page duplication remaps minimized IDs. | Implemented |
+| Portable model | `WorkspacePage::minimized` (page file key `minimized = [ids]`) plus `anchors`; every widget is docked exactly once or minimized; anchors must name a minimized widget and another widget of the page. Commands `MinimizeWidget`, `RestoreWidget`; `RemoveWidget` deletes docked or minimized instances; page duplication remaps minimized IDs. | Implemented |
 | Tab chrome | Grip, Minimize, Maximize, More (⋯). The maximized chrome row offers the same. No one-click close. | Implemented |
 | More menu | Rename… (modal, validated, Enter/Cancel; from draft #493), Duplicate, Delete… (confirmation naming the widget). | Implemented |
 | Minimized-widget toolbar | Row below the page strip (root and detached windows), icon plus title per widget; click restores the widget, context menu offers Restore/Rename/Duplicate/Delete. Hidden when empty. | Implemented; flyout preview open |
 | No silent loss | A panel removed from the dock without a command is captured as minimized. Minimized widgets get no renderer binding or view subscriptions. | Implemented |
-| Restore location | Minimize records the widget's neighbour (a tab peer, or the adjacent group with split axis, ratio and side). Restore docks it back as a tab of that peer, or splits beside the peer's group (`RestoreWidget { split }`). The hint is session-local; after reopening, or when the neighbour is gone, it joins the page's first tabs group. Nested splits are approximated by splitting beside the neighbouring leaf group. | Implemented (session-local) |
+| Restore location | `MinimizeWidget` records a `RestoreAnchor` in the page file (`[[page.anchors]]` with `id`, `peer` and, for a split, `axis`, `ratio_per_mille`, `first`): the widget's tab peer, or the adjacent group of its parent split. `RestoreWidget` docks it back as a tab of the peer or splits beside the peer's group, also after reopening. Deleting or moving the peer drops the anchor; restore then uses the page's first tabs group. Nested splits are approximated by splitting beside the neighbouring leaf group. | Implemented |
 | Dialogs in detached windows | Rename and Delete open in the window that shows the widget's page; the main window handles the rest. | Implemented |
 | TX-owning widgets | No TX-owning widget is in the studio catalog yet; REQ-UX-028 status badge pending with it. | Not applicable yet |
 

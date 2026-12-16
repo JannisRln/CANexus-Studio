@@ -22,6 +22,7 @@ fn page(id: &str, name: &str) -> WorkspacePage {
         nodes: vec![],
         floating_groups: vec![],
         minimized: Vec::new(),
+        anchors: Vec::new(),
     }
 }
 

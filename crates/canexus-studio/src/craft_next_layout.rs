@@ -263,6 +263,7 @@ mod tests {
                 height: 300,
             }],
             minimized: Vec::new(),
+            anchors: Vec::new(),
         }
     }
 
