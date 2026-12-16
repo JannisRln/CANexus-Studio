@@ -5,6 +5,7 @@
 //! qualify it when binding acquisition. Never persist process-local catalog IDs.
 
 pub mod history;
+pub mod subscriptions;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
