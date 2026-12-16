@@ -286,19 +286,15 @@ fn section_name(names: &[u8], offset: usize) -> Result<&[u8], Error> {
 // Validate referenced string pools in one linear pass before gimli can scan
 // any suffix (including compilation-unit names and compilation directories).
 fn validate_string_pool(data: &[u8], limit: usize) -> Result<(), Error> {
-    let mut start = 0;
-    for end in memchr::memchr_iter(0, data) {
-        if end - start > limit {
-            return Err(Error::LimitExceeded);
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        // Preserve the work ceiling even for a malformed, very long string.
+        let scan = remaining.len().min(limit.saturating_add(1));
+        match memchr::memchr(0, &remaining[..scan]) {
+            Some(end) => remaining = &remaining[end + 1..],
+            None if remaining.len() > limit => return Err(Error::LimitExceeded),
+            None => return Err(Error::UnterminatedStringPool),
         }
-        start = end + 1;
-    }
-    let tail = data.len() - start;
-    if tail > limit {
-        return Err(Error::LimitExceeded);
-    }
-    if tail != 0 {
-        return Err(Error::UnterminatedStringPool);
     }
     Ok(())
 }
@@ -940,5 +936,46 @@ fn wide_number(number: Number) -> i128 {
     match number {
         Number::Signed(value) => i128::from(value),
         Number::Unsigned(value) => i128::from(value),
+    }
+}
+
+#[cfg(test)]
+mod string_pool_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_scan_matches_scalar_validation() {
+        fn scalar(data: &[u8], limit: usize) -> Result<(), Error> {
+            let mut run = 0;
+            for &byte in data {
+                if byte == 0 {
+                    run = 0;
+                } else {
+                    run += 1;
+                    if run > limit {
+                        return Err(Error::LimitExceeded);
+                    }
+                }
+            }
+            if run != 0 {
+                return Err(Error::UnterminatedStringPool);
+            }
+            Ok(())
+        }
+
+        for len in 0..=8 {
+            for bits in 0..(1usize << len) {
+                let data: Vec<u8> = (0..len).map(|i| ((bits >> i) & 1) as u8).collect();
+                for limit in 0..=9 {
+                    assert_eq!(validate_string_pool(&data, limit), scalar(&data, limit));
+                }
+                assert_eq!(
+                    validate_string_pool(&data, usize::MAX),
+                    scalar(&data, usize::MAX)
+                );
+            }
+        }
+        let long = vec![b'x'; 128 * 1024];
+        assert_eq!(validate_string_pool(&long, 16), Err(Error::LimitExceeded));
     }
 }
