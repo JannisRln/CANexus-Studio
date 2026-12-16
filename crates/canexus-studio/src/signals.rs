@@ -33,8 +33,8 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{
-        shadowed_by, ChannelScope, DbcEntry, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot, SignalDoc,
-        MAX_DBC_FILES,
+        shadowed_by, ChannelScope, DbcEntry, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot,
+        SignalDoc, MAX_DBC_FILES,
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
@@ -2144,7 +2144,14 @@ fn row_ui(
             let Some(slot) = slots.get(slot_index) else {
                 return;
             };
-            dbc_header(ui, slot_index, slot, slots.len(), actions, project_ids.contains(&slot.entry.id.get()));
+            dbc_header(
+                ui,
+                slot_index,
+                slot,
+                slots.len(),
+                actions,
+                project_ids.contains(&slot.entry.id.get()),
+            );
         }
         Row::Diagnostic(slot_index, index) => {
             let Some(diagnostic) = slots
@@ -2320,7 +2327,11 @@ fn dbc_header(
     let mut enabled = slot.enabled;
     if ui
         .add_enabled(!project_owned, egui::Checkbox::new(&mut enabled, ""))
-        .on_hover_text(if project_owned { "Change activation in the Database widget" } else { "Enabled; disabled DBCs keep their priority" })
+        .on_hover_text(if project_owned {
+            "Change activation in the Database widget"
+        } else {
+            "Enabled; disabled DBCs keep their priority"
+        })
         .changed()
     {
         actions.push(Action::SetEnabled(id, enabled));
@@ -2338,12 +2349,16 @@ fn dbc_header(
     .on_hover_text(format!("Source file: {source}"));
     let mut scope = slot.scope;
     if project_owned {
-        ui.weak(slot.scope.label()).on_hover_text("Manage assignments in Database");
+        ui.weak(slot.scope.label())
+            .on_hover_text("Manage assignments in Database");
     } else if scope_combo(ui, ("scope", id.get()), &mut scope) {
         actions.push(Action::SetScope(id, scope));
     }
     if ui
-        .add_enabled(!project_owned && index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
+        .add_enabled(
+            !project_owned && index > 0,
+            small_icon_button(ToolbarIcon::ArrowUp, "Up"),
+        )
         .on_hover_text("Higher priority wins ID collisions")
         .clicked()
     {
@@ -2359,7 +2374,10 @@ fn dbc_header(
         actions.push(Action::MoveDown(id));
     }
     if ui
-        .add_enabled(!project_owned, small_icon_button(ToolbarIcon::Delete, "Remove"))
+        .add_enabled(
+            !project_owned,
+            small_icon_button(ToolbarIcon::Delete, "Remove"),
+        )
         .clicked()
     {
         actions.push(Action::Remove(id));

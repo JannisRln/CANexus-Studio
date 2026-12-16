@@ -350,7 +350,10 @@ pub fn import_text(
         })
         .collect();
     messages.sort_by_key(|message| sort_key(message.can_id));
-    let signal_count = messages.iter().map(|message| message.message.signals.len()).sum();
+    let signal_count = messages
+        .iter()
+        .map(|message| message.message.signals.len())
+        .sum();
     Ok(DbcEntry {
         id,
         label,

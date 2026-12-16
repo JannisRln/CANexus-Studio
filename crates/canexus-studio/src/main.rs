@@ -1356,7 +1356,10 @@ impl Panels<'_> {
             return;
         };
         if let Some(view) = self.project_bindings.as_deref().and_then(|bindings| {
-            bindings.iter().find(|binding| binding.panel() == source)?.database_view()
+            bindings
+                .iter()
+                .find(|binding| binding.panel() == source)?
+                .database_view()
         }) {
             self.project.database_inspector(ui, view, self.signals);
             return;
