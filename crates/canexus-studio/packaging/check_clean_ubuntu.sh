@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-image="ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b"
+# The official Docker library image, pulled from its public ECR mirror: shared
+# CI runner addresses are often refused by Docker Hub's anonymous pull limits.
+# The pinned digest makes both registries serve the identical image.
+image="public.ecr.aws/docker/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b"
 
 if [[ $# -ne 1 || ! -f "$1" ]]; then
   echo "Usage: $0 /path/to/CANexus-Studio-linux-amd64.deb" >&2
