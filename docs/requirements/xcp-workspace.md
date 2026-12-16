@@ -61,3 +61,7 @@ Reuse current XCP renderer/worker and central services (including #392 and #414)
 ## Detailed owner-requested review completion (2026-12-15)
 
 [Modular storage contract](xcp-project-storage-contract.md), [lifecycle, search and missing-symbol matrix](xcp-session-lifecycle.md), [per-requirement acceptance and task traceability](xcp-acceptance.md), and [reference projects](examples/xcp/README.md) specify the detailed behavior behind the existing 23 accepted IDs. No ID or status promotion. The storage baseline is aligned with independently owned DEV-029 #456; provider extension field encodings remain explicit candidate integration contracts, not parallel schemas. Global Stop all suppresses opted-in XCP retries/DAQ until deliberate restart. Optional search metadata fields and common search component are included. [Design V2 screen catalog](../design/xcp-screens/README.md) supplies standalone reference states.
+
+## Owner extension — compiler and ABI providers (2026-12-16)
+
+[REQ-FW-001–020](firmware-providers.md) specify a shared canonical type model, standard enum/bitfield support, vendor extensions and per-operation validation, extending REQ-XCP-UX-004/005/008/014/015/017/019. All native views and consumers use the same validated representation. No new TX/identity policy or release scope.

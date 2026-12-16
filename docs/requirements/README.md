@@ -104,3 +104,7 @@ See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted produc
 ## Owner-approved XCP workspace and modular configuration (2026-12-15)
 
 - [XCP workspace and modular project requirements](xcp-workspace.md): REQ-XCP-UX-001–019 and REQ-GIT-011–015. Extends ADR-007/008/010/013/014 without changing release scope or TX authorization.
+
+## Owner-approved firmware provider and target ABI support (2026-12-16)
+
+- [Firmware, compiler and target ABI providers](firmware-providers.md): REQ-FW-001–020, canonical type model, standard enum/bitfield normalization, post-installable provider SDK, per-unit detection, safe access and qualification. Extends ADR-007 and the existing plugin/XCP contracts; no release or authorization scope change.
