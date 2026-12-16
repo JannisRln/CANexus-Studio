@@ -1,5 +1,7 @@
 # J1939 passive protocol plugin
 
+> Historical implementation evidence. The owner-confirmed target scope is now [REQ-J1939-007–010](../requirements/04-protocols.md) and [DEV-045](DEV-045-j1939-integration.md). The private window/traffic/history UI is not the target; preserve applicable bounded Core evidence and passive authorization. Active operations belong to the separate checked service.
+
 Branch: feat/j1939-passive-plugin. Status: partial implementation on branch.
 Core baseline verified on Windows/Linux at 47b9dfc; subsequent changes
 require exact-head CI. Offline CLI implemented; no desktop or public ABI.

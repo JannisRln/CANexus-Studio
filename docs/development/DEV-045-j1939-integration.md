@@ -1,0 +1,31 @@
+# DEV-045 — Integrated J1939
+
+Status: Planned. Owner direction DEV-DEC-046; REQ-J1939-001–010. Baseline 3081634b4c2eae14646d39f3338ba9c7c9fa0d88 (#496); #303, #322, #326, #342, #374, #387, #454, #495 integrated. No open PRs returned at baseline review. Existing branch names are not evidence of active ownership.
+
+## Work packages and ownership
+
+| Package | Scope / existing ownership | Dependencies / completion gate |
+|---|---|---|
+| A — route/session and data | DEV-017/029; reuse `protocol_plugin/j1939/{live,diagnostics,dbc}.rs`, `j1939.rs`, `plugin_ui/j1939.rs`. Extract session-owned read-only monitor and immutable projections; explicit logical channel and resource scope. | Authorization and generation fencing; shared decoding for compatible subscriptions, bounded snapshots, route isolation; no new TX capability in monitor. |
+| B — native widgets | DEV-025/022; refactor `plugin_ui/j1939/{workbench,timeline}.rs`, existing common catalog/dock/project adapters. | A; exactly Network Explorer and Diagnostics; observed ordinary PGN senders, claims/NAME/conflicts, DM1/DM2. Independent instances, minimize/restore, float, duplicate, delete, save/reopen; no private J1939 window or Timeline/PGN UI. Preserve useful bounded evidence internally. |
+| C — normal Trace | DEV-025/011/026; existing Trace semantic/combined, core PGN DBC catalog and shared codec. | A; typed derived events and source links; explicit canonical PGN lookup, unknown/ambiguous definitions, BAM/RTS/CTS, original retained frames. Extend common contract only as needed; no separate profile, fake frames, private history or public SDK freeze. |
+| D — requests and active transport | DEV-012/017; existing Interactive Generator host, scheduler, service and audit. | A; common request encoder/dispatcher, numeric/DBC PGNs, explicit local NAME/SA ownership, addressed/global destinations, one-shot and protected read-only cyclic jobs. Authorized own-endpoint RTS/CTS receive, bounded timeout and cleanup. Address claim and TP control transmissions only as part of explicit authorized operation, never from passive monitor. |
+| E — diagnostic operations | DEV-017/012/025; shared request service from D and Diagnostics from B. | B/D; DM1/DM2 requests, DM3/DM11 list clear/reset and DM22 individual clear/reset; exact scoped approval, explicit confirmation, acknowledgement correlation, no cyclic clears, preserve observed lists until new valid observations. |
+| F — qualification | DEV-009/022/025 and all packages. | Virtual and replay/offline fixtures, Windows/Linux native workflows, resource/queue tests, physical interoperability separately authorized. |
+
+Packages A–F are increments of DEV-045, not competing DEV tasks. Before implementation claim disjoint files on a branch and record exact head/ownership in STATUS. Shared host/schema changes must coordinate with existing owners. No package is marked Done.
+
+## Acceptance and evidence matrix
+
+| Requirement | Baseline / gap | Required test evidence (not run) |
+|---|---|---|
+| 001/003 | Header, NAME, Request, DM1/DM2 parser present | Existing round-trip and malformed fixtures plus route and ordinary sender inventory. |
+| 002/006 | Passive BAM/directed TP present; source refs first/last only in Message | Multi-sender, rewind, hold, ACK, abort, timeout, loss, 1785 bytes; exact constituent frame IDs or explicit unavailable; no guessed associations. |
+| 004/007 | Panel owns worker; private workbench | Shared monitor survives widget changes, independent instances; stale grant, route, project/replay generation and hidden-widget repaint tests; no TX. |
+| 005/008 | PGN-aware Core DBC catalog; normal Trace integration gap | PDU1/PDU2 lookup, source priority, same PGN different routes, missing/ambiguous resources, logical payload decode, normal mixed Trace, exact source navigation after eviction, raw unchanged. |
+| 009 | Request decode exists; generator service integration gap | Exact request encoding (PGN 59904, 3 little-endian bytes), numeric and DBC selection, source claim/conflict, invalid PGN, addressed/global, explicit cyclic read, deny unknown/unsafe cyclic, cancellation and no restore/duplicate start. |
+| 010 | Passive diagnostic inventory; active service gap | Virtual ECU positive/negative/busy/denied/timeout, DM22 own control response, wrong target/SPN/FMI/list/generation, reset acknowledgement not a cleared observation, DM2 independent, no request/TP response on foreign route. |
+| UX/PLG/GIT/TX | Shared contracts already exist in increments | Native keyboard/focus, non-color status, both themes/densities, 100/150/200% DPI, narrow/wide dock, save/reopen/worktree isolation, no permissions in project, Stop all and measurement stop even when hidden. |
+| DEV-009 / NET-014 | Bounds present, multi-widget budgets/SDK qualification open | Same-route decoder count remains one per compatible authorization scope; compare 0/1/2/4/8 views, queues, CPU, RSS, GUI responsiveness and loss under accepted reference load. No public SDK freeze before NET-014. |
+
+Protocol references for implementation validation: [Linux J1939](https://docs.kernel.org/networking/j1939.html), [UNECE historical J1939-73 reproduction](https://unece.org/fileadmin/DAM/trans/doc/2006/wp29/WP29-140-06e.pdf), [ISOBUS DM22 PGN](https://www.isobus.net/isobus/pGNAndSPN/2055?PGNAndSPN_sort=spn&type=PGN). These are orientation, not current normative SAE conformance evidence. Confirm applicable SAE revision and ECU behavior before hardware qualification. API documentation comments in English. Use AGENTS.md Rustfmt, Clippy, build, test and exact-revision CI gates. No tests were executed in this design increment.

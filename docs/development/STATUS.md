@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-045 — Integrated J1939 scope (2026-12-16)
+
+- Planned implementation; owner/session: ChatGPT design review; documentation branch `docs/DEV-045-j1939-integrated-scope`, base `3081634b` (#496). Owner confirmed two specialized widgets, common Trace and Interactive Generator, active requests and diagnostic reset scope (DEV-DEC-046; REQ-J1939-007–010).
+- Existing #303/#322/#326/#342/#374/#387 and #454/#495/#496 are baseline; preserve passive decoder and common host. [Work packages and acceptance](DEV-045-j1939-integration.md); [design](../design/j1939-integrated.md); [four HTML/SVG reference states](../design/j1939-screens/README.md). Historical private workbench docs remain evidence only. No competing UI, runtime, scheduler or project store.
+- Documentation-only scope; no Rust change, native test, benchmark, physical transmission or requirement verification. Implementation remains Planned; qualify per work package and exact-head CI.
+
 ## DEV-025 — Icon-led action buttons (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/affectionate-bell-oqdi8b`; base `09789a2`. Owned scope: `toolbar_icons.rs`, `design_system/components.rs` button/menu helpers and icon-only call-site conversions in panel modules (no behaviour, command or authorization changes). No overlap with #488 (Trace history) or #492 (firmware docs).

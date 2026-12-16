@@ -1,5 +1,7 @@
 # J1939 diagnostic observation timeline
 
+> Historical implementation evidence. The owner-confirmed target scope is now [REQ-J1939-007–010](../requirements/04-protocols.md) and [DEV-045](DEV-045-j1939-integration.md). The private window/traffic/history UI is not the target; preserve applicable bounded Core evidence and passive authorization. Active operations belong to the separate checked service.
+
 In progress: feat/j1939-diagnostic-timeline. Follow-up to merged PR #322.
 REQ-J1939-003/005 and REQ-UX-001/007/012 remain partial.
 
