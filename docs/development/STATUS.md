@@ -13,10 +13,12 @@
   | #480 | `5ca06e9` | `4725069` | Per-generation preparation: identity, verified predefined DAQ start, health-check deferral fix, `[identity]` contract |
 
   Post-merge main CI on `0b5cd93`, `9080263` and `1b188e6` passed. Details: [DEV-017 note](DEV-017-xcp-connection-policy.md) increments 1–6 and the [DEV-025 note](DEV-025-xcp-ecu-context.md).
-- Current increment on base `5ca06e9`:
-  - Widget-local Symbol Explorer rail with Pinned/Auto-hide, Ctrl+Shift+E, kept explorer state and runtime-only lifetime (REQ-XCP-UX-003, partial).
-  - Owned files: `crates/canexus-studio/src/project_pages/xcp.rs` and `xcp/explorer.rs` (rail hunks only).
+- #482 merged as `2617287` from exact head `13253c7`: widget-local Symbol Explorer rail (REQ-XCP-UX-003, partial). All six checks passed, including the native desktop workflow on Linux and Windows.
+- Current increment on base `2617287`: explicit curve and map declarations (`canexus_core::xcp::characteristic`, REQ-XCP-UX-009 partial; see [note](xcp-symbol-metadata.md)).
+  - Owned files: `crates/canexus-core/src/xcp/characteristic.rs`, the `characteristic` field in `xcp/metadata.rs`, `crates/canexus-core/tests/xcp_characteristic.rs`.
+  - Local Linux, Rust 1.100.0: `cargo fmt` and Clippy with `-D warnings` passed; `cargo test --locked --workspace --all-targets` 2628 passed, 0 failed, 57 ignored.
   - No requirement or task status promoted.
+- Owner decision needed for the page icon bar for collapsed widgets: Craft collapses to icons only `Node::Dock` edge columns, while pages store only split and tab trees (ADR-014). Edge docks in the page model are an architecture change.
 - Open:
   - Docking-level collapse, auto-hide and floating explorer, which need the DEV-024/025 host owner because Craft-next disables collapse.
   - The `[daq]` provider schema.
@@ -41,6 +43,11 @@
 - Root observation implementation and four additional tests committed; existing two-second single-worker scan checks root-only projects, separates external edit/unavailable state from dirty drafts, fences old root-baseline scan results after save, conservatively revokes tracked XCP monitors after root changes. Combined merge candidate incorporates main `61aa3d7bae73c1acb2466a21d37279e5ebddc06d` without replacing its STATUS entries. Eight new tests total; no local Rust execution. Modular/YAML monitoring, clean-object adoption, three-way root merge, conflict/resource UI, UNC and full XCP qualification remain open.
 
 
+## DEV-025 — Combined Trace comparison integration (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation (integrator); candidate on `codex/dev-025-trace-clock-continuity` / #477 from current main `73588082b197873e22641a7c3ef10cb8759d8bb5`. Preserve the exact individually green heads #477 `5b0ba649efdf2cc739b0601bf50cad99e8fa6ec1`, #481 `0770f266b8a6a59dd76934d783166b85e7bdb74d`, #483 `7d68ae02aa25474745d9fcd468ab0fec354501f3` as merge parents; source overlap limited to combining the clock fence/tests with structured signal comparisons in trace_change.rs. Retain all other source patches and concurrent main STATUS evidence. REQ-TRACE-069 partial; no requirement or task promotion.
+- Fresh combined exact-revision Windows/Linux workspace, desktop and Windows layout recovery gates required; no main merge before those checks pass. Separate signal columns, history-wide predecessor lookup, positional loss/revision fences and reference-host/native manual qualification remain open. Local Rust execution unavailable.
+
 ## DEV-025 — Trace comparison clock continuity (2026-12-16)
 
 - In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-clock-continuity`, base `2a45bdd70b5733f8c18f87c183de6d3831c233b8`. Owned scope: `crates/canexus-studio/src/trace_change.rs`, focused comparison fixtures and semantic Trace register. REQ-TRACE-069 partial. No capture, query, timing monitor or project schema changes. Dependencies: existing #473 comparison implementation and core timestamp contract; #432 and #447 remain independent.
@@ -48,6 +55,7 @@
 - Implemented in `5957eb3834f5b9a5e2cd74af42f6f0aeac15e094`: shared comparison clock fence, two regression tests covering row, signal and reference comparisons. [Semantic Trace register](DEV-025-semantic-trace.md#increment-16--clock-continuity-in-change-comparisons-2026-12-16). Static review only; rustfmt, Clippy, build, tests and native CI pending. Remaining: upstream positional loss, reference history gaps, revision/stale qualification, whole-history/chronological comparisons and separate delta columns. Integration handoff: merge only after exact-head checks and current base/review gates pass, then verify main CI.
 - Initial CI run [49724935438](https://github.com/JannisRln/CANexus-Studio/actions/runs/49724935438) failed formatting on both platforms; project-state passed. Exact rustfmt hunk applied in `2b168044`; native desktop run [49724935427](https://github.com/JannisRln/CANexus-Studio/actions/runs/49724935427) passed on the original head only. Repositioned this entry next to existing Trace evidence to avoid conflicting top-of-file additions on main. Fresh exact-head CI still required.
 - Exact-head workspace CI [49734856188](https://github.com/JannisRln/CANexus-Studio/actions/runs/49734856188) and native desktop [49734856254](https://github.com/JannisRln/CANexus-Studio/actions/runs/49734856254) passed on `5708c1bc`. Reconciled current main `2617287683300c261484ba5c4a7f3171109565ca` without changing the product patch; fresh combined-revision checks required before integration.
+- Exact head `5b0ba649` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49738286112) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49738286078) after retry of the failed Linux project chooser test; cause of initial chooser failure unconfirmed.
 
 ## DEV-025 — Semantic Trace change highlighting/Changed only per visual contract (2026-12-15)
 
@@ -201,10 +209,26 @@ Native Linux X11 checks passed locally using Xvfb with AT-SPI and the debug buil
 - Owner report (2026-12-14): first hardware traces with a Vector interface were captured in CANexus Studio; receive/trace only. **Transmission was not tested.** Recorded here as owner evidence for the RX/trace part of `first-hardware-test.md` (discovery, listen-only RX into Trace); the owner did not state the device model, bitrate, channel count, platform or which optional steps (DBC, bus statistics, bus events, export) were covered.
 - Still open: Receive + Transmit, measurement-bound TX readiness and Send/sequence steps (DEV-012), multi-channel and bus-event steps, PCAN TX and Linux VN16xx. DEV-010 stays In Progress; no requirement promoted.
 
+## DEV-025 — Chronological Trace change column (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-chronological-change`, base `5ca06e9c5d938b6050ba61ae6da063cd192f674e`. REQ-TRACE-069 partial. Owned scope: `trace_projection.rs`, `trace_profile.rs`, `trace_controls.rs` column applicability, `main.rs` Trace page projection and focused fixtures, semantic Trace register and this status entry. Coordinate integration with #477 (shared comparison clock fence, no overlapping Rust file changes). Existing whole-history query and Fixed Changed-only semantics remain unchanged.
+- Goal: compare chronological occurrences using full raw identity before view filtering/sorting, on the bounded current page only; explicit unknown across history gaps. Only when a built-in profile displays Change. No capture, recording, project schema or public SDK changes. Local toolchain unavailable and checkout DNS failure confirmed; exact-head CI required.
+
+- Implemented in `39c8cf8`, `15cb840`, `10b5260` and `28af0b2`: bounded previous-occurrence annotation, spill-gap reuse, column visibility in Semantic/Combined/Raw Chronological and two new fixtures plus extended profile checks. [Register](DEV-025-semantic-trace.md#chronological-change-column-increment-2026-12-16). Static review only; rustfmt, Clippy, build, tests and native CI pending. Whole-history predecessors, upstream loss/revision and native qualification remain open. Integration handoff: merge only after exact-head checks and current base/review gates pass, coordinate #477 first, then verify main CI. No requirement promotion.
+- Exact head `0770f266` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49737586045), [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49737586038) and [Windows layout recovery](https://github.com/JannisRln/CANexus-Studio/actions/runs/49737586023) after correcting a missing ChannelId qualification in the fixture.
+
 ## DEV-025 — Active Trace filter summary
 
 - In Progress, Codex on `codex/dev-025-active-trace-filters` from `ecb74146`. Trace summary and per-field actions in main.rs. REQ-TRACE-059/060 and proposed REQ-TRACE-011. PR #433 passed all post-merge workflows.
 - Collapsed field and group shortcuts open the corresponding editor. Field removal shows the expression, bypass remains visible, and the collapsed clear action only appears for field filters. Linux Rust 1.100.0 desktop build, Clippy, project state and 1,036 tests passed (8 ignored). Focused X11 run with a stopped demo capture passed individual removal, bypass navigation and field retention. Full CI pending.
+
+## DEV-025 — Structured signal comparison values (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-signal-comparison-values`, base `2617287683300c261484ba5c4a7f3171109565ca`. REQ-TRACE-069 partial. Owned scope: `trace_signals.rs` numeric decode display model, `trace_change.rs` signal comparison/formatting only (not the clock continuity body owned by #477), focused comparison tests and register. Coordinate integration after #477 and #481; no competing projection, UI or schema changes.
+- Goal: separate previous/current values and numeric versus symbolic delta, reject incompatible units and invalid values, compute numeric differences from decoded values rather than rounded display strings. Reuse existing pin and message comparison paths. This is the data foundation for future separate expanded-row columns; UI column rendering is not part of this increment. Local cargo/rustfmt unavailable and clone DNS failure reproduced. Exact-head CI required.
+
+- Implemented in `96ec6af` and `c8ccf24`: retained unrounded physical values and borrowed structured comparison result consumed by current message/pin paths; two focused regression fixtures. [Register](DEV-025-semantic-trace.md#structured-signal-comparison-values-2026-12-16). Static review only; exact-head rustfmt, Clippy, build, tests and native CI pending. UI columns remain open. Integration handoff: preserve #477/#481 and merge only after applicable exact-head checks and current base/review gates pass, then verify main CI.
+- Exact head `7d68ae02` passed [workspace CI](https://github.com/JannisRln/CANexus-Studio/actions/runs/49751125671) and [native desktop](https://github.com/JannisRln/CANexus-Studio/actions/runs/49751125137) after applying the reported rustfmt tuple layout.
 
 ## DEV-025 — Trace filter dock (2026-12-14)
 

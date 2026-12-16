@@ -212,3 +212,29 @@ Remaining: positional upstream loss and reference history-gap fencing, DBC revis
 2. Remaining row context actions (Compare, Add to Graphics/Numeric); pin quality/timing (REQ-TRACE-063/065).
 3. Protocol-provider semantic grouping (UDS transactions, REQ-TRACE-064) with DEV-039.
 4. Extend the Trace View contract (signal/identity fields, hierarchies, settings UI) and qualify reload/over-budget behaviour natively with DEV-026.
+
+## Chronological Change column increment (2026-12-16)
+
+Branch `codex/dev-025-trace-chronological-change`, based on main `5ca06e9c`. REQ-TRACE-069 partial; coordinate with #477 (clock-boundary comparison safety) before final combined verification.
+
+- Semantic, Combined and Raw Chronological profiles offer the existing Change column; Classic and provider-specific column sets are unchanged. Per-profile visibility controls still apply. The column is not a sortable/filterable key.
+- On the bounded page path, only while Change is shown, a single pass associates each occurrence with the preceding observation of its full raw message identity (source, logical channel, identifier/format, direction, CAN frame format and RTR state). This happens before local view filters or display sorting. Existing spill-gap fencing and comparison semantics are reused. First occurrences and unavailable predecessors remain Unknown. The projection uses a page-local map of distinct identities, does not decode in that pass and never reads additional history.
+- Whole-history query results still have no predecessor evidence and report Unknown, rather than comparing adjacent sorted/filtered rows. Changed-only and presentation-time highlighting remain Fixed-only. No capture, recording, runtime or persisted-schema changes.
+
+Regression fixtures: `trace_projection::tests::chronological_previous_uses_full_identity_and_survives_display_sort`, `tests::chronological_change_column_uses_capture_order_before_view_filters` and the extended profile column fixture. Local checkout DNS and Rust toolchain unavailable; exact-head CI pending. No requirement or task promotion.
+
+Remaining: bounded predecessor lookup across page boundaries and whole-history queries; explicit upstream loss/revision fences; separate Previous/Current/Delta columns; native and sustained-load qualification.
+
+## Structured signal comparison values (2026-12-16)
+
+Branch `codex/dev-025-trace-signal-comparison-values`, based on main `26172876`. REQ-TRACE-069 partial. Integrate after #477 (clock continuity) and #481 (chronological page comparison).
+
+- `trace_signals::SignalValue` retains the unrounded decoded physical value alongside the existing display strings. Numeric deltas use the decoded floating-point values, not the rounded text. If rounded endpoints would conceal a nonzero delta, the compact transition displays the unrounded endpoints.
+- `trace_change::compare_signal_entries` returns borrowed previous/current values, unit, typed numeric or symbolic delta and raw-value change state. Both existing message summaries and signal-pin comparisons consume this model. Differing signal names/units, invalid or nonfinite values, and nonrepresentable numeric deltas are not comparable. Existing frame-continuity checks remain separate and unchanged in this branch.
+- Regression fixtures: `signal_comparison_preserves_unrounded_physical_delta` and `signal_comparison_separates_symbolic_and_incompatible_values`; existing comparison/pin tests retained. This prepares separate Previous/Current/Delta cells but does not yet add columns or change the persisted layout. No capture, query, recording or runtime changes.
+
+Verification: static review only; local cargo/rustfmt unavailable and clone DNS failure reproduced. Exact-head workspace, desktop and applicable platform CI required. No requirement or task promotion.
+
+## Combined integration checkpoint (2026-12-16)
+
+The three source heads passed their individual applicable CI checks (see STATUS.md). Candidate #477 combines all three histories against current main `73588082b197873e22641a7c3ef10cb8759d8bb5`; combined CI still required. Separate expanded-row columns and whole-history comparison remain open.

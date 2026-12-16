@@ -14,7 +14,7 @@ use crate::{
     dbc_library::DbcSlot,
     plot::format_value,
     trace_projection::same_identity,
-    trace_signals::{decode_frame, FrameSignals, SignalEntry},
+    trace_signals::{decode_frame, FrameSignals, SignalEntry, SignalValue},
 };
 
 /// Most changes listed in one cell; the rest are counted.
@@ -106,16 +106,14 @@ pub(crate) fn signal_row_change(
         _ => Err("DBC definition differs".to_owned()),
     };
     match (entry(previous), entry(row.event)) {
-        (Ok(Some(old)), Ok(Some(new))) => match (&old.outcome, &new.outcome) {
-            (Ok(old_value), Ok(new_value)) if old_value.raw == new_value.raw => Change::Unchanged,
-            (Ok(old_value), Ok(new_value)) => Change::Changed {
-                listed: vec![transition("", &new.unit, old_value, new_value)
-                    .trim_start()
-                    .to_owned()],
+        (Ok(Some(old)), Ok(Some(new))) => match compare_signal_entries(&old, &new) {
+            Ok(comparison) if !comparison.changed => Change::Unchanged,
+            Ok(comparison) => Change::Changed {
+                listed: vec![comparison.transition("").trim_start().to_owned()],
                 more: 0,
                 unknown: 0,
             },
-            _ => Change::Unknown("value invalid".to_owned()),
+            Err(reason) => Change::Unknown(reason.to_owned()),
         },
         (Ok(_), Ok(_)) => Change::Unknown("signal inactive or missing".to_owned()),
         (Err(reason), _) | (_, Err(reason)) => Change::Unknown(reason),
@@ -243,13 +241,11 @@ fn signal_change(before: &[SignalEntry], after: &[SignalEntry], truncated: usize
     let mut unknown = truncated;
     for entry in after {
         let previous = before.iter().find(|candidate| candidate.name == entry.name);
-        match (previous.map(|previous| &previous.outcome), &entry.outcome) {
-            (Some(Ok(old)), Ok(new)) if old.raw == new.raw => {}
-            (Some(Ok(old)), Ok(new)) => {
-                changes.push(transition(&entry.name, &entry.unit, old, new))
-            }
+        match previous.and_then(|old| compare_signal_entries(old, entry).ok()) {
+            Some(comparison) if !comparison.changed => {}
+            Some(comparison) => changes.push(comparison.transition(&entry.name)),
             // Inactive (multiplexed), invalid or newly present: not comparable.
-            _ => unknown += 1,
+            None => unknown += 1,
         }
     }
     unknown += before
@@ -266,46 +262,101 @@ fn signal_change(before: &[SignalEntry], after: &[SignalEntry], truncated: usize
     listed(changes, unknown)
 }
 
-/// `Name old→new` with the value-table text for symbolic values and the
-/// physical delta for numeric ones.
-fn transition(
-    name: &str,
-    unit: &str,
-    old: &crate::trace_signals::SignalValue,
-    new: &crate::trace_signals::SignalValue,
-) -> String {
-    if old.label.is_some() || new.label.is_some() {
-        let text = |value: &crate::trace_signals::SignalValue| {
-            value
-                .label
-                .clone()
-                .unwrap_or_else(|| value.physical.clone())
-        };
-        return format!("{name} {}→{}", text(old), text(new));
+/// A physical difference or a symbolic value-table transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SignalDelta {
+    Numeric(f64),
+    Symbolic,
+}
+
+/// Comparison data shared by message summaries and signal rows.
+/// Borrowed from the already decoded entries; no repeated decoding or
+/// display-string parsing is needed by consumers.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SignalComparison<'a> {
+    pub(crate) previous: &'a SignalValue,
+    pub(crate) current: &'a SignalValue,
+    pub(crate) unit: &'a str,
+    pub(crate) delta: SignalDelta,
+    pub(crate) changed: bool,
+}
+
+/// Compares two active signals of the same interpretation. The caller must
+/// establish frame continuity and interpretation compatibility first.
+pub(crate) fn compare_signal_entries<'a>(
+    previous: &'a SignalEntry,
+    current: &'a SignalEntry,
+) -> Result<SignalComparison<'a>, &'static str> {
+    if previous.name != current.name || previous.unit != current.unit {
+        return Err("signal definition differs");
     }
-    let unit = if unit.is_empty() {
-        String::new()
+    let old = previous.outcome.as_ref().map_err(|_| "value invalid")?;
+    let new = current.outcome.as_ref().map_err(|_| "value invalid")?;
+    if !old.numeric.is_finite() || !new.numeric.is_finite() {
+        return Err("value invalid");
+    }
+    let delta = if old.label.is_some() || new.label.is_some() {
+        SignalDelta::Symbolic
     } else {
-        format!(" {unit}")
-    };
-    let delta = old
-        .physical
-        .parse::<f64>()
-        .ok()
-        .zip(new.physical.parse::<f64>().ok())
-        .map(|(old, new)| new - old)
-        .filter(|delta| delta.is_finite());
-    match delta {
-        Some(delta) => {
-            let sign = if delta > 0.0 { "+" } else { "" };
-            format!(
-                "{name} {}→{}{unit} (Δ{sign}{})",
-                old.physical,
-                new.physical,
-                format_value(delta)
-            )
+        let delta = new.numeric - old.numeric;
+        if !delta.is_finite() {
+            return Err("numeric delta not finite");
         }
-        None => format!("{name} {}→{}{unit}", old.physical, new.physical),
+        SignalDelta::Numeric(delta)
+    };
+    Ok(SignalComparison {
+        previous: old,
+        current: new,
+        unit: &current.unit,
+        delta,
+        changed: old.raw != new.raw,
+    })
+}
+
+impl SignalComparison<'_> {
+    /// Compact existing message/pin cell presentation of the structured data.
+    fn transition(&self, name: &str) -> String {
+        match self.delta {
+            SignalDelta::Symbolic => {
+                let previous = self
+                    .previous
+                    .label
+                    .as_deref()
+                    .unwrap_or(&self.previous.physical);
+                let current = self
+                    .current
+                    .label
+                    .as_deref()
+                    .unwrap_or(&self.current.physical);
+                format!("{name} {previous}→{current}")
+            }
+            SignalDelta::Numeric(delta) => {
+                let unit = if self.unit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", self.unit)
+                };
+                // Do not display identical rounded endpoints beside a
+                // nonzero difference.
+                let (previous, current) =
+                    if self.previous.physical == self.current.physical && delta != 0.0 {
+                        (
+                            self.previous.numeric.to_string(),
+                            self.current.numeric.to_string(),
+                        )
+                    } else {
+                        (
+                            self.previous.physical.clone(),
+                            self.current.physical.clone(),
+                        )
+                    };
+                let sign = if delta > 0.0 { "+" } else { "" };
+                format!(
+                    "{name} {previous}→{current}{unit} (Δ{sign}{})",
+                    format_value(delta)
+                )
+            }
+        }
     }
 }
 
@@ -324,7 +375,6 @@ fn listed(changes: Vec<String>, unknown: usize) -> Change {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trace_signals::SignalValue;
     use canexus_core::{
         can::{CanFrameFlags, CanId},
         event::{ChannelId, EventDirection, RawEventId},
@@ -362,6 +412,7 @@ mod tests {
     fn value(physical: &str, raw: &str, label: Option<&str>) -> SignalValue {
         SignalValue {
             physical: physical.to_owned(),
+            numeric: physical.parse().unwrap(),
             raw: raw.to_owned(),
             label: label.map(str::to_owned),
         }
@@ -419,6 +470,44 @@ mod tests {
         ));
         let down = signal_change(&after[..1], &before[..1], 0);
         assert_eq!(down.text(), "Speed 12.5→10 km/h (Δ-2.5)");
+    }
+
+    #[test]
+    fn signal_comparison_preserves_unrounded_physical_delta() {
+        let old = entry("Fine", "V", Ok(value("1", "100", None)));
+        let mut next = value("1", "101", None);
+        next.numeric = 1.00000001;
+        let new = entry("Fine", "V", Ok(next));
+        let comparison = compare_signal_entries(&old, &new).unwrap();
+        assert!(comparison.changed);
+        let SignalDelta::Numeric(delta) = comparison.delta else {
+            panic!("expected numeric delta");
+        };
+        assert!((delta - 1e-8).abs() < 1e-15);
+        assert!(comparison.transition("Fine").contains("1→1.00000001"));
+        assert!(comparison.transition("Fine").contains("Δ+1.0000e-8"));
+    }
+
+    #[test]
+    fn signal_comparison_separates_symbolic_and_incompatible_values() {
+        let old = entry("Mode", "", Ok(value("0", "0", Some("Off"))));
+        let new = entry("Mode", "", Ok(value("1", "1", Some("On"))));
+        let comparison = compare_signal_entries(&old, &new).unwrap();
+        assert_eq!(comparison.delta, SignalDelta::Symbolic);
+        assert_eq!(comparison.previous.label.as_deref(), Some("Off"));
+        assert_eq!(comparison.current.label.as_deref(), Some("On"));
+        assert_eq!(comparison.transition("Mode"), "Mode Off→On");
+
+        let wrong_unit = entry("Mode", "V", Ok(value("1", "1", None)));
+        assert_eq!(
+            compare_signal_entries(&old, &wrong_unit).unwrap_err(),
+            "signal definition differs"
+        );
+        let invalid = entry("Mode", "", Err("inactive".to_owned()));
+        assert_eq!(
+            compare_signal_entries(&old, &invalid).unwrap_err(),
+            "value invalid"
+        );
     }
 
     #[test]
