@@ -733,6 +733,29 @@ function Invoke-WindowElement {
     throw "The '$Name' control exposes no UI Automation Invoke, SelectionItem, or Toggle pattern."
 }
 
+function Invoke-WindowElementPress {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Windows.Automation.AutomationElement] $Element,
+        [Parameter(Mandatory = $true)]
+        [string] $Name
+    )
+
+    # Unlike Invoke-WindowElement, this always presses once, so a toggle that is
+    # already On is switched Off.
+    $pattern = $null
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref] $pattern)) {
+        ([System.Windows.Automation.InvokePattern] $pattern).Invoke()
+        return
+    }
+    if ($Element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $pattern)) {
+        ([System.Windows.Automation.TogglePattern] $pattern).Toggle()
+        return
+    }
+
+    throw "The '$Name' control exposes no UI Automation Invoke or Toggle pattern."
+}
+
 function Initialize-ClipboardNativeInput {
     if ('CanexusClipboardNative' -as [type]) {
         return
@@ -1934,8 +1957,9 @@ public static class CanexusKeyboardNative {
     [void] (Wait-ForWindowElement -Window $window -Name 'Cycle (ms)' -TimeoutSeconds $TimeoutSeconds)
     [void] (Wait-ForWindowElement -Window $window -Name $fdDetails -TimeoutSeconds $TimeoutSeconds)
 
-    $chronological = Wait-ForWindowElement -Window $window -Name 'Chronological' -TimeoutSeconds $TimeoutSeconds
-    Invoke-WindowElement -Element $chronological -Name 'Chronological'
+    # The single Trace mode toggle returns to Chronological on a second press.
+    $fixed = Wait-ForWindowElement -Window $window -Name 'Fixed' -TimeoutSeconds $TimeoutSeconds
+    Invoke-WindowElementPress -Element $fixed -Name 'Fixed'
     Wait-ForWindowElement -Window $window -Name 'Cycle (ms)' -Absent -TimeoutSeconds $TimeoutSeconds
 
     $stop = Wait-ForWindowElement -Window $window -Name 'Stop' `
