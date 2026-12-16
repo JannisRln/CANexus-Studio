@@ -39,7 +39,7 @@
 21. [ADR-009 — High-Performance CAN Trace Viewer (Proposed detail)](20-adr-009-high-performance-can-trace.md)
 22. [ADR-010 — Unified Measurement & Calibration Workspace UX (Proposed detail)](21-adr-010-measurement-calibration-workspace-ux.md)
 23. [ADR-011 — High-Performance Core Architecture & Data Flow (Proposed detail)](22-adr-011-high-performance-core-architecture.md)
-24. [ADR-008 — Central Measurement Engine (Proposed detail)](23-adr-008-central-measurement-engine.md)
+24. [ADR-008 — Central Measurement Engine (Accepted 2026-12-16)](23-adr-008-central-measurement-engine.md)
 25. [AI-Native Integration, MCP & Agent-Driven Engineering Workflows (Proposed)](24-ai-native-mcp-integration.md)
 26. [CAN Signal Generator & XCP Readiness (Post-v1)](27-can-signal-generator-xcp-readiness.md)
 
@@ -108,3 +108,7 @@ See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted produc
 ## Owner-approved firmware provider and target ABI support (2026-12-16)
 
 - [Firmware, compiler and target ABI providers](firmware-providers.md): REQ-FW-001–020, canonical type model, standard enum/bitfield normalization, post-installable provider SDK, per-unit detection, safe access and qualification. Extends ADR-007 and the existing plugin/XCP contracts; no release or authorization scope change.
+
+## Owner-accepted central measurement engine (2026-12-16)
+
+- [ADR-008](23-adr-008-central-measurement-engine.md) and REQ-MEAS-001–030 accepted (DEV-DEC-042): one source-qualified measurement model and provider layer for CAN/DBC, XCP, UDS, CANopen, replay and scripts, consumed by Graphics, Numeric, tables, recording and Python. No implementation or verification status is implied.

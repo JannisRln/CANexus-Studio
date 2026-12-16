@@ -1,7 +1,9 @@
 # ADR-008 — Central Measurement Engine
 
-**Decision direction:** Recommended architecture, discussed 2026-11-08  
-**Detailed requirements status:** Proposed · **Revision:** 1.0  
+**Decision direction:** Accepted architecture (owner, 2026-12-16; recommended 2026-11-08)  
+**Detailed requirements status:** Accepted (REQ-MEAS-001–030, owner 2026-12-16) · **Revision:** 1.1  
+
+> **Owner acceptance 2026-12-16 (DEV-DEC-042):** The central measurement engine is the accepted architecture for every plot, numeric, table, recording and script consumer: providers per source (CAN/DBC, XCP DAQ/polling, UDS, CANopen, replay, scripts) deliver typed samples under one source-qualified measurement key; views never own protocol sessions. REQ-MEAS-001–030 are Accepted with the listed priorities; none is Implemented or Verified by this acceptance. Supersession: "Slint" in this document reads as the production egui/eframe/Craft desktop (ADR-012); the Rust snippets stay illustrative, not a fixed API. Active TX, UDS and XCP providers remain subject to the accepted TX authorization and stop rules.
 **Related:** [Measurement, Dashboards and Time](12-measurement-dashboard-time.md), [XCP and CANopen](14-xcp-canopen.md), [ADR-007](19-adr-007-elf-dwarf-symbol-calibration.md), [ADR-009](20-adr-009-high-performance-can-trace.md), [ADR-010](21-adr-010-measurement-calibration-workspace-ux.md), [ADR-011](22-adr-011-high-performance-core-architecture.md)
 
 ## 1. Context and architectural recommendation
@@ -237,40 +239,40 @@ All providers expose capabilities, status, configured acquisition and bounded sa
 
 ## 10. Proposed requirements
 
-Preserve earlier accepted `REQ-PLOT-*`, `REQ-TIME-001`, `REQ-CORE-*` and XCP requirements. The following are new and **Proposed**, including priorities.
+Preserve earlier accepted `REQ-PLOT-*`, `REQ-TIME-001`, `REQ-CORE-*` and XCP requirements. The following were proposed with their priorities and were accepted by the owner on 2026-12-16 (DEV-DEC-042).
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-MEAS-001 | P0 | Proposed | Provide a central measurement engine independent of Slint and usable headlessly. |
-| REQ-MEAS-002 | P0 | Proposed | Measurement source identity includes project instance, session and relevant artifact/generation scope. |
-| REQ-MEAS-003 | P0 | Proposed | Samples are typed, timestamped and preserve source and quality provenance. |
-| REQ-MEAS-004 | P0 | Proposed | Subscriptions have stable owner IDs and subscription IDs. |
-| REQ-MEAS-005 | P0 | Proposed | Compatible consumers share physical acquisition rather than duplicating ECU requests. |
-| REQ-MEAS-006 | P0 | Proposed | Acquisition rate and per-consumer delivery rate are independently represented. |
-| REQ-MEAS-007 | P0 | Proposed | Expose configured and observed rates, not only the consumer-requested rate. |
-| REQ-MEAS-008 | P0 | Proposed | Validate provider capabilities and feasible acquisition plans before enabling. |
-| REQ-MEAS-009 | P1 | Proposed | Prefer supported XCP DAQ; use XCP polling as an allowed fallback. |
-| REQ-MEAS-010 | P1 | Proposed | Apply acquisition-plan updates with explicit success/failure and actual active configuration. |
-| REQ-MEAS-011 | P0 | Proposed | Maintain a bounded latest-value cache per active measurement object. |
-| REQ-MEAS-012 | P0 | Proposed | Maintain a bounded live sample history independently from latest-value cache. |
-| REQ-MEAS-013 | P0 | Proposed | Recording uses an independent path and is not controlled by GUI update frequency or live-history retention. |
-| REQ-MEAS-014 | P0 | Proposed | Recorder sample loss is never silent; queue overflow follows ADR-011 failure policy. |
-| REQ-MEAS-015 | P0 | Proposed | View/Latest delivery can coalesce intermediate UI updates without claiming recorded sample loss. |
-| REQ-MEAS-016 | P1 | Proposed | Use a global live-history memory budget plus per-signal fairness/retention controls. |
-| REQ-MEAS-017 | P1 | Proposed | Distinguish sample history eviction from underlying capture/recording loss. |
-| REQ-MEAS-018 | P0 | Proposed | Panel lifecycle and physical acquisition/session lifetime are independently managed. |
-| REQ-MEAS-019 | P0 | Proposed | Closing a project stops its project-bound measurement sessions and finalizes dependent recordings. |
-| REQ-MEAS-020 | P0 | Proposed | Artifact/session generation changes invalidate stale measurement and XCP address bindings. |
-| REQ-MEAS-021 | P0 | Proposed | Never blend measurements from distinct worktrees, ECUs or sessions without an explicit compatible correlation. |
-| REQ-MEAS-022 | P1 | Proposed | Apply units and conversions via shared metadata service without changing raw samples. |
-| REQ-MEAS-023 | P1 | Proposed | Preserve clock-domain provenance and uncertainty through measurement delivery. |
-| REQ-MEAS-024 | P1 | Proposed | Expose valid, stale, invalid, unavailable and gap semantics with explicit derivation. |
-| REQ-MEAS-025 | P1 | Proposed | Expose provider capacity, overload, errors and actual supported rates. |
-| REQ-MEAS-026 | P1 | Proposed | Use bounded queues and explicit overload policies for measurement consumers. |
-| REQ-MEAS-027 | P1 | Proposed | Expose a versioned external measurement-provider API distinct from internal Rust traits. |
-| REQ-MEAS-028 | P1 | Proposed | Replay/offline sources can provide measurements via the common data model without implicit hardware I/O. |
-| REQ-MEAS-029 | P1 | Proposed | Expose structured measurement throughput, latency, subscription and memory metrics. |
-| REQ-MEAS-030 | P1 | Proposed | Provide deterministic virtual measurement providers and failure-injection tests. |
+| REQ-MEAS-001 | P0 | Accepted | Provide a central measurement engine independent of Slint and usable headlessly. |
+| REQ-MEAS-002 | P0 | Accepted | Measurement source identity includes project instance, session and relevant artifact/generation scope. |
+| REQ-MEAS-003 | P0 | Accepted | Samples are typed, timestamped and preserve source and quality provenance. |
+| REQ-MEAS-004 | P0 | Accepted | Subscriptions have stable owner IDs and subscription IDs. |
+| REQ-MEAS-005 | P0 | Accepted | Compatible consumers share physical acquisition rather than duplicating ECU requests. |
+| REQ-MEAS-006 | P0 | Accepted | Acquisition rate and per-consumer delivery rate are independently represented. |
+| REQ-MEAS-007 | P0 | Accepted | Expose configured and observed rates, not only the consumer-requested rate. |
+| REQ-MEAS-008 | P0 | Accepted | Validate provider capabilities and feasible acquisition plans before enabling. |
+| REQ-MEAS-009 | P1 | Accepted | Prefer supported XCP DAQ; use XCP polling as an allowed fallback. |
+| REQ-MEAS-010 | P1 | Accepted | Apply acquisition-plan updates with explicit success/failure and actual active configuration. |
+| REQ-MEAS-011 | P0 | Accepted | Maintain a bounded latest-value cache per active measurement object. |
+| REQ-MEAS-012 | P0 | Accepted | Maintain a bounded live sample history independently from latest-value cache. |
+| REQ-MEAS-013 | P0 | Accepted | Recording uses an independent path and is not controlled by GUI update frequency or live-history retention. |
+| REQ-MEAS-014 | P0 | Accepted | Recorder sample loss is never silent; queue overflow follows ADR-011 failure policy. |
+| REQ-MEAS-015 | P0 | Accepted | View/Latest delivery can coalesce intermediate UI updates without claiming recorded sample loss. |
+| REQ-MEAS-016 | P1 | Accepted | Use a global live-history memory budget plus per-signal fairness/retention controls. |
+| REQ-MEAS-017 | P1 | Accepted | Distinguish sample history eviction from underlying capture/recording loss. |
+| REQ-MEAS-018 | P0 | Accepted | Panel lifecycle and physical acquisition/session lifetime are independently managed. |
+| REQ-MEAS-019 | P0 | Accepted | Closing a project stops its project-bound measurement sessions and finalizes dependent recordings. |
+| REQ-MEAS-020 | P0 | Accepted | Artifact/session generation changes invalidate stale measurement and XCP address bindings. |
+| REQ-MEAS-021 | P0 | Accepted | Never blend measurements from distinct worktrees, ECUs or sessions without an explicit compatible correlation. |
+| REQ-MEAS-022 | P1 | Accepted | Apply units and conversions via shared metadata service without changing raw samples. |
+| REQ-MEAS-023 | P1 | Accepted | Preserve clock-domain provenance and uncertainty through measurement delivery. |
+| REQ-MEAS-024 | P1 | Accepted | Expose valid, stale, invalid, unavailable and gap semantics with explicit derivation. |
+| REQ-MEAS-025 | P1 | Accepted | Expose provider capacity, overload, errors and actual supported rates. |
+| REQ-MEAS-026 | P1 | Accepted | Use bounded queues and explicit overload policies for measurement consumers. |
+| REQ-MEAS-027 | P1 | Accepted | Expose a versioned external measurement-provider API distinct from internal Rust traits. |
+| REQ-MEAS-028 | P1 | Accepted | Replay/offline sources can provide measurements via the common data model without implicit hardware I/O. |
+| REQ-MEAS-029 | P1 | Accepted | Expose structured measurement throughput, latency, subscription and memory metrics. |
+| REQ-MEAS-030 | P1 | Accepted | Provide deterministic virtual measurement providers and failure-injection tests. |
 
 ## 11. Acceptance tests
 
