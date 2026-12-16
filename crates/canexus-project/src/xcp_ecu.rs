@@ -13,8 +13,17 @@
 
 use std::time::Duration;
 
-use canexus_core::xcp::{
-    can_lifecycle::Timeouts, connection_policy::PolicyConfig, identity::BuildIdContract,
+use canexus_core::{
+    can::{CanFormat, CanId},
+    event::ChannelId,
+    xcp::{
+        can_lifecycle::Timeouts,
+        can_transport::{self, CanEndpoint, Config as TransportConfig, TxPadding},
+        connection_policy::PolicyConfig,
+        identity::BuildIdContract,
+        supervised::Preparation,
+    },
+    SourceId,
 };
 use toml::{Table, Value};
 
@@ -46,6 +55,41 @@ impl XcpCanTransport {
             queue: timeout,
             response: timeout,
         }
+    }
+
+    /// Classic-CAN XCP route on the physical `channel` the local mapping
+    /// resolved for [`Self::channel`]. `master_id` is the request (master
+    /// to slave) identifier. Padding is not part of the stored contract and
+    /// stays an explicit caller choice. Mapping and TX authorization remain
+    /// outside this configuration.
+    pub fn endpoint(
+        &self,
+        source: SourceId,
+        channel: ChannelId,
+        padding: TxPadding,
+    ) -> Result<CanEndpoint, can_transport::Error> {
+        let id = |value: u32| {
+            if self.extended {
+                CanId::extended(value)
+            } else {
+                u16::try_from(value).ok().and_then(CanId::standard)
+            }
+        };
+        // The parser bounds both identifiers by the format; a hand-built
+        // value outside it is reported like an identical pair.
+        let (Some(request_id), Some(response_id)) = (id(self.master_id), id(self.slave_id)) else {
+            return Err(can_transport::Error::IdenticalIds);
+        };
+        CanEndpoint::new(TransportConfig {
+            source,
+            channel,
+            request_id,
+            response_id,
+            format: CanFormat::Classic,
+            bit_rate_switch: false,
+            max_dlc: 8,
+            padding,
+        })
     }
 }
 
@@ -122,6 +166,17 @@ pub enum IdentityContract {
 }
 
 impl IdentityContract {
+    /// Post-connect preparation implied by the contract: identity is
+    /// verified in every generation when a contract is configured. DAQ is
+    /// never started from this alone.
+    #[must_use]
+    pub fn preparation(self) -> Preparation {
+        Preparation {
+            verify_identity: self.build_id_contract().is_some(),
+            ..Preparation::default()
+        }
+    }
+
     /// Runtime contract for the calibration owner, if any.
     #[must_use]
     pub fn build_id_contract(self) -> Option<BuildIdContract> {
@@ -500,6 +555,46 @@ mode = "automatic"
             IdentityContract::VendorGetIdBuildId { get_id_type: 200 }
         );
         assert_eq!(ecu.identity.build_id_contract(), BuildIdContract::new(200));
+        assert!(ecu.identity.preparation().verify_identity);
+        assert_eq!(ecu.identity.preparation().start_daq, None);
+        assert!(!IdentityContract::None.preparation().verify_identity);
+        let route = transport
+            .endpoint(
+                SourceId::new(1),
+                ChannelId::new(3),
+                TxPadding::Fixed { byte: 0 },
+            )
+            .unwrap();
+        assert_eq!(route.config().request_id, CanId::standard(0x700).unwrap());
+        assert_eq!(route.config().response_id, CanId::standard(0x701).unwrap());
+        assert_eq!(route.config().channel, ChannelId::new(3));
+        let extended = XcpCanTransport {
+            extended: true,
+            master_id: 0x1800_0001,
+            ..transport.clone()
+        };
+        let route = extended
+            .endpoint(
+                SourceId::new(1),
+                ChannelId::new(3),
+                TxPadding::Minimal { byte: 0 },
+            )
+            .unwrap();
+        assert_eq!(
+            route.config().request_id,
+            CanId::extended(0x1800_0001).unwrap()
+        );
+        let invalid = XcpCanTransport {
+            master_id: 0x800,
+            ..transport.clone()
+        };
+        assert!(invalid
+            .endpoint(
+                SourceId::new(1),
+                ChannelId::new(3),
+                TxPadding::Minimal { byte: 0 }
+            )
+            .is_err());
         let policy = ecu.connection.policy(ecu.transport.as_ref());
         assert!(policy.auto_connect);
         assert!(policy.auto_reconnect);
