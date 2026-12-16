@@ -51,4 +51,4 @@ SDO and end-to-end project restore. See the CANopen plugin development notes.
 
 ## Owner-approved XCP workspace follow-up (2026-12-15)
 
-See [REQ-XCP-UX-001–018 and REQ-GIT-011–015](xcp-workspace.md) for accepted modular widget, hierarchical search, calibration, mixed measurement, recovery and Git-friendly configuration requirements. Existing XCP requirements and CANopen scope remain intact.
+See [REQ-XCP-UX-001–019 and REQ-GIT-011–015](xcp-workspace.md) for accepted modular widget, hierarchical search, calibration, mixed measurement, recovery and Git-friendly configuration requirements. Existing XCP requirements and CANopen scope remain intact.

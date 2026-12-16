@@ -8,7 +8,7 @@
 //! kinds are listed with their status.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     io,
     path::{Component, Path, PathBuf},
@@ -18,10 +18,12 @@ use std::{
 };
 
 use canexus_project::{
+    discovery::Kind as ObjectKind,
+    objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft,
-    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceStatus,
-    ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
+    FileRevision, LoadedProject, ManifestWatch, ProjectDbc, ProjectFileOutcome, ProjectSaveDraft,
+    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceRevision,
+    ResourceStatus, ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
     WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS,
     MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
@@ -257,6 +259,7 @@ type WorkspaceSaveResult = (
     WorkspaceEdit,
     ProjectSaveDraft,
     Result<ProjectSaveReport, WorkspaceSaveError>,
+    Option<(ObjectEdit, Result<(), WorkspaceSaveError>)>,
 );
 type ChannelDefinitions = BTreeMap<String, ChannelDefinition>;
 type WorkspaceMerge = (Option<WorkspaceDefinition>, Option<WorkspaceDefinition>);
@@ -378,6 +381,8 @@ pub struct ProjectUi {
     dbc_message: Option<String>,
     /// DBC inputs to republish once a saved DBC edit has been published.
     saved_dbcs: Option<Vec<ProjectDbcInput>>,
+    symbol_draft: Option<(ObjectEdit, SymbolCatalog)>,
+    symbol_generation: u64,
     workspace_edit: Option<WorkspaceEdit>,
     workspace_save: Option<mpsc::Receiver<WorkspaceSaveResult>>,
     workspace_message: Option<String>,
@@ -405,6 +410,7 @@ pub struct ProjectUi {
     scan_job: Option<ResourceScanJob>,
     watch_generation: u64,
     xcp_monitors: RefCell<Vec<canexus_project::ElfRevisionMonitor>>,
+    auto_reload_elf: Cell<bool>,
     next_scan: Instant,
     changes: BTreeMap<(ResourceKind, usize), ResourceChange>,
     scan_error: Option<String>,
@@ -446,6 +452,8 @@ impl ProjectUi {
             dbc_picker: crate::file_picker::FilePicker::default(),
             dbc_message: None,
             saved_dbcs: None,
+            symbol_draft: None,
+            symbol_generation: 0,
             workspace_edit: None,
             workspace_save: None,
             workspace_message: None,
@@ -476,6 +484,7 @@ impl ProjectUi {
             scan_job: None,
             watch_generation: 0,
             xcp_monitors: RefCell::default(),
+            auto_reload_elf: Cell::new(true),
             next_scan: Instant::now(),
             changes: BTreeMap::new(),
             scan_error: None,
@@ -534,6 +543,66 @@ impl ProjectUi {
     #[must_use]
     pub fn open_project(&self) -> Option<&LoadedProject> {
         self.open.as_ref()
+    }
+
+    /// Current logical symbol bindings, including unsaved edits.
+    pub(crate) fn symbol_catalog(&self) -> Option<&SymbolCatalog> {
+        self.symbol_draft
+            .as_ref()
+            .map(|(_, view)| view)
+            .or_else(|| self.open.as_ref().map(|p| &p.objects))
+    }
+
+    pub(crate) fn symbol_generation(&self) -> u64 {
+        self.symbol_generation
+    }
+
+    /// Apply an explicit resolution choice in memory only. Normal Save
+    /// Project publishes the owner file after checking the original bytes.
+    pub(crate) fn stage_symbol_edit(
+        &mut self,
+        id: ObjectId,
+        table: toml::Table,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("Finish the pending project operation before editing symbols".into());
+        }
+        if !matches!(
+            id.0,
+            ObjectKind::Symbols
+                | ObjectKind::Measurements
+                | ObjectKind::Calibration
+                | ObjectKind::Metadata
+        ) {
+            return Err("Expected a symbol binding owner".into());
+        }
+        let project = self.open.as_ref().ok_or("No project is open")?;
+        let mut edit = self.symbol_draft.as_ref().map_or_else(
+            || ObjectEdit::from_open_project(project),
+            |(edit, _)| edit.clone(),
+        );
+        let original = edit
+            .baseline()
+            .files()
+            .get(&id)
+            .map(|file| {
+                file.text
+                    .trim_start_matches('\u{feff}')
+                    .parse::<toml::Table>()
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        if original.as_ref() == Some(&table) {
+            edit.discard(&id);
+        } else {
+            edit.stage(id, Some(table)).map_err(|e| e.to_string())?;
+        }
+        let view = edit
+            .staged_catalog(&project.definition)
+            .map_err(|e| e.to_string())?;
+        self.symbol_draft = (!edit.drafts().is_empty()).then_some((edit, view));
+        self.symbol_generation = self.symbol_generation.wrapping_add(1);
+        Ok(())
     }
 
     /// Synchronizes the project-wide controller even when no widget is visible.
@@ -600,14 +669,39 @@ impl ProjectUi {
         self.watch_generation
     }
 
-    /// True only while the project resource watcher has not reported a change.
-    /// A worker must still verify snapshot contents before publishing results.
+    /// Current present metadata revision, separate from the open-project
+    /// generation. A worker still verifies contents before using a binding.
+    pub(crate) fn elf_revision(&self, index: usize) -> Option<FileRevision> {
+        if self.job.is_some()
+            || self.close_pending
+            || self.scan_error.is_some()
+            || self.manifest_stale()
+            || self.changes.contains_key(&(ResourceKind::Elf, index))
+        {
+            return None;
+        }
+        let resource = self
+            .open
+            .as_ref()?
+            .resources
+            .iter()
+            .find(|resource| resource.kind == ResourceKind::Elf && resource.index == index)?;
+        match resource.revision {
+            ResourceRevision::Present(revision) => Some(revision),
+            ResourceRevision::Unavailable(_) => None,
+        }
+    }
+
     pub(crate) fn elf_snapshot_current(&self, index: usize) -> bool {
-        self.job.is_none()
-            && !self.close_pending
-            && self.scan_error.is_none()
-            && !self.manifest_stale()
-            && !self.changes.contains_key(&(ResourceKind::Elf, index))
+        self.elf_revision(index).is_some()
+    }
+
+    pub(crate) fn auto_reload_elf(&self) -> bool {
+        self.auto_reload_elf.get()
+    }
+
+    pub(crate) fn set_auto_reload_elf(&self, enabled: bool) {
+        self.auto_reload_elf.set(enabled);
     }
 
     fn manifest_stale(&self) -> bool {
@@ -676,6 +770,7 @@ impl ProjectUi {
     /// Whether a portable configuration draft other than the workspace is dirty.
     pub(crate) fn configuration_dirty(&self) -> bool {
         self.save_recovery_required
+            || self.symbol_draft.is_some()
             || self.channel_draft_dirty()
             || self.dbc_draft_dirty()
             || self.script_draft.is_some()
@@ -706,6 +801,9 @@ impl ProjectUi {
         self.stage_script_references();
         if self.workspace_busy() {
             return;
+        }
+        if self.symbol_draft.take().is_some() {
+            self.symbol_generation = self.symbol_generation.wrapping_add(1);
         }
         if let Some(project) = &self.open {
             self.channel_draft.clone_from(&project.definition.channels);
@@ -804,6 +902,7 @@ impl ProjectUi {
         if let Some(reason) = self.save_unavailable() {
             return Err(reason);
         }
+        let symbols = self.symbol_draft.as_ref().map(|(edit, _)| edit.clone());
         let mut editor = self.workspace_edit.clone().ok_or("No project is open")?;
         let draft = ProjectSaveDraft {
             workspace: self.retry_workspace.clone().unwrap_or(model),
@@ -817,8 +916,22 @@ impl ProjectUi {
         thread::Builder::new()
             .name("project-save".into())
             .spawn(move || {
-                let result = editor.save_project(&draft);
-                let _ = sender.send((editor, draft, result));
+                // Detect symbol conflicts before publishing even the manifest.
+                // The second check at publication handles intervening edits.
+                let result = symbols
+                    .as_ref()
+                    .map(ObjectEdit::preview)
+                    .transpose()
+                    .and_then(|_| editor.save_project(&draft));
+                let published = if result.as_ref().is_ok_and(ProjectSaveReport::is_complete) {
+                    symbols.map(|mut edit| {
+                        let status = edit.save();
+                        (edit, status)
+                    })
+                } else {
+                    None
+                };
+                let _ = sender.send((editor, draft, result, published));
             })
             .map_err(|error| error.to_string())?;
         self.workspace_save = Some(receiver);
@@ -1029,7 +1142,7 @@ impl ProjectUi {
         };
         self.workspace_save = None;
         self.workspace_message = Some(match result {
-            Some((editor, submitted, Ok(report))) => {
+            Some((editor, submitted, Ok(report), symbols)) => {
                 if let Some(channels) = submitted.channels {
                     if let Some(project) = &mut self.open {
                         project.definition.channels = channels;
@@ -1047,6 +1160,27 @@ impl ProjectUi {
                 }
                 self.publish_facts();
                 self.save_files = report.files;
+                let symbol_error = symbols.and_then(|(edit, result)| {
+                    self.save_files.extend_from_slice(edit.outcomes());
+                    if let Some(project) = &mut self.open {
+                        project.objects.clone_from(edit.baseline());
+                    }
+                    self.symbol_generation = self.symbol_generation.wrapping_add(1);
+                    match result {
+                        Ok(()) => {
+                            self.symbol_draft = None;
+                            None
+                        }
+                        Err(error) => {
+                            // Keep the unpublished drafts and the advanced
+                            // baseline so retries never replay successful files.
+                            if let Some((pending, _)) = &mut self.symbol_draft {
+                                *pending = edit;
+                            }
+                            Some(error)
+                        }
+                    }
+                });
                 let published = self
                     .save_files
                     .iter()
@@ -1071,7 +1205,12 @@ impl ProjectUi {
                             self.workspace_merge = Some((submitted.workspace, saved));
                             self.workspace_merge_pending = true;
                         }
-                        if outcome == WorkspaceSaveOutcome::Unchanged
+                        if let Some(error) = symbol_error {
+                            self.save_status = StatusKind::Warning;
+                            self.save_recovery_required = true;
+                            format!("Project save incomplete ({published} file(s) published). Symbol drafts retained: {error}")
+                        } else if published == 0
+                            && outcome == WorkspaceSaveOutcome::Unchanged
                             && report.manifest == WorkspaceSaveOutcome::Unchanged
                         {
                             "Project unchanged".into()
@@ -1093,15 +1232,16 @@ impl ProjectUi {
                 self.workspace_edit = Some(editor);
                 message
             }
-            Some((editor, submitted, Err(error))) => {
+            Some((editor, submitted, Err(error), _)) => {
                 if matches!(&error, WorkspaceSaveError::Conflict) {
                     // A stale disk baseline is not itself an unsaved edit.
                     // Keep the reload gate, but only require draft recovery
                     // when the rejected submission actually contains changes
                     // (or a previous incomplete save already needs recovery).
-                    self.save_recovery_required |= editor
-                        .dirty_state(&submitted)
-                        .map_or(true, |dirty| dirty.is_dirty());
+                    self.save_recovery_required |= self.symbol_draft.is_some()
+                        || editor
+                            .dirty_state(&submitted)
+                            .map_or(true, |dirty| dirty.is_dirty());
                     self.save_reload_required = true;
                 }
                 self.save_status = StatusKind::Error;
@@ -1220,6 +1360,8 @@ impl ProjectUi {
         if self.close_pending {
             self.close_pending = false;
             self.scripts.get_mut().set_project(None);
+            self.symbol_draft = None;
+            self.symbol_generation = self.symbol_generation.wrapping_add(1);
             self.open = None;
             self.workspace_edit = None;
             self.script_draft = None;
@@ -1302,6 +1444,8 @@ impl ProjectUi {
                     self.scan_error = None;
                     self.channels.start_load(&project);
                     self.scripts.get_mut().set_project(Some(&project));
+                    self.symbol_draft = None;
+                    self.symbol_generation = self.symbol_generation.wrapping_add(1);
                     self.open = Some(project);
                     self.publish_facts();
                     return Some(dbcs);
@@ -1322,34 +1466,79 @@ impl ProjectUi {
         }
     }
 
+    // Adopt only ELF observations. DBC/script changes and all project
+    // configuration drafts keep their existing explicit reload semantics.
+    // No disk access, cache lock or parser work runs on the GUI thread.
+    fn apply_elf_scan(&mut self, changes: &mut Vec<ResourceChange>) {
+        if !self.auto_reload_elf.get() || self.manifest_stale() {
+            return;
+        }
+        let Some(project) = &mut self.open else {
+            return;
+        };
+        let monitors = self.xcp_monitors.get_mut();
+        let mut updated = false;
+        changes.retain(|change| {
+            if change.kind != ResourceKind::Elf {
+                return true;
+            }
+            let Some(resource) = project.resources.iter().find(|resource| {
+                resource.kind == ResourceKind::Elf
+                    && resource.index == change.index
+                    && resource.revision == change.baseline
+            }) else {
+                return true;
+            };
+            monitors.retain(|monitor| {
+                if monitor.path() == resource.path {
+                    monitor.invalidate_generation();
+                    false
+                } else {
+                    monitor.is_current()
+                }
+            });
+            if project.accept_elf_revision(change) {
+                updated = true;
+                false
+            } else {
+                true
+            }
+        });
+        if updated {
+            self.watch = Some(Arc::new(ResourceWatch::new(project)));
+        }
+    }
+
     fn poll_resource_scan(&mut self, now: Instant) {
         // Keep the old scan in flight until it finishes even after switching
         // projects: never create an unbounded queue of filesystem workers.
         if let Some(job) = &self.scan_job {
             match job.receiver.try_recv() {
-                Ok(result) => {
+                Ok(mut result) => {
                     if job.generation == self.watch_generation {
-                        self.changes = result
-                            .changes
-                            .into_iter()
-                            .map(|change| ((change.kind, change.index), change))
-                            .collect();
                         self.scan_error = None;
                         // A save may advance the root baseline while this job
                         // is in flight, without changing the resource generation.
-                        if self.workspace_save.is_none()
+                        let same_manifest = self.workspace_save.is_none()
                             && self
                                 .manifest_watch
                                 .as_ref()
-                                .is_some_and(|watch| Arc::ptr_eq(watch, &job.manifest))
-                        {
+                                .is_some_and(|watch| Arc::ptr_eq(watch, &job.manifest));
+                        if same_manifest {
                             self.manifest_changed = result.manifest_changed;
                             if self.manifest_stale() {
                                 for monitor in self.xcp_monitors.get_mut().drain(..) {
                                     monitor.invalidate();
                                 }
+                            } else {
+                                self.apply_elf_scan(&mut result.changes);
                             }
                         }
+                        self.changes = result
+                            .changes
+                            .into_iter()
+                            .map(|change| ((change.kind, change.index), change))
+                            .collect();
                         self.publish_facts();
                     }
                     self.scan_job = None;
@@ -3498,6 +3687,71 @@ mod tests {
     }
 
     #[test]
+    fn symbol_resolution_stages_discards_and_saves_only_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let manifest = fs::read(&file).unwrap();
+        let ecus = dir.path().join("canexus/ecus");
+        let aliases = dir.path().join("canexus/symbols");
+        fs::create_dir_all(&ecus).unwrap();
+        fs::create_dir_all(&aliases).unwrap();
+        fs::write(ecus.join("engine.toml"), "schema_version=1\nid='engine'").unwrap();
+        let owner = aliases.join("speed.toml");
+        let original =
+            "schema_version=1\nid='speed'\necu='engine'\n[aliases]\nrpm = 'before' # keep\n";
+        fs::write(&owner, original).unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        open(&mut ui, &mut SignalWorkspace::new(), &file);
+        let id = ObjectId(ObjectKind::Symbols, "speed".into());
+        let draft = || {
+            original
+                .replace("before", "after")
+                .parse::<toml::Table>()
+                .unwrap()
+        };
+        let generation = ui.symbol_generation();
+        ui.stage_symbol_edit(id.clone(), draft()).unwrap();
+        assert_ne!(generation, ui.symbol_generation());
+        assert!(ui.configuration_dirty());
+        assert!(ui.symbol_catalog().unwrap().files()[&id]
+            .text
+            .contains("after"));
+        assert_eq!(fs::read_to_string(&owner).unwrap(), original);
+        ui.discard_configuration_drafts();
+        assert!(!ui.configuration_dirty());
+        assert_eq!(ui.symbol_catalog().unwrap().files()[&id].text, original);
+        let save = |ui: &mut ProjectUi| {
+            ui.request_project_save(None).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while ui.is_loading() {
+                ui.poll();
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // A disk edit before staging must not become the user's baseline.
+        let external = original.replace("before", "other");
+        fs::write(&owner, &external).unwrap();
+        ui.stage_symbol_edit(id.clone(), draft()).unwrap();
+        save(&mut ui);
+        assert!(ui.configuration_dirty());
+        assert_eq!(fs::read_to_string(&owner).unwrap(), external);
+        assert!(ui.symbol_catalog().unwrap().files()[&id]
+            .text
+            .contains("after"));
+        fs::write(&owner, original).unwrap();
+        save(&mut ui);
+        assert_eq!(ui.workspace_message(), Some("Project saved"));
+        assert_eq!(ui.save_files.len(), 1);
+        assert_eq!(ui.save_files[0].relative_path, "canexus/symbols/speed.toml");
+        assert!(!ui.configuration_dirty());
+        let saved = fs::read_to_string(&owner).unwrap();
+        assert!(saved.contains("after") && saved.contains("# keep"));
+        assert_eq!(ui.open_project().unwrap().objects.files()[&id].text, saved);
+        assert_eq!(fs::read(file).unwrap(), manifest);
+    }
+
+    #[test]
     fn one_worker_saves_root_only_channels_and_script_references() {
         let dir = tempfile::tempdir().unwrap();
         let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
@@ -3844,6 +4098,7 @@ mod tests {
         fs::write(dir.path().join("firmware.elf"), b"original").unwrap();
         let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &file);
+        ui.set_auto_reload_elf(false);
         assert!(ui.changes.is_empty());
         assert!(ui.elf_snapshot_current(0));
         assert_eq!(signals.project_dbc_count(), 1);
@@ -3894,6 +4149,46 @@ mod tests {
             .resources
             .iter()
             .any(|r| r.kind == ResourceKind::Elf && r.status == ResourceStatus::Missing));
+    }
+
+    #[test]
+    fn automatic_elf_refresh_revokes_only_changed_generation_and_keeps_dbc_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "{}elf = [\"firmware.elf\", \"other.elf\"]\n",
+            toml("ecu", &["network.dbc"])
+        );
+        let file = write_project(dir.path(), &config, &["network.dbc"]);
+        fs::write(dir.path().join("firmware.elf"), b"original").unwrap();
+        fs::write(dir.path().join("other.elf"), b"other").unwrap();
+        let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
+        open(&mut ui, &mut signals, &file);
+        let original = ui.elf_revision(0).unwrap();
+        let other_revision = ui.elf_revision(1).unwrap();
+        let loaded = ui.open_project().unwrap();
+        let a = canexus_project::ElfArtifact::load(loaded, 0, 1024).unwrap();
+        let b = canexus_project::ElfArtifact::load(loaded, 1, 1024).unwrap();
+        let peer = canexus_project::ElfArtifact::load(loaded, 0, 1024).unwrap();
+        ui.track_xcp_elf(a.monitor());
+        ui.track_xcp_elf(b.monitor());
+        let generation = ui.elf_generation();
+        fs::write(dir.path().join("firmware.elf"), b"new firmware").unwrap();
+        fs::write(dir.path().join("network.dbc"), format!("{DEMO_DBC}\n")).unwrap();
+        let mut changes = ui.watch.as_ref().unwrap().scan();
+        ui.apply_elf_scan(&mut changes);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ResourceKind::Dbc);
+        assert_ne!(ui.elf_revision(0), Some(original));
+        assert_eq!(ui.elf_revision(1), Some(other_revision));
+        assert_eq!(ui.elf_generation(), generation);
+        assert!(!a.monitor().is_current());
+        assert!(!peer.monitor().is_current());
+        assert!(b.monitor().is_current());
+        assert!(!ui.configuration_dirty());
+        let fresh =
+            canexus_project::ElfArtifact::load(ui.open_project().unwrap(), 0, 1024).unwrap();
+        assert_eq!(fresh.bytes(), b"new firmware");
+        assert!(fresh.monitor().is_current());
     }
 
     #[test]
@@ -3969,6 +4264,24 @@ mod tests {
         assert!(ui.manifest_stale());
         assert!(!monitor.is_current());
         assert!(!ui.elf_snapshot_current(0));
+        assert!(!ui.configuration_dirty());
+
+        // A rebuild observed while the root is stale must not implicitly
+        // adopt a revision for an ELF that the manifest no longer names.
+        let baseline = ui.open_project().unwrap().resources[0].revision;
+        fs::write(dir.path().join("firmware.elf"), b"new firmware bytes").unwrap();
+        ui.next_scan = Instant::now();
+        ui.poll_resource_scan(Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.scan_job.is_some() {
+            ui.poll_resource_scan(Instant::now());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ui.manifest_stale());
+        assert!(ui.changes.contains_key(&(ResourceKind::Elf, 0)));
+        assert_eq!(ui.open_project().unwrap().resources[0].revision, baseline);
+        assert!(ui.elf_revision(0).is_none());
         assert!(!ui.configuration_dirty());
     }
 

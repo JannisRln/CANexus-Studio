@@ -79,3 +79,7 @@ Accepted product requirements in [XCP workspace](../requirements/xcp-workspace.m
 ## XCP detailed review follow-up (2026-12-15)
 
 Owner requested complete #455 review follow-up. Existing Accepted IDs refined in [storage](../requirements/xcp-project-storage-contract.md), [lifecycle](../requirements/xcp-session-lifecycle.md) and [acceptance](../requirements/xcp-acceptance.md). Stop all explicitly suppresses retries/DAQ, no stale jobs; candidate storage contract aligned to #456, no Git dependency. Design references use HTML/SVG; native qualification separate. No runtime, delivery baseline or task-status change.
+
+## Owner direction — resident ELF/DWARF resources (2026-12-15)
+
+The owner approved on-demand asynchronous preparation, retaining a shared immutable ELF/catalog in RAM for the opened project, automatic safe revision replacement and no arbitrary firmware size/count ceilings. Trace, recording, history and runtime queue limits remain independent. No persistent SSD index in the initial design; evaluate cold/warm benchmarks before introducing one. See REQ-XCP-UX-019 and A19. No implementation acceptance or release scope change.

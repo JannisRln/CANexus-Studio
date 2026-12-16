@@ -20,6 +20,7 @@ pub mod script_engine;
 pub mod script_ipc;
 pub mod session;
 pub mod statistics;
+pub mod symbol_search;
 pub mod time;
 pub mod trace_history;
 pub mod trace_query;

@@ -1,0 +1,41 @@
+# DEV-025/029 · Symbol Explorer and Symbol Resolution Manager
+
+Use **Widgets → Symbol Explorer**, **Symbol Resolution Manager** or the corresponding tabs in **XCP Measurement & Monitor**. Select a project ELF with DWARF information, choose **Inspect ELF** and select the ECU when several ECUs share the image. No connection is needed. A project can also use an ELF without a configured ECU for offline inspection.
+
+## Search and identity
+
+The interaction follows [search, collapse and resolution screens 03, 04 and 15](../design/xcp-screens/README.md) and [A04 and A16](../requirements/xcp-acceptance.md).
+
+On wide surfaces, the ranked results, virtualized filtered tree and actions with selection details share a single query and selection. The tree includes the current hit page and its ancestor chains. Ranking covers the full hierarchy before paging. On smaller surfaces, switch between List and Tree. Below 620 points the inspector stacks beneath the results. Dedicated widgets inspect an explicitly configured ELF on open. The embedded setup uses manual inspection.
+
+- Search closed parents with `eng rpm` or `tgtRpm`. **Aa** controls case independently. Underlined **ab** uses identifier boundaries, `.*` accepts Rust regular expressions and **≈** selects fuzzy search. Turn the active mode off for literal matching. Use **Fields** to include types, units, descriptions and addresses.
+- Exact leaves precede partial leaves, path matches and weaker matches. **Reveal in Tree** expands the ancestor chain. Clearing the search restores browsing. Favorites, expansions, previews and results are local to the inspected widget and generation.
+- The worker iterates array coordinates with bounded memory. Results use 64-row pages. Once the estimated presentation cache exceeds 32 MiB, traversal continues across all discoverable entries. A second pass retains the requested result window, ancestors, marks, matching selectors and project uses. The ranking heap scales with the requested offset plus one page. Unsupported layouts produce an incomplete result that cannot establish absence or uniqueness. Pointer values are never fetched. A2L names and descriptions provide display and search evidence only.
+- Widget selections preserve a logical ECU when configured, compilation unit, scope, root and exact member or array steps. Newly chosen scalars record representation, mutability, byte sizes, dimensions and relative layout. Relocation alone preserves identity. Legacy selections without that baseline remain readable. Search rank, index offsets and absolute addresses are never stored as binding identities.
+
+## Repair
+
+For an ECU with `elf = "motor.elf"`, a shared symbol group can contain the following.
+
+```toml
+schema_version = 1
+id = "motor"
+ecu = "motor"
+
+[aliases]
+temperature = "engine.temperature"
+```
+
+In a measurement profile for the same ECU, `"alias:temperature" = 50` under `[signals]` explicitly consumes the alias. Direct qualified keys remain independent. Calibration values support the same reference convention. The manager checks available string fields `type`, `unit`, `conversion_id` and `compile_unit` in keyed `[contracts]` or measurement `[signal_contracts]`.
+
+Select a reference to inspect affected owners and suggestions. Check candidate type, unit and compilation unit. **Keep unresolved** or **Cancel preview** preserves the files. Confirm a single widget binding, a profile/dataset key change or a shared alias update. Only **Save Project** publishes the draft. An alias update rechecks dependent contracts and leaves consumer files untouched. No suggestion automatically changes a binding or starts acquisition.
+
+The report covers the current widget and shared owners for the selected ECU. Independent widgets revalidate their own selections. Project-wide editing of other page instances, cross-page typed drag/drop, an advanced full firmware diff and hardware qualification remain separate work.
+
+## Verification notes
+
+Linux X11 smoke fixture, 1360 × 860, GCC DWARF with nested controller, wheel array, two temperature candidates and a pointer. Check search, reveal, affected measurements, preview and cancel. Automated tests cover worker inspection, ambiguity, address changes, hierarchy limits, valid and invalid regex, owner isolation, staging, discard and save.
+
+A synthetic release-mode matcher run on Linux, Xeon Platinum 8573C with two CPU quota cores and concurrent compilation, used 100,000 paths of the form `engine[i].temperature`, every tenth ending in `targetRPM`. After one warmup, nearest-rank p95 of 20 scans including query compilation and sorting 10,000 hits was 81.8 ms for `rpm`, 97.3 ms for `eng rpm` and 90.7 ms for `tgtRpm`. This excludes indexing, debounce and rendering. Visible latency on the reference system remains unqualified.
+
+Combined integration with #466/#469: hierarchy search uses `ElfArtifact::prepare_catalog`, retaining the shared parser result even when a presentation cache falls back to streaming. Firmware revision and symbol-generation checks fence worker results; automatic reload is session-local and blocked when the root manifest is stale. No new persistent index or native performance claim.

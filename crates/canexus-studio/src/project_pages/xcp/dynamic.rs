@@ -13,7 +13,7 @@ use canexus_core::xcp::{
     scalar::ElementMap,
     AddressGranularity, Padding,
 };
-use canexus_project::ElfWatchWorker;
+use canexus_project::{ElfWatchWorker, FileRevision};
 use std::{
     sync::{mpsc, Arc},
     thread,
@@ -76,6 +76,7 @@ impl Mapping {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Key {
     generation: u64,
+    revision: FileRevision,
     artifact: String,
     selected: Vec<Selection>,
     route: Probe,
@@ -89,18 +90,31 @@ impl Key {
         let index = artifact_index(project, &self.artifact).ok_or("Select a current ELF")?;
         let elf = ElfArtifact::load(project, index, MAX_ELF_BYTES)
             .map_err(|e| format!("ELF load: {e:?}"))?;
+        if elf.revision() != self.revision {
+            return Err("ELF revision changed. Inspect it again.".into());
+        }
         if elf_build_id(elf.bytes()).map_err(|e| format!("ELF build ID: {e:?}"))?
             != Some(expected.bytes())
         {
             return Err("ELF build changed. Inspect it again.".into());
+        }
+        // A saved type contract must also hold when preparing a live plan,
+        // even when the offline explorer has never been opened this session.
+        let catalog = elf
+            .prepare_catalog()
+            .map_err(|e| format!("ELF catalog: {e:?}"))?;
+        for selection in &self.selected {
+            super::scalar_facts(catalog.borrow_dependent(), selection)?;
+            super::resolution::check_ecu(project, &self.artifact, selection)?;
         }
         let maps = [MemoryMap {
             mapping: self.mapping,
             readable: true,
             writable: false,
         }];
-        let session = CalibrationSession::new(
+        let session = CalibrationSession::new_prepared(
             elf.bytes(),
+            catalog.borrow_dependent(),
             Definitions::default(),
             Config {
                 endpoint: self.route.generation,
@@ -174,7 +188,10 @@ impl Setup {
         if self.key.as_ref().is_some_and(|key| {
             key.generation != project.elf_generation()
                 || view.artifact.as_ref() != Some(&key.artifact)
-                || view.current_artifact(project).is_none()
+                || view
+                    .current_artifact(project)
+                    .and_then(|index| project.elf_revision(index))
+                    != Some(key.revision)
         }) || self.plan.as_ref().is_some_and(|p| !p.current())
         {
             self.clear();
@@ -266,6 +283,7 @@ impl Setup {
         };
         let key = Key {
             generation: project.elf_generation(),
+            revision: project.elf_revision(view.current_artifact(project)?)?,
             artifact: view.artifact.clone()?,
             selected: view.selected.clone(),
             route,
@@ -357,14 +375,17 @@ mod tests {
             exclusive_confirmed: false,
             allocation_confirmed: false,
         };
+        let artifact = ElfArtifact::load(&project, 0, MAX_ELF_BYTES).unwrap();
         let mut key = Key {
             generation: 1,
+            revision: artifact.revision(),
             artifact: "firmware.elf".into(),
             route,
             selected: vec![Selection {
                 root: "speed".into(),
                 unit: "motor.c".into(),
                 scope: Vec::new(),
+                ..Default::default()
             }],
             mapping: ElementMap::new(0x2000, 64, 2, 0x100, AddressGranularity::Byte).unwrap(),
             ieee: false,
@@ -384,5 +405,14 @@ mod tests {
         assert!(key.prepare(&project).is_err());
         key.route.identity = Expected::new(128, &[0]);
         assert!(key.prepare(&project).unwrap_err().contains("build changed"));
+        // A new project revision must not reuse a selection key from the old build.
+        let mut bytes = crate::xcp_fixture::identified_fixture(0x2000);
+        bytes.push(0);
+        std::fs::write(dir.path().join("firmware.elf"), bytes).unwrap();
+        let reloaded = canexus_project::load(&manifest).unwrap();
+        assert!(key
+            .prepare(&reloaded)
+            .unwrap_err()
+            .contains("revision changed"));
     }
 }
