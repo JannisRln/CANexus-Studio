@@ -110,8 +110,10 @@ pub struct Hit {
     pub evidence: String,
 }
 
-/// A compiled, immutable query. `Sync`, so workers may share one instance.
-#[derive(Debug)]
+/// A compiled, immutable query. `Sync`, so workers may share one instance;
+/// cloning is cheap and gives each worker thread its own regex scratch pool,
+/// which avoids pool contention between concurrent workers.
+#[derive(Clone, Debug)]
 pub struct Query {
     options: Options,
     pattern: Option<Regex>,

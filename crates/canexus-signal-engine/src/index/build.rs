@@ -73,6 +73,9 @@ pub struct BuildOptions<'a> {
     /// 1, 2, 4 or 8 byte size; read-only follows const qualification.
     #[allow(clippy::type_complexity)]
     pub classify: Option<&'a (dyn Fn(&TemplateFacts<'_, '_>) -> TemplateClass + Sync)>,
+    /// Optional progress counter, updated with the number of discovered
+    /// templates every 1024 templates (for UI progress display).
+    pub progress: Option<&'a std::sync::atomic::AtomicUsize>,
 }
 
 impl std::fmt::Debug for BuildOptions<'_> {
@@ -231,14 +234,18 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
         {
             return Err(EngineError::LimitExceeded("index memory"));
         }
-        if count.is_multiple_of(1024)
-            && self
+        if count.is_multiple_of(1024) {
+            if let Some(progress) = self.options.progress {
+                progress.store(count, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self
                 .options
                 .cancel
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(EngineError::Cancelled);
+            {
+                return Err(EngineError::Cancelled);
+            }
         }
         Ok(())
     }

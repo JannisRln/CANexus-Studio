@@ -706,7 +706,7 @@ impl Shape {
 }
 
 /// Generates a reproducible firmware fixture with at least `signals`
-/// concrete signal paths (overshoot is bounded by one variable).
+/// concrete signal paths (overshoot is bounded by one non-array variable).
 #[must_use]
 pub fn dataset(shape: Shape, signals: u64, seed: u64) -> Fixture {
     let mut rng = Rng::new(seed);
@@ -795,7 +795,18 @@ pub fn dataset(shape: Shape, signals: u64, seed: u64) -> Fixture {
         } else {
             scalars[rng.below(6) as usize]
         };
-        let count = *sizes.entry(ty.0).or_insert_with(|| count_signals(&f, ty));
+        let mut count = *sizes.entry(ty.0).or_insert_with(|| count_signals(&f, ty));
+        // Keep large arrays within the requested size so that dataset
+        // labels stay meaningful.
+        let ty = if count > signals - total && big.contains(&ty) {
+            let fallback = composites[rng.below(12) as usize];
+            count = *sizes
+                .entry(fallback.0)
+                .or_insert_with(|| count_signals(&f, fallback));
+            fallback
+        } else {
+            ty
+        };
         let noun = NOUNS[index % NOUNS.len()];
         let name = format!(
             "{noun}_{}_{}",

@@ -132,7 +132,7 @@ impl Default for SearchOptions {
             offset: 0,
             limit: 100,
             threads: 0,
-            parallel_threshold: 200_000,
+            parallel_threshold: 50_000,
             cancel: None,
             highlight: true,
             prefilter: true,
@@ -291,7 +291,8 @@ impl SearchEngine {
             .checked_add(options.limit)
             .filter(|&w| w <= MAX_WINDOW)
             .ok_or(EngineError::LimitExceeded("result window"))?;
-        let prepared = self.prepare(request)?;
+        // A cached page implies that the identical query compiled before, so
+        // the lookup precedes query compilation.
         let cache_key = cache::CacheKey::new(&self.index, request, options);
         if options.incremental {
             if let Some(key) = &cache_key {
@@ -307,6 +308,7 @@ impl SearchEngine {
                 }
             }
         }
+        let prepared = self.prepare(request)?;
         let restriction = if options.incremental {
             cache_key
                 .as_ref()

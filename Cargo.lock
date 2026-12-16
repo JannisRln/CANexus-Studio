@@ -737,6 +737,7 @@ dependencies = [
  "canexus-plugin-isotp",
  "canexus-plugin-native",
  "canexus-project",
+ "canexus-signal-engine",
  "chrono",
  "craft-behavior",
  "craft-dialogs",

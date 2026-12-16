@@ -13,6 +13,7 @@ craft-next = []
 
 [dependencies]
 canexus-core = { path = "../canexus-core" }
+canexus-signal-engine = { path = "../canexus-signal-engine" }
 canexus-plugin-canopen = { path = "../canexus-plugin-canopen" }
 canexus-project = { path = "../canexus-project" }
 canexus-hardware = { path = "../canexus-hardware" }

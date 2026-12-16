@@ -13,7 +13,7 @@ use crate::{EngineError, Result};
 use std::collections::BinaryHeap;
 use std::fmt::Write as _;
 
-const POLL: u32 = 2048;
+const POLL: u32 = 256;
 
 /// Templates and description-only entries with at least one match.
 #[derive(Clone, Debug, Default)]
@@ -147,6 +147,8 @@ pub(crate) struct NodeCtx {
 pub(crate) struct Worker<'a, 'q> {
     ix: &'a SignalIndex,
     p: &'a Prepared<'q>,
+    /// Per-worker clone of the compiled query (thread-local regex caches).
+    query: crate::matcher::Query,
     restriction: Option<&'a Restriction>,
     prefilter: bool,
     cancel: Option<&'a crate::CancellationToken>,
@@ -173,6 +175,7 @@ impl<'a, 'q> Worker<'a, 'q> {
         Self {
             ix,
             p,
+            query: p.query.clone(),
             restriction,
             prefilter: options.prefilter,
             cancel: options.cancel.as_ref(),
@@ -311,7 +314,7 @@ impl<'a, 'q> Worker<'a, 'q> {
             description: annotation.map_or("", |a| a.description.as_str()),
             aliases: annotation.map_or(empty, |a| a.aliases.as_slice()),
         };
-        self.p.query.rank(&fields)
+        self.query.rank(&fields)
     }
 
     fn offer(&mut self, n: NodeCtx, rank: u32) {

@@ -263,6 +263,19 @@ impl SignalIndex {
             .get(self.types[self.ty[template as usize] as usize].name)
     }
 
+    /// Per-template character-class masks (see [`crate::mask`]), for
+    /// diagnostics and prefilter benchmarks.
+    #[must_use]
+    pub fn template_masks(&self) -> &[u64] {
+        &self.mask
+    }
+
+    /// Interned strings of this index (names, scopes, units and types).
+    #[must_use]
+    pub const fn strings(&self) -> &StringPool {
+        &self.strings
+    }
+
     /// Size and memory statistics.
     #[must_use]
     pub fn statistics(&self) -> IndexStatistics {

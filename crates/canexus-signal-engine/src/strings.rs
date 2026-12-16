@@ -179,12 +179,14 @@ impl StringPool {
     }
 
     /// Raw parts for persistence: the buffer and the offsets.
-    pub(crate) fn parts(&self) -> (&str, &[u32]) {
+    #[must_use]
+    pub fn parts(&self) -> (&str, &[u32]) {
         (&self.bytes, &self.offsets)
     }
 
     /// Rebuilds a pool from persisted parts after validating every offset.
-    pub(crate) fn from_parts(bytes: String, offsets: Vec<u32>) -> Option<Self> {
+    #[must_use]
+    pub fn from_parts(bytes: String, offsets: Vec<u32>) -> Option<Self> {
         if offsets.first() != Some(&0) || offsets.last().copied()? as usize != bytes.len() {
             return None;
         }
