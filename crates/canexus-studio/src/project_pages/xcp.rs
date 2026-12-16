@@ -28,6 +28,7 @@ use canexus_core::xcp::{
     scalar::Codec,
 };
 use canexus_project::{
+    xcp_context::{self, BindingContext, ContextMode, Effective},
     ElfArtifact, FileRevision, LoadedProject, ResourceKind, ResourceStatus, MAX_ELF_BYTES,
 };
 use canexus_studio::design_system::{
@@ -252,6 +253,35 @@ impl Job {
     }
 }
 
+/// Logical ECU IDs that the open project defines as valid ECU objects.
+fn project_ecus(project: Option<&LoadedProject>) -> std::collections::BTreeSet<String> {
+    project
+        .map(|loaded| {
+            canexus_project::xcp_ecu::ecu_definitions(&loaded.objects)
+                .into_iter()
+                .filter_map(Result::ok)
+                .map(|ecu| ecu.id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// ECU column text: the binding's own ECU, never the current context.
+fn binding_ecu_label(
+    selection: &Selection,
+    effective: &Effective,
+    known: &std::collections::BTreeSet<String>,
+) -> String {
+    match selection.ecu.as_deref() {
+        None => "Unassigned".into(),
+        Some(ecu) => match xcp_context::classify(ecu, effective, known) {
+            BindingContext::InContext => ecu.into(),
+            BindingContext::OutOfContext => format!("{ecu} (outside context)"),
+            BindingContext::MissingEcu => format!("{ecu} (ECU not in project)"),
+        },
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Tab {
     Symbols,
@@ -305,8 +335,32 @@ pub(super) struct XcpView {
     prescaler: u8,
     max_dto: u8,
     timestamp_bytes: u8,
+    /// ECU context (REQ-XCP-UX-002): absent means inherited from the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_mode: Option<ContextKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_ecu: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    context_ecus: Vec<String>,
     #[serde(skip)]
     runtime: Rc<RefCell<Runtime>>,
+}
+
+/// Persisted spelling of the widget ECU context mode.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ContextKind {
+    Inherited,
+    Explicit,
+    Multiple,
+}
+
+fn ecu_key_valid(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 impl Default for XcpView {
@@ -325,6 +379,9 @@ impl Default for XcpView {
             prescaler: 1,
             max_dto: 8,
             timestamp_bytes: 0,
+            context_mode: None,
+            context_ecu: None,
+            context_ecus: Vec::new(),
             runtime: Rc::default(),
         }
     }
@@ -371,8 +428,58 @@ impl XcpView {
         };
     }
 
+    /// Typed context; `None` for an inconsistent stored combination.
+    fn context(&self) -> Option<ContextMode> {
+        let mode = match (
+            self.context_mode,
+            &self.context_ecu,
+            self.context_ecus.as_slice(),
+        ) {
+            (None | Some(ContextKind::Inherited), None, []) => ContextMode::Inherited,
+            (Some(ContextKind::Explicit), Some(ecu), []) => ContextMode::Explicit(ecu.clone()),
+            (Some(ContextKind::Multiple), None, ecus) => {
+                let set: std::collections::BTreeSet<_> = ecus.iter().cloned().collect();
+                if set.len() != ecus.len() {
+                    return None;
+                }
+                ContextMode::Multiple(set)
+            }
+            _ => return None,
+        };
+        mode.validate().ok()?;
+        let keys_valid = match &mode {
+            ContextMode::Inherited => true,
+            ContextMode::Explicit(ecu) => ecu_key_valid(ecu),
+            ContextMode::Multiple(ecus) => ecus.iter().all(|e| ecu_key_valid(e)),
+        };
+        keys_valid.then_some(mode)
+    }
+
+    fn set_context(&mut self, mode: ContextMode) {
+        (self.context_mode, self.context_ecu, self.context_ecus) = match mode {
+            ContextMode::Inherited => (None, None, Vec::new()),
+            ContextMode::Explicit(ecu) => (Some(ContextKind::Explicit), Some(ecu), Vec::new()),
+            ContextMode::Multiple(ecus) => (
+                Some(ContextKind::Multiple),
+                None,
+                ecus.into_iter().collect(),
+            ),
+        };
+    }
+
+    /// Effective context. Pages do not yet store a default ECU, so an
+    /// inherited context is unassigned until that page field exists.
+    fn effective_context(&self) -> Effective {
+        Effective::resolve(None, &self.context().unwrap_or_default())
+    }
+
     pub(super) fn valid(&self) -> bool {
-        self.request_id.len() <= 8
+        self.context().is_some()
+            && self
+                .selected
+                .iter()
+                .all(|s| s.ecu.as_deref().is_none_or(ecu_key_valid))
+            && self.request_id.len() <= 8
             && self.response_id.len() <= 8
             && self.source.len() <= 20
             && self
@@ -769,6 +876,81 @@ impl XcpView {
         }
     }
 
+    /// ECU context selector. Changing it affects only new bindings and the
+    /// ECU column presentation; existing bindings keep their ECU.
+    fn context_controls(&mut self, ui: &mut egui::Ui, opened: &LoadedProject) {
+        let known = project_ecus(Some(opened));
+        let current = self.context().unwrap_or_default();
+        let label = match &current {
+            ContextMode::Inherited => "Inherit page default".to_owned(),
+            ContextMode::Explicit(ecu) => ecu.clone(),
+            ContextMode::Multiple(ecus) => format!("{} ECUs", ecus.len()),
+        };
+        let mut next = current.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("ECU context");
+            egui::ComboBox::from_id_salt("xcp-ecu-context")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut next, ContextMode::Inherited, "Inherit page default");
+                    for ecu in &known {
+                        ui.selectable_value(&mut next, ContextMode::Explicit(ecu.clone()), ecu);
+                    }
+                    if known.len() > 1 {
+                        let all: std::collections::BTreeSet<_> = known
+                            .iter()
+                            .take(xcp_context::MAX_CONTEXT_ECUS)
+                            .cloned()
+                            .collect();
+                        let multiple = matches!(next, ContextMode::Multiple(_));
+                        if ui.selectable_label(multiple, "Multiple ECUs").clicked() && !multiple {
+                            next = ContextMode::Multiple(all);
+                        }
+                    }
+                });
+            if let ContextMode::Multiple(ecus) = &mut next {
+                for ecu in &known {
+                    let mut on = ecus.contains(ecu);
+                    if ui.checkbox(&mut on, ecu).changed() {
+                        if on && ecus.len() < xcp_context::MAX_CONTEXT_ECUS {
+                            ecus.insert(ecu.clone());
+                        } else if !on && ecus.len() > 1 {
+                            ecus.remove(ecu);
+                        }
+                    }
+                }
+            }
+            let unknown = xcp_context::unknown_context_ecus(&current, &known);
+            if !unknown.is_empty() {
+                components::status(
+                    ui,
+                    StatusKind::Warning,
+                    &format!("Not defined in project: {}", unknown.join(", ")),
+                );
+            }
+            match self.effective_context() {
+                Effective::Unassigned => {
+                    ui.small("New measurements stay unassigned until an ECU is chosen.");
+                }
+                Effective::Multiple(_) => {
+                    ui.small("New measurements need an explicit ECU; existing ones keep theirs.");
+                }
+                Effective::Single { .. } => {}
+            }
+        });
+        if next != current {
+            let old = (
+                self.context_mode,
+                self.context_ecu.clone(),
+                self.context_ecus.clone(),
+            );
+            self.set_context(next);
+            if !self.valid() {
+                (self.context_mode, self.context_ecu, self.context_ecus) = old;
+            }
+        }
+    }
+
     fn setup(&mut self, ui: &mut egui::Ui, state: &mut Runtime, project: &mut ProjectUi) {
         if state.tab == Tab::Setup {
             ui.strong("1  Device and firmware");
@@ -781,6 +963,7 @@ impl XcpView {
             return;
         };
         if state.tab == Tab::Setup {
+            self.context_controls(ui, opened);
             let old_channel = self.logical_channel.clone();
             ui.horizontal_wrapped(|ui| {
                 ui.label("Project logical channel");
@@ -1006,8 +1189,11 @@ impl XcpView {
                 .max_height(220.0)
                 .show(ui, |ui| {
                     components::table(ui, "xcp-draft-grid", true, |ui| {
+                        let effective = self.effective_context();
+                        let known = project_ecus(project.open_project());
                         for heading in [
                             "Measurement",
+                            "ECU",
                             "Compilation unit",
                             "ELF facts",
                             "ODT",
@@ -1024,6 +1210,7 @@ impl XcpView {
                                 {
                                     state.focus = Some(index);
                                 }
+                                ui.label(binding_ecu_label(selection, &effective, &known));
                                 ui.label(&selection.unit);
                                 match facts[index] {
                                     Some(Ok(fact)) => ui.label(format!(
@@ -1694,6 +1881,82 @@ mod tests {
         assert!(restored.source.is_empty());
         assert_eq!(restored.logical_channel.as_deref(), Some("CAN1"));
         view.selected.push(selection);
+        assert!(!view.valid());
+    }
+
+    #[test]
+    fn ecu_context_is_optional_compatible_and_never_rewrites_bindings() {
+        // A legacy payload without context fields stays inherited and its
+        // serialization does not gain new keys (no-op save stays byte-stable).
+        let legacy = XcpView::default();
+        let saved = serde_json::to_string(&legacy).unwrap();
+        assert!(!saved.contains("context_"));
+        assert_eq!(legacy.context(), Some(ContextMode::Inherited));
+        assert_eq!(legacy.effective_context(), Effective::Unassigned);
+
+        let mut view = XcpView::default();
+        view.set_context(ContextMode::Explicit("motor".into()));
+        assert!(view.valid());
+        assert_eq!(
+            view.effective_context().target_for_new_binding(),
+            Some("motor")
+        );
+        let restored: XcpView =
+            serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+        assert_eq!(
+            restored.context(),
+            Some(ContextMode::Explicit("motor".into()))
+        );
+
+        // An existing binding keeps its ECU when the context changes.
+        view.selected.push(Selection {
+            root: "rpm".into(),
+            unit: "engine.c".into(),
+            ecu: Some("motor".into()),
+            ..Default::default()
+        });
+        view.set_context(ContextMode::Explicit("battery".into()));
+        assert_eq!(view.selected[0].ecu.as_deref(), Some("motor"));
+        let known: std::collections::BTreeSet<String> =
+            ["motor", "battery"].map(String::from).into_iter().collect();
+        assert_eq!(
+            binding_ecu_label(&view.selected[0], &view.effective_context(), &known),
+            "motor (outside context)"
+        );
+        let only_battery: std::collections::BTreeSet<String> =
+            std::iter::once("battery".to_owned()).collect();
+        assert_eq!(
+            binding_ecu_label(&view.selected[0], &view.effective_context(), &only_battery),
+            "motor (ECU not in project)"
+        );
+
+        // Multiple: no implicit target for new bindings.
+        view.set_context(ContextMode::Multiple(known.clone()));
+        assert!(view.valid());
+        assert_eq!(view.effective_context().target_for_new_binding(), None);
+    }
+
+    #[test]
+    fn inconsistent_or_invalid_ecu_context_is_rejected() {
+        for json in [
+            r#"{"context_mode":"explicit"}"#,
+            r#"{"context_ecu":"motor"}"#,
+            r#"{"context_mode":"multiple","context_ecus":[]}"#,
+            r#"{"context_mode":"multiple","context_ecus":["a","a"]}"#,
+            r#"{"context_mode":"explicit","context_ecu":"bad key"}"#,
+            r#"{"context_mode":"inherited","context_ecus":["a"]}"#,
+        ] {
+            let view: XcpView = serde_json::from_str(json).unwrap();
+            assert!(!view.valid(), "{json}");
+        }
+        assert!(serde_json::from_str::<XcpView>(r#"{"context_mode":"always"}"#).is_err());
+        let mut view = XcpView::default();
+        view.selected.push(Selection {
+            root: "rpm".into(),
+            unit: "engine.c".into(),
+            ecu: Some("with space".into()),
+            ..Default::default()
+        });
         assert!(!view.valid());
     }
 }

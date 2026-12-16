@@ -1,0 +1,573 @@
+//! Typed, offline view of discovered ECU objects (`canexus/ecus/*.toml`) for
+//! the XCP runtime (REQ-XCP-UX-002/010/011, REQ-GIT-011/012).
+//!
+//! Interprets the candidate provider fields `[transport]` (`kind =
+//! "xcp_can"`) and `[connection]` of the storage contract. The result is
+//! configuration only: it never grants TX permission, opens a device or
+//! changes the file. A logical transport channel must still be mapped to a
+//! physical channel by the local mapping and authorized at runtime. Tables
+//! this version does not interpret (for example `[identity]`, `[daq]`) are
+//! reported as uninterpreted and stay offline. Unknown keys inside an
+//! interpreted table make the definition invalid rather than guessed.
+
+use std::time::Duration;
+
+use canexus_core::xcp::{can_lifecycle::Timeouts, connection_policy::PolicyConfig};
+use toml::{Table, Value};
+
+use crate::{
+    discovery::Kind,
+    objects::{Catalog, ObjectId},
+};
+
+/// Inclusive bounds of transport and connection durations (milliseconds).
+pub const MAX_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_RETRY_MS: u64 = 600_000;
+
+/// Supported XCP-on-CAN route of one logical ECU.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct XcpCanTransport {
+    /// Logical project channel; resolved to hardware only by the local map.
+    pub channel: String,
+    pub master_id: u32,
+    pub slave_id: u32,
+    pub extended: bool,
+    pub timeout_ms: u64,
+}
+
+impl XcpCanTransport {
+    /// Host queue and response budgets derived from `timeout_ms`.
+    pub fn timeouts(&self) -> Timeouts {
+        let timeout = Duration::from_millis(self.timeout_ms);
+        Timeouts {
+            queue: timeout,
+            response: timeout,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionMode {
+    Manual,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Detection {
+    /// Observe only; never sends a probe automatically.
+    Passive,
+    Active,
+    Hybrid,
+}
+
+/// Stored connection preferences; defaults follow the lifecycle contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionSettings {
+    pub mode: ConnectionMode,
+    pub detection: Detection,
+    pub reconnect: bool,
+    pub retry_initial_ms: u64,
+    pub retry_max_ms: u64,
+    pub health_check: bool,
+}
+
+impl Default for ConnectionSettings {
+    fn default() -> Self {
+        Self {
+            mode: ConnectionMode::Manual,
+            detection: Detection::Passive,
+            reconnect: true,
+            retry_initial_ms: 1_000,
+            retry_max_ms: 10_000,
+            health_check: true,
+        }
+    }
+}
+
+impl ConnectionSettings {
+    /// Runtime policy. Automatic active attempts need `mode = "auto"` and an
+    /// active or hybrid detection; passive detection never probes. The
+    /// command budget covers the host's queue plus response timeouts.
+    pub fn policy(&self, transport: Option<&XcpCanTransport>) -> PolicyConfig {
+        let defaults = PolicyConfig::default();
+        let command_timeout = transport.map_or(defaults.command_timeout, |t| {
+            Duration::from_millis(t.timeout_ms.saturating_mul(2))
+        });
+        PolicyConfig {
+            auto_connect: self.mode == ConnectionMode::Auto && self.detection != Detection::Passive,
+            auto_reconnect: self.reconnect,
+            initial_retry: Duration::from_millis(self.retry_initial_ms),
+            max_retry: Duration::from_millis(self.retry_max_ms),
+            health_check: self.health_check,
+            command_timeout,
+            ..defaults
+        }
+    }
+}
+
+/// Typed ECU object. Paths are project-relative expressions as written.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EcuDefinition {
+    pub id: String,
+    pub name: Option<String>,
+    pub elf: Option<String>,
+    pub a2l: Option<String>,
+    pub transport: Option<XcpCanTransport>,
+    pub connection: ConnectionSettings,
+    /// Top-level tables kept offline because this version does not
+    /// interpret them, in sorted order.
+    pub uninterpreted: Vec<String>,
+}
+
+/// Why an ECU object cannot be used by the runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EcuError {
+    pub id: String,
+    /// Dotted field path, e.g. `transport.master_id`.
+    pub field: String,
+    pub reason: EcuErrorReason,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EcuErrorReason {
+    Syntax,
+    WrongType,
+    Missing,
+    OutOfRange,
+    UnknownField,
+    UnsupportedTransport,
+    InvalidValue,
+}
+
+const TOP_LEVEL: [&str; 7] = [
+    "schema_version",
+    "id",
+    "name",
+    "elf",
+    "a2l",
+    "transport",
+    "connection",
+];
+
+/// Parses one ECU fragment. The catalog has already validated schema
+/// version, identity and resource containment.
+pub fn parse_ecu(id: &str, text: &str) -> Result<EcuDefinition, EcuError> {
+    let err = |field: &str, reason| EcuError {
+        id: id.to_owned(),
+        field: field.to_owned(),
+        reason,
+    };
+    let table: Table = text.parse().map_err(|_| err("", EcuErrorReason::Syntax))?;
+    let string = |key: &str| -> Result<Option<String>, EcuError> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(err(key, EcuErrorReason::WrongType)),
+        }
+    };
+    let transport = match table.get("transport") {
+        None => None,
+        Some(Value::Table(t)) => Some(parse_transport(t, &err)?),
+        Some(_) => return Err(err("transport", EcuErrorReason::WrongType)),
+    };
+    let connection = match table.get("connection") {
+        None => ConnectionSettings::default(),
+        Some(Value::Table(t)) => parse_connection(t, &err)?,
+        Some(_) => return Err(err("connection", EcuErrorReason::WrongType)),
+    };
+    let uninterpreted = table
+        .keys()
+        .filter(|key| !TOP_LEVEL.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    Ok(EcuDefinition {
+        id: id.to_owned(),
+        name: string("name")?,
+        elf: string("elf")?,
+        a2l: string("a2l")?,
+        transport,
+        connection,
+        uninterpreted,
+    })
+}
+
+type ErrFn<'a> = &'a dyn Fn(&str, EcuErrorReason) -> EcuError;
+
+fn reject_unknown(
+    table: &Table,
+    section: &str,
+    known: &[&str],
+    err: ErrFn,
+) -> Result<(), EcuError> {
+    match table.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(err(
+            &format!("{section}.{key}"),
+            EcuErrorReason::UnknownField,
+        )),
+        None => Ok(()),
+    }
+}
+
+fn integer(table: &Table, section: &str, key: &str, err: ErrFn) -> Result<Option<u64>, EcuError> {
+    let field = format!("{section}.{key}");
+    match table.get(key) {
+        None => Ok(None),
+        Some(Value::Integer(value)) => u64::try_from(*value)
+            .map(Some)
+            .map_err(|_| err(&field, EcuErrorReason::OutOfRange)),
+        Some(_) => Err(err(&field, EcuErrorReason::WrongType)),
+    }
+}
+
+fn boolean(table: &Table, section: &str, key: &str, err: ErrFn) -> Result<Option<bool>, EcuError> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(Value::Boolean(value)) => Ok(Some(*value)),
+        Some(_) => Err(err(&format!("{section}.{key}"), EcuErrorReason::WrongType)),
+    }
+}
+
+fn text<'t>(
+    table: &'t Table,
+    section: &str,
+    key: &str,
+    err: ErrFn,
+) -> Result<Option<&'t str>, EcuError> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(err(&format!("{section}.{key}"), EcuErrorReason::WrongType)),
+    }
+}
+
+fn bounded(value: u64, max: u64, field: &str, err: ErrFn) -> Result<u64, EcuError> {
+    if (1..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(err(field, EcuErrorReason::OutOfRange))
+    }
+}
+
+fn parse_transport(table: &Table, err: ErrFn) -> Result<XcpCanTransport, EcuError> {
+    const S: &str = "transport";
+    match text(table, S, "kind", err)? {
+        Some("xcp_can") => {}
+        Some(_) => return Err(err("transport.kind", EcuErrorReason::UnsupportedTransport)),
+        None => return Err(err("transport.kind", EcuErrorReason::Missing)),
+    }
+    reject_unknown(
+        table,
+        S,
+        &[
+            "kind",
+            "channel",
+            "master_id",
+            "slave_id",
+            "extended",
+            "timeout_ms",
+        ],
+        err,
+    )?;
+    let channel = text(table, S, "channel", err)?
+        .ok_or_else(|| err("transport.channel", EcuErrorReason::Missing))?;
+    let channel_valid = !channel.is_empty()
+        && channel.len() <= 64
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if !channel_valid {
+        return Err(err("transport.channel", EcuErrorReason::InvalidValue));
+    }
+    let extended = boolean(table, S, "extended", err)?.unwrap_or(false);
+    let limit = if extended { 0x1fff_ffff } else { 0x7ff };
+    let id = |key: &str| -> Result<u32, EcuError> {
+        let field = format!("transport.{key}");
+        let value =
+            integer(table, S, key, err)?.ok_or_else(|| err(&field, EcuErrorReason::Missing))?;
+        if value > limit {
+            return Err(err(&field, EcuErrorReason::OutOfRange));
+        }
+        Ok(value as u32)
+    };
+    let master_id = id("master_id")?;
+    let slave_id = id("slave_id")?;
+    if master_id == slave_id {
+        return Err(err("transport.slave_id", EcuErrorReason::InvalidValue));
+    }
+    let timeout_ms = bounded(
+        integer(table, S, "timeout_ms", err)?.unwrap_or(1_000),
+        MAX_TIMEOUT_MS,
+        "transport.timeout_ms",
+        err,
+    )?;
+    Ok(XcpCanTransport {
+        channel: channel.to_owned(),
+        master_id,
+        slave_id,
+        extended,
+        timeout_ms,
+    })
+}
+
+fn parse_connection(table: &Table, err: ErrFn) -> Result<ConnectionSettings, EcuError> {
+    const S: &str = "connection";
+    reject_unknown(
+        table,
+        S,
+        &[
+            "mode",
+            "detection",
+            "reconnect",
+            "retry_initial_ms",
+            "retry_max_ms",
+            "health_check",
+        ],
+        err,
+    )?;
+    let defaults = ConnectionSettings::default();
+    let mode = match text(table, S, "mode", err)? {
+        None | Some("manual") => ConnectionMode::Manual,
+        Some("auto") => ConnectionMode::Auto,
+        Some(_) => return Err(err("connection.mode", EcuErrorReason::InvalidValue)),
+    };
+    let detection = match text(table, S, "detection", err)? {
+        None | Some("passive") => Detection::Passive,
+        Some("active") => Detection::Active,
+        Some("hybrid") => Detection::Hybrid,
+        Some(_) => return Err(err("connection.detection", EcuErrorReason::InvalidValue)),
+    };
+    let retry_initial_ms = bounded(
+        integer(table, S, "retry_initial_ms", err)?.unwrap_or(defaults.retry_initial_ms),
+        MAX_RETRY_MS,
+        "connection.retry_initial_ms",
+        err,
+    )?;
+    let retry_max_ms = bounded(
+        integer(table, S, "retry_max_ms", err)?.unwrap_or(defaults.retry_max_ms),
+        MAX_RETRY_MS,
+        "connection.retry_max_ms",
+        err,
+    )?;
+    if retry_initial_ms > retry_max_ms {
+        return Err(err(
+            "connection.retry_initial_ms",
+            EcuErrorReason::InvalidValue,
+        ));
+    }
+    Ok(ConnectionSettings {
+        mode,
+        detection,
+        reconnect: boolean(table, S, "reconnect", err)?.unwrap_or(defaults.reconnect),
+        retry_initial_ms,
+        retry_max_ms,
+        health_check: boolean(table, S, "health_check", err)?.unwrap_or(defaults.health_check),
+    })
+}
+
+/// All discovered ECU objects in identity order; each parses independently,
+/// so one invalid file never hides the others.
+pub fn ecu_definitions(catalog: &Catalog) -> Vec<Result<EcuDefinition, EcuError>> {
+    catalog
+        .files()
+        .iter()
+        .filter(|(ObjectId(kind, _), _)| *kind == Kind::Ecus)
+        .map(|(ObjectId(_, id), fragment)| parse_ecu(id, &fragment.text))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str = r#"
+schema_version = 1
+id = "motor"
+name = "Motor ECU"
+elf = "build/motor.elf"
+[transport]
+kind = "xcp_can"
+channel = "can1"
+master_id = 1792
+slave_id = 1793
+extended = false
+timeout_ms = 250
+[identity]
+kind = "vendor_get_id_build_id"
+[connection]
+mode = "auto"
+detection = "hybrid"
+reconnect = true
+retry_initial_ms = 500
+retry_max_ms = 8000
+health_check = false
+[daq]
+mode = "automatic"
+"#;
+
+    fn reason(text: &str) -> (String, EcuErrorReason) {
+        let error = parse_ecu("motor", text).unwrap_err();
+        (error.field, error.reason)
+    }
+
+    fn with(transport: &str, connection: &str) -> String {
+        format!("schema_version = 1\nid = \"motor\"\n[transport]\n{transport}\n[connection]\n{connection}\n")
+    }
+
+    const ROUTE: &str = "kind = \"xcp_can\"\nchannel = \"can1\"\nmaster_id = 1792\nslave_id = 1793";
+
+    #[test]
+    fn full_candidate_fragment_maps_to_runtime_policy() {
+        let ecu = parse_ecu("motor", FULL).unwrap();
+        assert_eq!(ecu.name.as_deref(), Some("Motor ECU"));
+        assert_eq!(ecu.elf.as_deref(), Some("build/motor.elf"));
+        let transport = ecu.transport.clone().unwrap();
+        assert_eq!(
+            transport,
+            XcpCanTransport {
+                channel: "can1".into(),
+                master_id: 0x700,
+                slave_id: 0x701,
+                extended: false,
+                timeout_ms: 250,
+            }
+        );
+        assert_eq!(transport.timeouts().response, Duration::from_millis(250));
+        assert_eq!(ecu.uninterpreted, ["daq", "identity"]);
+        let policy = ecu.connection.policy(ecu.transport.as_ref());
+        assert!(policy.auto_connect);
+        assert!(policy.auto_reconnect);
+        assert!(!policy.health_check);
+        assert_eq!(policy.initial_retry, Duration::from_millis(500));
+        assert_eq!(policy.max_retry, Duration::from_millis(8_000));
+        assert_eq!(policy.command_timeout, Duration::from_millis(500));
+        assert_eq!(policy.validate(), Ok(()));
+    }
+
+    #[test]
+    fn baseline_fragment_without_extensions_is_manual_and_offline() {
+        let ecu = parse_ecu(
+            "motor",
+            "schema_version = 1\nid = \"motor\"\nname = \"Motor ECU\"\nelf = \"build/motor.elf\"\n",
+        )
+        .unwrap();
+        assert_eq!(ecu.transport, None);
+        assert_eq!(ecu.connection, ConnectionSettings::default());
+        let policy = ecu.connection.policy(None);
+        assert!(!policy.auto_connect);
+        assert_eq!(policy, PolicyConfig::default());
+    }
+
+    #[test]
+    fn auto_with_passive_detection_never_probes() {
+        let ecu = parse_ecu("motor", &with(ROUTE, "mode = \"auto\"")).unwrap();
+        assert_eq!(ecu.connection.detection, Detection::Passive);
+        assert!(!ecu.connection.policy(ecu.transport.as_ref()).auto_connect);
+    }
+
+    #[test]
+    fn transport_validation() {
+        let base = "channel = \"can1\"\nmaster_id = 1792\nslave_id = 1793";
+        assert_eq!(
+            reason(&with(base, "")),
+            ("transport.kind".into(), EcuErrorReason::Missing)
+        );
+        assert_eq!(
+            reason(&with(&format!("kind = \"xcp_eth\"\n{base}"), "")),
+            (
+                "transport.kind".into(),
+                EcuErrorReason::UnsupportedTransport
+            )
+        );
+        assert_eq!(
+            reason(&with(&format!("{ROUTE}\nadapter_serial = \"x\""), "")),
+            (
+                "transport.adapter_serial".into(),
+                EcuErrorReason::UnknownField
+            )
+        );
+        assert_eq!(
+            reason(&with(
+                "kind = \"xcp_can\"\nchannel = \"can1\"\nmaster_id = 2048\nslave_id = 1",
+                ""
+            )),
+            ("transport.master_id".into(), EcuErrorReason::OutOfRange)
+        );
+        assert!(parse_ecu(
+            "motor",
+            &with(
+                "kind = \"xcp_can\"\nchannel = \"can1\"\nmaster_id = 2048\nslave_id = 1\nextended = true",
+                ""
+            )
+        )
+        .is_ok());
+        assert_eq!(
+            reason(&with(
+                "kind = \"xcp_can\"\nchannel = \"can1\"\nmaster_id = 5\nslave_id = 5",
+                ""
+            )),
+            ("transport.slave_id".into(), EcuErrorReason::InvalidValue)
+        );
+        assert_eq!(
+            reason(&with(
+                "kind = \"xcp_can\"\nchannel = \"c a n\"\nmaster_id = 1\nslave_id = 2",
+                ""
+            )),
+            ("transport.channel".into(), EcuErrorReason::InvalidValue)
+        );
+        assert_eq!(
+            reason(&with(&format!("{ROUTE}\ntimeout_ms = 0"), "")),
+            ("transport.timeout_ms".into(), EcuErrorReason::OutOfRange)
+        );
+        assert_eq!(
+            reason(&with(&format!("{ROUTE}\nmaster_id = -1"), "")).1,
+            EcuErrorReason::Syntax,
+            "duplicate key is a TOML error"
+        );
+        assert_eq!(
+            reason(&with(
+                "kind = \"xcp_can\"\nchannel = \"can1\"\nmaster_id = -1\nslave_id = 2",
+                ""
+            )),
+            ("transport.master_id".into(), EcuErrorReason::OutOfRange)
+        );
+        assert_eq!(
+            reason("schema_version = 1\nid = \"motor\"\ntransport = 3\n"),
+            ("transport".into(), EcuErrorReason::WrongType)
+        );
+    }
+
+    #[test]
+    fn connection_validation() {
+        assert_eq!(
+            reason(&with(ROUTE, "mode = \"always\"")),
+            ("connection.mode".into(), EcuErrorReason::InvalidValue)
+        );
+        assert_eq!(
+            reason(&with(ROUTE, "detection = \"ping\"")),
+            ("connection.detection".into(), EcuErrorReason::InvalidValue)
+        );
+        assert_eq!(
+            reason(&with(
+                ROUTE,
+                "retry_initial_ms = 20000\nretry_max_ms = 10000"
+            )),
+            (
+                "connection.retry_initial_ms".into(),
+                EcuErrorReason::InvalidValue
+            )
+        );
+        assert_eq!(
+            reason(&with(ROUTE, "retry_max_ms = 0")),
+            ("connection.retry_max_ms".into(), EcuErrorReason::OutOfRange)
+        );
+        assert_eq!(
+            reason(&with(ROUTE, "reconnect = \"yes\"")),
+            ("connection.reconnect".into(), EcuErrorReason::WrongType)
+        );
+        assert_eq!(
+            reason(&with(ROUTE, "grant_tx = true")),
+            ("connection.grant_tx".into(), EcuErrorReason::UnknownField),
+            "no stored authorization field"
+        );
+    }
+}
