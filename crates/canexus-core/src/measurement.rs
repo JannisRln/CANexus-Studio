@@ -1,10 +1,20 @@
-//! Provider-qualified measurement object identities (ADR-008).
+//! Provider-qualified measurement identities and observations (ADR-008).
 //!
 //! A selected object is not yet a runtime sample identity: the owning
 //! project/session, concrete acquisition source/channel and generation must
 //! qualify it when binding acquisition. Never persist process-local catalog IDs.
 
-use crate::{can::CanId, dbc::DbcSourceId};
+use crate::{
+    app_service::SessionHandle,
+    can::{CanFrame, CanId},
+    dbc::{
+        signal::{DbcRawValue, DbcSignalRaw},
+        DbcSourceId,
+    },
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    time::EventTimestamp,
+    SourceId,
+};
 
 /// A signal within one loaded DBC resource, independent of catalog priority.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -67,6 +77,239 @@ impl MeasurementObjectKey {
         match self {
             Self::Dbc(key) => format!("DBC #{}", key.dbc.get()),
         }
+    }
+}
+
+/// Concrete acquisition identity within a service-owned live session.
+///
+/// The session includes the owning project instance and capture generation.
+/// Artifact and data generations are assigned by the trusted provider; a
+/// catalog change or discontinuity must not reuse a retired generation.
+/// This identity is neither an authorization token nor a persisted binding.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MeasurementSourceId {
+    /// Existing application-service session identity.
+    pub session: SessionHandle,
+    /// Runtime acquisition source.
+    pub source: SourceId,
+    /// Channel within the acquisition source.
+    pub channel: ChannelId,
+    /// Provider-owned artifact or description revision.
+    pub artifact_revision: u64,
+    /// Provider-owned data epoch within the session.
+    pub data_generation: u64,
+}
+
+/// Fully qualified measurement identity, separate from a selection key.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct MeasurementKey {
+    /// Concrete acquisition context.
+    pub source: MeasurementSourceId,
+    /// Provider-qualified object.
+    pub object: MeasurementObjectKey,
+}
+
+/// Inline scalar value. Integer precision is retained until explicit conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeasurementScalar {
+    /// Signed integer.
+    Signed(i64),
+    /// Unsigned integer.
+    Unsigned(u64),
+    /// Floating-point value.
+    Float(f64),
+}
+
+impl MeasurementScalar {
+    /// Explicit potentially lossy conversion for numerical display/plotting.
+    #[must_use]
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Signed(value) => value as f64,
+            Self::Unsigned(value) => value as f64,
+            Self::Float(value) => value,
+        }
+    }
+
+    /// Integer value-table key, if representable without loss.
+    #[must_use]
+    pub fn integer_key(self) -> Option<i64> {
+        match self {
+            Self::Signed(value) => Some(value),
+            Self::Unsigned(value) => i64::try_from(value).ok(),
+            Self::Float(_) => None,
+        }
+    }
+}
+
+impl From<DbcSignalRaw> for MeasurementScalar {
+    fn from(raw: DbcSignalRaw) -> Self {
+        match raw {
+            DbcSignalRaw::Integer(DbcRawValue::Signed(value)) => Self::Signed(value),
+            DbcSignalRaw::Integer(DbcRawValue::Unsigned(value)) => Self::Unsigned(value),
+            DbcSignalRaw::Float(value) => Self::Float(value),
+        }
+    }
+}
+
+/// A typed reading, or an explicit quality state without a new value.
+///
+/// Clock correlation quality is orthogonal and remains in the timestamp.
+/// Stale/unavailable/gap states do not manufacture a fresh reading; a cache
+/// may retain a separate last valid observation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeasurementReading {
+    /// A successfully decoded reading.
+    Valid {
+        /// Source value before conversion, if supplied by the provider.
+        raw: Option<MeasurementScalar>,
+        /// Converted physical or logical value.
+        physical: MeasurementScalar,
+    },
+    /// Decoding or value validation failed.
+    Invalid,
+    /// Expected update did not arrive within its configured freshness policy.
+    Stale,
+    /// The provider or object is unavailable.
+    Unavailable,
+    /// A discontinuity or known sample loss.
+    Gap,
+}
+
+impl MeasurementReading {
+    /// Creates a successful DBC scalar reading without losing raw precision.
+    #[must_use]
+    pub fn dbc(raw: DbcSignalRaw, physical: f64) -> Self {
+        Self::Valid {
+            raw: Some(raw.into()),
+            physical: MeasurementScalar::Float(physical),
+        }
+    }
+
+    /// The original typed raw value, if this reading contains one.
+    #[must_use]
+    pub fn raw(self) -> Option<MeasurementScalar> {
+        match self {
+            Self::Valid { raw, .. } => raw,
+            _ => None,
+        }
+    }
+
+    /// The physical value, if this reading contains one.
+    #[must_use]
+    pub fn physical(self) -> Option<MeasurementScalar> {
+        match self {
+            Self::Valid { physical, .. } => Some(physical),
+            _ => None,
+        }
+    }
+}
+
+/// Exact source observation facts, distinct from a projected plot time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SampleProvenance {
+    /// DBC decoding from a CAN/CAN FD observation.
+    CanFrame {
+        /// Source-local sequence identity.
+        event_id: RawEventId,
+        /// Original logical channel.
+        channel: ChannelId,
+        /// Typed CAN message identifier.
+        message: CanId,
+        /// Original receive/transmit direction.
+        direction: EventDirection,
+    },
+}
+
+impl SampleProvenance {
+    /// Exact raw event reference for CAN-derived observations.
+    #[must_use]
+    pub fn can_event_id(self) -> Option<RawEventId> {
+        match self {
+            Self::CanFrame { event_id, .. } => Some(event_id),
+        }
+    }
+}
+
+/// Typed observation payload, stored inline without duplicating a series key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeasurementObservation {
+    /// Original timestamp, including clock domain, resolution and quality.
+    pub timestamp: EventTimestamp,
+    /// Source provenance.
+    pub provenance: SampleProvenance,
+    /// Reading and value quality.
+    pub reading: MeasurementReading,
+}
+
+impl MeasurementObservation {
+    /// Preserves the original CAN observation facts while deriving a reading.
+    #[must_use]
+    pub fn from_dbc_frame(event: &Observed<CanFrame>, reading: MeasurementReading) -> Self {
+        Self {
+            timestamp: event.timestamp,
+            provenance: SampleProvenance::CanFrame {
+                event_id: event.id,
+                channel: event.channel,
+                message: event.value.id(),
+                direction: event.direction,
+            },
+            reading,
+        }
+    }
+}
+
+/// A borrowed, qualified observation; no per-sample key allocation.
+///
+/// Construction checks the acquisition context supplied by the producer and
+/// the observation's source facts. The service must still validate liveness
+/// and retire scopes; a matching identity does not authorize hardware access.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeasurementSample<'a> {
+    key: &'a MeasurementKey,
+    observation: &'a MeasurementObservation,
+}
+
+impl<'a> MeasurementSample<'a> {
+    /// Binds an observation only to its matching source generation and object.
+    #[must_use]
+    pub fn bind(
+        key: &'a MeasurementKey,
+        observed_source: MeasurementSourceId,
+        observation: &'a MeasurementObservation,
+    ) -> Option<Self> {
+        if key.source != observed_source {
+            return None;
+        }
+        let matches = match (&key.object, observation.provenance) {
+            (
+                MeasurementObjectKey::Dbc(object),
+                SampleProvenance::CanFrame {
+                    event_id,
+                    channel,
+                    message,
+                    ..
+                },
+            ) => {
+                event_id.source == observed_source.source
+                    && channel == observed_source.channel
+                    && message == object.message
+            }
+        };
+        matches.then_some(Self { key, observation })
+    }
+
+    /// Qualified identity of this sample.
+    #[must_use]
+    pub fn key(self) -> &'a MeasurementKey {
+        self.key
+    }
+
+    /// Original typed observation.
+    #[must_use]
+    pub fn observation(self) -> &'a MeasurementObservation {
+        self.observation
     }
 }
 
