@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-025 — Trace comparison clock continuity (2026-12-16)
+
+- In Progress; owner/session: ChatGPT Trace continuation; branch `codex/dev-025-trace-clock-continuity`, base `2a45bdd70b5733f8c18f87c183de6d3831c233b8`. Owned scope: `crates/canexus-studio/src/trace_change.rs`, focused comparison fixtures and semantic Trace register. REQ-TRACE-069 partial. No capture, query, timing monitor or project schema changes. Dependencies: existing #473 comparison implementation and core timestamp contract; #432 and #447 remain independent.
+- Goal: reject incompatible clock resolution, discontinuous timestamps and contradictory timestamp/sequence ordering in comparisons, while preserving valid reverse reference comparisons and equal-tick events. Local checkout DNS and Rust toolchain unavailable; exact-head CI required. No requirement or task promotion.
+
+
 ## CI — Desktop workflow intermittent-failure hardening (2026-12-15)
 
 - In Progress; owner/session: live message timing session; branch `claude/ci-desktop-flakes`, base main `d0933079` (after #473). Owned scope: `.github/workflows/craft-desktop-proof.yml` (Linux test packages), `crates/canexus-studio/packaging/test_windows_accessibility.ps1` (docking command enable wait, keyboard traversal budget), `crates/canexus-studio/packaging/test_x11_workflow.py` (portal request detection). No product code, assertion or requirement change.
