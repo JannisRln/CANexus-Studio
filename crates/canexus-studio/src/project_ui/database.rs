@@ -824,7 +824,12 @@ impl ProjectUi {
                         .contains(&query)
             })
             .collect();
-        let widths = [88.0, (ui.available_width() - 300.0).clamp(120.0, 520.0), 64.0, 116.0];
+        let widths = [
+            88.0,
+            (ui.available_width() - 300.0).clamp(120.0, 520.0),
+            64.0,
+            116.0,
+        ];
         let row_height = ds::table_row_content_height(ui);
         egui::ScrollArea::horizontal()
             .id_salt("database-message-columns")
@@ -832,12 +837,15 @@ impl ProjectUi {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (heading, width) in ["CAN ID", "Message", "Signals", "Interpretation"]
-                        .into_iter().zip(widths)
+                        .into_iter()
+                        .zip(widths)
                     {
                         ui.allocate_ui_with_layout(
                             egui::vec2(width, row_height),
                             egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| { ds::table_header(ui, heading); },
+                            |ui| {
+                                ds::table_header(ui, heading);
+                            },
                         );
                     }
                 });
@@ -849,26 +857,48 @@ impl ProjectUi {
                         for index in range {
                             let message = messages[index];
                             ui.horizontal(|ui| {
-                                ui.add_sized([widths[0], row_height], egui::Label::new(
-                                    egui::RichText::new(format!(
-                                        "0x{:X}{}", message.can_id.raw(),
-                                        if message.can_id.is_extended() { "x" } else { "" },
-                                    )).monospace(),
-                                ).truncate());
-                                if ui.add_sized(
-                                    [widths[1], row_height],
-                                    egui::Button::selectable(view.message == Some(message.can_id), &message.message.name),
-                                ).clicked() {
+                                ui.add_sized(
+                                    [widths[0], row_height],
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "0x{:X}{}",
+                                            message.can_id.raw(),
+                                            if message.can_id.is_extended() {
+                                                "x"
+                                            } else {
+                                                ""
+                                            },
+                                        ))
+                                        .monospace(),
+                                    )
+                                    .truncate(),
+                                );
+                                if ui
+                                    .add_sized(
+                                        [widths[1], row_height],
+                                        egui::Button::selectable(
+                                            view.message == Some(message.can_id),
+                                            &message.message.name,
+                                        ),
+                                    )
+                                    .clicked()
+                                {
                                     view.message = Some(message.can_id);
                                 }
-                                ui.add_sized([widths[2], row_height], egui::Label::new(
-                                    message.message.signals.len().to_string(),
-                                ));
+                                ui.add_sized(
+                                    [widths[2], row_height],
+                                    egui::Label::new(message.message.signals.len().to_string()),
+                                );
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(widths[3], row_height),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        if view.collisions.shadowed.get(path).is_some_and(|ids| ids.contains(&message.can_id)) {
+                                        if view
+                                            .collisions
+                                            .shadowed
+                                            .get(path)
+                                            .is_some_and(|ids| ids.contains(&message.can_id))
+                                        {
                                             ds::status(ui, StatusKind::Warning, "Shadowed");
                                         } else {
                                             ui.weak("—");
