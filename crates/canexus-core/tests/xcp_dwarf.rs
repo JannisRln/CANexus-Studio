@@ -755,6 +755,10 @@ mod calibration_tests {
     use canexus_core::xcp::calibration::{
         CalibrationSession, Config, Error, Event, MemoryMap, Observation, TxContext,
     };
+    use canexus_core::xcp::characteristic::apply::{
+        Apply, Outcome, PlanError, Rejection, Request as ApplyRequest,
+    };
+    use canexus_core::xcp::characteristic::{MapOrder, Shape};
     use canexus_core::xcp::identity::{BuildIdContract, Compatibility, UnknownReason};
     use canexus_core::xcp::metadata::{
         ConversionError, Definitions, FileKind, Input, Limits as MetadataLimits, Step, SymbolKey,
@@ -1115,6 +1119,190 @@ mod calibration_tests {
         connect(&mut plain, &mut fresh, TX);
         let command = plain.prepare_physical_write(&element, 60.0, TX).unwrap();
         assert_eq!(command.as_bytes(), &[0xf6, 0, 0, 2, 0x14, 1, 0, 0]);
+    }
+
+    /// Drives an explicit characteristic apply through the owner and ECU.
+    fn run_apply(
+        apply: &mut Apply,
+        owner: &mut CalibrationSession<'_>,
+        ecu: &mut VirtualEcu<'_>,
+        stop_after: Option<usize>,
+    ) {
+        let mut verified = 0;
+        while let Some(request) = apply.next() {
+            if stop_after == Some(verified) {
+                apply.stop();
+                break;
+            }
+            let command = match request {
+                ApplyRequest::Prepare { symbol, physical } => {
+                    owner.prepare_physical_write(symbol, physical, TX)
+                }
+                ApplyRequest::Commit => owner.commit_write(TX),
+                ApplyRequest::Read(symbol) => owner.read(symbol, TX),
+            };
+            let command = match command {
+                Ok(command) => command,
+                Err(error) => {
+                    apply.on_refused(error);
+                    break;
+                }
+            };
+            let reply = ecu.process(command.as_bytes()).unwrap();
+            let event = owner.receive(TX.endpoint, reply.as_bytes()).unwrap();
+            assert!(apply.on_event(&event));
+            verified = apply
+                .outcomes()
+                .iter()
+                .filter(|outcome| **outcome == Outcome::Verified)
+                .count();
+        }
+    }
+
+    #[test]
+    fn characteristic_value_set_is_applied_and_verified_element_by_element() {
+        let bytes = firmware([1, 2, 3, 4], false);
+        let maps = [MemoryMap {
+            mapping: ElementMap::new(0x2020, 24, 2, 0x100, AddressGranularity::Byte).unwrap(),
+            readable: true,
+            writable: true,
+        }];
+        let memory = [0; 24];
+        let regions = [MemoryRegion {
+            extension: 2,
+            base: 0x100,
+            data: &memory,
+            access: ReadAccess::Allowed,
+        }];
+        let ecu_config = EcuConfig {
+            byte_order: ByteOrder::LittleEndian,
+            granularity: AddressGranularity::Byte,
+            max_cto: 8,
+            max_dto: 8,
+            calibration_locked: false,
+        };
+        let metadata = br#"{"schema_version":1,"symbols":[{"symbol":{"kind":"direct","selector":{"root":"table","scope":[]}},"metadata":{"unit":"Nm","min":0,"max":100,"conversion":{"kind":"linear","scale":0.5,"offset":0},"characteristic":{"kind":"map","order":"y_major","x":{"kind":"fixed","points":[0,1,2]},"y":{"kind":"fixed","points":[0,1]}}}}]}"#;
+        let definitions = || {
+            Definitions::load(
+                &[Input {
+                    source: "metadata.json",
+                    kind: FileKind::Metadata,
+                    bytes: metadata,
+                }],
+                MetadataLimits::default(),
+            )
+            .unwrap()
+        };
+        let table = SymbolRef::Direct {
+            selector: SymbolKey {
+                root: "table".into(),
+                unit: None,
+                scope: Some(vec![]),
+                steps: vec![],
+            },
+        };
+        let shape = Shape {
+            x: 3,
+            y: Some(2),
+            order: Some(MapOrder::YMajor),
+        };
+        let session = || {
+            CalibrationSession::new(
+                &bytes,
+                definitions(),
+                Config {
+                    identity_contract: None,
+                    ..config(&maps, TX.endpoint)
+                },
+            )
+            .unwrap()
+        };
+        let values = [0.0, 10.5, 20.0, 30.0, 40.5, 100.0];
+        let defs = definitions();
+
+        // Every value is prepared, committed and read back exactly.
+        let mut owner = session();
+        let mut ecu = VirtualEcu::new(ecu_config, &regions)
+            .unwrap()
+            .with_writable_regions(&[0], 24)
+            .unwrap();
+        connect(&mut owner, &mut ecu, TX);
+        let mut apply = Apply::plan(&defs, &table, shape, &values).unwrap();
+        assert!(apply.all_valid());
+        let (x, y) = (apply.entries()[5].x, apply.entries()[5].y);
+        assert_eq!((x, y), (2, 1));
+        run_apply(&mut apply, &mut owner, &mut ecu, None);
+        assert!(apply.is_finished());
+        assert!(apply
+            .outcomes()
+            .iter()
+            .all(|outcome| *outcome == Outcome::Verified));
+        // Element (y=1, x=2) holds raw 200 at byte 20 of the ECU memory.
+        let command = owner.read(&apply.entries()[5].symbol, TX).unwrap();
+        let reply = ecu.process(command.as_bytes()).unwrap();
+        assert!(matches!(
+            owner.receive(TX.endpoint, reply.as_bytes()),
+            Ok(Event::Read(Observation {
+                raw: RawValue::Unsigned(200),
+                physical: Ok(100.0),
+                ..
+            }))
+        ));
+
+        // One invalid value: the whole set is withheld and nothing is sent.
+        let invalid = [0.0, 10.5, 100.5, 30.0, f64::NAN, 1.0];
+        let apply = Apply::plan(&defs, &table, shape, &invalid).unwrap();
+        assert!(!apply.all_valid());
+        assert!(apply.is_finished());
+        assert_eq!(apply.next(), None);
+        assert_eq!(
+            apply.outcomes(),
+            &[
+                Outcome::NotAttempted,
+                Outcome::NotAttempted,
+                Outcome::Rejected(Rejection::Conversion(
+                    ConversionError::OutsidePhysicalLimits
+                )),
+                Outcome::NotAttempted,
+                Outcome::Rejected(Rejection::NonFinite),
+                Outcome::NotAttempted,
+            ]
+        );
+        assert_eq!(
+            Apply::plan(&defs, &table, shape, &values[..5]).unwrap_err(),
+            PlanError::WrongLength {
+                expected: 6,
+                actual: 5
+            }
+        );
+
+        // An explicit stop leaves the remaining values unattempted.
+        let mut apply = Apply::plan(&defs, &table, shape, &[1.0; 6]).unwrap();
+        run_apply(&mut apply, &mut owner, &mut ecu, Some(2));
+        assert_eq!(
+            apply.outcomes(),
+            &[
+                Outcome::Verified,
+                Outcome::Verified,
+                Outcome::NotAttempted,
+                Outcome::NotAttempted,
+                Outcome::NotAttempted,
+                Outcome::NotAttempted,
+            ]
+        );
+
+        // An ECU without writable memory rejects the first download; the
+        // sequence stops there without retry.
+        let mut owner = session();
+        let mut locked = VirtualEcu::new(ecu_config, &regions).unwrap();
+        connect(&mut owner, &mut locked, TX);
+        let mut apply = Apply::plan(&defs, &table, shape, &values).unwrap();
+        run_apply(&mut apply, &mut owner, &mut locked, None);
+        assert!(apply.is_finished());
+        assert!(matches!(apply.outcomes()[0], Outcome::EcuRejected { .. }));
+        assert!(apply.outcomes()[1..]
+            .iter()
+            .all(|outcome| *outcome == Outcome::NotAttempted));
     }
 
     #[test]
