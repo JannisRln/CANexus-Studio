@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Shared widget icons and direct rename (2026-12-16)
+
+- In Progress; owner/session: ChatGPT widget chrome session; branch `feat/DEV-025-widget-icons-rename`, base `09789a231c11b2c0fc1a399890c7ecfff5337786`. Own `project_pages.rs`, shared `toolbar_icons.rs` and the two widget-chrome action dispatch arms in `main.rs`. REQ-UX-016/019; reuse portable `RenameWidget`, unified Save Project and existing Craft-next host. Open PRs #488 (Trace comparison history) and #492 (firmware provider requirements) do not own this scope. No dependency or portable schema change. Required gates: Rustfmt, Clippy, workspace and native desktop checks; direct rename and icon rendering across theme/density/window profiles remain to be verified.
+
+
 ## DEV-029 / DEV-025 — Offline ELF inspection with unavailable build identity (2026-12-16)
 
 - In Progress; owner/session: ChatGPT owner-reported ELF regression; branch `fix/DEV-029-elf-note-offline-inspection`; base `54f2235d816d48d5db3e40440123ea2e6ef570c6`. Owned scope: `project_pages/xcp/symbol_index.rs`, `explorer.rs`, XCP offline tests and synthetic fixture, this status entry and existing Symbol Explorer register. No runtime authorization or identity-parser changes. #488 concerns Trace only.
