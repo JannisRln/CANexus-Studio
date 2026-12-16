@@ -124,6 +124,10 @@ pub struct Metadata {
     pub max: Option<f64>,
     #[serde(default)]
     pub conversion: Conversion,
+    /// Explicit curve or map declaration. Without it an array stays an
+    /// ordinary array; no characteristic is inferred.
+    #[serde(default)]
+    pub characteristic: Option<super::characteristic::Characteristic>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -255,7 +259,7 @@ impl SymbolKey {
 }
 
 impl SymbolRef {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         match self {
             Self::Alias { id } => alias_valid(id),
             Self::Direct { selector } => selector.is_valid(),
@@ -456,7 +460,14 @@ impl Definitions {
                     check_version(input.source, file.schema_version)?;
                     consume(input.source, &mut entries, file.symbols.len())?;
                     for (record, entry) in file.symbols.into_iter().enumerate() {
-                        if !entry.symbol.is_valid() || !entry.metadata.is_valid() {
+                        if !entry.symbol.is_valid()
+                            || !entry.metadata.is_valid()
+                            || entry
+                                .metadata
+                                .characteristic
+                                .as_ref()
+                                .is_some_and(|c| !c.is_valid_for(&entry.symbol))
+                        {
                             return Err(error(
                                 input.source,
                                 Some(record),

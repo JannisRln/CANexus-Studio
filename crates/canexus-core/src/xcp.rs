@@ -46,6 +46,9 @@ pub mod identity;
 /// Stable logical symbol aliases and optional JSON semantic metadata.
 pub mod metadata;
 
+/// Explicit curve/map declarations checked against artifact array extents.
+pub mod characteristic;
+
 /// ELF symbol-table discovery without an A2L dependency.
 pub mod symbols;
 

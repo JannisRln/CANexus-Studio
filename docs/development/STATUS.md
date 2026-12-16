@@ -13,10 +13,12 @@
   | #480 | `5ca06e9` | `4725069` | Per-generation preparation: identity, verified predefined DAQ start, health-check deferral fix, `[identity]` contract |
 
   Post-merge main CI on `0b5cd93`, `9080263` and `1b188e6` passed. Details: [DEV-017 note](DEV-017-xcp-connection-policy.md) increments 1–6 and the [DEV-025 note](DEV-025-xcp-ecu-context.md).
-- Current increment on base `5ca06e9`:
-  - Widget-local Symbol Explorer rail with Pinned/Auto-hide, Ctrl+Shift+E, kept explorer state and runtime-only lifetime (REQ-XCP-UX-003, partial).
-  - Owned files: `crates/canexus-studio/src/project_pages/xcp.rs` and `xcp/explorer.rs` (rail hunks only).
+- #482 merged as `2617287` from exact head `13253c7`: widget-local Symbol Explorer rail (REQ-XCP-UX-003, partial). All six checks passed, including the native desktop workflow on Linux and Windows.
+- Current increment on base `2617287`: explicit curve and map declarations (`canexus_core::xcp::characteristic`, REQ-XCP-UX-009 partial; see [note](xcp-symbol-metadata.md)).
+  - Owned files: `crates/canexus-core/src/xcp/characteristic.rs`, the `characteristic` field in `xcp/metadata.rs`, `crates/canexus-core/tests/xcp_characteristic.rs`.
+  - Local Linux, Rust 1.100.0: `cargo fmt` and Clippy with `-D warnings` passed; `cargo test --locked --workspace --all-targets` 2628 passed, 0 failed, 57 ignored.
   - No requirement or task status promoted.
+- Owner decision needed for the page icon bar for collapsed widgets: Craft collapses to icons only `Node::Dock` edge columns, while pages store only split and tab trees (ADR-014). Edge docks in the page model are an architecture change.
 - Open:
   - Docking-level collapse, auto-hide and floating explorer, which need the DEV-024/025 host owner because Craft-next disables collapse.
   - The `[daq]` provider schema.

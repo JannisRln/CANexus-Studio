@@ -130,3 +130,37 @@ Workspace and native CI must verify the exact head; local Rust tools are
 unavailable. The serde and serde_json packages already existed in the
 workspace lockfile; only the Core dependency list changes here.
 Coordinate Cargo.lock with hardware PR #165 and later main changes.
+
+## Increment — explicit curve and map declarations (REQ-XCP-UX-009 partial, 2026-12-16)
+
+Module `canexus_core::xcp::characteristic` adds an optional `metadata.characteristic` field to a metadata record. An array is never inferred as a curve or map: only a declaration with explicit axes turns it into one.
+
+- **`Curve { x }` and `Map { x, y, order }`.** For a map, `order` (`x_major` = `values[x][y]`, `y_major` = `values[y][x]`) is a required fact and is never guessed from DWARF.
+- **Axes are one of two kinds:**
+  - `Fixed { points, name?, unit? }`: 2–1024 finite, strictly increasing breakpoints in physical units.
+  - `Symbol { symbol }`: a one-dimensional array in the same artifact. Its unit and conversion come from its own metadata.
+- **Checks when loading:**
+  - Axis validity.
+  - No axis may refer to its own value symbol.
+  - The two map axes may not share a symbol.
+  - Fixed maps have at most 65 536 cells.
+  - Unknown fields are rejected.
+
+  A failed check reports `InvalidMetadata`; an unknown field is reported as a JSON error. Existing metadata files without the field are unchanged.
+- **`Characteristic::resolve_shape`** re-resolves against the current artifact and compares the declared rank, order and axis lengths with `Catalog::array_extents`. A mismatch is reported (`ValueRank`, `AxisRank`, `LengthMismatch`, `AxisSymbol`, `TooLarge`) and never padded, truncated or transposed. No target memory is read and nothing is cached across builds.
+- **`Shape::ordinals(x, y)`** returns the DWARF ordinals of a breakpoint's value in the declared storage order.
+
+| Test | Scenario |
+|---|---|
+| 4 unit tests in `xcp::characteristic` | Fixed-axis bounds, monotonicity, NaN/∞ rejection, self-reference and shared axis refused, oversized fixed maps, storage-order ordinals |
+| `xcp_characteristic::declared_curves_and_maps_match_the_compiled_extents` | Linux `cc -gdwarf-4` firmware: curve with symbol axis, y-major map with symbol and fixed axis, undeclared array stays plain |
+| `…::mismatched_declarations_fail_closed_instead_of_being_reshaped` | Wrong order, wrong rank, wrong axis length, two-dimensional and missing axis symbols |
+| `…::invalid_declarations_are_rejected_when_loading` | Non-increasing points, self-reference, missing map order, unknown field |
+
+Open gaps:
+
+- A2L import of curves and maps (`AXIS_PTS`, `COM_AXIS`).
+- Curve and map editors and the Graphics integration.
+- Dataset payloads for arrays, curves and maps.
+- Batch write with readback through the calibration owner.
+- The storage contract's typed dataset schema (DEV-029).
