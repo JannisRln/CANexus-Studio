@@ -1,0 +1,5415 @@
+{
+  "arch": "x86_64",
+  "os": "linux",
+  "results": [
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "elf_header",
+      "mean_ms": 0.001788,
+      "median_ms": 0.001643,
+      "min_ms": 0.001617,
+      "name": "build_id",
+      "p95_ms": 0.002082,
+      "samples": 10000
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "elf_symbols",
+      "mean_ms": 0.760011,
+      "median_ms": 0.750006,
+      "min_ms": 0.64328,
+      "name": "symbol_table",
+      "p95_ms": 0.933042,
+      "samples": 395
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "elf_bytes": 56856,
+        "entries": 938
+      },
+      "group": "dwarf_parse",
+      "mean_ms": 7.9291659999999995,
+      "median_ms": 7.401203000000001,
+      "min_ms": 6.905719,
+      "name": "catalog",
+      "p95_ms": 8.86617,
+      "samples": 38
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "arrays": 0,
+        "elf_bytes": 56856,
+        "finalize_ms": 6.338025,
+        "generate_ms": 1.935917,
+        "index_bytes": 992342,
+        "materialized_path_bytes_estimate": "531036",
+        "node_bytes": 944440,
+        "roots": 656,
+        "signals": 10004,
+        "string_pool_bytes": 23262,
+        "strings": 726,
+        "templates": 10004,
+        "walk_ms": 29.802506
+      },
+      "group": "index_build",
+      "mean_ms": 35.514069,
+      "median_ms": 35.408179999999994,
+      "min_ms": 35.002682,
+      "name": "walk+finalize",
+      "p95_ms": 36.339834,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "bytes": 12162,
+        "strings": 726
+      },
+      "group": "string_pool",
+      "mean_ms": 0.213253,
+      "median_ms": 0.20785700000000001,
+      "min_ms": 0.20150600000000002,
+      "name": "validate_from_parts",
+      "p95_ms": 0.234401,
+      "samples": 1407
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "strings": 726
+      },
+      "group": "string_interning",
+      "mean_ms": 0.419138,
+      "median_ms": 0.41563100000000003,
+      "min_ms": 0.395704,
+      "name": "intern_all_unique",
+      "p95_ms": 0.453865,
+      "samples": 716
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "visited": 10004
+      },
+      "group": "hierarchy",
+      "mean_ms": 5.087743,
+      "median_ms": 5.050398,
+      "min_ms": 4.936819,
+      "name": "dfs_children_metadata",
+      "p95_ms": 5.383477999999999,
+      "samples": 59
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "lookups": 1000
+      },
+      "group": "hierarchy",
+      "mean_ms": 10.54304,
+      "median_ms": 10.560915000000001,
+      "min_ms": 10.090397,
+      "name": "path_lookup_roundtrip",
+      "p95_ms": 10.894401,
+      "samples": 29
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 644,
+        "hits": 0,
+        "pruned": 2202,
+        "visited": 1069
+      },
+      "group": "search",
+      "mean_ms": 0.885178,
+      "median_ms": 0.874419,
+      "min_ms": 0.7879630000000001,
+      "name": "exact:motor_rpm_1.input.rpm0 t1",
+      "p95_ms": 0.9938629999999999,
+      "samples": 339
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 644,
+        "hits": 0,
+        "pruned": 2202,
+        "visited": 1069
+      },
+      "group": "search",
+      "mean_ms": 1.012989,
+      "median_ms": 0.997422,
+      "min_ms": 0.750227,
+      "name": "exact:motor_rpm_1.input.rpm0 t4",
+      "p95_ms": 1.2114630000000002,
+      "samples": 297
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 15,
+        "hits": 0,
+        "pruned": 1221,
+        "visited": 126
+      },
+      "group": "search",
+      "mean_ms": 0.619023,
+      "median_ms": 0.603788,
+      "min_ms": 0.530621,
+      "name": "exact:no_such_signal t1",
+      "p95_ms": 0.734874,
+      "samples": 485
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 15,
+        "hits": 0,
+        "pruned": 1221,
+        "visited": 126
+      },
+      "group": "search",
+      "mean_ms": 1.104722,
+      "median_ms": 1.052817,
+      "min_ms": 0.684631,
+      "name": "exact:no_such_signal t4",
+      "p95_ms": 1.456137,
+      "samples": 272
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1125,
+        "hits": 34,
+        "pruned": 5719,
+        "visited": 2246
+      },
+      "group": "search",
+      "mean_ms": 2.217241,
+      "median_ms": 2.172972,
+      "min_ms": 1.773056,
+      "name": "prefix:engine_rpm t1",
+      "p95_ms": 2.566306,
+      "samples": 136
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1125,
+        "hits": 34,
+        "pruned": 5719,
+        "visited": 2246
+      },
+      "group": "search",
+      "mean_ms": 1.7560390000000001,
+      "median_ms": 1.723265,
+      "min_ms": 1.349359,
+      "name": "prefix:engine_rpm t4",
+      "p95_ms": 2.18771,
+      "samples": 171
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1392,
+        "hits": 537,
+        "pruned": 1960,
+        "visited": 1743
+      },
+      "group": "search",
+      "mean_ms": 2.340816,
+      "median_ms": 2.2849950000000003,
+      "min_ms": 2.107889,
+      "name": "prefix:valve_ t1",
+      "p95_ms": 2.7376470000000004,
+      "samples": 129
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1392,
+        "hits": 537,
+        "pruned": 1960,
+        "visited": 1743
+      },
+      "group": "search",
+      "mean_ms": 2.2939800000000004,
+      "median_ms": 2.2597910000000003,
+      "min_ms": 1.7138520000000002,
+      "name": "prefix:valve_ t4",
+      "p95_ms": 2.771783,
+      "samples": 131
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 3159,
+        "hits": 812,
+        "pruned": 5347,
+        "visited": 4414
+      },
+      "group": "search",
+      "mean_ms": 8.463809,
+      "median_ms": 8.453413,
+      "min_ms": 7.912224000000001,
+      "name": "literal:temperature t1",
+      "p95_ms": 9.132788,
+      "samples": 36
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 3159,
+        "hits": 812,
+        "pruned": 5347,
+        "visited": 4414
+      },
+      "group": "search",
+      "mean_ms": 4.988974,
+      "median_ms": 4.912797,
+      "min_ms": 4.0479579999999995,
+      "name": "literal:temperature t4",
+      "p95_ms": 6.0601400000000005,
+      "samples": 61
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 4433,
+        "hits": 1812,
+        "pruned": 4297,
+        "visited": 5464
+      },
+      "group": "search",
+      "mean_ms": 7.907615999999999,
+      "median_ms": 7.884059000000001,
+      "min_ms": 7.569969,
+      "name": "literal:Rpm t1",
+      "p95_ms": 8.324793,
+      "samples": 38
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 4433,
+        "hits": 1812,
+        "pruned": 4297,
+        "visited": 5464
+      },
+      "group": "search",
+      "mean_ms": 4.297525,
+      "median_ms": 4.357683000000001,
+      "min_ms": 3.3554790000000003,
+      "name": "literal:Rpm t4",
+      "p95_ms": 4.9389769999999995,
+      "samples": 70
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1745,
+        "hits": 1057,
+        "pruned": 5982,
+        "visited": 2978
+      },
+      "group": "search",
+      "mean_ms": 5.610472,
+      "median_ms": 5.383039,
+      "min_ms": 5.014157,
+      "name": "word:speed t1",
+      "p95_ms": 6.983073,
+      "samples": 54
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1745,
+        "hits": 1057,
+        "pruned": 5982,
+        "visited": 2978
+      },
+      "group": "search",
+      "mean_ms": 5.1166,
+      "median_ms": 4.841588,
+      "min_ms": 3.9766109999999997,
+      "name": "word:speed t4",
+      "p95_ms": 6.408662,
+      "samples": 59
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1234,
+        "hits": 364,
+        "pruned": 5738,
+        "visited": 2366
+      },
+      "group": "search",
+      "mean_ms": 7.190733000000001,
+      "median_ms": 7.105797,
+      "min_ms": 7.031025,
+      "name": "fuzzy:eng rpm t1",
+      "p95_ms": 7.603136,
+      "samples": 42
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 1234,
+        "hits": 364,
+        "pruned": 5738,
+        "visited": 2366
+      },
+      "group": "search",
+      "mean_ms": 5.790667,
+      "median_ms": 5.1815430000000005,
+      "min_ms": 4.2436039999999995,
+      "name": "fuzzy:eng rpm t4",
+      "p95_ms": 6.148064,
+      "samples": 52
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 240,
+        "hits": 59,
+        "pruned": 862,
+        "visited": 297
+      },
+      "group": "search",
+      "mean_ms": 2.288989,
+      "median_ms": 2.398108,
+      "min_ms": 1.838536,
+      "name": "fuzzy:brkprs t1",
+      "p95_ms": 2.718672,
+      "samples": 132
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 240,
+        "hits": 59,
+        "pruned": 862,
+        "visited": 297
+      },
+      "group": "search",
+      "mean_ms": 2.50149,
+      "median_ms": 2.493788,
+      "min_ms": 1.9650750000000001,
+      "name": "fuzzy:brkprs t4",
+      "p95_ms": 3.071505,
+      "samples": 120
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 181,
+        "hits": 39,
+        "pruned": 4172,
+        "visited": 921
+      },
+      "group": "search",
+      "mean_ms": 4.531607,
+      "median_ms": 4.343045999999999,
+      "min_ms": 4.208171,
+      "name": "fuzzy:turbo limitmax t1",
+      "p95_ms": 5.715018,
+      "samples": 67
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 181,
+        "hits": 39,
+        "pruned": 4172,
+        "visited": 921
+      },
+      "group": "search",
+      "mean_ms": 4.288831,
+      "median_ms": 4.187952,
+      "min_ms": 3.5683960000000003,
+      "name": "fuzzy:turbo limitmax t4",
+      "p95_ms": 5.175205,
+      "samples": 70
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 656,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 1.146331,
+      "median_ms": 1.107605,
+      "min_ms": 1.006079,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t1",
+      "p95_ms": 1.344521,
+      "samples": 262
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 656,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 1.75657,
+      "median_ms": 1.7484950000000001,
+      "min_ms": 1.293398,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t4",
+      "p95_ms": 2.1716040000000003,
+      "samples": 171
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 3008,
+        "hits": 23,
+        "pruned": 4879,
+        "visited": 4192
+      },
+      "group": "search",
+      "mean_ms": 4.661171,
+      "median_ms": 4.446472,
+      "min_ms": 4.002352,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t1",
+      "p95_ms": 5.762421,
+      "samples": 65
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 3008,
+        "hits": 23,
+        "pruned": 4879,
+        "visited": 4192
+      },
+      "group": "search",
+      "mean_ms": 3.7981920000000002,
+      "median_ms": 3.805631,
+      "min_ms": 2.9050059999999998,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t4",
+      "p95_ms": 4.639992,
+      "samples": 79
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 656,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 1.385411,
+      "median_ms": 1.325096,
+      "min_ms": 0.9927860000000001,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t1",
+      "p95_ms": 1.754038,
+      "samples": 217
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 656,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 1.625084,
+      "median_ms": 1.635964,
+      "min_ms": 1.132592,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t4",
+      "p95_ms": 2.143664,
+      "samples": 185
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "engine_index_bytes": 992342,
+        "heap_bytes": 2002319,
+        "rss_delta_bytes": 2801664
+      },
+      "group": "legacy",
+      "mean_ms": 18.927761,
+      "median_ms": 18.927761,
+      "min_ms": 18.927761,
+      "name": "materialize_rows",
+      "p95_ms": 18.927761,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 812
+      },
+      "group": "legacy",
+      "mean_ms": 11.650328,
+      "median_ms": 11.610391,
+      "min_ms": 11.361725,
+      "name": "linear_scan literal:temperature",
+      "p95_ms": 11.984695,
+      "samples": 26
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 1812
+      },
+      "group": "legacy",
+      "mean_ms": 8.993381999999999,
+      "median_ms": 8.747342999999999,
+      "min_ms": 8.271841,
+      "name": "linear_scan literal:Rpm",
+      "p95_ms": 10.731459000000001,
+      "samples": 34
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 1057
+      },
+      "group": "legacy",
+      "mean_ms": 12.585018999999999,
+      "median_ms": 12.510431,
+      "min_ms": 12.374576999999999,
+      "name": "linear_scan word:speed",
+      "p95_ms": 13.250321000000001,
+      "samples": 24
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 364
+      },
+      "group": "legacy",
+      "mean_ms": 19.127163999999997,
+      "median_ms": 19.071549,
+      "min_ms": 18.859484,
+      "name": "linear_scan fuzzy:eng rpm",
+      "p95_ms": 19.522817,
+      "samples": 16
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 59
+      },
+      "group": "legacy",
+      "mean_ms": 14.72202,
+      "median_ms": 13.730703,
+      "min_ms": 13.425263999999999,
+      "name": "linear_scan fuzzy:brkprs",
+      "p95_ms": 17.574388,
+      "samples": 21
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 39
+      },
+      "group": "legacy",
+      "mean_ms": 26.516353,
+      "median_ms": 26.405344,
+      "min_ms": 26.111033,
+      "name": "linear_scan fuzzy:turbo limitmax",
+      "p95_ms": 26.679752,
+      "samples": 12
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 0
+      },
+      "group": "legacy",
+      "mean_ms": 5.410721000000001,
+      "median_ms": 5.065236,
+      "min_ms": 4.676906,
+      "name": "linear_scan regex:wheels?\\[\\d+\\]\\.speed$",
+      "p95_ms": 6.406176,
+      "samples": 56
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 23
+      },
+      "group": "legacy",
+      "mean_ms": 6.735126999999999,
+      "median_ms": 6.5998410000000005,
+      "min_ms": 6.318333,
+      "name": "linear_scan regex:^pump_.*\\.output\\.(fault|status)\\d*$",
+      "p95_ms": 7.542335,
+      "samples": 45
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "hits": 0
+      },
+      "group": "legacy",
+      "mean_ms": 10.461098,
+      "median_ms": 10.477724,
+      "min_ms": 10.036741,
+      "name": "linear_scan regex:channels\\[1[0-9]\\]\\.raw",
+      "p95_ms": 11.060978,
+      "samples": 29
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "masks": 10004
+      },
+      "group": "simd",
+      "mean_ms": 0.104117,
+      "median_ms": 0.107514,
+      "min_ms": 0.083651,
+      "name": "mask_filter chunks8",
+      "p95_ms": 0.132796,
+      "samples": 2879
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "masks": 10004
+      },
+      "group": "simd",
+      "mean_ms": 0.068412,
+      "median_ms": 0.064009,
+      "min_ms": 0.06379,
+      "name": "mask_filter scalar",
+      "p95_ms": 0.082148,
+      "samples": 4379
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "rows": 10004
+      },
+      "group": "simd",
+      "mean_ms": 18.110393,
+      "median_ms": 17.895333,
+      "min_ms": 17.427138,
+      "name": "fuzzy_subsequence memchr",
+      "p95_ms": 19.06597,
+      "samples": 17
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "rows": 10004
+      },
+      "group": "simd",
+      "mean_ms": 22.452079,
+      "median_ms": 22.350749999999998,
+      "min_ms": 20.990091999999997,
+      "name": "fuzzy_subsequence scalar",
+      "p95_ms": 23.808481,
+      "samples": 14
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 11.805026,
+      "median_ms": 11.76697,
+      "min_ms": 11.354405,
+      "name": "regex_broad t1",
+      "p95_ms": 12.430787,
+      "samples": 26
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 8.466745,
+      "median_ms": 8.604044,
+      "min_ms": 7.0665830000000005,
+      "name": "regex_broad t2",
+      "p95_ms": 9.538062,
+      "samples": 36
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 7.376647,
+      "median_ms": 7.343662,
+      "min_ms": 5.6616740000000005,
+      "name": "regex_broad t4",
+      "p95_ms": 8.312671,
+      "samples": 41
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 5.297463,
+      "median_ms": 5.193317,
+      "min_ms": 3.9304479999999997,
+      "name": "fuzzy cold",
+      "p95_ms": 6.769442,
+      "samples": 57
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 0.023471,
+      "median_ms": 0.021933,
+      "min_ms": 0.020923,
+      "name": "fuzzy warm page hit",
+      "p95_ms": 0.029493000000000002,
+      "samples": 10000
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 32.582607,
+      "median_ms": 32.803362,
+      "min_ms": 29.513607,
+      "name": "type 'engine_rpm_1' literal incremental=true",
+      "p95_ms": 34.948136,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 45.045199000000004,
+      "median_ms": 45.906027,
+      "min_ms": 41.718822,
+      "name": "type 'engine_rpm_1' literal incremental=false",
+      "p95_ms": 47.11343,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 4.785857,
+      "median_ms": 4.601182,
+      "min_ms": 3.539767,
+      "name": "fuzzy rpm limit 10",
+      "p95_ms": 5.868719,
+      "samples": 63
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 5.336920999999999,
+      "median_ms": 5.327285,
+      "min_ms": 4.266351,
+      "name": "fuzzy rpm limit 100",
+      "p95_ms": 6.417644999999999,
+      "samples": 57
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 10.430325,
+      "median_ms": 10.087594,
+      "min_ms": 7.796663,
+      "name": "fuzzy rpm limit 1000",
+      "p95_ms": 13.678137,
+      "samples": 29
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 18.302833,
+      "median_ms": 18.275368,
+      "min_ms": 16.893507,
+      "name": "fuzzy rpm limit 10000",
+      "p95_ms": 20.124407,
+      "samples": 17
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "bytes": 339203
+      },
+      "group": "persist",
+      "mean_ms": 7.921415,
+      "median_ms": 7.921415,
+      "min_ms": 7.921415,
+      "name": "store (fsync)",
+      "p95_ms": 7.921415,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "bytes": 339203
+      },
+      "group": "persist",
+      "mean_ms": 6.0236719999999995,
+      "median_ms": 5.927817999999999,
+      "min_ms": 5.830149,
+      "name": "encode",
+      "p95_ms": 6.6990490000000005,
+      "samples": 50
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "bytes": 339203
+      },
+      "group": "persist",
+      "mean_ms": 14.586471999999999,
+      "median_ms": 14.364561,
+      "min_ms": 13.285185,
+      "name": "decode+validate",
+      "p95_ms": 16.453628000000002,
+      "samples": 21
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 13.498346,
+      "median_ms": 13.425942999999998,
+      "min_ms": 12.815818,
+      "name": "load file (warm index)",
+      "p95_ms": 13.910932,
+      "samples": 23
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 44.575085,
+      "median_ms": 44.575085,
+      "min_ms": 44.575085,
+      "name": "cold build (parse+walk+finalize)",
+      "p95_ms": 44.575085,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "median_ms": 9.694721,
+        "runs": 10
+      },
+      "group": "cancel",
+      "mean_ms": 11.476657,
+      "median_ms": 11.476657,
+      "min_ms": 11.476657,
+      "name": "cancel-to-return latency (max of runs)",
+      "p95_ms": 11.476657,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-10k",
+      "extra": {
+        "index": {
+          "arrays": 0,
+          "elf_bytes": 56856,
+          "finalize_ms": 6.338025,
+          "generate_ms": 1.935917,
+          "index_bytes": 992342,
+          "materialized_path_bytes_estimate": "531036",
+          "node_bytes": 944440,
+          "roots": 656,
+          "signals": 10004,
+          "string_pool_bytes": 23262,
+          "strings": 726,
+          "templates": 10004,
+          "walk_ms": 29.802506
+        },
+        "rss_delta_bytes": 7704576
+      },
+      "group": "memory",
+      "name": "dataset"
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "elf_header",
+      "mean_ms": 0.001763,
+      "median_ms": 0.001703,
+      "min_ms": 0.001663,
+      "name": "build_id",
+      "p95_ms": 0.001787,
+      "samples": 10000
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "elf_symbols",
+      "mean_ms": 8.766081999999999,
+      "median_ms": 8.697646,
+      "min_ms": 8.382626,
+      "name": "symbol_table",
+      "p95_ms": 9.189944,
+      "samples": 35
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "elf_bytes": 533608,
+        "entries": 6769
+      },
+      "group": "dwarf_parse",
+      "mean_ms": 56.671049000000004,
+      "median_ms": 56.419187,
+      "min_ms": 53.900724,
+      "name": "catalog",
+      "p95_ms": 60.048700000000004,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "arrays": 0,
+        "elf_bytes": 533608,
+        "finalize_ms": 70.356792,
+        "generate_ms": 12.967172000000001,
+        "index_bytes": 9091845,
+        "materialized_path_bytes_estimate": "5401485",
+        "node_bytes": 8689400,
+        "roots": 6486,
+        "signals": 100012,
+        "string_pool_bytes": 211125,
+        "strings": 6557,
+        "templates": 100012,
+        "walk_ms": 279.57235000000003
+      },
+      "group": "index_build",
+      "mean_ms": 386.02988799999997,
+      "median_ms": 388.39130500000005,
+      "min_ms": 361.506909,
+      "name": "walk+finalize",
+      "p95_ms": 413.75224,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "bytes": 119357,
+        "strings": 6557
+      },
+      "group": "string_pool",
+      "mean_ms": 1.995401,
+      "median_ms": 1.93912,
+      "min_ms": 1.829336,
+      "name": "validate_from_parts",
+      "p95_ms": 2.126636,
+      "samples": 151
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "strings": 6557
+      },
+      "group": "string_interning",
+      "mean_ms": 3.529489,
+      "median_ms": 3.501982,
+      "min_ms": 3.3387019999999996,
+      "name": "intern_all_unique",
+      "p95_ms": 3.685358,
+      "samples": 86
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "visited": 100012
+      },
+      "group": "hierarchy",
+      "mean_ms": 43.708107000000005,
+      "median_ms": 42.053399,
+      "min_ms": 41.251859,
+      "name": "dfs_children_metadata",
+      "p95_ms": 52.430979,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "lookups": 1000
+      },
+      "group": "hierarchy",
+      "mean_ms": 11.362743,
+      "median_ms": 11.353299000000002,
+      "min_ms": 11.086542,
+      "name": "path_lookup_roundtrip",
+      "p95_ms": 11.569784,
+      "samples": 27
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 8564,
+        "hits": 0,
+        "pruned": 25203,
+        "visited": 13769
+      },
+      "group": "search",
+      "mean_ms": 6.4589110000000005,
+      "median_ms": 6.344213,
+      "min_ms": 6.297381000000001,
+      "name": "exact:motor_rpm_1.input.rpm0 t1",
+      "p95_ms": 7.211869,
+      "samples": 47
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 8564,
+        "hits": 0,
+        "pruned": 25203,
+        "visited": 13769
+      },
+      "group": "search",
+      "mean_ms": 2.958809,
+      "median_ms": 2.994437,
+      "min_ms": 2.414893,
+      "name": "exact:motor_rpm_1.input.rpm0 t4",
+      "p95_ms": 3.308896,
+      "samples": 102
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 144,
+        "hits": 0,
+        "pruned": 12123,
+        "visited": 1273
+      },
+      "group": "search",
+      "mean_ms": 1.73079,
+      "median_ms": 1.695228,
+      "min_ms": 1.4340279999999999,
+      "name": "exact:no_such_signal t1",
+      "p95_ms": 2.136007,
+      "samples": 174
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 144,
+        "hits": 0,
+        "pruned": 12123,
+        "visited": 1273
+      },
+      "group": "search",
+      "mean_ms": 1.407199,
+      "median_ms": 1.3740359999999998,
+      "min_ms": 1.1139080000000001,
+      "name": "exact:no_such_signal t4",
+      "p95_ms": 1.697173,
+      "samples": 214
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 10250,
+        "hits": 212,
+        "pruned": 57514,
+        "visited": 21657
+      },
+      "group": "search",
+      "mean_ms": 15.798096000000001,
+      "median_ms": 16.062901,
+      "min_ms": 13.237237,
+      "name": "prefix:engine_rpm t1",
+      "p95_ms": 16.542853,
+      "samples": 19
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 10250,
+        "hits": 212,
+        "pruned": 57514,
+        "visited": 21657
+      },
+      "group": "search",
+      "mean_ms": 5.496544,
+      "median_ms": 5.453698,
+      "min_ms": 4.820072,
+      "name": "prefix:engine_rpm t4",
+      "p95_ms": 6.015315,
+      "samples": 55
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 12562,
+        "hits": 5002,
+        "pruned": 19034,
+        "visited": 15927
+      },
+      "group": "search",
+      "mean_ms": 17.903853,
+      "median_ms": 17.644827,
+      "min_ms": 17.377554,
+      "name": "prefix:valve_ t1",
+      "p95_ms": 19.170666,
+      "samples": 17
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 12562,
+        "hits": 5002,
+        "pruned": 19034,
+        "visited": 15927
+      },
+      "group": "search",
+      "mean_ms": 6.548172,
+      "median_ms": 6.419479,
+      "min_ms": 5.642169,
+      "name": "prefix:valve_ t4",
+      "p95_ms": 8.328591,
+      "samples": 47
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 29260,
+        "hits": 6360,
+        "pruned": 55244,
+        "visited": 42333
+      },
+      "group": "search",
+      "mean_ms": 63.002319,
+      "median_ms": 62.136216000000005,
+      "min_ms": 60.562438,
+      "name": "literal:temperature t1",
+      "p95_ms": 70.12245,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 29260,
+        "hits": 6360,
+        "pruned": 55244,
+        "visited": 42333
+      },
+      "group": "search",
+      "mean_ms": 19.377687,
+      "median_ms": 19.348302,
+      "min_ms": 18.08783,
+      "name": "literal:temperature t4",
+      "p95_ms": 20.894326,
+      "samples": 16
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 41416,
+        "hits": 14680,
+        "pruned": 44998,
+        "visited": 52579
+      },
+      "group": "search",
+      "mean_ms": 66.845975,
+      "median_ms": 66.752228,
+      "min_ms": 65.666503,
+      "name": "literal:Rpm t1",
+      "p95_ms": 69.511205,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 41416,
+        "hits": 14680,
+        "pruned": 44998,
+        "visited": 52579
+      },
+      "group": "search",
+      "mean_ms": 18.895211,
+      "median_ms": 19.0127,
+      "min_ms": 17.896468,
+      "name": "literal:Rpm t4",
+      "p95_ms": 19.910151000000003,
+      "samples": 16
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 15434,
+        "hits": 8262,
+        "pruned": 60776,
+        "visited": 28126
+      },
+      "group": "search",
+      "mean_ms": 41.4546,
+      "median_ms": 41.064875,
+      "min_ms": 40.821327,
+      "name": "word:speed t1",
+      "p95_ms": 43.381381,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 15434,
+        "hits": 8262,
+        "pruned": 60776,
+        "visited": 28126
+      },
+      "group": "search",
+      "mean_ms": 13.02224,
+      "median_ms": 13.18859,
+      "min_ms": 11.169215999999999,
+      "name": "word:speed t4",
+      "p95_ms": 14.379305,
+      "samples": 24
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 11059,
+        "hits": 3411,
+        "pruned": 58409,
+        "visited": 22708
+      },
+      "group": "search",
+      "mean_ms": 50.925592,
+      "median_ms": 50.867462,
+      "min_ms": 46.851692,
+      "name": "fuzzy:eng rpm t1",
+      "p95_ms": 53.685838,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 11059,
+        "hits": 3411,
+        "pruned": 58409,
+        "visited": 22708
+      },
+      "group": "search",
+      "mean_ms": 15.692136,
+      "median_ms": 15.950999000000001,
+      "min_ms": 13.127142,
+      "name": "fuzzy:eng rpm t4",
+      "p95_ms": 17.208437,
+      "samples": 20
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 1989,
+        "hits": 362,
+        "pruned": 8395,
+        "visited": 2521
+      },
+      "group": "search",
+      "mean_ms": 6.750255,
+      "median_ms": 6.654898,
+      "min_ms": 6.519804,
+      "name": "fuzzy:brkprs t1",
+      "p95_ms": 7.4244,
+      "samples": 45
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 1989,
+        "hits": 362,
+        "pruned": 8395,
+        "visited": 2521
+      },
+      "group": "search",
+      "mean_ms": 4.846785000000001,
+      "median_ms": 4.7687800000000005,
+      "min_ms": 4.154622,
+      "name": "fuzzy:brkprs t4",
+      "p95_ms": 5.590647,
+      "samples": 62
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 2098,
+        "hits": 392,
+        "pruned": 45135,
+        "visited": 10223
+      },
+      "group": "search",
+      "mean_ms": 18.960508,
+      "median_ms": 18.953364999999998,
+      "min_ms": 18.280299,
+      "name": "fuzzy:turbo limitmax t1",
+      "p95_ms": 19.718982,
+      "samples": 16
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 2098,
+        "hits": 392,
+        "pruned": 45135,
+        "visited": 10223
+      },
+      "group": "search",
+      "mean_ms": 8.864112,
+      "median_ms": 8.55724,
+      "min_ms": 8.003124,
+      "name": "fuzzy:turbo limitmax t4",
+      "p95_ms": 9.978738,
+      "samples": 34
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 6486,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 1.756681,
+      "median_ms": 1.726653,
+      "min_ms": 1.653379,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t1",
+      "p95_ms": 1.8845260000000001,
+      "samples": 171
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 6486,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 2.123426,
+      "median_ms": 2.07002,
+      "min_ms": 1.758145,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t4",
+      "p95_ms": 2.677165,
+      "samples": 142
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 30237,
+        "hits": 207,
+        "pruned": 49006,
+        "visited": 42315
+      },
+      "group": "search",
+      "mean_ms": 36.332328,
+      "median_ms": 36.259486,
+      "min_ms": 35.736239000000005,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t1",
+      "p95_ms": 37.376259000000005,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 30237,
+        "hits": 207,
+        "pruned": 49006,
+        "visited": 42315
+      },
+      "group": "search",
+      "mean_ms": 11.972445,
+      "median_ms": 11.975803,
+      "min_ms": 10.997018,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t4",
+      "p95_ms": 12.938193,
+      "samples": 26
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 6486,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 1.561062,
+      "median_ms": 1.565712,
+      "min_ms": 1.237964,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t1",
+      "p95_ms": 1.755409,
+      "samples": 193
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 6486,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 1.876661,
+      "median_ms": 1.841988,
+      "min_ms": 1.421797,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t4",
+      "p95_ms": 2.3841930000000002,
+      "samples": 160
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "engine_index_bytes": 9091845,
+        "heap_bytes": 20111267,
+        "rss_delta_bytes": 28995584
+      },
+      "group": "legacy",
+      "mean_ms": 164.075494,
+      "median_ms": 164.075494,
+      "min_ms": 164.075494,
+      "name": "materialize_rows",
+      "p95_ms": 164.075494,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 6360
+      },
+      "group": "legacy",
+      "mean_ms": 117.7151,
+      "median_ms": 119.300242,
+      "min_ms": 105.530136,
+      "name": "linear_scan literal:temperature",
+      "p95_ms": 124.242598,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 14680
+      },
+      "group": "legacy",
+      "mean_ms": 111.69949199999999,
+      "median_ms": 114.239629,
+      "min_ms": 86.11921,
+      "name": "linear_scan literal:Rpm",
+      "p95_ms": 126.01527500000002,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 8262
+      },
+      "group": "legacy",
+      "mean_ms": 136.364465,
+      "median_ms": 131.38254799999999,
+      "min_ms": 128.094517,
+      "name": "linear_scan word:speed",
+      "p95_ms": 152.464852,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 3411
+      },
+      "group": "legacy",
+      "mean_ms": 238.371663,
+      "median_ms": 240.005589,
+      "min_ms": 226.354215,
+      "name": "linear_scan fuzzy:eng rpm",
+      "p95_ms": 250.640197,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 362
+      },
+      "group": "legacy",
+      "mean_ms": 202.881418,
+      "median_ms": 208.112776,
+      "min_ms": 180.307625,
+      "name": "linear_scan fuzzy:brkprs",
+      "p95_ms": 229.169449,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 392
+      },
+      "group": "legacy",
+      "mean_ms": 269.25658699999997,
+      "median_ms": 273.686097,
+      "min_ms": 222.357866,
+      "name": "linear_scan fuzzy:turbo limitmax",
+      "p95_ms": 292.86975,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 0
+      },
+      "group": "legacy",
+      "mean_ms": 64.165559,
+      "median_ms": 54.902426999999996,
+      "min_ms": 52.007174000000006,
+      "name": "linear_scan regex:wheels?\\[\\d+\\]\\.speed$",
+      "p95_ms": 108.572015,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 207
+      },
+      "group": "legacy",
+      "mean_ms": 61.683155000000006,
+      "median_ms": 65.282981,
+      "min_ms": 51.697482,
+      "name": "linear_scan regex:^pump_.*\\.output\\.(fault|status)\\d*$",
+      "p95_ms": 66.00184,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "hits": 0
+      },
+      "group": "legacy",
+      "mean_ms": 116.283883,
+      "median_ms": 118.117625,
+      "min_ms": 101.75685499999999,
+      "name": "linear_scan regex:channels\\[1[0-9]\\]\\.raw",
+      "p95_ms": 121.071941,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "masks": 100012
+      },
+      "group": "simd",
+      "mean_ms": 1.115658,
+      "median_ms": 1.1007129999999998,
+      "min_ms": 0.968035,
+      "name": "mask_filter chunks8",
+      "p95_ms": 1.293621,
+      "samples": 269
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "masks": 100012
+      },
+      "group": "simd",
+      "mean_ms": 0.818271,
+      "median_ms": 0.7992779999999999,
+      "min_ms": 0.732584,
+      "name": "mask_filter scalar",
+      "p95_ms": 0.956333,
+      "samples": 367
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "rows": 100012
+      },
+      "group": "simd",
+      "mean_ms": 220.081156,
+      "median_ms": 226.96134700000002,
+      "min_ms": 181.31572100000002,
+      "name": "fuzzy_subsequence memchr",
+      "p95_ms": 241.65226,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "rows": 100012
+      },
+      "group": "simd",
+      "mean_ms": 231.073288,
+      "median_ms": 231.443917,
+      "min_ms": 195.690752,
+      "name": "fuzzy_subsequence scalar",
+      "p95_ms": 309.20163499999995,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 89.609518,
+      "median_ms": 90.49942499999999,
+      "min_ms": 83.650341,
+      "name": "regex_broad t1",
+      "p95_ms": 93.985451,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 54.094004,
+      "median_ms": 54.592915,
+      "min_ms": 49.754882,
+      "name": "regex_broad t2",
+      "p95_ms": 57.934502,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 28.071869,
+      "median_ms": 27.936371,
+      "min_ms": 26.768077,
+      "name": "regex_broad t4",
+      "p95_ms": 30.355558000000002,
+      "samples": 11
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 15.807403,
+      "median_ms": 15.798443999999998,
+      "min_ms": 13.789226,
+      "name": "fuzzy cold",
+      "p95_ms": 17.13392,
+      "samples": 20
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 0.022905,
+      "median_ms": 0.021921,
+      "min_ms": 0.019289,
+      "name": "fuzzy warm page hit",
+      "p95_ms": 0.028678,
+      "samples": 10000
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 102.67710500000001,
+      "median_ms": 102.988669,
+      "min_ms": 99.54263900000001,
+      "name": "type 'engine_rpm_1' literal incremental=true",
+      "p95_ms": 107.499268,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 164.905716,
+      "median_ms": 165.130109,
+      "min_ms": 153.999381,
+      "name": "type 'engine_rpm_1' literal incremental=false",
+      "p95_ms": 177.029217,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 24.110545000000002,
+      "median_ms": 23.313423,
+      "min_ms": 22.165194999999997,
+      "name": "fuzzy rpm limit 10",
+      "p95_ms": 26.138917000000003,
+      "samples": 13
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 23.932525,
+      "median_ms": 23.654391,
+      "min_ms": 21.920935,
+      "name": "fuzzy rpm limit 100",
+      "p95_ms": 25.830306,
+      "samples": 13
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 29.087453,
+      "median_ms": 29.012486,
+      "min_ms": 26.612945999999997,
+      "name": "fuzzy rpm limit 1000",
+      "p95_ms": 31.544123,
+      "samples": 11
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 96.729756,
+      "median_ms": 97.090542,
+      "min_ms": 84.923605,
+      "name": "fuzzy rpm limit 10000",
+      "p95_ms": 109.821133,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "bytes": 3376570
+      },
+      "group": "persist",
+      "mean_ms": 61.081872000000004,
+      "median_ms": 61.081872000000004,
+      "min_ms": 61.081872000000004,
+      "name": "store (fsync)",
+      "p95_ms": 61.081872000000004,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "bytes": 3376570
+      },
+      "group": "persist",
+      "mean_ms": 59.456630000000004,
+      "median_ms": 59.228417,
+      "min_ms": 58.313225,
+      "name": "encode",
+      "p95_ms": 61.647537,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "bytes": 3376570
+      },
+      "group": "persist",
+      "mean_ms": 163.693437,
+      "median_ms": 163.617018,
+      "min_ms": 161.293723,
+      "name": "decode+validate",
+      "p95_ms": 169.89503,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 164.962558,
+      "median_ms": 161.84124599999998,
+      "min_ms": 161.51739500000002,
+      "name": "load file (warm index)",
+      "p95_ms": 192.45154,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 417.879387,
+      "median_ms": 417.879387,
+      "min_ms": 417.879387,
+      "name": "cold build (parse+walk+finalize)",
+      "p95_ms": 417.879387,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "median_ms": 9.845001000000002,
+        "runs": 10
+      },
+      "group": "cancel",
+      "mean_ms": 12.036510999999999,
+      "median_ms": 12.036510999999999,
+      "min_ms": 12.036510999999999,
+      "name": "cancel-to-return latency (max of runs)",
+      "p95_ms": 12.036510999999999,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-100k",
+      "extra": {
+        "index": {
+          "arrays": 0,
+          "elf_bytes": 533608,
+          "finalize_ms": 70.356792,
+          "generate_ms": 12.967172000000001,
+          "index_bytes": 9091845,
+          "materialized_path_bytes_estimate": "5401485",
+          "node_bytes": 8689400,
+          "roots": 6486,
+          "signals": 100012,
+          "string_pool_bytes": 211125,
+          "strings": 6557,
+          "templates": 100012,
+          "walk_ms": 279.57235000000003
+        },
+        "rss_delta_bytes": 32997376
+      },
+      "group": "memory",
+      "name": "dataset"
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "elf_header",
+      "mean_ms": 0.001608,
+      "median_ms": 0.001553,
+      "min_ms": 0.001528,
+      "name": "build_id",
+      "p95_ms": 0.001665,
+      "samples": 10000
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "elf_symbols",
+      "mean_ms": 92.305042,
+      "median_ms": 92.13307599999999,
+      "min_ms": 88.507903,
+      "name": "symbol_table",
+      "p95_ms": 96.314818,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "elf_bytes": 5454792,
+        "entries": 65518
+      },
+      "group": "dwarf_parse",
+      "mean_ms": 681.067416,
+      "median_ms": 678.4806209999999,
+      "min_ms": 627.806687,
+      "name": "catalog",
+      "p95_ms": 756.045551,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "arrays": 0,
+        "elf_bytes": 5454792,
+        "finalize_ms": 728.6291809999999,
+        "generate_ms": 143.068307,
+        "index_bytes": 84473482,
+        "materialized_path_bytes_estimate": "54971492",
+        "node_bytes": 80856482,
+        "roots": 65221,
+        "signals": 1000002,
+        "string_pool_bytes": 2043860,
+        "strings": 65306,
+        "templates": 1000002,
+        "walk_ms": 3834.135076
+      },
+      "group": "index_build",
+      "mean_ms": 4562.8076120000005,
+      "median_ms": 4562.8076120000005,
+      "min_ms": 4562.8076120000005,
+      "name": "walk+finalize",
+      "p95_ms": 4562.8076120000005,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "bytes": 1258344,
+        "strings": 65306
+      },
+      "group": "string_pool",
+      "mean_ms": 22.011789,
+      "median_ms": 21.258132,
+      "min_ms": 19.378405,
+      "name": "validate_from_parts",
+      "p95_ms": 25.844309,
+      "samples": 14
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "strings": 65306
+      },
+      "group": "string_interning",
+      "mean_ms": 44.182103,
+      "median_ms": 42.670881,
+      "min_ms": 40.156559,
+      "name": "intern_all_unique",
+      "p95_ms": 57.509001,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "visited": 200000
+      },
+      "group": "hierarchy",
+      "mean_ms": 118.136298,
+      "median_ms": 116.96793,
+      "min_ms": 115.396537,
+      "name": "dfs_children_metadata",
+      "p95_ms": 123.66526999999999,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "lookups": 1000
+      },
+      "group": "hierarchy",
+      "mean_ms": 21.926707999999998,
+      "median_ms": 21.543558,
+      "min_ms": 20.877924,
+      "name": "path_lookup_roundtrip",
+      "p95_ms": 24.332136000000002,
+      "samples": 14
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 97199,
+        "hits": 0,
+        "pruned": 284089,
+        "visited": 157016
+      },
+      "group": "search",
+      "mean_ms": 90.67940300000001,
+      "median_ms": 91.422753,
+      "min_ms": 80.847859,
+      "name": "exact:motor_rpm_1.input.rpm0 t1",
+      "p95_ms": 93.71245,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 97199,
+        "hits": 0,
+        "pruned": 284089,
+        "visited": 157016
+      },
+      "group": "search",
+      "mean_ms": 28.562949,
+      "median_ms": 28.792871,
+      "min_ms": 25.297396,
+      "name": "exact:motor_rpm_1.input.rpm0 t4",
+      "p95_ms": 30.555494,
+      "samples": 11
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 1305,
+        "hits": 0,
+        "pruned": 119681,
+        "visited": 12256
+      },
+      "group": "search",
+      "mean_ms": 11.226981,
+      "median_ms": 10.588574,
+      "min_ms": 9.465519,
+      "name": "exact:no_such_signal t1",
+      "p95_ms": 14.632271000000001,
+      "samples": 27
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 1305,
+        "hits": 0,
+        "pruned": 119681,
+        "visited": 12256
+      },
+      "group": "search",
+      "mean_ms": 4.630937,
+      "median_ms": 4.53149,
+      "min_ms": 4.097865,
+      "name": "exact:no_such_signal t4",
+      "p95_ms": 5.349512,
+      "samples": 65
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 100749,
+        "hits": 2139,
+        "pruned": 575181,
+        "visited": 215060
+      },
+      "group": "search",
+      "mean_ms": 154.533998,
+      "median_ms": 155.037555,
+      "min_ms": 141.138096,
+      "name": "prefix:engine_rpm t1",
+      "p95_ms": 163.147684,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 100749,
+        "hits": 2139,
+        "pruned": 575181,
+        "visited": 215060
+      },
+      "group": "search",
+      "mean_ms": 44.913407,
+      "median_ms": 42.339151,
+      "min_ms": 39.629737,
+      "name": "prefix:engine_rpm t4",
+      "p95_ms": 54.430366,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 124329,
+        "hits": 49933,
+        "pruned": 186682,
+        "visited": 157072
+      },
+      "group": "search",
+      "mean_ms": 164.214513,
+      "median_ms": 166.040215,
+      "min_ms": 152.63632099999998,
+      "name": "prefix:valve_ t1",
+      "p95_ms": 173.313677,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 124329,
+        "hits": 49933,
+        "pruned": 186682,
+        "visited": 157072
+      },
+      "group": "search",
+      "mean_ms": 47.829305000000005,
+      "median_ms": 48.299670000000006,
+      "min_ms": 46.104791,
+      "name": "prefix:valve_ t4",
+      "p95_ms": 49.278889,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 290326,
+        "hits": 61520,
+        "pruned": 555274,
+        "visited": 421516
+      },
+      "group": "search",
+      "mean_ms": 554.56331,
+      "median_ms": 552.526999,
+      "min_ms": 483.87565,
+      "name": "literal:temperature t1",
+      "p95_ms": 616.463134,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 290326,
+        "hits": 61520,
+        "pruned": 555274,
+        "visited": 421516
+      },
+      "group": "search",
+      "mean_ms": 158.85907899999998,
+      "median_ms": 158.378671,
+      "min_ms": 154.836328,
+      "name": "literal:temperature t4",
+      "p95_ms": 166.489773,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 409850,
+        "hits": 144190,
+        "pruned": 454344,
+        "visited": 522446
+      },
+      "group": "search",
+      "mean_ms": 645.2297169999999,
+      "median_ms": 665.276675,
+      "min_ms": 541.4991679999999,
+      "name": "literal:Rpm t1",
+      "p95_ms": 692.9538349999999,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 409850,
+        "hits": 144190,
+        "pruned": 454344,
+        "visited": 522446
+      },
+      "group": "search",
+      "mean_ms": 175.259192,
+      "median_ms": 177.10290600000002,
+      "min_ms": 169.836814,
+      "name": "literal:Rpm t4",
+      "p95_ms": 180.83347899999998,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 151980,
+        "hits": 80734,
+        "pruned": 609435,
+        "visited": 279055
+      },
+      "group": "search",
+      "mean_ms": 371.66420999999997,
+      "median_ms": 386.913724,
+      "min_ms": 319.99300200000005,
+      "name": "word:speed t1",
+      "p95_ms": 404.164259,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 151980,
+        "hits": 80734,
+        "pruned": 609435,
+        "visited": 279055
+      },
+      "group": "search",
+      "mean_ms": 107.41842199999999,
+      "median_ms": 108.983402,
+      "min_ms": 101.371313,
+      "name": "word:speed t4",
+      "p95_ms": 113.388063,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 108572,
+        "hits": 33349,
+        "pruned": 584427,
+        "visited": 225333
+      },
+      "group": "search",
+      "mean_ms": 443.304975,
+      "median_ms": 478.82388799999995,
+      "min_ms": 378.682964,
+      "name": "fuzzy:eng rpm t1",
+      "p95_ms": 489.919878,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 108572,
+        "hits": 33349,
+        "pruned": 584427,
+        "visited": 225333
+      },
+      "group": "search",
+      "mean_ms": 121.848594,
+      "median_ms": 122.800754,
+      "min_ms": 114.06445,
+      "name": "fuzzy:eng rpm t4",
+      "p95_ms": 132.777128,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 20274,
+        "hits": 3567,
+        "pruned": 85374,
+        "visited": 25880
+      },
+      "group": "search",
+      "mean_ms": 74.83885699999999,
+      "median_ms": 75.076883,
+      "min_ms": 71.390349,
+      "name": "fuzzy:brkprs t1",
+      "p95_ms": 76.86018899999999,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 20274,
+        "hits": 3567,
+        "pruned": 85374,
+        "visited": 25880
+      },
+      "group": "search",
+      "mean_ms": 22.881679,
+      "median_ms": 22.862098,
+      "min_ms": 21.470805,
+      "name": "fuzzy:brkprs t4",
+      "p95_ms": 24.219050999999997,
+      "samples": 14
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 22262,
+        "hits": 4461,
+        "pruned": 458293,
+        "visited": 104821
+      },
+      "group": "search",
+      "mean_ms": 166.014439,
+      "median_ms": 165.675567,
+      "min_ms": 163.283792,
+      "name": "fuzzy:turbo limitmax t1",
+      "p95_ms": 169.374423,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 22262,
+        "hits": 4461,
+        "pruned": 458293,
+        "visited": 104821
+      },
+      "group": "search",
+      "mean_ms": 48.647512,
+      "median_ms": 49.20265,
+      "min_ms": 44.737968,
+      "name": "fuzzy:turbo limitmax t4",
+      "p95_ms": 51.171908,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 65221,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 4.2565930000000005,
+      "median_ms": 4.345425,
+      "min_ms": 3.607942,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t1",
+      "p95_ms": 5.214586000000001,
+      "samples": 71
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 65221,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 3.671021,
+      "median_ms": 3.6354870000000004,
+      "min_ms": 2.823483,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t4",
+      "p95_ms": 4.746023999999999,
+      "samples": 82
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 298984,
+        "hits": 1946,
+        "pruned": 492414,
+        "visited": 419978
+      },
+      "group": "search",
+      "mean_ms": 320.458393,
+      "median_ms": 331.85046,
+      "min_ms": 282.42111600000004,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t1",
+      "p95_ms": 334.34988599999997,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 298984,
+        "hits": 1946,
+        "pruned": 492414,
+        "visited": 419978
+      },
+      "group": "search",
+      "mean_ms": 87.394417,
+      "median_ms": 88.061786,
+      "min_ms": 80.741514,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t4",
+      "p95_ms": 94.103492,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 65221,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 3.9658840000000004,
+      "median_ms": 4.021445,
+      "min_ms": 3.103112,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t1",
+      "p95_ms": 4.611167999999999,
+      "samples": 76
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "evaluated": 0,
+        "hits": 0,
+        "pruned": 65221,
+        "visited": 0
+      },
+      "group": "search",
+      "mean_ms": 3.3351219999999997,
+      "median_ms": 3.400912,
+      "min_ms": 2.685141,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t4",
+      "p95_ms": 3.982488,
+      "samples": 90
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "masks": 1000002
+      },
+      "group": "simd",
+      "mean_ms": 10.207925,
+      "median_ms": 8.885944,
+      "min_ms": 8.685739,
+      "name": "mask_filter chunks8",
+      "p95_ms": 14.738184,
+      "samples": 30
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "masks": 1000002
+      },
+      "group": "simd",
+      "mean_ms": 7.784067,
+      "median_ms": 8.397993,
+      "min_ms": 6.5758730000000005,
+      "name": "mask_filter scalar",
+      "p95_ms": 9.24053,
+      "samples": 39
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 839.482343,
+      "median_ms": 877.699441,
+      "min_ms": 724.233787,
+      "name": "regex_broad t1",
+      "p95_ms": 961.4631439999999,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 464.255337,
+      "median_ms": 470.129136,
+      "min_ms": 425.419995,
+      "name": "regex_broad t2",
+      "p95_ms": 521.946738,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 230.86925,
+      "median_ms": 224.056298,
+      "min_ms": 216.709553,
+      "name": "regex_broad t4",
+      "p95_ms": 255.84951700000002,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 132.145806,
+      "median_ms": 132.51818,
+      "min_ms": 119.035961,
+      "name": "fuzzy cold",
+      "p95_ms": 148.466861,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 0.023748000000000002,
+      "median_ms": 0.021934000000000002,
+      "min_ms": 0.019973,
+      "name": "fuzzy warm page hit",
+      "p95_ms": 0.030115,
+      "samples": 10000
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 798.8987709999999,
+      "median_ms": 804.026128,
+      "min_ms": 725.368397,
+      "name": "type 'engine_rpm_1' literal incremental=true",
+      "p95_ms": 873.1661509999999,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 1482.3314189999999,
+      "median_ms": 1486.5919270000002,
+      "min_ms": 1377.2039359999999,
+      "name": "type 'engine_rpm_1' literal incremental=false",
+      "p95_ms": 1580.3750490000002,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 227.96909100000002,
+      "median_ms": 227.663494,
+      "min_ms": 215.393219,
+      "name": "fuzzy rpm limit 10",
+      "p95_ms": 253.07261599999998,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 243.65637700000002,
+      "median_ms": 241.526337,
+      "min_ms": 225.557459,
+      "name": "fuzzy rpm limit 100",
+      "p95_ms": 269.449748,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 256.343315,
+      "median_ms": 253.252239,
+      "min_ms": 236.646641,
+      "name": "fuzzy rpm limit 1000",
+      "p95_ms": 298.97385199999997,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 368.936197,
+      "median_ms": 365.80284,
+      "min_ms": 346.505506,
+      "name": "fuzzy rpm limit 10000",
+      "p95_ms": 404.65171100000003,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "bytes": 33824943
+      },
+      "group": "persist",
+      "mean_ms": 639.2338480000001,
+      "median_ms": 639.2338480000001,
+      "min_ms": 639.2338480000001,
+      "name": "store (fsync)",
+      "p95_ms": 639.2338480000001,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "bytes": 33824943
+      },
+      "group": "persist",
+      "mean_ms": 598.390467,
+      "median_ms": 609.092798,
+      "min_ms": 519.19386,
+      "name": "encode",
+      "p95_ms": 649.703748,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "bytes": 33824943
+      },
+      "group": "persist",
+      "mean_ms": 1531.391013,
+      "median_ms": 1530.974583,
+      "min_ms": 1374.7656299999999,
+      "name": "decode+validate",
+      "p95_ms": 1717.2495979999999,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 1638.149963,
+      "median_ms": 1688.970278,
+      "min_ms": 1388.514548,
+      "name": "load file (warm index)",
+      "p95_ms": 1700.151561,
+      "samples": 10
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 5249.494403,
+      "median_ms": 5249.494403,
+      "min_ms": 5249.494403,
+      "name": "cold build (parse+walk+finalize)",
+      "p95_ms": 5249.494403,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "median_ms": 11.985146,
+        "runs": 10
+      },
+      "group": "cancel",
+      "mean_ms": 13.399868,
+      "median_ms": 13.399868,
+      "min_ms": 13.399868,
+      "name": "cancel-to-return latency (max of runs)",
+      "p95_ms": 13.399868,
+      "samples": 1
+    },
+    {
+      "dataset": "flat-1M",
+      "extra": {
+        "index": {
+          "arrays": 0,
+          "elf_bytes": 5454792,
+          "finalize_ms": 728.6291809999999,
+          "generate_ms": 143.068307,
+          "index_bytes": 84473482,
+          "materialized_path_bytes_estimate": "54971492",
+          "node_bytes": 80856482,
+          "roots": 65221,
+          "signals": 1000002,
+          "string_pool_bytes": 2043860,
+          "strings": 65306,
+          "templates": 1000002,
+          "walk_ms": 3834.135076
+        },
+        "rss_delta_bytes": 88612864
+      },
+      "group": "memory",
+      "name": "dataset"
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "elf_header",
+      "mean_ms": 0.001957,
+      "median_ms": 0.0017549999999999998,
+      "min_ms": 0.0017159999999999999,
+      "name": "build_id",
+      "p95_ms": 0.002398,
+      "samples": 10000
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "elf_symbols",
+      "mean_ms": 0.047008999999999995,
+      "median_ms": 0.04448100000000001,
+      "min_ms": 0.043745,
+      "name": "symbol_table",
+      "p95_ms": 0.061419,
+      "samples": 6367
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "elf_bytes": 7792,
+        "entries": 411
+      },
+      "group": "dwarf_parse",
+      "mean_ms": 3.247337,
+      "median_ms": 3.2200480000000002,
+      "min_ms": 3.168428,
+      "name": "catalog",
+      "p95_ms": 3.363617,
+      "samples": 93
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "arrays": 60,
+        "elf_bytes": 7792,
+        "finalize_ms": 0.604958,
+        "generate_ms": 0.5469620000000001,
+        "index_bytes": 88577,
+        "materialized_path_bytes_estimate": "572444",
+        "node_bytes": 79887,
+        "roots": 39,
+        "signals": 10511,
+        "string_pool_bytes": 2646,
+        "strings": 106,
+        "templates": 991,
+        "walk_ms": 3.0956170000000003
+      },
+      "group": "index_build",
+      "mean_ms": 3.533348,
+      "median_ms": 3.521852,
+      "min_ms": 3.3441349999999996,
+      "name": "walk+finalize",
+      "p95_ms": 3.680552,
+      "samples": 85
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "bytes": 1194,
+        "strings": 106
+      },
+      "group": "string_pool",
+      "mean_ms": 0.03107,
+      "median_ms": 0.03016,
+      "min_ms": 0.027976,
+      "name": "validate_from_parts",
+      "p95_ms": 0.036799,
+      "samples": 9625
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "strings": 106
+      },
+      "group": "string_interning",
+      "mean_ms": 0.049666,
+      "median_ms": 0.048201,
+      "min_ms": 0.046092,
+      "name": "intern_all_unique",
+      "p95_ms": 0.061791000000000006,
+      "samples": 6028
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "visited": 10511
+      },
+      "group": "hierarchy",
+      "mean_ms": 4.712154,
+      "median_ms": 4.796499,
+      "min_ms": 3.954587,
+      "name": "dfs_children_metadata",
+      "p95_ms": 5.013401,
+      "samples": 64
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "lookups": 1000
+      },
+      "group": "hierarchy",
+      "mean_ms": 7.829193,
+      "median_ms": 7.469972,
+      "min_ms": 7.210513,
+      "name": "path_lookup_roundtrip",
+      "p95_ms": 9.564915000000001,
+      "samples": 39
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 180,
+        "hits": 1,
+        "pruned": 4581,
+        "visited": 781
+      },
+      "group": "search",
+      "mean_ms": 0.699728,
+      "median_ms": 0.6955600000000001,
+      "min_ms": 0.562487,
+      "name": "exact:motor_rpm_1.input.rpm0 t1",
+      "p95_ms": 0.801878,
+      "samples": 429
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 180,
+        "hits": 1,
+        "pruned": 4581,
+        "visited": 781
+      },
+      "group": "search",
+      "mean_ms": 1.071588,
+      "median_ms": 1.050598,
+      "min_ms": 0.676053,
+      "name": "exact:motor_rpm_1.input.rpm0 t4",
+      "p95_ms": 1.384129,
+      "samples": 281
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 96,
+        "hits": 0,
+        "pruned": 3510,
+        "visited": 518
+      },
+      "group": "search",
+      "mean_ms": 0.6246510000000001,
+      "median_ms": 0.5949249999999999,
+      "min_ms": 0.5438160000000001,
+      "name": "exact:no_such_signal t1",
+      "p95_ms": 0.775518,
+      "samples": 481
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 96,
+        "hits": 0,
+        "pruned": 3510,
+        "visited": 518
+      },
+      "group": "search",
+      "mean_ms": 1.037823,
+      "median_ms": 1.015597,
+      "min_ms": 0.709752,
+      "name": "exact:no_such_signal t4",
+      "p95_ms": 1.358708,
+      "samples": 289
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 731,
+        "hits": 240,
+        "pruned": 4098,
+        "visited": 1248
+      },
+      "group": "search",
+      "mean_ms": 1.527176,
+      "median_ms": 1.491265,
+      "min_ms": 1.420228,
+      "name": "prefix:engine_rpm t1",
+      "p95_ms": 1.802446,
+      "samples": 197
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 731,
+        "hits": 240,
+        "pruned": 4098,
+        "visited": 1248
+      },
+      "group": "search",
+      "mean_ms": 1.905827,
+      "median_ms": 1.8839519999999998,
+      "min_ms": 1.4493939999999998,
+      "name": "prefix:engine_rpm t4",
+      "p95_ms": 2.294122,
+      "samples": 158
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 506,
+        "hits": 188,
+        "pruned": 443,
+        "visited": 590
+      },
+      "group": "search",
+      "mean_ms": 1.2024290000000002,
+      "median_ms": 1.156031,
+      "min_ms": 1.09643,
+      "name": "prefix:valve_ t1",
+      "p95_ms": 1.506627,
+      "samples": 250
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 506,
+        "hits": 188,
+        "pruned": 443,
+        "visited": 590
+      },
+      "group": "search",
+      "mean_ms": 1.622143,
+      "median_ms": 1.591228,
+      "min_ms": 1.241437,
+      "name": "prefix:valve_ t4",
+      "p95_ms": 2.028826,
+      "samples": 185
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 1314,
+        "hits": 73,
+        "pruned": 4853,
+        "visited": 2040
+      },
+      "group": "search",
+      "mean_ms": 3.874323,
+      "median_ms": 3.770976,
+      "min_ms": 3.674188,
+      "name": "literal:temperature t1",
+      "p95_ms": 4.141350999999999,
+      "samples": 78
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 1314,
+        "hits": 73,
+        "pruned": 4853,
+        "visited": 2040
+      },
+      "group": "search",
+      "mean_ms": 3.540162,
+      "median_ms": 3.4053590000000002,
+      "min_ms": 2.7223949999999997,
+      "name": "literal:temperature t4",
+      "p95_ms": 4.440907,
+      "samples": 85
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 6640,
+        "hits": 4503,
+        "pruned": 2728,
+        "visited": 7109
+      },
+      "group": "search",
+      "mean_ms": 9.76668,
+      "median_ms": 9.850301,
+      "min_ms": 8.886826000000001,
+      "name": "literal:Rpm t1",
+      "p95_ms": 10.115661,
+      "samples": 31
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 6640,
+        "hits": 4503,
+        "pruned": 2728,
+        "visited": 7109
+      },
+      "group": "search",
+      "mean_ms": 8.099888,
+      "median_ms": 8.088735,
+      "min_ms": 6.454905,
+      "name": "literal:Rpm t4",
+      "p95_ms": 9.656674,
+      "samples": 38
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 6856,
+        "hits": 6341,
+        "pruned": 1359,
+        "visited": 7063
+      },
+      "group": "search",
+      "mean_ms": 22.064183,
+      "median_ms": 22.860077999999998,
+      "min_ms": 17.858784999999997,
+      "name": "word:speed t1",
+      "p95_ms": 23.492406,
+      "samples": 14
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 6856,
+        "hits": 6341,
+        "pruned": 1359,
+        "visited": 7063
+      },
+      "group": "search",
+      "mean_ms": 16.314165,
+      "median_ms": 16.864268000000003,
+      "min_ms": 13.109436,
+      "name": "word:speed t4",
+      "p95_ms": 18.464222,
+      "samples": 19
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 868,
+        "hits": 456,
+        "pruned": 3978,
+        "visited": 1388
+      },
+      "group": "search",
+      "mean_ms": 4.55421,
+      "median_ms": 4.443814,
+      "min_ms": 4.2850969999999995,
+      "name": "fuzzy:eng rpm t1",
+      "p95_ms": 5.261587,
+      "samples": 66
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 868,
+        "hits": 456,
+        "pruned": 3978,
+        "visited": 1388
+      },
+      "group": "search",
+      "mean_ms": 4.493864,
+      "median_ms": 4.515309,
+      "min_ms": 3.596092,
+      "name": "fuzzy:eng rpm t4",
+      "p95_ms": 5.072113,
+      "samples": 67
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 911,
+        "hits": 1,
+        "pruned": 50,
+        "visited": 914
+      },
+      "group": "search",
+      "mean_ms": 3.8728000000000002,
+      "median_ms": 3.7425990000000002,
+      "min_ms": 3.641658,
+      "name": "fuzzy:brkprs t1",
+      "p95_ms": 4.047206999999999,
+      "samples": 78
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 911,
+        "hits": 1,
+        "pruned": 50,
+        "visited": 914
+      },
+      "group": "search",
+      "mean_ms": 4.056041,
+      "median_ms": 3.931848,
+      "min_ms": 2.922666,
+      "name": "fuzzy:brkprs t4",
+      "p95_ms": 5.262937,
+      "samples": 74
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 6,
+        "hits": 1,
+        "pruned": 2973,
+        "visited": 349
+      },
+      "group": "search",
+      "mean_ms": 3.062234,
+      "median_ms": 2.869046,
+      "min_ms": 2.519609,
+      "name": "fuzzy:turbo limitmax t1",
+      "p95_ms": 4.085462,
+      "samples": 98
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 6,
+        "hits": 1,
+        "pruned": 2973,
+        "visited": 349
+      },
+      "group": "search",
+      "mean_ms": 3.446882,
+      "median_ms": 3.353062,
+      "min_ms": 2.406324,
+      "name": "fuzzy:turbo limitmax t4",
+      "p95_ms": 4.507372,
+      "samples": 88
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 332,
+        "hits": 0,
+        "pruned": 2278,
+        "visited": 613
+      },
+      "group": "search",
+      "mean_ms": 1.944103,
+      "median_ms": 1.912655,
+      "min_ms": 1.7927710000000001,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t1",
+      "p95_ms": 2.189253,
+      "samples": 155
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 332,
+        "hits": 0,
+        "pruned": 2278,
+        "visited": 613
+      },
+      "group": "search",
+      "mean_ms": 2.4536800000000003,
+      "median_ms": 2.3484629999999997,
+      "min_ms": 1.800906,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t4",
+      "p95_ms": 3.083869,
+      "samples": 123
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 910,
+        "hits": 1,
+        "pruned": 4367,
+        "visited": 1540
+      },
+      "group": "search",
+      "mean_ms": 2.187902,
+      "median_ms": 2.052223,
+      "min_ms": 1.872596,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t1",
+      "p95_ms": 2.711613,
+      "samples": 138
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 910,
+        "hits": 1,
+        "pruned": 4367,
+        "visited": 1540
+      },
+      "group": "search",
+      "mean_ms": 2.5679320000000003,
+      "median_ms": 2.5012250000000003,
+      "min_ms": 2.050966,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t4",
+      "p95_ms": 3.127502,
+      "samples": 117
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 268,
+        "hits": 78,
+        "pruned": 2321,
+        "visited": 570
+      },
+      "group": "search",
+      "mean_ms": 3.0129639999999998,
+      "median_ms": 3.03162,
+      "min_ms": 2.2487269999999997,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t1",
+      "p95_ms": 3.746095,
+      "samples": 100
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "evaluated": 268,
+        "hits": 78,
+        "pruned": 2321,
+        "visited": 570
+      },
+      "group": "search",
+      "mean_ms": 3.216083,
+      "median_ms": 3.107856,
+      "min_ms": 2.448517,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t4",
+      "p95_ms": 4.182578,
+      "samples": 94
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "engine_index_bytes": 88577,
+        "heap_bytes": 2120948,
+        "rss_delta_bytes": 0
+      },
+      "group": "legacy",
+      "mean_ms": 16.573431,
+      "median_ms": 16.573431,
+      "min_ms": 16.573431,
+      "name": "materialize_rows",
+      "p95_ms": 16.573431,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 73
+      },
+      "group": "legacy",
+      "mean_ms": 13.428614,
+      "median_ms": 13.38383,
+      "min_ms": 13.07667,
+      "name": "linear_scan literal:temperature",
+      "p95_ms": 13.870531,
+      "samples": 23
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 4503
+      },
+      "group": "legacy",
+      "mean_ms": 13.447894999999999,
+      "median_ms": 13.224091,
+      "min_ms": 12.836412000000001,
+      "name": "linear_scan literal:Rpm",
+      "p95_ms": 14.784538,
+      "samples": 23
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 6341
+      },
+      "group": "legacy",
+      "mean_ms": 23.947153999999998,
+      "median_ms": 23.60933,
+      "min_ms": 23.182824,
+      "name": "linear_scan word:speed",
+      "p95_ms": 24.815595,
+      "samples": 13
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 456
+      },
+      "group": "legacy",
+      "mean_ms": 27.2178,
+      "median_ms": 27.28754,
+      "min_ms": 23.057254,
+      "name": "linear_scan fuzzy:eng rpm",
+      "p95_ms": 30.342629,
+      "samples": 12
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 1
+      },
+      "group": "legacy",
+      "mean_ms": 18.865076000000002,
+      "median_ms": 18.874052,
+      "min_ms": 18.282755,
+      "name": "linear_scan fuzzy:brkprs",
+      "p95_ms": 19.276009000000002,
+      "samples": 16
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 1
+      },
+      "group": "legacy",
+      "mean_ms": 22.930177999999998,
+      "median_ms": 23.150216,
+      "min_ms": 21.993409,
+      "name": "linear_scan fuzzy:turbo limitmax",
+      "p95_ms": 23.555494,
+      "samples": 14
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 0
+      },
+      "group": "legacy",
+      "mean_ms": 4.986444,
+      "median_ms": 4.943213999999999,
+      "min_ms": 4.830195,
+      "name": "linear_scan regex:wheels?\\[\\d+\\]\\.speed$",
+      "p95_ms": 5.370845,
+      "samples": 61
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 1
+      },
+      "group": "legacy",
+      "mean_ms": 5.599595,
+      "median_ms": 5.256746,
+      "min_ms": 5.003206,
+      "name": "linear_scan regex:^pump_.*\\.output\\.(fault|status)\\d*$",
+      "p95_ms": 6.625483,
+      "samples": 54
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "hits": 78
+      },
+      "group": "legacy",
+      "mean_ms": 13.525561,
+      "median_ms": 13.400617,
+      "min_ms": 13.117085000000001,
+      "name": "linear_scan regex:channels\\[1[0-9]\\]\\.raw",
+      "p95_ms": 14.121519000000001,
+      "samples": 23
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "masks": 10511
+      },
+      "group": "simd",
+      "mean_ms": 0.092131,
+      "median_ms": 0.08638499999999999,
+      "min_ms": 0.085622,
+      "name": "mask_filter chunks8",
+      "p95_ms": 0.126885,
+      "samples": 3253
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "masks": 10511
+      },
+      "group": "simd",
+      "mean_ms": 0.069983,
+      "median_ms": 0.065709,
+      "min_ms": 0.065625,
+      "name": "mask_filter scalar",
+      "p95_ms": 0.07827500000000001,
+      "samples": 4281
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "rows": 10511
+      },
+      "group": "simd",
+      "mean_ms": 17.645614000000002,
+      "median_ms": 17.28707,
+      "min_ms": 16.234943,
+      "name": "fuzzy_subsequence memchr",
+      "p95_ms": 20.12959,
+      "samples": 17
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "rows": 10511
+      },
+      "group": "simd",
+      "mean_ms": 24.710290999999998,
+      "median_ms": 23.36951,
+      "min_ms": 21.610419,
+      "name": "fuzzy_subsequence scalar",
+      "p95_ms": 27.281273000000002,
+      "samples": 13
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 14.577622,
+      "median_ms": 15.051252,
+      "min_ms": 12.034404,
+      "name": "regex_broad t1",
+      "p95_ms": 16.974571,
+      "samples": 21
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 9.472837,
+      "median_ms": 9.776159,
+      "min_ms": 7.985888,
+      "name": "regex_broad t2",
+      "p95_ms": 11.119330999999999,
+      "samples": 32
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 8.405128,
+      "median_ms": 8.381046,
+      "min_ms": 6.619173,
+      "name": "regex_broad t4",
+      "p95_ms": 10.165370999999999,
+      "samples": 36
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 4.500904,
+      "median_ms": 4.3492169999999994,
+      "min_ms": 3.50388,
+      "name": "fuzzy cold",
+      "p95_ms": 5.741094,
+      "samples": 67
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 0.018216999999999997,
+      "median_ms": 0.017104,
+      "min_ms": 0.015332000000000002,
+      "name": "fuzzy warm page hit",
+      "p95_ms": 0.023614,
+      "samples": 10000
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 39.241161,
+      "median_ms": 39.772307,
+      "min_ms": 32.801114999999996,
+      "name": "type 'engine_rpm_1' literal incremental=true",
+      "p95_ms": 44.993816,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 44.045306,
+      "median_ms": 44.832387000000004,
+      "min_ms": 36.577137,
+      "name": "type 'engine_rpm_1' literal incremental=false",
+      "p95_ms": 47.208508,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 7.0311449999999995,
+      "median_ms": 7.293896999999999,
+      "min_ms": 5.67806,
+      "name": "fuzzy rpm limit 10",
+      "p95_ms": 8.086019,
+      "samples": 43
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 7.831482000000001,
+      "median_ms": 8.04426,
+      "min_ms": 6.222171,
+      "name": "fuzzy rpm limit 100",
+      "p95_ms": 9.118935,
+      "samples": 39
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 15.280369,
+      "median_ms": 15.081519,
+      "min_ms": 13.110159999999999,
+      "name": "fuzzy rpm limit 1000",
+      "p95_ms": 17.179568999999997,
+      "samples": 20
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 39.929148999999995,
+      "median_ms": 42.675717,
+      "min_ms": 33.589504999999996,
+      "name": "fuzzy rpm limit 10000",
+      "p95_ms": 46.999483000000005,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 6.176694,
+      "median_ms": 6.06893,
+      "min_ms": 4.817538,
+      "name": "regex:map\\[7\\]\\[1[0-5]\\]$",
+      "p95_ms": 7.646702,
+      "samples": 49
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 1.239102,
+      "median_ms": 1.220227,
+      "min_ms": 0.878132,
+      "name": "literal:[3].raw",
+      "p95_ms": 1.5482420000000001,
+      "samples": 242
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 1.194628,
+      "median_ms": 1.158191,
+      "min_ms": 0.7970590000000001,
+      "name": "exact:valve_rpm_8.map[3][4]",
+      "p95_ms": 1.489206,
+      "samples": 251
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "bytes": 36157
+      },
+      "group": "persist",
+      "mean_ms": 1.9296579999999999,
+      "median_ms": 1.9296579999999999,
+      "min_ms": 1.9296579999999999,
+      "name": "store (fsync)",
+      "p95_ms": 1.9296579999999999,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "bytes": 36157
+      },
+      "group": "persist",
+      "mean_ms": 0.610769,
+      "median_ms": 0.6197499999999999,
+      "min_ms": 0.47371199999999997,
+      "name": "encode",
+      "p95_ms": 0.6919219999999999,
+      "samples": 492
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "bytes": 36157
+      },
+      "group": "persist",
+      "mean_ms": 1.6214330000000001,
+      "median_ms": 1.613905,
+      "min_ms": 1.5800969999999999,
+      "name": "decode+validate",
+      "p95_ms": 1.686549,
+      "samples": 185
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 1.554098,
+      "median_ms": 1.600968,
+      "min_ms": 1.239576,
+      "name": "load file (warm index)",
+      "p95_ms": 2.004298,
+      "samples": 194
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 7.180478,
+      "median_ms": 7.180478,
+      "min_ms": 7.180478,
+      "name": "cold build (parse+walk+finalize)",
+      "p95_ms": 7.180478,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "median_ms": 10.642769,
+        "runs": 10
+      },
+      "group": "cancel",
+      "mean_ms": 12.513817,
+      "median_ms": 12.513817,
+      "min_ms": 12.513817,
+      "name": "cancel-to-return latency (max of runs)",
+      "p95_ms": 12.513817,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-10k",
+      "extra": {
+        "index": {
+          "arrays": 60,
+          "elf_bytes": 7792,
+          "finalize_ms": 0.604958,
+          "generate_ms": 0.5469620000000001,
+          "index_bytes": 88577,
+          "materialized_path_bytes_estimate": "572444",
+          "node_bytes": 79887,
+          "roots": 39,
+          "signals": 10511,
+          "string_pool_bytes": 2646,
+          "strings": 106,
+          "templates": 991,
+          "walk_ms": 3.0956170000000003
+        },
+        "rss_delta_bytes": 0
+      },
+      "group": "memory",
+      "name": "dataset"
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "elf_header",
+      "mean_ms": 0.001829,
+      "median_ms": 0.001738,
+      "min_ms": 0.001714,
+      "name": "build_id",
+      "p95_ms": 0.0018909999999999999,
+      "samples": 10000
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "elf_symbols",
+      "mean_ms": 0.276111,
+      "median_ms": 0.255547,
+      "min_ms": 0.248481,
+      "name": "symbol_table",
+      "p95_ms": 0.369401,
+      "samples": 1086
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "elf_bytes": 22992,
+        "entries": 599
+      },
+      "group": "dwarf_parse",
+      "mean_ms": 5.086679,
+      "median_ms": 5.059353,
+      "min_ms": 4.881871,
+      "name": "catalog",
+      "p95_ms": 5.189553,
+      "samples": 59
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "arrays": 315,
+        "elf_bytes": 22992,
+        "finalize_ms": 3.142484,
+        "generate_ms": 0.9841749999999999,
+        "index_bytes": 522288,
+        "materialized_path_bytes_estimate": "5822092",
+        "node_bytes": 488415,
+        "roots": 227,
+        "signals": 100584,
+        "string_pool_bytes": 9925,
+        "strings": 299,
+        "templates": 5279,
+        "walk_ms": 16.033856
+      },
+      "group": "index_build",
+      "mean_ms": 17.464591000000002,
+      "median_ms": 15.548903,
+      "min_ms": 14.953285000000001,
+      "name": "walk+finalize",
+      "p95_ms": 21.054949,
+      "samples": 18
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "bytes": 4629,
+        "strings": 299
+      },
+      "group": "string_pool",
+      "mean_ms": 0.08943100000000001,
+      "median_ms": 0.08558,
+      "min_ms": 0.083401,
+      "name": "validate_from_parts",
+      "p95_ms": 0.107555,
+      "samples": 3351
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "strings": 299
+      },
+      "group": "string_interning",
+      "mean_ms": 0.168128,
+      "median_ms": 0.171485,
+      "min_ms": 0.133285,
+      "name": "intern_all_unique",
+      "p95_ms": 0.211724,
+      "samples": 1784
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "visited": 100584
+      },
+      "group": "hierarchy",
+      "mean_ms": 39.594687,
+      "median_ms": 38.353827,
+      "min_ms": 38.223164,
+      "name": "dfs_children_metadata",
+      "p95_ms": 46.582629,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "lookups": 1000
+      },
+      "group": "hierarchy",
+      "mean_ms": 10.230865,
+      "median_ms": 10.216966,
+      "min_ms": 10.053805,
+      "name": "path_lookup_roundtrip",
+      "p95_ms": 10.407953,
+      "samples": 30
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 5036,
+        "hits": 1,
+        "pruned": 29501,
+        "visited": 9779
+      },
+      "group": "search",
+      "mean_ms": 4.803577,
+      "median_ms": 5.213223,
+      "min_ms": 4.0903789999999995,
+      "name": "exact:motor_rpm_1.input.rpm0 t1",
+      "p95_ms": 5.326401,
+      "samples": 63
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 5036,
+        "hits": 1,
+        "pruned": 29501,
+        "visited": 9779
+      },
+      "group": "search",
+      "mean_ms": 2.489492,
+      "median_ms": 2.4615620000000002,
+      "min_ms": 1.745936,
+      "name": "exact:motor_rpm_1.input.rpm0 t4",
+      "p95_ms": 2.9775069999999997,
+      "samples": 121
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 1513,
+        "hits": 0,
+        "pruned": 24125,
+        "visited": 5185
+      },
+      "group": "search",
+      "mean_ms": 2.584911,
+      "median_ms": 2.380874,
+      "min_ms": 2.150066,
+      "name": "exact:no_such_signal t1",
+      "p95_ms": 3.208768,
+      "samples": 117
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 1513,
+        "hits": 0,
+        "pruned": 24125,
+        "visited": 5185
+      },
+      "group": "search",
+      "mean_ms": 1.765354,
+      "median_ms": 1.721076,
+      "min_ms": 1.374278,
+      "name": "exact:no_such_signal t4",
+      "p95_ms": 2.214555,
+      "samples": 170
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 8445,
+        "hits": 240,
+        "pruned": 26165,
+        "visited": 12762
+      },
+      "group": "search",
+      "mean_ms": 9.451288,
+      "median_ms": 9.528709,
+      "min_ms": 8.782943,
+      "name": "prefix:engine_rpm t1",
+      "p95_ms": 9.699608999999999,
+      "samples": 32
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 8445,
+        "hits": 240,
+        "pruned": 26165,
+        "visited": 12762
+      },
+      "group": "search",
+      "mean_ms": 4.185795,
+      "median_ms": 3.984718,
+      "min_ms": 3.526487,
+      "name": "prefix:engine_rpm t4",
+      "p95_ms": 5.538048,
+      "samples": 72
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 55012,
+        "hits": 2678,
+        "pruned": 1979,
+        "visited": 55368
+      },
+      "group": "search",
+      "mean_ms": 54.973785,
+      "median_ms": 54.031186000000005,
+      "min_ms": 50.99795,
+      "name": "prefix:valve_ t1",
+      "p95_ms": 58.934118,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 55012,
+        "hits": 2678,
+        "pruned": 1979,
+        "visited": 55368
+      },
+      "group": "search",
+      "mean_ms": 18.531164,
+      "median_ms": 18.125059,
+      "min_ms": 16.955506,
+      "name": "prefix:valve_ t4",
+      "p95_ms": 20.819931,
+      "samples": 17
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 21795,
+        "hits": 6202,
+        "pruned": 28189,
+        "visited": 26670
+      },
+      "group": "search",
+      "mean_ms": 45.019923000000006,
+      "median_ms": 47.456869,
+      "min_ms": 36.56357,
+      "name": "literal:temperature t1",
+      "p95_ms": 51.74948800000001,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 21795,
+        "hits": 6202,
+        "pruned": 28189,
+        "visited": 26670
+      },
+      "group": "search",
+      "mean_ms": 16.001012,
+      "median_ms": 15.998735,
+      "min_ms": 11.900924999999999,
+      "name": "literal:temperature t4",
+      "p95_ms": 17.773434,
+      "samples": 19
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 69900,
+        "hits": 12541,
+        "pruned": 21784,
+        "visited": 74163
+      },
+      "group": "search",
+      "mean_ms": 100.180061,
+      "median_ms": 101.91786,
+      "min_ms": 88.995823,
+      "name": "literal:Rpm t1",
+      "p95_ms": 110.187439,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 69900,
+        "hits": 12541,
+        "pruned": 21784,
+        "visited": 74163
+      },
+      "group": "search",
+      "mean_ms": 27.935826,
+      "median_ms": 28.508903,
+      "min_ms": 25.085165999999997,
+      "name": "literal:Rpm t4",
+      "p95_ms": 29.741291999999998,
+      "samples": 11
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 12170,
+        "hits": 8299,
+        "pruned": 28506,
+        "visited": 17092
+      },
+      "group": "search",
+      "mean_ms": 37.708980000000004,
+      "median_ms": 37.516986,
+      "min_ms": 36.955531,
+      "name": "word:speed t1",
+      "p95_ms": 39.707201999999995,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 12170,
+        "hits": 8299,
+        "pruned": 28506,
+        "visited": 17092
+      },
+      "group": "search",
+      "mean_ms": 18.224625,
+      "median_ms": 18.645077999999998,
+      "min_ms": 13.292746,
+      "name": "word:speed t4",
+      "p95_ms": 21.403005999999998,
+      "samples": 17
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 13171,
+        "hits": 1766,
+        "pruned": 24130,
+        "visited": 17299
+      },
+      "group": "search",
+      "mean_ms": 60.336726999999996,
+      "median_ms": 60.001552,
+      "min_ms": 56.621801,
+      "name": "fuzzy:eng rpm t1",
+      "p95_ms": 66.20429999999999,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 13171,
+        "hits": 1766,
+        "pruned": 24130,
+        "visited": 17299
+      },
+      "group": "search",
+      "mean_ms": 19.616328999999997,
+      "median_ms": 20.126776,
+      "min_ms": 17.465958,
+      "name": "fuzzy:eng rpm t4",
+      "p95_ms": 21.028097,
+      "samples": 16
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 2885,
+        "hits": 1067,
+        "pruned": 1066,
+        "visited": 3032
+      },
+      "group": "search",
+      "mean_ms": 12.588827,
+      "median_ms": 11.967575,
+      "min_ms": 11.685308000000001,
+      "name": "fuzzy:brkprs t1",
+      "p95_ms": 15.978435999999999,
+      "samples": 24
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 2885,
+        "hits": 1067,
+        "pruned": 1066,
+        "visited": 3032
+      },
+      "group": "search",
+      "mean_ms": 6.418140999999999,
+      "median_ms": 6.26462,
+      "min_ms": 4.881566,
+      "name": "fuzzy:brkprs t4",
+      "p95_ms": 8.251846,
+      "samples": 47
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 378,
+        "hits": 120,
+        "pruned": 16549,
+        "visited": 2495
+      },
+      "group": "search",
+      "mean_ms": 6.870352,
+      "median_ms": 6.812374,
+      "min_ms": 5.939308,
+      "name": "fuzzy:turbo limitmax t1",
+      "p95_ms": 7.863968000000001,
+      "samples": 44
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 378,
+        "hits": 120,
+        "pruned": 16549,
+        "visited": 2495
+      },
+      "group": "search",
+      "mean_ms": 5.477858,
+      "median_ms": 5.6043780000000005,
+      "min_ms": 4.359157,
+      "name": "fuzzy:turbo limitmax t4",
+      "p95_ms": 6.135606,
+      "samples": 55
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 560,
+        "hits": 0,
+        "pruned": 18948,
+        "visited": 3498
+      },
+      "group": "search",
+      "mean_ms": 3.08384,
+      "median_ms": 3.059243,
+      "min_ms": 2.939488,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t1",
+      "p95_ms": 3.205868,
+      "samples": 98
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 560,
+        "hits": 0,
+        "pruned": 18948,
+        "visited": 3498
+      },
+      "group": "search",
+      "mean_ms": 2.637282,
+      "median_ms": 2.582314,
+      "min_ms": 1.910509,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t4",
+      "p95_ms": 3.3110969999999997,
+      "samples": 115
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 16054,
+        "hits": 5,
+        "pruned": 26859,
+        "visited": 20650
+      },
+      "group": "search",
+      "mean_ms": 18.877363000000003,
+      "median_ms": 19.579296,
+      "min_ms": 14.1323,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t1",
+      "p95_ms": 20.896184,
+      "samples": 16
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 16054,
+        "hits": 5,
+        "pruned": 26859,
+        "visited": 20650
+      },
+      "group": "search",
+      "mean_ms": 8.260567,
+      "median_ms": 8.184857000000001,
+      "min_ms": 6.3905330000000005,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t4",
+      "p95_ms": 9.616098,
+      "samples": 37
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 3664,
+        "hits": 350,
+        "pruned": 17093,
+        "visited": 6697
+      },
+      "group": "search",
+      "mean_ms": 11.321747,
+      "median_ms": 10.729216999999998,
+      "min_ms": 10.512099000000001,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t1",
+      "p95_ms": 14.288982,
+      "samples": 27
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "evaluated": 3664,
+        "hits": 350,
+        "pruned": 17093,
+        "visited": 6697
+      },
+      "group": "search",
+      "mean_ms": 6.862118000000001,
+      "median_ms": 6.70017,
+      "min_ms": 5.379214,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t4",
+      "p95_ms": 9.107717,
+      "samples": 44
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "engine_index_bytes": 522288,
+        "heap_bytes": 20666930,
+        "rss_delta_bytes": 0
+      },
+      "group": "legacy",
+      "mean_ms": 163.25262099999998,
+      "median_ms": 163.25262099999998,
+      "min_ms": 163.25262099999998,
+      "name": "materialize_rows",
+      "p95_ms": 163.25262099999998,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 6202
+      },
+      "group": "legacy",
+      "mean_ms": 131.99930300000003,
+      "median_ms": 140.294992,
+      "min_ms": 104.970096,
+      "name": "linear_scan literal:temperature",
+      "p95_ms": 145.394845,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 12541
+      },
+      "group": "legacy",
+      "mean_ms": 119.929749,
+      "median_ms": 120.04958,
+      "min_ms": 116.115528,
+      "name": "linear_scan literal:Rpm",
+      "p95_ms": 122.600245,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 8299
+      },
+      "group": "legacy",
+      "mean_ms": 180.053784,
+      "median_ms": 183.920322,
+      "min_ms": 143.66378899999998,
+      "name": "linear_scan word:speed",
+      "p95_ms": 190.599519,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 1766
+      },
+      "group": "legacy",
+      "mean_ms": 264.135556,
+      "median_ms": 260.88446500000003,
+      "min_ms": 228.701636,
+      "name": "linear_scan fuzzy:eng rpm",
+      "p95_ms": 295.243598,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 1067
+      },
+      "group": "legacy",
+      "mean_ms": 198.95156699999998,
+      "median_ms": 199.565019,
+      "min_ms": 192.400699,
+      "name": "linear_scan fuzzy:brkprs",
+      "p95_ms": 203.492072,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 120
+      },
+      "group": "legacy",
+      "mean_ms": 288.729534,
+      "median_ms": 287.145809,
+      "min_ms": 270.604277,
+      "name": "linear_scan fuzzy:turbo limitmax",
+      "p95_ms": 312.126427,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 0
+      },
+      "group": "legacy",
+      "mean_ms": 73.04017,
+      "median_ms": 74.534767,
+      "min_ms": 62.274128999999995,
+      "name": "linear_scan regex:wheels?\\[\\d+\\]\\.speed$",
+      "p95_ms": 80.366068,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 5
+      },
+      "group": "legacy",
+      "mean_ms": 58.962462,
+      "median_ms": 60.138881999999995,
+      "min_ms": 51.863617,
+      "name": "linear_scan regex:^pump_.*\\.output\\.(fault|status)\\d*$",
+      "p95_ms": 68.888837,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "hits": 350
+      },
+      "group": "legacy",
+      "mean_ms": 149.17667400000002,
+      "median_ms": 150.90404900000001,
+      "min_ms": 127.48728000000001,
+      "name": "linear_scan regex:channels\\[1[0-9]\\]\\.raw",
+      "p95_ms": 157.65628900000002,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "masks": 100584
+      },
+      "group": "simd",
+      "mean_ms": 1.119835,
+      "median_ms": 1.105488,
+      "min_ms": 1.025578,
+      "name": "mask_filter chunks8",
+      "p95_ms": 1.2377779999999998,
+      "samples": 268
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "masks": 100584
+      },
+      "group": "simd",
+      "mean_ms": 0.827232,
+      "median_ms": 0.831706,
+      "min_ms": 0.775924,
+      "name": "mask_filter scalar",
+      "p95_ms": 0.869691,
+      "samples": 363
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "rows": 100584
+      },
+      "group": "simd",
+      "mean_ms": 196.86168700000002,
+      "median_ms": 205.513825,
+      "min_ms": 158.683236,
+      "name": "fuzzy_subsequence memchr",
+      "p95_ms": 212.68822500000002,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "rows": 100584
+      },
+      "group": "simd",
+      "mean_ms": 240.87927100000002,
+      "median_ms": 249.646494,
+      "min_ms": 217.947239,
+      "name": "fuzzy_subsequence scalar",
+      "p95_ms": 262.42661699999996,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 117.32333799999999,
+      "median_ms": 117.378151,
+      "min_ms": 115.704676,
+      "name": "regex_broad t1",
+      "p95_ms": 118.391213,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 60.876031999999995,
+      "median_ms": 59.523019000000005,
+      "min_ms": 50.328601,
+      "name": "regex_broad t2",
+      "p95_ms": 77.580697,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 32.986742,
+      "median_ms": 32.583536,
+      "min_ms": 31.003891,
+      "name": "regex_broad t4",
+      "p95_ms": 38.898455,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 17.986331,
+      "median_ms": 18.141916000000002,
+      "min_ms": 15.231477,
+      "name": "fuzzy cold",
+      "p95_ms": 19.375001,
+      "samples": 17
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 0.025455,
+      "median_ms": 0.021977,
+      "min_ms": 0.018847000000000003,
+      "name": "fuzzy warm page hit",
+      "p95_ms": 0.037274999999999996,
+      "samples": 10000
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 87.385901,
+      "median_ms": 86.69697799999999,
+      "min_ms": 83.934331,
+      "name": "type 'engine_rpm_1' literal incremental=true",
+      "p95_ms": 96.134267,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 144.57778900000002,
+      "median_ms": 143.831385,
+      "min_ms": 137.731306,
+      "name": "type 'engine_rpm_1' literal incremental=false",
+      "p95_ms": 155.479207,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 36.691921,
+      "median_ms": 38.188584,
+      "min_ms": 32.972424000000004,
+      "name": "fuzzy rpm limit 10",
+      "p95_ms": 39.902115,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 37.293807,
+      "median_ms": 36.831991,
+      "min_ms": 35.015994,
+      "name": "fuzzy rpm limit 100",
+      "p95_ms": 39.875089,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 44.637893,
+      "median_ms": 44.644848,
+      "min_ms": 39.643474999999995,
+      "name": "fuzzy rpm limit 1000",
+      "p95_ms": 48.380641000000004,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 95.188475,
+      "median_ms": 95.87942600000001,
+      "min_ms": 90.23727,
+      "name": "fuzzy rpm limit 10000",
+      "p95_ms": 98.642544,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 24.675531,
+      "median_ms": 24.358810000000002,
+      "min_ms": 22.031265,
+      "name": "regex:map\\[7\\]\\[1[0-5]\\]$",
+      "p95_ms": 27.256045,
+      "samples": 13
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 4.553561999999999,
+      "median_ms": 4.487855,
+      "min_ms": 4.073623,
+      "name": "literal:[3].raw",
+      "p95_ms": 5.014081999999999,
+      "samples": 66
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 8.47156,
+      "median_ms": 8.522294,
+      "min_ms": 7.229364,
+      "name": "exact:valve_rpm_8.map[3][4]",
+      "p95_ms": 9.294634,
+      "samples": 36
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "bytes": 186554
+      },
+      "group": "persist",
+      "mean_ms": 3.621067,
+      "median_ms": 3.621067,
+      "min_ms": 3.621067,
+      "name": "store (fsync)",
+      "p95_ms": 3.621067,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "bytes": 186554
+      },
+      "group": "persist",
+      "mean_ms": 2.6581590000000004,
+      "median_ms": 2.6237719999999998,
+      "min_ms": 2.483748,
+      "name": "encode",
+      "p95_ms": 2.861087,
+      "samples": 113
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "bytes": 186554
+      },
+      "group": "persist",
+      "mean_ms": 8.881192,
+      "median_ms": 8.828717,
+      "min_ms": 8.322148,
+      "name": "decode+validate",
+      "p95_ms": 9.428996,
+      "samples": 34
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 9.219554,
+      "median_ms": 9.139015,
+      "min_ms": 8.397042,
+      "name": "load file (warm index)",
+      "p95_ms": 10.010962,
+      "samples": 33
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 24.707894,
+      "median_ms": 24.707894,
+      "min_ms": 24.707894,
+      "name": "cold build (parse+walk+finalize)",
+      "p95_ms": 24.707894,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "median_ms": 11.425419,
+        "runs": 10
+      },
+      "group": "cancel",
+      "mean_ms": 14.367184,
+      "median_ms": 14.367184,
+      "min_ms": 14.367184,
+      "name": "cancel-to-return latency (max of runs)",
+      "p95_ms": 14.367184,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-100k",
+      "extra": {
+        "index": {
+          "arrays": 315,
+          "elf_bytes": 22992,
+          "finalize_ms": 3.142484,
+          "generate_ms": 0.9841749999999999,
+          "index_bytes": 522288,
+          "materialized_path_bytes_estimate": "5822092",
+          "node_bytes": 488415,
+          "roots": 227,
+          "signals": 100584,
+          "string_pool_bytes": 9925,
+          "strings": 299,
+          "templates": 5279,
+          "walk_ms": 16.033856
+        },
+        "rss_delta_bytes": 32768
+      },
+      "group": "memory",
+      "name": "dataset"
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "elf_header",
+      "mean_ms": 0.001833,
+      "median_ms": 0.0017469999999999999,
+      "min_ms": 0.001713,
+      "name": "build_id",
+      "p95_ms": 0.001894,
+      "samples": 10000
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "elf_symbols",
+      "mean_ms": 1.464685,
+      "median_ms": 1.452004,
+      "min_ms": 1.402957,
+      "name": "symbol_table",
+      "p95_ms": 1.559569,
+      "samples": 205
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "elf_bytes": 97048,
+        "entries": 1521
+      },
+      "group": "dwarf_parse",
+      "mean_ms": 13.179737000000001,
+      "median_ms": 12.660149,
+      "min_ms": 11.466267,
+      "name": "catalog",
+      "p95_ms": 14.545522,
+      "samples": 23
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "arrays": 1545,
+        "elf_bytes": 97048,
+        "finalize_ms": 12.817589,
+        "generate_ms": 2.969243,
+        "index_bytes": 2431555,
+        "materialized_path_bytes_estimate": "58125902",
+        "node_bytes": 2243954,
+        "roots": 1149,
+        "signals": 1000095,
+        "string_pool_bytes": 42205,
+        "strings": 1222,
+        "templates": 26226,
+        "walk_ms": 67.493293
+      },
+      "group": "index_build",
+      "mean_ms": 80.317578,
+      "median_ms": 80.317578,
+      "min_ms": 80.317578,
+      "name": "walk+finalize",
+      "p95_ms": 80.317578,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "bytes": 20929,
+        "strings": 1222
+      },
+      "group": "string_pool",
+      "mean_ms": 0.28657299999999997,
+      "median_ms": 0.27986500000000003,
+      "min_ms": 0.270912,
+      "name": "validate_from_parts",
+      "p95_ms": 0.310894,
+      "samples": 1047
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "strings": 1222
+      },
+      "group": "string_interning",
+      "mean_ms": 0.6417569999999999,
+      "median_ms": 0.610114,
+      "min_ms": 0.564789,
+      "name": "intern_all_unique",
+      "p95_ms": 0.7638,
+      "samples": 468
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "visited": 200000
+      },
+      "group": "hierarchy",
+      "mean_ms": 104.581509,
+      "median_ms": 104.31803000000001,
+      "min_ms": 103.790744,
+      "name": "dfs_children_metadata",
+      "p95_ms": 106.33112,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "lookups": 1000
+      },
+      "group": "hierarchy",
+      "mean_ms": 18.499043999999998,
+      "median_ms": 18.546022999999998,
+      "min_ms": 17.865365,
+      "name": "path_lookup_roundtrip",
+      "p95_ms": 18.942639,
+      "samples": 17
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 39644,
+        "hits": 1,
+        "pruned": 245237,
+        "visited": 84241
+      },
+      "group": "search",
+      "mean_ms": 40.095926,
+      "median_ms": 40.058048,
+      "min_ms": 39.925588,
+      "name": "exact:motor_rpm_1.input.rpm0 t1",
+      "p95_ms": 40.769754,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 39644,
+        "hits": 1,
+        "pruned": 245237,
+        "visited": 84241
+      },
+      "group": "search",
+      "mean_ms": 11.894188999999999,
+      "median_ms": 11.86478,
+      "min_ms": 9.926384,
+      "name": "exact:motor_rpm_1.input.rpm0 t4",
+      "p95_ms": 14.793936,
+      "samples": 26
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 11575,
+        "hits": 0,
+        "pruned": 105623,
+        "visited": 27545
+      },
+      "group": "search",
+      "mean_ms": 13.580528,
+      "median_ms": 13.352206,
+      "min_ms": 12.99212,
+      "name": "exact:no_such_signal t1",
+      "p95_ms": 14.148382,
+      "samples": 23
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 11575,
+        "hits": 0,
+        "pruned": 105623,
+        "visited": 27545
+      },
+      "group": "search",
+      "mean_ms": 4.6453880000000005,
+      "median_ms": 4.521815,
+      "min_ms": 3.828124,
+      "name": "exact:no_such_signal t4",
+      "p95_ms": 5.564798000000001,
+      "samples": 65
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 33403,
+        "hits": 736,
+        "pruned": 130398,
+        "visited": 54279
+      },
+      "group": "search",
+      "mean_ms": 33.542283999999995,
+      "median_ms": 33.550686000000006,
+      "min_ms": 33.291047,
+      "name": "prefix:engine_rpm t1",
+      "p95_ms": 33.912455,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 33403,
+        "hits": 736,
+        "pruned": 130398,
+        "visited": 54279
+      },
+      "group": "search",
+      "mean_ms": 13.974131,
+      "median_ms": 14.226884,
+      "min_ms": 11.10367,
+      "name": "prefix:engine_rpm t4",
+      "p95_ms": 16.292403,
+      "samples": 22
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 85945,
+        "hits": 14274,
+        "pruned": 49569,
+        "visited": 95680
+      },
+      "group": "search",
+      "mean_ms": 94.19049799999999,
+      "median_ms": 91.466614,
+      "min_ms": 85.098862,
+      "name": "prefix:valve_ t1",
+      "p95_ms": 110.34640599999999,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 85945,
+        "hits": 14274,
+        "pruned": 49569,
+        "visited": 95680
+      },
+      "group": "search",
+      "mean_ms": 55.077328,
+      "median_ms": 57.307391,
+      "min_ms": 47.060003,
+      "name": "prefix:valve_ t4",
+      "p95_ms": 61.802105000000005,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 162320,
+        "hits": 23784,
+        "pruned": 271425,
+        "visited": 220388
+      },
+      "group": "search",
+      "mean_ms": 313.498903,
+      "median_ms": 311.511998,
+      "min_ms": 309.99721600000004,
+      "name": "literal:temperature t1",
+      "p95_ms": 323.426047,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 162320,
+        "hits": 23784,
+        "pruned": 271425,
+        "visited": 220388
+      },
+      "group": "search",
+      "mean_ms": 93.625651,
+      "median_ms": 92.014565,
+      "min_ms": 86.532045,
+      "name": "literal:temperature t4",
+      "p95_ms": 104.740767,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 552543,
+        "hits": 76059,
+        "pruned": 222957,
+        "visited": 606008
+      },
+      "group": "search",
+      "mean_ms": 711.2371280000001,
+      "median_ms": 710.4962019999999,
+      "min_ms": 643.445362,
+      "name": "literal:Rpm t1",
+      "p95_ms": 780.563638,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 552543,
+        "hits": 76059,
+        "pruned": 222957,
+        "visited": 606008
+      },
+      "group": "search",
+      "mean_ms": 191.98643800000002,
+      "median_ms": 194.211668,
+      "min_ms": 175.835412,
+      "name": "literal:Rpm t4",
+      "p95_ms": 201.087851,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 76171,
+        "hits": 53260,
+        "pruned": 283380,
+        "visited": 132676
+      },
+      "group": "search",
+      "mean_ms": 175.138161,
+      "median_ms": 182.378445,
+      "min_ms": 142.36275500000002,
+      "name": "word:speed t1",
+      "p95_ms": 190.703178,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 76171,
+        "hits": 53260,
+        "pruned": 283380,
+        "visited": 132676
+      },
+      "group": "search",
+      "mean_ms": 54.187936,
+      "median_ms": 55.216573,
+      "min_ms": 45.377407,
+      "name": "word:speed t4",
+      "p95_ms": 57.169366,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 46691,
+        "hits": 11619,
+        "pruned": 131722,
+        "visited": 68483
+      },
+      "group": "search",
+      "mean_ms": 185.337392,
+      "median_ms": 198.76242499999998,
+      "min_ms": 156.657092,
+      "name": "fuzzy:eng rpm t1",
+      "p95_ms": 211.08660600000002,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 46691,
+        "hits": 11619,
+        "pruned": 131722,
+        "visited": 68483
+      },
+      "group": "search",
+      "mean_ms": 62.616811999999996,
+      "median_ms": 62.151589,
+      "min_ms": 60.69427,
+      "name": "fuzzy:eng rpm t4",
+      "p95_ms": 68.772532,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 6994,
+        "hits": 1984,
+        "pruned": 3852,
+        "visited": 7553
+      },
+      "group": "search",
+      "mean_ms": 21.440386,
+      "median_ms": 21.597110999999998,
+      "min_ms": 20.403969,
+      "name": "fuzzy:brkprs t1",
+      "p95_ms": 22.287615,
+      "samples": 14
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 6994,
+        "hits": 1984,
+        "pruned": 3849,
+        "visited": 7553
+      },
+      "group": "search",
+      "mean_ms": 9.919153999999999,
+      "median_ms": 9.784832999999999,
+      "min_ms": 7.77574,
+      "name": "fuzzy:brkprs t4",
+      "p95_ms": 11.453357,
+      "samples": 31
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 2536,
+        "hits": 894,
+        "pruned": 74716,
+        "visited": 11892
+      },
+      "group": "search",
+      "mean_ms": 25.972832,
+      "median_ms": 25.808012,
+      "min_ms": 24.022408,
+      "name": "fuzzy:turbo limitmax t1",
+      "p95_ms": 27.978426,
+      "samples": 12
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 2536,
+        "hits": 894,
+        "pruned": 74713,
+        "visited": 11892
+      },
+      "group": "search",
+      "mean_ms": 12.598457999999999,
+      "median_ms": 12.6283,
+      "min_ms": 10.943228,
+      "name": "fuzzy:turbo limitmax t4",
+      "p95_ms": 13.729788,
+      "samples": 24
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 2260,
+        "hits": 0,
+        "pruned": 62200,
+        "visited": 11178
+      },
+      "group": "search",
+      "mean_ms": 6.915789999999999,
+      "median_ms": 6.892086000000001,
+      "min_ms": 6.6637249999999995,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t1",
+      "p95_ms": 7.247267,
+      "samples": 44
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 2260,
+        "hits": 0,
+        "pruned": 62197,
+        "visited": 11178
+      },
+      "group": "search",
+      "mean_ms": 3.513964,
+      "median_ms": 3.5498209999999997,
+      "min_ms": 2.802643,
+      "name": "regex:wheels?\\[\\d+\\]\\.speed$ t4",
+      "p95_ms": 4.017932,
+      "samples": 86
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 276290,
+        "hits": 34,
+        "pruned": 217745,
+        "visited": 321106
+      },
+      "group": "search",
+      "mean_ms": 244.906613,
+      "median_ms": 245.167598,
+      "min_ms": 216.22360400000002,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t1",
+      "p95_ms": 288.416214,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 276290,
+        "hits": 34,
+        "pruned": 217745,
+        "visited": 321106
+      },
+      "group": "search",
+      "mean_ms": 85.30368,
+      "median_ms": 82.688525,
+      "min_ms": 77.475195,
+      "name": "regex:^pump_.*\\.output\\.(fault|status)\\d*$ t4",
+      "p95_ms": 102.869807,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 18296,
+        "hits": 1398,
+        "pruned": 57790,
+        "visited": 27908
+      },
+      "group": "search",
+      "mean_ms": 45.897397999999995,
+      "median_ms": 42.467049,
+      "min_ms": 42.175934999999996,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t1",
+      "p95_ms": 55.083266,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "evaluated": 18296,
+        "hits": 1398,
+        "pruned": 57787,
+        "visited": 27908
+      },
+      "group": "search",
+      "mean_ms": 18.53127,
+      "median_ms": 18.757731,
+      "min_ms": 14.96743,
+      "name": "regex:channels\\[1[0-9]\\]\\.raw t4",
+      "p95_ms": 21.798104,
+      "samples": 17
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "masks": 26226
+      },
+      "group": "simd",
+      "mean_ms": 0.31275200000000003,
+      "median_ms": 0.29255299999999995,
+      "min_ms": 0.277538,
+      "name": "mask_filter chunks8",
+      "p95_ms": 0.428772,
+      "samples": 959
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "masks": 26226
+      },
+      "group": "simd",
+      "mean_ms": 0.221375,
+      "median_ms": 0.216379,
+      "min_ms": 0.21173599999999998,
+      "name": "mask_filter scalar",
+      "p95_ms": 0.24423499999999998,
+      "samples": 1355
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 1053.146123,
+      "median_ms": 1092.070857,
+      "min_ms": 882.706752,
+      "name": "regex_broad t1",
+      "p95_ms": 1150.002422,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 547.891462,
+      "median_ms": 540.164454,
+      "min_ms": 500.858213,
+      "name": "regex_broad t2",
+      "p95_ms": 583.575975,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "parallel",
+      "mean_ms": 285.59582900000004,
+      "median_ms": 280.47301200000004,
+      "min_ms": 253.840764,
+      "name": "regex_broad t4",
+      "p95_ms": 318.88093499999997,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 62.608475,
+      "median_ms": 63.533938,
+      "min_ms": 59.916315,
+      "name": "fuzzy cold",
+      "p95_ms": 64.953479,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "cache",
+      "mean_ms": 0.023292,
+      "median_ms": 0.021629,
+      "min_ms": 0.019157,
+      "name": "fuzzy warm page hit",
+      "p95_ms": 0.030129,
+      "samples": 10000
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 504.51008399999995,
+      "median_ms": 514.506784,
+      "min_ms": 473.62048899999996,
+      "name": "type 'engine_rpm_1' literal incremental=true",
+      "p95_ms": 541.378193,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "keystrokes": 12
+      },
+      "group": "incremental",
+      "mean_ms": 769.246141,
+      "median_ms": 773.888956,
+      "min_ms": 721.630399,
+      "name": "type 'engine_rpm_1' literal incremental=false",
+      "p95_ms": 810.528332,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 280.52148500000004,
+      "median_ms": 278.427069,
+      "min_ms": 258.175993,
+      "name": "fuzzy rpm limit 10",
+      "p95_ms": 309.958137,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 278.876299,
+      "median_ms": 280.419642,
+      "min_ms": 254.55796600000002,
+      "name": "fuzzy rpm limit 100",
+      "p95_ms": 311.82402399999995,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 297.24032,
+      "median_ms": 303.464209,
+      "min_ms": 274.709138,
+      "name": "fuzzy rpm limit 1000",
+      "p95_ms": 314.67267999999996,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "topk",
+      "mean_ms": 369.225955,
+      "median_ms": 374.98707399999995,
+      "min_ms": 341.065183,
+      "name": "fuzzy rpm limit 10000",
+      "p95_ms": 393.483943,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 211.46916599999997,
+      "median_ms": 206.633781,
+      "min_ms": 183.574096,
+      "name": "regex:map\\[7\\]\\[1[0-5]\\]$",
+      "p95_ms": 260.93131400000004,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 14.257213,
+      "median_ms": 14.340461000000001,
+      "min_ms": 12.346787999999998,
+      "name": "literal:[3].raw",
+      "p95_ms": 16.807202,
+      "samples": 22
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "arrays",
+      "mean_ms": 29.268127,
+      "median_ms": 29.471028999999998,
+      "min_ms": 26.393119,
+      "name": "exact:valve_rpm_8.map[3][4]",
+      "p95_ms": 32.23122,
+      "samples": 11
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "bytes": 919836
+      },
+      "group": "persist",
+      "mean_ms": 17.267258,
+      "median_ms": 17.267258,
+      "min_ms": 17.267258,
+      "name": "store (fsync)",
+      "p95_ms": 17.267258,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "bytes": 919836
+      },
+      "group": "persist",
+      "mean_ms": 15.986941000000002,
+      "median_ms": 15.942412,
+      "min_ms": 14.099646,
+      "name": "encode",
+      "p95_ms": 20.626123,
+      "samples": 19
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "bytes": 919836
+      },
+      "group": "persist",
+      "mean_ms": 43.145858000000004,
+      "median_ms": 42.150510000000004,
+      "min_ms": 32.562214,
+      "name": "decode+validate",
+      "p95_ms": 69.92622499999999,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 42.607425,
+      "median_ms": 42.328748,
+      "min_ms": 41.537098,
+      "name": "load file (warm index)",
+      "p95_ms": 44.17654,
+      "samples": 10
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {},
+      "group": "persist",
+      "mean_ms": 94.919467,
+      "median_ms": 94.919467,
+      "min_ms": 94.919467,
+      "name": "cold build (parse+walk+finalize)",
+      "p95_ms": 94.919467,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "median_ms": 9.537715,
+        "runs": 10
+      },
+      "group": "cancel",
+      "mean_ms": 11.924613,
+      "median_ms": 11.924613,
+      "min_ms": 11.924613,
+      "name": "cancel-to-return latency (max of runs)",
+      "p95_ms": 11.924613,
+      "samples": 1
+    },
+    {
+      "dataset": "arrays-1M",
+      "extra": {
+        "index": {
+          "arrays": 1545,
+          "elf_bytes": 97048,
+          "finalize_ms": 12.817589,
+          "generate_ms": 2.969243,
+          "index_bytes": 2431555,
+          "materialized_path_bytes_estimate": "58125902",
+          "node_bytes": 2243954,
+          "roots": 1149,
+          "signals": 1000095,
+          "string_pool_bytes": 42205,
+          "strings": 1222,
+          "templates": 26226,
+          "walk_ms": 67.493293
+        },
+        "rss_delta_bytes": 12288
+      },
+      "group": "memory",
+      "name": "dataset"
+    }
+  ],
+  "revision": null,
+  "suite": "canexus-signal-engine",
+  "threads": 4,
+  "total_seconds": 390.12162743
+}
