@@ -70,3 +70,9 @@ Integration tests `crates/canexus-core/tests/xcp_sessions.rs` (two virtual ECUs 
 | `adapter_failure_is_attributed_to_the_dispatching_ecu_only` | adapter TX failure backs off only the dispatching ECU |
 
 Remaining: cross-process/worktree exclusive physical endpoint lease (A02), desktop/service binding replacing the single-session `send_engine::xcp` controller, DAQ start and identity revalidation after (re)connect.
+
+## Increment 5 — typed ECU objects for the runtime (2026-12-16)
+
+`canexus_project::xcp_ecu` interprets the storage contract's candidate provider fields of discovered ECU objects offline: `[transport]` with `kind = "xcp_can"` (logical `channel`, `master_id`/`slave_id` bounded by `extended`, distinct, `timeout_ms` 1–60000) and `[connection]` (`mode` manual/auto, `detection` passive/active/hybrid, `reconnect`, `retry_initial_ms` ≤ `retry_max_ms` in 1–600000, `health_check`). `ConnectionSettings::policy` yields the runtime `PolicyConfig`. Automatic active attempts require `mode = "auto"` with active or hybrid detection; passive detection never probes. The command budget is queue plus response. Unsupported transport kinds are reported before unknown fields. Unknown keys inside an interpreted table invalidate that ECU instead of being guessed, so no stored grant or adapter serial is possible. Other tables (`identity`, `daq`, …) are listed as uninterpreted and stay offline. `ecu_definitions(&loaded.objects)` parses each object independently. Reading never writes, creates files or grants TX; mapping the logical channel and runtime authorization remain separate.
+
+Tests: 5 unit tests in `xcp_ecu` plus `crates/canexus-project/tests/xcp_ecu.rs` (two discovery roots, valid, baseline and unsupported Ethernet ECU objects; byte-identical files afterwards).
