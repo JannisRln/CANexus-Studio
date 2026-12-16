@@ -19,13 +19,31 @@
 | Recovery only when opted in; otherwise Lost/manual | `auto_reconnect`, `State::Lost` | `loss_without_auto_reconnect_stays_lost` |
 | Status instead of repeated modal errors | `Status` snapshot (`last_timeout`, `failed_attempts`, `next_attempt`, `blocked_by`) | covered by the tests above |
 
+## Increment 2 — host binding and virtual-ECU scenarios (2026-12-16)
+
+`canexus_core::xcp::supervised::SupervisedEndpoint` executes supervisor actions through `CanHost::submit` (scheduler admission and live `TxAuthorization` unchanged), maps host notices (`Connected`, `Status`, `Rejected`, `Disconnected`, other traffic) and failures (tick timeout, receive/confirm/submit errors) back to the supervisor, and fences the host owner on Stop all, Measurement Stop, explicit disconnect and supervisor timeouts. A new generation replaces the invalidated owner with `CanHost::renew` (DEV-DEC-037): same route reservation and endpoint, current artifact, idle recovery-required owner, and one response budget without routed traffic since the last dispatch/confirmation/response.
+
+Integration tests `crates/canexus-core/tests/xcp_supervised.rs` (real `CanHost`, `TxScheduler`, virtual ECU; partial A10–A12):
+
+| Test | Scenario |
+|---|---|
+| `manual_default_sends_nothing_while_measurement_runs` | A10: manual default, passive hint, zero frames over 10 s |
+| `unauthorized_or_listen_only_routes_never_transmit` | A11: no TX and no consumed attempts without authorization or in listen-only |
+| `explicit_connect_then_bounded_health_checks` | A11: one CONNECT, at most one GET_STATUS per health interval |
+| `auto_connect_joins_after_ecu_boot_with_fresh_generations` | A10/A11: ECU off → bounded backoff; ECU boots → renewed owner connects in a newer generation |
+| `ecu_reset_is_detected_and_recovered_in_a_new_generation` | A12: reset → GET_STATUS timeout → loss → renewed CONNECT |
+| `stop_all_fences_host_and_suppresses_until_new_measurement` | A12: Stop all fences the host owner, no frames until a new measurement |
+| `explicit_disconnect_stops_retries_of_an_unreachable_ecu` | A11: explicit disconnect cancels retries |
+| `renewal_requires_invalidated_owner_same_route_and_quiet_wire` | DEV-DEC-037 gates: `NotRecovering`, `RenewalMismatch`, `RouteNotQuiet` |
+
 ## Boundaries and remaining gaps
 
-- Not yet wired into the desktop XCP widgets, the service dispatcher or the CAN host; open PRs #462/#466/#475 own the XCP UI and artifact paths and are not touched.
+- Not yet wired into the desktop XCP widgets or the service dispatcher (the desktop does not yet run a production `CanHost`). Explicit disconnect fences locally and sends no XCP DISCONNECT; the remote state is uncertain.
+- Recording/plot gap provenance, identity/DAQ revalidation after renewal and passive capture independence on real capture remain open (A10/A12 remainder).
 - Artifact change and ECU reset are reported by the runtime via `link_lost`; identity, address, capability and DAQ revalidation stay with the existing calibration owner.
 - Default durations are design values from the lifecycle contract and are not qualified bounds. No virtual-ECU end-to-end run, native GUI, hardware or timing evidence is claimed.
-- Next action: bind the supervisor to the shared XCP host and measurement Start/Stop/Stop all events, then run A10–A12 against the virtual ECU.
+- Next action: production desktop/service binding of `SupervisedEndpoint` to measurement Start/Stop/Stop all and the XCP Session Manager status, plus best-effort authorized DISCONNECT.
 
 ## Evidence
 
-Local Linux, Rust 1.100.0, base main `3a1ed57`: `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2547 passed, 0 failed, 57 ignored (18 new unit tests in `xcp::connection_policy`); `python scripts/check_project_state.py` valid. Windows CI pending.
+Local Linux, Rust 1.100.0, base main `2a45bdd` (increment 2): `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` passed; `cargo test --locked --workspace --all-targets` 2573 passed, 0 failed, 57 ignored (18 unit tests in `xcp::connection_policy`, 8 integration tests in `xcp_supervised`); `python scripts/check_project_state.py` valid. Windows CI pending.

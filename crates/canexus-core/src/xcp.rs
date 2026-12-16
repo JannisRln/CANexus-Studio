@@ -19,6 +19,9 @@ pub mod can_host;
 /// Deterministic per-ECU connect, retry and health policy.
 pub mod connection_policy;
 
+/// Supervisor-driven connect, health and generation renewal on the CAN host.
+pub mod supervised;
+
 /// Predefined DAQ control and typed CAN DTO measurement decoding.
 pub mod daq;
 
