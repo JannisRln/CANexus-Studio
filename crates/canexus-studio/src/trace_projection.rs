@@ -24,11 +24,10 @@ pub(crate) struct TraceRow<'a> {
     /// Nanoseconds since the previous frame with the same ID on the same
     /// channel, filled by [`annotate_same_id_deltas`] when a view needs it.
     pub(crate) delta_ns: Option<u64>,
-    /// Fixed: the previous occurrence of the row's message on this page,
-    /// for change comparison (REQ-TRACE-069); `None` when there is none or
-    /// the rows come from another projection.
+    /// Previous occurrence of the row's message on this page, for change
+    /// comparison (REQ-TRACE-069). `None` if unavailable or not projected.
     pub(crate) previous: Option<&'a Observed<CanFrame>>,
-    /// Fixed: unavailable history (a spill gap) lies between `previous` and
+    /// Unavailable history (a spill gap) lies between `previous` and
     /// `event`, so their comparison is not continuous.
     pub(crate) gap_since_previous: bool,
 }
@@ -105,7 +104,17 @@ pub(crate) fn project_rows<'a>(
     rows
 }
 
-/// Marks Fixed rows whose previous occurrence and newest frame enclose an
+/// Annotates chronological rows in capture order, before display filtering
+/// or sorting. One entry per distinct full message identity on the bounded
+/// page; no decoding or history lookup is performed here.
+pub(crate) fn annotate_previous<'a>(rows: &mut [TraceRow<'a>]) {
+    let mut last = HashMap::new();
+    for row in rows {
+        row.previous = last.insert(MessageIdentity::from(row.event), row.event);
+    }
+}
+
+/// Marks rows whose previous occurrence and current frame enclose an
 /// unavailable history range. `gaps` are few (bounded per page).
 pub(crate) fn fence_gaps(rows: &mut [TraceRow<'_>], gaps: &[SpillGap]) {
     if gaps.is_empty() {
@@ -325,6 +334,58 @@ mod tests {
         let mut single = project_rows(&rows[..1], TraceMode::Fixed);
         fence_gaps(&mut single, &[gap(0, 100)]);
         assert!(!single[0].gap_since_previous);
+    }
+
+    #[test]
+    fn chronological_previous_uses_full_identity_and_survives_display_sort() {
+        let other_channel = Observed {
+            channel: ChannelId::new(1),
+            ..event(2)
+        };
+        let other_direction = Observed {
+            direction: EventDirection::Tx,
+            ..event(3)
+        };
+        let other_source = Observed {
+            id: RawEventId {
+                source: SourceId::new(1),
+                ..event(4).id
+            },
+            ..event(4)
+        };
+        let events = [
+            event(1),
+            other_channel,
+            other_direction,
+            other_source,
+            event(5),
+            event(7),
+        ];
+        let mut rows = project_rows(&events, TraceMode::Chronological);
+        annotate_previous(&mut rows);
+        assert!(rows[..4].iter().all(|row| row.previous.is_none()));
+        assert_eq!(rows[4].previous, Some(&events[0]));
+        assert_eq!(rows[5].previous, Some(&events[4]));
+        assert!(rows.iter().all(|row| row.count == 1));
+
+        fence_gaps(
+            &mut rows,
+            &[SpillGap {
+                first_sequence: 6,
+                last_sequence: 6,
+                events: 1,
+                reason: canexus_core::trace_spill::GapReason::QueueFull,
+            }],
+        );
+        assert!(!rows[4].gap_since_previous);
+        assert!(rows[5].gap_since_previous);
+        rows.reverse();
+        assert_eq!(rows[0].previous, Some(&events[4]));
+        assert_eq!(
+            crate::trace_change::row_change(&[], &rows[0]).text(),
+            "Unknown: history gap since the previous occurrence"
+        );
+        assert!(crate::trace_change::row_change(&[], &rows[1]).is_changed());
     }
 
     #[test]
