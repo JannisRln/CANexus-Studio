@@ -37,7 +37,7 @@ Rationale: ordinary CAN analysis and diagnostics should not require redundant in
 | REQ-TX-015 | P1 | Accepted | Recorder exposes file path, written events, dropped events, rate and storage errors; writes asynchronously. |
 | REQ-TX-016 | P1 | Accepted | Replay offers play/pause/seek/speed and loop over a time range; source timestamps are preserved. |
 | REQ-TX-017 | P1 | Accepted | Replay targets a virtual channel by default; transmission to real hardware requires a distinct user-confirmed action. |
-| REQ-TX-018 | P2 | Proposed | Users can export selected or filtered trace sections and import supported recording formats. |
+| REQ-TX-018 | P2 | Accepted | Users can export selected or filtered trace sections and import supported recording formats (at least the REQ-CAN-014 set: ASC, BLF, CSV, MDF4). |
 | REQ-TX-019 | P2 | Accepted | Automation can inject deterministic virtual traffic into a simulation session and capture machine-readable test evidence. |
 | REQ-TX-020 | P0 | Accepted | Starting a measurement makes each successfully opened transmit-capable channel ready for ordinary authorized TX without a separate user-visible arm action or per-session physical-channel confirmation. Listen-only, capture-only, unavailable and faulted channels remain unable to transmit. |
 | REQ-TX-021 | P0 | Accepted | Interactive Generator (IG) is a normal built-in widget in the common catalog. Add, duplicate, move, float, maximize, redock and restore multiple independently configured instances on arbitrary pages and supported native windows. The legacy Send panel is consolidated into this widget, preserving manual, cyclic, trigger and sequence workflows and existing send-list import/export. |

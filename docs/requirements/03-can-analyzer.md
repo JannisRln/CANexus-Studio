@@ -29,7 +29,7 @@ Detailed canonical specifications: [Trace Viewer](06-trace-viewer.md), [Unified 
 | REQ-CAN-011 | P1 | Accepted | Trigger conditions can start/stop recording and retain configurable pre-trigger frames. |
 | REQ-CAN-012 | P1 | Accepted | Signals support time-aligned plots, cursors and synchronized inspection with the trace. |
 | REQ-CAN-013 | P1 | Accepted | Receive/transmit frame rates and bus/error statistics are visible per channel. |
-| REQ-CAN-014 | P2 | Proposed | Import/export common interchange formats (scope to define: ASC, BLF, CSV, MDF4). |
+| REQ-CAN-014 | P2 | Accepted | Import/export common interchange formats: ASC, BLF, CSV and MDF4 (owner decision 2026-12-16, DEV-DEC-044). Unsupported format features are diagnosed, never silently dropped. |
 | REQ-CAN-015 | P2 | Accepted | User-defined annotations/bookmarks can be associated with trace timestamps without modifying ECU files. |
 
 ## Acceptance scenarios

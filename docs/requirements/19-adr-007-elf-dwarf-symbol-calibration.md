@@ -2,7 +2,7 @@
 
 **Decision status:** Accepted direction (2026-11-08); ELF-first scope with optional A2L confirmed by owner 2026-12-05
 
-**Detailed requirements status:** Accepted (owner review 2026-12-16, DEV-DEC-043) except REQ-DASH-006, which awaits discussion · **Revision:** 1.4
+**Detailed requirements status:** Accepted (owner review 2026-12-16, DEV-DEC-043; REQ-DASH-006 reworded and accepted, DEV-DEC-044) · **Revision:** 1.4
 
 **Related:** [Project Model](01-project-model.md), [Signal Explorer](07-signal-workspace.md), [XCP and CANopen](14-xcp-canopen.md), [ADR-006 Paths](18-project-configuration-path-resolution.md)
 
@@ -151,7 +151,7 @@ Proposed reusable services / crates:
 
 External plugins consume versioned services, not unstable internal Rust types. ELF indexing, symbol searches and dashboard loading must not block recording or the GUI; use project-scoped, invalidatable resident caches and lazy views. The owner-approved REQ-XCP-UX-019 removes fixed firmware/catalog size ceilings from the ordinary workflow; actual allocation failures and malformed structures remain errors, explicit caller budgets remain available, and rolling measurement limits are unchanged.
 
-## Requirements (accepted detail, owner review 2026-12-16; REQ-DASH-006 open)
+## Requirements (accepted detail, owner review 2026-12-16)
 
 | ID | Priority | Requirement |
 |---|---|---|
@@ -171,7 +171,7 @@ External plugins consume versioned services, not unstable internal Rust types. E
 | REQ-META-011 | P0 | Resolve conflicts deterministically with diagnostic provenance; no silent structural overrides. |
 | REQ-DASH-004 | P1 | Each shared dashboard is stored in its own file with stable ID and symbol references. |
 | REQ-DASH-005 | P1 | Dashboards store no build-specific addresses or access grants. |
-| REQ-DASH-006 | P1 | Application-only docking and personal preset changes do not modify project files; saving a project docking layout changes the manifest, not shared dashboard definition files. |
+| REQ-DASH-006 | P1 | Application-only docking and personal preset changes do not modify project files; saving a project docking layout changes only the owning page file (ADR-014), not shared dashboard definition files or the manifest. |
 | REQ-XCP-ELF-001 | P0 | Bind resolved ELF symbols to specific XCP sessions and invalidate stale bindings. |
 | REQ-XCP-ELF-002 | P0 | Support direct XCP read of supported addressable symbols. |
 | REQ-XCP-ELF-003 | P0 | Support direct XCP write of supported addressable symbols, respecting ECU protection and normal access checks. |

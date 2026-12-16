@@ -2,7 +2,7 @@
 
 > **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
 
-**Status:** Accepted (owner review 2026-12-16) except REQ-HAL-003 and REQ-PLG-006 · **Revision:** 0.7
+**Status:** Accepted (owner review 2026-12-16, DEV-DEC-043/044) · **Revision:** 0.7
 
 **Architecture direction:** Separate network-agnostic lifecycle, event routing, timing and UI/query services from typed CAN-specific adapters and future Ethernet adapters. See [Network Extensibility](09-network-extensibility.md). The extension ecosystem contains two complementary layers: native plugins and a scripting runtime, specified in [Scripting & Automation](08-scripting-automation.md).
 
@@ -12,7 +12,7 @@
 |---|---|---|---|
 | REQ-HAL-001 | P0 | Accepted | Expose a unified interface for CAN channel discovery, capabilities, lifecycle, RX/TX and errors. |
 | REQ-HAL-002 | P0 | Accepted | Provide a virtual CAN adapter for repeatable tests and hardware-free use. |
-| REQ-HAL-003 | P1 | Proposed | Provide Linux SocketCAN and an early Windows-compatible CAN hardware adapter (proposed: PCAN). |
+| REQ-HAL-003 | P1 | Accepted | Provide Linux SocketCAN and at least one early Windows-compatible CAN hardware adapter; the first is Vector XL (owner decision 2026-12-16, DEV-DEC-044). PCAN and further adapters remain possible providers, not an early obligation. |
 | REQ-HAL-004 | P1 | Accepted | Handle device disconnects, bus-off conditions and timeouts without blocking the UI. |
 | REQ-HAL-005 | P1 | Accepted | Expose channel configuration and timestamp quality where supported by hardware. |
 | REQ-HAL-006 | P1 | Accepted | Manage transmit permissions, exclusive hardware configuration and safe session shutdown. |
@@ -38,7 +38,7 @@
 | REQ-PLG-003 | P0 | Accepted | Externally loaded native plugin ABI is explicit/versioned (no assumption of stable Rust ABI). |
 | REQ-PLG-004 | P1 | Accepted | Plugin permissions cover CAN reception/transmission and permitted resource access. |
 | REQ-PLG-005 | P1 | Accepted | Missing/incompatible plugins are reported without crashing the application. |
-| REQ-PLG-006 | P1 | Proposed | Projects declare plugin requirements in the single project file; no additional file is mandatory in ECU repositories. |
+| REQ-PLG-006 | P1 | Accepted | Projects declare plugin requirements in the project configuration (root `canexus.toml` manifest or an ADR-014 discovered configuration file); only the root manifest is mandatory in ECU repositories. |
 | REQ-PLG-007 | P1 | Accepted | Per-plugin logging, health status and diagnostics are available. |
 | REQ-PLG-008 | P2 | Accepted | Support optional isolated plugin execution when stronger fault containment is required. |
 | REQ-PLG-009 | P2 | Accepted | Expose safe UI extension and automation APIs, with explicit compatibility contracts. |

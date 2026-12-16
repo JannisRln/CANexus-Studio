@@ -22,7 +22,7 @@ Built-in widgets and external plugin panels share a catalog and instance lifecyc
 | REQ-CMD-002 | Accepted | Commands carry stable IDs, argument schemas, availability conditions, user-visible descriptions and permission requirements. |
 | REQ-CMD-003 | Accepted | Keybindings resolve conflicts predictably across scopes and provide an editor showing collisions. |
 | REQ-CMD-004 | Accepted | Macros compose existing commands asynchronously and support cancellation/timeout and logs; privilege checks apply to each action. |
-| REQ-CMD-005 | Proposed | Local command/UI customization is user-specific; explicitly shared presets may be stored inside the single portable project file. |
+| REQ-CMD-005 | Accepted | Local command/UI customization is user-specific; explicitly shared presets may be stored in the portable project configuration (manifest or an ADR-014 discovered file), never in user-local state. |
 | REQ-CMD-006 | Accepted | Command palette, toolbar, menus, context menus, scripts and future remote APIs call the same command dispatcher instead of reimplementing actions. |
 
 ## Acceptance criteria
