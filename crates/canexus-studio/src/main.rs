@@ -1150,8 +1150,8 @@ const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
 
 /// Shown instead of rows when Changed only meets a whole-history query.
-const CHANGED_ONLY_QUERY: &str = "Changed only compares occurrences on the current page and \
-     cannot apply to a whole-history query. Turn off Changed only to see the query result.";
+const CHANGED_ONLY_QUERY: &str = "Changed-only filtering of whole-history queries is not yet \
+     supported. Turn off Changed only to see the query result.";
 
 /// Whether filters and Fixed counts of view `index` cover the whole retained
 /// history: a query serves it, or nothing is retained yet (for example right
@@ -11319,6 +11319,44 @@ mod tests {
             let rows = trace.rows_in(&snapshot, 0, &view).unwrap();
             assert!(rows[0].previous.is_none());
         }
+    }
+
+    #[test]
+    fn fixed_query_rows_use_materialised_predecessor_and_gap_evidence() {
+        let older = trace_projection::test_event(1);
+        let newer = trace_projection::test_event(3);
+        let stats = |gap_since_previous| {
+            Arc::new(trace_query_view::QueryView {
+                stats: vec![trace_query::RowStat {
+                    first_sequence: 1,
+                    count: 2,
+                    cycle_ticks: Some(20),
+                    delta_ns: None,
+                    previous: Some(older),
+                    gap_since_previous,
+                }]
+                .into(),
+                state: Default::default(),
+            })
+        };
+        let mut snapshot = Snapshot {
+            rows: vec![newer].into(),
+            ..Snapshot::default()
+        };
+        let trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        snapshot.query[0] = Some(stats(false));
+        let rows = trace.rows(&snapshot).unwrap();
+        assert_eq!(rows[0].previous, Some(&older));
+        assert!(trace_change::row_change(&[], &rows[0]).is_changed());
+        snapshot.query[0] = Some(stats(true));
+        let rows = trace.rows(&snapshot).unwrap();
+        assert!(matches!(
+            trace_change::row_change(&[], &rows[0]),
+            trace_change::Change::Unknown(_)
+        ));
     }
 
     #[test]
