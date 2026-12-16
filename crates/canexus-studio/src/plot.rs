@@ -53,7 +53,7 @@ pub struct Point {
 
 /// Whether a sample can be drawn (decoded and finite).
 fn plottable(sample: &Sample) -> bool {
-    sample.valid && sample.value.is_finite()
+    sample.valid() && sample.value().is_finite()
 }
 
 /// Gap marker: a point with a `NaN` value breaks the line.
@@ -97,7 +97,7 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
             if plottable(sample) {
                 out.push(Point {
                     t: sample.t,
-                    v: sample.value,
+                    v: sample.value(),
                 });
             } else {
                 push_gap(&mut out, sample.t);
@@ -118,7 +118,7 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
         let column = (((sample.t - t0) * scale) as usize).min(columns - 1);
         let point = Point {
             t: sample.t,
-            v: sample.value,
+            v: sample.value(),
         };
         match &mut bucket {
             Some((current, extrema)) if *current == column => {
@@ -590,7 +590,7 @@ fn readout(series: &Series, sample: Option<&Sample>) -> String {
     if !plottable(sample) {
         return "invalid".to_owned();
     }
-    let mut text = format_value(sample.value);
+    let mut text = format_value(sample.value());
     if !series.meta.unit.is_empty() {
         text.push(' ');
         text.push_str(&series.meta.unit);
@@ -636,7 +636,7 @@ fn range_samples(samples: &VecDeque<Sample>, range: (f64, f64)) -> RangeSamples 
     let mut invalid = 0;
     for sample in samples.range(first..last) {
         if plottable(sample) {
-            values.push(sample.value);
+            values.push(sample.value());
         } else {
             invalid += 1;
         }
@@ -707,7 +707,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 let last = samples.partition_point(|sample| sample.t <= t);
                 samples
                     .range(first..last)
-                    .find(|sample| sample.event_id == id)
+                    .find(|sample| sample.event_id() == Some(id))
             }
             (None, Some(t)) => series.sample_at(t),
             (_, None) => series.latest.as_ref(),
@@ -734,7 +734,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             ),
             unit: series.meta.unit.clone(),
             readout: readout(series, shown),
-            sample: shown.map(|sample| (sample.event_id, sample.t)),
+            sample: shown.and_then(|sample| Some((sample.event_id()?, sample.t))),
             samples: series.len(),
             invalid: series.invalid,
             evicted: series.evicted,
@@ -1427,19 +1427,32 @@ fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signal_store::{StoredRaw, NO_LABEL};
+    use crate::signal_store::{test_support::observed, NO_LABEL};
+    use canexus_core::{
+        can::CanFrameFlags,
+        measurement::{MeasurementObservation, MeasurementReading, MeasurementScalar},
+    };
+
+    fn reading(value: f64) -> MeasurementReading {
+        MeasurementReading::Valid {
+            raw: Some(MeasurementScalar::Unsigned(0)),
+            physical: MeasurementScalar::Float(value),
+        }
+    }
 
     fn sample(t: f64, value: f64) -> Sample {
+        let frame = CanFrame::new(
+            CanId::standard(0x123).unwrap(),
+            CanFrameFlags::CLASSIC,
+            0,
+            &[],
+        )
+        .unwrap();
+        let event = observed(frame, 0, 0, 0);
         Sample {
-            event_id: RawEventId {
-                source: canexus_core::SourceId::new(1),
-                sequence: 0,
-            },
+            observation: MeasurementObservation::from_dbc_frame(&event, reading(value)),
             t,
-            value,
-            raw: StoredRaw::Unsigned(0),
             label: NO_LABEL,
-            valid: true,
         }
     }
 
@@ -1522,8 +1535,7 @@ mod tests {
     #[test]
     fn invalid_samples_are_gaps_and_empty_inputs_are_safe() {
         let mut samples = ring((0..4).map(|i| (f64::from(i), 1.0)));
-        samples[1].valid = false;
-        samples[1].value = f64::NAN;
+        samples[1].observation.reading = MeasurementReading::Invalid;
         let points = decimate(&samples, 0.0, 3.0, 10);
         let values: Vec<bool> = points.iter().map(is_gap).collect();
         assert_eq!(values, [false, true, false, false]);
@@ -1535,7 +1547,7 @@ mod tests {
     #[test]
     fn decimated_column_never_connects_across_an_invalid_sample() {
         let mut samples = ring((0..20).map(|i| (f64::from(i), f64::from(i))));
-        samples[10].valid = false;
+        samples[10].observation.reading = MeasurementReading::Invalid;
         let points = decimate(&samples, 0.0, 20.0, 1);
         assert!(points.len() <= 8);
         assert!(points.iter().any(is_gap));
@@ -1553,19 +1565,19 @@ mod tests {
     fn non_finite_samples_are_gaps_in_both_paths_and_never_enter_the_range() {
         // Raw path.
         let mut samples = ring((0..6).map(|i| (f64::from(i), f64::from(i))));
-        samples[2].value = f64::INFINITY;
-        samples[4].value = f64::NAN;
+        samples[2].observation.reading = reading(f64::INFINITY);
+        samples[4].observation.reading = reading(f64::NAN);
         let points = decimate(&samples, 0.0, 5.0, 50);
         assert_eq!(points.iter().filter(|p| is_gap(p)).count(), 2);
         assert!(points.iter().all(|p| is_gap(p) || p.v.is_finite()));
         // Decimated path: many samples, infinities scattered.
         let mut many = ring((0..10_000).map(|i| (f64::from(i) * 1e-3, f64::from(i % 7))));
         for index in (0..10_000).step_by(97) {
-            many[index].value = if index % 2 == 0 {
+            many[index].observation.reading = reading(if index % 2 == 0 {
                 f64::INFINITY
             } else {
                 f64::NAN
-            };
+            });
         }
         let points = decimate(&many, 0.0, 10.0, 20);
         assert!(points.len() <= 20 * 8);
@@ -1600,7 +1612,7 @@ mod tests {
         let mut samples =
             ring((0..1_000_000).map(|i| (f64::from(i) * 1e-5, (f64::from(i) * 0.01).sin())));
         for index in (0..samples.len()).step_by(97) {
-            samples[index].valid = false;
+            samples[index].observation.reading = MeasurementReading::Invalid;
         }
         for columns in [640, 1280, 2560] {
             let start = std::time::Instant::now();
@@ -1731,7 +1743,7 @@ mod tests {
     #[test]
     fn measurement_uses_inclusive_original_range_and_excludes_invalid_samples() {
         let mut invalid = sample(3.0, 1000.0);
-        invalid.valid = false;
+        invalid.observation.reading = MeasurementReading::Invalid;
         let samples = VecDeque::from([
             sample(0.0, 999.0),
             sample(1.0, 4.0),
