@@ -1,6 +1,8 @@
 # ADR-006 — Project Configuration & Path Resolution
 
-**Status:** Proposed  
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
+**Status:** Accepted (owner review 2026-12-16)  
 **Revision:** 0.1 · **Date:** 2026-11-08  
 **Related:** [Project Model & Portability](01-project-model.md), [HAL & Plugins](05-hal-plugins.md), [Scripting](08-scripting-automation.md)
 
@@ -105,22 +107,22 @@ pub trait PathResolver {
 
 A dedicated `canexus-paths` crate is proposed; `canexus-project` owns loading, schema validation and project-instance lifecycle. The GUI and plugin-host APIs access the same resolver services; no direct plugin dependence on arbitrary internal structs is implied by the sketch.
 
-## Additional requirements (proposed; preserve REQ-PROJ IDs)
+## Additional requirements (accepted 2026-12-16; preserve REQ-PROJ IDs)
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-PATH-001 | P0 | Proposed | Resolve all project-relative paths against the opened project-file directory, independent of process CWD. |
-| REQ-PATH-002 | P0 | Proposed | `${workspaceFolder}` refers exclusively to the opened project-file directory. |
-| REQ-PATH-003 | P0 | Proposed | Simultaneously opened copies/worktrees use independent project contexts and resource resolution. |
-| REQ-PATH-004 | P0 | Proposed | Project loading and use require no installed Git or Git metadata. |
-| REQ-PATH-005 | P0 | Proposed | Loading/saving never persists the absolute project-instance location in shared configuration. |
-| REQ-PATH-006 | P0 | Proposed | Unknown or malformed variables produce structured, actionable diagnostics. |
-| REQ-PATH-007 | P0 | Proposed | Project-bound input resources cannot escape the allowed root through traversal, symlinks or platform-specific links without explicit external-resource authorization. |
-| REQ-PATH-008 | P1 | Proposed | Explicit external-resource fields may use permitted variables and are marked non-portable. |
-| REQ-PATH-009 | P1 | Proposed | UI offers original expression, resolved path and validation status. |
-| REQ-PATH-010 | P1 | Proposed | Unchanged project configurations serialize deterministically and remain byte-identical on no-op save. |
-| REQ-PATH-011 | P1 | Proposed | Windows/Linux normalization and handling of platform-specific roots are covered by tests. |
-| REQ-PATH-012 | P1 | Proposed | One resource's load failure does not block independent resources. |
+| REQ-PATH-001 | P0 | Accepted | Resolve all project-relative paths against the opened project-file directory, independent of process CWD. |
+| REQ-PATH-002 | P0 | Accepted | `${workspaceFolder}` refers exclusively to the opened project-file directory. |
+| REQ-PATH-003 | P0 | Accepted | Simultaneously opened copies/worktrees use independent project contexts and resource resolution. |
+| REQ-PATH-004 | P0 | Accepted | Project loading and use require no installed Git or Git metadata. |
+| REQ-PATH-005 | P0 | Accepted | Loading/saving never persists the absolute project-instance location in shared configuration. |
+| REQ-PATH-006 | P0 | Accepted | Unknown or malformed variables produce structured, actionable diagnostics. |
+| REQ-PATH-007 | P0 | Accepted | Project-bound input resources cannot escape the allowed root through traversal, symlinks or platform-specific links without explicit external-resource authorization. |
+| REQ-PATH-008 | P1 | Accepted | Explicit external-resource fields may use permitted variables and are marked non-portable. |
+| REQ-PATH-009 | P1 | Accepted | UI offers original expression, resolved path and validation status. |
+| REQ-PATH-010 | P1 | Accepted | Unchanged project configurations serialize deterministically and remain byte-identical on no-op save. |
+| REQ-PATH-011 | P1 | Accepted | Windows/Linux normalization and handling of platform-specific roots are covered by tests. |
+| REQ-PATH-012 | P1 | Accepted | One resource's load failure does not block independent resources. |
 
 ## Acceptance tests
 

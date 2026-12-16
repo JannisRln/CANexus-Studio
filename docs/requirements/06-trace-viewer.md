@@ -1,5 +1,7 @@
 # Trace Viewer: CANalyzer-like Analysis Workflow
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.6 · **Status:** Mixed: user-confirmed decisions and proposed details
 
 ## Confirmed product decisions
@@ -15,24 +17,24 @@
 |---|---|---|---|
 | REQ-TRACE-001 | P0 | Accepted | A trace panel offers chronological and fixed/overwrite display modes; changing mode does not restart capture. |
 | REQ-TRACE-002 | P0 | Accepted | The trace permits sorting and filtering on individual visible columns. |
-| REQ-TRACE-003 | P0 | Proposed | Standard CAN columns: timestamp, delta time, network, channel, direction, ID, ID format, type, DLC, actual data length, data bytes, decoded message name and flags. |
-| REQ-TRACE-004 | P0 | Proposed | Columns may be shown/hidden, resized, reordered by drag & drop and reset to defaults; layout is reusable. |
-| REQ-TRACE-005 | P1 | Proposed | Users can pin columns, save named column presets and apply different presets to different Trace panels. |
-| REQ-TRACE-006 | P0 | Proposed | Clicking a column header sorts ascending/descending with a visible indicator and deterministic tie-break; the original event sequence is immutable. |
-| REQ-TRACE-007 | P1 | Proposed | Multi-column sorting is supported; sorting large datasets runs in a background query and can be cancelled. |
-| REQ-TRACE-008 | P0 | Proposed | Per-column filter popovers support equals/not-equals, ranges, contains, value lists and relevant CAN ID/mask operators. |
-| REQ-TRACE-009 | P1 | Proposed | Filters across columns combine with AND by default; an advanced builder supports OR/NOT and parenthesized groups. |
-| REQ-TRACE-010 | P1 | Proposed | Users can filter on physical decoded signal values and frame payload bytes, including masked byte patterns. |
-| REQ-TRACE-011 | P0 | Proposed | Active filters and resulting match count are visible; clear one or all filters in one action. |
-| REQ-TRACE-012 | P1 | Proposed | Right-click frame/cell actions: filter to value, exclude value, copy cell/row, copy selected frames, jump to source and open details. |
-| REQ-TRACE-013 | P1 | Proposed | Full-text/hex search supports next/previous matches, match count and a scope of selected columns or all columns. |
-| REQ-TRACE-014 | P0 | Proposed | Every decodable CAN message supports direct inline expansion in the Trace; an additional inspector exposes decoded signals, raw payload, scaling, units and DBC origin. |
-| REQ-TRACE-015 | P1 | Proposed | Absolute wall-clock, measurement-relative and inter-frame delta timestamps can be selected; time provenance/precision is exposed. |
-| REQ-TRACE-016 | P1 | Proposed | Hexadecimal/decimal ID and byte formatting, numeric/symbolic naming, and customizable event highlighting are supported. |
-| REQ-TRACE-017 | P1 | Proposed | Users can select rows/ranges and export/copy displayed selections or filtered results, with explicit view-versus-all-data scope. |
-| REQ-TRACE-018 | P1 | Proposed | Multiple independent Trace panels can observe the same underlying session with independent modes, filters, sorting and column layouts. |
-| REQ-TRACE-019 | P1 | Proposed | Receive, transmit, CAN error, state transition and internal event records are distinguishable; types can be selectively hidden. |
-| REQ-TRACE-020 | P1 | Proposed | Bookmarks, annotations and cross-panel jump-to-time are supported in user-local state without modifying ECU source files. |
+| REQ-TRACE-003 | P0 | Accepted | Standard CAN columns: timestamp, delta time, network, channel, direction, ID, ID format, type, DLC, actual data length, data bytes, decoded message name and flags. |
+| REQ-TRACE-004 | P0 | Accepted | Columns may be shown/hidden, resized, reordered by drag & drop and reset to defaults; layout is reusable. |
+| REQ-TRACE-005 | P1 | Accepted | Users can pin columns, save named column presets and apply different presets to different Trace panels. |
+| REQ-TRACE-006 | P0 | Accepted | Clicking a column header sorts ascending/descending with a visible indicator and deterministic tie-break; the original event sequence is immutable. |
+| REQ-TRACE-007 | P1 | Accepted | Multi-column sorting is supported; sorting large datasets runs in a background query and can be cancelled. |
+| REQ-TRACE-008 | P0 | Accepted | Per-column filter popovers support equals/not-equals, ranges, contains, value lists and relevant CAN ID/mask operators. |
+| REQ-TRACE-009 | P1 | Accepted | Filters across columns combine with AND by default; an advanced builder supports OR/NOT and parenthesized groups. |
+| REQ-TRACE-010 | P1 | Accepted | Users can filter on physical decoded signal values and frame payload bytes, including masked byte patterns. |
+| REQ-TRACE-011 | P0 | Accepted | Active filters and resulting match count are visible; clear one or all filters in one action. |
+| REQ-TRACE-012 | P1 | Accepted | Right-click frame/cell actions: filter to value, exclude value, copy cell/row, copy selected frames, jump to source and open details. |
+| REQ-TRACE-013 | P1 | Accepted | Full-text/hex search supports next/previous matches, match count and a scope of selected columns or all columns. |
+| REQ-TRACE-014 | P0 | Accepted | Every decodable CAN message supports direct inline expansion in the Trace; an additional inspector exposes decoded signals, raw payload, scaling, units and DBC origin. |
+| REQ-TRACE-015 | P1 | Accepted | Absolute wall-clock, measurement-relative and inter-frame delta timestamps can be selected; time provenance/precision is exposed. |
+| REQ-TRACE-016 | P1 | Accepted | Hexadecimal/decimal ID and byte formatting, numeric/symbolic naming, and customizable event highlighting are supported. |
+| REQ-TRACE-017 | P1 | Accepted | Users can select rows/ranges and export/copy displayed selections or filtered results, with explicit view-versus-all-data scope. |
+| REQ-TRACE-018 | P1 | Accepted | Multiple independent Trace panels can observe the same underlying session with independent modes, filters, sorting and column layouts. |
+| REQ-TRACE-019 | P1 | Accepted | Receive, transmit, CAN error, state transition and internal event records are distinguishable; types can be selectively hidden. |
+| REQ-TRACE-020 | P1 | Accepted | Bookmarks, annotations and cross-panel jump-to-time are supported in user-local state without modifying ECU source files. |
 
 ## Display modes & semantics
 
@@ -65,12 +67,12 @@ The scope of every filter must be visible; changing a view filter must **not** s
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-TRACE-021 | P0 | Proposed | Trace virtualizes rows and fetches visible slices; no UI object is allocated for each stored frame. |
-| REQ-TRACE-022 | P0 | Proposed | Rendering is rate-limited/batched independently from acquisition, decoding and recording. |
-| REQ-TRACE-023 | P0 | Proposed | 'Pause view' freezes the view only; 'stop acquisition' and 'stop recording' are explicit separate actions. |
-| REQ-TRACE-024 | P1 | Proposed | Display buffer limits and eviction/drop status are visible; overflow cannot be silently hidden. |
-| REQ-TRACE-025 | P1 | Proposed | A large recording is searchable/sortable without loading all records into the GUI; queries are cancellable. |
-| REQ-TRACE-026 | P1 | Proposed | A common trace UI contract allows protocol-specific columns for future Ethernet/DoIP/SOME-IP events without pretending they are CAN frames. |
+| REQ-TRACE-021 | P0 | Accepted | Trace virtualizes rows and fetches visible slices; no UI object is allocated for each stored frame. |
+| REQ-TRACE-022 | P0 | Accepted | Rendering is rate-limited/batched independently from acquisition, decoding and recording. |
+| REQ-TRACE-023 | P0 | Accepted | 'Pause view' freezes the view only; 'stop acquisition' and 'stop recording' are explicit separate actions. |
+| REQ-TRACE-024 | P1 | Accepted | Display buffer limits and eviction/drop status are visible; overflow cannot be silently hidden. |
+| REQ-TRACE-025 | P1 | Accepted | A large recording is searchable/sortable without loading all records into the GUI; queries are cancellable. |
+| REQ-TRACE-026 | P1 | Accepted | A common trace UI contract allows protocol-specific columns for future Ethernet/DoIP/SOME-IP events without pretending they are CAN frames. |
 
 ## Acceptance tests (initial draft)
 
@@ -96,7 +98,7 @@ Exact default columns; row identity for protocol-level decoded events; whether r
 | ID | Status | Requirement |
 |---|---|---|
 | REQ-TRACE-027 | Accepted | Each Trace panel retains independent filters, sorting, columns and reusable named presets. |
-| REQ-TRACE-028 | Proposed | Local presets can be explicitly promoted into portable shared project configuration. |
+| REQ-TRACE-028 | Accepted | Local presets can be explicitly promoted into portable shared project configuration. |
 
 Acceptance: two Trace panels show distinct filters and sorts simultaneously; their project panel configurations round-trip in `canexus.toml` (REQ-PROJ-011); saved reusable presets survive restart; personal preset changes cause no ECU Git diff; unavailable plugin-contributed columns are explicitly reported.
 
@@ -166,7 +168,7 @@ These refinements complete DEV-DEC-036. Existing accepted behavior remains in fo
 | REQ-TRACE-070 | P1 | Accepted | Trace consumes existing session-owned DEV-032 message timing results before view filtering, including expected/measured cycle, age, jitter, timeout policy and quality as applicable. Never calculate a competing monitor in the renderer; no inferred timeout from nominal period alone. No-data, unsupported, clock/loss gaps, paused replay and sporadic operations are explicit. Reuse shared configuration and time-domain semantics (REQ-TIME-001–003). |
 | REQ-TRACE-071 | P1 | Accepted | Consolidate ordinary interpretation in Trace and definition metadata in Property Inspector; deeper protocol analysis in Protocol Inspector. Migrate legacy interpretation widget configurations only after inventory and compatibility tests: preserve instance/page/dock position, supported bindings/settings and unresolved references, retain recoverable compatibility placeholder for unsupported state, do not silently delete or rewrite project files. Stop offering redundant new widget instances only after feature parity. |
 | REQ-TRACE-072 | P0 | Accepted | Preserve typed occurrence/source navigation across profile/mode changes; exact source frames of a derived event are discoverable even when not current Fixed rows. Keep independent per-profile layouts and selection intent; never substitute latest or same-name events for selected historical occurrences. Provide consistent context menus, keyboard equivalents, typed drag/drop to Graphics, Numeric, Pass/Stop and supported plugin targets, and explicit view-only search/filter/sort/export scope. Profile changes do not clear filters or mutate other instances. |
-| REQ-TRACE-073 | P2 | Proposed | Optional small signal trends in Fixed Semantic/Combined or compatible custom views, off by default, using bounded existing signal-history samples and explicit time range/unit. Preserve gaps, no misleading interpolation or additional history capture, no graph per unbounded row. |
+| REQ-TRACE-073 | P2 | Accepted | Optional small signal trends in Fixed Semantic/Combined or compatible custom views, off by default, using bounded existing signal-history samples and explicit time range/unit. Preserve gaps, no misleading interpolation or additional history capture, no graph per unbounded row. |
 
 ### Additional acceptance criteria
 

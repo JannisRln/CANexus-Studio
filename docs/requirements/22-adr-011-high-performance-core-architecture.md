@@ -1,7 +1,9 @@
 # ADR-011 — High-Performance Core Architecture and Data Flow
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Decision direction:** User requested continuation following recommended architecture (2026-11-08).  
-**Detail status:** Proposed · **Revision:** 1.0  
+**Detail status:** Accepted (owner review 2026-12-16) · **Revision:** 1.0  
 **Related:** [HAL and Plugins](05-hal-plugins.md), [UX and Performance](02-ux-performance.md), [Measurement and Time](12-measurement-dashboard-time.md), [UI Plugins and Commands](16-ui-plugins-commands.md), [ADR-007](19-adr-007-elf-dwarf-symbol-calibration.md), [ADR-009](20-adr-009-high-performance-can-trace.md), [ADR-010](21-adr-010-measurement-calibration-workspace-ux.md).
 
 The [analysis release baseline](25-analysis-release-baseline.md#architecture-refinements-proposed-for-adr-009011) proposes refinements for batch memory accounting, query snapshots, display coalescing and extension boundaries, with [quantitative reference profiles](25-analysis-release-baseline.md#proposed-performance-and-memory-acceptance-gates) for validation.
@@ -309,43 +311,43 @@ Preserve existing `REQ-CORE-001..006`, `REQ-HAL-*`, `REQ-PLG-*` and the accepted
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-ARCH-001 | P0 | Proposed | Core can operate headlessly, without Slint or a GUI event loop. |
-| REQ-ARCH-002 | P0 | Proposed | Published raw events are immutable and preserve captured bytes and metadata. |
-| REQ-ARCH-003 | P0 | Proposed | Raw events have source-scoped sequence identity and runtime session generation. |
-| REQ-ARCH-004 | P0 | Proposed | Timestamps preserve clock domain, origin, resolution and quality. |
-| REQ-ARCH-005 | P0 | Proposed | Published event batches can be fanned out via shared immutable references without per-consumer payload copies. |
-| REQ-ARCH-006 | P0 | Proposed | Stationary capture avoids unnecessary per-frame allocation and has bounded staging memory. |
-| REQ-ARCH-007 | P0 | Proposed | Pinned/shared batch ownership is accounted for so consumers cannot bypass total memory budgets. |
-| REQ-ARCH-008 | P1 | Proposed | Derived protocol events link to their raw sources and carry decoder provenance. |
-| REQ-ARCH-009 | P0 | Proposed | Capture is scheduled independently from GUI, queries and slow secondary consumers. |
-| REQ-ARCH-010 | P0 | Proposed | Asynchronous consumer queues have defined finite byte/item budgets. |
-| REQ-ARCH-011 | P0 | Proposed | Overflow and actual loss are observable, attributable and never silently misrepresented. |
-| REQ-ARCH-012 | P0 | Proposed | UI may coalesce visual updates without modifying underlying capture or recording. |
-| REQ-ARCH-013 | P0 | Proposed | Recorder uses independent bounded queue and worker and cannot indefinitely block capture. |
-| REQ-ARCH-014 | P1 | Proposed | Stateful decoders receive explicit input-gap notifications and deterministic reset/resynchronization behavior. |
-| REQ-ARCH-015 | P0 | Proposed | Capture hot path does not perform blocking GUI, disk indexing, symbol resolution or protocol decoding. |
-| REQ-ARCH-016 | P1 | Proposed | Asynchronous query work is cancellable and its results are protected by generations. |
-| REQ-ARCH-017 | P0 | Proposed | Compatible measurement consumers share the same provider acquisition. |
-| REQ-ARCH-018 | P0 | Proposed | Measurement subscriptions have explicit owners and outlive transient panels when another consumer needs them. |
-| REQ-ARCH-019 | P0 | Proposed | Simultaneously opened projects and worktrees have isolated runtime/session/asset contexts. |
-| REQ-ARCH-020 | P0 | Proposed | XCP address bindings are coupled to artifact, firmware/context and session generations. |
-| REQ-ARCH-021 | P0 | Proposed | Stale address bindings cannot be used to perform ECU writes. |
-| REQ-ARCH-022 | P1 | Proposed | Clock correlations preserve source domain, uncertainty, drift and validity intervals. |
-| REQ-ARCH-023 | P0 | Proposed | External native plugin ABI is explicit and versioned rather than relying on unstable Rust ABI. |
-| REQ-ARCH-024 | P0 | Proposed | Plugin manifests declare identity, compatibility, capabilities and required permissions. |
-| REQ-ARCH-025 | P1 | Proposed | Plugin consumers have bounded processing/input/output resources with observable failures. |
-| REQ-ARCH-026 | P1 | Proposed | Missing or incompatible plugins yield diagnostics and recoverable UI state. |
-| REQ-ARCH-027 | P0 | Proposed | Slint views consume bounded application view models, not capture queues directly. |
-| REQ-ARCH-028 | P0 | Proposed | GUI updates are coalesced and cannot enqueue unlimited event-loop callbacks. |
-| REQ-ARCH-029 | P1 | Proposed | Third-party UI panels respect Slint thread ownership, lifecycle and subscription ownership. |
-| REQ-ARCH-030 | P0 | Proposed | Critical services have typed lifecycle, shutdown and fault states. |
-| REQ-ARCH-031 | P0 | Proposed | Shutdown stops unsafe TX, drains/finalizes recorder when possible and reports failed finalization. |
-| REQ-ARCH-032 | P0 | Proposed | Driver/capture gaps, decoder gaps, recorder drops and history eviction have distinct statuses. |
-| REQ-ARCH-033 | P1 | Proposed | Services expose machine-readable throughput, latency, queue, memory and error metrics. |
-| REQ-ARCH-034 | P1 | Proposed | Virtual providers support deterministic end-to-end and failure-injection testing. |
-| REQ-ARCH-035 | P1 | Proposed | Benchmarks enforce agreed performance targets under documented Windows/Linux reference conditions. |
-| REQ-ARCH-036 | P1 | Proposed | Runtime caches/records and machine-specific state are outside ECU worktrees by default. |
-| REQ-ARCH-037 | P0 | Proposed | Users can configure application-managed RAM budgets independently of disk retention and recording size, and inspect active limits and observed process memory. |
+| REQ-ARCH-001 | P0 | Accepted | Core can operate headlessly, without Slint or a GUI event loop. |
+| REQ-ARCH-002 | P0 | Accepted | Published raw events are immutable and preserve captured bytes and metadata. |
+| REQ-ARCH-003 | P0 | Accepted | Raw events have source-scoped sequence identity and runtime session generation. |
+| REQ-ARCH-004 | P0 | Accepted | Timestamps preserve clock domain, origin, resolution and quality. |
+| REQ-ARCH-005 | P0 | Accepted | Published event batches can be fanned out via shared immutable references without per-consumer payload copies. |
+| REQ-ARCH-006 | P0 | Accepted | Stationary capture avoids unnecessary per-frame allocation and has bounded staging memory. |
+| REQ-ARCH-007 | P0 | Accepted | Pinned/shared batch ownership is accounted for so consumers cannot bypass total memory budgets. |
+| REQ-ARCH-008 | P1 | Accepted | Derived protocol events link to their raw sources and carry decoder provenance. |
+| REQ-ARCH-009 | P0 | Accepted | Capture is scheduled independently from GUI, queries and slow secondary consumers. |
+| REQ-ARCH-010 | P0 | Accepted | Asynchronous consumer queues have defined finite byte/item budgets. |
+| REQ-ARCH-011 | P0 | Accepted | Overflow and actual loss are observable, attributable and never silently misrepresented. |
+| REQ-ARCH-012 | P0 | Accepted | UI may coalesce visual updates without modifying underlying capture or recording. |
+| REQ-ARCH-013 | P0 | Accepted | Recorder uses independent bounded queue and worker and cannot indefinitely block capture. |
+| REQ-ARCH-014 | P1 | Accepted | Stateful decoders receive explicit input-gap notifications and deterministic reset/resynchronization behavior. |
+| REQ-ARCH-015 | P0 | Accepted | Capture hot path does not perform blocking GUI, disk indexing, symbol resolution or protocol decoding. |
+| REQ-ARCH-016 | P1 | Accepted | Asynchronous query work is cancellable and its results are protected by generations. |
+| REQ-ARCH-017 | P0 | Accepted | Compatible measurement consumers share the same provider acquisition. |
+| REQ-ARCH-018 | P0 | Accepted | Measurement subscriptions have explicit owners and outlive transient panels when another consumer needs them. |
+| REQ-ARCH-019 | P0 | Accepted | Simultaneously opened projects and worktrees have isolated runtime/session/asset contexts. |
+| REQ-ARCH-020 | P0 | Accepted | XCP address bindings are coupled to artifact, firmware/context and session generations. |
+| REQ-ARCH-021 | P0 | Accepted | Stale address bindings cannot be used to perform ECU writes. |
+| REQ-ARCH-022 | P1 | Accepted | Clock correlations preserve source domain, uncertainty, drift and validity intervals. |
+| REQ-ARCH-023 | P0 | Accepted | External native plugin ABI is explicit and versioned rather than relying on unstable Rust ABI. |
+| REQ-ARCH-024 | P0 | Accepted | Plugin manifests declare identity, compatibility, capabilities and required permissions. |
+| REQ-ARCH-025 | P1 | Accepted | Plugin consumers have bounded processing/input/output resources with observable failures. |
+| REQ-ARCH-026 | P1 | Accepted | Missing or incompatible plugins yield diagnostics and recoverable UI state. |
+| REQ-ARCH-027 | P0 | Accepted | Slint views consume bounded application view models, not capture queues directly. |
+| REQ-ARCH-028 | P0 | Accepted | GUI updates are coalesced and cannot enqueue unlimited event-loop callbacks. |
+| REQ-ARCH-029 | P1 | Accepted | Third-party UI panels respect Slint thread ownership, lifecycle and subscription ownership. |
+| REQ-ARCH-030 | P0 | Accepted | Critical services have typed lifecycle, shutdown and fault states. |
+| REQ-ARCH-031 | P0 | Accepted | Shutdown stops unsafe TX, drains/finalizes recorder when possible and reports failed finalization. |
+| REQ-ARCH-032 | P0 | Accepted | Driver/capture gaps, decoder gaps, recorder drops and history eviction have distinct statuses. |
+| REQ-ARCH-033 | P1 | Accepted | Services expose machine-readable throughput, latency, queue, memory and error metrics. |
+| REQ-ARCH-034 | P1 | Accepted | Virtual providers support deterministic end-to-end and failure-injection testing. |
+| REQ-ARCH-035 | P1 | Accepted | Benchmarks enforce agreed performance targets under documented Windows/Linux reference conditions. |
+| REQ-ARCH-036 | P1 | Accepted | Runtime caches/records and machine-specific state are outside ECU worktrees by default. |
+| REQ-ARCH-037 | P0 | Accepted | Users can configure application-managed RAM budgets independently of disk retention and recording size, and inspect active limits and observed process memory. |
 
 ## 15. Acceptance tests
 

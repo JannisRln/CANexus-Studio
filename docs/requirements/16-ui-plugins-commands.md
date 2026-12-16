@@ -1,5 +1,7 @@
 # Dockable Plugin Panels and Configurable Commands
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Accepted product decisions and proposed design
 
 ## Accepted requirements
@@ -15,13 +17,13 @@ Built-in widgets and external plugin panels share a catalog and instance lifecyc
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-PLG-013 | Proposed | UI plugin panel contracts expose stable panel IDs, state serialization, lifecycle notifications and capability limits. |
-| REQ-PLG-014 | Proposed | Docked/floating panel re-instantiation does not own or reset protocol session state; missing plugin panels leave recoverable placeholders. |
-| REQ-CMD-002 | Proposed | Commands carry stable IDs, argument schemas, availability conditions, user-visible descriptions and permission requirements. |
-| REQ-CMD-003 | Proposed | Keybindings resolve conflicts predictably across scopes and provide an editor showing collisions. |
-| REQ-CMD-004 | Proposed | Macros compose existing commands asynchronously and support cancellation/timeout and logs; privilege checks apply to each action. |
+| REQ-PLG-013 | Accepted | UI plugin panel contracts expose stable panel IDs, state serialization, lifecycle notifications and capability limits. |
+| REQ-PLG-014 | Accepted | Docked/floating panel re-instantiation does not own or reset protocol session state; missing plugin panels leave recoverable placeholders. |
+| REQ-CMD-002 | Accepted | Commands carry stable IDs, argument schemas, availability conditions, user-visible descriptions and permission requirements. |
+| REQ-CMD-003 | Accepted | Keybindings resolve conflicts predictably across scopes and provide an editor showing collisions. |
+| REQ-CMD-004 | Accepted | Macros compose existing commands asynchronously and support cancellation/timeout and logs; privilege checks apply to each action. |
 | REQ-CMD-005 | Proposed | Local command/UI customization is user-specific; explicitly shared presets may be stored inside the single portable project file. |
-| REQ-CMD-006 | Proposed | Command palette, toolbar, menus, context menus, scripts and future remote APIs call the same command dispatcher instead of reimplementing actions. |
+| REQ-CMD-006 | Accepted | Command palette, toolbar, menus, context menus, scripts and future remote APIs call the same command dispatcher instead of reimplementing actions. |
 
 ## Acceptance criteria
 

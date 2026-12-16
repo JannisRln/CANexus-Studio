@@ -1,5 +1,7 @@
 # ADR-009 — High-Performance CAN Trace Viewer
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Decision direction:** Confirmed in discussion (2026-11-08)  
 **Detailed requirements:** Proposed · **Revision:** 1.0  
 **Related:** [CAN Analyzer](03-can-analyzer.md), [Trace Viewer](06-trace-viewer.md), [Transmission, Triggers and Replay](10-transmission-trigger-replay.md), [UX & Performance](02-ux-performance.md), [Unified Signal Explorer](07-signal-workspace.md), [ADR-007](19-adr-007-elf-dwarf-symbol-calibration.md)
@@ -158,36 +160,36 @@ Preserve all existing `REQ-TRACE-001` through `028` without reusing IDs. The fol
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-TRACE-029 | P0 | Proposed | Raw CAN frames and derived protocol events are displayed hierarchically. |
-| REQ-TRACE-030 | P0 | Proposed | Every decoded event references its available source frames with provenance. |
-| REQ-TRACE-031 | P0 | Proposed | One raw frame may have multiple distinct decoder interpretations without modification. |
-| REQ-TRACE-032 | P1 | Proposed | Protocol plugins contribute typed events, protocol fields and grouping keys. |
-| REQ-TRACE-033 | P1 | Proposed | Incomplete, timed-out and malformed protocol transactions remain observable. |
-| REQ-TRACE-034 | P1 | Proposed | Stored raw frames can be decoded later without reacquiring hardware traffic. |
-| REQ-TRACE-035 | P0 | Proposed | Provide byte-level diff for two CAN/CAN FD frames. |
-| REQ-TRACE-036 | P1 | Proposed | Highlight changed bits and differing payload lengths. |
-| REQ-TRACE-037 | P1 | Proposed | Compare raw and physical decoded signal values, with decoder compatibility checks. |
-| REQ-TRACE-038 | P1 | Proposed | Compare with previous occurrence, a selected event or a pinned baseline. |
-| REQ-TRACE-039 | P1 | Proposed | Diff results show time delta, source and interpretation provenance. |
-| REQ-TRACE-040 | P1 | Proposed | Statistics reside in an independent dockable panel, synchronized with Trace navigation. |
-| REQ-TRACE-041 | P1 | Proposed | Provide message counts, rates, cycle-time statistics and windowed measurements. |
-| REQ-TRACE-042 | P1 | Proposed | Support explicit periodicity, jitter and timeout rules. |
-| REQ-TRACE-043 | P1 | Proposed | Statistics expose data scope, time quality and effects of missing data. |
-| REQ-TRACE-044 | P1 | Proposed | Navigate between Trace, Statistics and Plot using event/time references. |
-| REQ-TRACE-045 | P0 | Proposed | Provide a configurable, memory-bounded shared trace RAM ring buffer. |
-| REQ-TRACE-046 | P1 | Proposed | Support optional indexed disk-backed trace history. |
-| REQ-TRACE-047 | P0 | Proposed | Query trace data through virtualized, paginated slices rather than allocating GUI objects per event. |
-| REQ-TRACE-048 | P1 | Proposed | Perform indexing, search and large sorts asynchronously with cancellation and stale-query suppression. |
-| REQ-TRACE-049 | P0 | Proposed | View filters never implicitly modify raw capture or persisted recording. |
-| REQ-TRACE-050 | P1 | Proposed | Differentiate history eviction, capture drops, decoding gaps and recorder drops. |
-| REQ-TRACE-051 | P1 | Proposed | Multiple independent trace panels share a history source but retain separate view state. |
-| REQ-TRACE-052 | P1 | Proposed | Hierarchy-aware filtering supports direct matches, ancestor context and related-frame inclusion. |
-| REQ-TRACE-053 | P0 | Proposed | Chronological and Fixed/Overwrite are the two primary Trace modes; statistics are separate. |
-| REQ-TRACE-054 | P0 | Proposed | Pause View, Follow Live and Jump to Live never stop capture or recording. |
-| REQ-TRACE-055 | P1 | Proposed | Protocol Inspector and Difference View are dockable and synchronizable. |
-| REQ-TRACE-056 | P1 | Proposed | Allow switching between raw and symbolic representations without mutating events. |
-| REQ-TRACE-057 | P1 | Proposed | Support reusable local presets for highlights, filters and column configuration. |
-| REQ-TRACE-058 | P1 | Proposed | GUI holds only visible rows plus bounded prefetch, never entire recorded histories. |
+| REQ-TRACE-029 | P0 | Accepted | Raw CAN frames and derived protocol events are displayed hierarchically. |
+| REQ-TRACE-030 | P0 | Accepted | Every decoded event references its available source frames with provenance. |
+| REQ-TRACE-031 | P0 | Accepted | One raw frame may have multiple distinct decoder interpretations without modification. |
+| REQ-TRACE-032 | P1 | Accepted | Protocol plugins contribute typed events, protocol fields and grouping keys. |
+| REQ-TRACE-033 | P1 | Accepted | Incomplete, timed-out and malformed protocol transactions remain observable. |
+| REQ-TRACE-034 | P1 | Accepted | Stored raw frames can be decoded later without reacquiring hardware traffic. |
+| REQ-TRACE-035 | P0 | Accepted | Provide byte-level diff for two CAN/CAN FD frames. |
+| REQ-TRACE-036 | P1 | Accepted | Highlight changed bits and differing payload lengths. |
+| REQ-TRACE-037 | P1 | Accepted | Compare raw and physical decoded signal values, with decoder compatibility checks. |
+| REQ-TRACE-038 | P1 | Accepted | Compare with previous occurrence, a selected event or a pinned baseline. |
+| REQ-TRACE-039 | P1 | Accepted | Diff results show time delta, source and interpretation provenance. |
+| REQ-TRACE-040 | P1 | Accepted | Statistics reside in an independent dockable panel, synchronized with Trace navigation. |
+| REQ-TRACE-041 | P1 | Accepted | Provide message counts, rates, cycle-time statistics and windowed measurements. |
+| REQ-TRACE-042 | P1 | Accepted | Support explicit periodicity, jitter and timeout rules. |
+| REQ-TRACE-043 | P1 | Accepted | Statistics expose data scope, time quality and effects of missing data. |
+| REQ-TRACE-044 | P1 | Accepted | Navigate between Trace, Statistics and Plot using event/time references. |
+| REQ-TRACE-045 | P0 | Accepted | Provide a configurable, memory-bounded shared trace RAM ring buffer. |
+| REQ-TRACE-046 | P1 | Accepted | Support optional indexed disk-backed trace history. |
+| REQ-TRACE-047 | P0 | Accepted | Query trace data through virtualized, paginated slices rather than allocating GUI objects per event. |
+| REQ-TRACE-048 | P1 | Accepted | Perform indexing, search and large sorts asynchronously with cancellation and stale-query suppression. |
+| REQ-TRACE-049 | P0 | Accepted | View filters never implicitly modify raw capture or persisted recording. |
+| REQ-TRACE-050 | P1 | Accepted | Differentiate history eviction, capture drops, decoding gaps and recorder drops. |
+| REQ-TRACE-051 | P1 | Accepted | Multiple independent trace panels share a history source but retain separate view state. |
+| REQ-TRACE-052 | P1 | Accepted | Hierarchy-aware filtering supports direct matches, ancestor context and related-frame inclusion. |
+| REQ-TRACE-053 | P0 | Accepted | Chronological and Fixed/Overwrite are the two primary Trace modes; statistics are separate. |
+| REQ-TRACE-054 | P0 | Accepted | Pause View, Follow Live and Jump to Live never stop capture or recording. |
+| REQ-TRACE-055 | P1 | Accepted | Protocol Inspector and Difference View are dockable and synchronizable. |
+| REQ-TRACE-056 | P1 | Accepted | Allow switching between raw and symbolic representations without mutating events. |
+| REQ-TRACE-057 | P1 | Accepted | Support reusable local presets for highlights, filters and column configuration. |
+| REQ-TRACE-058 | P1 | Accepted | GUI holds only visible rows plus bounded prefetch, never entire recorded histories. |
 
 The confirmed product choices are recorded above; granular requirements and performance thresholds await acceptance. Statistics are **not** a third Trace display mode. This supersedes any earlier suggestion of an integrated Statistics mode, not the accepted chronological/fixed decision.
 

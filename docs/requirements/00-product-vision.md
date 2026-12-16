@@ -1,5 +1,7 @@
 # Product Vision & Scope
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Status:** Mixed · **Revision:** 0.7
 
 ## Vision
@@ -25,12 +27,12 @@ CANexus-Studio is a standalone engineering desktop application for observing, de
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-SYS-001 | P0 | Proposed | The application must function without Internet access for normal local workflows. |
-| REQ-SYS-002 | P0 | Proposed | A slow UI, optional plugin, or reader must not silently compromise recording or protocol processing. |
-| REQ-SYS-003 | P0 | Proposed | Windows/Linux differences must be isolated behind platform/HAL services. |
-| REQ-SYS-004 | P1 | Proposed | Users must be able to run common CAN tasks without writing scripts. |
-| REQ-SYS-005 | P1 | Proposed | Power users must be able to automate workflows via stable application APIs. |
-| REQ-SYS-006 | P0 | Proposed | Application failures must produce actionable diagnostics without modifying ECU sources. |
+| REQ-SYS-001 | P0 | Accepted | The application must function without Internet access for normal local workflows. |
+| REQ-SYS-002 | P0 | Accepted | A slow UI, optional plugin, or reader must not silently compromise recording or protocol processing. |
+| REQ-SYS-003 | P0 | Accepted | Windows/Linux differences must be isolated behind platform/HAL services. |
+| REQ-SYS-004 | P1 | Accepted | Users must be able to run common CAN tasks without writing scripts. |
+| REQ-SYS-005 | P1 | Accepted | Power users must be able to automate workflows via stable application APIs. |
+| REQ-SYS-006 | P0 | Accepted | Application failures must produce actionable diagnostics without modifying ECU sources. |
 
 ## Candidate product areas
 

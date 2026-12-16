@@ -1,6 +1,8 @@
 # User Experience & Performance
 
-**Status:** Proposed · **Revision:** 0.7
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
+**Status:** Accepted (owner review 2026-12-16) · **Revision:** 0.7
 
 ## Principle
 
@@ -12,18 +14,18 @@ Performance includes both high-throughput CAN processing **and perceived respons
 
 | ID | Priority | Status | Requirement |
 |---|---|---|---|
-| REQ-UX-001 | P0 | Proposed | The UI event thread does not perform blocking hardware I/O, file indexing or protocol operations. |
-| REQ-UX-002 | P0 | Proposed | Main window becomes interactive before optional project scans complete. |
-| REQ-UX-003 | P0 | Proposed | Trace displays use virtualization, view-level batching and demand-driven data access. |
-| REQ-UX-004 | P0 | Proposed | Dock panels, split views and tabs support saved/restored layouts. |
-| REQ-UX-005 | P1 | Proposed | The user can switch workspaces without restarting recordings or protocol sessions. |
-| REQ-UX-006 | P1 | Proposed | Long operations expose progress, error and cancellation when safe. |
-| REQ-UX-007 | P1 | Proposed | Common operations are keyboard accessible, discoverable and reversible where appropriate. |
-| REQ-UX-008 | P1 | Proposed | Search, filtering and sorting large traces must not freeze unrelated panels. |
-| REQ-UX-009 | P1 | Proposed | Floating/multi-monitor window behavior is validated on both supported OSes. |
-| REQ-UX-010 | P1 | Proposed | UI performance is continuously measured with repeatable representative datasets. |
-| REQ-UX-012 | P0 | Proposed | Visible desktop views repaint on input, timers or new view data within configured update budgets. Idle and hidden views avoid recurring rendering work without a source of change. |
-| REQ-UX-013 | P1 | Proposed | The desktop restores versioned project workspace layouts from discovered page files (ADR-014) (application-local layouts are explicit demo fixtures only), across viewport changes, and reports a recoverable state for unavailable monitors or panels. Machine-specific monitor placement remains local. See REQ-PROJ-011. |
+| REQ-UX-001 | P0 | Accepted | The UI event thread does not perform blocking hardware I/O, file indexing or protocol operations. |
+| REQ-UX-002 | P0 | Accepted | Main window becomes interactive before optional project scans complete. |
+| REQ-UX-003 | P0 | Accepted | Trace displays use virtualization, view-level batching and demand-driven data access. |
+| REQ-UX-004 | P0 | Accepted | Dock panels, split views and tabs support saved/restored layouts. |
+| REQ-UX-005 | P1 | Accepted | The user can switch workspaces without restarting recordings or protocol sessions. |
+| REQ-UX-006 | P1 | Accepted | Long operations expose progress, error and cancellation when safe. |
+| REQ-UX-007 | P1 | Accepted | Common operations are keyboard accessible, discoverable and reversible where appropriate. |
+| REQ-UX-008 | P1 | Accepted | Search, filtering and sorting large traces must not freeze unrelated panels. |
+| REQ-UX-009 | P1 | Accepted | Floating/multi-monitor window behavior is validated on both supported OSes. |
+| REQ-UX-010 | P1 | Accepted | UI performance is continuously measured with repeatable representative datasets. |
+| REQ-UX-012 | P0 | Accepted | Visible desktop views repaint on input, timers or new view data within configured update budgets. Idle and hidden views avoid recurring rendering work without a source of change. |
+| REQ-UX-013 | P1 | Accepted | The desktop restores versioned project workspace layouts from discovered page files (ADR-014) (application-local layouts are explicit demo fixtures only), across viewport changes, and reports a recoverable state for unavailable monitors or panels. Machine-specific monitor placement remains local. See REQ-PROJ-011. |
 | REQ-UX-015 | P0 | Accepted | Projects contain ordered, user-created named pages, each with its own dock tree and independently identified widget instances. New or root-only projects start without pages or widgets; any future standard templates must be opt-in, not special fixed views. |
 | REQ-UX-016 | P0 | Accepted | Built-in and plugin widgets use one catalog and instance lifecycle. Users can add, rename, duplicate, move between pages, dock, maximize, close, and restore widgets independently; eligible widgets and pages may float subject to native platform capability. |
 | REQ-UX-017 | P0 | Accepted | Page/widget lifecycle is independent from capture, protocol sessions and recorders. Invisible widgets do not request regular rendering; optional links synchronize time cursor or selection without coupling widget lifetimes. |

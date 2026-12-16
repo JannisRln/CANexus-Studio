@@ -1,5 +1,7 @@
 # Python Workers, Test Functions and External Editors
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Accepted product decisions and proposed execution details
 
 ## Accepted requirements
@@ -10,17 +12,17 @@
 | REQ-SCR-023 | P1 | Accepted | Use external editors such as VS Code for Python editing; a full in-app Python editor is not required. |
 | REQ-TEST-001 | P1 | Accepted | Organize automated tests as Python files containing test functions, callable from the GUI or headless CLI. |
 
-## Proposed detailed requirements
+## Detailed requirements (accepted 2026-12-16)
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-SCR-024 | Proposed | Each worker has its own process lifecycle, bounded event/command queues, monitored resource use, cancellation and crash reporting. |
-| REQ-SCR-025 | Proposed | Permission boundaries cover transmit, diagnostics, calibration, flashing, filesystem and network capabilities; worker separation alone does not provide an OS security sandbox. |
-| REQ-SCR-026 | Proposed | An Open-in-External-Editor command opens existing script files by their resolved path, without generating a mandatory project-side editor configuration. |
-| REQ-TEST-002 | Proposed | Discover Python test functions by a documented naming/metadata convention; avoid a mandatory CANexus-specific test directory. |
-| REQ-TEST-003 | Proposed | Tests receive declared fixtures for virtual transport, protocols, sessions and assertions and yield structured pass/fail/skip/error results. |
-| REQ-TEST-004 | Proposed | GUI and CLI use the same discovery/execution engine and return consistent test identities, logs and outcomes. |
-| REQ-TEST-005 | Proposed | Timers and resource cleanup are deterministic for virtual-device tests; operations on real hardware use explicit capability guards. |
+| REQ-SCR-024 | Accepted | Each worker has its own process lifecycle, bounded event/command queues, monitored resource use, cancellation and crash reporting. |
+| REQ-SCR-025 | Accepted | Permission boundaries cover transmit, diagnostics, calibration, flashing, filesystem and network capabilities; worker separation alone does not provide an OS security sandbox. |
+| REQ-SCR-026 | Accepted | An Open-in-External-Editor command opens existing script files by their resolved path, without generating a mandatory project-side editor configuration. |
+| REQ-TEST-002 | Accepted | Discover Python test functions by a documented naming/metadata convention; avoid a mandatory CANexus-specific test directory. |
+| REQ-TEST-003 | Accepted | Tests receive declared fixtures for virtual transport, protocols, sessions and assertions and yield structured pass/fail/skip/error results. |
+| REQ-TEST-004 | Accepted | GUI and CLI use the same discovery/execution engine and return consistent test identities, logs and outcomes. |
+| REQ-TEST-005 | Accepted | Timers and resource cleanup are deterministic for virtual-device tests; operations on real hardware use explicit capability guards. |
 
 ## Acceptance criteria
 

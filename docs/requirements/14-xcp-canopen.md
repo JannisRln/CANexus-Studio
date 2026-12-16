@@ -1,5 +1,7 @@
 # XCP Calibration and CANopen Network Management
 
+> **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
+
 **Revision:** 0.7 · **Status:** Accepted long-term product scope, proposed detail
 
 ## Accepted requirements
@@ -14,13 +16,13 @@
 
 | ID | Status | Requirement |
 |---|---|---|
-| REQ-XCP-008 | Proposed | Each XCP session is linked to a specific logical transport endpoint, ELF artifact and/or optional A2L description, optional metadata and identity-matching status. |
-| REQ-XCP-009 | Proposed | Compatibility checking uses available ECU identification/fingerprint and ELF build identity or applicable optional A2L version metadata under an explicitly configured identity contract; inconclusive results are distinguished from confirmed mismatches. |
-| REQ-XCP-010 | Proposed | Automated calibration has limits, validation, progress reporting, write permissions, dry-run/simulation where feasible and rollback only when supported by the ECU. |
-| REQ-XCP-011 | Proposed | Calibration objects, curves and maps expose raw and physical representation, conversion and write/compare status. |
-| REQ-OPEN-007 | Proposed | CANopen nodes are discovered and shown by Node-ID with NMT state, Heartbeat, PDO/SDO activity, EMCY and available EDS/DCF mapping. |
-| REQ-OPEN-008 | Proposed | Configuration changes via SDO/NMT are gated by explicit transmission authorization, device capabilities and known operational state. |
-| REQ-OPEN-009 | Proposed | Network management supports save/restore configuration only when supported by the device; changed settings and errors are auditable. |
+| REQ-XCP-008 | Accepted | Each XCP session is linked to a specific logical transport endpoint, ELF artifact and/or optional A2L description, optional metadata and identity-matching status. |
+| REQ-XCP-009 | Accepted | Compatibility checking uses available ECU identification/fingerprint and ELF build identity or applicable optional A2L version metadata under an explicitly configured identity contract; inconclusive results are distinguished from confirmed mismatches. |
+| REQ-XCP-010 | Accepted | Automated calibration has limits, validation, progress reporting, write permissions, dry-run/simulation where feasible and rollback only when supported by the ECU. |
+| REQ-XCP-011 | Accepted | Calibration objects, curves and maps expose raw and physical representation, conversion and write/compare status. |
+| REQ-OPEN-007 | Accepted | CANopen nodes are discovered and shown by Node-ID with NMT state, Heartbeat, PDO/SDO activity, EMCY and available EDS/DCF mapping. |
+| REQ-OPEN-008 | Accepted | Configuration changes via SDO/NMT are gated by explicit transmission authorization, device capabilities and known operational state. |
+| REQ-OPEN-009 | Accepted | Network management supports save/restore configuration only when supported by the device; changed settings and errors are auditable. |
 
 ## Acceptance criteria
 

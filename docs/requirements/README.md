@@ -34,11 +34,11 @@
 16. [Python Workers & Tests](15-python-tests-editor.md)
 17. [Dockable UI Plugins & Commands](16-ui-plugins-commands.md)
 18. [v0.7 Decisions & Architecture Conflict Register](17-decisions-v0.7.md)
-19. [ADR-006 — Project Configuration & Path Resolution (Proposed)](18-project-configuration-path-resolution.md)
+19. [ADR-006 — Project Configuration & Path Resolution (Accepted 2026-12-16)](18-project-configuration-path-resolution.md)
 20. [ADR-007 — ELF/DWARF Symbols, Metadata, Dashboards & XCP](19-adr-007-elf-dwarf-symbol-calibration.md)
-21. [ADR-009 — High-Performance CAN Trace Viewer (Proposed detail)](20-adr-009-high-performance-can-trace.md)
-22. [ADR-010 — Unified Measurement & Calibration Workspace UX (Proposed detail)](21-adr-010-measurement-calibration-workspace-ux.md)
-23. [ADR-011 — High-Performance Core Architecture & Data Flow (Proposed detail)](22-adr-011-high-performance-core-architecture.md)
+21. [ADR-009 — High-Performance CAN Trace Viewer (Accepted detail 2026-12-16)](20-adr-009-high-performance-can-trace.md)
+22. [ADR-010 — Unified Measurement & Calibration Workspace UX (Accepted detail 2026-12-16)](21-adr-010-measurement-calibration-workspace-ux.md)
+23. [ADR-011 — High-Performance Core Architecture & Data Flow (Accepted detail 2026-12-16)](22-adr-011-high-performance-core-architecture.md)
 24. [ADR-008 — Central Measurement Engine (Accepted 2026-12-16)](23-adr-008-central-measurement-engine.md)
 25. [AI-Native Integration, MCP & Agent-Driven Engineering Workflows (Proposed)](24-ai-native-mcp-integration.md)
 26. [CAN Signal Generator & XCP Readiness (Post-v1)](27-can-signal-generator-xcp-readiness.md)
@@ -112,3 +112,8 @@ See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted produc
 ## Owner-accepted central measurement engine (2026-12-16)
 
 - [ADR-008](23-adr-008-central-measurement-engine.md) and REQ-MEAS-001–030 accepted (DEV-DEC-042): one source-qualified measurement model and provider layer for CAN/DBC, XCP, UDS, CANopen, replay and scripts, consumed by Graphics, Numeric, tables, recording and Python. No implementation or verification status is implied.
+
+## Owner requirement review (2026-12-16)
+
+- [DEV-DEC-043](../development/DECISIONS.md): 360 previously Proposed requirements accepted with their listed priorities, plus the ADR-007 detail requirements (REQ-ELF/SYM/META/DASH/XCP-ELF/PROJ-013/014). References to Slint read as the egui/eframe/Craft desktop. Still Proposed pending discussion: REQ-HAL-003, REQ-CAN-014, REQ-TX-018, REQ-OPEN-005, REQ-PLG-006, REQ-CMD-005, REQ-SCR-031, REQ-DASH-006 and the AI/MCP feature scope (all REQ-AI except the protective REQ-AI-002/027–032/035). Proposed performance targets and the analysis release baseline remain benchmark-gated proposals. No requirement became Implemented or Verified.
+

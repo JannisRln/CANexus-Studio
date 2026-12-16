@@ -2,7 +2,7 @@
 
 **Decision status:** Accepted direction (2026-11-08); ELF-first scope with optional A2L confirmed by owner 2026-12-05
 
-**Detailed requirements status:** Proposed · **Revision:** 1.4
+**Detailed requirements status:** Accepted (owner review 2026-12-16, DEV-DEC-043) except REQ-DASH-006, which awaits discussion · **Revision:** 1.4
 
 **Related:** [Project Model](01-project-model.md), [Signal Explorer](07-signal-workspace.md), [XCP and CANopen](14-xcp-canopen.md), [ADR-006 Paths](18-project-configuration-path-resolution.md)
 
@@ -151,7 +151,7 @@ Proposed reusable services / crates:
 
 External plugins consume versioned services, not unstable internal Rust types. ELF indexing, symbol searches and dashboard loading must not block recording or the GUI; use project-scoped, invalidatable resident caches and lazy views. The owner-approved REQ-XCP-UX-019 removes fixed firmware/catalog size ceilings from the ordinary workflow; actual allocation failures and malformed structures remain errors, explicit caller budgets remain available, and rolling measurement limits are unchanged.
 
-## Requirements (proposed detail)
+## Requirements (accepted detail, owner review 2026-12-16; REQ-DASH-006 open)
 
 | ID | Priority | Requirement |
 |---|---|---|
