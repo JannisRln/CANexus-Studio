@@ -62,7 +62,10 @@ fn config() -> Config {
         legacy_max: 1_000_000,
         min_samples: 10,
         min_time: Duration::from_millis(300),
-        json: std::path::PathBuf::from("target/signal-engine-bench.json"),
+        json: std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/signal-engine-bench.json"
+        )),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {

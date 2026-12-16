@@ -110,5 +110,5 @@ versus scalar fuzzy subsequence), `parallel`, `cache` (cold versus page
 hit), `incremental`, `topk`, `arrays` (lazy element queries), `persist`
 and `cancel`. Datasets are generated deterministically (`fixture::dataset`,
 flat and array shapes). Results are written to
-`target/signal-engine-bench.json`. Results and profiling evidence:
+the workspace `target/signal-engine-bench.json`. Results and profiling evidence:
 [DEV-045](../../docs/development/DEV-045-signal-engine.md).
