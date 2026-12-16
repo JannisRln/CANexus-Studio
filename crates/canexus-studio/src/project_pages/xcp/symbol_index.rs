@@ -5,7 +5,7 @@ use super::{
 };
 use canexus_core::{
     symbol_search::{Fields, Hit, Options, Query},
-    xcp::hierarchy,
+    xcp::{hierarchy, identity::ElfIdentityError},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,6 +89,7 @@ pub(super) struct Index {
     pub impact: BTreeMap<String, Impact>,
     pub a2l_warning: Option<String>,
     build_id: Option<Vec<u8>>,
+    pub build_identity_error: Option<ElfIdentityError>,
     monitor: canexus_project::ElfRevisionMonitor,
 }
 
@@ -113,9 +114,13 @@ impl Index {
             .ok_or("ELF resource is missing or ambiguous. Reload the project.")?;
         let artifact = ElfArtifact::load(project, resource, MAX_ELF_BYTES)
             .map_err(|e| format!("ELF snapshot: {e:?}"))?;
-        let build_id = elf_build_id(artifact.bytes())
-            .map_err(|e| format!("ELF build identity: {e:?}"))?
-            .map(<[u8]>::to_vec);
+        // Offline symbol resolution does not establish ECU build identity.
+        // Keep malformed notes visible without blocking independent DWARF parsing.
+        // Never expose a partial or guessed build ID to the live-operation gates.
+        let (build_id, build_identity_error) = match elf_build_id(artifact.bytes()) {
+            Ok(id) => (id.map(<[u8]>::to_vec), None),
+            Err(error) => (None, Some(error)),
+        };
         let mut owners = Owners::load(project, path)?;
         let (names, a2l_warning) = match owners.a2l(project) {
             Ok(names) => (names, None),
@@ -133,6 +138,7 @@ impl Index {
                 owners,
                 complete: false,
                 build_id,
+                build_identity_error,
                 monitor: artifact.monitor(),
                 scanned: 0,
                 streaming: false,

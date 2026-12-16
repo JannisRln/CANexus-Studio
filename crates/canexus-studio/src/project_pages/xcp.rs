@@ -1694,6 +1694,68 @@ mod tests {
     }
 
     #[test]
+    fn vendor_note_does_not_block_offline_dwarf_search_or_resolution() {
+        use canexus_core::xcp::identity::ElfIdentityError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(
+            &manifest,
+            "schema_version = 1\n[project]\nname = \"ecu\"\n[resources]\nelf = [\"firmware.elf\"]\n",
+        )
+        .unwrap();
+        let path = dir.path().join("firmware.elf");
+        let bytes = fixture::vendor_note_fixture(0x2000);
+        assert_eq!(elf_build_id(&bytes), Err(ElfIdentityError::InvalidNote));
+        std::fs::write(&path, bytes).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let selection = Selection {
+            root: "speed".into(),
+            unit: "motor.c".into(),
+            scope: Vec::new(),
+            ..Default::default()
+        };
+        let request = Request {
+            marked: Default::default(),
+            artifact: "firmware.elf".into(),
+            filter: "speed".into(),
+            view: Default::default(),
+            offset: 0,
+            selected: vec![selection.clone()],
+        };
+        let page = inspect(&project, request.clone()).unwrap();
+        assert_eq!(page.total, 1);
+        assert!(page.index.complete);
+        assert_eq!(page.facts(&selection).unwrap().as_ref().unwrap().bytes, 4);
+        assert!(page.build_id.is_none());
+        assert_eq!(
+            page.index.build_identity_error,
+            Some(ElfIdentityError::InvalidNote)
+        );
+        let cached = symbol_index::inspect(
+            None,
+            request.clone(),
+            Some(page.index.clone()),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(cached.total, page.total);
+        assert!(cached.build_id.is_none());
+        assert_eq!(
+            cached.index.build_identity_error,
+            page.index.build_identity_error
+        );
+
+        // A new revision with a valid build ID must clear the old diagnostic.
+        std::fs::write(&path, fixture::identified_fixture(0x3000)).unwrap();
+        assert!(inspect(&project, request.clone()).is_err());
+        let reloaded = canexus_project::load(&manifest).unwrap();
+        let page = inspect(&reloaded, request).unwrap();
+        assert_eq!(page.build_id.as_deref(), Some(&[0xab, 0xcd][..]));
+        assert!(page.index.build_identity_error.is_none());
+    }
+
+    #[test]
     fn actual_project_elf_catalog_resolves_static_scalars_and_rejects_ambiguous_or_dynamic() {
         let dir = tempfile::tempdir().unwrap();
         let manifest = dir.path().join("canexus.toml");
