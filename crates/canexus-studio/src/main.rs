@@ -457,8 +457,8 @@ impl Trace {
         controls.parse_filters()?;
         if let Some(query) = &snapshot.query[index] {
             if self.changed_only() {
-                // A whole-history query keeps no previous frame, so every
-                // row would be hidden as not comparable.
+                // Changed-only requires filtering the whole result before
+                // pagination, not merely filtering the materialised page.
                 return Err(CHANGED_ONLY_QUERY);
             }
             return Ok(snapshot
@@ -471,9 +471,8 @@ impl Trace {
                     count: stat.count,
                     cycle_ticks: stat.cycle_ticks,
                     delta_ns: stat.delta_ns,
-                    // A whole-history query keeps no previous frame.
-                    previous: None,
-                    gap_since_previous: false,
+                    previous: stat.previous.as_ref(),
+                    gap_since_previous: stat.gap_since_previous,
                 })
                 .collect());
         }
