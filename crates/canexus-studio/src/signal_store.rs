@@ -1588,12 +1588,7 @@ mod tests {
         let (_, _, dbc) = demo_state(8);
         hub.with_state(|state| {
             state.set_dbc(Arc::clone(&dbc));
-            select(
-                state,
-                &dbc,
-                CanId::standard(0x123).unwrap(),
-                "Throttle",
-            );
+            select(state, &dbc, CanId::standard(0x123).unwrap(), "Throttle");
         });
         let template = hub.feed(FeedOrigin::Live);
         let old = template.bind_fixture();
