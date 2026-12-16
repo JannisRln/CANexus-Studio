@@ -287,3 +287,242 @@ Acceptance tests cover inert project load, enable/disable launch fencing, bounde
 ## Write Console messages: `canexus.write`
 
 Owner decision 2026-12-13. `canexus.write(text, level="info")` sends a message to the application's Write Console; level is `"info"`, `"warning"` or `"error"` (anything else raises `ValueError` in the worker). The text is converted with `str()`, bounded to 1024 UTF-8 bytes (further shortened if its JSON-escaped form would exceed the 4096-byte control request) and truncated with a `...[truncated]` marker instead of failing. The host re-validates level and length, stores messages in a bounded per-run queue (1024 messages; the newest message is dropped and counted when full) and replies immediately, so neither the worker nor acquisition blocks. Rust API: `ScriptEngine::read_messages(id, max)` drains in write order (`ScriptMessage { level, text, seq }`; `seq` gaps indicate drops) and `message_status(id)` returns `{ pending, dropped }`. The CLI test runner prints drained messages as `[LEVEL] text` on stderr (stdout carries the report). Optional mirroring of all `print` output is separate work. Test: `sdk_write_delivers_bounded_ordered_messages` (Python, `--ignored`).
+
+## Cooperative callback stop boundary (2026-12-15)
+
+Partial REQ-SCR-030/036 regression fix. In `canexus.run()`, the stop predicate is checked before invoking a frame callback after decoded signal or signal-loss callbacks. If the predicate requests stop, no subsequent frame callback is invoked; already consumed page data and cache updates are retained under the existing cursor semantics. This is cooperative dispatch cancellation, not forced interruption of an executing Python callback or revocation of a host permission. Raw CAN-only dispatch gains no additional predicate check. The existing real CPython virtual-CAN regression `sdk_can_callbacks_report_overflow_and_revoke` now stops from a decoded error sample and asserts that the pending frame callback is not invoked; cache provenance and subsequent revocation assertions remain intact. Exact-head workspace and script-engine CI are required; no requirement status changes.
+
+### Follow-up: post-wait cancellation boundary (2026-12-15)
+
+Partial REQ-SCR-030/036/037 regression fix on the same PR #443. Both `canexus.run()` and `canexus.run_can_batches()` now check the cooperative stop predicate immediately after a successful data wait and before dispatching loss or batch callbacks. A stop requested by `on_loss` still prevents subsequent batch dispatch. Normal delivery retains loss-before-batch ordering. The already consumed page and cumulative host loss counters are unchanged; cancellation does not restore dequeued data or interrupt an executing callback.
+
+The `CallbackCancellationTests` in `tests/test_python_runtime_qualification.py` cover both JSON and typed batch dispatch with simulated successful waits, cancellation during a wait or loss callback, and ordinary callback order. Locally, copied SDK declarations and these three tests (six subcases) passed under CPython 3.13.5; restoring the preceding ordering reproduced both failures. The existing real CPython virtual CAN regression additionally exercises both IPC paths with cumulative host loss and checks that cancellation suppresses callbacks without hiding the loss from a subsequent run or subscription statistics. Full repository checkout, Cargo and Rustfmt were unavailable locally; exact-head Windows/Linux workspace, script, runtime qualification and applicable smoke workflows remain required. No requirement or task completion promotion.
+
+### Follow-up: byte-bounded nonblocking snapshots (2026-12-15)
+
+Partial REQ-SCR-030/036 regression fix on PR #443. `SignalCache.refresh(max_bytes=...)` previously discarded the requested budget when using its nonblocking snapshot path. `poll_can()` and `poll_signals()` now expose the same optional `max_bytes` parameter as the matching wait APIs (default 65536 bytes, minimum 2560 raw / 16384 decoded). `SignalCache.refresh()` forwards the limit on both paths. Invalid local budgets raise `ValueError` without IPC or cache changes; the host independently rejects invalid budgets before dequeue. The existing conservative page-size calculation and final serialized response bound (including envelope and newline) now apply to snapshots as well as waits. Nonblocking snapshot rate limits, permission checks, shared cursor and loss statistics remain unchanged. Older IPC requests without the optional field retain the default; no new wire version or public SDK stability claim.
+
+Evidence: three `SnapshotBudgetTests` in `tests/test_python_runtime_qualification.py` check default/explicit raw requests, selected DBC/cache snapshot and wait forwarding, and twelve invalid-budget subcases. Copied SDK declarations and the three tests passed locally under CPython 3.13.5 with mocked IPC; restoring the preceding cache/poll dispatch reproduced the missing `max_bytes` request field. A new Rust virtual-CAN fixture `snapshot_budgets_preserve_unconsumed_events_and_wire_bounds` exercises real host serialization, rejects undersized raw/decoded budgets before dequeue, limits the returned page, and confirms ordered delivery of the retained events without independent consumer loss. The existing real CPython virtual-CAN regression also checks explicit/invalid budgets, pending events and cache provenance. Rust fixtures have not run locally; checkout DNS, Cargo and Rustfmt unavailable. Exact-head workspace, Script engine, Python runtime qualification and applicable smoke CI required before integration. No requirement or DEV status promotion.
+
+### Follow-up: retain partial runtime qualification evidence (2026-12-15)
+
+Partial REQ-SCR-034 (Proposed), REQ-SCR-040/041 (Accepted), on PR #443. The worker-local benchmark coordinator previously discarded every completed worker report in a candidate if one future failed. It now retains reports in submission order with a one-based `worker_index`. Failed worker entries contain an error and, for an exited child, its return code, but no invented CPU, RSS or wall-time metrics. A timeout, process/launch failure, malformed report or non-finite numeric data is isolated to that worker. Successful reports, including reports with explicit import/kernel diagnostics, retain their measured fields. Any failed worker or diagnostic still produces a nonzero coordinator exit; startup failures before worker submission retain the existing candidate-level error behavior. The smoke workflow writes emitted JSON before propagating the exit code, forwards stderr and attempts artifact upload even when qualification fails. This is additive internal evidence, not a released report API, live-capture qualification or a profile acceptance claim.
+
+Local CPython 3.13.5 verification used copied coordinator functions and the two new regression methods: an eight-worker fixture (two completed reports, process exit, timeout, malformed JSON, invalid shape, NaN and overflowing exponent) plus three success/failure/diagnostic exit-status subcases. Both methods passed; the previous coordinator reproduced a `CalledProcessError` aborting report collection. The exact CI wrapper was executed against a synthetic failing child and retained its JSON with exit status 1. Full checkout and Rust tools remain unavailable locally; fresh exact-head Windows/Linux workspace, Script engine, Python runtime qualification and applicable smoke workflows remain required. No new edits to SDK event registration, callback dispatch, IPC, or native services in this increment; `feat/DEV-042-python-event-decorators` owns the separate decorator work. Reconcile earlier #443 worker deltas and shared STATUS before integrating that branch. No DEV or requirement status promotion.
+
+## Multi-channel CAN/DBC wait and callbacks (2026-12-15)
+
+Partial REQ-SCR-030/036. This increment stacks the native same-session readiness
+primitive (#451), callback and byte-budget hardening (#443), and the reviewed
+registered handler API (#448). The data stream accepts `wait_can_any` for one
+raw or selectively decoded JSON page from an explicit
+ordered set of 1–8 distinct authorized logical channels. It shares the existing
+per-channel cursor with `wait_can`, `poll_can` and typed CAN batches.
+
+```python
+import canexus
+
+def on_frame(frame):
+    if frame["can_id"] == 0x123:
+        canexus.write(f"{frame['logical_channel']}: {frame['data']}")
+
+def on_loss(channel, total):
+    canexus.write(f"{channel}: {total} lost observations", level="warning")
+
+canexus.run_can_channels(
+    ["CAN1", "CAN2"],
+    on_frame=on_frame,
+    on_loss=on_loss,
+)
+```
+
+The low-level equivalent is
+`wait_can_any(["CAN1", "CAN2"], start_index=0, timeout_ms=1000)`.
+It returns `None` on an empty deadline or a page with the existing raw
+frame metadata, channel-local overflow/pending counters, and
+`next_start_index`. Pass that index to the next wait using the same ordered
+channel set. `run_can_channels` performs this rotation automatically,
+dispatches loss before batch/frame callbacks, and checks cooperative stop
+after each wait and between callbacks. Callback exceptions and nontransient
+IPC errors propagate. `timeout_ms=None` waits to publication/teardown/lease
+expiry; bounded positive deadlines are supported as before. Stop predicates
+bound the wait with `stop_check_ms`, not periodic polling of all channels.
+
+All requested names and grants are validated before any dequeue. The host
+rechecks the exact session/client/source grants after readiness wakeups.
+Revocation of one selected source fails the entire request, not silent
+removal from the selected set. Previously delivered observations cannot be
+recalled. The existing session condition variable handles wakeups; no
+extra subscription, queue, capture path, or polling thread is introduced.
+A response is one channel's page (up to 32 raw frames, or up to four frames
+when any selected channel requests DBC decoding; conservative pre-dequeue
+and final wire byte bounds); ordering is per channel, not a total order
+across unrelated hardware clock domains. Counters describe the selected
+channel, not successful delivery of every Python callback. Timeouts carry
+no channel counters; the independent subscription-stats control API
+remains available. No fixed latency or lossless guarantee is made.
+
+Pass `signals_by_channel={"CAN2": [canexus.signal_key(0x123, "VehicleSpeed")]}`
+to either API to decode explicit signals using the authorized catalog of CAN2;
+other selected channels remain raw. At most 16 distinct channel-specific
+signal identities in total; duplicate, missing, unknown or ambiguous channel
+selections fail before dequeue, as do missing DBC catalogs or invalid keys.
+The existing 4096-byte request bound applies to encoded selectors. Mixed
+requests use the conservative decoded response budget (16384..65536 bytes).
+`run_can_channels` accepts `on_signal(signal, frame)`,
+`on_signal_loss(count, frame)`, and optional worker-monotonic
+`on_timer()`/`interval_ms`. Loss precedes batch, then decoded omission and
+signal callbacks, then the frame callback; cancellation is checked between
+these boundaries. All new callbacks share the reviewed synchronous handler
+contract below. Signal omissions without a handler fail if signal callbacks
+are requested. Typed multi-channel binary pages, bus-state/error-frame
+subscriptions and deterministic native engineering jobs remain follow-ups.
+The legacy single-channel callback, polling and batch APIs remain unchanged.
+Do not run competing loops over the same subscription cursor.
+
+Evidence authored: host wire test for rotation, byte bounds, independent
+consumer loss isolation and revoked grants; Python runtime qualification
+regressions for request validation, per-channel loss and callback order,
+stop boundaries and nontransient errors. #451 tests the condition-variable
+wake, detach, stop and drain behavior separately. Exact combined-head
+workspace, Script engine, Python runtime qualification and applicable
+performance smoke CI required. No local Rust toolchain or full checkout,
+no requirement status promotion or physical/performance qualification.
+
+## Registered Python event handlers (2026-12-15)
+
+Owner requested a CAPL-like convenience API over the existing CPython event
+loop. Partial REQ-SCR-003/017/036; no change to requirement status, authorization,
+IPC, native jobs or measurement lifecycle. The legacy explicit
+`canexus.run(on_frame=..., ...)` and typed batch APIs remain unchanged for
+scripts without registered handlers.
+
+```python
+import canexus
+
+@canexus.on_message(channel="CAN1", can_id=0x123)
+def receive(frame):
+    canexus.write(frame["data"])
+
+@canexus.on_signal("VehicleSpeed", channel="CAN1", can_id=0x123)
+def observe(signal, frame):
+    canexus.write(signal.get("physical"))
+
+@canexus.on_signal_change("VehicleSpeed", channel="CAN1", can_id=0x123)
+def speed_changed(old, new):
+    if old <= 120 < new:
+        canexus.write("Speed threshold crossed", level="warning")
+
+@canexus.on_timer(interval_ms=100)
+def periodic():
+    pass
+
+@canexus.on_message_timeout(channel="CAN1", can_id=0x123, timeout_ms=500)
+def missing():
+    canexus.write("No matching message observed", level="warning")
+
+canexus.run()
+```
+
+For a prepared script, register at module scope and call `canexus.run()` inside
+an existing `canexus.measurement.on_start` hook; registering a decorator never
+starts a worker, subscribes, activates a measurement or performs I/O.
+
+- `on_message` and `on_message_timeout` match exact typed standard/extended
+  IDs; `extended=True` selects extended IDs. Default direction is `"rx"`;
+  use `"tx"` or `None` for both. Signal handlers select exact CAN ID and DBC
+  signal name, including ID format, via the existing host-side signal selector.
+  Bare ambiguous signal names are not accepted. The initial physical value
+  establishes a baseline without firing a change callback. Decode failures,
+  reported capture overflow and signal omissions invalidate the change
+  baseline, so the first subsequent value is not a continuous change.
+- One worker-thread loop for up to eight authorized logical channels per
+  `run()`. Single-channel registrations may omit the channel when the
+  host/default or `run(channel=...)` identifies it unambiguously. With
+  multiple channels, every live registration must explicitly name its
+  channel and `run(channel=...)` must not conflict with registrations.
+  Timers are channel-independent. At most 64 handlers and 16 distinct
+  channel-specific signal keys. Signal history and timeout rearm/reset
+  are keyed by logical channel as well as typed message/signal identity.
+  Routing indexes are worker-local; raw ID filtering is not yet a native
+  subscription filter. The registry does not allocate another capture cursor.
+- Callbacks are serial, in registration order for handlers of the same
+  event kind/identity. For decoded pages the existing loop dispatches
+  signals before the frame callback. The same observation dictionary is
+  shared with matching handlers; handlers should treat it as read-only.
+  Handler exceptions propagate; cooperative stop is checked between
+  handlers. Registered handlers and their stop/loss/omission callbacks must
+  execute synchronously. Coroutine, async-generator and generator functions
+  (including callable objects) are rejected before dispatch; wrappers returning
+  deferred execution fail explicitly rather than silently discarding work.
+  Native coroutine objects are closed before raising. Ordinary Python async
+  programming outside registered callbacks and the legacy API are unchanged.
+  Register before entering the loop, not from a handler.
+- Timers/timeout periods are integer milliseconds, 10..3600000. Timers use
+  worker monotonic time, coalesce missed periods and do not provide hard
+  real-time or replay-clock timing. Multiple periods use the existing loop
+  timer with their GCD (minimum 10 ms) as the check interval. A timeout is a
+  **worker-observed** absence, starting when the loop begins; it fires once
+  until another matching frame is observed. Reported loss restarts pending
+  timeout deadlines; processing delay/backlog can still cause timeouts.
+  These callbacks are not evidence of actual bus silence or native
+  deterministic triggers.
+- `run(stop=..., on_loss=..., on_signal_loss=...)` supports the existing
+  cooperative stop and loss reporting. Multi-channel mode calls
+  `on_loss(channel, total)`; single-channel mode keeps `on_loss(total)`.
+  Loss/omission resets only the affected channel's state. Without an explicit signal omission
+  handler, an omission fails with `signal_page_truncated`. Do not mix
+  registry handlers with explicit legacy event callbacks in the same loop;
+  separate scripts or the legacy callback API remain available. No registry
+  runs on the capture thread. Keep high-rate analytics on typed batches.
+
+Evidence: dedicated `tests/test_script_event_decorators.py` tests actual
+embedded declarations without starting IPC, including legacy delegation,
+typed matching, signal selection and reset, bounded registry, two timers,
+one-shot timeout/rearm, loss handling, callback stop/failure, and routing
+through the existing callback loop with a deterministic synthetic wait.
+The Script engine workflow runs these on Windows/Linux. Full managed-worker
+IPC, GUI, performance and real hardware qualification remain separate.
+Native ID filters, actual bus-state/error-frame events, multi-channel binary
+batches, native timeout/trigger scheduling and replay time remain follow-up.
+No tests, Rust formatting, Clippy or CI passes are claimed until observed.
+
+Review follow-up (#448, comment 7723105133): add deterministic registration and
+runtime rejection tests for deferred handlers, callable objects, partials,
+hidden coroutine returns and registered-loop auxiliary callbacks. Exact-head
+CI and combined integration with #443 still required.
+
+### Combined multi-channel decorator and review evidence
+
+```python
+import canexus
+
+@canexus.on_message(channel="CAN1", can_id=0x123)
+def on_raw(frame):
+    canexus.write(frame["data"])
+
+@canexus.on_signal_change("VehicleSpeed", channel="CAN2", can_id=0x123)
+def on_speed(old, new):
+    canexus.write(f"CAN2: {old} -> {new}")
+
+@canexus.on_message_timeout(channel="CAN2", can_id=0x123, timeout_ms=500)
+def missing():
+    canexus.write("CAN2 message missing", level="warning")
+
+canexus.run(on_loss=lambda channel, total: canexus.write(f"{channel}: {total} lost"))
+```
+
+#448 review 7723105133 addressed: reject async/generator callback functions and
+callable objects; explicitly fail wrappers returning deferred execution, close
+native coroutine objects and preserve ordinary async Python outside callbacks.
+The combined branch reuses the same validation for raw/DBC/timer/loss/stop
+callbacks. Dedicated regression tests cover mixed raw and decoded channels,
+selector and byte limits before dequeue, same-ID signal isolation, per-channel
+loss/timeout rearm, async rejection and actual multi-loop cancellation.
+Local isolated CPython 3.13.5 tests: four review checks and six multi-channel
+checks passed with warnings treated as errors, using copied worker declarations
+and synthetic IPC. Fingerprints: single registry eb44ceb0 (9802 chars),
+combined registry d4d64bf0 (12072 chars), combined wait/loop 8dcb82cf (7457 chars).
+No local full checkout/Cargo/Rustfmt, hardware, independent review or measured
+performance claim. #453 remains draft and depends on #443, #448 and #451.
+Fresh combined-head CI and integration reconciliation are required.

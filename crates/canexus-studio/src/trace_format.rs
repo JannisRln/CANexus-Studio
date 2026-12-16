@@ -354,6 +354,19 @@ pub(crate) struct ViewContext<'a> {
     pub(crate) base: NumberBase,
     /// Timestamp of the previous displayed row (Delta time mode).
     pub(crate) previous: Option<EventTimestamp>,
+    /// Presentation profile of the view (Name fallback).
+    pub(crate) profile: crate::trace_profile::TraceProfile,
+    /// Collapsed-row signal preview of the Interpretation column.
+    pub(crate) summary: crate::trace_profile::SummaryPolicy,
+    /// Reference of the Fixed Age column, from the drawn rows.
+    pub(crate) newest: Option<&'a crate::trace_profile::AgeReference>,
+    /// Message timing of the live position for the Status column; `None`
+    /// while the view is frozen or paged back.
+    pub(crate) timing: Option<&'a crate::msg_timing::TimingSnapshot>,
+    /// Per-message summary signals chosen in this view (Selected policy).
+    pub(crate) choices: &'a [crate::trace_profile::SummaryChoice],
+    /// Pinned comparison reference of the view (REQ-TRACE-069).
+    pub(crate) reference: Option<&'a canexus_core::event::Observed<canexus_core::can::CanFrame>>,
 }
 
 impl Default for ViewContext<'_> {
@@ -365,6 +378,12 @@ impl Default for ViewContext<'_> {
             time_mode: TimeMode::Relative,
             base: NumberBase::Hex,
             previous: None,
+            profile: crate::trace_profile::TraceProfile::default(),
+            summary: crate::trace_profile::SummaryPolicy::default(),
+            newest: None,
+            timing: None,
+            choices: &[],
+            reference: None,
         }
     }
 }

@@ -151,6 +151,11 @@ pub(crate) struct ExtraTrace {
     pub(crate) notice: Option<String>,
 }
 impl ExtraTrace {
+    /// The view state of this Trace.
+    pub(crate) fn trace_mut(&mut self) -> &mut Trace {
+        &mut self.trace
+    }
+
     pub(crate) fn new(view: TraceView, bookmarks: trace_bookmarks::Shared) -> Self {
         let mut trace = Trace {
             bookmarks,

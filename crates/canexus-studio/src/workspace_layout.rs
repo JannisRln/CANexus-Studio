@@ -57,6 +57,74 @@ pub(crate) struct TraceColumns {
     pub(crate) width_dlc: f32,
     pub(crate) width_length: f32,
     pub(crate) width_flags: f32,
+    /// Semantic interpretation column; omitted while it has its default, so
+    /// layouts without it keep their saved form.
+    #[serde(
+        default = "default_interpretation_width",
+        skip_serializing_if = "is_default_interpretation_width"
+    )]
+    pub(crate) width_interpretation: f32,
+    #[serde(
+        default = "default_age_width",
+        skip_serializing_if = "is_default_age_width"
+    )]
+    pub(crate) width_age: f32,
+    #[serde(
+        default = "default_status_width",
+        skip_serializing_if = "is_default_status_width"
+    )]
+    pub(crate) width_status: f32,
+    #[serde(
+        default = "default_change_width",
+        skip_serializing_if = "is_default_change_width"
+    )]
+    pub(crate) width_change: f32,
+    #[serde(
+        default = "default_change_width",
+        skip_serializing_if = "is_default_change_width"
+    )]
+    pub(crate) width_reference: f32,
+}
+
+const DEFAULT_INTERPRETATION_WIDTH: f32 = 320.0;
+const DEFAULT_AGE_WIDTH: f32 = 80.0;
+const DEFAULT_STATUS_WIDTH: f32 = 110.0;
+const DEFAULT_CHANGE_WIDTH: f32 = 220.0;
+
+fn default_change_width() -> f32 {
+    DEFAULT_CHANGE_WIDTH
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::float_cmp)]
+fn is_default_change_width(width: &f32) -> bool {
+    *width == DEFAULT_CHANGE_WIDTH
+}
+
+fn default_age_width() -> f32 {
+    DEFAULT_AGE_WIDTH
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::float_cmp)]
+fn is_default_age_width(width: &f32) -> bool {
+    *width == DEFAULT_AGE_WIDTH
+}
+
+fn default_status_width() -> f32 {
+    DEFAULT_STATUS_WIDTH
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::float_cmp)]
+fn is_default_status_width(width: &f32) -> bool {
+    *width == DEFAULT_STATUS_WIDTH
+}
+
+fn default_interpretation_width() -> f32 {
+    DEFAULT_INTERPRETATION_WIDTH
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::float_cmp)]
+fn is_default_interpretation_width(width: &f32) -> bool {
+    *width == DEFAULT_INTERPRETATION_WIDTH
 }
 
 const DEFAULT_COLUMN_ORDER: [Column; 14] = [
@@ -178,6 +246,11 @@ impl Default for TraceColumns {
             width_dlc: 48.0,
             width_length: 64.0,
             width_flags: 100.0,
+            width_interpretation: DEFAULT_INTERPRETATION_WIDTH,
+            width_age: DEFAULT_AGE_WIDTH,
+            width_status: DEFAULT_STATUS_WIDTH,
+            width_change: DEFAULT_CHANGE_WIDTH,
+            width_reference: DEFAULT_CHANGE_WIDTH,
         }
     }
 }
@@ -211,6 +284,12 @@ impl TraceColumns {
             Column::Dlc => self.dlc,
             Column::Length => self.length,
             Column::Flags => self.flags,
+            // Shown by the Semantic profile, never part of a Classic layout.
+            Column::Interpretation
+            | Column::Age
+            | Column::Status
+            | Column::Change
+            | Column::Reference => false,
         }
     }
 
@@ -234,6 +313,11 @@ impl TraceColumns {
             Column::Dlc => Some(&mut self.dlc),
             Column::Length => Some(&mut self.length),
             Column::Flags => Some(&mut self.flags),
+            Column::Interpretation
+            | Column::Age
+            | Column::Status
+            | Column::Change
+            | Column::Reference => None,
         }
     }
 
@@ -253,6 +337,11 @@ impl TraceColumns {
             Column::Dlc => self.width_dlc,
             Column::Length => self.width_length,
             Column::Flags => self.width_flags,
+            Column::Interpretation => self.width_interpretation,
+            Column::Age => self.width_age,
+            Column::Status => self.width_status,
+            Column::Change => self.width_change,
+            Column::Reference => self.width_reference,
         }
     }
 
@@ -272,6 +361,11 @@ impl TraceColumns {
             Column::Dlc => &mut self.width_dlc,
             Column::Length => &mut self.width_length,
             Column::Flags => &mut self.width_flags,
+            Column::Interpretation => &mut self.width_interpretation,
+            Column::Age => &mut self.width_age,
+            Column::Status => &mut self.width_status,
+            Column::Change => &mut self.width_change,
+            Column::Reference => &mut self.width_reference,
         }
     }
 
@@ -306,10 +400,20 @@ impl TraceColumns {
                 "Trace column order must contain every column exactly once",
             ));
         }
-        if DEFAULT_COLUMN_ORDER.iter().any(|&column| {
-            let width = self.width(column);
-            !width.is_finite() || !(MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width)
-        }) {
+        if DEFAULT_COLUMN_ORDER
+            .iter()
+            .chain(&[
+                Column::Interpretation,
+                Column::Age,
+                Column::Status,
+                Column::Change,
+                Column::Reference,
+            ])
+            .any(|&column| {
+                let width = self.width(column);
+                !width.is_finite() || !(MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width)
+            })
+        {
             return Err(invalid(
                 "Trace column widths must be between 40 and 500 pixels",
             ));

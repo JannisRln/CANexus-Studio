@@ -73,6 +73,8 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.signals", "Signal Explorer"),
     Builtin::new("builtin.canopen.monitor", "CANopen Monitor"),
     Builtin::new("builtin.canopen", "CANopen Network Explorer"),
+    Builtin::new("builtin.xcp.symbols", "Symbol Explorer"),
+    Builtin::new("builtin.xcp.resolution", "Symbol Resolution Manager"),
     Builtin::new("builtin.xcp.monitor", "XCP Measurement & Monitor"),
     Builtin::new("builtin.diagnostics", "Diagnostics"),
     Builtin::new("builtin.send", "Transmit"),
@@ -283,7 +285,7 @@ impl Binding {
         snapshot: &Snapshot,
         canopen: (&crate::canopen_live::Snapshot, bool),
         tx: Option<&crate::capture::TxLink>,
-        project: &crate::project_ui::ProjectUi,
+        project: &mut crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
         console: &mut crate::write_console::Host,
     ) {
@@ -426,6 +428,12 @@ fn read_view(
                 }
             }
             value.validate()?;
+            // Match the live renderer's normalization before taking its projection
+            // baseline. Keep the original portable WidgetInstance configuration:
+            // opening legacy settings must not stage a migration.
+            let mut controls = crate::TraceControls::default();
+            controls.restore_preferences(value.preferences);
+            value.preferences = controls.preferences();
             Ok(View::Trace(Box::new(value)))
         }
         "builtin.measurement_configuration" if config.is_empty() => {
@@ -449,9 +457,10 @@ fn read_view(
             if !(100..=10_000).contains(&value.timeout_ms) { return Err("Invalid heartbeat timeout".into()); }
             Ok(View::Monitor(value))
         }
-        "builtin.xcp.monitor" => {
+        "builtin.xcp.monitor" | "builtin.xcp.symbols" | "builtin.xcp.resolution" => {
             let value: XcpView = decode(config)?;
             if !value.valid() { return Err("Invalid XCP identifier configuration".into()); }
+            value.open_tool(&instance.kind);
             Ok(View::Xcp(Box::new(value)))
         }
         "builtin.scripts" if config.is_empty() => Ok(View::Scripts),
@@ -1114,6 +1123,8 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.graphics"
         | "builtin.numeric"
         | "builtin.canopen.monitor"
+        | "builtin.xcp.symbols"
+        | "builtin.xcp.resolution"
         | "builtin.xcp.monitor"
         | "builtin.measurement_configuration"
         | "builtin.scripts" => true,
@@ -3571,6 +3582,63 @@ mod tests {
         pages.capture(&layout, &views).unwrap();
         let (_, restored) = pages.restore_saved(Some(pages.model().clone())).unwrap();
         assert_eq!(restored.graphics, views.graphics);
+    }
+
+    #[test]
+    fn legacy_trace_projection_with_missing_elf_is_clean_until_edited() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("canexus.toml");
+        let manifest = "schema_version = 1\n[project]\nname = 'ECU'\n[resources]\nelf = ['build/firmware.elf']\n";
+        std::fs::write(&file, manifest).unwrap();
+        let mut instance = widget("trace-a", "builtin.trace", "Trace");
+        let mut legacy = TraceView::default();
+        legacy.preferences.time_filter_version = 0;
+        legacy.preferences.chronological.time_ms = "10..20".into();
+        instance.configuration = serde_json::to_string(&legacy).unwrap();
+        let page = tab_page("analysis", "Analysis", vec![instance.clone()]);
+        let model = WorkspaceDefinition::new("analysis".into(), vec![page]).unwrap();
+        let mut editor = canexus_project::WorkspaceEdit::open(&file).unwrap();
+        editor.save(Some(&model)).unwrap();
+        let page_file = directory.path().join("canexus/pages/analysis.toml");
+        let original = std::fs::read(&page_file).unwrap();
+
+        let (loaded, mut editor) = canexus_project::WorkspaceEdit::open_project(&file).unwrap();
+        assert!(loaded.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == canexus_project::DiagnosticCode::MissingResource
+        }));
+        let saved = loaded.definition.workspace;
+        let (mut pages, layout, mut views) =
+            ProjectPages::open(saved.clone(), directory.path().to_path_buf()).unwrap();
+        let mut trace = Trace::default();
+        views.extras[0].1.clone().restore(&mut trace, false);
+        views.extras[0].1 = TraceView::from_trace(&trace);
+        assert!(views.extras[0]
+            .1
+            .preferences
+            .chronological
+            .time_ms
+            .is_empty());
+        for _ in 0..2 {
+            pages.capture(&layout, &views).unwrap();
+            assert!(!pages.dirty(saved.as_ref()));
+            assert_eq!(pages.model().pages()[0].widgets, vec![instance.clone()]);
+        }
+
+        let mut draft = editor.saved_draft().unwrap();
+        draft.workspace = Some(pages.model().clone());
+        assert!(editor.save_project(&draft).unwrap().files.is_empty());
+        assert_eq!(std::fs::read(&page_file).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest);
+
+        views.extras[0].1.preferences.chronological.id = "123".into();
+        pages.capture(&layout, &views).unwrap();
+        assert!(pages.dirty(saved.as_ref()));
+        draft.workspace = Some(pages.model().clone());
+        let report = editor.save_project(&draft).unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].relative_path, "canexus/pages/analysis.toml");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), manifest);
     }
 
     #[test]

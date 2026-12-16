@@ -48,3 +48,7 @@ REQ-OPEN-006/007/008/009 without weakening host authorization, known device
 state, readback and persistence evidence. No TX consent is project-persistent.
 Implementation acceptance remains open for real-bus broadcast, multi-channel
 SDO and end-to-end project restore. See the CANopen plugin development notes.
+
+## Owner-approved XCP workspace follow-up (2026-12-15)
+
+See [REQ-XCP-UX-001–019 and REQ-GIT-011–015](xcp-workspace.md) for accepted modular widget, hierarchical search, calibration, mixed measurement, recovery and Git-friendly configuration requirements. Existing XCP requirements and CANopen scope remain intact.

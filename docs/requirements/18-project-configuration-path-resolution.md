@@ -154,3 +154,7 @@ A dedicated `canexus-paths` crate is proposed; `canexus-project` owns loading, s
 - Whether a path expression such as `${projectFile}` is valid in file-path fields requiring a directory or only in explicitly typed contexts.
 
 **This is a proposal, not an implemented feature or an Accepted requirement.** Adopt through the repository's existing review and status process.
+
+## Owner refinement (2026-12-15)
+
+[REQ-XCP-UX-018 / REQ-GIT-011–015](xcp-workspace.md) permit an optional read-only Git context display (branch, commit, worktree) for orientation only. This narrowly supersedes the earlier prohibition on Git as an application feature; no Git dependency, repository mutations, branch switching, automatic Git operations, or cross-worktree resource lookup are permitted. Missing Git metadata does not affect project functionality or ECU compatibility evidence.

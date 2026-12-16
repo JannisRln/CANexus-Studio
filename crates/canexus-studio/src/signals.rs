@@ -1488,6 +1488,27 @@ impl SignalWorkspace {
         if generation != self.project_generation || revision != self.revision {
             return Err("Selection is stale; select the signals again.");
         }
+        self.apply_graphics_targets(panel, targets)
+    }
+
+    /// Typed signal targets dragged from a Trace signal line (REQ-TRACE-072).
+    /// They name their DBC file, message and signal, so they are validated
+    /// against the current library instead of an Explorer revision; frame
+    /// targets are refused and a refusal changes nothing.
+    fn add_trace_signal_targets(
+        &mut self,
+        panel: Panel,
+        targets: &[Target],
+    ) -> Result<(), &'static str> {
+        let targets = trace_signal_bindings(targets)?;
+        self.apply_graphics_targets(panel, &targets)
+    }
+
+    fn apply_graphics_targets(
+        &mut self,
+        panel: Panel,
+        targets: &[Target],
+    ) -> Result<(), &'static str> {
         let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
         let graphics = self
             .project_graphics
@@ -1504,6 +1525,20 @@ impl SignalWorkspace {
             graphics.reconcile(self.library.slots(), Some(hub));
         }
         Ok(())
+    }
+
+    /// Notice after a successful drop of `payload`.
+    fn drop_success(payload: &DragPayload) -> &'static str {
+        match payload {
+            DragPayload::Add(targets)
+                if targets
+                    .iter()
+                    .any(|target| target.dbc.as_ref().is_some_and(|dbc| dbc.scope.is_none())) =>
+            {
+                "Signal bindings updated (DBC signals of all channels, as in the Signal Explorer)."
+            }
+            _ => "Signal bindings updated.",
+        }
     }
 
     pub(crate) fn show_project_graphics(
@@ -1533,6 +1568,18 @@ impl SignalWorkspace {
                                     .map(|_| ())
                             })
                     }
+                    DragPayload::Add(targets) => {
+                        trace_signal_bindings(targets).and_then(|targets| {
+                            self.project_graphics
+                                .as_ref()
+                                .ok_or("Project measurement widgets are unavailable.")
+                                .and_then(|graphics| {
+                                    graphics
+                                        .drop_bindings(panel, &targets, self.library.slots())
+                                        .map(|_| ())
+                                })
+                        })
+                    }
                     _ => Err("Incompatible or stale selection"),
                 };
                 match result {
@@ -1550,7 +1597,10 @@ impl SignalWorkspace {
                     generation,
                     revision,
                 } => self.add_graphics_targets(panel, targets, *generation, *revision),
-                _ => Err("Drop DBC signals from the Signal Explorer."),
+                DragPayload::Add(targets) => self.add_trace_signal_targets(panel, targets),
+                DragPayload::Move { .. } => {
+                    Err("Drop DBC signals from the Signal Explorer or a Trace signal line.")
+                }
             };
             if let Some(view) = self.project_graphics.as_mut().and_then(|graphics| {
                 graphics
@@ -1559,7 +1609,7 @@ impl SignalWorkspace {
                     .find(|view| view.panel == panel)
             }) {
                 view.drop_notice = Some(match result {
-                    Ok(()) => (StatusKind::Success, "Signal bindings updated.".to_owned()),
+                    Ok(()) => (StatusKind::Success, Self::drop_success(&payload).to_owned()),
                     Err(error) => (StatusKind::Error, error.to_owned()),
                 });
             }
@@ -2247,6 +2297,26 @@ fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
         .saturating_add(counters.clock_mismatch)
 }
 
+/// Graphics/Numeric bindings of typed signal targets dragged from Trace
+/// (REQ-TRACE-072). A Trace line carries the channel the frame was observed
+/// on; the binding uses the DBC signal identity and its channel scope, the
+/// same identity the Signal Explorer offers. Frames are refused.
+fn trace_signal_bindings(targets: &[Target]) -> Result<Vec<Target>, &'static str> {
+    if targets.is_empty() || !targets.iter().all(Target::is_signal) {
+        return Err("Drop decoded signals, not frames.");
+    }
+    Ok(targets
+        .iter()
+        .map(|target| {
+            let mut target = target.clone();
+            if let Some(dbc) = &target.dbc {
+                target.channel = dbc.scope;
+            }
+            target
+        })
+        .collect())
+}
+
 #[cfg(test)]
 impl SignalWorkspace {
     /// Imports the demo DBC synchronously.
@@ -2747,6 +2817,64 @@ mod tests {
             .add_graphics_targets(a, &targets, generation, revision + 1)
             .is_err());
         assert_eq!(workspace.project_graphics_preferences(), preferences);
+    }
+
+    #[test]
+    fn trace_signal_drop_binds_typed_signals_and_refuses_frames_atomically() {
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        workspace.install_project_graphics(
+            vec![
+                (a, PlotPreferences::default()),
+                (b, PlotPreferences::default()),
+            ],
+            vec![(a, "A".into(), false), (b, "B".into(), true)],
+            |_| true,
+            false,
+        );
+        // As a Trace signal line builds them: the observed channel 0.
+        let (signal, frame) = {
+            let slot = &workspace.library.slots()[0];
+            let message = &slot.entry.messages[0];
+            let name = &message.message.signals[0].name;
+            (
+                Target::from_dbc(slot, message.can_id, Some(name), Some(0)).unwrap(),
+                Target::from_dbc(slot, message.can_id, None, Some(0)).unwrap(),
+            )
+        };
+        // No Explorer revision is needed; the binding uses the DBC scope.
+        workspace
+            .add_trace_signal_targets(b, std::slice::from_ref(&signal))
+            .unwrap();
+        let preferences = workspace.project_graphics_preferences();
+        assert!(
+            preferences[0].1.bindings.is_empty(),
+            "other widget unchanged"
+        );
+        assert_eq!(preferences[1].1.bindings.len(), 1);
+        let scope = signal.dbc.as_ref().unwrap().scope;
+        assert_eq!(preferences[1].1.bindings[0].channel, scope);
+
+        // Frames, empty and unknown signals are refused and change nothing.
+        for refused in [
+            vec![frame.clone()],
+            vec![signal.clone(), frame],
+            Vec::new(),
+            vec![{
+                let mut missing = signal.clone();
+                missing.dbc.as_mut().unwrap().signal = Some("missing".into());
+                missing
+            }],
+        ] {
+            assert!(workspace.add_trace_signal_targets(a, &refused).is_err());
+        }
+        assert_eq!(workspace.project_graphics_preferences(), preferences);
+        assert!(
+            SignalWorkspace::drop_success(&DragPayload::Add(vec![signal]))
+                .starts_with("Signal bindings updated")
+        );
     }
 
     #[test]

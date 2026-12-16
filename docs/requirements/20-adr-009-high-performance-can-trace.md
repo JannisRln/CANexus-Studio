@@ -15,7 +15,7 @@ User-confirmed choices:
 - Keep recent data in a bounded **RAM ring buffer**, with **optional disk-backed history**.
 - Preserve previously accepted independent Trace-panel filter, sort, column and preset behavior (`REQ-TRACE-001`, `002`, `027`).
 
-The disk-history policy (automatic temporary spill vs explicit opt-in), the default protocol-row presentation (raw-primary vs mixed list), and whether Fixed-mode live reordering is continuous remain **open**. No choice from a previously displayed but unanswered questionnaire is assumed accepted.
+The disk-history policy (automatic temporary spill vs explicit opt-in) and the detailed Fixed-mode live reorder policy remain **open**. Owner direction 2026-12-15 resolves the presentation choice: Semantic-first for new Trace instances, Combined/Classic/Raw as alternatives, with direct hierarchical expansion and provider-defined semantic identity (REQ-TRACE-061–068). No choice from a previously displayed but unanswered questionnaire is assumed accepted.
 
 ## 2. UX and interaction
 
@@ -239,7 +239,7 @@ P1 protocol concepts and optional disk APIs should be considered early so the MV
 
 ## 11. Open decisions
 
-1. Should protocol output appear as raw-first rows with expandable related events, or as equal-status mixed rows?
+1. Resolved 2026-12-15: semantic primary rows with expandable source frames; Classic/Raw remain available. Exact provider-specific anchor, grouping and correlation contracts need implementation evidence.
 2. Should Fixed-mode sorting remain stable between explicit reorder passes or continuously reorder based on live data?
 3. Is disk history an automatic temporary extension or enabled explicitly per session?
 4. What are the exact default columns, ID/byte formatting, grouping details, regex/search language and hierarchy filter match counts?
@@ -247,3 +247,15 @@ P1 protocol concepts and optional disk APIs should be considered early so the MV
 6. What reference hardware, load mix and RAM budgets make the proposed performance gates meaningful?
 
 **No GUI or protocol implementation is claimed; this ADR documents the selected direction and proposed verifiable requirements.**
+
+## 12. Semantic projection contract (owner direction 2026-12-15)
+
+REQ-TRACE-061–068 in [Trace Viewer](06-trace-viewer.md) are authoritative. Distinguish immutable raw event identity, derived occurrence identity (including its original source references/time range), semantic Fixed grouping key and per-widget row/selection identity. The projection may reference one occurrence from a parent, pin or context row without multiplying capture or recording events. Chronological derived rows use a documented anchor (request/start by default for transactions), stable sequence tie-break and explicit context-only child counts; never claim overlapping transactions are contiguous raw events. Combined uses the same semantic identity as Semantic and adds raw evidence. Classic/Raw Chronological shows matching retained occurrences; Fixed shows the latest matching frame per raw identity. Selecting an older source occurrence never substitutes the current Fixed row. A provider revision/configuration change fences cached grouping, selection and summary identities; no display-label keys.
+
+Provider grouping examples (implementation details, not a frozen ABI): CAN frame key uses channel/ID format/direction/class; DBC adds interpretation identity; UDS uses endpoint/addressing, request service and service-specific DID/routine/subfunction discriminants. A multi-DID request uses the canonical ordered request descriptor, not one guessed DID from a response. Repeated equivalent completed operations update the same group; outstanding occurrences remain separate. NRC 0x78 stays pending; a final negative response is associated only through unambiguous correlation. Ambiguous/unmatched results remain independent and visibly unresolved. XCP keys use connection and command/DAQ/ODT as appropriate; CANopen uses node, service, PDO or SDO index/subindex/access and error discriminator. Never infer grouping from CAN ID alone for interpreted transactions.
+
+The host owns the bounded query/index, stable row order, virtualization, selection and filter scope. Plugins contribute typed descriptors over immutable, permission-scoped snapshots and provider keys; values and grouping must not require callbacks for each captured frame on the GUI thread. Validate extension schemas, cap row/field/text/cardinality/work budgets, cancel superseded queries and fence results by source, decoder and view generation. An unavailable provider exposes a recoverable Classic/Raw fallback and retains requested configuration. See [UI plugin requirements](16-ui-plugins-commands.md) and [semantic design](../design/TRACE-SEMANTIC.md).
+
+### Review refinements (DEV-DEC-036)
+
+REQ-TRACE-069–072 bind comparison, timing, migration and interaction to the same projection. Keep raw/derived occurrence references separate from layout/grouping keys. On profile changes resolve source references; if hidden, evicted or ambiguous retain explicit unresolved selection intent and offer deliberate jump to retained source history. Do not clear filters automatically. Comparison precedes view sort and uses compatible observations, not adjacent visible rows; loss, seek, revision and clock fences invalidate comparison continuity. Use the existing DEV-032 timing monitor/snapshot before view filtering; missing/unsupported identity and clock quality are explicit, not calculated from visible rows. Proposed P2 trends use existing bounded history only. See [Trace View SDK](../design/TRACE-VIEW-SDK.md).

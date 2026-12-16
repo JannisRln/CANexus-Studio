@@ -9,7 +9,9 @@ rust-version.workspace = true
 
 [dependencies]
 canexus-core = { path = "../canexus-core" }
+self_cell = "=1.3.0"
 serde = { version = "1", features = ["derive"] }
+sha2 = "=0.10.9"
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
 
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }

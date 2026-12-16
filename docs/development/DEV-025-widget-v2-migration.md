@@ -511,3 +511,24 @@ Integration refresh: main advanced through #390 to `afaa8445ea432ba2b8c29f5364b8
 **Concurrent integration update:** Package G #390 has now merged at `afaa8445ea432ba2b8c29f5364b8acdb1d7abeb6`; current main gates remain pending. #387/#391/#392 now report non-mergeable and require reconciliation. See STATUS for exact evidence. No qualification status is promoted.
 
 **Reconciled main `2f82ddfa`:** #390, #387, #391 and #392 are all merged. Their package entries above remain intact; earlier open/non-mergeable observations in this checkpoint are historical. The production IG route is still the single SendPanel; Package E/F Inspector and signal handoff, active XCP session/DAQ, package L lifecycle/native acceptance, package G persistence, and full native reference, accessibility, DPI, detached and performance qualification remain open. See the current release integration reconciliation in STATUS.md for exact CI observations including the Windows native failure on `8e171bc9`. DEV-025 remains In Progress. No requirement promoted.
+
+## Semantic Trace extension — 2026-12-15
+
+Owner-approved REQ-TRACE-061–068 and DEV-DEC-036 extend this migration without replacing the existing Trace implementation. [Design contract](../design/TRACE-SEMANTIC.md) and [interactive reference](../design/html-reference/semantic_trace/code.html) define the target. Preserve Classic, filter groups, query generations, shared Inspector, native keyboard behavior, capture isolation and existing portable instance state. Coordinate native projection with DEV-032/011/035/029, protocol providers with their DEV scopes, and external view proof with DEV-026. Implementation order and qualification matrix are in the design contract. No native implementation, screenshot qualification or requirement completion is claimed by this design increment.
+
+## Project save regression — projection baseline and clean conflict (2026-12-15)
+
+DEV-029/025 scoped correction: normalize legacy Trace preferences with the
+existing renderer before recording the projection baseline. Keep the
+original portable widget bytes until the user actually edits the view.
+Separate an unchanged submission with an external root conflict from
+an unsaved draft while retaining the stale-baseline reload gate. Reuse
+the existing native save/reload/close workflows; no new dialog or
+parallel component system. See [unified save evidence](DEV-029-unified-project-save.md#missing-elf--externally-edited-project-regression-2026-12-15).
+Headless and desktop-controller regression tests added; native GUI,
+resource-resolution actions and conflict UI acceptance remain open.
+No local Rust or native execution in this session; no status promotion.
+
+### Root manifest observation continuation
+
+Reuse the existing project status area and asynchronous resource scan to report external root edits and unavailable root configuration separately from dirty drafts. Root-only projects are observed too. Save, reload and close keep their existing command paths; the root warning does not generate a draft. Changed or unavailable root observations conservatively fence existing tracked XCP artifact snapshots. Explicit reload remains necessary to adopt semantic changes. See the continuation in [unified save evidence](DEV-029-unified-project-save.md). No new design system, dialog, or native visual qualification claimed. Initial PR #469 desktop and layout workflows passed, but workspace formatting failed; revised source requires fresh combined CI.

@@ -38,3 +38,11 @@ Built-in widgets and external plugin panels share a catalog and instance lifecyc
 - Hotkeys conflict with text input and OS shortcuts; require scoped precedence rules and platform tests.
 - Fully customizable does not mean arbitrary unmanaged code execution; expose controlled command objects and typed UI extensions.
 - Define minimum command macro expressiveness versus Python automation; avoid competing, independently implemented schedulers.
+
+## Trace View providers — accepted extension direction (2026-12-15)
+
+REQ-TRACE-067 in [Trace Viewer](06-trace-viewer.md) extends REQ-PLG-012 with a programmable Trace-specific extension point. This does not imply a frozen SDK/ABI. Separate decoder, semantic identity and view contributions from arbitrary dockable widgets. A view declares a stable namespaced ID, supported modes/protocols, version/schema, typed columns and field references, bounded summary/child projections, formatting and checked command references. An identity provider declares typed grouping semantics, not mutable UI rows. Native egui/Craft remains host-owned; externally supplied views use host-rendered descriptors, validated against capability and resource budgets. No implicit capture, recording or protected-operation permission. Preserve provider ID/version and opaque compatible settings through the project-owned instance lifecycle; incompatible/missing providers display recoverable fallback and preserve settings. Qualify an independently packaged provider, invalid/over-budget descriptors, missing/reload and command denial before SDK stabilization. See [semantic design](../design/TRACE-SEMANTIC.md).
+
+### Trace View SDK review refinement
+
+The [Trace View SDK design](../design/TRACE-VIEW-SDK.md) refines REQ-TRACE-067, not a published stable ABI. Reuse the experimental schema and dispatcher of DEV-025/#454; extend versioned descriptors for typed filters, settings, grouping, statuses, detail layouts and checked toolbar/context commands. Independent providers and instance bindings may coexist. No row bytes or capture data may be passed to plugins without a separately authorized typed capability. Unsupported features are explicit and preserve saved state. Do not infer native code isolation from a schema boundary.

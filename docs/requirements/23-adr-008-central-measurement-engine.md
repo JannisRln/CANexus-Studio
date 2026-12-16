@@ -321,3 +321,7 @@ Share underlying runtime source identity, timestamps, service lifecycle and qual
 - Operational observability/UI design for provider-capacity and quality diagnostics.
 
 **Status:** Recommended architecture recorded; detailed REQ-MEAS requirements remain Proposed, not Implemented or Verified.
+
+## Owner refinement (2026-12-15)
+
+[REQ-XCP-UX-010–013](xcp-workspace.md) require independent passive CAN capture/recording and optional asynchronously joining XCP acquisition, bounded authorized detection/recovery and discontinuity provenance. REQ-TX-020/026 remain authoritative: global Stop cancels active/pending protocol TX and retries; fresh explicitly configured recovery only during an authorized active measurement, never replay pending writes or restart stopped jobs. No competing measurement engine.

@@ -50,11 +50,15 @@ mod spill_pages;
 mod spill_ui;
 mod trace_bookmarks;
 mod trace_bus_events;
+mod trace_change;
+mod trace_change_marks;
 mod trace_controls;
 mod trace_export;
 mod trace_filter_groups;
 mod trace_filter_ui;
 mod trace_format;
+mod trace_pins;
+mod trace_profile;
 mod trace_projection;
 mod trace_query;
 mod trace_query_view;
@@ -78,6 +82,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame},
     event::{EventDirection, Observed, RawEventId},
     ingest::ResourceManager,
+    plugin_host::trace_view,
     trace_history::SequenceAnchor,
 };
 use canexus_studio::{design_system, toolbar_icons};
@@ -186,14 +191,55 @@ fn visible_columns(
         .collect()
 }
 
+/// Columns drawn by a view: the profile's fixed set, or the view's own
+/// layout for the Classic profile. Widths always come from the layout.
+fn profile_columns(
+    profile: trace_profile::TraceProfile,
+    mode: TraceMode,
+    columns: &workspace_layout::TraceColumns,
+    layouts: &[trace_profile::ProfileLayout],
+) -> Vec<(Column, &'static str, f32)> {
+    let Some(shown) = trace_profile::shown_columns(layouts, profile, mode) else {
+        return visible_columns(mode, columns);
+    };
+    shown
+        .into_iter()
+        .map(|column| (column, column_label(column), columns.width(column)))
+        .collect()
+}
+
+/// Header label of `column`.
+fn column_label(column: Column) -> &'static str {
+    match column {
+        Column::Interpretation => return "Interpretation",
+        Column::Age => return "Age (s)",
+        Column::Status => return "Status",
+        Column::Change => return "Change",
+        Column::Reference => return "vs Reference",
+        _ => {}
+    }
+    COLUMNS
+        .iter()
+        .chain(OPTIONAL_COLUMNS.iter())
+        .find(|(candidate, _, _)| *candidate == column)
+        .map_or("", |(_, label, _)| *label)
+}
+
 struct Trace {
     mode: TraceMode,
     controls: TraceControls,
     columns: workspace_layout::TraceColumns,
     selected_preset: String,
     selected: Option<Observed<CanFrame>>,
+    /// Mode in which `selected` was chosen. A Fixed selection follows the
+    /// latest frame of its message while the view stays Fixed; any other
+    /// selection is one exact occurrence and is never replaced by a newer
+    /// or same-named frame (REQ-TRACE-072).
+    selected_in: TraceMode,
     /// Immutable user-selected comparison frame, scoped to this view/session.
     diff_reference: Option<Observed<CanFrame>>,
+    /// Presentation-time change highlight state of the Fixed rows.
+    change_marks: trace_change_marks::ChangeMarks,
     /// Bus-event display state of this view (REQ-TRACE-019).
     bus_events: trace_bus_events::BusEventView,
     jump_to_live_pending: bool,
@@ -226,6 +272,15 @@ struct Trace {
     query_active: bool,
     /// Bookmarks shared by both views (REQ-TRACE-020).
     bookmarks: trace_bookmarks::Shared,
+    /// Trace View descriptors of the active plugins, refreshed by the
+    /// application each frame (REQ-TRACE-067).
+    provider_catalogs: Rc<[trace_view::Catalog]>,
+    /// Requested plugin context action: provider, view and action IDs.
+    provider_request: Option<(String, String, String)>,
+    /// Latest reply or error of this view's plugin context action.
+    provider_reply: Option<String>,
+    /// Provider and view of a submitted action whose reply is outstanding.
+    provider_pending: Option<(String, String)>,
 }
 
 impl Default for Trace {
@@ -236,7 +291,9 @@ impl Default for Trace {
             columns: workspace_layout::TraceColumns::default(),
             selected_preset: String::new(),
             selected: None,
+            selected_in: TraceMode::Chronological,
             diff_reference: None,
+            change_marks: trace_change_marks::ChangeMarks::default(),
             bus_events: trace_bus_events::BusEventView::default(),
             jump_to_live_pending: false,
             page_anchor: SequenceAnchor::Latest,
@@ -253,11 +310,75 @@ impl Default for Trace {
             query: Default::default(),
             query_active: false,
             bookmarks: trace_bookmarks::BookmarkStore::shared(),
+            provider_catalogs: Rc::from(Vec::new()),
+            provider_request: None,
+            provider_reply: None,
+            provider_pending: None,
         }
     }
 }
 
 impl Trace {
+    /// The selected plugin Trace View: `None` for a built-in profile, the
+    /// fallback reason while its provider does not resolve.
+    fn provider_view(&self) -> Option<Result<trace_profile::ProviderView, String>> {
+        self.controls
+            .provider
+            .as_ref()
+            .map(|binding| trace_profile::resolve_provider(&self.provider_catalogs, binding))
+    }
+
+    /// Columns drawn in `mode`: a resolved plugin view, else the built-in
+    /// profile (the stored one also serves as the fallback).
+    fn drawn_columns(
+        &self,
+        provider: Option<&trace_profile::ProviderView>,
+        mode: TraceMode,
+    ) -> Vec<(Column, &'static str, f32)> {
+        let mut columns = match provider {
+            Some(provider) => provider
+                .columns(mode)
+                .into_iter()
+                .map(|column| (column, column_label(column), self.columns.width(column)))
+                .collect(),
+            None => profile_columns(
+                self.controls.display.profile,
+                mode,
+                &self.columns,
+                &self.controls.layouts,
+            ),
+        };
+        // A pinned comparison reference adds its column, after Change when
+        // shown; clearing the reference removes it again (REQ-TRACE-069).
+        if self.diff_reference.is_some() {
+            let at = columns
+                .iter()
+                .position(|(column, _, _)| *column == Column::Change)
+                .map_or(columns.len(), |index| index + 1);
+            columns.insert(
+                at,
+                (
+                    Column::Reference,
+                    column_label(Column::Reference),
+                    self.columns.width(Column::Reference),
+                ),
+            );
+        }
+        columns
+    }
+
+    /// Profile whose row semantics apply: a plugin view uses the semantic
+    /// name fallback and Age reference; its summary comes from the view.
+    fn effective_display(
+        &self,
+        provider: Option<&trace_profile::ProviderView>,
+    ) -> (trace_profile::TraceProfile, trace_profile::SummaryPolicy) {
+        match provider {
+            Some(provider) => (trace_profile::TraceProfile::Semantic, provider.summary()),
+            None => (self.controls.display.profile, self.controls.display.summary),
+        }
+    }
+
     fn jump_to_live(&mut self) {
         self.mode = TraceMode::Chronological;
         let controls = self.controls.get_mut(self.mode);
@@ -294,11 +415,16 @@ impl Trace {
     fn refresh_unseen(&mut self, frozen: bool, live: &Snapshot) {
         let paused = self.is_paused(frozen);
         self.unseen.observe(paused, live);
-        let filters = self.controls.get(self.mode).any_filter_active();
+        let filters = self.controls.get(self.mode).any_filter_active() || self.changed_only();
         self.unseen_label = self
             .unseen
             .report(live, filters)
             .map(|report| report.label());
+    }
+
+    /// Whether the Changed-only filter applies to the current mode.
+    fn changed_only(&self) -> bool {
+        self.mode == TraceMode::Fixed && self.controls.changed_only
     }
 
     /// Forgets the unseen-event reference, e.g. on Jump to Live or a new session.
@@ -330,6 +456,11 @@ impl Trace {
         let controls = self.controls.get(self.mode);
         controls.parse_filters()?;
         if let Some(query) = &snapshot.query[index] {
+            if self.changed_only() {
+                // A whole-history query keeps no previous frame, so every
+                // row would be hidden as not comparable.
+                return Err(CHANGED_ONLY_QUERY);
+            }
             return Ok(snapshot
                 .rows
                 .iter()
@@ -340,10 +471,18 @@ impl Trace {
                     count: stat.count,
                     cycle_ticks: stat.cycle_ticks,
                     delta_ns: stat.delta_ns,
+                    // A whole-history query keeps no previous frame.
+                    previous: None,
+                    gap_since_previous: false,
                 })
                 .collect());
         }
         let mut rows = project_rows(snapshot.rows.iter(), self.mode);
+        if self.mode == TraceMode::Fixed {
+            // Unavailable history between two occurrences breaks the
+            // comparison continuity of their row (REQ-TRACE-069).
+            trace_projection::fence_gaps(&mut rows, &snapshot.gaps[index.min(1)]);
+        }
         if self.mode == TraceMode::Chronological
             && (self.columns.visible(Column::Delta) || controls.sort == Column::Delta)
         {
@@ -355,6 +494,14 @@ impl Trace {
         // Page path only: the signal filter decodes at most one page here.
         let filters = controls.parse_filters_with(ctx.dbc)?;
         rows.retain(|row| filters.matches(row, ctx));
+        if self.changed_only() {
+            let unknown = self.controls.changed_unknown;
+            rows.retain(|row| match trace_change::row_change(ctx.dbc, row) {
+                trace_change::Change::Changed { .. } => true,
+                trace_change::Change::Unknown(_) => unknown,
+                trace_change::Change::Unchanged => false,
+            });
+        }
         if self.mode == TraceMode::Fixed && controls.sort == Column::Sequence {
             if controls.descending {
                 rows.reverse();
@@ -396,21 +543,97 @@ impl Trace {
             return false;
         };
         self.selected = Some(*event);
+        self.selected_in = TraceMode::Chronological;
         self.expansion.clear_signal_focus();
         self.bus_events.selected = None;
         true
     }
 
+    /// Selects `event` for the Inspector with the intent of the current
+    /// mode: the message in Fixed, the exact occurrence otherwise.
+    fn select(&mut self, event: Observed<CanFrame>) {
+        self.selected = Some(event);
+        self.selected_in = self.mode;
+        self.bus_events.selected = None;
+    }
+
+    /// Keeps the selection intent across mode changes (REQ-TRACE-072). While
+    /// Fixed, a message selection tracks the frame its row shows; after a
+    /// switch to Chronological it stays on exactly that last shown frame.
+    /// An exact occurrence is never touched.
+    fn sync_selection(&mut self, rows: &[Observed<CanFrame>]) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        if self.selected_in != TraceMode::Fixed {
+            return;
+        }
+        match self.mode {
+            TraceMode::Fixed => {
+                if let Some(latest) = rows
+                    .iter()
+                    .rev()
+                    .find(|event| same_identity(event, &selected))
+                {
+                    self.selected = Some(*latest);
+                }
+            }
+            TraceMode::Chronological => self.selected_in = TraceMode::Chronological,
+        }
+    }
+
+    /// Sequence of a selected exact occurrence that the Fixed row of its
+    /// message does not show (an older frame, or a message without a row in
+    /// this page). `None` outside Fixed or for a message selection.
+    fn historical_selection(&self, rows: &[Observed<CanFrame>]) -> Option<u64> {
+        let selected = self.selected.as_ref()?;
+        if self.mode != TraceMode::Fixed || self.selected_in == TraceMode::Fixed {
+            return None;
+        }
+        let shown = rows
+            .iter()
+            .rev()
+            .find(|event| same_identity(event, selected));
+        (shown.map(|event| event.id) != Some(selected.id)).then_some(selected.id.sequence)
+    }
+
+    /// Opens the exact source frame `event` in Chronological: selects that
+    /// occurrence and requests a page at its sequence. Filters and sort of
+    /// either mode are left unchanged; a view that cannot page there says so.
+    fn show_source_frame(&mut self, panel: Panel, event: Observed<CanFrame>) {
+        self.mode = TraceMode::Chronological;
+        self.expansion.clear_signal_focus();
+        self.select(event);
+        self.bookmarks
+            .borrow_mut()
+            .request_source_jump(panel, event.id.sequence);
+    }
+
     fn inspected_frame<'a>(&'a self, snapshot: &'a Snapshot) -> Option<&'a Observed<CanFrame>> {
         let selected = self.selected.as_ref()?;
-        if self.mode == TraceMode::Fixed {
+        if self.mode == TraceMode::Fixed && self.selected_in == TraceMode::Fixed {
             snapshot
                 .rows
                 .iter()
                 .rev()
                 .find(|event| same_identity(event, selected))
         } else {
-            snapshot.rows.iter().find(|event| event.id == selected.id)
+            // An exact occurrence stays inspectable while the session's RAM
+            // history retains it, even outside the displayed page; it is the
+            // selected frame itself, never a substitute (REQ-TRACE-072).
+            snapshot
+                .rows
+                .iter()
+                .find(|event| event.id == selected.id)
+                .or_else(|| {
+                    snapshot
+                        .oldest
+                        .zip(snapshot.newest)
+                        .is_some_and(|(oldest, newest)| {
+                            (oldest..=newest).contains(&selected.id.sequence)
+                        })
+                        .then_some(selected)
+                })
         }
     }
 }
@@ -656,6 +879,8 @@ struct Panels<'a> {
 struct TableResources<'a> {
     /// DBC slots in priority order.
     dbc: &'a [dbc_library::DbcSlot],
+    /// Message timing of the live position, `None` while the view is frozen.
+    timing: Option<&'a msg_timing::TimingSnapshot>,
     /// Folder of the open project, the default export location.
     project_dir: Option<&'a Path>,
 }
@@ -670,6 +895,8 @@ struct PresetUi<'a> {
     explorer_scope: (u64, u64),
     /// Folder of the open project: the default Trace export location.
     project_dir: Option<&'a Path>,
+    /// Message timing for the Semantic Status column; `None` while frozen.
+    timing: Option<&'a msg_timing::TimingSnapshot>,
 }
 
 impl DockContent<Panel> for Panels<'_> {
@@ -705,6 +932,7 @@ impl DockContent<Panel> for Panels<'_> {
                 } else {
                     (&mut *self.comparison, &mut self.primary.selected_preset)
                 };
+                let view_frozen = frozen[usize::from(*panel == Panel::ComparisonTrace)];
                 let preset_ui = PresetUi {
                     presets: self.column_presets,
                     name: self.preset_name,
@@ -713,6 +941,7 @@ impl DockContent<Panel> for Panels<'_> {
                     dbc: self.signals.dbc_library().slots(),
                     explorer_scope: self.signals.selection_scope(),
                     project_dir: project_dir.as_deref(),
+                    timing: (!view_frozen).then_some(&self.bus_stats.timing),
                 };
                 if *panel == Panel::ComparisonTrace {
                     ui.scope_builder(
@@ -802,6 +1031,7 @@ impl DockContent<Panel> for Panels<'_> {
                         dbc: self.signals.dbc_library().slots(),
                         explorer_scope: self.signals.selection_scope(),
                         project_dir: project_dir.as_deref(),
+                        timing: (!frozen).then_some(&self.bus_stats.timing),
                     };
                     ui.push_id(*panel, |ui| {
                         Self::trace(
@@ -908,6 +1138,10 @@ const DEFAULT_TRACE_SPLIT: f32 = 0.55;
 /// The Comparison Trace starts with its filter row collapsed so about six frame
 /// rows stay visible at the default 1260x760 window.
 const COMPARISON_FILTERS_OPEN_BY_DEFAULT: bool = false;
+
+/// Shown instead of rows when Changed only meets a whole-history query.
+const CHANGED_ONLY_QUERY: &str = "Changed only compares occurrences on the current page and \
+     cannot apply to a whole-history query. Turn off Changed only to see the query result.";
 
 /// Whether filters and Fixed counts of view `index` cover the whole retained
 /// history: a query serves it, or nothing is retained yet (for example right
@@ -1120,6 +1354,45 @@ impl Panels<'_> {
             }
         } else {
             let selected = trace.inspected_frame(snapshot).copied();
+            // The selected occurrence is never replaced by another frame of
+            // the same message (REQ-TRACE-072); say where it is instead.
+            if let Some(sequence) = trace.historical_selection(&snapshot.rows) {
+                ds::status(
+                    ui,
+                    StatusKind::Info,
+                    &format!("Occurrence #{sequence}; the Fixed row shows a newer frame"),
+                );
+            } else if selected.is_none() {
+                if let Some(event) = trace.selected {
+                    ds::status(
+                        ui,
+                        StatusKind::Warning,
+                        &format!("Occurrence #{} is no longer retained", event.id.sequence),
+                    );
+                }
+            } else if let Some(event) = selected.filter(|event| {
+                !(trace.mode == TraceMode::Fixed && trace.selected_in == TraceMode::Fixed)
+                    && !snapshot.rows.iter().any(|row| row.id == event.id)
+            }) {
+                ds::status(
+                    ui,
+                    StatusKind::Info,
+                    &format!("Occurrence #{}, outside this page", event.id.sequence),
+                );
+            }
+            if trace.mode == TraceMode::Fixed {
+                if let Some(event) = trace.selected {
+                    if ds::button(ui, ButtonKind::Secondary, "Show source frame", true)
+                        .on_hover_text(
+                            "Open the exact frame in Chronological; filters stay unchanged",
+                        )
+                        .clicked()
+                    {
+                        let event = selected.unwrap_or(event);
+                        trace.show_source_frame(source, event);
+                    }
+                }
+            }
             if ds::button(ui, ButtonKind::Secondary, "Pin frame", selected.is_some()).clicked() {
                 if let Some(event) = selected {
                     state.pin = Some(FramePin::new(source, snapshot, &event));
@@ -1345,6 +1618,304 @@ impl Panels<'_> {
         });
     }
 
+    /// Pinned signal rows above the Fixed semantic rows (REQ-TRACE-065):
+    /// each resolves against the drawn, filtered rows; reorder and unpin are
+    /// view-only. Selecting a pin selects its source frame.
+    fn pinned_rows(
+        ui: &mut egui::Ui,
+        trace: &mut Trace,
+        dbc: &[dbc_library::DbcSlot],
+        rows: &[trace_projection::TraceRow<'_>],
+        ages: &trace_profile::AgeReference,
+        inspector_source: &mut Panel,
+        panel: &Panel,
+    ) {
+        let mut action: Option<(usize, i8)> = None;
+        let count = trace.controls.pins.len();
+        ui.label(
+            egui::RichText::new(format!("Pinned signals ({count})"))
+                .small()
+                .strong(),
+        );
+        for (index, pin) in trace.controls.pins.iter().enumerate() {
+            let resolved = trace_pins::resolve(dbc, rows, ages, pin);
+            ui.push_id((*panel, "pin", index), |ui| {
+                ui.horizontal(|ui| {
+                    let name = format!("{}.{}", pin.message, pin.signal);
+                    if ui
+                        .add_enabled(index > 0, egui::Button::new("↑").small())
+                        .on_hover_text("Move pin up")
+                        .accessible_name(format!("Move {name} up"))
+                        .clicked()
+                    {
+                        action = Some((index, -1));
+                    }
+                    if ui
+                        .add_enabled(index + 1 < count, egui::Button::new("↓").small())
+                        .on_hover_text("Move pin down")
+                        .accessible_name(format!("Move {name} down"))
+                        .clicked()
+                    {
+                        action = Some((index, 1));
+                    }
+                    if ui
+                        .add(egui::Button::new("Unpin").small())
+                        .accessible_name(format!("Unpin {name}"))
+                        .clicked()
+                    {
+                        action = Some((index, 0));
+                    }
+                    let link = ui
+                        .add(egui::Button::new(&name).frame(false))
+                        .on_hover_text("Select the source frame of this pinned signal");
+                    if link.clicked() {
+                        if let Some(event) = resolved.sequence.and_then(|sequence| {
+                            rows.iter().find(|row| row.event.id.sequence == sequence)
+                        }) {
+                            // Field-wise: the pin list is borrowed by the loop.
+                            // A pin's source frame is one exact occurrence.
+                            trace.expansion.clear_signal_focus();
+                            trace.selected = Some(*event.event);
+                            trace.selected_in = TraceMode::Chronological;
+                            trace.bus_events.selected = None;
+                            *inspector_source = *panel;
+                        }
+                    }
+                    let text = resolved.value.text();
+                    if resolved.value.is_value() {
+                        ui.monospace(text);
+                    } else {
+                        ds::status(ui, StatusKind::Warning, &text);
+                    }
+                    let age = resolved.age_ns.map_or_else(
+                        || "\u{2014}".to_owned(),
+                        |ns| trace_format::format_seconds(i128::from(ns), 3),
+                    );
+                    if let Some(change) = &resolved.change {
+                        // Previous → current (Δ) since the previous
+                        // occurrence; neutral text, changes are not alarms.
+                        ui.label(egui::RichText::new(change.text()).small())
+                            .on_hover_text(
+                                "Previous → current value since the previous occurrence of \
+                                 this message on this page, with the delta of numeric values",
+                            );
+                    }
+                    ui.weak(format!(
+                        "Age {age} s · Ch {} · ID {}",
+                        pin.channel,
+                        pin.id_text()
+                    ));
+                });
+            });
+        }
+        match action {
+            Some((index, 0)) => {
+                trace.controls.pins.remove(index);
+            }
+            Some((index, step)) => trace_pins::shift(&mut trace.controls.pins, index, step < 0),
+            None => {}
+        }
+        ui.separator();
+    }
+
+    /// Profile and summary selectors of one view (REQ-TRACE-061/063): kept
+    /// apart from the mode buttons; neither touches capture or other views.
+    fn profile_controls(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel) {
+        let prefix = if *panel == Panel::ComparisonTrace {
+            "Comparison "
+        } else {
+            ""
+        };
+        let resolved = trace.provider_view();
+        let views = trace_profile::provider_views(&trace.provider_catalogs);
+        let selected_text = match (&resolved, trace.controls.provider.as_ref()) {
+            (Some(Ok(view)), _) => view.label(),
+            (Some(Err(_)), Some(binding)) => format!("{} (unavailable)", binding.view_id),
+            _ => trace.controls.display.profile.label().to_owned(),
+        };
+        let controls = &mut trace.controls;
+        let profile = egui::ComboBox::from_id_salt((*panel, "trace-profile"))
+            .selected_text(selected_text.clone())
+            .show_ui(ui, |ui| {
+                for option in trace_profile::TraceProfile::ALL {
+                    let current = controls.provider.is_none() && controls.display.profile == option;
+                    if ui
+                        .selectable_label(current, option.label())
+                        .on_hover_text(option.description())
+                        .clicked()
+                    {
+                        controls.display.profile = option;
+                        controls.provider = None;
+                    }
+                }
+                if !views.is_empty() {
+                    ui.separator();
+                    ui.label("Plugin views");
+                }
+                for view in &views {
+                    let current = controls.provider.as_ref().is_some_and(|binding| {
+                        binding.plugin_id == view.plugin_id && binding.view_id == view.view.id
+                    });
+                    if ui
+                        .selectable_label(current, view.label())
+                        .on_hover_text(
+                            "Host-rendered Trace View described by an active plugin; \
+                             the plugin cannot change capture or the rows.",
+                        )
+                        .clicked()
+                        && !current
+                    {
+                        controls.provider = Some(trace_view::Binding {
+                            plugin_id: view.plugin_id.clone(),
+                            view_id: view.view.id.clone(),
+                            settings_version: view.view.settings_version,
+                            settings: Vec::new(),
+                        });
+                    }
+                }
+            })
+            .response;
+        let display = &mut trace.controls.display;
+        profile
+            .accessible_name(format!("{prefix}Trace profile"))
+            .on_hover_text(match &resolved {
+                Some(Ok(view)) => format!("Plugin view: {}", view.label()),
+                _ => format!(
+                    "Profile: {}. {}",
+                    display.profile.label(),
+                    display.profile.description()
+                ),
+            });
+        // Recoverable fallback: the binding and its settings stay saved.
+        if let Some(Err(reason)) = &resolved {
+            ds::status(ui, StatusKind::Warning, "Plugin view unavailable").on_hover_text(format!(
+                "{reason}; showing the {} profile. The selection and its settings are kept \
+                 in the project and return when the provider is active again.",
+                display.profile.label()
+            ));
+        }
+        if let (Some(Ok(_)), Some(reply)) = (&resolved, trace.provider_reply.as_ref()) {
+            ui.label(egui::RichText::new(reply).small())
+                .on_hover_text("Reply of the last plugin context action of this view.");
+        }
+        let display = &mut trace.controls.display;
+        let resolved_plugin = matches!(resolved, Some(Ok(_)));
+        if !resolved_plugin && display.profile.is_semantic() {
+            let summary = egui::ComboBox::from_id_salt((*panel, "trace-summary"))
+                .selected_text(format!("Summary: {}", display.summary.label()))
+                .show_ui(ui, |ui| {
+                    for option in trace_profile::SummaryPolicy::ALL {
+                        ui.selectable_value(&mut display.summary, option, option.label());
+                    }
+                })
+                .response;
+            summary
+                .accessible_name(format!("{prefix}Signal summary"))
+                .on_hover_text(
+                    "Signal values in collapsed rows: None, Selected (first two) or All \
+                     (at most eight). Expand a row for every signal.",
+                );
+        }
+        if !resolved_plugin {
+            Self::profile_column_menu(ui, trace, panel, prefix);
+        }
+        if trace.mode == TraceMode::Fixed {
+            let highlight = &mut trace.controls.highlight_ms;
+            let text = highlight.map_or_else(
+                || "Highlight changes: Off".to_owned(),
+                |ms| format!("Highlight changes: {ms} ms"),
+            );
+            egui::ComboBox::from_id_salt((*panel, "trace-change-highlight"))
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(highlight, None, "Off");
+                    for ms in trace_controls::HIGHLIGHT_MS {
+                        ui.selectable_value(highlight, Some(ms), format!("{ms} ms"));
+                    }
+                })
+                .response
+                .accessible_name(format!("{prefix}Highlight changes"))
+                .on_hover_text(
+                    "Briefly tint a Fixed row when a new frame that differs from the previous \
+                     occurrence is shown at the live page. The duration is display time, not \
+                     measurement time; rows seen for the first time, paging back and frozen \
+                     views do not flash. The Change column names what changed. Changes are \
+                     not alarms.",
+                );
+            let controls = &mut trace.controls;
+            let selected = match (controls.changed_only, controls.changed_unknown) {
+                (false, _) => "Rows: All",
+                (true, false) => "Rows: Changed",
+                (true, true) => "Rows: Changed + Unknown",
+            };
+            egui::ComboBox::from_id_salt((*panel, "trace-changed-only"))
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (label, only, unknown) in [
+                        ("All", false, controls.changed_unknown),
+                        ("Changed", true, false),
+                        ("Changed + Unknown", true, true),
+                    ] {
+                        let current = controls.changed_only == only
+                            && (!only || controls.changed_unknown == unknown);
+                        if ui.selectable_label(current, label).clicked() {
+                            controls.changed_only = only;
+                            controls.changed_unknown = unknown;
+                        }
+                    }
+                })
+                .response
+                .accessible_name(format!("{prefix}Changed only"))
+                .on_hover_text(
+                    "Changed keeps only Fixed rows whose newest frame differs from the \
+                     previous occurrence of the same message on this page. Changed + Unknown \
+                     also keeps rows that cannot be compared (first on the page, history gap, \
+                     clock change, undecodable) as an explicit category; their Change cell \
+                     says why. View only: capture and recording are unaffected.",
+                );
+        }
+    }
+
+    /// Show/hide menu of the fixed-column profiles; Classic keeps its own
+    /// column editor (REQ-TRACE-072).
+    fn profile_column_menu(ui: &mut egui::Ui, trace: &mut Trace, panel: &Panel, prefix: &str) {
+        let profile = trace.controls.display.profile;
+        let mode = trace.mode;
+        let Some(columns) = profile.columns(mode) else {
+            return;
+        };
+        let layouts = &mut trace.controls.layouts;
+        let hidden = trace_profile::hidden_columns(layouts, profile, mode).len();
+        let text = if hidden == 0 {
+            "Columns".to_owned()
+        } else {
+            format!("Columns ({hidden} hidden)")
+        };
+        egui::ComboBox::from_id_salt((*panel, "trace-profile-columns"))
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for &column in columns.iter().filter(|column| **column != Column::Sequence) {
+                    let mut shown =
+                        !trace_profile::hidden_columns(layouts, profile, mode).contains(&column);
+                    if ui.checkbox(&mut shown, column_label(column)).changed() {
+                        // Hiding the last column is refused; the box re-reads it.
+                        trace_profile::set_hidden(layouts, profile, mode, column, !shown);
+                    }
+                }
+                ui.separator();
+                if ui.button("Show all columns").clicked() {
+                    trace_profile::show_all_columns(layouts, profile, mode);
+                }
+            })
+            .response
+            .accessible_name(format!("{prefix}{} columns", profile.label()))
+            .on_hover_text(format!(
+                "Columns of the {} profile in this mode, saved with this view. \
+                 Sequence always leads; one more column stays shown.",
+                profile.label()
+            ));
+    }
+
     /// Only interactive controls belong to this wrapping row. Live counters
     /// and worker messages must never move a button under the pointer.
     fn trace_toolbar(
@@ -1367,6 +1938,7 @@ impl Panels<'_> {
                 chronological.accessible_name("Comparison Chronological");
                 fixed.accessible_name("Comparison Fixed");
             }
+            Self::profile_controls(ui, trace, panel);
             let jump = toolbar_icon(
                 ui,
                 ToolbarIcon::Live,
@@ -1550,6 +2122,7 @@ impl Panels<'_> {
     ) {
         let dbc = preset_ui.dbc;
         let project_dir = preset_ui.project_dir;
+        let timing = preset_ui.timing;
         if !trace.filters_open {
             collapsed_filters(ui, trace, mode);
         }
@@ -1599,7 +2172,11 @@ impl Panels<'_> {
             trace,
             inspector_source,
             panel,
-            TableResources { dbc, project_dir },
+            TableResources {
+                dbc,
+                project_dir,
+                timing,
+            },
         );
     }
 
@@ -1925,10 +2502,21 @@ impl Panels<'_> {
         panel: &Panel,
         resources: TableResources<'_>,
     ) {
-        let TableResources { dbc, project_dir } = resources;
+        let TableResources {
+            dbc,
+            project_dir,
+            timing,
+        } = resources;
+        trace.sync_selection(&snapshot.rows);
         ui.add_space(2.0);
         // Measured outside the scroll area, whose content may grow without bound.
         let viewport = ui.available_width();
+        // A plugin view is resolved once per frame; a fallback draws the
+        // stored built-in profile and keeps the binding.
+        let provider = trace.provider_view().and_then(Result::ok);
+        let (profile, summary) = trace.effective_display(provider.as_ref());
+        // Copied once per frame (bounded) so the row menus may edit the choices.
+        let choices = trace.controls.choices.clone();
         egui::ScrollArea::horizontal().show(ui, |ui| {
             // Table cells share exact boundaries, with no gaps between headers
             // and rows. Long payloads are single-line, not variable-height rows.
@@ -1939,14 +2527,18 @@ impl Panels<'_> {
             ui.horizontal(|ui| {
                 // Aligns the headers with the disclosure cell of each row.
                 ui.allocate_space(egui::vec2(trace_signals::DISCLOSURE_WIDTH, line_height));
-                let mut header_columns = visible_columns(mode, &trace.columns);
+                let mut header_columns = trace.drawn_columns(provider.as_ref(), mode);
                 stretch_last_column(&mut header_columns, viewport);
                 for (column, label, width) in header_columns {
                     let filter_label = label;
                     let label = if trace.mode == TraceMode::Fixed && column == Column::Sequence {
                         "First retained".to_owned()
                     } else {
-                        label.to_owned()
+                        provider
+                            .as_ref()
+                            .and_then(|provider| provider.title(column))
+                            .unwrap_or(label)
+                            .to_owned()
                     };
                     let (sort, descending) = {
                         let controls = trace.controls.get(mode);
@@ -1975,18 +2567,28 @@ impl Panels<'_> {
                         header.scroll_to_me(Some(egui::Align::Center));
                     }
                     paint_trace_header(ui, &header, background, sorted, descending, active_filter);
-                    header.clone().on_hover_text(format!(
-                        "{}Click to sort; right-click or Shift+F10 to filter",
-                        column_tooltip(column)
-                    ));
-                    if header.clicked() {
+                    header.clone().on_hover_text(if column.sortable() {
+                        format!(
+                            "{}Click to sort; right-click or Shift+F10 to filter",
+                            column_tooltip(column)
+                        )
+                    } else {
+                        column_tooltip(column).to_owned()
+                    });
+                    if header.clicked() && column.sortable() {
                         trace.set_sort(column);
                     }
-                    header.dnd_set_drag_payload(TraceColumnDrag {
-                        panel: *panel,
-                        column,
-                    });
-                    if header.dragged() {
+                    // Only a Classic layout can be rearranged; the other
+                    // profiles keep their fixed column order.
+                    let reorderable =
+                        provider.is_none() && profile == trace_profile::TraceProfile::Classic;
+                    if reorderable {
+                        header.dnd_set_drag_payload(TraceColumnDrag {
+                            panel: *panel,
+                            column,
+                        });
+                    }
+                    if reorderable && header.dragged() {
                         if let Some(pointer_pos) = ui.ctx().pointer_interact_pos() {
                             // Keep the old drag ghost in a tooltip layer that
                             // does not compete with the header's click target.
@@ -2067,13 +2669,15 @@ impl Panels<'_> {
                             });
                     }
                     if let Some(source) = header.dnd_release_payload::<TraceColumnDrag>() {
-                        if source.panel == *panel {
+                        if reorderable && source.panel == *panel {
                             trace.columns.move_column(source.column, column);
                         }
                     }
                 }
             });
             ui.separator();
+            // Copied (one frame) so the row menus may set or clear it.
+            let reference = trace.diff_reference;
             let view = ViewContext {
                 origins: Some(&snapshot.time_origins),
                 zone: trace_format::Zone::for_view(trace.controls.display.utc),
@@ -2086,6 +2690,12 @@ impl Panels<'_> {
                 },
                 base: trace.controls.display.base,
                 previous: None,
+                profile,
+                summary,
+                newest: None,
+                timing: None,
+                choices: &choices,
+                reference: reference.as_ref(),
             };
             let rows = match trace.rows_in(snapshot, usize::from(*panel == Panel::ComparisonTrace), &view) {
                 Ok(rows) => rows,
@@ -2094,8 +2704,40 @@ impl Panels<'_> {
                     return;
                 }
             };
+            // Change highlighting runs on presentation time (REQ-TRACE-069).
+            let now = ui.input(|input| input.time);
+            let highlight_ms = trace.controls.highlight_ms.filter(|_| mode == TraceMode::Fixed);
+            if let Some(duration) = highlight_ms {
+                let live = trace.page_anchor == SequenceAnchor::Latest;
+                trace.change_marks.observe(dbc, &rows, live, now);
+                if let Some(remaining) = trace.change_marks.next_expiry(now, duration) {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+                }
+            }
+            // The Fixed Semantic Age and Status columns read the drawn page
+            // and, only at the live page, the current message timing.
+            let age_reference = if mode == TraceMode::Fixed
+                && profile.is_semantic()
+            {
+                trace_profile::AgeReference::from_timestamps(
+                    rows.iter().map(|row| &row.event.timestamp),
+                )
+            } else {
+                trace_profile::AgeReference::default()
+            };
+            let view = ViewContext {
+                newest: Some(&age_reference),
+                timing: timing.filter(|_| trace.page_anchor == SequenceAnchor::Latest),
+                ..view
+            };
+            let pins_apply =
+                mode == TraceMode::Fixed && profile.is_semantic();
+            if pins_apply && !trace.controls.pins.is_empty() {
+                Self::pinned_rows(ui, trace, dbc, &rows, &age_reference, inspector_source, panel);
+            }
             trace.tools.selection.sync_mode(mode);
-            let mut row_columns = visible_columns(mode, &trace.columns);
+            let mut row_columns = trace.drawn_columns(provider.as_ref(), mode);
             stretch_last_column(&mut row_columns, viewport);
             let search_scroll = trace.tools.frame(
                 ui,
@@ -2201,8 +2843,7 @@ impl Panels<'_> {
                             let key = (row.event.id.source, row.first_sequence);
                             let child = trace_signals::draw_children(ui, item_lines, row.event, key, dbc, &mut trace.expansion);
                             if child.signal_selected {
-                                trace.selected = Some(*row.event);
-                                trace.bus_events.selected = None;
+                                trace.select(*row.event);
                                 *inspector_source = *panel;
                             }
                             if child.layout_changed || child.signal_selected {
@@ -2272,6 +2913,7 @@ impl Panels<'_> {
                                 Column::Sequence
                                     | Column::Time
                                     | Column::Delta
+                                    | Column::Age
                                     | Column::Id
                                     | Column::Dlc
                                     | Column::Length
@@ -2285,6 +2927,13 @@ impl Panels<'_> {
                                     canexus_core::event::EventDirection::Rx => theme.primary,
                                     canexus_core::event::EventDirection::Tx => theme.tertiary,
                                 })
+                            } else if column == Column::Status {
+                                // The text carries the state; color only reinforces it.
+                                match cell.as_str() {
+                                    "Timeout" => text.color(theme.error),
+                                    "Unknown (gap)" => text.color(theme.warning),
+                                    _ => text,
+                                }
                             } else {
                                 text
                             };
@@ -2317,7 +2966,10 @@ impl Panels<'_> {
                                     trace_bookmarks::paint_marker(ui, response.rect);
                                 }
                                 response
-                            } else if column == Column::Data || column == Column::Name {
+                            } else if matches!(
+                                column,
+                                Column::Data | Column::Name | Column::Interpretation
+                            ) {
                                 // Byte and name columns read left to right, so
                                 // short and truncated values share one edge.
                                 left_aligned_cell(ui, width, line_height, text)
@@ -2329,7 +2981,10 @@ impl Panels<'_> {
                                         .sense(egui::Sense::CLICK),
                                 )
                             };
-                            let response = if column == Column::Data || column == Column::Name {
+                            let response = if matches!(
+                                column,
+                                Column::Data | Column::Name | Column::Interpretation
+                            ) {
                                 response.on_hover_text(&cell)
                             } else if column == Column::Time
                                 && view.time_mode == TimeMode::Absolute
@@ -2344,8 +2999,7 @@ impl Panels<'_> {
                             };
                             if response.clicked() {
                                 trace.expansion.clear_signal_focus();
-                                trace.selected = Some(*event);
-                                trace.bus_events.selected = None;
+                                trace.select(*event);
                                 *inspector_source = *panel;
                                 let kind = trace_tools::ClickKind::from_modifiers(
                                     &ui.input(|input| input.modifiers),
@@ -2392,9 +3046,38 @@ impl Panels<'_> {
                                 }
                                 if ui.button("Select for Inspector").clicked() {
                                     trace.expansion.clear_signal_focus();
-                                    trace.selected = Some(*event);
-                                    trace.bus_events.selected = None;
+                                    trace.select(*event);
                                     *inspector_source = *panel;
+                                    ui.close();
+                                }
+                                if mode == TraceMode::Fixed
+                                    && ui
+                                        .button("Show source frame")
+                                        .on_hover_text(
+                                            "Open this exact frame in Chronological; \
+                                             filters stay unchanged",
+                                        )
+                                        .clicked()
+                                {
+                                    trace.show_source_frame(*panel, *event);
+                                    *inspector_source = *panel;
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Set as comparison reference")
+                                    .on_hover_text(
+                                        "Compare frames of this message with this exact \
+                                         frame in the vs Reference column and the Inspector",
+                                    )
+                                    .clicked()
+                                {
+                                    trace.diff_reference = Some(*event);
+                                    ui.close();
+                                }
+                                if trace.diff_reference.is_some()
+                                    && ui.button("Clear comparison reference").clicked()
+                                {
+                                    trace.diff_reference = None;
                                     ui.close();
                                 }
                                 let base = ViewContext {
@@ -2408,11 +3091,113 @@ impl Panels<'_> {
                                 if trace.bookmarks.borrow_mut().action_button(ui, *panel, event, rel) {
                                     ui.close();
                                 }
+                                // Per-message summary signals (Selected policy).
+                                if profile.is_semantic() {
+                                    if let Some((message, signals)) = trace_pins::pin_candidates(dbc, event) {
+                                        let chosen = trace_profile::choice_for(&trace.controls.choices, event)
+                                            .filter(|choice| choice.message == message)
+                                            .map(|choice| choice.signals.clone())
+                                            .unwrap_or_default();
+                                        ui.separator();
+                                        ui.menu_button("Show in summary", |ui| {
+                                            for signal in &signals {
+                                                let mut shown = chosen.contains(signal);
+                                                let full = !shown && chosen.len() >= trace_profile::ALL_SIGNALS;
+                                                if ui
+                                                    .add_enabled(!full, egui::Checkbox::new(&mut shown, signal))
+                                                    .on_disabled_hover_text("At most eight summary signals per message")
+                                                    .clicked()
+                                                {
+                                                    trace_profile::toggle_choice(&mut trace.controls.choices, event, &message, signal);
+                                                }
+                                            }
+                                            ui.separator();
+                                            if ui
+                                                .add_enabled(!chosen.is_empty(), egui::Button::new("Default summary"))
+                                                .on_hover_text("Show the first defined signals again")
+                                                .clicked()
+                                            {
+                                                trace.controls.choices.retain(|choice| {
+                                                    trace_profile::choice_for(std::slice::from_ref(choice), event).is_none()
+                                                });
+                                                ui.close();
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text("Signals of this message in the collapsed Selected summary");
+                                        ui.menu_button("Filter by signal value", |ui| {
+                                            for signal in &signals {
+                                                let text = trace_profile::signal_filter_text(dbc, event, signal);
+                                                let label = text.clone().unwrap_or_else(|| format!("{signal} (unavailable)"));
+                                                if ui
+                                                    .add_enabled(text.is_some(), egui::Button::new(label))
+                                                    .on_hover_text("Show only frames with this decoded value (view filter)")
+                                                    .clicked()
+                                                {
+                                                    if let Some(text) = text {
+                                                        trace.controls.get_mut(mode).signal = text;
+                                                    }
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                // Pin one signal of this message as its own Fixed row.
+                                if pins_apply {
+                                    if let Some((message, signals)) = trace_pins::pin_candidates(dbc, event) {
+                                        ui.separator();
+                                        ui.menu_button("Pin signal", |ui| {
+                                            for signal in &signals {
+                                                let pin = trace_pins::SignalPin::new(event, &message, signal);
+                                                let pinned = trace.controls.pins.contains(&pin);
+                                                let full = trace.controls.pins.len() >= trace_pins::MAX_PINS;
+                                                if ui
+                                                    .add_enabled(!pinned && !full, egui::Button::new(signal))
+                                                    .on_disabled_hover_text(if pinned {
+                                                        "Already pinned"
+                                                    } else {
+                                                        "At most 16 pinned signals per view"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    trace_pins::add(&mut trace.controls.pins, pin);
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                                // Checked plugin actions of the drawn view: an explicit
+                                // request only; no row data reaches the provider.
+                                if let Some(provider) = provider.as_ref().filter(|p| !p.view.actions.is_empty()) {
+                                    ui.separator();
+                                    for action in &provider.view.actions {
+                                        if ui
+                                            .button(&action.label)
+                                            .on_hover_text(format!("Runs {} of {}", action.action, provider.plugin_id))
+                                            .clicked()
+                                        {
+                                            trace.provider_request = Some((
+                                                provider.plugin_id.clone(),
+                                                provider.view.id.clone(),
+                                                action.id.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                }
                             });
                         }
                     });
+                    // A recent change tints the row in a neutral accent; it
+                    // is information, not an alarm (REQ-TRACE-069).
+                    let recent_change = highlight_ms
+                        .is_some_and(|duration| trace.change_marks.highlighted(row, now, duration));
                     let fill = trace.tools.row_fill(row.first_sequence, ui.visuals()).or_else(|| {
-                        if ui.rect_contains_pointer(scope.response.rect) {
+                        if recent_change {
+                            Some(theme.secondary_container)
+                        } else if ui.rect_contains_pointer(scope.response.rect) {
                             Some(theme.surface_container_high)
                         } else {
                             Some(if this_item % 2 == 1 {
@@ -2429,8 +3214,7 @@ impl Panels<'_> {
                     let key = (event.id.source, row.first_sequence);
                     let child = trace_signals::draw_children(ui, item_lines, event, key, dbc, &mut trace.expansion);
                     if child.signal_selected {
-                        trace.selected = Some(*event);
-                        trace.bus_events.selected = None;
+                        trace.select(*event);
                         *inspector_source = *panel;
                     }
                     if child.layout_changed || child.signal_selected {
@@ -2730,7 +3514,33 @@ fn column_tooltip(column: Column) -> &'static str {
         Column::Delta => {
             "Seconds since the previous frame with the same ID on the same channel. \"—\" means no previous occurrence. In a whole-history search it counts back through all retained frames; otherwise only within this page, and it restarts at page boundaries.\n"
         }
+        Column::Age => {
+            "Seconds since the newest frame of this row, measured against the newest frame drawn in this view on the same clock. \"—\" when the clock is discontinuous.\n"
+        }
+        Column::Status => {
+            "Message timing from a configured timeout (Bus Statistics → Message timing): Timeout, OK or Unknown (gap). \"—\" without a configured timeout or while this view is frozen or paged back. Measured cycles alone never raise a warning.\n"
+        }
+        Column::Interpretation => {
+            "Decoded signal values of the frame (Summary: None, Selected or All), or why the frame is not decoded. Expand the row for every signal. Not sortable or filterable.\n"
+        }
+        Column::Change => {
+            "What changed since the previous occurrence of this message on this page: decoded signals (value transitions with deltas) or payload bytes. Unknown when there is no previous occurrence, history between the two is unavailable (spill gap), the clock changed or a signal is unavailable; an unchanged frame says so. Changes are not alarms. Not sortable or filterable.\n"
+        }
+        Column::Reference => {
+            "What differs from the pinned comparison reference (row menu or Inspector: Set comparison reference). Only frames of the reference's message, channel, direction and format are compared; other rows say \"Other message\". The reference is a stored copy and stays comparable after it leaves retained history. Shown only while a reference is set. Not sortable or filterable.\n"
+        }
         _ => "",
+    }
+}
+
+/// Comparison of `event` with the view's pinned reference: the reference
+/// frame itself, another message (not comparable), or what changed.
+fn reference_cell(view: &ViewContext<'_>, event: &Observed<CanFrame>) -> String {
+    match view.reference {
+        None => "\u{2014}".to_owned(),
+        Some(reference) if reference.id == event.id => "Reference".to_owned(),
+        Some(reference) if !same_identity(reference, event) => "Other message".to_owned(),
+        Some(reference) => trace_change::compare(view.dbc, Some(reference), event).text(),
     }
 }
 
@@ -2750,6 +3560,13 @@ fn column_filter_help(column: Column) -> &'static str {
         Column::Data => "Byte examples: 12 AB, A? ??, 12/FF, =12, !12",
         Column::Count => "Examples: 2, 4..8, !1",
         Column::Cycle => "Milliseconds, e.g. 2, 4..8, !1",
+        Column::Interpretation => {
+            "The interpretation has no filter; filter by Name or use a signal filter."
+        }
+        Column::Age => "Age has no filter; filter by Time instead.",
+        Column::Status => "Status has no filter.",
+        Column::Change => "Change has no filter.",
+        Column::Reference => "The reference comparison has no filter.",
     }
 }
 
@@ -2760,10 +3577,26 @@ fn trace_cell(row: &TraceRow<'_>, column: Column, view: &ViewContext<'_>) -> Str
         Column::Time => view.time_cell(&event.timestamp),
         Column::Delta => view.delta_cell(row.delta_ns, &event.timestamp),
         Column::Dir => trace_format::direction_name(event.direction).to_owned(),
-        Column::Name => view
-            .message_name(event.channel, event.value.id())
-            .unwrap_or_default()
-            .to_owned(),
+        Column::Name => match view.message_name(event.channel, event.value.id()) {
+            Some(name) => name.to_owned(),
+            // Semantic rows always name the frame; without a DBC message
+            // the identifier stands in for the name.
+            None if view.profile.names_fall_back_to_id() => view.id_cell(event.value.id()),
+            None => String::new(),
+        },
+        Column::Interpretation => {
+            trace_profile::interpretation(view.dbc, event, view.summary, view.choices)
+        }
+        Column::Age => view
+            .newest
+            .and_then(|newest| newest.age_ns(&event.timestamp))
+            .map_or_else(
+                || "\u{2014}".to_owned(),
+                |ns| trace_format::format_seconds(i128::from(ns), 3),
+            ),
+        Column::Status => trace_profile::timing_status(view.timing, event).to_owned(),
+        Column::Change => trace_change::row_change(view.dbc, row).text(),
+        Column::Reference => reference_cell(view, event),
         Column::Dlc => event.value.dlc().to_string(),
         Column::Length => trace_format::length_text(&event.value),
         Column::Flags => trace_format::flags_text(event.value.flags()),
@@ -3186,6 +4019,23 @@ fn toolbar_start_label(capture_running: bool) -> &'static str {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommandId {
+    /// Presentation profile of the Trace the Inspector follows.
+    TraceProfile(trace_profile::TraceProfile),
+    /// Cycle the followed Trace through the active plugins' views, then
+    /// back to its built-in profile.
+    TracePluginView,
+    /// Remove every pinned signal row of the followed Trace.
+    TraceClearPins,
+    /// Open the exact selected frame of the followed Trace in Chronological
+    /// (REQ-TRACE-072).
+    TraceShowSourceFrame,
+    /// Toggle the Changed-only filter of the followed Trace (REQ-TRACE-069).
+    TraceChangedOnly,
+    /// Pin the selected frame of the followed Trace as its comparison
+    /// reference (REQ-TRACE-069).
+    TraceSetReference,
+    /// Clear the comparison reference of the followed Trace.
+    TraceClearReference,
     StartCapture,
     StopCapture,
     SaveLayout,
@@ -3258,6 +4108,56 @@ const COMMANDS: &[Command] = &[
         id: CommandId::StopAllTransmit,
         label: "Stop all transmission",
         keywords: "transmit tx stop all send safety",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Semantic),
+        label: "Trace: Semantic profile",
+        keywords: "trace view profile semantic decoded signals interpretation summary",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Combined),
+        label: "Trace: Combined profile",
+        keywords: "trace view profile combined semantic raw evidence id data bytes",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Classic),
+        label: "Trace: Classic profile",
+        keywords: "trace view profile classic frame columns",
+    },
+    Command {
+        id: CommandId::TraceProfile(trace_profile::TraceProfile::Raw),
+        label: "Trace: Raw profile",
+        keywords: "trace view profile raw bytes source frames dlc",
+    },
+    Command {
+        id: CommandId::TracePluginView,
+        label: "Trace: Next plugin view",
+        keywords: "trace view profile plugin extension custom provider",
+    },
+    Command {
+        id: CommandId::TraceClearPins,
+        label: "Trace: Clear pinned signals",
+        keywords: "trace pin unpin signal rows fixed semantic",
+    },
+    Command {
+        id: CommandId::TraceShowSourceFrame,
+        label: "Trace: Show source frame",
+        keywords: "trace source frame occurrence chronological fixed navigate selected",
+    },
+    Command {
+        id: CommandId::TraceChangedOnly,
+        label: "Trace: Toggle Changed only",
+        keywords: "trace changed only filter changes difference previous fixed",
+    },
+    Command {
+        id: CommandId::TraceSetReference,
+        label: "Trace: Set selected frame as comparison reference",
+        keywords: "trace compare reference pin baseline difference diff selected",
+    },
+    Command {
+        id: CommandId::TraceClearReference,
+        label: "Trace: Clear comparison reference",
+        keywords: "trace compare reference unpin baseline difference diff clear",
     },
     Command {
         id: CommandId::FloatPanel(Panel::Trace),
@@ -5502,6 +6402,58 @@ impl App {
         )
     }
 
+    /// Shares the active plugins' Trace View descriptors with every Trace
+    /// and carries each view's explicit context-action request and reply
+    /// (REQ-TRACE-067). Rebuilds the shared list only when it changed.
+    fn sync_trace_providers(&mut self) {
+        let live = self.plugins.trace_catalogs();
+        let current = &self.trace.provider_catalogs;
+        let shared = if live.len() == current.len()
+            && live.iter().zip(current.iter()).all(|(a, b)| *a == b)
+        {
+            Rc::clone(current)
+        } else {
+            live.into_iter().cloned().collect::<Rc<[_]>>()
+        };
+        let plugins = &mut self.plugins;
+        let traces = [&mut self.trace, &mut self.comparison_trace]
+            .into_iter()
+            .chain(
+                self.extra_traces
+                    .values_mut()
+                    .map(extra_trace::ExtraTrace::trace_mut),
+            );
+        for trace in traces {
+            trace.provider_catalogs = Rc::clone(&shared);
+            if let Some((plugin, view, action)) = trace.provider_request.take() {
+                if plugins.invoke_trace_action(&plugin, &view, &action) {
+                    trace.provider_reply = Some("Running…".to_owned());
+                    trace.provider_pending = Some((plugin, view));
+                } else {
+                    trace.provider_reply = Some("Provider busy or not active".to_owned());
+                }
+            }
+            if let Some((plugin, view)) = &trace.provider_pending {
+                if let Some(reply) = plugins.trace_action_reply(plugin, view) {
+                    trace.provider_reply = Some(reply);
+                    trace.provider_pending = None;
+                }
+            }
+        }
+    }
+
+    /// The Trace followed by the Inspector, which the Trace commands act on.
+    fn selected_trace_mut(&mut self) -> Option<&mut Trace> {
+        match self.inspector_source {
+            Panel::Trace => Some(&mut self.trace),
+            Panel::ComparisonTrace => Some(&mut self.comparison_trace),
+            other => self
+                .extra_traces
+                .get_mut(&other)
+                .map(extra_trace::ExtraTrace::trace_mut),
+        }
+    }
+
     fn execute_command(&mut self, id: CommandId) {
         if self.command_availability(id).is_some() {
             return;
@@ -5529,6 +6481,128 @@ impl App {
             return;
         }
         match id {
+            CommandId::TraceProfile(profile) => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        trace.controls.display.profile = profile;
+                        trace.controls.provider = None;
+                        format!("{}: {} profile", panel_label(&source), profile.label())
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TraceShowSourceFrame => {
+                let source = self.inspector_source;
+                self.layout_message = match self.selected_trace_mut() {
+                    Some(trace) => match trace.selected {
+                        Some(event) => {
+                            trace.show_source_frame(source, event);
+                            None
+                        }
+                        None => Some(format!("{}: no frame is selected.", panel_label(&source))),
+                    },
+                    None => Some("No Trace is selected.".to_owned()),
+                };
+            }
+            CommandId::TraceSetReference => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => match trace.selected {
+                        Some(event) => {
+                            trace.diff_reference = Some(event);
+                            format!(
+                                "{}: comparison reference is frame {}",
+                                panel_label(&source),
+                                event.id.sequence
+                            )
+                        }
+                        None => format!("{}: no frame is selected.", panel_label(&source)),
+                    },
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TraceClearReference => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => match trace.diff_reference.take() {
+                        Some(_) => {
+                            format!("{}: comparison reference cleared", panel_label(&source))
+                        }
+                        None => {
+                            format!("{}: no comparison reference is set.", panel_label(&source))
+                        }
+                    },
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TraceChangedOnly => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        let on = !trace.controls.changed_only;
+                        trace.controls.changed_only = on;
+                        let state = if on { "on" } else { "off" };
+                        let scope = if trace.mode == TraceMode::Fixed {
+                            ""
+                        } else {
+                            " (applies in Fixed)"
+                        };
+                        format!("{}: Changed only {state}{scope}", panel_label(&source))
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TraceClearPins => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        let count = std::mem::take(&mut trace.controls.pins).len();
+                        format!("{}: {count} pinned signal(s) cleared", panel_label(&source))
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
+            CommandId::TracePluginView => {
+                let source = self.inspector_source;
+                self.layout_message = Some(match self.selected_trace_mut() {
+                    Some(trace) => {
+                        let views = trace_profile::provider_views(&trace.provider_catalogs);
+                        let current = trace.controls.provider.as_ref().and_then(|binding| {
+                            views.iter().position(|view| {
+                                view.plugin_id == binding.plugin_id
+                                    && view.view.id == binding.view_id
+                            })
+                        });
+                        match current
+                            .map_or(Some(0), |index| index.checked_add(1))
+                            .and_then(|next| views.get(next))
+                        {
+                            Some(view) => {
+                                trace.controls.provider = Some(trace_view::Binding {
+                                    plugin_id: view.plugin_id.clone(),
+                                    view_id: view.view.id.clone(),
+                                    settings_version: view.view.settings_version,
+                                    settings: Vec::new(),
+                                });
+                                format!("{}: plugin view {}", panel_label(&source), view.label())
+                            }
+                            None if views.is_empty() => {
+                                "No active plugin describes a Trace View.".to_owned()
+                            }
+                            None => {
+                                trace.controls.provider = None;
+                                format!(
+                                    "{}: {} profile",
+                                    panel_label(&source),
+                                    trace.controls.display.profile.label()
+                                )
+                            }
+                        }
+                    }
+                    None => "No Trace is selected.".to_owned(),
+                });
+            }
             CommandId::About => {
                 self.about_open = true;
                 self.about_focus_pending = true;
@@ -6129,7 +7203,7 @@ impl App {
             ) {
                 bookmarks
                     .borrow_mut()
-                    .notify_in(request.panel, "Resume the view to jump to this bookmark.");
+                    .notify_in(request.panel, request.frozen_text());
                 bookmarks.borrow_mut().flush();
                 return;
             }
@@ -6137,10 +7211,9 @@ impl App {
                 || snapshot.query[view].is_some(),
                 extra_trace::ExtraTrace::has_query,
             ) {
-                bookmarks.borrow_mut().notify_in(
-                    request.panel,
-                    "Clear filters/sort to jump to this bookmark.",
-                );
+                bookmarks
+                    .borrow_mut()
+                    .notify_in(request.panel, request.query_text());
                 bookmarks.borrow_mut().flush();
                 return;
             }
@@ -6159,7 +7232,7 @@ impl App {
                     self.show_sequence_in(request.panel, sequence);
                 }
                 other => {
-                    if let Some(text) = other.failure_text() {
+                    if let Some(text) = request.failure_text(other) {
                         bookmarks.borrow_mut().notify_in(request.panel, text);
                     }
                 }
@@ -6211,6 +7284,8 @@ impl App {
         self.comparison_trace.selected = None;
         self.trace.diff_reference = None;
         self.comparison_trace.diff_reference = None;
+        self.trace.change_marks.clear();
+        self.comparison_trace.change_marks.clear();
         self.trace.expansion.clear();
         self.comparison_trace.expansion.clear();
         self.trace.tools.reset_session();
@@ -6274,6 +7349,7 @@ impl eframe::App for App {
             self.command_palette(ui.ctx());
         }
         self.plugins.poll(ui.ctx());
+        self.sync_trace_providers();
         let discovery_completed = self.hardware.poll();
         if self.hardware.is_discovering() {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -8718,6 +9794,8 @@ mod tests {
                     count: 1,
                     cycle_ticks: None,
                     delta_ns: None,
+                    previous: None,
+                    gap_since_previous: false,
                 },
                 Column::Channel,
                 &ViewContext::default(),
@@ -8811,6 +9889,154 @@ mod tests {
         assert_eq!(app.comparison_trace.page_anchor, SequenceAnchor::Latest);
         assert!(app.frozen[0].is_none());
         assert!(!app.trace.controls.get_mut(app.trace.mode).follow);
+    }
+
+    /// The captured fixture with its first message repeated at the end;
+    /// returns the snapshot and both frames, older first.
+    fn repeated_message() -> (Snapshot, Observed<CanFrame>, Observed<CanFrame>) {
+        let snapshot = captured_fixture();
+        let older = snapshot.rows[0];
+        let mut newer = older;
+        newer.id.sequence = snapshot.rows.last().unwrap().id.sequence + 1;
+        let rows = snapshot.rows.iter().copied().chain([newer]).collect();
+        (Snapshot { rows, ..snapshot }, older, newer)
+    }
+
+    #[test]
+    fn selection_intent_survives_mode_changes_without_substitution() {
+        let (snapshot, older, newer) = repeated_message();
+        let latest = *snapshot
+            .rows
+            .iter()
+            .rev()
+            .find(|event| same_identity(event, &older))
+            .unwrap();
+        assert_eq!(latest.id, newer.id);
+
+        // A Chronological selection is one exact occurrence: Fixed shows it,
+        // never the newer frame of its row, and says so.
+        let mut trace = Trace::default();
+        trace.select(older);
+        trace.mode = TraceMode::Fixed;
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(
+            trace.inspected_frame(&snapshot).map(|e| e.id),
+            Some(older.id)
+        );
+        assert_eq!(
+            trace.historical_selection(&snapshot.rows),
+            Some(older.id.sequence)
+        );
+        // Back in Chronological it is still that occurrence.
+        trace.mode = TraceMode::Chronological;
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(trace.selected.map(|e| e.id), Some(older.id));
+        assert_eq!(trace.historical_selection(&snapshot.rows), None);
+
+        // A Fixed selection follows its row, and after a switch stays on
+        // exactly the frame the row last showed.
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        trace.select(older);
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(trace.selected.map(|e| e.id), Some(latest.id));
+        assert_eq!(trace.historical_selection(&snapshot.rows), None);
+        trace.mode = TraceMode::Chronological;
+        trace.sync_selection(&snapshot.rows);
+        assert_eq!(trace.selected_in, TraceMode::Chronological);
+        assert_eq!(
+            trace.inspected_frame(&snapshot).map(|e| e.id),
+            Some(latest.id)
+        );
+        // The occurrence no longer follows newer frames when back in Fixed.
+        trace.mode = TraceMode::Fixed;
+        let earlier = Snapshot {
+            rows: snapshot.rows[..=snapshot
+                .rows
+                .iter()
+                .position(|event| event.id == older.id)
+                .unwrap()]
+                .into(),
+            ..Snapshot::default()
+        };
+        trace.sync_selection(&earlier.rows);
+        assert_eq!(trace.selected.map(|e| e.id), Some(latest.id));
+        assert_eq!(trace.inspected_frame(&earlier), None, "not retained");
+        // Retained but outside the page: the exact frame itself, not the
+        // row's frame.
+        let retained = Snapshot {
+            oldest: Some(0),
+            newest: Some(latest.id.sequence),
+            ..earlier
+        };
+        assert_eq!(
+            trace.inspected_frame(&retained).map(|e| e.id),
+            Some(latest.id)
+        );
+    }
+
+    #[test]
+    fn show_source_frame_opens_the_exact_occurrence_without_clearing_filters() {
+        let (snapshot, older, _) = repeated_message();
+        let mut app = App::new(false, None);
+        app.trace.mode = TraceMode::Fixed;
+        app.trace.controls.get_mut(TraceMode::Chronological).id = "0x7FF".into();
+        app.trace.show_source_frame(Panel::Trace, older);
+        assert_eq!(app.trace.mode, TraceMode::Chronological);
+        assert_eq!(app.trace.selected.map(|e| e.id), Some(older.id));
+        assert_eq!(app.trace.selected_in, TraceMode::Chronological);
+        let retained = Snapshot {
+            oldest: Some(0),
+            newest: Some(10_000),
+            ..snapshot.clone()
+        };
+        app.apply_bookmark_requests(&retained);
+        assert_eq!(
+            app.trace.page_anchor,
+            SequenceAnchor::AtOrAfter(older.id.sequence)
+        );
+        assert!(!app.trace.controls.get(TraceMode::Chronological).follow);
+        assert_eq!(
+            app.trace.controls.get(TraceMode::Chronological).id,
+            "0x7FF",
+            "filters are not cleared"
+        );
+
+        // Evicted: the selection stays, the notice names the source frame.
+        app.trace.page_anchor = SequenceAnchor::Latest;
+        app.trace.show_source_frame(Panel::Trace, older);
+        let evicted = Snapshot {
+            oldest: Some(older.id.sequence + 1),
+            newest: Some(older.id.sequence + 10),
+            ..Snapshot::default()
+        };
+        app.apply_bookmark_requests(&evicted);
+        assert_eq!(app.trace.page_anchor, SequenceAnchor::Latest);
+        assert_eq!(app.trace.selected.map(|e| e.id), Some(older.id));
+
+        // Command palette: the followed Trace's selection.
+        let mut app = App::new(false, None);
+        assert!(matching_commands("source frame")
+            .iter()
+            .any(|command| command.id == CommandId::TraceShowSourceFrame));
+        app.inspector_source = Panel::ComparisonTrace;
+        app.execute_command(CommandId::TraceShowSourceFrame);
+        assert!(app
+            .layout_message
+            .as_deref()
+            .is_some_and(|text| text.contains("no frame is selected")));
+        app.comparison_trace.mode = TraceMode::Fixed;
+        app.comparison_trace.select(older);
+        app.execute_command(CommandId::TraceShowSourceFrame);
+        assert_eq!(app.comparison_trace.mode, TraceMode::Chronological);
+        assert_eq!(
+            app.trace.mode,
+            TraceMode::Chronological,
+            "other view untouched"
+        );
+        assert_eq!(app.comparison_trace.selected.map(|e| e.id), Some(older.id));
     }
 
     #[test]
@@ -9805,6 +11031,7 @@ mod tests {
         let mut trace = Trace {
             mode: TraceMode::Fixed,
             selected: Some(selected),
+            selected_in: TraceMode::Fixed,
             ..Trace::default()
         };
         trace.controls.get_mut(trace.mode).sort = Column::Format;
@@ -9936,6 +11163,637 @@ mod tests {
         // No DBC: the Name cell is empty.
         let none = ViewContext::default();
         assert_eq!(trace_cell(&rows[0], Column::Name, &none), "");
+        // Semantic: the identifier names an undefined frame, and the
+        // interpretation says why it is not decoded.
+        let semantic = ViewContext {
+            profile: trace_profile::TraceProfile::Semantic,
+            ..ViewContext::default()
+        };
+        assert_eq!(
+            trace_cell(&rows[0], Column::Name, &semantic),
+            semantic.id_cell(rows[0].event.value.id())
+        );
+        assert!(trace_cell(&rows[0], Column::Interpretation, &semantic)
+            .starts_with("No DBC definition"));
+        let decoded = ViewContext {
+            profile: trace_profile::TraceProfile::Semantic,
+            ..view
+        };
+        assert_eq!(
+            cell(0, Column::Name),
+            trace_cell(&rows[0], Column::Name, &decoded)
+        );
+        let summary = trace_cell(&rows[0], Column::Interpretation, &decoded);
+        assert!(summary.contains(" = "), "{summary}");
+        // Age against the newest drawn frame of the clock; Status needs a
+        // configured timeout.
+        let reference = trace_profile::AgeReference::from_timestamps(
+            rows.iter().map(|row| &row.event.timestamp),
+        );
+        let aged = ViewContext {
+            newest: Some(&reference),
+            ..decoded
+        };
+        let newest = rows
+            .iter()
+            .max_by_key(|row| row.event.timestamp.ticks)
+            .unwrap();
+        assert_eq!(trace_cell(newest, Column::Age, &aged), "0.000");
+        assert_eq!(trace_cell(newest, Column::Age, &decoded), "\u{2014}");
+        assert_eq!(trace_cell(newest, Column::Status, &aged), "\u{2014}");
+        // Every row of the 64-byte FD frame stays one bounded line.
+        let fd = trace_cell(&rows[1], Column::Interpretation, &decoded);
+        assert!(!fd.contains('\n') && fd.chars().count() <= trace_profile::MAX_SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn fixed_rows_compare_with_the_previous_occurrence_of_their_message() {
+        let (snapshot, older, newer) = repeated_message();
+        let dbc = demo_dbc_slots();
+        let rows = trace_projection::project_rows(snapshot.rows.iter(), TraceMode::Fixed);
+        let row = rows
+            .iter()
+            .find(|row| same_identity(row.event, &older))
+            .unwrap();
+        assert_eq!(row.event.id, newer.id);
+        assert_eq!(row.previous.map(|event| event.id), Some(older.id));
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        // The repeat carries the same payload: unchanged, not a change.
+        assert_eq!(trace_cell(row, Column::Change, &view), "Unchanged");
+        let once = rows
+            .iter()
+            .find(|row| row.count == 1)
+            .expect("a message seen once");
+        assert!(trace_cell(once, Column::Change, &view).starts_with("Unknown:"));
+        // A changed payload of the same message names the change.
+        let mut changed = newer;
+        let mut data = newer.value.data().to_vec();
+        data[0] ^= 0x01;
+        changed.value = CanFrame::new(
+            newer.value.id(),
+            newer.value.flags(),
+            newer.value.dlc(),
+            &data,
+        )
+        .unwrap();
+        let text = trace_change::compare(&dbc, Some(&older), &changed).text();
+        assert!(
+            !text.starts_with("Unknown") && text != "Unchanged",
+            "{text}"
+        );
+        // Chronological rows have no previous occurrence.
+        assert!(
+            trace_projection::project_rows(snapshot.rows.iter(), TraceMode::Chronological)
+                .iter()
+                .all(|row| row.previous.is_none())
+        );
+    }
+
+    #[test]
+    fn changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries() {
+        let (snapshot, older, newer) = repeated_message();
+        let dbc = demo_dbc_slots();
+        let view = ViewContext {
+            dbc: &dbc,
+            ..ViewContext::default()
+        };
+        let mut trace = Trace {
+            mode: TraceMode::Fixed,
+            ..Trace::default()
+        };
+        assert!(trace.rows_in(&snapshot, 0, &view).unwrap().len() > 1);
+        // An unchanged repeat and messages seen once are all hidden.
+        trace.controls.changed_only = true;
+        assert!(trace.rows_in(&snapshot, 0, &view).unwrap().is_empty());
+        // A changed occurrence of the same message is kept, alone.
+        let mut changed = newer;
+        changed.id.sequence = newer.id.sequence + 1;
+        let mut data = newer.value.data().to_vec();
+        data[0] ^= 0x01;
+        changed.value = CanFrame::new(
+            newer.value.id(),
+            newer.value.flags(),
+            newer.value.dlc(),
+            &data,
+        )
+        .unwrap();
+        let rows = snapshot.rows.iter().copied().chain([changed]).collect();
+        let with_change = Snapshot {
+            rows,
+            ..snapshot.clone()
+        };
+        let kept = trace.rows_in(&with_change, 0, &view).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].event.id, changed.id);
+        assert!(same_identity(kept[0].event, &older));
+        // Changed + Unknown keeps the rows that cannot be compared as an
+        // explicit category; the unchanged repeat stays hidden.
+        trace.controls.changed_unknown = true;
+        let with_unknown = trace.rows_in(&with_change, 0, &view).unwrap();
+        assert!(with_unknown.len() > 1);
+        assert!(with_unknown.iter().all(|row| {
+            !matches!(
+                trace_change::row_change(&dbc, row),
+                trace_change::Change::Unchanged
+            )
+        }));
+        assert!(with_unknown.iter().any(|row| row.event.id == changed.id));
+        trace.controls.changed_unknown = false;
+        // Chronological is never narrowed by the Fixed filter.
+        trace.mode = TraceMode::Chronological;
+        assert_eq!(
+            trace.rows_in(&with_change, 0, &view).unwrap().len(),
+            with_change.rows.len()
+        );
+        // A whole-history query cannot be compared: explicit, not empty.
+        trace.mode = TraceMode::Fixed;
+        let mut queried = with_change.clone();
+        queried.query[0] = Some(Arc::new(trace_query_view::QueryView {
+            stats: Arc::from(Vec::new()),
+            state: Default::default(),
+        }));
+        assert_eq!(
+            trace.rows_in(&queried, 0, &view).err(),
+            Some(CHANGED_ONLY_QUERY)
+        );
+        // Preference round trip; absent when off.
+        let saved = trace.controls.preferences();
+        let mut restored = trace_controls::TraceControls::default();
+        restored.restore_preferences(saved);
+        assert!(restored.changed_only);
+        restored.changed_only = false;
+        let json = serde_json::to_string(&restored.preferences()).unwrap();
+        assert!(!json.contains("changed_only"), "{json}");
+    }
+
+    #[test]
+    fn pinned_reference_adds_a_comparison_column_for_its_message() {
+        let (snapshot, older, newer) = repeated_message();
+        let dbc = demo_dbc_slots();
+        let mut trace = Trace::default();
+        let columns = |trace: &Trace, mode| {
+            trace
+                .drawn_columns(None, mode)
+                .into_iter()
+                .map(|(column, _, _)| column)
+                .collect::<Vec<_>>()
+        };
+        assert!(!columns(&trace, TraceMode::Chronological).contains(&Column::Reference));
+        trace.diff_reference = Some(older);
+        assert!(columns(&trace, TraceMode::Chronological).contains(&Column::Reference));
+        trace.controls.display.profile = trace_profile::TraceProfile::Semantic;
+        let fixed = columns(&trace, TraceMode::Fixed);
+        let change = fixed.iter().position(|c| *c == Column::Change).unwrap();
+        assert_eq!(fixed[change + 1], Column::Reference);
+
+        let view = ViewContext {
+            dbc: &dbc,
+            reference: Some(&older),
+            ..ViewContext::default()
+        };
+        let rows = project_rows(snapshot.rows.iter(), TraceMode::Chronological);
+        let cell = |event: &Observed<CanFrame>| {
+            let row = rows.iter().find(|row| row.event.id == event.id).unwrap();
+            trace_cell(row, Column::Reference, &view)
+        };
+        assert_eq!(cell(&older), "Reference");
+        assert_eq!(cell(&newer), "Unchanged");
+        let other = rows
+            .iter()
+            .find(|row| !same_identity(row.event, &older))
+            .unwrap();
+        assert_eq!(trace_cell(other, Column::Reference, &view), "Other message");
+        // A changed payload names the difference, and the stored copy keeps
+        // comparing after the reference left the page.
+        let mut changed = newer;
+        let mut data = newer.value.data().to_vec();
+        data[0] ^= 0x01;
+        changed.value = CanFrame::new(
+            newer.value.id(),
+            newer.value.flags(),
+            newer.value.dlc(),
+            &data,
+        )
+        .unwrap();
+        let text = trace_cell(&TraceRow::new(&changed), Column::Reference, &view);
+        assert!(
+            !text.starts_with("Unknown") && text != "Unchanged",
+            "{text}"
+        );
+        // Without a reference the column says nothing is compared.
+        let none = ViewContext::default();
+        assert_eq!(
+            trace_cell(&TraceRow::new(&newer), Column::Reference, &none),
+            "\u{2014}"
+        );
+
+        // Commands set the selected frame and clear it again.
+        let mut app = App::new(false, None);
+        app.execute_command(CommandId::TraceSetReference);
+        assert!(app.trace.diff_reference.is_none(), "nothing selected");
+        app.trace.select(newer);
+        app.execute_command(CommandId::TraceSetReference);
+        assert_eq!(app.trace.diff_reference.map(|e| e.id), Some(newer.id));
+        app.execute_command(CommandId::TraceClearReference);
+        assert!(app.trace.diff_reference.is_none());
+    }
+
+    #[test]
+    fn changed_only_command_toggles_the_followed_trace() {
+        let mut app = App::new(false, None);
+        assert!(COMMANDS
+            .iter()
+            .any(|command| command.id == CommandId::TraceChangedOnly));
+        app.execute_command(CommandId::TraceChangedOnly);
+        assert!(app.trace.controls.changed_only);
+        app.execute_command(CommandId::TraceChangedOnly);
+        assert!(!app.trace.controls.changed_only);
+    }
+
+    #[test]
+    fn hidden_profile_columns_leave_classic_and_other_views_unchanged() {
+        let mut trace = Trace::default();
+        trace.controls.display.profile = trace_profile::TraceProfile::Combined;
+        assert!(trace_profile::set_hidden(
+            &mut trace.controls.layouts,
+            trace_profile::TraceProfile::Combined,
+            TraceMode::Fixed,
+            Column::Length,
+            true,
+        ));
+        let drawn: Vec<_> = trace
+            .drawn_columns(None, TraceMode::Fixed)
+            .into_iter()
+            .map(|(column, _, _)| column)
+            .collect();
+        assert!(!drawn.contains(&Column::Length) && drawn.contains(&Column::Data));
+        assert!(trace
+            .drawn_columns(None, TraceMode::Chronological)
+            .iter()
+            .any(|(column, _, _)| *column == Column::Length));
+        let classic_before = trace.columns.clone();
+        trace.controls.display.profile = trace_profile::TraceProfile::Classic;
+        assert_eq!(
+            trace.drawn_columns(None, TraceMode::Fixed),
+            visible_columns(TraceMode::Fixed, &classic_before)
+        );
+        let other = Trace::default();
+        assert!(other.controls.layouts.is_empty(), "per view");
+        // The menu renders for every fixed-column profile and mode.
+        let context = egui::Context::default();
+        for profile in trace_profile::TraceProfile::ALL {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                trace.controls.display.profile = profile;
+                trace.mode = mode;
+                run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                    Panels::profile_controls(ui, &mut trace, &Panel::Trace);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn every_profile_mode_and_summary_renders_the_trace_table() {
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let context = egui::Context::default();
+        for profile in trace_profile::TraceProfile::ALL {
+            for summary in trace_profile::SummaryPolicy::ALL {
+                for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                    let mut trace = Trace {
+                        mode,
+                        ..Trace::default()
+                    };
+                    trace.controls.display.profile = profile;
+                    trace.controls.display.summary = summary;
+                    let columns_before = trace.columns.clone();
+                    let mut source = Panel::Trace;
+                    run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                        Panels::profile_controls(ui, &mut trace, &Panel::Trace);
+                        Panels::trace_table(
+                            ui,
+                            &snapshot,
+                            mode,
+                            &mut trace,
+                            &mut source,
+                            &Panel::Trace,
+                            TableResources {
+                                dbc: &dbc,
+                                project_dir: None,
+                                timing: None,
+                            },
+                        );
+                    });
+                    assert_eq!(trace.controls.display.profile, profile);
+                    assert_eq!(
+                        trace.columns, columns_before,
+                        "{profile:?} keeps the layout"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Trace View descriptor of an independently packaged provider, as the
+    /// native panel fixture describes it (REQ-TRACE-067).
+    fn provider_catalog() -> trace_view::Catalog {
+        const ACTIONS: &[canexus_core::plugin_host::Action<'static>] =
+            &[canexus_core::plugin_host::Action {
+                id: "read",
+                title: "Read",
+                max_request_bytes: 0,
+                max_reply_bytes: 16,
+            }];
+        trace_view::Catalog::from_reply(
+            "example.echo",
+            [1, 0, 0],
+            br#"{"schema_version":1,"views":[{"id":"counter-trace","title":"Counter overview","settings_version":1,"modes":["fixed","chronological"],"columns":[{"field":"name","title":"Message"},{"field":"interpretation"},{"field":"age"},{"field":"id"}],"summary":"all","actions":[{"id":"counter","label":"Show plugin counter","action":"read"}]}]}"#,
+            ACTIONS,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn plugin_views_are_host_rendered_and_fall_back_without_losing_the_binding() {
+        let catalog = provider_catalog();
+        let mut trace = Trace::default();
+        trace.controls.display.profile = trace_profile::TraceProfile::Raw;
+        trace.controls.provider = Some(trace_view::Binding::new(&catalog, &catalog.views()[0]));
+        // No provider is active: the stored built-in profile draws, the binding stays.
+        let fallback = trace.provider_view().unwrap().unwrap_err();
+        assert!(fallback.contains("example.echo"), "{fallback}");
+        assert_eq!(
+            trace.drawn_columns(None, TraceMode::Fixed),
+            profile_columns(
+                trace_profile::TraceProfile::Raw,
+                TraceMode::Fixed,
+                &trace.columns,
+                &[]
+            )
+        );
+        trace.provider_catalogs = Rc::from(vec![catalog]);
+        let provider = trace.provider_view().unwrap().unwrap();
+        let fixed: Vec<_> = trace
+            .drawn_columns(Some(&provider), TraceMode::Fixed)
+            .into_iter()
+            .map(|(column, _, _)| column)
+            .collect();
+        let chronological: Vec<_> = trace
+            .drawn_columns(Some(&provider), TraceMode::Chronological)
+            .into_iter()
+            .map(|(column, _, _)| column)
+            .collect();
+        // Sequence stays the host's anchor; fixed-only fields are omitted.
+        assert_eq!(
+            fixed,
+            [
+                Column::Sequence,
+                Column::Name,
+                Column::Interpretation,
+                Column::Age,
+                Column::Id
+            ]
+        );
+        assert_eq!(
+            chronological,
+            [
+                Column::Sequence,
+                Column::Name,
+                Column::Interpretation,
+                Column::Id
+            ]
+        );
+        assert_eq!(provider.title(Column::Name), Some("Message"));
+        assert_eq!(
+            trace.effective_display(Some(&provider)),
+            (
+                trace_profile::TraceProfile::Semantic,
+                trace_profile::SummaryPolicy::All
+            )
+        );
+        // The binding is per instance and persists with the view preferences.
+        let saved = trace.controls.preferences();
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(saved);
+        assert_eq!(restored.provider, trace.controls.provider);
+
+        // Every mode renders, with and without the provider, and keeps the layout.
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let context = egui::Context::default();
+        for live in [true, false] {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                trace.mode = mode;
+                if !live {
+                    trace.provider_catalogs = Rc::from(Vec::new());
+                }
+                let columns_before = trace.columns.clone();
+                let mut source = Panel::Trace;
+                run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                    Panels::profile_controls(ui, &mut trace, &Panel::Trace);
+                    Panels::trace_table(
+                        ui,
+                        &snapshot,
+                        mode,
+                        &mut trace,
+                        &mut source,
+                        &Panel::Trace,
+                        TableResources {
+                            dbc: &dbc,
+                            project_dir: None,
+                            timing: None,
+                        },
+                    );
+                });
+                assert_eq!(trace.columns, columns_before);
+                assert!(trace.controls.provider.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_signals_render_in_fixed_semantic_and_clear_per_view() {
+        let snapshot = captured_fixture();
+        let dbc = demo_dbc_slots();
+        let pinnable = snapshot
+            .rows
+            .iter()
+            .find_map(|event| {
+                trace_pins::pin_candidates(&dbc, event)
+                    .and_then(|(message, signals)| Some((event, message, signals.first()?.clone())))
+            })
+            .expect("fixture frame with a DBC signal");
+        let pin = trace_pins::SignalPin::new(pinnable.0, &pinnable.1, &pinnable.2);
+        let mut absent = pin.clone();
+        absent.channel = 99;
+        let context = egui::Context::default();
+        for profile in [
+            trace_profile::TraceProfile::Semantic,
+            trace_profile::TraceProfile::Classic,
+        ] {
+            for mode in [TraceMode::Chronological, TraceMode::Fixed] {
+                let mut trace = Trace {
+                    mode,
+                    ..Trace::default()
+                };
+                trace.controls.display.profile = profile;
+                trace.controls.pins = vec![pin.clone(), absent.clone()];
+                let mut source = Panel::Trace;
+                run_ui_frame(&context, egui::RawInput::default(), |ui| {
+                    Panels::trace_table(
+                        ui,
+                        &snapshot,
+                        mode,
+                        &mut trace,
+                        &mut source,
+                        &Panel::Trace,
+                        TableResources {
+                            dbc: &dbc,
+                            project_dir: None,
+                            timing: None,
+                        },
+                    );
+                });
+                // Pins are view state only; drawing never changes them.
+                assert_eq!(trace.controls.pins, [pin.clone(), absent.clone()]);
+            }
+        }
+        let mut app = App::new(false, None);
+        app.trace.controls.pins = vec![pin.clone()];
+        app.comparison_trace.controls.pins = vec![pin.clone()];
+        app.inspector_source = Panel::Trace;
+        assert!(matching_commands("unpin")
+            .iter()
+            .any(|command| command.id == CommandId::TraceClearPins));
+        app.execute_command(CommandId::TraceClearPins);
+        assert!(app.trace.controls.pins.is_empty());
+        assert_eq!(app.comparison_trace.controls.pins.len(), 1);
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Trace: 1 pinned signal(s) cleared")
+        );
+        // Pins persist per view with its preferences.
+        let mut restored = TraceControls::default();
+        restored.restore_preferences(app.comparison_trace.controls.preferences());
+        assert_eq!(restored.pins, [pin]);
+    }
+
+    #[test]
+    fn the_plugin_view_command_cycles_views_and_returns_to_the_profile() {
+        let mut app = App::new(false, None);
+        assert!(matching_commands("plugin view")
+            .iter()
+            .any(|command| command.id == CommandId::TracePluginView));
+        app.execute_command(CommandId::TracePluginView);
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("No active plugin describes a Trace View.")
+        );
+        app.trace.provider_catalogs = Rc::from(vec![provider_catalog()]);
+        app.inspector_source = Panel::Trace;
+        app.execute_command(CommandId::TracePluginView);
+        assert_eq!(
+            app.trace
+                .controls
+                .provider
+                .as_ref()
+                .map(|b| b.view_id.as_str()),
+            Some("counter-trace")
+        );
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Trace: plugin view Counter overview (example.echo)")
+        );
+        // The comparison view is independent.
+        assert!(app.comparison_trace.controls.provider.is_none());
+        app.execute_command(CommandId::TracePluginView);
+        assert!(app.trace.controls.provider.is_none());
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Trace: Classic profile")
+        );
+        // A built-in profile command also leaves the plugin view.
+        app.execute_command(CommandId::TracePluginView);
+        app.execute_command(CommandId::TraceProfile(
+            trace_profile::TraceProfile::Semantic,
+        ));
+        assert!(app.trace.controls.provider.is_none());
+        // A context action request without an active provider reports why.
+        app.trace.provider_request = Some((
+            "example.echo".into(),
+            "counter-trace".into(),
+            "counter".into(),
+        ));
+        app.sync_trace_providers();
+        assert_eq!(
+            app.trace.provider_reply.as_deref(),
+            Some("Provider busy or not active")
+        );
+        // The application refreshes the shared catalogs from the active plugins.
+        assert!(app.trace.provider_catalogs.is_empty());
+    }
+
+    #[test]
+    fn profiles_choose_columns_and_commands_switch_the_followed_trace() {
+        let layout = workspace_layout::TraceColumns::default();
+        let classic = profile_columns(
+            trace_profile::TraceProfile::Classic,
+            TraceMode::Chronological,
+            &layout,
+            &[],
+        );
+        assert_eq!(classic, visible_columns(TraceMode::Chronological, &layout));
+        let semantic = profile_columns(
+            trace_profile::TraceProfile::Semantic,
+            TraceMode::Fixed,
+            &layout,
+            &[],
+        );
+        let labels: Vec<_> = semantic.iter().map(|(_, label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Sequence",
+                "Name",
+                "Interpretation",
+                "Cycle (ms)",
+                "Age (s)",
+                "Channel",
+                "Dir",
+                "Status",
+                "Change",
+                "Count",
+                "CAN ID"
+            ]
+        );
+        assert!(semantic
+            .iter()
+            .all(|(_, label, width)| !label.is_empty() && *width >= 40.0));
+        // The Classic layout is untouched by the other profiles.
+        assert!(!layout.visible(Column::Interpretation));
+
+        let mut app = App::new(false, None);
+        assert!(matching_commands("semantic")
+            .iter()
+            .any(|command| command.id
+                == CommandId::TraceProfile(trace_profile::TraceProfile::Semantic)));
+        app.inspector_source = Panel::ComparisonTrace;
+        app.execute_command(CommandId::TraceProfile(trace_profile::TraceProfile::Raw));
+        assert_eq!(
+            app.comparison_trace.controls.display.profile,
+            trace_profile::TraceProfile::Raw
+        );
+        assert_eq!(
+            app.trace.controls.display.profile,
+            trace_profile::TraceProfile::Classic
+        );
+        assert_eq!(
+            app.layout_message.as_deref(),
+            Some("Comparison Trace: Raw profile")
+        );
     }
 
     #[test]

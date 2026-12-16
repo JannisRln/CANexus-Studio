@@ -1,0 +1,5 @@
+schema_version = 1
+[page]
+id = "battery_analysis"
+name = "Battery ECU Analysis"
+floating = false

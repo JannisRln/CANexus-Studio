@@ -294,13 +294,16 @@ def run_can_batches(on_batch, *, channel=None, batch_size=128,
                 raise
             time.sleep(0.01)
             continue
+        # The wait may have completed after cooperative cancellation.
+        if stop is not None and stop():
+            return
         lost = batch.overflow_events != overflow
         if lost:
             overflow = batch.overflow_events
             if on_loss is not None:
                 on_loss(overflow)
-        if stop is not None and stop():
-            return
+                if stop is not None and stop():
+                    return
         if len(batch) or lost:
             on_batch(batch)
 
@@ -381,11 +384,14 @@ def subscription_stats(*, channel=None):
     return _call("subscription_stats", _channel_params(channel))
 
 
-def poll_can(limit=32, *, channel=None):
-    """Read live CAN observations and cumulative subscription overflow."""
+def poll_can(limit=32, *, channel=None, max_bytes=_MAX_RESPONSE):
+    """Read a nonblocking, byte-bounded CAN page and cumulative overflow."""
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("limit must be an integer from 1 to 32")
-    return _data.call("poll_can", {"limit": limit, **_channel_params(channel)})
+    return _data.call("poll_can", {
+        "limit": limit, "max_bytes": _byte_budget(max_bytes, False),
+        **_channel_params(channel),
+    })
 
 
 def _wait_timeout(timeout_ms):
@@ -417,6 +423,177 @@ def wait_can(limit=32, *, channel=None, timeout_ms=1000, max_bytes=_MAX_RESPONSE
         "limit": limit, "timeout_ms": _event_timeout(timeout_ms),
         "max_bytes": _byte_budget(max_bytes, False), **_channel_params(channel),
     })
+
+
+def _channel_set(channels):
+    if not isinstance(channels, (list, tuple)) or not 1 <= len(channels) <= 8:
+        raise ValueError("select 1..8 logical channels")
+    for channel in channels:
+        if channel is None:
+            raise ValueError("explicit logical channel required")
+        _channel_params(channel)
+    if len(set(channels)) != len(channels):
+        raise ValueError("duplicate logical channel")
+    return tuple(channels)
+
+
+def _channel_signal_params(channels, signals_by_channel):
+    if signals_by_channel is None:
+        return None
+    if not isinstance(signals_by_channel, dict) or not signals_by_channel:
+        raise ValueError("signals_by_channel must be a nonempty dict")
+    if any(channel not in channels for channel in signals_by_channel):
+        raise ValueError("signal selection requires a selected channel")
+    selections = []
+    total = 0
+    for channel in channels:
+        if channel not in signals_by_channel:
+            continue
+        keys = _signal_keys(signals_by_channel[channel])
+        total += len(keys)
+        if total > 16:
+            raise ValueError("select at most 16 signals across channels")
+        selections.append({
+            "channel": channel,
+            "keys": [{"can_id": can_id, "extended": extended, "name": name}
+                     for can_id, extended, name in keys],
+        })
+    return selections
+
+
+def wait_can_any(channels, limit=None, *, start_index=0, timeout_ms=1000,
+                 max_bytes=_MAX_RESPONSE, signals_by_channel=None):
+    """Wait for one channel's bounded page; return None on timeout.
+
+    Use the returned next_start_index with the same channel order for fair
+    rotation. The page carries channel-local loss and pending counters.
+    Explicit signal selections decode only the corresponding channels.
+    Shares the existing per-channel cursor with other receive methods.
+    """
+    selected = _channel_set(channels)
+    selections = _channel_signal_params(selected, signals_by_channel)
+    decoded = selections is not None
+    maximum = 4 if decoded else 32
+    if limit is None:
+        limit = maximum
+    if type(start_index) is not int or not 0 <= start_index < len(selected):
+        raise ValueError("invalid start_index")
+    if type(limit) is not int or not 1 <= limit <= maximum:
+        raise ValueError("invalid limit for the selected event type")
+    params = {
+        "channels": selected, "start_index": start_index, "limit": limit,
+        "timeout_ms": _event_timeout(timeout_ms),
+        "max_bytes": _byte_budget(max_bytes, decoded),
+    }
+    if decoded:
+        params["signals"] = selections
+    return _data.call("wait_can_any", params)
+
+
+def run_can_channels(channels, *, on_frame=None, on_batch=None, on_loss=None,
+                     on_signal=None, on_signal_loss=None, signals_by_channel=None,
+                     on_timer=None, interval_ms=100, batch_size=None,
+                     max_bytes=_MAX_RESPONSE, stop=None, stop_check_ms=100):
+    """Dispatch channel pages serially without polling empty queues.
+
+    on_loss(channel, total) reports cumulative loss independently for each
+    selected channel. on_signal(signal, frame) uses explicit channel selectors.
+    No global ordering across clock domains or native timer guarantee is implied.
+    """
+    selected = _channel_set(channels)
+    selections = _channel_signal_params(selected, signals_by_channel)
+    decoded = selections is not None
+    if all(fn is None for fn in (on_frame, on_batch, on_signal)):
+        raise ValueError("at least one live callback is required")
+    if (on_signal is not None or on_signal_loss is not None) and not decoded:
+        raise ValueError("signal callbacks require explicit signal selections")
+    if decoded and on_signal is None and on_batch is None:
+        raise ValueError("signal selections require on_signal or on_batch")
+    for function in (on_frame, on_batch, on_loss, on_signal, on_signal_loss,
+                     on_timer, stop):
+        if function is not None:
+            _EventRegistry._validate_handler(function)
+    maximum = 4 if decoded else 32
+    if batch_size is None:
+        batch_size = maximum
+    if type(batch_size) is not int or not 1 <= batch_size <= maximum:
+        raise ValueError("invalid batch_size for the selected event type")
+    _byte_budget(max_bytes, decoded)
+    _wait_timeout(stop_check_ms)
+    if type(interval_ms) is not int or not 10 <= interval_ms <= 3600000:
+        raise ValueError("interval_ms must be 10..3600000")
+    period = interval_ms / 1000
+    next_timer = time.monotonic() + period
+    start_index = 0
+    overflow = dict.fromkeys(selected, 0)
+    # Copy the normalized selectors once; callbacks must not alter subscriptions.
+    if decoded:
+        signals_by_channel = {
+            entry["channel"]: tuple(
+                (key["can_id"], key["extended"], key["name"]) for key in entry["keys"])
+            for entry in selections
+        }
+
+    def stopped():
+        return stop is not None and _EventRegistry._invoke(stop)
+
+    while not stopped():
+        now = time.monotonic()
+        if on_timer is not None and now >= next_timer:
+            _EventRegistry._invoke(on_timer)
+            now = time.monotonic()
+            next_timer += (int((now - next_timer) / period) + 1) * period
+            if stopped():
+                return
+        timeout_ms = stop_check_ms if stop is not None else (
+            1000 if on_timer is not None else None)
+        if on_timer is not None:
+            timeout_ms = min(timeout_ms, max(1, int((next_timer - now) * 1000) + 1))
+        try:
+            page = wait_can_any(
+                selected, batch_size, start_index=start_index,
+                timeout_ms=timeout_ms, max_bytes=max_bytes,
+                signals_by_channel=signals_by_channel,
+            )
+        except ScriptApiError as error:
+            if error.code not in ("unavailable", "rate_limited"):
+                raise
+            delay = stop_check_ms if timeout_ms is None else min(timeout_ms, stop_check_ms)
+            time.sleep(delay / 1000)
+            continue
+        if stopped():
+            return
+        if page is None:
+            continue
+        channel = page["logical_channel"]
+        start_index = page["next_start_index"]
+        total = page["overflow_events"]
+        if total != overflow[channel]:
+            overflow[channel] = total
+            if on_loss is not None:
+                _EventRegistry._invoke(on_loss, channel, total)
+        if stopped():
+            return
+        if on_batch is not None:
+            _EventRegistry._invoke(on_batch, page)
+        for frame in page["frames"]:
+            if stopped():
+                return
+            if decoded and channel in signals_by_channel:
+                if frame["signals_omitted"]:
+                    if on_signal_loss is not None:
+                        _EventRegistry._invoke(on_signal_loss, frame["signals_omitted"], frame)
+                    elif on_signal is not None:
+                        raise ScriptApiError("signal_page_truncated")
+                if on_signal is not None:
+                    for signal in frame["signals"]:
+                        if stopped():
+                            return
+                        _EventRegistry._invoke(on_signal, signal, frame)
+            if stopped():
+                return
+            if on_frame is not None:
+                _EventRegistry._invoke(on_frame, frame)
 
 
 def signal_key(can_id, name, *, extended=False):
@@ -453,13 +630,15 @@ def _signal_page_params(limit, signals, channel):
     return params
 
 
-def poll_signals(limit=4, *, signals=None, channel=None):
-    """Read live frames with the default DBC interpretation and omission counts.
+def poll_signals(limit=4, *, signals=None, channel=None, max_bytes=_MAX_RESPONSE):
+    """Read a nonblocking, byte-bounded DBC page with omission counts.
 
     Shares the same cursor as poll_can; do not alternate them to duplicate
     delivery. Each frame has signals and signals_omitted fields.
     """
-    return _data.call("poll_signals", _signal_page_params(limit, signals, channel))
+    params = _signal_page_params(limit, signals, channel)
+    params["max_bytes"] = _byte_budget(max_bytes, True)
+    return _data.call("poll_signals", params)
 
 
 def wait_signals(limit=4, *, signals=None, channel=None, timeout_ms=1000,
@@ -492,12 +671,13 @@ class SignalCache:
         self.last_poll_error = None
 
     def refresh(self, *, timeout_ms=None, max_bytes=_MAX_RESPONSE, wait_for_event=False):
-        """Consume a page; wait_for_event=True permits a lease-bounded wait."""
+        """Consume a byte-bounded page; wait_for_event permits a lease wait."""
         if type(wait_for_event) is not bool:
             raise TypeError("wait_for_event must be bool")
         try:
             if timeout_ms is None and not wait_for_event:
-                page = poll_signals(signals=self._keys, channel=self._channel)
+                page = poll_signals(signals=self._keys, channel=self._channel,
+                                    max_bytes=max_bytes)
             else:
                 page = wait_signals(signals=self._keys, channel=self._channel,
                                     timeout_ms=timeout_ms, max_bytes=max_bytes)
@@ -628,13 +808,16 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
             # Explicit transient control-plane contention, not empty-queue polling.
             time.sleep((poll_ms if timeout_ms is None else min(timeout_ms, poll_ms)) / 1000)
             continue
+        # Check cancellation before dispatching any callback from this wait.
+        if stop is not None and stop():
+            return
         lost = page["overflow_events"] != overflow
         if lost:
             overflow = page["overflow_events"]
             if on_loss is not None:
                 on_loss(overflow)
-        if stop is not None and stop():
-            return
+                if stop is not None and stop():
+                    return
         if on_batch is not None and (page["frames"] or lost):
             on_batch(page)
         for frame in page["frames"]:
@@ -651,7 +834,285 @@ def run(*, on_frame=None, on_signal=None, on_batch=None, on_timer=None,
                         return
                     on_signal(signal, frame)
             if on_frame is not None:
+                # A decoded callback may have requested a cooperative stop.
+                if decoded and stop is not None and stop():
+                    return
                 on_frame(frame)
+
+
+class _EventRegistry:
+    """Bounded convenience handlers over the existing authorized event loops."""
+
+    def __init__(self):
+        self._handlers = []
+        self._running = False
+
+    @staticmethod
+    def _validate_handler(function):
+        import inspect
+
+        if not callable(function):
+            raise TypeError("event handler must be callable")
+        for candidate in (function, getattr(function, "__call__", None)):
+            if (inspect.iscoroutinefunction(candidate)
+                    or inspect.isasyncgenfunction(candidate)
+                    or inspect.isgeneratorfunction(candidate)):
+                raise TypeError("event handlers must be synchronous functions")
+
+    @staticmethod
+    def _invoke(function, *args):
+        import inspect
+
+        result = function(*args)
+        # A regular wrapper or callable may hide an async/generator body.
+        # Never silently discard an unexecuted callback or stop predicate.
+        if inspect.iscoroutine(result) or inspect.isgenerator(result):
+            result.close()
+            raise TypeError("event handler returned deferred execution")
+        if inspect.isawaitable(result) or inspect.isasyncgen(result):
+            raise TypeError("event handler returned deferred execution")
+        return result
+
+    def _register(self, kind, channel, key, direction, period):
+        _channel_params(channel)
+
+        def decorate(function):
+            if self._running:
+                raise RuntimeError("cannot register during an event loop")
+            self._validate_handler(function)
+            if len(self._handlers) >= 64:
+                raise ValueError("at most 64 registered handlers")
+            self._handlers.append((kind, channel, key, direction, period, function))
+            return function
+
+        return decorate
+
+    @staticmethod
+    def _period(milliseconds):
+        if type(milliseconds) is not int or not 10 <= milliseconds <= 3600000:
+            raise ValueError("interval must be 10..3600000 ms")
+        return milliseconds
+
+    @staticmethod
+    def _message_key(can_id, extended, direction):
+        if direction not in (None, "rx", "tx"):
+            raise ValueError("direction must be rx, tx or None")
+        return signal_key(can_id, "_", extended=extended)[:2]
+
+    def on_message(self, *, can_id, channel=None, extended=False, direction="rx"):
+        """Register a handler for an exact typed CAN ID and optional direction."""
+        key = self._message_key(can_id, extended, direction)
+        return self._register("message", channel, key, direction, None)
+
+    def on_signal(self, name, *, can_id, channel=None, extended=False):
+        """Register a handler receiving a selected decoded signal and its frame."""
+        key = signal_key(can_id, name, extended=extended)
+        return self._register("signal", channel, key, None, None)
+
+    def on_signal_change(self, name, *, can_id, channel=None, extended=False):
+        """Register a handler receiving old and new observed physical values."""
+        key = signal_key(can_id, name, extended=extended)
+        return self._register("change", channel, key, None, None)
+
+    def on_timer(self, *, interval_ms):
+        """Register a periodic worker-monotonic orchestration timer."""
+        return self._register("timer", None, None, None, self._period(interval_ms))
+
+    def on_message_timeout(self, *, can_id, timeout_ms, channel=None,
+                           extended=False, direction="rx"):
+        """Notify once per absence of matching observed messages until rearmed."""
+        key = self._message_key(can_id, extended, direction)
+        return self._register("timeout", channel, key, direction,
+                              self._period(timeout_ms))
+
+    def run(self, **kwargs):
+        """Run registered handlers, or delegate unchanged to the legacy API."""
+        if not self._handlers:
+            return run(**kwargs)
+        if self._running:
+            raise RuntimeError("event loop already running")
+        allowed = {"channel", "stop", "poll_ms", "batch_size", "max_bytes",
+                   "on_loss", "on_signal_loss"}
+        if set(kwargs) - allowed:
+            raise TypeError("registered handlers cannot be mixed with explicit callbacks")
+        channel = kwargs.pop("channel", None)
+        _channel_params(channel)
+        stop = kwargs.get("stop")
+        loss_handler = kwargs.pop("on_loss", None)
+        omission_handler = kwargs.pop("on_signal_loss", None)
+        for function in (stop, loss_handler, omission_handler):
+            if function is not None:
+                self._validate_handler(function)
+        handlers = tuple(self._handlers)
+        channels = tuple(dict.fromkeys(h[1] for h in handlers if h[1] is not None))
+        if channel is not None and any(name != channel for name in channels):
+            raise ValueError("run(channel=...) conflicts with registered channels")
+        multi = len(channels) > 1
+        if multi:
+            if len(channels) > 8:
+                raise ValueError("select at most 8 logical channels")
+            if any(h[0] != "timer" and h[1] is None for h in handlers):
+                raise ValueError("multi-channel handlers require explicit logical channels")
+        else:
+            channel = channel if channel is not None else next(iter(channels), None)
+
+        def identity(name, key):
+            return (name, key) if multi else key
+
+        signal_keys = tuple(dict.fromkeys(
+            identity(h[1], h[2]) for h in handlers if h[0] in ("signal", "change")
+        ))
+        if len(signal_keys) > 16:
+            raise ValueError("at most 16 distinct selected signals")
+        signals_by_channel = {}
+        if multi:
+            for name, key in signal_keys:
+                signals_by_channel.setdefault(name, []).append(key)
+        # Pre-index exact typed identities once, rather than scan all
+        # registered handlers on every frame or decoded sample.
+        frame_handlers = {}
+        signal_handlers = {}
+        for i, handler in enumerate(handlers):
+            kind, name, key, _, _, _ = handler
+            key = identity(name, key)
+            if kind in ("message", "timeout"):
+                frame_handlers.setdefault(key, []).append(i)
+            elif kind in ("signal", "change"):
+                signal_handlers.setdefault(key, []).append(i)
+        periods = {i: h[4] / 1000 for i, h in enumerate(handlers)
+                   if h[4] is not None}
+        if loss_handler is not None and not (frame_handlers or signal_keys):
+            raise ValueError("on_loss requires a live handler")
+        if omission_handler is not None and not signal_keys:
+            raise ValueError("on_signal_loss requires a signal handler")
+        previous = {}
+        now = time.monotonic()
+        deadlines = {i: now + period for i, period in periods.items()}
+
+        def stopped():
+            return stop is not None and self._invoke(stop)
+
+        def dispatch_frame(frame):
+            key = identity(frame["logical_channel"] if multi else channel,
+                           (frame["can_id"], frame["extended"]))
+            direction = frame["direction"]
+            matches = [i for i in frame_handlers.get(key, ())
+                       if handlers[i][3] in (None, direction)]
+            if not matches:
+                return
+            now = time.monotonic()
+            for i in matches:
+                if handlers[i][0] == "timeout":
+                    deadlines[i] = now + periods[i]
+            for i in matches:
+                if stopped():
+                    return
+                if handlers[i][0] == "message":
+                    self._invoke(handlers[i][5], frame)
+
+        def dispatch_signal(signal, frame):
+            key = identity(frame["logical_channel"] if multi else channel,
+                           (frame["can_id"], frame["extended"], signal["name"]))
+            old = previous.get(key)
+            value = signal.get("physical")
+            if value is None:
+                previous.pop(key, None)
+            else:
+                previous[key] = value
+            for i in signal_handlers.get(key, ()):
+                if stopped():
+                    return
+                kind, _, _, _, _, function = handlers[i]
+                if kind == "signal":
+                    self._invoke(function, signal, frame)
+                elif kind == "change" and old is not None and value is not None and old != value:
+                    self._invoke(function, old, value)
+
+        def dispatch_timer():
+            for i, period in periods.items():
+                if stopped():
+                    return
+                now = time.monotonic()
+                deadline = deadlines.get(i)
+                if deadline is None or now < deadline:
+                    continue
+                if handlers[i][0] == "timeout":
+                    del deadlines[i]
+                else:
+                    deadlines[i] = deadline + (int((now - deadline) / period) + 1) * period
+                self._invoke(handlers[i][5])
+
+        def reset_previous(name):
+            if multi:
+                for key in tuple(previous):
+                    if key[0] == name:
+                        del previous[key]
+            else:
+                previous.clear()
+
+        def dispatch_channel_loss(name, total):
+            reset_previous(name)
+            now = time.monotonic()
+            for i in tuple(deadlines):
+                if handlers[i][0] == "timeout" and (not multi or handlers[i][1] == name):
+                    deadlines[i] = now + periods[i]
+            if loss_handler is not None and not stopped():
+                if multi:
+                    self._invoke(loss_handler, name, total)
+                else:
+                    self._invoke(loss_handler, total)
+
+        def dispatch_loss(total):
+            dispatch_channel_loss(channel, total)
+
+        def dispatch_omission(count, frame):
+            reset_previous(frame["logical_channel"] if multi else channel)
+            if stopped():
+                return
+            if omission_handler is None:
+                raise ScriptApiError("signal_page_truncated")
+            self._invoke(omission_handler, count, frame)
+
+        # Reuse the legacy loop's timer and wait deadlines. A 10 ms floor
+        # avoids a busy loop for relatively prime intervals.
+        from math import gcd
+        tick = max(10, gcd(*(h[4] for h in handlers if h[4] is not None))) if periods else 100
+        if stop is not None:
+            kwargs["stop"] = stopped
+        self._running = True
+        try:
+            if multi:
+                stop_check_ms = kwargs.pop("poll_ms", 20)
+                if type(stop_check_ms) is not int or not 10 <= stop_check_ms <= 1000:
+                    raise ValueError("poll_ms must be 10..1000")
+                return run_can_channels(
+                    channels,
+                    on_frame=dispatch_frame if frame_handlers else None,
+                    on_signal=dispatch_signal if signal_keys else None,
+                    signals_by_channel=signals_by_channel or None,
+                    on_timer=dispatch_timer if periods else None,
+                    interval_ms=tick,
+                    on_loss=dispatch_channel_loss if frame_handlers or signal_keys else None,
+                    on_signal_loss=dispatch_omission if signal_keys else None,
+                    stop_check_ms=stop_check_ms,
+                    **kwargs,
+                )
+            return run(
+                channel=channel,
+                on_frame=dispatch_frame if frame_handlers else None,
+                on_signal=dispatch_signal if signal_keys else None,
+                signals=signal_keys or None,
+                on_timer=dispatch_timer if periods else None,
+                interval_ms=tick,
+                on_loss=dispatch_loss if frame_handlers or signal_keys else None,
+                on_signal_loss=dispatch_omission if signal_keys else None,
+                **kwargs,
+            )
+        finally:
+            self._running = False
+
+
+_events = _EventRegistry()
 
 
 # Inject only the host-owned API into the interpreter. No ECU-side install.
@@ -672,11 +1133,18 @@ sdk.wait_can_buffer = wait_can_buffer
 sdk.run_can_batches = run_can_batches
 sdk.poll_can = poll_can
 sdk.wait_can = wait_can
+sdk.wait_can_any = wait_can_any
+sdk.run_can_channels = run_can_channels
 sdk.poll_signals = poll_signals
 sdk.wait_signals = wait_signals
 sdk.signal_key = signal_key
 sdk.SignalCache = SignalCache
-sdk.run = run
+sdk.on_message = _events.on_message
+sdk.on_signal = _events.on_signal
+sdk.on_signal_change = _events.on_signal_change
+sdk.on_timer = _events.on_timer
+sdk.on_message_timeout = _events.on_message_timeout
+sdk.run = _events.run
 _install_runtime_support(sdk)
 sys.modules["canexus"] = sdk
 

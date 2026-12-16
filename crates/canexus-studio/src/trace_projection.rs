@@ -4,6 +4,7 @@ use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed},
     time::EventTimestamp,
+    trace_spill::SpillGap,
     SourceId,
 };
 
@@ -23,6 +24,13 @@ pub(crate) struct TraceRow<'a> {
     /// Nanoseconds since the previous frame with the same ID on the same
     /// channel, filled by [`annotate_same_id_deltas`] when a view needs it.
     pub(crate) delta_ns: Option<u64>,
+    /// Fixed: the previous occurrence of the row's message on this page,
+    /// for change comparison (REQ-TRACE-069); `None` when there is none or
+    /// the rows come from another projection.
+    pub(crate) previous: Option<&'a Observed<CanFrame>>,
+    /// Fixed: unavailable history (a spill gap) lies between `previous` and
+    /// `event`, so their comparison is not continuous.
+    pub(crate) gap_since_previous: bool,
 }
 
 impl<'a> TraceRow<'a> {
@@ -33,12 +41,14 @@ impl<'a> TraceRow<'a> {
             count: 1,
             cycle_ticks: None,
             delta_ns: None,
+            previous: None,
+            gap_since_previous: false,
         }
     }
 }
 
 /// Key of a Fixed row: what makes two frames "the same message".
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct MessageIdentity {
     source: SourceId,
     channel: ChannelId,
@@ -86,12 +96,29 @@ pub(crate) fn project_rows<'a>(
             Entry::Occupied(entry) => {
                 let row = &mut rows[*entry.get()];
                 row.cycle_ticks = cycle_ms(row.event, event);
+                row.previous = Some(row.event);
                 row.event = event;
                 row.count = row.count.saturating_add(1);
             }
         }
     }
     rows
+}
+
+/// Marks Fixed rows whose previous occurrence and newest frame enclose an
+/// unavailable history range. `gaps` are few (bounded per page).
+pub(crate) fn fence_gaps(rows: &mut [TraceRow<'_>], gaps: &[SpillGap]) {
+    if gaps.is_empty() {
+        return;
+    }
+    for row in rows {
+        if let Some(previous) = row.previous {
+            let (after, before) = (previous.id.sequence, row.event.id.sequence);
+            row.gap_since_previous = gaps
+                .iter()
+                .any(|gap| gap.first_sequence < before && gap.last_sequence > after);
+        }
+    }
 }
 
 /// Whole milliseconds between two frames of one message, or `None` across a
@@ -269,6 +296,35 @@ mod tests {
 
         assert_eq!(fixed[0].count, 2);
         assert_eq!(fixed[0].cycle_ticks, None);
+    }
+
+    #[test]
+    fn spill_gaps_between_occurrences_fence_the_fixed_comparison() {
+        let rows = [event(1), event(5), event(9)];
+        let gap = |first, last| SpillGap {
+            first_sequence: first,
+            last_sequence: last,
+            events: 1,
+            reason: canexus_core::trace_spill::GapReason::QueueFull,
+        };
+        // Between the previous (5) and the newest (9) occurrence: fenced.
+        let mut fixed = project_rows(&rows, TraceMode::Fixed);
+        fence_gaps(&mut fixed, &[gap(6, 7)]);
+        assert!(fixed[0].gap_since_previous);
+        assert_eq!(
+            crate::trace_change::row_change(&[], &fixed[0]).text(),
+            "Unknown: history gap since the previous occurrence"
+        );
+        // Before the previous occurrence, or at its edges: still continuous.
+        for range in [(2, 4), (9, 12), (5, 5)] {
+            let mut fixed = project_rows(&rows, TraceMode::Fixed);
+            fence_gaps(&mut fixed, &[gap(range.0, range.1)]);
+            assert!(!fixed[0].gap_since_previous, "{range:?}");
+        }
+        // A row seen once has nothing to fence.
+        let mut single = project_rows(&rows[..1], TraceMode::Fixed);
+        fence_gaps(&mut single, &[gap(0, 100)]);
+        assert!(!single[0].gap_since_previous);
     }
 
     #[test]

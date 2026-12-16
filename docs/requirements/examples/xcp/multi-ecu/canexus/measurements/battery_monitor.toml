@@ -1,0 +1,5 @@
+schema_version = 1
+id = "battery_monitor"
+ecu = "battery"
+[signals]
+"battery.voltage" = 100

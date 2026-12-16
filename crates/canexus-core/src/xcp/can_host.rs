@@ -32,11 +32,44 @@ use super::{
 /// Absolute bound on the number of registered routes and early RX buffers.
 pub const MAX_SESSIONS: usize = 64;
 
-/// Shared, irreversible validity of one immutable artifact snapshot.
-/// Only the trusted host/resource owner creates or revokes this token.
-/// Revocation does not itself execute scheduler or adapter operations.
+/// Shared validity of one immutable firmware generation. Observing a change
+/// revokes every consumer of that generation, without executing TX.
 #[derive(Clone, Debug)]
-pub struct ArtifactValidity(Arc<AtomicBool>);
+pub struct ArtifactGeneration(Arc<AtomicBool>);
+
+impl Default for ArtifactGeneration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArtifactGeneration {
+    /// Create a fresh generation; revoked generations are never reused.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Whether this generation remains current.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Revoke all owners of this generation.
+    pub fn invalidate(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Shared, irreversible validity of one immutable artifact binding.
+/// A local owner can close independently of other consumers. A resource
+/// revision invalidates every binding in the shared firmware generation.
+#[derive(Clone, Debug)]
+pub struct ArtifactValidity {
+    local: Arc<AtomicBool>,
+    generation: Option<ArtifactGeneration>,
+}
 
 impl Default for ArtifactValidity {
     fn default() -> Self {
@@ -48,19 +81,35 @@ impl ArtifactValidity {
     /// Creates a fresh, independent validity token.
     #[must_use]
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+        Self {
+            local: Arc::new(AtomicBool::new(true)),
+            generation: None,
+        }
     }
 
-    /// True until the resource owner observes a change or closes its scope.
+    /// Create an independently closable binding to a shared generation.
+    #[must_use]
+    pub fn for_generation(generation: &ArtifactGeneration) -> Self {
+        Self {
+            local: Arc::new(AtomicBool::new(true)),
+            generation: Some(generation.clone()),
+        }
+    }
+
+    /// True until the owner closes its scope or the generation is revoked.
     #[must_use]
     pub fn is_current(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.local.load(Ordering::Acquire)
+            && self
+                .generation
+                .as_ref()
+                .is_none_or(ArtifactGeneration::is_current)
     }
 
-    /// Permanently revokes the snapshot, including every cloned token.
+    /// Permanently revoke this binding, including every cloned token.
     /// The caller must wake the host to withdraw outstanding work promptly.
     pub fn invalidate(&self) {
-        self.0.store(false, Ordering::Release);
+        self.local.store(false, Ordering::Release);
     }
 }
 

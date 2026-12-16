@@ -1,0 +1,4 @@
+schema_version = 1
+id = "motor"
+name = "Motor ECU"
+elf = "build/motor.elf"

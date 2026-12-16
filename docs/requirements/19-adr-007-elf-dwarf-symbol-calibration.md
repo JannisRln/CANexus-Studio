@@ -149,7 +149,7 @@ Proposed reusable services / crates:
 - `canexus-xcp`: transport/session, XCP read/write, DAQ, address translation and ECU errors.
 - Dashboard UI uses typed symbol references and view models, never raw DWARF or addresses directly.
 
-External plugins consume versioned services, not unstable internal Rust types. ELF indexing, symbol searches and dashboard loading must not block recording or the GUI; use bounded, invalidatable caches outside checkout and lazy views.
+External plugins consume versioned services, not unstable internal Rust types. ELF indexing, symbol searches and dashboard loading must not block recording or the GUI; use project-scoped, invalidatable resident caches and lazy views. The owner-approved REQ-XCP-UX-019 removes fixed firmware/catalog size ceilings from the ordinary workflow; actual allocation failures and malformed structures remain errors, explicit caller budgets remain available, and rolling measurement limits are unchanged.
 
 ## Requirements (proposed detail)
 
@@ -221,3 +221,7 @@ No mandatory A2L workflow or generated per-symbol Git changes, custom Git implem
 - ELF indexing performance targets and supported DWARF versions/compilers.
 
 **Architecture direction approved in conversation; this document does not claim implementation or verification.**
+
+## Owner refinement (2026-12-15)
+
+[REQ-XCP-UX-014–016 and REQ-GIT-011–015](xcp-workspace.md) require impact-based default comparisons, retention and exact compatible re-resolution of missing references, optional stable aliases with explicit repair, and safe default auto-reload. Optional discovered symbol/metadata groups may use configured roots without central per-file lists. Preserve ELF-first/optional A2L, explicit pointer access, current binding validation and ECU identity policy; no address-only configuration diffs or automatic fuzzy substitution.

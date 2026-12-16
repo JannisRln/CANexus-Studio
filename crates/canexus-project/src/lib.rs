@@ -10,12 +10,14 @@
 mod channel_map;
 mod definition;
 mod diagnostic;
+pub mod discovery;
 mod elf_artifact;
 mod elf_watch;
 mod expression;
 mod input;
 pub mod interactive_generator;
 pub mod interactive_generator_binding;
+pub mod objects;
 mod page_storage;
 mod parse;
 mod plugin_requirements;
@@ -41,7 +43,9 @@ pub use definition::{
     MAX_CHANNEL_NAME_LEN, MAX_NAME_LEN, MAX_RESOURCES_PER_KIND, MAX_RESOURCE_LEN, SCHEMA_VERSION,
 };
 pub use diagnostic::{Diagnostic, DiagnosticCode, Severity};
-pub use elf_artifact::{ElfArtifact, ElfArtifactError, ElfRevisionMonitor, MAX_ELF_BYTES};
+pub use elf_artifact::{
+    ElfArtifact, ElfArtifactError, ElfRevisionMonitor, PreparedElfCatalog, MAX_ELF_BYTES,
+};
 pub use elf_watch::{ElfWatchError, ElfWatchWorker, MAX_WATCHED_ELFS};
 pub use input::ProjectInput;
 pub use page_storage::new_workspace_id;
@@ -64,8 +68,8 @@ pub use workspace::{
 
 pub use workspace_commands::WorkspaceCommand;
 pub use workspace_save::{
-    ProjectDirtyState, ProjectFileAction, ProjectFileOutcome, ProjectSaveDraft, ProjectSaveReport,
-    WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
+    ManifestWatch, ProjectDirtyState, ProjectFileAction, ProjectFileOutcome, ProjectSaveDraft,
+    ProjectSaveReport, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
 };
 
 /// Largest accepted project file in bytes (1 MiB).
@@ -139,11 +143,21 @@ impl fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// Runtime identity of one opened project file location.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ProjectInstance {
     project_file: PathBuf,
     context: ProjectPathContext,
+    elf_cache: std::sync::Arc<elf_artifact::ElfCache>,
 }
+
+// Runtime cache contents are not portable configuration or path identity.
+impl PartialEq for ProjectInstance {
+    fn eq(&self, other: &Self) -> bool {
+        self.project_file == other.project_file && self.context == other.context
+    }
+}
+
+impl Eq for ProjectInstance {}
 
 impl ProjectInstance {
     /// Creates an instance for an absolute project file location. Performs no
@@ -153,6 +167,7 @@ impl ProjectInstance {
         Ok(Self {
             project_file: project_file.to_path_buf(),
             context,
+            elf_cache: std::sync::Arc::default(),
         })
     }
 
@@ -196,7 +211,7 @@ pub enum ResourceStatus {
 pub struct ResolvedResource {
     /// Resource kind.
     pub kind: ResourceKind,
-    /// Index within the kind's list in the project file.
+    /// Index within the kind, explicit resources first, then discovered ECU artifacts.
     pub index: usize,
     /// Expression as saved in the file.
     pub expression: String,
@@ -211,6 +226,8 @@ pub struct ResolvedResource {
 /// A successfully opened project. May still carry diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LoadedProject {
+    /// Offline modular objects, isolated to this manifest.
+    pub objects: objects::Catalog,
     /// The opened file location and its path context.
     pub instance: ProjectInstance,
     /// The portable configuration as written.
@@ -222,6 +239,45 @@ pub struct LoadedProject {
 }
 
 impl LoadedProject {
+    /// Adopt a worker-observed ELF metadata revision without reloading the
+    /// project or changing configuration. The caller revokes old bindings
+    /// before publishing this observation. Actual file use still verifies
+    /// the scoped input on a worker.
+    pub fn accept_elf_revision(&mut self, change: &ResourceChange) -> bool {
+        if change.kind != ResourceKind::Elf || change.baseline == change.current {
+            return false;
+        }
+        let Some(resource) = self.resources.iter_mut().find(|resource| {
+            resource.kind == ResourceKind::Elf
+                && resource.index == change.index
+                && resource.revision == change.baseline
+        }) else {
+            return false;
+        };
+        resource.revision = change.current;
+        resource.status = change.current.status();
+        let key = format!("resources.elf[{}]", resource.index);
+        self.diagnostics.retain(|diagnostic| {
+            diagnostic.key_path != key
+                || !matches!(
+                    diagnostic.code,
+                    DiagnosticCode::MissingResource
+                        | DiagnosticCode::NotAFile
+                        | DiagnosticCode::Unreadable
+                        | DiagnosticCode::LinkedResource
+                )
+        });
+        if let Some((code, message)) = resource_status_error(resource.status) {
+            self.diagnostics.push(Diagnostic::new(
+                Severity::Error,
+                code,
+                key,
+                format!("`{}`: {message}", resource.expression),
+            ));
+        }
+        true
+    }
+
     /// True only if saving [`ProjectDefinition::to_toml_string`] over the
     /// loaded file would drop no data: no unknown key, rejected channel or
     /// skipped/invalid entry was dropped while parsing. Missing files or bad
@@ -269,10 +325,30 @@ pub fn resolve_resources(
     instance: &ProjectInstance,
     definition: &ProjectDefinition,
 ) -> (Vec<ResolvedResource>, Vec<Diagnostic>) {
+    resolve_lists(instance, &definition.resources)
+}
+
+fn resource_status_error(status: ResourceStatus) -> Option<(DiagnosticCode, &'static str)> {
+    match status {
+        ResourceStatus::Present => None,
+        ResourceStatus::Missing => Some((DiagnosticCode::MissingResource, "file not found")),
+        ResourceStatus::NotAFile => Some((DiagnosticCode::NotAFile, "not a regular file")),
+        ResourceStatus::Unreadable => Some((DiagnosticCode::Unreadable, "cannot inspect file")),
+        ResourceStatus::LinkedPath => Some((
+            DiagnosticCode::LinkedResource,
+            "symbolic links and reparse points are not allowed in project inputs",
+        )),
+    }
+}
+
+fn resolve_lists(
+    instance: &ProjectInstance,
+    resources: &std::collections::BTreeMap<ResourceKind, Vec<String>>,
+) -> (Vec<ResolvedResource>, Vec<Diagnostic>) {
     let mut resolved = Vec::new();
     let mut diagnostics = Vec::new();
     for kind in ResourceKind::ALL {
-        let Some(list) = definition.resources.get(&kind) else {
+        let Some(list) = resources.get(&kind) else {
             continue;
         };
         for (index, expression) in list.iter().enumerate() {
@@ -292,21 +368,7 @@ pub fn resolve_resources(
             let revision =
                 ProjectInput::new(instance.context().project_dir(), path.clone()).revision();
             let status = revision.status();
-            let (code, text) = match status {
-                ResourceStatus::Present => (None, ""),
-                ResourceStatus::Missing => {
-                    (Some(DiagnosticCode::MissingResource), "file not found")
-                }
-                ResourceStatus::NotAFile => (Some(DiagnosticCode::NotAFile), "not a regular file"),
-                ResourceStatus::Unreadable => {
-                    (Some(DiagnosticCode::Unreadable), "cannot inspect file")
-                }
-                ResourceStatus::LinkedPath => (
-                    Some(DiagnosticCode::LinkedResource),
-                    "symbolic links and reparse points are not allowed in project inputs",
-                ),
-            };
-            if let Some(code) = code {
+            if let Some((code, text)) = resource_status_error(status) {
                 diagnostics.push(Diagnostic::new(
                     Severity::Error,
                     code,
@@ -380,8 +442,33 @@ fn read_project_text(path: &Path) -> Result<String, LoadError> {
 /// Shares all parsing and resolution with [`load`]; the text size is bounded
 /// by [`MAX_PROJECT_FILE_BYTES`] as well.
 pub fn load_str(project_file: &Path, text: &str) -> Result<LoadedProject, LoadError> {
-    let pages = page_storage::PageStore::read(project_file)?;
-    load_str_with_pages(project_file, text, pages.model()?)
+    open_with_store(project_file, text).map(|(loaded, _)| loaded)
+}
+
+fn open_with_store(
+    project_file: &Path,
+    text: &str,
+) -> Result<(LoadedProject, page_storage::PageStore), LoadError> {
+    let instance = ProjectInstance::new(project_file)?;
+    let (mut definition, diagnostics) = bounded_definition(text)?;
+    let pages = page_storage::PageStore::scan(
+        project_file,
+        definition.discovery.roots(discovery::Kind::Pages),
+    )?;
+    definition.workspace = pages.model()?;
+    Ok((
+        resolve_definition(instance, definition, diagnostics)?,
+        pages,
+    ))
+}
+
+fn bounded_definition(text: &str) -> Result<(ProjectDefinition, Vec<Diagnostic>), LoadError> {
+    if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
+        return Err(LoadError::TooLarge {
+            limit: MAX_PROJECT_FILE_BYTES,
+        });
+    }
+    parse_definition(text)
 }
 
 fn load_str_with_pages(
@@ -390,16 +477,22 @@ fn load_str_with_pages(
     workspace: Option<WorkspaceDefinition>,
 ) -> Result<LoadedProject, LoadError> {
     let instance = ProjectInstance::new(project_file)?;
-    if text.len() as u64 > MAX_PROJECT_FILE_BYTES {
-        return Err(LoadError::TooLarge {
-            limit: MAX_PROJECT_FILE_BYTES,
-        });
-    }
-    let (mut definition, mut diagnostics) = parse_definition(text)?;
+    let (mut definition, diagnostics) = bounded_definition(text)?;
     definition.workspace = workspace;
-    let (resources, resource_diagnostics) = resolve_resources(&instance, &definition);
+    resolve_definition(instance, definition, diagnostics)
+}
+
+fn resolve_definition(
+    instance: ProjectInstance,
+    definition: ProjectDefinition,
+    mut diagnostics: Vec<Diagnostic>,
+) -> Result<LoadedProject, LoadError> {
+    let project_file = instance.project_file();
+    let (objects, lists) = objects::Catalog::read(project_file, &definition)?;
+    let (resources, resource_diagnostics) = resolve_lists(&instance, &lists);
     diagnostics.extend(resource_diagnostics);
     Ok(LoadedProject {
+        objects,
         instance,
         definition,
         resources,

@@ -1,0 +1,5 @@
+schema_version = 1
+id = "battery"
+ecu = "battery"
+[metadata."battery.voltage"]
+unit = "V"

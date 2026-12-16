@@ -1,0 +1,5 @@
+schema_version = 1
+id = "battery_baseline"
+ecu = "battery"
+[values]
+"battery.limit" = 350.0

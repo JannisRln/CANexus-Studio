@@ -1,0 +1,203 @@
+# DEV-025 — Semantic Trace implementation register
+
+Native implementation of the owner-approved semantic Trace (DEV-DEC-036, [REQ-TRACE-061–068](../requirements/06-trace-viewer.md), [design contract](../design/TRACE-SEMANTIC.md)). This register records what each increment implements, how it is verified and which acceptance gaps remain. No requirement status is promoted.
+
+## Increment 1 — profiles and inline summary (2026-12-15)
+
+Branch `claude/dev-025-semantic-trace-profiles`, stacked on the design PR #450 (`073558c7`).
+
+| REQ | Implemented | Not yet |
+|---|---|---|
+| REQ-TRACE-061 | Per-view profile Semantic/Classic/Raw (`trace_profile::TraceProfile`), separate from the Chronological/Fixed buttons, in both modes of every Trace view (primary, Comparison, extra/project Trace widgets). Classic uses the view's own column layout unchanged; Semantic and Raw use fixed column sets per mode with the layout's widths; only Classic columns can be rearranged by drag. Switching a profile changes neither capture, recording, event order, filters, sort, the column layout nor another view. Command palette: **Trace: Semantic / Classic / Raw profile** for the Trace the Inspector follows. | Semantic as the **default for new widgets** (see below). Plugin-programmed views: increment 2. |
+| REQ-TRACE-062 | Semantic rows lead with the message name (the identifier when no enabled DBC defines the frame) and an **Interpretation** column: decoded values with units and value-table labels, or the reason (`No DBC definition; data …`, `Undecodable: …`, `No signals defined`, per-signal `unavailable`). ID, DLC/length, flags and bytes stay in Raw/Classic and the existing Inspector; alternative interpretations remain in the Inspector (REQ-DBC-007). | Explicit stale/initial quality (Fixed Age and Status: see below). |
+| REQ-TRACE-063 | Summary policy None / Selected (default: first two defined signals) / All (at most eight), with explicit `… +N more` overflow, one bounded line (240 characters, 8 quoted payload bytes), decoded only for drawn rows. Existing per-row expansion lists every signal. | Per-message user-chosen summary signals and the context actions (Show/Hide in Summary, Pin, Compare); value-change column. |
+| REQ-TRACE-068 | Profile and summary are part of `TracePreferences`, so they persist per view/widget instance with the existing layout and project-page save. Files saved before profiles open as Classic; unknown profile values are rejected. The Interpretation width is serialized only when changed, so existing layouts keep their saved form. | Pin bindings; performance evidence for the Interpretation column on large pages. |
+
+Interim default: new views still open in **Classic**. DEV-DEC-036 makes Semantic the new-widget default; switching it changes the first impression and the column set of every new Trace and would break the native X11/Windows workflow tests, which address Classic headers. The switch is planned once Semantic has pinned rows and the native workflow checks are migrated. This is an implementation sequencing gap, not a change of the accepted requirement.
+
+The Interpretation column is not sortable or filterable (no total order over the history; use Name, the signal filter or Pass/Stop groups). Search covers the drawn interpretation text of the current page like any other visible column.
+
+### Fixed Age and Status (same branch, 2026-12-15)
+
+Fixed Semantic adds **Age (s)** and **Status** (column order: Sequence, Name, Interpretation, Cycle, Age, Channel, Dir, Status, Count, CAN ID).
+
+- Age is the time from the row's newest frame to the newest drawn frame of the same clock (domain and resolution, `trace_profile::AgeReference`, at most 16 clocks per view). Discontinuous clocks, unknown clocks and frames newer than the reference show "—"; ages of different clocks are never compared. It needs no wall clock, so it is identical in Live, Replay and Offline views.
+- Status shows the DEV-032 message timing state of the row's stream (channel, identifier, frame format): **Timeout**, **OK** or **Unknown (gap)**, only when a timeout is configured in Bus Statistics → Message timing. Without a configured timeout, for unknown streams, and while the view is frozen or paged back (the timing reflects the live position), it shows "—". Measured cycles alone never raise a warning (REQ-TRACE-063). Text carries the state; error and warning colors only reinforce it.
+- Both are Fixed-only, presentation columns: neither sortable nor filterable. Widths persist like other columns and are serialized only when changed.
+
+Tests: `trace_profile::tests::ages_compare_only_within_one_continuous_clock`, `status_reports_only_configured_timing`, and the extended cell and column tests below.
+
+### Verification
+
+- Unit tests: `trace_profile::tests` (summary policies, unknown/empty/undecodable frames, 64-byte FD fallback elision, profile column sets per mode), `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic`, `tests::new_columns_render_direction_dlc_length_flags_and_dbc_names` (extended: Semantic name fallback, decoded and bounded FD interpretation), `tests::profiles_choose_columns_and_commands_switch_the_followed_trace`, and the synthetic egui render `tests::every_profile_mode_and_summary_renders_the_trace_table` (3 profiles × 3 summaries × 2 modes; the column layout is unchanged).
+- No native GUI walkthrough, screen reader, DPI or performance measurement for this increment.
+
+## Increment 2 — programmable Trace View extension (2026-12-15)
+
+Same branch, on top of increment 1. Experimental; not a frozen SDK/ABI (REQ-TRACE-067, REQ-PLG-012, [UI plugin specification](../requirements/16-ui-plugins-commands.md#trace-view-providers--accepted-extension-direction-2026-12-15)).
+
+| Area | Implemented | Not yet |
+|---|---|---|
+| Core contract | `canexus_core::plugin_host::trace_view`: schema version 1 with a namespaced view ID and title, settings revision, declared modes, typed references to 17 host fields (`Field`), summary policy and checked context actions. Bounds: 8 views, 24 columns, 8 actions, 16 KiB descriptor, 4 KiB action request/reply, 4 KiB opaque settings. `deny_unknown_fields`, so no toolkit or layout data is accepted. A context action must name a declared, bounded plugin action other than a describe action; its request bytes are fixed by the descriptor and no row or capture data is sent. The descriptor is read through the existing command dispatcher (`trace_view.describe`, no request), only from an explicitly activated instance; a plugin without the action contributes nothing; an invalid descriptor is rejected without affecting the plugin's panels. `Binding` + `resolve` give `Ready`, `MissingProvider`, `MissingView` or `IncompatibleSettings`; the binding and its settings are never altered by resolution. | Signal and protocol-identity field references, hierarchies, grouping-policy selection and provider-specific formatting; settings editing UI; resource budgets beyond the size bounds. |
+| Native session | `panel_session::Snapshot::trace_views` and `Operation::TraceAction` for the explicitly activated native panel plugin; actions use the same owner worker and trust refresh as panel commands. The independently compiled panel fixture now also describes a Trace View. | Trace Views from non-panel plugin kinds; descriptor reload while active. |
+| Desktop | Each Trace's profile selector lists the active plugins' views under *Plugin views*; **Trace: Next plugin view** cycles the followed Trace through them and back to its built-in profile, and the built-in profile commands leave a plugin view. The host draws the field columns with its own formatting, widths, sort/filter rules, selection, search and export; Sequence always leads as the host anchor and Fixed-only fields are omitted in Chronological. Header titles may be overridden. Plugin views use the semantic name fallback, Age reference and the descriptor's summary. Checked actions appear in the row context menu and run only on that explicit request; the reply or error is shown beside the selector. The binding is per Trace instance in `TracePreferences` (project page save), validated on load; while unresolved, the view draws its stored built-in profile and shows **Plugin view unavailable** with the reason, keeping the binding. | Native GUI walkthrough; keyboard path to the context actions beyond the existing row context menu; settings migration between revisions. |
+
+Verification: `canexus-core/tests/plugin_trace_views.rs` (dispatcher query, absent/unbounded describe action, invalid/incompatible/over-budget descriptors, binding fallback and settings round trip, checked actions and detached catalogs); `canexus-plugin-native` `asynchronous_panel_owner_runs_real_native_commands_and_preserves_view_state` (real cdylib Trace View and action, undeclared action rejected); `plugin_ui::tests::desktop_manager_activates_independent_native_panel_and_fences_project_switch` (desktop activation, catalog and action reply through the worker); `tests::plugin_views_are_host_rendered_and_fall_back_without_losing_the_binding` (columns, fallback, persistence, egui render in both modes with and without the provider); `tests::the_plugin_view_command_cycles_views_and_returns_to_the_profile`; `trace_profile::tests::every_descriptor_field_has_a_host_column_and_unresolved_views_explain_why`; `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (binding persistence, invalid binding dropped).
+
+## Increment 3 — pinned signal rows (2026-12-15)
+
+Same branch (REQ-TRACE-065 partial, REQ-TRACE-068 pin persistence).
+
+- **Pin signal** submenu in the row context menu of Fixed semantic views (built-in Semantic profile or a plugin view) lists the signals the row's DBC message defines. A pin is an exact binding: channel, identifier, frame format, message name and signal name (`trace_pins::SignalPin`).
+- Pinned rows are drawn above the Fixed rows (*Pinned signals (N)*). Each resolves against the rows the view already draws, so the view filter applies, at most one frame is decoded per pin, and no history is scanned. The row shows value and unit (with value-table label), Age against the view's age reference, channel and identifier.
+- Every unavailable state is explicit and never substituted: *No frame in this view* (filtered, not yet seen or outside the drawn page), *No DBC definition*, *Message is now …* (DBC reload renamed the message), *Signal not defined*, *Inactive (multiplexed)*, *Invalid: …*.
+- ↑/↓ reorder and **Unpin** are view-only; clicking the pin name selects its source frame for the Inspector. Pins never create events, filters or subscriptions, and Chronological shows no pin rows.
+- Pins persist per view in `TracePreferences` (project page save), at most 16, deduplicated and validated on load. Palette: **Trace: Clear pinned signals** for the followed Trace.
+
+Tests: `trace_pins::tests::pins_resolve_exact_bindings_and_name_every_unavailable_state` (channel-exact binding, value-table label, multiplexed inactive/active, undefined, renamed after reload, no definition, short payload), `trace_pins::tests::pin_lists_are_bounded_unique_and_reorder_without_loss`, `tests::pinned_signals_render_in_fixed_semantic_and_clear_per_view` (egui render in both profiles and modes, per-view clear command, persistence).
+
+Not yet: source/DBC-resource qualification of the binding beyond the message name, quality/stale indication and relevant timing per pin, keyboard reordering beyond the buttons, drag reorder, pins outside the drawn page, native GUI walkthrough.
+
+## Increment 4 — per-message summary selection (2026-12-15)
+
+Same branch (REQ-TRACE-063 partial).
+
+- **Show in summary** in the row context menu of semantic views lists the signals of the row's DBC message as check boxes. Up to eight signals per exact message identity (channel, identifier, frame format, message name), in the order chosen; at most 64 messages per view (`trace_profile::SummaryChoice`).
+- Applies to the **Selected** policy only: a chosen message shows its chosen signals instead of the first two defined ones. None and All are unchanged.
+- No silent substitution: a chosen signal that is no longer defined shows `Name = not defined`, an inactive multiplexed one `Name = inactive (multiplexed)`, and a selection whose message was renamed by a DBC reload reports `Summary selection was for X; message is now Y`. Toggling on a renamed selection starts a new one.
+- **Default summary** (or unchecking the last signal) returns the message to the default. Choices persist per view as `summary_signals` in `TracePreferences`, validated on load.
+
+Tests: `trace_profile::tests::chosen_summary_signals_override_defaults_and_report_unavailable_choices`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (choice persistence and validation).
+
+**Filter by signal value** (same menu): each signal's decoded physical value becomes the view's signal filter (`Message.Signal = value`) through the existing per-view filter grammar and query path; unavailable signals are disabled. Test: `trace_profile::tests::filter_by_signal_uses_the_decoded_physical_value_and_resolves`.
+
+Not yet: Compare and Add to Graphics/Numeric context actions; value-change indication.
+
+## Increment 5 — Combined profile (2026-12-15)
+
+Branch `claude/dev-025-combined-profile` on main `34580409`, after #454. Implements the Combined profile of the owner-directed review refinement in PR #457 (REQ-TRACE-061/062/065 as refined there; #457 is integrated together with this increment).
+
+- `TraceProfile::Combined`, selector order Semantic, Combined, Classic, Raw; command **Trace: Combined profile**; persisted per view as `"combined"`.
+- Columns: the Semantic columns of the mode, unchanged and in order, followed by separate raw-evidence columns ID, Length and Data (exact source frame of the row). The Interpretation stays symbolic; bytes are never folded into it.
+- Combined shares semantic row behaviour through `TraceProfile::is_semantic`: identifier name fallback, summary policy and per-message choices, Fixed Age/Status, pinned signal rows (REQ-TRACE-065 "Fixed Semantic/Combined") and the Show in summary / Pin signal / Filter by signal value menus. Only Classic remains reorderable by drag.
+- Fixed rows are single CAN frames, so the Data column is the latest frame of the row; derived transactions with contributing-frame counts/links arrive with protocol grouping (REQ-TRACE-064/072).
+
+Tests: `trace_profile::tests::combined_keeps_semantic_rows_and_adds_separate_raw_evidence`, `tests::every_profile_mode_and_summary_renders_the_trace_table` (now including Combined in both modes and every summary policy).
+
+Not yet from #457: change highlighting and comparisons (REQ-TRACE-069), DEV-032 timing quality beyond Age/Status (070), legacy interpretation widget inventory/migration (071), occurrence/source navigation across profiles and typed drag targets (072), SDK v2 descriptors (067 refinement), optional trends (073, Proposed).
+
+## Increment 6 — exact occurrence selection and source-frame navigation (2026-12-15)
+
+Branch `claude/dev-025-trace-occurrence-navigation` on main `09484544`, merged via #461 (`baa4ae42`) (REQ-TRACE-072 partial; REQ-TRACE-061 Combined/Raw navigation acceptance partial).
+
+- Selection intent per view (`Trace::selected_in`): a row selected in **Fixed** is the message and follows the frame its row shows; a row selected in **Chronological**, a pinned signal's source frame or a plot jump is one exact occurrence. Previously every selection was replaced by the latest same-identity frame in Fixed; an exact occurrence is now never substituted by a newer or same-named frame.
+- Mode change keeps the intent: a Fixed message selection becomes exactly the frame the row last showed when switching to Chronological; an occurrence stays that occurrence in both modes. Profile changes never touched the selection and still do not.
+- Explicit states in the Inspector: an exact occurrence stays inspectable while the session's RAM history retains it, also outside the displayed page (`Occurrence #N, outside this page`; in Fixed `Occurrence #N; the Fixed row shows a newer frame`); once evicted the Inspector says `Occurrence #N is no longer retained` instead of showing another frame. Native evidence: the Linux AT-SPI check selects FD frame #1 during capture and switches to Fixed; the first CI run on `54d69b8b` failed there because the page no longer held #1, which led to the retained-history rule.
+- **Show source frame** (Fixed row context menu, Inspector button in Fixed, command **Trace: Show source frame** for the followed Trace): switches the view to Chronological, selects that exact frame and pages to its sequence through the existing bookmark jump path (frozen, whole-history filter/sort, eviction and replay-window checks). Filters and sort of both modes are never cleared; a view that cannot page says so with source-frame notices and keeps the selection. Works for the primary, Comparison and project Trace widgets; other views are untouched.
+
+Tests: `tests::selection_intent_survives_mode_changes_without_substitution`, `tests::show_source_frame_opens_the_exact_occurrence_without_clearing_filters`, `trace_bookmarks::tests::source_frame_jumps_use_their_own_notices`; `tests::fixed_overwrite_preserves_tied_order_and_updates_inspector_without_rendering_trace` now states its Fixed selection intent.
+
+Not yet (REQ-TRACE-072): derived-event source sets (with protocol grouping), typed drag/drop to plugin targets, keyboard focus retention evidence, explicit search/filter/sort/export scope labels per profile; native keyboard/UIA walkthrough.
+
+## Increment 7 — row selection kept per mode (2026-12-15)
+
+Branch `claude/dev-025-selection-per-mode` on main `baa4ae42` (REQ-TRACE-072 partial).
+
+- The multi-row selection (copy, filter staging, range anchor) is no longer cleared by a mode switch. Each mode keeps its own selection and anchor and gets it back unchanged when the view returns to it. Chronological keys (occurrence sequences) and Fixed keys (message rows) are never translated into each other, so no occurrence is replaced by a message row or the reverse. A new session drops both (`Selection::reset`); **Clear selection** clears the shown mode. Profile changes never touched the selection.
+
+Test: `trace_tools::tests::click_selects_toggles_and_ranges_in_display_order` (per-mode restore, anchor, reset).
+
+## Increment 8 — per-profile column layouts (2026-12-15)
+
+Branch `claude/dev-025-profile-layouts` on main `7198695b` (REQ-TRACE-072 "independent per-profile layouts", partial).
+
+- Semantic, Combined and Raw each keep their own column layout per mode: a **Columns** menu beside the profile selector shows or hides each column of the profile (check boxes, **Show all columns**). Sequence always leads and one more column always stays shown. Classic keeps the view's existing column editor and layout unchanged; hiding a column of one profile changes no other profile, mode or view.
+- Persisted per view as `profile_columns` in `TracePreferences` (omitted when empty, so existing files keep their saved form); on load unknown profiles, Classic entries, duplicates, Sequence, columns the profile does not have and over-hiding are dropped (`trace_profile::sanitize_layouts`). Column widths stay shared with the view's layout. Column order of these profiles stays fixed.
+
+Tests: `trace_profile::tests::profile_layouts_are_independent_bounded_and_validated`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (layout persistence/validation), `tests::hidden_profile_columns_leave_classic_and_other_views_unchanged` (drawn columns, Classic and other views untouched, menu render for every profile/mode).
+
+## Increment 9 — typed signal drag from Trace to Graphics and Numeric (2026-12-15)
+
+Branch `claude/dev-025-trace-signal-drag` on main `b80426a4` (REQ-TRACE-072 "typed drag/drop", partial).
+
+- Existing: Trace rows drag frame targets and expanded signal lines drag typed DBC signal targets to Pass/Stop filter groups.
+- New: project Graphics and Numeric widgets accept the signal targets of a Trace signal line (single or Ctrl/Shift multi-selection). They name DBC file, message and signal and are validated against the current DBC library by the same `drop_bindings` path as Explorer selections (no Explorer revision fence needed). The binding uses the DBC signal identity and its channel scope, the identity the Signal Explorer offers; for an all-channel DBC the notice says so. Frame targets, empty, unknown or changed signals are refused with a notice and change no binding of any widget; the hover status shows acceptance before release.
+
+Test: `signals::tests::trace_signal_drop_binds_typed_signals_and_refuses_frames_atomically`.
+
+Not yet: drop targets of plugin panels; drag from pinned signal rows; native drag walkthrough.
+
+## Increment 10 — Change column and change highlighting (2026-12-15)
+
+Branch `claude/dev-025-change-highlight` on main `1aeb1d63` (REQ-TRACE-069 partial).
+
+- Fixed rows keep a reference to the previous occurrence of their message on the page (`TraceRow::previous`, set by the Fixed projection; whole-history query rows have none). New **Change** column (Fixed; in Semantic, Combined and Raw, hideable through the Columns menu; not in Classic): `trace_change::compare` names decoded signal transitions within the same DBC message (`Speed 10→12.5 km/h (Δ+2.5)`, value-table text for symbolic values such as `Mode Eco→Sport`), or for frames without a definition the length and changed bytes with their bits (`Byte 1 01→05 (bits 2)`); at most three listed, then `+N more` and the number of values that could not be compared. No previous occurrence, a clock change, an undecodable frame or a changed definition is `Unknown: …`; inactive, invalid or missing signals count as unknown, never as unchanged. Presentation only; not sortable or filterable.
+- **Highlight changes** (Fixed, per view, persisted as `change_highlight_s`, Off/1/3/10 s): rows whose newest frame changed from the previous occurrence within that time, measured against the newest drawn frame of the same clock, get a neutral accent (`secondary_container`); selection and search fills keep precedence. No warning color.
+
+Tests: `trace_change::tests::*` (bytes/bits/length, numeric/enum/unknown signals, missing previous and clock change), `tests::fixed_rows_compare_with_the_previous_occurrence_of_their_message`, `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (highlight persistence/validation); `tests::profiles_choose_columns_and_commands_switch_the_followed_trace` updated for the new Semantic Fixed column.
+
+Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table (the Inspector already compares with an explicit reference), previous/current/delta as separate columns, Changed-only view filter, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
+## Increment 11 — Changed-only view filter (2026-12-15)
+
+Branch `claude/dev-025-changed-only` on main `d17ee937` (after #467; REQ-TRACE-069 partial).
+
+- **Changed only** (Fixed toolbar checkbox, per view, persisted as `changed_only`, absent when off; command "Trace: Toggle Changed only"): the page projection keeps only Fixed rows whose newest frame differs from the previous occurrence of the same message on the page, using the same `trace_change::compare` as the Change column. Rows without a comparable previous occurrence (first on the page, clock change, undecodable, different definition) are hidden; the tooltip says so. Applied after the column filters and before sorting; Chronological is never narrowed. View-only: acquisition, recording and other views are unaffected. The unseen-event count is marked as an upper bound while it is on.
+- A whole-history query keeps no previous frame, so Changed only cannot apply to it: the view shows an explicit message instead of an empty table (turn off Changed only to see the query result).
+
+Tests: `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries` (unchanged/single rows hidden, a changed occurrence kept alone, Chronological unchanged, query refusal, preference round trip), `tests::changed_only_command_toggles_the_followed_trace`.
+
+Not yet (REQ-TRACE-069): pinned-reference comparison columns in the table, previous/current/delta columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
+## Increment 12 — Pinned-reference comparison in the table (2026-12-15)
+
+Branch `claude/dev-025-reference-compare` on main `61aa3d7b` (after #468; REQ-TRACE-069 partial).
+
+- The existing per-Trace comparison reference (`Trace::diff_reference`, a stored copy set in the Inspector) now also drives a **vs Reference** column in both modes and every profile, plugin views included. The column is drawn only while a reference is set (after Change when shown, otherwise last) and disappears when it is cleared; it is not part of saved layouts.
+- Cells: `Reference` for the reference frame itself, `Other message` for a different source/channel/message/direction/format (not compared), otherwise `trace_change::compare` against the reference (same Unknown rules as the Change column: clock change, undecodable, inactive or missing signals are Unknown, never unchanged). The stored copy stays comparable after the reference leaves retained history. Not sortable or filterable.
+- Row context menu: **Set as comparison reference** / **Clear comparison reference**; palette commands "Trace: Set selected frame as comparison reference" and "Trace: Clear comparison reference" for the followed Trace (keyboard path). The reference is cleared with the session, as before.
+
+Tests: `tests::pinned_reference_adds_a_comparison_column_for_its_message` (column presence and position, reference/other/unchanged/changed cells, comparison after eviction, no reference, commands).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate columns, comparison across page boundaries/whole-history queries, loss/seek fencing beyond the clock check, Chronological change indication.
+
+## Increment 13 — History-gap fence for Fixed comparisons (2026-12-15)
+
+Branch `claude/dev-025-gap-fence` on main `4947bb56` (after #470; REQ-TRACE-069 partial).
+
+- `TraceRow::gap_since_previous`: `trace_projection::fence_gaps` marks Fixed rows whose previous occurrence and newest frame enclose an unavailable range of the page's spill gaps (`Snapshot::gaps`, quota eviction, full queue, write failure). `trace_change::row_change` then reports `Unknown: history gap since the previous occurrence` instead of comparing across the gap; the Change column, Changed only (hidden as not comparable) and change highlighting all use it.
+- Seek/replay window changes replace the page, so a previous occurrence never spans a seek. Upstream receiver/relay loss is counted but has no sequence position (lost frames never get a sequence), so it cannot fence one row; this stays an open gap of REQ-TRACE-069 together with the items below.
+
+Tests: `trace_projection::tests::spill_gaps_between_occurrences_fence_the_fixed_comparison` (gap inside, before, after and at the edge of the interval; single occurrence).
+
+Not yet (REQ-TRACE-069): positional loss fencing (needs a loss position from capture), previous/current/delta as separate columns, comparison across page boundaries/whole-history queries, Chronological change indication.
+
+## Increment 14 — Previous/current/delta for pinned signals (2026-12-15)
+
+Branch `claude/dev-025-pin-delta` on main `245f206b` (after #471; REQ-TRACE-069 partial).
+
+- `trace_change::signal_row_change` compares one pinned signal of a Fixed row with the row's previous occurrence on the page: `previous→current unit (Δ±d)` for numeric values, value-table text for symbolic values (`Off→Eco`), `Unchanged`, or `Unknown: …` (no previous occurrence, history gap, clock change, undecodable, DBC definition differs, value invalid, signal inactive or missing). The shared `continuity` check keeps the fences identical to the Change column.
+- `trace_pins::PinnedRow::change` carries it; pinned rows show it as neutral small text between the value and the age. No source frame in the view means no change line.
+
+Tests: `trace_pins::tests::pins_show_previous_current_and_delta_since_the_previous_occurrence` (numeric delta, enum transition, unchanged, single occurrence, history gap, inactive multiplexed, no definition, absent source).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing (needs a loss position from capture), comparison across page boundaries/whole-history queries, Chronological change indication.
+
+## Increment 15 — Change highlighting and Changed only aligned with the visual contract (2026-12-15)
+
+Branch `claude/dev-025-change-contract` on main `ac2d4cf8` (after #472; REQ-TRACE-069 partial). Supersedes the measurement-time duration of increment 10 and the hidden Unknown rows of increment 11, per [TRACE-SEMANTIC](../design/TRACE-SEMANTIC.md) "Changes and timing".
+
+- **Presentation time:** new `trace_change_marks::ChangeMarks` (one entry per message identity of the page) records when the view first shows a newer, changed frame of a Fixed row at the live page; the row is tinted for the chosen duration of display time, with one scheduled repaint at expiry. First sight, paging back (older frames), frames arriving while paged back and frozen views never flash; redrawing does not restart a highlight; decoding happens once per new frame.
+- **Durations** Off/250/750/1500 ms (`change_highlight_ms`). A saved `change_highlight_s` of increment 10 is still read and opens as 750 ms; it is saved only in the new form. Deviation recorded: the contract suggests 750 ms as default; existing and new views stay Off until enabled, because the contract marks the values as subject to usability testing and an implicit default would change existing views.
+- **Changed only with an explicit Unknown category:** the toolbar selector offers Rows: All / Changed / Changed + Unknown (`changed_unknown`, absent when off). Changed + Unknown keeps rows that cannot be compared, whose Change cell names the reason; unchanged rows are hidden in both.
+
+Tests: `trace_change_marks::tests::highlights_last_for_presentation_time_after_a_live_change`, `tests::changed_only_keeps_changed_fixed_rows_and_refuses_whole_history_queries` (Unknown category), `trace_controls::tests::profile_and_summary_persist_and_older_files_open_as_classic` (ms durations, legacy seconds, Unknown round trip).
+
+Not yet (REQ-TRACE-069): previous/current/delta as separate table columns for expanded signal rows, positional loss fencing, comparison across page boundaries/whole-history queries, Chronological change indication; native usability check of the durations.
+
+### Next increments
+
+1. Migrate the native workflow checks and switch the new-widget default to Semantic.
+2. Remaining row context actions (Compare, Add to Graphics/Numeric); pin quality/timing (REQ-TRACE-063/065).
+3. Protocol-provider semantic grouping (UDS transactions, REQ-TRACE-064) with DEV-039.
+4. Extend the Trace View contract (signal/identity fields, hierarchies, settings UI) and qualify reload/over-budget behaviour natively with DEV-026.
