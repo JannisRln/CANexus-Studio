@@ -30,11 +30,14 @@ use canexus_core::{
     can::{CanFrame, CanId},
     dbc::{
         import::{DbcMessage, DbcSignal, DbcValueEntry},
-        signal::{DbcRawValue, DbcSignalRaw, DbcValueType},
+        signal::DbcValueType,
         DbcCatalog, DbcSourceId,
     },
     event::{ChannelId, Observed, RawEventId},
-    measurement::MeasurementObjectKey as SignalKey,
+    measurement::{
+        MeasurementObjectKey as SignalKey, MeasurementObservation, MeasurementReading,
+        MeasurementScalar,
+    },
     time::ClockDomainId,
     SourceId,
 };
@@ -61,60 +64,49 @@ pub enum FeedOrigin {
     Replay = 1,
 }
 
-/// Exact raw value of a sample.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StoredRaw {
-    /// Signed integer.
-    Signed(i64),
-    /// Unsigned integer.
-    Unsigned(u64),
-    /// Float signal.
-    Float(f64),
-}
-
-impl StoredRaw {
-    fn from_core(raw: DbcSignalRaw) -> Self {
-        match raw {
-            DbcSignalRaw::Integer(DbcRawValue::Signed(v)) => Self::Signed(v),
-            DbcSignalRaw::Integer(DbcRawValue::Unsigned(v)) => Self::Unsigned(v),
-            DbcSignalRaw::Float(v) => Self::Float(v),
-        }
-    }
-
-    fn table_key(self) -> Option<i64> {
-        match self {
-            Self::Signed(v) => Some(v),
-            Self::Unsigned(v) => i64::try_from(v).ok(),
-            Self::Float(_) => None,
-        }
-    }
-
-    /// Human-readable raw value.
-    #[must_use]
-    pub fn display(self) -> String {
-        match self {
-            Self::Signed(v) => v.to_string(),
-            Self::Unsigned(v) => format!("{v} (0x{v:X})"),
-            Self::Float(v) => format!("{v}"),
-        }
-    }
-}
-
-/// One decoded observation of a signal.
+/// A typed observation projected onto the current plot timeline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sample {
-    /// Exact raw event that produced this sample (no timestamp matching).
-    pub event_id: RawEventId,
-    /// Seconds since the first frame of the current session epoch.
+    /// Original timestamp, source provenance and typed reading.
+    pub observation: MeasurementObservation,
+    /// Seconds on the current plot timeline.
     pub t: f64,
-    /// Physical value; `NaN` when the sample is invalid.
-    pub value: f64,
-    /// Raw value before scaling.
-    pub raw: StoredRaw,
     /// Index into the series' value table, or [`NO_LABEL`].
     pub label: u32,
-    /// False when the signal could not be decoded from this frame.
-    pub valid: bool,
+}
+
+impl Sample {
+    /// Exact CAN event reference, when provided by the source.
+    #[must_use]
+    pub fn event_id(&self) -> Option<RawEventId> {
+        self.observation.provenance.can_event_id()
+    }
+
+    /// Physical value projected to a plot scalar; missing readings use NaN.
+    #[must_use]
+    pub fn value(&self) -> f64 {
+        self.observation
+            .reading
+            .physical()
+            .map_or(f64::NAN, MeasurementScalar::as_f64)
+    }
+
+    /// Whether this observation contains a successfully decoded reading.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        matches!(self.observation.reading, MeasurementReading::Valid { .. })
+    }
+
+    /// Displays the exact raw reading, if available.
+    #[must_use]
+    pub fn raw_display(&self) -> String {
+        match self.observation.reading.raw() {
+            Some(MeasurementScalar::Signed(value)) => value.to_string(),
+            Some(MeasurementScalar::Unsigned(value)) => format!("{value} (0x{value:X})"),
+            Some(MeasurementScalar::Float(value)) => value.to_string(),
+            None => String::new(),
+        }
+    }
 }
 
 /// Static description of a selected signal.
@@ -201,7 +193,7 @@ impl Series {
             self.evicted += 1;
             outcome = PushOutcome::Evicted;
         }
-        if !sample.valid {
+        if !sample.valid() {
             self.invalid += 1;
         }
         self.samples.push_back(sample);
@@ -398,7 +390,7 @@ impl StoreState {
                     .samples()
                     .iter()
                     .rev()
-                    .find(|sample| sample.event_id == event.id)
+                    .find(|sample| sample.event_id() == Some(event.id))
                     .map(|sample| sample.t)
             })
     }
@@ -651,10 +643,10 @@ impl Decoder {
                     let series = &mut state.series[index];
                     let sample = match outcome.result {
                         Ok(value) => {
-                            let raw = StoredRaw::from_core(value.raw);
+                            let reading = MeasurementReading::dbc(value.raw, value.physical);
                             let label = value
                                 .label
-                                .and(raw.table_key())
+                                .and_then(|_| reading.raw()?.integer_key())
                                 .and_then(|key| {
                                     series
                                         .meta
@@ -664,23 +656,20 @@ impl Decoder {
                                 })
                                 .map_or(NO_LABEL, |index| index as u32);
                             Sample {
-                                event_id: event.id,
+                                observation: MeasurementObservation::from_dbc_frame(event, reading),
                                 t,
-                                value: value.physical,
-                                raw,
                                 label,
-                                valid: true,
                             }
                         }
                         Err(_) => {
                             state.counters.decode_errors += 1;
                             Sample {
-                                event_id: event.id,
+                                observation: MeasurementObservation::from_dbc_frame(
+                                    event,
+                                    MeasurementReading::Invalid,
+                                ),
                                 t,
-                                value: f64::NAN,
-                                raw: StoredRaw::Unsigned(0),
                                 label: NO_LABEL,
-                                valid: false,
                             }
                         }
                     };
@@ -1026,24 +1015,30 @@ mod tests {
         let throttle = series(&state, &throttle);
         assert_eq!(throttle.len(), 4);
         let sample = throttle.latest.unwrap();
-        assert_eq!(sample.value, 9.0); // 0x12 * 0.5 %
-        assert!(sample.valid);
-        assert_eq!(sample.raw, StoredRaw::Unsigned(0x12));
+        assert_eq!(sample.value(), 9.0); // 0x12 * 0.5 %
+        assert!(sample.valid());
+        assert_eq!(
+            sample.observation.reading.raw(),
+            Some(MeasurementScalar::Unsigned(0x12))
+        );
         assert_eq!(throttle.meta.unit, "%");
         assert_eq!(throttle.samples()[0].t, 0.0);
 
         let mode = series(&state, &mode);
         let sample = mode.latest.unwrap();
-        assert_eq!(sample.raw, StoredRaw::Unsigned(0x34));
+        assert_eq!(
+            sample.observation.reading.raw(),
+            Some(MeasurementScalar::Unsigned(0x34))
+        );
         assert_eq!(mode.label_of(&sample), Some("Sport"));
 
         let selector = series(&state, &selector);
         let sample = selector.latest.unwrap();
         assert_eq!(selector.label_of(&sample), Some("Block A"));
         // Multiplexing: m165 is active for 0xA5, m3 is not.
-        assert_eq!(series(&state, &temp).latest.unwrap().value, 125.0);
+        assert_eq!(series(&state, &temp).latest.unwrap().value(), 125.0);
         assert!(state.series().iter().all(|s| s.meta.key != other));
-        assert_eq!(series(&state, &word).latest.unwrap().value, 4240.5);
+        assert_eq!(series(&state, &word).latest.unwrap().value(), 4240.5);
         // The FD frame is the second of each round, 75 ms after the first.
         assert_eq!(series(&state, &temp).samples()[0].t, 0.075);
         let counters = state.counters();
@@ -1072,7 +1067,9 @@ mod tests {
         Decoder::default().process(&mut state, &[observed(short, 0, 0, 0)]);
         let series = series(&state, &key);
         let sample = series.latest.unwrap();
-        assert!(!sample.valid && sample.value.is_nan());
+        assert!(!sample.valid() && sample.value().is_nan());
+        assert_eq!(sample.observation.reading, MeasurementReading::Invalid);
+        assert_eq!(sample.observation.reading.raw(), None);
         assert_eq!(series.invalid, 1);
         assert_eq!(state.counters().decode_errors, 1);
     }
@@ -1196,7 +1193,7 @@ mod tests {
         assert!(state.series().is_empty());
         decoder.process(&mut state, &virtual_frames(2));
         assert_eq!(series(&state, &other_key).len(), 2);
-        assert_eq!(series(&state, &other_key).latest.unwrap().value, 9.0);
+        assert_eq!(series(&state, &other_key).latest.unwrap().value(), 9.0);
     }
 
     #[test]
@@ -1227,7 +1224,7 @@ mod tests {
         let ch = |channel| all.iter().find(|s| s.bus.channel == channel).unwrap();
         assert_eq!(ch(0).len(), 3);
         assert_eq!(ch(1).len(), 2);
-        assert_eq!(ch(1).samples()[0].value, 10.0);
+        assert_eq!(ch(1).samples()[0].value(), 10.0);
         assert_ne!(ch(0).meta.color, ch(1).meta.color);
         // Deselecting removes both.
         state.deselect(&key);
