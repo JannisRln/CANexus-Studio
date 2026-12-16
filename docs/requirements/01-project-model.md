@@ -81,7 +81,7 @@ Script files may already exist in the ECU repository, or may be referenced throu
 
 Acceptance: two checkouts resolve distinct DBCs and restore their own project layouts; saving a changed layout modifies only affected page files; personal preset edits and opening/closing an unchanged project leave Git clean; same logical channel can map to SocketCAN on Linux and PCAN on Windows; unresolved mappings may be completed automatically only from unambiguous supported discovery results; ambiguous or unavailable endpoints remain unresolved. Mapping never starts measurement or authorizes transmission.
 
-Local mapping identity and store: see DEV-DEC-020 and its automatic-assignment amendment in DEV-DEC-037 in [DECISIONS.md](../development/DECISIONS.md) (key = canonical absolute project file path; moved or cloned projects initially have no inherited mappings).
+Local mapping identity and store: see DEV-DEC-020 and its automatic-assignment amendment in DEV-DEC-038 in [DECISIONS.md](../development/DECISIONS.md) (key = canonical absolute project file path; moved or cloned projects initially have no inherited mappings).
 
 Open: named personal preset sharing/override schema (not project layout precedence).
 
