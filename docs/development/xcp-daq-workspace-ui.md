@@ -6,9 +6,10 @@ extends the project-owned XCP widget. Only the explicitly confirmed physical ses
 
 ## Workflow
 
-1. Open a project with an ELF resource. The XCP page offers DAQ setup and
-   Packet monitor tabs. The existing `builtin.xcp.monitor` configuration
-   remains compatible; old saved titles are preserved. Specify CAN IDs,
+1. Open a project with an ELF resource. Add the DAQ Configuration and XCP
+   Packet Monitor widgets from Widgets > XCP, or create the XCP Workspace
+   page. The former combined `builtin.xcp.monitor` widget was removed
+   (DEV-DEC-041, no pre-release compatibility). Specify CAN IDs,
    channel and optional source ID. Source is mandatory for an exact route;
    an empty source is explicitly a passive multi-source monitor only. Choose
    from observed source/channel pairs. Source IDs remain runtime-only; a

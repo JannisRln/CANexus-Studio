@@ -300,9 +300,7 @@ enum Tab {
 /// this instance only; reloading or duplicating a widget starts a new runtime.
 #[derive(Debug, Default)]
 struct Runtime {
-    /// Fixed tool of a single-tool widget kind; `None` shows the tab bar of
-    /// the combined legacy "XCP Measurement & Monitor" widget.
-    tool: Option<Tab>,
+    /// The widget's fixed tool, chosen by its catalog kind.
     tab: Tab,
     /// Page-local working-set link (see [`link`]).
     link: link::Membership,
@@ -435,7 +433,7 @@ thread_local! {
         RefCell::new(link::Registry::default());
 }
 
-/// Fixed tool of a single-tool XCP widget kind.
+/// Fixed tool of an XCP widget kind; `None` for an unknown kind.
 fn tool_for_kind(kind: &str) -> Option<Tab> {
     match kind {
         "builtin.xcp.symbols" => Some(Tab::Symbols),
@@ -482,8 +480,7 @@ impl PacketScan {
 impl XcpView {
     pub(super) fn open_tool(&self, kind: &str) {
         let mut state = self.runtime.borrow_mut();
-        state.tool = tool_for_kind(kind);
-        state.tab = state.tool.unwrap_or(Tab::Setup);
+        state.tab = tool_for_kind(kind).unwrap_or_default();
     }
 
     /// Shared part of the configuration; the ECU context is the link key.
@@ -954,22 +951,6 @@ impl XcpView {
         let mut state = runtime.borrow_mut();
         let mut dynamic_active = false;
         components::toolbar_group(ui, |ui| {
-            for (tab, icon, label) in [
-                (Tab::Setup, ToolbarIcon::Table, "DAQ setup"),
-                (Tab::Symbols, ToolbarIcon::Search, "Symbol Explorer"),
-                (Tab::Resolution, ToolbarIcon::Connect, "Resolution Manager"),
-                (Tab::Link, ToolbarIcon::Network, "ECU session"),
-                (Tab::Packets, ToolbarIcon::Columns, "Packet monitor"),
-                (Tab::Trend, ToolbarIcon::Plot, "Signal preview"),
-                (Tab::Simulation, ToolbarIcon::Gauge, "Virtual ECU"),
-            ] {
-                if state.tool.is_some() {
-                    break;
-                }
-                if components::icon_page_tab(ui, state.tab == tab, icon, label).clicked() {
-                    state.tab = tab;
-                }
-            }
             if let Some((link, status)) = tx
                 .map(|link| (link, link.probe_status().1))
                 .filter(|(_, status)| status.busy())
@@ -983,14 +964,6 @@ impl XcpView {
                     ToolbarIcon::Connect,
                     "Physical XCP session active",
                 );
-                if state.tool.is_none()
-                    && state.tab != Tab::Link
-                    && ui
-                        .add(icon_button(ToolbarIcon::Settings, "Manage session"))
-                        .clicked()
-                {
-                    state.tab = Tab::Link;
-                }
                 state.check.toolbar(ui, link, &status);
             } else if state.tab == Tab::Link {
                 components::status_chip(
@@ -1064,10 +1037,7 @@ impl XcpView {
                     })
                     .inner
                 {
-                    if state.tool.is_none() {
-                        state.trend.select_classic_pid(pid);
-                        state.tab = Tab::Trend;
-                    } else if let Some(key) = self.link_key(page) {
+                    if let Some(key) = self.link_key(page) {
                         LINKS.with_borrow_mut(|links| links.request_preview(&key, pid));
                     }
                 }
@@ -1433,7 +1403,7 @@ impl XcpView {
         }
         // The DAQ Configuration tool widget relies on a linked Symbol Explorer
         // widget instead of embedding a second browser.
-        if state.tool != Some(Tab::Setup) {
+        if state.tab != Tab::Setup {
             let widget = ui.max_rect();
             if ui.rect_contains_pointer(widget)
                 && ui.input_mut(|i| i.consume_shortcut(&explorer::RAIL_SHORTCUT))
@@ -1626,11 +1596,7 @@ impl XcpView {
                                 ui,
                                 ToolbarIcon::Add,
                                 "No measurements yet",
-                                if state.tool.is_some() {
-                                    "Add static scalar symbols from a Symbol Explorer widget on this page (Widgets > XCP). No target access occurs."
-                                } else {
-                                    "Add static scalar symbols from the Symbol Explorer above. No target access occurs."
-                                },
+                                "Add static scalar symbols from a Symbol Explorer widget on this page (Widgets > XCP). No target access occurs."
                             );
                         } else {
                             egui::ScrollArea::both()
@@ -1834,29 +1800,7 @@ impl XcpView {
                         },
                     );
                     components::note(ui, "The offline draft does not configure the ECU. Choose a predefined ECU list or validate an ELF mapping for dynamic DAQ in ECU session.");
-                    if state.tool.is_some() {
-                        components::note(ui, "Connect with an XCP Session Manager widget; practise with a Virtual ECU widget. Both are in Widgets > XCP.");
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            if components::icon_button(
-                                ui,
-                                components::ButtonKind::Primary,
-                                ToolbarIcon::Connect,
-                                "Open ECU session",
-                                true,
-                            )
-                            .clicked()
-                            {
-                                state.tab = Tab::Link;
-                            }
-                            if ui
-                                .add(icon_button(ToolbarIcon::Connect, "Open virtual ECU"))
-                                .clicked()
-                            {
-                                state.tab = Tab::Simulation;
-                            }
-                        });
-                    }
+                    components::note(ui, "Connect with an XCP Session Manager widget; practise with a Virtual ECU widget. Both are in Widgets > XCP.");
                     components::note(ui, "Save layout persists the portable draft only. Capture source IDs, target addresses, permissions and values are never saved. No target access occurs.");
                 },
             );
@@ -2387,7 +2331,7 @@ mod tests {
     }
 
     #[test]
-    fn single_tool_kinds_fix_their_tool_and_the_combined_widget_keeps_tabs() {
+    fn every_xcp_kind_fixes_exactly_one_tool() {
         for (kind, tab) in [
             ("builtin.xcp.daq", Tab::Setup),
             ("builtin.xcp.symbols", Tab::Symbols),
@@ -2400,11 +2344,9 @@ mod tests {
             let view = XcpView::default();
             view.open_tool(kind);
             let state = view.runtime.borrow();
-            assert_eq!((state.tool, state.tab), (Some(tab), tab), "{kind}");
+            assert_eq!(state.tab, tab, "{kind}");
         }
-        let combined = XcpView::default();
-        combined.open_tool("builtin.xcp.monitor");
-        assert_eq!(combined.runtime.borrow().tool, None);
+        assert_eq!(tool_for_kind("builtin.xcp.monitor"), None);
     }
 
     #[test]

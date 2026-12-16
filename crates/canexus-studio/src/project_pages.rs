@@ -92,7 +92,6 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.xcp.packets", "XCP Packet Monitor").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.virtual_ecu", "Virtual ECU").in_group(XCP_GROUP),
-    Builtin::new("builtin.xcp.monitor", "XCP Measurement & Monitor").in_group(XCP_GROUP),
     Builtin::new("builtin.diagnostics", "Diagnostics"),
     Builtin::new("builtin.send", "Transmit"),
     Builtin::new("builtin.trigger", "Trigger"),
@@ -109,7 +108,7 @@ fn widget_icon(kind: &str) -> ToolbarIcon {
         "builtin.measurement_configuration" => ToolbarIcon::Settings,
         "builtin.inspector" => ToolbarIcon::Properties,
         "builtin.graphics" => ToolbarIcon::Plot,
-        "builtin.numeric" | "builtin.xcp.monitor" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
+        "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
         "builtin.xcp.daq" => ToolbarIcon::Table,
         "builtin.xcp.session" => ToolbarIcon::Network,
         "builtin.xcp.packets" => ToolbarIcon::Columns,
@@ -1124,11 +1123,10 @@ pub(crate) fn sample_project_workspace() -> Result<WorkspaceDefinition, String> 
             tab_page(
                 "xcp",
                 "XCP",
-                vec![widget(
-                    "xcp-1",
-                    "builtin.xcp.monitor",
-                    "XCP Measurement & Monitor",
-                )],
+                vec![
+                    widget("xcp-1", "builtin.xcp.daq", "DAQ Configuration"),
+                    widget("xcp-2", "builtin.xcp.session", "XCP Session Manager"),
+                ],
             ),
             tab_page(
                 "canopen",
@@ -1226,7 +1224,6 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.canopen.monitor"
         | "builtin.xcp.symbols"
         | "builtin.xcp.resolution"
-        | "builtin.xcp.monitor"
         | "builtin.xcp.daq"
         | "builtin.xcp.session"
         | "builtin.xcp.packets"
@@ -2904,9 +2901,6 @@ fn widgets_menu(
                     .iter()
                     .filter(|entry| entry.group == Some(XCP_GROUP))
                 {
-                    if entry.kind == "builtin.xcp.monitor" {
-                        ui.separator();
-                    }
                     if let Some(add) = offer(ui, entry) {
                         command = Some(PageAction::Workspace(add));
                     }
@@ -3175,7 +3169,7 @@ mod tests {
         let kinds: Vec<_> = page.widgets.iter().map(|w| w.kind.as_str()).collect();
         let grouped: Vec<_> = CATALOG
             .iter()
-            .filter(|entry| entry.group == Some(XCP_GROUP) && entry.kind != "builtin.xcp.monitor")
+            .filter(|entry| entry.group == Some(XCP_GROUP))
             .map(|entry| entry.kind)
             .collect();
         assert_eq!(kinds.len(), grouped.len());
@@ -3585,8 +3579,8 @@ mod tests {
     #[test]
     fn catalog_search_matches_names_and_protocols_without_changing_widget_kinds() {
         assert!(catalog_matches(
-            "builtin.xcp.monitor",
-            "XCP Measurement & Monitor",
+            "builtin.xcp.packets",
+            "XCP Packet Monitor",
             "XCP monitor"
         ));
         assert!(catalog_matches(
@@ -3597,8 +3591,8 @@ mod tests {
         assert!(catalog_matches("builtin.trace", "Trace", "  "));
         assert!(!catalog_matches("builtin.trace", "Trace", "CANopen"));
         assert!(!catalog_matches(
-            "builtin.xcp.monitor",
-            "XCP Measurement & Monitor",
+            "builtin.xcp.packets",
+            "XCP Packet Monitor",
             "xcp trace"
         ));
     }

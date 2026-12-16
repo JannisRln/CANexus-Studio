@@ -1,6 +1,6 @@
 # DEV-025/029 · Symbol Explorer and Symbol Resolution Manager
 
-Use **Widgets → Symbol Explorer**, **Symbol Resolution Manager** or the corresponding tabs in **XCP Measurement & Monitor**. Select a project ELF with DWARF information, choose **Inspect ELF** and select the ECU when several ECUs share the image. No connection is needed. A project can also use an ELF without a configured ECU for offline inspection.
+Use **Widgets → XCP → Symbol Explorer** or **Symbol Resolution Manager**, or create **Widgets → XCP → XCP Workspace**. Select a project ELF with DWARF information, choose **Inspect ELF** and select the ECU when several ECUs share the image. No connection is needed. A project can also use an ELF without a configured ECU for offline inspection.
 
 ## Search and identity
 
