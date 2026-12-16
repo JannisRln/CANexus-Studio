@@ -205,14 +205,21 @@ impl DbcLibrary {
 
     /// Counts distinct imported resources, not their channel assignments.
     pub fn resource_count(&self) -> usize {
-        self.slots.iter().map(|slot| slot.entry.generation).collect::<std::collections::HashSet<_>>().len()
+        self.slots
+            .iter()
+            .map(|slot| slot.entry.generation)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
     }
 
     /// Adds a DBC at the lowest priority.
     pub fn add(&mut self, entry: DbcEntry, scope: ChannelScope) -> Result<(), String> {
         if self.slots.len() >= MAX_DBC_FILES * canexus_project::MAX_CHANNELS
             || (self.resource_count() >= MAX_DBC_FILES
-                && !self.slots.iter().any(|slot| slot.entry.generation == entry.generation))
+                && !self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.entry.generation == entry.generation))
         {
             return Err(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
         }

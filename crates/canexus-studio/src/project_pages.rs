@@ -3916,9 +3916,10 @@ mod tests {
             ProjectPages::open(Some(saved.clone()), directory.path().to_path_buf()).unwrap();
         assert_eq!(restored.model(), &saved);
         assert_eq!(restored.bindings.len(), 2);
-        assert!(restored.bindings.iter().all(|binding| {
-            binding.instance.kind == kind && layout.contains(&binding.panel())
-        }));
+        assert!(restored
+            .bindings
+            .iter()
+            .all(|binding| { binding.instance.kind == kind && layout.contains(&binding.panel()) }));
     }
 
     #[test]

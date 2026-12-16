@@ -22,11 +22,11 @@ use canexus_project::{
     discovery::Kind as ObjectKind,
     objects::{Catalog as SymbolCatalog, ObjectEdit, ObjectId},
     valid_channel_name, validate_channel_definitions, ChannelDefinition, ChannelKind, Diagnostic,
-    FileRevision, LoadedProject, ManifestWatch, ProjectDbcConfiguration, ProjectFileOutcome, ProjectSaveDraft,
-    ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind, ResourceRevision,
-    ResourceStatus, ResourceWatch, RevisionedInput, Severity, WorkspaceDefinition, WorkspaceEdit,
-    WorkspaceSaveError, WorkspaceSaveOutcome, DATA_BITRATE_RANGE, MAX_CHANNELS,
-    MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
+    FileRevision, LoadedProject, ManifestWatch, ProjectDbcConfiguration, ProjectFileOutcome,
+    ProjectSaveDraft, ProjectSaveReport, ResolvedResource, ResourceChange, ResourceKind,
+    ResourceRevision, ResourceStatus, ResourceWatch, RevisionedInput, Severity,
+    WorkspaceDefinition, WorkspaceEdit, WorkspaceSaveError, WorkspaceSaveOutcome,
+    DATA_BITRATE_RANGE, MAX_CHANNELS, MAX_CHANNEL_NAME_LEN, NOMINAL_BITRATE_RANGE,
 };
 use canexus_studio::design_system::{
     self,
@@ -1065,8 +1065,14 @@ impl ProjectUi {
         self.changes
             .retain(|(kind, _), _| *kind != ResourceKind::Dbc);
         self.dbc_draft = project.definition.dbcs();
-        self.dbc_disabled.retain(|(channel, path)| self.dbc_draft.assignments.get(channel).is_some_and(|entries| entries.contains(path)));
-        self.dbc_disabled_files.retain(|path| self.dbc_draft.library.contains(path));
+        self.dbc_disabled.retain(|(channel, path)| {
+            self.dbc_draft
+                .assignments
+                .get(channel)
+                .is_some_and(|entries| entries.contains(path))
+        });
+        self.dbc_disabled_files
+            .retain(|path| self.dbc_draft.library.contains(path));
         self.saved_dbcs = Some(present_dbcs(project));
         self.dbc_activation_dirty = true;
         self.dbc_message = Some("DBC databases saved in canexus.toml".into());
@@ -2201,7 +2207,8 @@ impl ProjectUi {
         let mut disabled = HashSet::new();
         if let Some(project) = &self.open {
             for (channel, entries) in &project.definition.dbc_assignments {
-                let Some(scope) = logical_channel_scope(&project.definition.channels, channel) else {
+                let Some(scope) = logical_channel_scope(&project.definition.channels, channel)
+                else {
                     continue;
                 };
                 for path in entries {
@@ -2226,7 +2233,9 @@ impl ProjectUi {
         };
         let project_dir = project.instance.context().project_dir().to_path_buf();
         let saved = project.definition.dbcs();
-        let statuses: BTreeMap<_, _> = project.resources.iter()
+        let statuses: BTreeMap<_, _> = project
+            .resources
+            .iter()
             .filter(|resource| resource.kind == ResourceKind::Dbc)
             .map(|resource| (resource.expression.clone(), resource.status))
             .collect();
@@ -2249,8 +2258,18 @@ impl ProjectUi {
         }
         for channel in channels {
             let declared = self.channel_draft.contains_key(&channel);
-            let entries = self.dbc_draft.assignments.get(&channel).cloned().unwrap_or_default();
-            let title = format!("{} · {} databases{}", channel, entries.len(), if declared { "" } else { " (not declared)" });
+            let entries = self
+                .dbc_draft
+                .assignments
+                .get(&channel)
+                .cloned()
+                .unwrap_or_default();
+            let title = format!(
+                "{} · {} databases{}",
+                channel,
+                entries.len(),
+                if declared { "" } else { " (not declared)" }
+            );
             egui::CollapsingHeader::new(title)
                 .id_salt(("dbc-channel", &channel))
                 .default_open(true)
@@ -2317,8 +2336,14 @@ impl ProjectUi {
             ui.push_id(&path, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = !self.dbc_disabled_files.contains(&path);
-                    if ui.add_enabled(saved.library.contains(&path), egui::Checkbox::new(&mut enabled, ""))
-                        .on_hover_text("Temporarily enable or disable this database on every assigned channel")
+                    if ui
+                        .add_enabled(
+                            saved.library.contains(&path),
+                            egui::Checkbox::new(&mut enabled, ""),
+                        )
+                        .on_hover_text(
+                            "Temporarily enable or disable this database on every assigned channel",
+                        )
                         .changed()
                     {
                         if enabled {
@@ -2337,26 +2362,50 @@ impl ProjectUi {
                     } else {
                         ui.weak("new");
                     }
-                    let count = self.dbc_draft.assignments.values().filter(|entries| entries.contains(&path)).count();
+                    let count = self
+                        .dbc_draft
+                        .assignments
+                        .values()
+                        .filter(|entries| entries.contains(&path))
+                        .count();
                     ui.weak(format!("{count} channels"));
-                    if ds::button(ui, ButtonKind::Quiet, "Assign to all", !self.channel_draft.is_empty()).clicked() {
+                    if ds::button(
+                        ui,
+                        ButtonKind::Quiet,
+                        "Assign to all",
+                        !self.channel_draft.is_empty(),
+                    )
+                    .clicked()
+                    {
                         for channel in self.channel_draft.keys() {
                             self.dbc_draft.assign(channel, &path);
                         }
                     }
-                    if ui.add(small_icon_button(ToolbarIcon::Delete, "Remove")).on_hover_text("Remove project reference and assignments; keep file").clicked() {
+                    if ui
+                        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+                        .on_hover_text("Remove project reference and assignments; keep file")
+                        .clicked()
+                    {
                         self.dbc_draft.remove(&path);
                     }
                 });
             });
         }
         if ds::button(ui, ButtonKind::Secondary, "Add DBC…", true).clicked() {
-            self.dbc_picker.open(ui, "Choose a project DBC", crate::signals::DBC_FILTER, "", Some(&project_dir));
+            self.dbc_picker.open(
+                ui,
+                "Choose a project DBC",
+                crate::signals::DBC_FILTER,
+                "",
+                Some(&project_dir),
+            );
         }
         if let Some(file) = self.dbc_picker.ui(ui) {
             self.dbc_message = match project_relative(&project_dir, &file) {
                 None => Some("Choose a DBC inside the project folder; copy it there first.".into()),
-                Some(path) if self.dbc_draft.library.contains(&path) => Some(format!("{path} is already in the project")),
+                Some(path) if self.dbc_draft.library.contains(&path) => {
+                    Some(format!("{path} is already in the project"))
+                }
                 Some(path) => {
                     self.dbc_draft.library.push(path);
                     None
@@ -2909,7 +2958,12 @@ fn present_dbcs(project: &LoadedProject) -> Vec<ProjectDbcInput> {
             }) else {
                 continue;
             };
-            if let Some(input) = project.instance.input(expression).ok().and_then(|input| input.at_revision(resource.revision)) {
+            if let Some(input) = project
+                .instance
+                .input(expression)
+                .ok()
+                .and_then(|input| input.at_revision(resource.revision))
+            {
                 inputs.push((input, scope));
             }
         }
@@ -3189,8 +3243,14 @@ mod tests {
     }
 
     fn assign_test_dbcs(mut text: String, dbcs: &[&str]) -> String {
-        let entries: Vec<_> = dbcs.iter().map(|name| format!("'${{workspaceFolder}}/{name}'")).collect();
-        text.push_str(&format!("[channels.CAN1]\ntype = 'can'\nbitrate = 500000\ndbc = [{}]\n", entries.join(", ")));
+        let entries: Vec<_> = dbcs
+            .iter()
+            .map(|name| format!("'${{workspaceFolder}}/{name}'"))
+            .collect();
+        text.push_str(&format!(
+            "[channels.CAN1]\ntype = 'can'\nbitrate = 500000\ndbc = [{}]\n",
+            entries.join(", ")
+        ));
         text
     }
 
@@ -3726,7 +3786,15 @@ mod tests {
         assert!(!ui.configuration_dirty());
         let inputs = ui.take_saved_dbcs().unwrap();
         let scopes: Vec<_> = inputs.iter().map(|(_, scope)| *scope).collect();
-        assert_eq!(scopes, [ChannelScope::Channel(0), ChannelScope::Channel(0), ChannelScope::Channel(1), ChannelScope::Channel(1)]);
+        assert_eq!(
+            scopes,
+            [
+                ChannelScope::Channel(0),
+                ChannelScope::Channel(0),
+                ChannelScope::Channel(1),
+                ChannelScope::Channel(1)
+            ]
+        );
         signals.apply_project_dbcs(inputs);
         while signals.is_loading() {
             signals.poll();
@@ -3735,8 +3803,17 @@ mod tests {
         }
         assert_eq!(signals.project_dbc_count(), 2);
         let slots = signals.dbc_library().slots();
-        assert_eq!(slots.iter().map(|slot| slot.entry.label.as_str()).collect::<Vec<_>>(), ["a.dbc", "b.dbc", "b.dbc", "a.dbc"]);
-        assert!(Arc::ptr_eq(&slots[0].entry.messages, &slots[3].entry.messages));
+        assert_eq!(
+            slots
+                .iter()
+                .map(|slot| slot.entry.label.as_str())
+                .collect::<Vec<_>>(),
+            ["a.dbc", "b.dbc", "b.dbc", "a.dbc"]
+        );
+        assert!(Arc::ptr_eq(
+            &slots[0].entry.messages,
+            &slots[3].entry.messages
+        ));
         let baseline = fs::read(&file).unwrap();
         ui.dbc_disabled.insert(("CAN1".into(), a.into()));
         ui.dbc_activation_dirty = true;
@@ -3763,14 +3840,20 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let text = format!("{}{TWO_CHANNELS}dbc = ['${{workspaceFolder}}/b.dbc']\n", toml("ecu", &["a.dbc", "b.dbc"]));
+        let text = format!(
+            "{}{TWO_CHANNELS}dbc = ['${{workspaceFolder}}/b.dbc']\n",
+            toml("ecu", &["a.dbc", "b.dbc"])
+        );
         let file = write_project(dir.path(), &text, &["a.dbc", "b.dbc"]);
         let mut project = ProjectUi::with_store_path(None);
         let mut signals = SignalWorkspace::new();
         open(&mut project, &mut signals, &file);
         let context = egui::Context::default();
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 1600.0),
+            )),
             ..Default::default()
         };
         let mut texts = Vec::new();
@@ -3783,7 +3866,15 @@ mod tests {
             }
         }
         let text = texts.join("\n");
-        for expected in ["Channel assignments", "CAN1", "CAN2", "Database library", "${workspaceFolder}/a.dbc", "${workspaceFolder}/b.dbc", "Add DBC…"] {
+        for expected in [
+            "Channel assignments",
+            "CAN1",
+            "CAN2",
+            "Database library",
+            "${workspaceFolder}/a.dbc",
+            "${workspaceFolder}/b.dbc",
+            "Add DBC…",
+        ] {
             assert!(text.contains(expected), "missing {expected:?} in {text}");
         }
         assert!(!project.configuration_dirty());
@@ -4050,7 +4141,11 @@ mod tests {
     #[test]
     fn missing_dbc_is_diagnosed_and_the_other_loads() {
         let dir = tempfile::tempdir().unwrap();
-        let file = write_project(dir.path(), &assigned_toml("ecu", &["a.dbc", "gone.dbc"]), &["a.dbc"]);
+        let file = write_project(
+            dir.path(),
+            &assigned_toml("ecu", &["a.dbc", "gone.dbc"]),
+            &["a.dbc"],
+        );
         let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
         open(&mut ui, &mut signals, &file);
         let project = ui.open_project().expect("project open");
@@ -4193,10 +4288,13 @@ mod tests {
     #[test]
     fn resource_scan_detects_changes_without_implicitly_reloading_dbcs() {
         let dir = tempfile::tempdir().unwrap();
-        let config = assign_test_dbcs(format!(
-            "{}elf = [\"firmware.elf\"]\n",
-            toml("ecu", &["network.dbc"])
-        ), &["network.dbc"]);
+        let config = assign_test_dbcs(
+            format!(
+                "{}elf = [\"firmware.elf\"]\n",
+                toml("ecu", &["network.dbc"])
+            ),
+            &["network.dbc"],
+        );
         let file = write_project(dir.path(), &config, &["network.dbc"]);
         fs::write(dir.path().join("firmware.elf"), b"original").unwrap();
         let (mut ui, mut signals) = (ProjectUi::with_store_path(None), SignalWorkspace::new());
@@ -4257,10 +4355,13 @@ mod tests {
     #[test]
     fn automatic_elf_refresh_revokes_only_changed_generation_and_keeps_dbc_baseline() {
         let dir = tempfile::tempdir().unwrap();
-        let config = assign_test_dbcs(format!(
-            "{}elf = [\"firmware.elf\", \"other.elf\"]\n",
-            toml("ecu", &["network.dbc"])
-        ), &["network.dbc"]);
+        let config = assign_test_dbcs(
+            format!(
+                "{}elf = [\"firmware.elf\", \"other.elf\"]\n",
+                toml("ecu", &["network.dbc"])
+            ),
+            &["network.dbc"],
+        );
         let file = write_project(dir.path(), &config, &["network.dbc"]);
         fs::write(dir.path().join("firmware.elf"), b"original").unwrap();
         fs::write(dir.path().join("other.elf"), b"other").unwrap();
@@ -4579,10 +4680,16 @@ mod tests {
     #[test]
     fn project_dbc_channel_scopes_resolve_to_capture_channels() {
         let dir = tempfile::tempdir().unwrap();
-        let text = format!("{}{TWO_CHANNELS}dbc = ['${{workspaceFolder}}/b.dbc']\n", toml("scoped", &["a.dbc", "b.dbc"]));
+        let text = format!(
+            "{}{TWO_CHANNELS}dbc = ['${{workspaceFolder}}/b.dbc']\n",
+            toml("scoped", &["a.dbc", "b.dbc"])
+        );
         let file = write_project(dir.path(), &text, &["a.dbc", "b.dbc"]);
         let project = load(&file).unwrap();
-        let scopes: Vec<_> = present_dbcs(&project).into_iter().map(|(_, scope)| scope).collect();
+        let scopes: Vec<_> = present_dbcs(&project)
+            .into_iter()
+            .map(|(_, scope)| scope)
+            .collect();
         assert_eq!(scopes, [ChannelScope::Channel(1)]);
     }
 

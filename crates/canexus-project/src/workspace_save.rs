@@ -666,7 +666,8 @@ impl WorkspaceEdit {
                 "repair the existing DBC reference list first: {diagnostic}"
             )));
         }
-        dbcs.validate(&current.channels).map_err(WorkspaceSaveError::Edit)?;
+        dbcs.validate(&current.channels)
+            .map_err(WorkspaceSaveError::Edit)?;
         let previous = current
             .resources
             .get(&ResourceKind::Dbc)
@@ -775,7 +776,10 @@ fn edit_scripts(original: &str, scripts: &[String]) -> Result<String, WorkspaceS
 /// Removes the DBC list and its channel scopes for unrelated-data checks.
 fn without_dbcs(text: &str) -> Result<toml::Table, WorkspaceSaveError> {
     let mut table = manifest_table(text)?;
-    if let Some(channels) = table.get_mut("channels").and_then(toml::Value::as_table_mut) {
+    if let Some(channels) = table
+        .get_mut("channels")
+        .and_then(toml::Value::as_table_mut)
+    {
         for (_, fields) in channels.iter_mut() {
             if let Some(fields) = fields.as_table_mut() {
                 fields.remove("dbc");
@@ -805,7 +809,11 @@ fn edit_dbc_assignments(
         .unwrap_or(original)
         .parse()
         .map_err(|error: toml_edit::TomlError| WorkspaceSaveError::Edit(error.to_string()))?;
-    if let Some(section) = document.as_table_mut().get_mut("channels").and_then(Item::as_table_like_mut) {
+    if let Some(section) = document
+        .as_table_mut()
+        .get_mut("channels")
+        .and_then(Item::as_table_like_mut)
+    {
         let names: Vec<_> = section.iter().map(|(name, _)| name.to_owned()).collect();
         for name in names {
             let fields = section
@@ -816,10 +824,16 @@ fn edit_dbc_assignments(
                 fields.remove("dbc");
                 continue;
             };
-            let unchanged = fields.get("dbc").and_then(Item::as_array).is_some_and(|array| {
-                array.len() == entries.len()
-                    && array.iter().zip(entries).all(|(item, path)| item.as_str() == Some(path.as_str()))
-            });
+            let unchanged = fields
+                .get("dbc")
+                .and_then(Item::as_array)
+                .is_some_and(|array| {
+                    array.len() == entries.len()
+                        && array
+                            .iter()
+                            .zip(entries)
+                            .all(|(item, path)| item.as_str() == Some(path.as_str()))
+                });
             if !unchanged {
                 let mut array = toml_edit::Array::new();
                 for path in entries {
@@ -1589,7 +1603,10 @@ mod project_save_tests {
         wanted.assign("CAN2", "a.dbc");
         draft.dbcs = Some(wanted.clone());
         assert!(editor.dirty_state(&draft).unwrap().dbcs);
-        assert_eq!(editor.save_project(&draft).unwrap().manifest, WorkspaceSaveOutcome::Updated);
+        assert_eq!(
+            editor.save_project(&draft).unwrap().manifest,
+            WorkspaceSaveOutcome::Updated
+        );
         let edited = fs::read_to_string(&path).unwrap();
         let (definition, diagnostics) = parse_definition(&edited).unwrap();
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -1597,13 +1614,22 @@ mod project_save_tests {
         assert!(edited.contains("scripts = ['t.py']"));
         assert_eq!(without_dbcs(text).unwrap(), without_dbcs(&edited).unwrap());
         assert!(!editor.dirty_state(&draft).unwrap().is_dirty());
-        assert_eq!(editor.save_project(&draft).unwrap().manifest, WorkspaceSaveOutcome::Unchanged);
+        assert_eq!(
+            editor.save_project(&draft).unwrap().manifest,
+            WorkspaceSaveOutcome::Unchanged
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
 
         wanted.remove("a.dbc");
         draft.dbcs = Some(wanted.clone());
         editor.save_project(&draft).unwrap();
-        assert_eq!(parse_definition(&fs::read_to_string(&path).unwrap()).unwrap().0.dbcs(), wanted);
+        assert_eq!(
+            parse_definition(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .0
+                .dbcs(),
+            wanted
+        );
         assert!(dir.path().join("a.dbc").is_file());
     }
 
@@ -1623,7 +1649,9 @@ mod project_save_tests {
         let mut duplicate = original.clone();
         duplicate.library.push("a.dbc".into());
         let mut unknown = original.clone();
-        unknown.assignments.insert("CAN1".into(), vec!["unknown.dbc".into()]);
+        unknown
+            .assignments
+            .insert("CAN1".into(), vec!["unknown.dbc".into()]);
         let mut cases = vec![wrong_channel, duplicate, unknown];
         for path in ["missing.dbc", "notes.txt", "../escape.dbc"] {
             let mut invalid = original.clone();
@@ -1644,7 +1672,13 @@ mod project_save_tests {
         wanted.assign("CAN2", "a.dbc");
         draft.dbcs = Some(wanted.clone());
         editor.save_project(&draft).unwrap();
-        assert_eq!(parse_definition(&fs::read_to_string(&path).unwrap()).unwrap().0.dbcs(), wanted);
+        assert_eq!(
+            parse_definition(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .0
+                .dbcs(),
+            wanted
+        );
     }
 
     #[test]

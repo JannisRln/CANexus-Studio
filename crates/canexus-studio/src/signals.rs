@@ -773,10 +773,15 @@ impl SignalWorkspace {
     /// or changing its priority or portable binding identity.
     pub(crate) fn set_project_dbc_overrides(&mut self, disabled: HashSet<(PathBuf, ChannelScope)>) {
         self.project_disabled = disabled;
-        let changes: Vec<_> = self.library.slots().iter()
+        let changes: Vec<_> = self
+            .library
+            .slots()
+            .iter()
             .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
             .filter_map(|slot| {
-                let enabled = !slot.entry.path.as_ref().is_some_and(|path| self.project_disabled.contains(&(path.clone(), slot.scope)));
+                let enabled = !slot.entry.path.as_ref().is_some_and(|path| {
+                    self.project_disabled.contains(&(path.clone(), slot.scope))
+                });
                 (enabled != slot.enabled).then_some((slot.entry.id, enabled))
             })
             .collect();
@@ -853,7 +858,10 @@ impl SignalWorkspace {
         match result {
             Ok(entry) => {
                 let (id, label) = (entry.id.get(), entry.label.clone());
-                let enabled = !entry.path.as_ref().is_some_and(|path| self.project_disabled.contains(&(path.clone(), scope)));
+                let enabled = !entry
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| self.project_disabled.contains(&(path.clone(), scope)));
                 match self.library.add(entry, scope) {
                     Ok(()) => {
                         self.project_ids.insert(id);
@@ -876,8 +884,14 @@ impl SignalWorkspace {
         };
         // Reuse the immutable parsed definitions for another assignment of
         // the same revision. Each channel still gets a distinct source ID.
-        if let Some(mut entry) = self.library.slots().iter()
-            .find(|slot| self.project_ids.contains(&slot.entry.id.get()) && slot.entry.path.as_deref() == Some(input.path()))
+        if let Some(mut entry) = self
+            .library
+            .slots()
+            .iter()
+            .find(|slot| {
+                self.project_ids.contains(&slot.entry.id.get())
+                    && slot.entry.path.as_deref() == Some(input.path())
+            })
             .map(|slot| slot.entry.as_ref().clone())
         {
             entry.id = self.library.allocate_id();
@@ -1014,7 +1028,8 @@ impl SignalWorkspace {
                 | Action::SetScope(id, _)
                     if self.project_ids.contains(&id.get()) =>
                 {
-                    self.message = Some("Manage project DBC assignments in the Database widget.".into());
+                    self.message =
+                        Some("Manage project DBC assignments in the Database widget.".into());
                 }
                 Action::SetEnabled(id, enabled) => {
                     self.library.set_enabled(id, enabled);

@@ -24,6 +24,8 @@ fn invalid_references_are_diagnosed_without_expanding_scope() {
     let (definition, diagnostics) = parse_definition(&text).unwrap();
     assert_eq!(definition.dbc_assignments["CAN1"], ["a.dbc"]);
     assert_eq!(diagnostics.len(), 3);
-    assert!(diagnostics.iter().all(|d| d.key_path.starts_with("channels.CAN1.dbc[")));
+    assert!(diagnostics
+        .iter()
+        .all(|d| d.key_path.starts_with("channels.CAN1.dbc[")));
     assert!(parse_definition(&format!("{BASE}[dbc_channels]\n'a.dbc' = 'CAN1'\n")).is_err());
 }
