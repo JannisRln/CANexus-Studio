@@ -1670,6 +1670,33 @@ def choose_project_folder(directory):
         bus.unregister_object(registration)
 
 
+def key(name):
+    subprocess.run(["xdotool", "key", "--clearmodifiers", name], check=True, timeout=5)
+
+
+def verify_widget_lifecycle_keyboard(title, tab_present):
+    """Minimize, restore and the delete confirmation are reachable by keyboard."""
+    tab_to_accessible("Save Project", f"Minimize widget {title}", max_tabs=40)
+    key("space")
+    tab_present(title, False)
+    tab_to_accessible("Save Project", title, max_tabs=40)
+    key("space")
+    tab_present(title, True)
+    tab_to_accessible("Save Project", f"More actions for {title}", max_tabs=40)
+    key("space")
+    tab_to_accessible(f"More actions for {title}", "Delete widget…", max_tabs=8)
+    key("space")
+    find("Delete widget?", "label")
+    # Focus starts on the safe choice, so Enter or Space would also cancel.
+    poll(lambda nodes: True if ("button", "Cancel") in focused_accessibles(nodes) else None,
+         "the delete confirmation did not focus Cancel")
+    key("Escape")
+    poll(lambda nodes: True if not any(n == "Delete widget?" for _, n, _ in nodes) else None,
+         "Escape did not cancel the delete confirmation")
+    tab_present(title, True)
+    print("Passed keyboard-only widget minimize, restore and cancelled delete", flush=True)
+
+
 def verify_widget_lifecycle(page):
     """Minimize keeps a widget and its settings; only a confirmed Delete removes it."""
 
@@ -1695,6 +1722,8 @@ def verify_widget_lifecycle(page):
     tab_present(title, True)
     poll(lambda nodes: True if not any(n == "Minimized" for _, n, _ in nodes) else None,
          "minimized toolbar stayed visible after restoring the last widget")
+
+    verify_widget_lifecycle_keyboard(title, tab_present)
 
     # Delete is explicit: the More menu opens a confirmation first.
     click(title, "page tab")
