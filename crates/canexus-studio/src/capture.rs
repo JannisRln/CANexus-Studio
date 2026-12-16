@@ -2268,6 +2268,16 @@ fn run(
             Err(reason) if reason == STOPPED_WHILE_OPENING => return Ok(()),
             Err(reason) => return Err(reason),
         };
+    let bound_signals = match signals.map(|feed| feed.bind_live(capture_runtime.handle)) {
+        Some(Ok(feed)) => Some(feed),
+        Some(Err(error)) => {
+            capture_runtime.close_gate();
+            let _ = capture_runtime.stop();
+            return Err(error);
+        }
+        None => None,
+    };
+    let signals = bound_signals.as_ref();
     let receiver = capture_runtime.subscribe()?;
     let mut service_worker = ServiceWorker::new(service_ends);
     service_worker.set_live(Some(
