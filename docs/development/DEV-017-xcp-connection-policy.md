@@ -101,9 +101,9 @@ New tests in `xcp_supervised` (module `preparation` plus one deferral test):
 | `preparation_waits_for_gates` | No preparation traffic without TX authorization |
 | `due_health_check_defers_to_an_in_flight_command_of_the_same_owner` | Regression: busy owner is not lost |
 
-Remaining gaps:
+Integration and remaining gaps:
 
-- `Sessions`/`EcuSpec` do not carry a `Preparation` yet.
+- `EcuSpec::preparation` and `Sessions::readiness` carry this per ECU (test `preparation_is_per_ecu_and_repeated_only_for_the_reset_ecu` in `xcp_sessions`).
 - Project `[daq]`/`[identity]` tables stay uninterpreted.
 - Desktop binding and plot/recording gap provenance are open.
 
