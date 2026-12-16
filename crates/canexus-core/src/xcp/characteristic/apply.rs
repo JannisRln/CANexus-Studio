@@ -119,29 +119,7 @@ impl Apply {
         shape: Shape,
         values: &[f64],
     ) -> Result<Self, PlanError> {
-        if values.len() as u64 != shape.cells() {
-            return Err(PlanError::WrongLength {
-                expected: shape.cells(),
-                actual: values.len(),
-            });
-        }
-        let rows = shape.y.unwrap_or(1);
-        let mut entries = Vec::with_capacity(values.len());
-        for y in 0..rows {
-            for x in 0..shape.x {
-                let physical = values[(y * shape.x + x) as usize];
-                let ordinals = shape.ordinals(x, y).ok_or(PlanError::InvalidSymbol)?;
-                let symbol = definitions
-                    .element(symbol, ordinals)
-                    .ok_or(PlanError::InvalidSymbol)?;
-                entries.push(Entry {
-                    x,
-                    y,
-                    symbol,
-                    physical,
-                });
-            }
-        }
+        let entries = shape_entries(definitions, symbol, shape, values)?;
         Ok(Self::from_entries(definitions, entries))
     }
 
@@ -154,32 +132,7 @@ impl Apply {
         definitions: &Definitions,
         values: &[(SymbolRef, f64)],
     ) -> Result<Self, PlanError> {
-        if values.len() > MAX_SCALAR_VALUES {
-            return Err(PlanError::TooMany {
-                limit: MAX_SCALAR_VALUES,
-                actual: values.len(),
-            });
-        }
-        let mut entries = Vec::with_capacity(values.len());
-        let mut keys: Vec<SymbolRef> = Vec::with_capacity(values.len());
-        for (index, (symbol, physical)) in values.iter().enumerate() {
-            if !symbol.is_valid() {
-                return Err(PlanError::InvalidSymbol);
-            }
-            // The request keeps the caller's reference (an alias carries its
-            // own expected-type contract); duplicates compare canonically.
-            let key = canonical(definitions, symbol).ok_or(PlanError::InvalidSymbol)?;
-            if keys.contains(&key) {
-                return Err(PlanError::Duplicate { index });
-            }
-            keys.push(key);
-            entries.push(Entry {
-                x: index as u64,
-                y: 0,
-                symbol: symbol.clone(),
-                physical: *physical,
-            });
-        }
+        let entries = scalar_entries(definitions, values)?;
         Ok(Self::from_entries(definitions, entries))
     }
 
@@ -360,6 +313,73 @@ impl Apply {
         }
         self.finished = true;
     }
+}
+
+/// Entries of a characteristic value set in x-fastest order.
+pub(super) fn shape_entries(
+    definitions: &Definitions,
+    symbol: &SymbolRef,
+    shape: Shape,
+    values: &[f64],
+) -> Result<Vec<Entry>, PlanError> {
+    if values.len() as u64 != shape.cells() {
+        return Err(PlanError::WrongLength {
+            expected: shape.cells(),
+            actual: values.len(),
+        });
+    }
+    let rows = shape.y.unwrap_or(1);
+    let mut entries = Vec::with_capacity(values.len());
+    for y in 0..rows {
+        for x in 0..shape.x {
+            let physical = values[(y * shape.x + x) as usize];
+            let ordinals = shape.ordinals(x, y).ok_or(PlanError::InvalidSymbol)?;
+            let symbol = definitions
+                .element(symbol, ordinals)
+                .ok_or(PlanError::InvalidSymbol)?;
+            entries.push(Entry {
+                x,
+                y,
+                symbol,
+                physical,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Entries of a scalar value set in list order; duplicates are refused.
+pub(super) fn scalar_entries(
+    definitions: &Definitions,
+    values: &[(SymbolRef, f64)],
+) -> Result<Vec<Entry>, PlanError> {
+    if values.len() > MAX_SCALAR_VALUES {
+        return Err(PlanError::TooMany {
+            limit: MAX_SCALAR_VALUES,
+            actual: values.len(),
+        });
+    }
+    let mut entries = Vec::with_capacity(values.len());
+    let mut keys: Vec<SymbolRef> = Vec::with_capacity(values.len());
+    for (index, (symbol, physical)) in values.iter().enumerate() {
+        if !symbol.is_valid() {
+            return Err(PlanError::InvalidSymbol);
+        }
+        // The request keeps the caller's reference (an alias carries its
+        // own expected-type contract); duplicates compare canonically.
+        let key = canonical(definitions, symbol).ok_or(PlanError::InvalidSymbol)?;
+        if keys.contains(&key) {
+            return Err(PlanError::Duplicate { index });
+        }
+        keys.push(key);
+        entries.push(Entry {
+            x: index as u64,
+            y: 0,
+            symbol: symbol.clone(),
+            physical: *physical,
+        });
+    }
+    Ok(entries)
 }
 
 /// Expands an alias to its direct selector so that the same object named
