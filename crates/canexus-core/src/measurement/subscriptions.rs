@@ -4,7 +4,11 @@
 //! command, or grants authority. A trusted provider applies a validated
 //! candidate atomically, or reports failure while retaining its old plan.
 
-use std::num::NonZeroU32;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    num::NonZeroU32,
+};
 
 /// Stable, process-local identity of one consumer subscription.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -77,6 +81,14 @@ impl Capabilities {
             daq: Vec::new(),
             polling: Vec::new(),
             max_acquisitions: 1,
+        }
+    }
+
+    fn supports(&self, acquisition: Acquisition) -> bool {
+        match acquisition {
+            Acquisition::Passive => self.passive,
+            Acquisition::Daq(hz) => self.daq.contains(&hz),
+            Acquisition::Polling(hz) => self.polling.contains(&hz),
         }
     }
 
@@ -175,7 +187,7 @@ pub struct Registry<K, O> {
     max_acquisitions: usize,
 }
 
-impl<K: Clone + Eq, O: Clone + Eq> Registry<K, O> {
+impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
     /// Creates an empty registry with explicit bounds.
     #[must_use]
     pub fn new(max_subscriptions: usize, max_acquisitions: usize) -> Self {
@@ -214,19 +226,22 @@ impl<K: Clone + Eq, O: Clone + Eq> Registry<K, O> {
             return Err(PlanError::Capacity);
         }
         let mut next_id = self.next_id;
-        let mut subscriptions: Vec<Subscription<K, O>> = Vec::with_capacity(requests.len());
+        let old_ids: HashMap<_, _> = self
+            .subscriptions
+            .iter()
+            .map(|s| ((&s.request.owner, &s.request.key), s.id))
+            .collect();
+        let mut seen = HashSet::with_capacity(requests.len());
+        let mut subscriptions = Vec::with_capacity(requests.len());
         for request in requests {
             if request.delivery == DeliveryMode::EverySample && request.delivery_hz.is_some() {
                 return Err(PlanError::InvalidDelivery);
             }
-            let same = |other: &Subscription<K, O>| {
-                other.request.owner == request.owner && other.request.key == request.key
-            };
-            if subscriptions.iter().any(same) {
+            if !seen.insert((request.owner.clone(), request.key.clone())) {
                 return Err(PlanError::Duplicate);
             }
-            let id = if let Some(old) = self.subscriptions.iter().find(|other| same(other)) {
-                old.id
+            let id = if let Some(&old) = old_ids.get(&(&request.owner, &request.key)) {
+                old
             } else {
                 let id = SubscriptionId(next_id);
                 next_id = next_id.checked_add(1).ok_or(PlanError::IdentityExhausted)?;
@@ -235,7 +250,8 @@ impl<K: Clone + Eq, O: Clone + Eq> Registry<K, O> {
             subscriptions.push(Subscription { id, request });
         }
 
-        let mut active = Vec::new();
+        let mut active: Vec<PlannedAcquisition<K>> = Vec::new();
+        let mut available = HashMap::new();
         // Exact and highest minimum-rate requirements go first, so compatible
         // lower-rate consumers reuse an existing feasible acquisition.
         let mut ordered: Vec<_> = subscriptions.iter().collect();
@@ -246,17 +262,25 @@ impl<K: Clone + Eq, O: Clone + Eq> Registry<K, O> {
         });
         for subscription in ordered {
             let request = &subscription.request;
-            let caps = capabilities(&request.key).ok_or(PlanError::Unavailable)?;
-            let compatible = |acquisition: Acquisition| match request.rate {
-                RequestedRate::Passive => acquisition == Acquisition::Passive && caps.passive,
-                RequestedRate::AtLeast(min) => acquisition
-                    .configured_hz()
-                    .is_some_and(|hz| hz >= min),
-                RequestedRate::Exact(exact) => acquisition.configured_hz() == Some(exact),
+            let caps = match available.entry(request.key.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(capabilities(&request.key).ok_or(PlanError::Unavailable)?)
+                }
             };
-            let existing = active.iter_mut().find(|p: &&mut PlannedAcquisition<K>| {
-                p.key == request.key && compatible(p.acquisition)
-            });
+            let compatible = |acquisition: Acquisition| {
+                caps.supports(acquisition)
+                    && match request.rate {
+                        RequestedRate::Passive => acquisition == Acquisition::Passive,
+                        RequestedRate::AtLeast(min) => {
+                            acquisition.configured_hz().is_some_and(|hz| hz >= min)
+                        }
+                        RequestedRate::Exact(exact) => acquisition.configured_hz() == Some(exact),
+                    }
+            };
+            let existing = active
+                .iter_mut()
+                .find(|p| p.key == request.key && compatible(p.acquisition));
             if let Some(plan) = existing {
                 plan.subscriptions.push(subscription.id);
                 continue;
@@ -267,14 +291,26 @@ impl<K: Clone + Eq, O: Clone + Eq> Registry<K, O> {
             if active.iter().filter(|p| p.key == request.key).count() >= caps.max_acquisitions {
                 return Err(PlanError::Unsupported);
             }
-            let acquisition = caps.choose(request.rate).ok_or(PlanError::Unsupported)?;
+            let acquisition = self
+                .active
+                .iter()
+                .find(|p| p.key == request.key && compatible(p.acquisition))
+                .map(|p| p.acquisition)
+                .or_else(|| caps.choose(request.rate))
+                .ok_or(PlanError::Unsupported)?;
             active.push(PlannedAcquisition {
                 key: request.key.clone(),
                 acquisition,
                 subscriptions: vec![subscription.id],
             });
         }
-        if active != self.active && !apply(&active) {
+        let same_configuration = active.len() == self.active.len()
+            && active.iter().all(|candidate| {
+                self.active.iter().any(|old| {
+                    old.key == candidate.key && old.acquisition == candidate.acquisition
+                })
+            });
+        if !same_configuration && !apply(&active) {
             return Err(PlanError::ApplyFailed);
         }
         self.subscriptions = subscriptions;
@@ -330,9 +366,12 @@ mod tests {
         assert_eq!(registry.active()[0].subscriptions.len(), 3);
         let recorder_id = registry.subscriptions()[2].id;
         registry
-            .replace(vec![numeric, recorder], capabilities, |_| true)
+            .replace(vec![numeric, recorder], capabilities, |_| {
+                panic!("removing a compatible owner must not reconfigure acquisition")
+            })
             .unwrap();
         assert_eq!(registry.active().len(), 1);
+        assert_eq!(registry.active()[0].acquisition, Acquisition::Daq(hz(1000)));
         assert_eq!(registry.active()[0].subscriptions.len(), 2);
         assert_eq!(registry.subscriptions()[1].id, recorder_id);
         registry.replace(Vec::new(), capabilities, |_| true).unwrap();
