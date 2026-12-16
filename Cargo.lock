@@ -720,6 +720,14 @@ dependencies = [
 [[package]]
 name = "canexus-signal-engine"
 version = "0.1.0"
+dependencies = [
+ "canexus-firmware-debug",
+ "memchr",
+ "regex",
+ "regex-syntax",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "canexus-studio"
