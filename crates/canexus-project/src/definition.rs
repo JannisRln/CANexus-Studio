@@ -61,13 +61,82 @@ impl ResourceKind {
     }
 }
 
-/// One project DBC reference with its optional logical channel scope.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct ProjectDbc {
-    /// Portable resource expression as written in `resources.dbc`.
-    pub path: String,
-    /// Logical channel the DBC decodes; `None` applies it to all channels.
-    pub channel: Option<String>,
+/// Shared DBC resources and independent, ordered channel assignments.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProjectDbcConfiguration {
+    /// Portable resource expressions, listed once in `resources.dbc`.
+    pub library: Vec<String>,
+    /// Nonempty priority lists indexed by logical channel name.
+    pub assignments: BTreeMap<String, Vec<String>>,
+}
+
+impl ProjectDbcConfiguration {
+    /// Assigns a known resource at the lowest channel priority.
+    pub fn assign(&mut self, channel: &str, path: &str) {
+        if self.library.iter().any(|entry| entry == path) {
+            let entries = self.assignments.entry(channel.to_owned()).or_default();
+            if !entries.iter().any(|entry| entry == path) {
+                entries.push(path.to_owned());
+            }
+        }
+    }
+
+    /// Removes only the named channel's assignment.
+    pub fn unassign(&mut self, channel: &str, path: &str) {
+        if let Some(entries) = self.assignments.get_mut(channel) {
+            entries.retain(|entry| entry != path);
+            if entries.is_empty() {
+                self.assignments.remove(channel);
+            }
+        }
+    }
+
+    /// Removes the resource reference and assignments, never the source file.
+    pub fn remove(&mut self, path: &str) {
+        self.library.retain(|entry| entry != path);
+        self.assignments.retain(|_, entries| {
+            entries.retain(|entry| entry != path);
+            !entries.is_empty()
+        });
+    }
+
+    /// Reorders only the specified channel.
+    pub fn move_priority(&mut self, channel: &str, from: usize, to: usize) {
+        if let Some(entries) = self.assignments.get_mut(channel) {
+            if from < entries.len() && to < entries.len() && from != to {
+                let entry = entries.remove(from);
+                entries.insert(to, entry);
+            }
+        }
+    }
+
+    /// Validates portable reference identities and bounds before saving.
+    pub fn validate(&self, channels: &BTreeMap<String, ChannelDefinition>) -> Result<(), String> {
+        if self.library.len() > MAX_RESOURCES_PER_KIND {
+            return Err("too many DBC references".into());
+        }
+        let mut library = std::collections::BTreeSet::new();
+        for path in &self.library {
+            if path.is_empty() || path.len() > MAX_RESOURCE_LEN || !library.insert(path) {
+                return Err(format!("invalid or duplicate DBC reference {path}"));
+            }
+        }
+        for (channel, entries) in &self.assignments {
+            if !channels.contains_key(channel) {
+                return Err(format!("DBC channel {channel} is not declared"));
+            }
+            if entries.is_empty() || entries.len() > MAX_RESOURCES_PER_KIND {
+                return Err(format!("invalid DBC assignment list for {channel}"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for path in entries {
+                if !library.contains(path) || !seen.insert(path) {
+                    return Err(format!("{channel}: unknown or duplicate DBC {path}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Transport flavour of a logical channel. Other transports are future work
@@ -118,10 +187,8 @@ pub struct ProjectDefinition {
     pub resources: BTreeMap<ResourceKind, Vec<String>>,
     /// Logical channels keyed by name.
     pub channels: BTreeMap<String, ChannelDefinition>,
-    /// Optional logical channel per DBC expression of `resources.dbc`
-    /// (`[dbc_channels]`). A DBC without an entry applies to all channels.
-    /// Priority is the order of `resources.dbc`; the first match wins.
-    pub dbc_channels: BTreeMap<String, String>,
+    /// Ordered database references per logical channel.
+    pub dbc_assignments: BTreeMap<String, Vec<String>>,
     /// Portable external plugin dependencies, without paths or permissions.
     pub plugins: PluginRequirements,
     /// Pages discovered beside the root manifest; not serialized into it.
@@ -159,7 +226,7 @@ impl ProjectDefinition {
             discovery: Default::default(),
             resources,
             channels,
-            dbc_channels: BTreeMap::new(),
+            dbc_assignments: BTreeMap::new(),
             plugins: PluginRequirements::default(),
             workspace: None,
         }
@@ -218,31 +285,31 @@ impl ProjectDefinition {
             if let Some(data) = channel.data_bitrate {
                 let _ = writeln!(out, "data_bitrate = {data}");
             }
-        }
-        if !self.dbc_channels.is_empty() {
-            out.push_str("\n[dbc_channels]\n");
-            for (dbc, channel) in &self.dbc_channels {
-                quote(&mut out, dbc);
-                out.push_str(" = ");
-                quote(&mut out, channel);
-                out.push('\n');
+            if let Some(entries) = self.dbc_assignments.get(name) {
+                out.push_str("dbc = [");
+                for (index, path) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    quote(&mut out, path);
+                }
+                out.push_str("]\n");
             }
         }
         self.plugins.write_toml(&mut out);
         out
     }
 
-    /// DBC references in priority order with their optional logical channel.
+    /// Returns the shared DBC configuration independently of widget state.
     #[must_use]
-    pub fn dbcs(&self) -> Vec<ProjectDbc> {
-        self.resources
-            .get(&ResourceKind::Dbc)
-            .into_iter()
-            .flatten()
-            .map(|path| ProjectDbc {
-                path: path.clone(),
-                channel: self.dbc_channels.get(path).cloned(),
-            })
-            .collect()
+    pub fn dbcs(&self) -> ProjectDbcConfiguration {
+        ProjectDbcConfiguration {
+            library: self
+                .resources
+                .get(&ResourceKind::Dbc)
+                .cloned()
+                .unwrap_or_default(),
+            assignments: self.dbc_assignments.clone(),
+        }
     }
 }

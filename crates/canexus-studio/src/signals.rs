@@ -13,6 +13,7 @@ use crate::toolbar_icons::{icon_button, small_icon_button, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use canexus_core::{
@@ -22,6 +23,10 @@ use canexus_core::{
         DbcSourceId,
     },
     event::{Observed, RawEventId},
+    measurement::{
+        subscriptions::{Capabilities, DeliveryMode, Registry, Request, RequestedRate},
+        MeasurementObjectKey as SignalKey,
+    },
 };
 use canexus_studio::design_system::{
     self,
@@ -32,16 +37,17 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{
-        shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot, SignalDoc,
-        MAX_DBC_FILES,
+        shadowed_by, ChannelScope, DbcEntry, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot,
+        SignalDoc, MAX_DBC_FILES,
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
-        format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay,
+        format_value, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState, SignalBinding,
+        SignalDisplay,
     },
     signal_store::{
-        classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
-        SignalHub, SignalKey, MAX_SELECTED, STALE_AFTER_S,
+        type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
+        MAX_SELECTED,
     },
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
@@ -343,11 +349,15 @@ enum Action {
 /// Returns an exact machine-local resource identity. Failure to resolve an
 /// absolute path is not a match for the bundled demo.
 fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
+    let key = key.as_dbc()?;
+    if key.dbc != slot.entry.id {
+        return None;
+    }
     let path = match &slot.entry.path {
         Some(path) => Some(std::path::absolute(path).ok()?),
         None => None,
     };
-    Some(SignalBinding {
+    Some(SignalBinding::Dbc(DbcSignalBinding {
         path,
         channel: match slot.scope {
             ChannelScope::All => None,
@@ -356,17 +366,35 @@ fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
         message: key.message.raw(),
         extended: key.message.is_extended(),
         signal: key.signal.clone(),
-    })
+    }))
+}
+
+fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> {
+    if let Some(key) = key.as_xcp() {
+        return Some(SignalBinding::Xcp(key.binding()));
+    }
+    let slot = slots
+        .iter()
+        .find(|slot| Some(slot.entry.id) == key.dbc_source())?;
+    binding_for(slot, key)
 }
 
 fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesMeta> {
-    let id = binding.can_id()?;
+    let dbc = match binding {
+        SignalBinding::Dbc(dbc) => dbc,
+        SignalBinding::Xcp(xcp) => {
+            return Some(SeriesMeta {
+                key: xcp.resolve()?.into_object(),
+                message_name: "XCP".into(),
+                unit: String::new(),
+                labels: Vec::new(),
+                color: 0,
+            });
+        }
+    };
+    let id = dbc.can_id()?;
     let mut matching = slots.iter().filter(|slot| {
-        let key = SignalKey {
-            dbc: slot.entry.id.get(),
-            message: id,
-            signal: binding.signal.clone(),
-        };
+        let key = SignalKey::dbc(slot.entry.id, id, dbc.signal.clone());
         binding_for(slot, &key).as_ref() == Some(binding)
     });
     let slot = matching.next()?;
@@ -378,7 +406,7 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
         .message
         .signals
         .iter()
-        .find(|signal| signal.name == binding.signal)?;
+        .find(|signal| signal.name == dbc.signal)?;
     Some(SeriesMeta::new(
         slot.entry.id.get(),
         id,
@@ -458,12 +486,27 @@ impl GraphicsInstance {
     }
 }
 
-#[derive(Default)]
 struct ProjectGraphics {
     instances: Vec<GraphicsInstance>,
     active: Vec<(Panel, String, bool)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
+    subscriptions: Registry<SignalKey, Panel>,
+}
+
+impl Default for ProjectGraphics {
+    fn default() -> Self {
+        Self {
+            instances: Vec::new(),
+            active: Vec::new(),
+            target: None,
+            navigation_target: None,
+            subscriptions: Registry::new(
+                canexus_project::MAX_WORKSPACE_WIDGETS * MAX_SELECTED,
+                MAX_SELECTED,
+            ),
+        }
+    }
 }
 
 impl ProjectGraphics {
@@ -513,19 +556,20 @@ impl ProjectGraphics {
             if target.channel != dbc.scope {
                 return Err("The signal channel scope cannot be represented by this widget.");
             }
-            let binding = SignalBinding {
+            let binding = SignalBinding::Dbc(DbcSignalBinding {
                 path: dbc.path.clone(),
                 channel: dbc.scope,
                 message: target.id,
                 extended: target.extended,
                 signal: signal.clone(),
-            };
+            });
             let meta = resolve_binding(slots, &binding)
                 .ok_or("Signal resource is missing or ambiguous.")?;
+            let key = meta.key.as_dbc().ok_or("Select DBC signals only.")?;
             let message_matches = slots
                 .iter()
-                .find(|slot| slot.entry.id.get() == meta.key.dbc)
-                .and_then(|slot| slot.entry.message(meta.key.message))
+                .find(|slot| slot.entry.id == key.dbc)
+                .and_then(|slot| slot.entry.message(key.message))
                 .is_some_and(|message| message.message.name == dbc.message);
             if !message_matches {
                 return Err("The selected DBC message has changed.");
@@ -546,7 +590,17 @@ impl ProjectGraphics {
     fn reconcile(&mut self, slots: &[DbcSlot], hub: Option<&SignalHub>) {
         let mut wanted = Vec::<SeriesMeta>::new();
         let mut keys = HashSet::new();
+        let mut requests = Vec::new();
         for view in &mut self.instances {
+            let delivery = if self
+                .active
+                .iter()
+                .any(|(panel, _, numeric)| *panel == view.panel && *numeric)
+            {
+                DeliveryMode::Latest
+            } else {
+                DeliveryMode::History
+            };
             view.resolved.clear();
             view.unresolved.clear();
             view.resolved_bindings.clear();
@@ -555,7 +609,15 @@ impl ProjectGraphics {
             for binding in &view.bindings {
                 if let Some(meta) = resolve_binding(slots, binding) {
                     if keys.contains(&meta.key) || keys.len() < MAX_SELECTED {
-                        view.resolved.insert(meta.key.clone());
+                        if view.resolved.insert(meta.key.clone()) {
+                            requests.push(Request {
+                                owner: view.panel,
+                                key: meta.key.clone(),
+                                rate: RequestedRate::Passive,
+                                delivery,
+                                delivery_hz: None,
+                            });
+                        }
                         view.resolved_bindings
                             .insert(meta.key.clone(), binding.clone());
                         if keys.insert(meta.key.clone()) {
@@ -572,19 +634,48 @@ impl ProjectGraphics {
                 view.plot.set_display_settings(key, settings);
             }
         }
+        if let Err(error) =
+            self.subscriptions
+                .replace(requests, |_| Some(Capabilities::passive()), |_| true)
+        {
+            // The previous acquisition set remains applied on failure.
+            for view in &mut self.instances {
+                view.resolved.retain(|key| {
+                    self.subscriptions
+                        .subscriptions()
+                        .iter()
+                        .any(|subscription| {
+                            subscription.request.owner == view.panel
+                                && &subscription.request.key == key
+                        })
+                });
+                view.plot.set_selection(view.resolved.clone());
+                view.drop_notice = Some((
+                    StatusKind::Error,
+                    format!("Measurement subscription rejected: {error:?}"),
+                ));
+            }
+            return;
+        }
+        let acquired: HashSet<_> = self
+            .subscriptions
+            .active()
+            .iter()
+            .map(|acquisition| &acquisition.key)
+            .collect();
         if let Some(hub) = hub {
             hub.with_state(|state| {
                 let unused: Vec<_> = state
                     .selection()
                     .iter()
-                    .filter(|meta| !keys.contains(&meta.key))
+                    .filter(|meta| !acquired.contains(&meta.key))
                     .map(|meta| meta.key.clone())
                     .collect();
                 for key in unused {
                     state.deselect(&key);
                 }
                 for meta in wanted {
-                    if !state.is_selected(&meta.key) {
+                    if acquired.contains(&meta.key) && !state.is_selected(&meta.key) {
                         let _ = state.select(meta);
                     }
                 }
@@ -601,6 +692,10 @@ pub struct SignalWorkspace {
     load_job: Option<DbcLoadJob>,
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
+    project_entries: HashMap<PathBuf, Arc<DbcEntry>>,
+    project_errors: HashMap<PathBuf, String>,
+    project_job: Option<(PathBuf, Option<ChannelScope>)>,
+    project_disabled: HashSet<(PathBuf, ChannelScope)>,
     /// Project DBC files still to be imported, in project order.
     project_queue: VecDeque<crate::project_ui::ProjectDbcInput>,
     /// Incremented per project application; stale project jobs are dropped.
@@ -649,6 +744,10 @@ impl SignalWorkspace {
             library: DbcLibrary::default(),
             load_job: None,
             project_ids: HashSet::new(),
+            project_entries: HashMap::new(),
+            project_errors: HashMap::new(),
+            project_job: None,
+            project_disabled: HashSet::new(),
             project_queue: VecDeque::new(),
             project_generation: 0,
             job_generation: None,
@@ -740,7 +839,7 @@ impl SignalWorkspace {
                     .filter_map(|meta| {
                         let slot = self.library.slots().iter().find(|slot| {
                             old.contains(&slot.entry.id.get())
-                                && slot.entry.id.get() == meta.key.dbc
+                                && Some(slot.entry.id) == meta.key.dbc_source()
                         })?;
                         let binding = binding_for(slot, &meta.key)?;
                         Some((binding, self.plot.display_settings(&meta.key)))
@@ -764,7 +863,33 @@ impl SignalWorkspace {
         }
         self.project_generation += 1;
         self.project_notes.clear();
+        self.project_entries.clear();
+        self.project_errors.clear();
         self.project_queue = inputs.into();
+    }
+
+    /// Applies temporary project activation state without reimporting a DBC
+    /// or changing its priority or portable binding identity.
+    pub(crate) fn set_project_dbc_overrides(&mut self, disabled: HashSet<(PathBuf, ChannelScope)>) {
+        self.project_disabled = disabled;
+        let changes: Vec<_> = self
+            .library
+            .slots()
+            .iter()
+            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
+            .filter_map(|slot| {
+                let enabled = !slot.entry.path.as_ref().is_some_and(|path| {
+                    self.project_disabled.contains(&(path.clone(), slot.scope))
+                });
+                (enabled != slot.enabled).then_some((slot.entry.id, enabled))
+            })
+            .collect();
+        if !changes.is_empty() {
+            for (id, enabled) in changes {
+                self.library.set_enabled(id, enabled);
+            }
+            self.publish();
+        }
     }
 
     /// Failures of the current project's DBC imports.
@@ -773,14 +898,29 @@ impl SignalWorkspace {
         &self.project_notes
     }
 
-    /// Number of loaded DBCs that came from the open project.
+    /// Imported definitions, including library-only resources.
+    pub(crate) fn project_dbc_entry(&self, path: &Path) -> Option<&Arc<DbcEntry>> {
+        self.project_entries.get(path)
+    }
+
+    /// Last import failure of a project resource, if any.
+    pub(crate) fn project_dbc_error(&self, path: &Path) -> Option<&str> {
+        self.project_errors.get(path).map(String::as_str)
+    }
+
+    /// Runtime assignment status for the exact project resource and channel.
+    pub(crate) fn project_dbc_slot(&self, path: &Path, scope: ChannelScope) -> Option<&DbcSlot> {
+        self.library.slots().iter().find(|slot| {
+            self.project_ids.contains(&slot.entry.id.get())
+                && slot.entry.path.as_deref() == Some(path)
+                && slot.scope == scope
+        })
+    }
+
+    /// Number of imported project resources, independently of assignments.
     #[must_use]
     pub fn project_dbc_count(&self) -> usize {
-        self.library
-            .slots()
-            .iter()
-            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
-            .count()
+        self.project_entries.len()
     }
 
     /// Polls the background import. Call once per UI frame.
@@ -790,9 +930,25 @@ impl SignalWorkspace {
                 .load_job
                 .take()
                 .map_or(ChannelScope::All, |job| job.scope);
+            let project_job = self.project_job.take();
             match self.job_generation.take() {
                 Some(generation) if generation != self.project_generation => {}
-                Some(_) => self.finish_project_job(result, scope),
+                Some(_) => {
+                    if let Some((path, assignment)) = project_job {
+                        match result {
+                            Ok(entry) => {
+                                self.project_entries.insert(path, Arc::new(entry.clone()));
+                                if let Some(scope) = assignment {
+                                    self.finish_project_job(entry, scope);
+                                }
+                            }
+                            Err(error) => {
+                                self.project_errors.insert(path, error.clone());
+                                self.project_notes.push(error);
+                            }
+                        }
+                    }
+                }
                 None => self.finish_manual_job(result, scope),
             }
         }
@@ -822,24 +978,30 @@ impl SignalWorkspace {
         }
     }
 
-    fn finish_project_job(
-        &mut self,
-        result: crate::dbc_library::DbcLoadResult,
-        scope: ChannelScope,
-    ) {
-        match result {
-            Ok(entry) => {
-                let (id, label) = (entry.id.get(), entry.label.clone());
-                match self.library.add(entry, scope) {
-                    Ok(()) => {
-                        self.project_ids.insert(id);
-                        self.publish();
-                    }
-                    Err(error) => self.project_notes.push(format!("{label}: {error}")),
-                }
+    fn finish_project_job(&mut self, entry: DbcEntry, scope: ChannelScope) {
+        let (id, label) = (entry.id.get(), entry.label.clone());
+        let enabled = !entry
+            .path
+            .as_ref()
+            .is_some_and(|path| self.project_disabled.contains(&(path.clone(), scope)));
+        match self.library.add(entry, scope) {
+            Ok(()) => {
+                self.project_ids.insert(id);
+                self.library.set_enabled(DbcSourceId::new(id), enabled);
+                self.publish();
             }
-            Err(error) => self.project_notes.push(error),
+            Err(error) => self.project_notes.push(format!("{label}: {error}")),
         }
+    }
+
+    fn import_count(&self) -> usize {
+        self.project_entries.len()
+            + self
+                .library
+                .slots()
+                .iter()
+                .filter(|slot| !self.project_ids.contains(&slot.entry.id.get()))
+                .count()
     }
 
     fn start_next_project_job(&mut self) {
@@ -849,30 +1011,51 @@ impl SignalWorkspace {
         let Some((input, scope)) = self.project_queue.pop_front() else {
             return;
         };
-        if self.library.slots().len() >= MAX_DBC_FILES {
-            self.project_notes.push(format!(
+        // One verified parse per project file. Library-only definitions never
+        // enter the decoder, and every assignment gets a distinct source ID.
+        if let Some(cached) = self.project_entries.get(input.path()) {
+            if let Some(scope) = scope {
+                let mut entry = cached.as_ref().clone();
+                entry.id = self.library.allocate_id();
+                self.finish_project_job(entry, scope);
+            }
+            return;
+        }
+        if self.project_errors.contains_key(input.path()) {
+            return;
+        }
+        if self.import_count() >= MAX_DBC_FILES {
+            let error = format!(
                 "{}: at most {MAX_DBC_FILES} DBC files can be loaded",
                 input.path().display()
-            ));
+            );
+            self.project_errors
+                .insert(input.path().to_path_buf(), error.clone());
+            self.project_notes.push(error);
             return;
         }
         let id = self.library.allocate_id();
         self.job_generation = Some(self.project_generation);
-        // The project's scope, never the manual-import selection.
-        self.load_job = Some(DbcLoadJob::start_project_file(id, input, scope));
+        self.project_job = Some((input.path().to_path_buf(), scope));
+        self.load_job = Some(DbcLoadJob::start_project_file(
+            id,
+            input,
+            scope.unwrap_or(ChannelScope::All),
+        ));
     }
 
     fn start_load(&mut self, job: impl FnOnce(DbcSourceId, ChannelScope) -> DbcLoadJob) {
         if self.load_job.is_some() {
             return;
         }
-        if self.library.slots().len() >= MAX_DBC_FILES {
+        if self.import_count() >= MAX_DBC_FILES {
             self.message = Some(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
             return;
         }
         let id = self.library.allocate_id();
         self.message = None;
         self.job_generation = None;
+        self.project_job = None;
         self.load_job = Some(job(id, self.load_scope));
     }
 
@@ -921,20 +1104,9 @@ impl SignalWorkspace {
         egui::CollapsingHeader::new("Unresolved plot bindings")
             .default_open(true)
             .show(ui, |ui| {
-                ui.label("Load the matching DBC with its saved channel scope. No file is opened automatically.");
+                ui.label("Resolve the matching resource and channel scope. No file or ECU session is opened automatically.");
                 for binding in &self.pending_bindings {
-                    let resource = binding.path.as_ref().map_or_else(
-                        || "Bundled demo".to_owned(),
-                        |path| path.display().to_string(),
-                    );
-                    ui.label(format!(
-                        "{} · {} · 0x{:X} {} · {}",
-                        resource,
-                        binding.channel.map_or_else(|| "all channels".to_owned(), |channel| format!("channel {channel}")),
-                        binding.message,
-                        if binding.extended { "extended" } else { "standard" },
-                        binding.signal
-                    ));
+                    ui.label(binding.label());
                 }
                 if ui.add(icon_button(ToolbarIcon::Delete, "Forget unresolved bindings")).clicked() {
                     self.pending_bindings.clear();
@@ -954,15 +1126,8 @@ impl SignalWorkspace {
                             .iter_mut()
                             .find(|view| Some(view.panel) == graphics.target)
                         {
-                            if let Some(slot) = self
-                                .library
-                                .slots()
-                                .iter()
-                                .find(|slot| slot.entry.id.get() == key.dbc)
-                            {
-                                if let Some(binding) = binding_for(slot, &key) {
-                                    view.bindings.retain(|candidate| candidate != &binding);
-                                }
+                            if let Some(binding) = binding_for_key(self.library.slots(), &key) {
+                                view.bindings.retain(|candidate| candidate != &binding);
                             }
                         }
                         graphics.reconcile(self.library.slots(), self.hub.as_ref());
@@ -971,6 +1136,16 @@ impl SignalWorkspace {
                         self.plot
                             .set_display_settings(&key, SignalDisplay::default());
                     }
+                }
+                Action::SetEnabled(id, _)
+                | Action::MoveUp(id)
+                | Action::MoveDown(id)
+                | Action::Remove(id)
+                | Action::SetScope(id, _)
+                    if self.project_ids.contains(&id.get()) =>
+                {
+                    self.message =
+                        Some("Manage project DBC assignments in the Database widget.".into());
                 }
                 Action::SetEnabled(id, enabled) => {
                     self.library.set_enabled(id, enabled);
@@ -1015,7 +1190,6 @@ impl SignalWorkspace {
     }
 
     fn select(&mut self, slot: usize, message: usize, signal: usize) {
-        let Some(hub) = &self.hub else { return };
         let Some(slot) = self.library.slots().get(slot) else {
             return;
         };
@@ -1032,6 +1206,11 @@ impl SignalWorkspace {
             signal,
         );
         let binding = binding_for(slot, &meta.key);
+        self.select_meta(meta, binding);
+    }
+
+    fn select_meta(&mut self, meta: SeriesMeta, binding: Option<SignalBinding>) {
+        let Some(hub) = &self.hub else { return };
         if let Some(graphics) = &mut self.project_graphics {
             let Some(view) = graphics
                 .instances
@@ -1104,7 +1283,7 @@ impl SignalWorkspace {
             };
             for series in state.series() {
                 let age_s = state.effective_age(series);
-                let view = match series.latest {
+                let view = match series.latest().copied() {
                     None => LatestView {
                         text: "no data".to_owned(),
                         raw: String::new(),
@@ -1113,8 +1292,8 @@ impl SignalWorkspace {
                         valid: false,
                     },
                     Some(sample) => {
-                        let text = if sample.valid && sample.value.is_finite() {
-                            let mut text = format_value(sample.value);
+                        let text = if sample.valid() && sample.value().is_finite() {
+                            let mut text = format_value(sample.value());
                             if !series.meta.unit.is_empty() {
                                 text.push(' ');
                                 text.push_str(&series.meta.unit);
@@ -1128,10 +1307,10 @@ impl SignalWorkspace {
                         };
                         LatestView {
                             text,
-                            raw: sample.raw.display(),
-                            freshness: classify(age_s, STALE_AFTER_S),
+                            raw: sample.raw_display(),
+                            freshness: state.freshness(series),
                             age_s,
-                            valid: sample.valid && sample.value.is_finite(),
+                            valid: sample.valid() && sample.value().is_finite(),
                         }
                     }
                 };
@@ -1142,6 +1321,58 @@ impl SignalWorkspace {
             }
             live
         })
+    }
+
+    fn show_xcp_signals(&mut self, ui: &mut egui::Ui, latest: &Live) {
+        let Some(hub) = &self.hub else { return };
+        let (catalog, active) = hub.with_state(|state| (state.xcp_catalog(), state.xcp_active()));
+        if catalog.is_empty() {
+            return;
+        }
+        let query = self.search.to_lowercase();
+        let mut selected = Vec::new();
+        let mut removed = Vec::new();
+        egui::CollapsingHeader::new("XCP DAQ measurements")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.weak(if active {
+                    "Verified acquisition · shared with Graphics and Numeric"
+                } else {
+                    "Acquisition stopped · saved bindings remain available"
+                });
+                for meta in catalog {
+                    if !query.is_empty()
+                        && !meta.key.name().to_lowercase().contains(&query)
+                        && !meta.key.source_label().to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let mut checked = latest.selected.contains(&meta.key);
+                    ui.horizontal_wrapped(|ui| {
+                        if ds::checkbox(ui, &mut checked, meta.key.name()).changed() {
+                            if checked {
+                                selected.push(meta.clone());
+                            } else {
+                                removed.push(Action::Deselect(meta.key.clone()));
+                            }
+                        }
+                        ui.weak(meta.key.source_label());
+                        if let Some(views) = latest.views.get(&meta.key) {
+                            for (bus, view) in views {
+                                ui.monospace(format!("{bus} · {}", view.text));
+                                if view.freshness == Freshness::Unavailable {
+                                    ds::status(ui, StatusKind::Warning, "Unavailable");
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        for meta in selected {
+            let binding = binding_for_key(self.library.slots(), &meta.key);
+            self.select_meta(meta, binding);
+        }
+        self.apply(removed);
     }
 
     /// Draws the Signal Explorer panel.
@@ -1193,10 +1424,13 @@ impl SignalWorkspace {
             // Decoder counters stay one compact line; details are in the hover.
             let c = hub.counters();
             let details = format!(
-                "Decoded {}   ring evicted {}   queue dropped {}   decode errors {}   out of order {}   clock mismatch {}",
+                "Decoded {}   ring evicted {}   dropped frames {}   dropped measurement samples {}   provider drops {}   foreign samples {}   decode errors {}   out of order {}   clock mismatch {}",
                 c.decoded_samples,
                 c.evicted_samples,
                 c.queue_dropped_frames,
+                c.queue_dropped_samples,
+                c.provider_dropped_samples,
+                c.foreign_samples,
                 c.decode_errors,
                 c.out_of_order,
                 c.clock_mismatch
@@ -1214,6 +1448,7 @@ impl SignalWorkspace {
         if let Some(message) = &self.message {
             ui.label(message);
         }
+        self.show_xcp_signals(ui, &latest);
         ui.separator();
 
         let key = (self.revision, self.search.clone());
@@ -1288,6 +1523,7 @@ impl SignalWorkspace {
                             &mut selection,
                             index,
                             rows,
+                            &self.project_ids,
                         );
                     });
                 }
@@ -1636,7 +1872,7 @@ impl SignalWorkspace {
             egui::CollapsingHeader::new("Unresolved signal bindings").default_open(true).show(ui, |ui| {
                 ui.label("Resource missing or ambiguous, or the shared decoder budget is exhausted. Bindings are retained until explicitly removed.");
                 for binding in &view.unresolved {
-                    ui.label(format!("{} · 0x{:X} · {}", binding.path.as_ref().map_or_else(|| "Bundled demo".into(), |path| path.display().to_string()), binding.message, binding.signal));
+                    ui.label(binding.label());
                 }
                 if ui.add(icon_button(ToolbarIcon::Delete, "Forget unresolved bindings")).clicked() {
                     view.bindings.retain(|binding| !view.unresolved.contains(binding));
@@ -1665,16 +1901,9 @@ impl SignalWorkspace {
             .iter()
             .any(|binding| !view.bindings.contains(binding));
         for key in removed {
-            if let Some(slot) = self
-                .library
-                .slots()
-                .iter()
-                .find(|slot| slot.entry.id.get() == key.dbc)
-            {
-                if let Some(binding) = binding_for(slot, &key) {
-                    view.bindings.retain(|candidate| candidate != &binding);
-                    changed = true;
-                }
+            if let Some(binding) = binding_for_key(self.library.slots(), &key) {
+                view.bindings.retain(|candidate| candidate != &binding);
+                changed = true;
             }
         }
         if request.is_some() {
@@ -1710,12 +1939,7 @@ impl SignalWorkspace {
         {
             hub.with_state(|state| {
                 for meta in state.selection() {
-                    let slot = self
-                        .library
-                        .slots()
-                        .iter()
-                        .find(|slot| slot.entry.id.get() == meta.key.dbc);
-                    if let Some(binding) = slot.and_then(|slot| binding_for(slot, &meta.key)) {
+                    if let Some(binding) = binding_for_key(self.library.slots(), &meta.key) {
                         push(binding, self.plot.display_settings(&meta.key));
                     }
                 }
@@ -1809,17 +2033,17 @@ fn numeric_rows(
         .filter(|meta| keys.contains(&meta.key))
     {
         let start = rows.len();
-        let name = format!("{}.{}", meta.message_name, meta.key.signal);
+        let name = format!("{}.{}", meta.message_name, meta.key.name());
         for series in state
             .series()
             .iter()
             .filter(|series| series.meta.key == meta.key)
         {
             let age_s = state.effective_age(series);
-            let sample = series.latest;
+            let sample = series.latest().copied();
             let value = match sample {
-                Some(sample) if sample.valid && sample.value.is_finite() => {
-                    let mut text = numeric_value(sample.value, precision);
+                Some(sample) if sample.valid() && sample.value().is_finite() => {
+                    let mut text = numeric_value(sample.value(), precision);
                     if !meta.unit.is_empty() {
                         text.push(' ');
                         text.push_str(&meta.unit);
@@ -1837,11 +2061,11 @@ fn numeric_rows(
                 name: name.clone(),
                 bus: series.bus.label(),
                 value,
-                raw: sample.map_or_else(String::new, |sample| sample.raw.display()),
-                freshness: classify(age_s, STALE_AFTER_S),
-                valid: sample.is_some_and(|sample| sample.valid && sample.value.is_finite()),
+                raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
+                freshness: state.freshness(series),
+                valid: sample.is_some_and(|sample| sample.valid() && sample.value().is_finite()),
                 age_s,
-                sample: sample.map(|sample| (sample.event_id, sample.t)),
+                sample: sample.and_then(|sample| Some((sample.event_id()?, sample.t))),
             });
         }
         if rows.len() == start {
@@ -1849,9 +2073,17 @@ fn numeric_rows(
                 key: meta.key.clone(),
                 name,
                 bus: String::new(),
-                value: "no data".into(),
+                value: if state.object_available(&meta.key) {
+                    "no data".into()
+                } else {
+                    "unavailable".into()
+                },
                 raw: String::new(),
-                freshness: Freshness::NoData,
+                freshness: if state.object_available(&meta.key) {
+                    Freshness::NoData
+                } else {
+                    Freshness::Unavailable
+                },
                 valid: false,
                 age_s: None,
                 sample: None,
@@ -1910,7 +2142,9 @@ fn show_numeric(
         let tokens = design_system::theme_for(ui.visuals());
         egui::ScrollArea::vertical().show(ui, |ui| {
             for row in rows {
-                let source = slots.iter().find(|slot| slot.entry.id.get() == row.key.dbc);
+                let source = slots
+                    .iter()
+                    .find(|slot| Some(slot.entry.id) == row.key.dbc_source());
                 egui::Frame::new()
                     .fill(tokens.surface_container_lowest)
                     .stroke(egui::Stroke::new(1.0, tokens.outline_variant))
@@ -1938,12 +2172,17 @@ fn show_numeric(
                                 Freshness::NoData => {
                                     ds::status(ui, StatusKind::Neutral, "No data");
                                 }
+                                Freshness::Unavailable => {
+                                    ds::status(ui, StatusKind::Warning, "Unavailable");
+                                }
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
                             if let Some(slot) = source {
                                 ui.weak(&slot.entry.label);
                                 ui.weak(slot.scope.label());
+                            } else if row.key.as_xcp().is_some() {
+                                ui.weak(row.key.source_label());
                             } else {
                                 ds::status(ui, StatusKind::Error, "Missing database");
                             }
@@ -2033,13 +2272,21 @@ fn row_ui(
     selection: &mut crate::trace_filter_ui::SourceSelection,
     index: usize,
     rows: &[Row],
+    project_ids: &HashSet<u64>,
 ) {
     match row {
         Row::Dbc(slot_index) => {
             let Some(slot) = slots.get(slot_index) else {
                 return;
             };
-            dbc_header(ui, slot_index, slot, slots.len(), actions);
+            dbc_header(
+                ui,
+                slot_index,
+                slot,
+                slots.len(),
+                actions,
+                project_ids.contains(&slot.entry.id.get()),
+            );
         }
         Row::Diagnostic(slot_index, index) => {
             let Some(diagnostic) = slots
@@ -2116,11 +2363,7 @@ fn row_ui(
             let Some(signal) = message_ref.message.signals.get(signal_index) else {
                 return;
             };
-            let key = SignalKey {
-                dbc: slot.entry.id.get(),
-                message: message_ref.can_id,
-                signal: signal.name.clone(),
-            };
+            let key = SignalKey::dbc(slot.entry.id, message_ref.can_id, signal.name.clone());
             let live = latest.views.get(&key);
             ui.add_space(Spacing::GutterLg.points() * 3.0);
             let mut checked = latest.selected.contains(&key);
@@ -2183,12 +2426,15 @@ fn row_ui(
                     Freshness::Fresh => ("fresh", ui.visuals().text_color()),
                     Freshness::Stale => ("stale", ui.visuals().warn_fg_color),
                     Freshness::NoData => ("no data", ui.visuals().weak_text_color()),
+                    Freshness::Unavailable => ("unavailable", ui.visuals().warn_fg_color),
                 };
                 let age = live
                     .age_s
                     .map_or(String::new(), |age| format!(" {age:.2} s"));
                 ui.colored_label(color, format!("{text}{age}"));
-                if !live.valid && live.freshness != Freshness::NoData {
+                if !live.valid
+                    && !matches!(live.freshness, Freshness::NoData | Freshness::Unavailable)
+                {
                     ui.colored_label(ui.visuals().error_fg_color, "invalid");
                 }
             }
@@ -2202,6 +2448,7 @@ fn dbc_header(
     slot: &DbcSlot,
     count: usize,
     actions: &mut Vec<Action>,
+    project_owned: bool,
 ) {
     let id = slot.entry.id;
     if ui
@@ -2213,8 +2460,12 @@ fn dbc_header(
     }
     let mut enabled = slot.enabled;
     if ui
-        .checkbox(&mut enabled, "")
-        .on_hover_text("Enabled; disabled DBCs keep their priority")
+        .add_enabled(!project_owned, egui::Checkbox::new(&mut enabled, ""))
+        .on_hover_text(if project_owned {
+            "Change activation in the Database widget"
+        } else {
+            "Enabled; disabled DBCs keep their priority"
+        })
         .changed()
     {
         actions.push(Action::SetEnabled(id, enabled));
@@ -2231,11 +2482,17 @@ fn dbc_header(
     ))
     .on_hover_text(format!("Source file: {source}"));
     let mut scope = slot.scope;
-    if scope_combo(ui, ("scope", id.get()), &mut scope) {
+    if project_owned {
+        ui.weak(slot.scope.label())
+            .on_hover_text("Manage assignments in Database");
+    } else if scope_combo(ui, ("scope", id.get()), &mut scope) {
         actions.push(Action::SetScope(id, scope));
     }
     if ui
-        .add_enabled(index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
+        .add_enabled(
+            !project_owned && index > 0,
+            small_icon_button(ToolbarIcon::ArrowUp, "Up"),
+        )
         .on_hover_text("Higher priority wins ID collisions")
         .clicked()
     {
@@ -2243,7 +2500,7 @@ fn dbc_header(
     }
     if ui
         .add_enabled(
-            index + 1 < count,
+            !project_owned && index + 1 < count,
             small_icon_button(ToolbarIcon::ArrowDown, "Down"),
         )
         .clicked()
@@ -2251,7 +2508,10 @@ fn dbc_header(
         actions.push(Action::MoveDown(id));
     }
     if ui
-        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+        .add_enabled(
+            !project_owned,
+            small_icon_button(ToolbarIcon::Delete, "Remove"),
+        )
         .clicked()
     {
         actions.push(Action::Remove(id));
@@ -2276,7 +2536,7 @@ fn dbc_header(
     }
 }
 
-fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
+pub(crate) fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
     let message = diagnostic
         .message
         .map_or(String::new(), |id| format!(" 0x{:X}", id.raw()));
@@ -2299,6 +2559,9 @@ fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
 fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
     counters
         .queue_dropped_frames
+        .saturating_add(counters.provider_dropped_samples)
+        .saturating_add(counters.queue_dropped_samples)
+        .saturating_add(counters.foreign_samples)
         .saturating_add(counters.decode_errors)
         .saturating_add(counters.out_of_order)
         .saturating_add(counters.clock_mismatch)
@@ -2708,6 +2971,44 @@ mod tests {
     }
 
     #[test]
+    fn saved_xcp_binding_is_shared_and_unavailable_without_verified_acquisition() {
+        let binding = serde_json::from_value::<SignalBinding>(serde_json::json!({
+            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
+            "master": 1536, "slave": 1537, "extended": false,
+            "root": "speed", "unit": "main.c", "scope": []
+        }))
+        .unwrap();
+        let meta = resolve_binding(&[], &binding).unwrap();
+        let mut saved = PlotPreferences::default();
+        saved.bindings.push(binding);
+        let encoded = serde_json::to_string(&saved).unwrap();
+        assert!(!encoded.contains("generation"));
+        let decoded: PlotPreferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved, decoded);
+        let mut workspace = SignalWorkspace::new();
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        workspace.install_project_graphics(
+            vec![(a, saved.clone()), (b, decoded)],
+            vec![(a, "Graphics".into(), false), (b, "Numeric".into(), true)],
+            |_| true,
+            false,
+        );
+        assert_eq!(workspace.selected_count(), 1);
+        let hub = workspace.hub.as_ref().unwrap();
+        hub.with_state(|state| {
+            let rows = numeric_rows(state, &HashSet::from([meta.key]), None);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].freshness, Freshness::Unavailable);
+            assert_eq!(rows[0].value, "unavailable");
+        });
+        assert_eq!(
+            workspace.project_graphics_preferences(),
+            vec![(a, saved.clone()), (b, saved)]
+        );
+    }
+
+    #[test]
     fn project_graphics_share_decoder_but_not_bindings_or_view_state() {
         let mut workspace = SignalWorkspace::new();
         workspace.load_demo_blocking();
@@ -2862,7 +3163,10 @@ mod tests {
         );
         assert_eq!(preferences[1].1.bindings.len(), 1);
         let scope = signal.dbc.as_ref().unwrap().scope;
-        assert_eq!(preferences[1].1.bindings[0].channel, scope);
+        let SignalBinding::Dbc(binding) = &preferences[1].1.bindings[0] else {
+            panic!("expected DBC binding");
+        };
+        assert_eq!(binding.channel, scope);
 
         // Frames, empty and unknown signals are refused and change nothing.
         for refused in [
@@ -2995,7 +3299,10 @@ mod tests {
         assert_eq!(workspace.selected_count(), 0);
         assert_eq!(workspace.pending_bindings.len(), 1);
         let mut wrong_scope = saved;
-        wrong_scope.bindings[0].channel = Some(2);
+        let SignalBinding::Dbc(binding) = &mut wrong_scope.bindings[0] else {
+            panic!("expected DBC binding");
+        };
+        binding.channel = Some(2);
         workspace.restore_plot_preferences(wrong_scope);
         assert_eq!(workspace.selected_count(), 0);
         assert_eq!(workspace.pending_bindings.len(), 1);

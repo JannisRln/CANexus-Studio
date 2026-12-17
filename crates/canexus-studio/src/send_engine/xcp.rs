@@ -3,6 +3,10 @@ use super::{canopen::Context, TxEngine};
 use canexus_core::{
     can::{CanFormat, CanFrame, CanId},
     event::{ChannelId, EventDirection, Observed},
+    measurement::{
+        xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalDescriptor},
+        MeasurementObservation, MeasurementScalar, XcpDaqOrigin,
+    },
     transmit::{JobId, RequestId, TxAuthorization, TxRequest, TxScheduler},
     xcp::{
         calibration::PreparedDaq,
@@ -16,6 +20,7 @@ use canexus_core::{
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 const HISTORY: usize = 256;
+const PENDING_MEASUREMENTS: usize = 4096;
 
 #[derive(Debug)]
 pub(crate) struct DynamicPlan {
@@ -23,7 +28,7 @@ pub(crate) struct DynamicPlan {
     route: Probe,
     pub monitor: canexus_project::ElfRevisionMonitor,
     prepared: PreparedDaq,
-    names: Vec<String>,
+    descriptors: Arc<[XcpSignalDescriptor]>,
 }
 
 impl DynamicPlan {
@@ -31,7 +36,7 @@ impl DynamicPlan {
         route: Probe,
         prepared: PreparedDaq,
         monitor: canexus_project::ElfRevisionMonitor,
-        names: Vec<String>,
+        descriptors: Vec<XcpSignalDescriptor>,
     ) -> Arc<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -40,7 +45,7 @@ impl DynamicPlan {
             route,
             monitor,
             prepared,
-            names,
+            descriptors: descriptors.into(),
         })
     }
     pub(crate) fn current(&self) -> bool {
@@ -50,48 +55,85 @@ impl DynamicPlan {
 
 struct Dynamic {
     plan: Arc<DynamicPlan>,
+    acquisition: Arc<XcpAcquisition>,
     entries: Vec<Vec<daq::Entry>>,
-    values: Vec<Option<f64>>,
+    values: Vec<Option<MeasurementObservation>>,
+    pending_samples: Vec<(usize, MeasurementObservation)>,
+    dropped_samples: u64,
+    published: bool,
     changed: bool,
+}
+
+impl Drop for Dynamic {
+    fn drop(&mut self) {
+        self.acquisition.retire();
+    }
 }
 
 impl Dynamic {
     fn decode(
         &mut self,
-        pid: u8,
+        frame: &Observed<CanFrame>,
+        spec: ListSpec,
         first: u8,
-        timestamp: usize,
+        ecu_timestamp: Option<daq::EcuTimestamp>,
         bytes: &[u8],
     ) -> Result<(), &'static str> {
-        let group = pid
+        let odt = bytes[0]
             .checked_sub(first)
-            .and_then(|n| self.entries.get(usize::from(n)))
+            .map(usize::from)
             .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
-        let mut offset = 1 + if pid == first { timestamp } else { 0 };
+        let group = self
+            .entries
+            .get(odt)
+            .ok_or("Unexpected PID in exclusive dynamic DAQ")?;
+        let mut offset = 1 + ecu_timestamp.map_or(0, |time| usize::from(time.width));
         for entry in group {
             let end = offset + entry.codec.kind().bytes();
             let field = bytes
                 .get(offset..end)
                 .ok_or("Truncated dynamic DAQ measurement")?;
-            let metadata = canexus_core::xcp::metadata::Metadata {
-                conversion: entry.conversion,
-                ..Default::default()
-            };
-            let slot = entry
+            let index = entry
                 .signal
                 .checked_sub(1)
-                .and_then(|i| self.values.get_mut(i as usize))
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| i < self.values.len())
                 .ok_or("Unknown dynamic DAQ signal")?;
-            *slot = entry
-                .codec
-                .decode(field)
-                .and_then(|v| entry.codec.exact_number(v))
-                .ok()
-                .and_then(|v| metadata.physical(v).ok());
+            let observation = daq_observation(
+                frame,
+                XcpDaqOrigin {
+                    list: spec.list,
+                    odt,
+                    event: spec.event,
+                    signal: entry.signal,
+                    ecu_timestamp,
+                },
+                entry.decode_sample(field),
+            )
+            .ok_or("Invalid DAQ measurement provenance")?;
+            self.values[index] = Some(observation);
+            if self.pending_samples.len() == PENDING_MEASUREMENTS {
+                self.dropped_samples = self.dropped_samples.saturating_add(1);
+            } else {
+                self.pending_samples.push((index, observation));
+            }
             self.changed = true;
             offset = end;
         }
         Ok(())
+    }
+
+    fn take(&mut self) -> Option<XcpBatch> {
+        self.acquisition.activate();
+        if self.published && self.pending_samples.is_empty() && self.dropped_samples == 0 {
+            return None;
+        }
+        self.published = true;
+        Some(XcpBatch {
+            acquisition: Arc::clone(&self.acquisition),
+            samples: std::mem::take(&mut self.pending_samples),
+            dropped: std::mem::take(&mut self.dropped_samples),
+        })
     }
 }
 
@@ -211,6 +253,7 @@ struct Pending {
     stream: Option<Stream>,
     identity: Vec<u8>,
     processor: Option<daq::ProcessorInfo>,
+    resolution: Option<daq::ResolutionInfo>,
     endpoint: CanEndpoint,
     session: Session,
     since: Duration,
@@ -236,6 +279,19 @@ impl TxEngine {
     }
     pub(crate) fn probe_status(&self) -> &Status {
         &self.xcp.status
+    }
+
+    /// Drains the bounded typed output only after the actual verified START
+    /// transition. Pending, failed or stopping contexts never publish.
+    pub(crate) fn take_xcp_measurements(&mut self) -> Option<XcpBatch> {
+        let ready = self.xcp.current() && matches!(self.xcp.status.phase, Phase::Measuring { .. });
+        let pending = self.xcp.pending.as_mut()?;
+        let dynamic = pending.dynamic.as_mut()?;
+        if !ready || pending.end {
+            dynamic.acquisition.retire();
+            return None;
+        }
+        dynamic.take()
     }
 
     pub(crate) fn cancel_probe(&mut self, reason: &str) {
@@ -282,12 +338,24 @@ impl TxEngine {
                         })
                     && plan
                         .prepared
-                        .matches_selection(probe.generation, plan.names.len())
-                    && (1..=32).contains(&plan.names.len()) =>
+                        .matches_selection(probe.generation, plan.descriptors.len())
+                    && (1..=32).contains(&plan.descriptors.len())
+                    && plan.descriptors.iter().all(|descriptor| {
+                        descriptor.key.channel() == probe.channel
+                            && descriptor.key.request_id() == probe.master
+                            && descriptor.key.response_id() == probe.slave
+                    }) =>
             {
                 Some(Dynamic {
-                    values: vec![None; plan.names.len()],
+                    values: vec![None; plan.descriptors.len()],
+                    acquisition: Arc::new(XcpAcquisition::new(
+                        plan.id,
+                        Arc::clone(&plan.descriptors),
+                    )),
                     entries: Vec::new(),
+                    pending_samples: Vec::new(),
+                    dropped_samples: 0,
+                    published: false,
                     plan,
                     changed: false,
                 })
@@ -358,6 +426,7 @@ impl TxEngine {
             stream: None,
             identity: Vec::new(),
             processor: None,
+            resolution: None,
             endpoint,
             session,
             since: now,
@@ -443,10 +512,17 @@ impl Controller {
             if let Some(d) = self.pending.as_ref().and_then(|p| p.dynamic.as_ref()) {
                 status.signals = d
                     .plan
-                    .names
+                    .descriptors
                     .iter()
-                    .cloned()
-                    .zip(d.values.iter().copied())
+                    .zip(&d.values)
+                    .map(|(descriptor, value)| {
+                        (
+                            descriptor.key.name().to_owned(),
+                            value
+                                .and_then(|observation| observation.reading.physical())
+                                .map(MeasurementScalar::as_f64),
+                        )
+                    })
                     .collect();
             }
             if let Some(stream) = self.pending.as_ref().and_then(|p| p.stream.as_ref()) {
@@ -541,7 +617,22 @@ impl Controller {
                         return Err("Truncated DAQ payload");
                     }
                     if let Some(d) = &mut p.dynamic {
-                        d.decode(bytes[0], stream.first_pid, p.width, bytes)?;
+                        let Mode::Dynamic(spec, _) = p.probe.mode else {
+                            return Err("Missing dynamic DAQ layout");
+                        };
+                        let ecu_timestamp = if first && p.width != 0 {
+                            Some(
+                                daq::EcuTimestamp::decode(
+                                    &bytes[1..1 + p.width],
+                                    p.info.ok_or("Missing DAQ connection")?.byte_order,
+                                    p.resolution.ok_or("Missing DAQ resolution")?,
+                                )
+                                .ok_or("Invalid DAQ timestamp")?,
+                            )
+                        } else {
+                            None
+                        };
+                        d.decode(event, spec, stream.first_pid, ecu_timestamp, bytes)?;
                     }
                     if first {
                         if stream.history.len() == HISTORY {
@@ -914,6 +1005,7 @@ impl Pending {
                         "Unsupported DAQ resolution or timestamp mode",
                     ));
                 }
+                self.resolution = Some(info);
                 if self.dynamic.is_some() {
                     Next::Control(Control::EventInfo(spec.event))
                 } else {
