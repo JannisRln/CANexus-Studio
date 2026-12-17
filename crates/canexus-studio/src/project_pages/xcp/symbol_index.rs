@@ -19,7 +19,11 @@ use canexus_signal_engine::{
     EngineError, ScoreInput, SearchEngine, SearchOptions, SearchQuery, SignalId, SignalIndex,
     TemplateClass, TemplateFacts, TreeRequest,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Mutex, OnceLock, Weak},
+};
 
 #[derive(Default, Debug)]
 pub(super) struct Progress {
@@ -87,6 +91,7 @@ pub(super) struct Request {
 #[derive(Clone, Debug)]
 pub(super) struct Row {
     pub name: String,
+    pub concrete_path: Option<String>,
     pub leaf: String,
     pub ty: String,
     pub address: String,
@@ -113,6 +118,8 @@ pub(super) struct Index {
     catalog: Arc<PreparedElfCatalog>,
     /// Signals and description-only entries of this generation.
     pub scanned: usize,
+    pub templates: usize,
+    pub disk_cached: bool,
     pub owners: Owners,
     pub complete: bool,
     pub impact: BTreeMap<String, Impact>,
@@ -169,6 +176,66 @@ fn engine_error(error: EngineError, cancelled: &str) -> String {
     }
 }
 
+type SharedIndices = BTreeMap<(PathBuf, [u8; 32]), Weak<SignalIndex>>;
+static SHARED_INDICES: OnceLock<Mutex<SharedIndices>> = OnceLock::new();
+
+fn cache_path(project: &LoadedProject, source: &engine::SourceIdentity) -> Option<PathBuf> {
+    // Tests do not write to the real user's cache.
+    if cfg!(test) {
+        return None;
+    }
+    let project_file = project.instance.project_file();
+    let state = crate::workspace_layout::state_dir()?;
+    if state.starts_with(project_file.parent()?) {
+        return None;
+    }
+    let project_hash = engine::source_identity(project_file.as_os_str().as_encoded_bytes());
+    Some(
+        state
+            .join("symbol-index")
+            .join(crate::diagnostics::hex(&project_hash.content_hash).replace(' ', ""))
+            .join(format!(
+                "studio-v{}-{}.cxsigix",
+                engine::persist::FORMAT_VERSION,
+                crate::diagnostics::hex(&source.content_hash).replace(' ', "")
+            )),
+    )
+}
+
+fn shared_signals(
+    project: &LoadedProject,
+    source: engine::SourceIdentity,
+    progress: &Progress,
+    build: impl FnOnce() -> engine::Result<SignalIndex>,
+) -> engine::Result<Arc<SignalIndex>> {
+    let key = (
+        project.instance.project_file().to_owned(),
+        source.content_hash,
+    );
+    let mut shared = SHARED_INDICES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .map_err(|_| EngineError::Io("Shared symbol cache lock failed".into()))?;
+    shared.retain(|_, index| index.strong_count() > 0);
+    if progress.cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    if let Some(index) = shared.get(&key).and_then(Weak::upgrade) {
+        return Ok(index);
+    }
+    let index = if let Some(path) = cache_path(project, &source) {
+        engine::persist::load_or_build(&path, &source, build)?.0
+    } else {
+        build()?
+    };
+    if progress.cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    let index = Arc::new(index);
+    shared.insert(key, Arc::downgrade(&index));
+    Ok(index)
+}
+
 impl Index {
     pub fn current(&self) -> bool {
         self.monitor.is_current()
@@ -206,12 +273,29 @@ impl Index {
             .collect()
     }
 
+    pub fn array_dimensions(&self, id: usize) -> Vec<u64> {
+        self.signals()
+            .array_dimensions(self.id(id))
+            .unwrap_or_default()
+    }
+
+    pub fn instantiate_path(&self, id: usize, indices: &[u64]) -> Option<String> {
+        let signals = self.signals();
+        let concrete = signals.instantiate(self.id(id), indices).ok()?;
+        signals.path(concrete).ok()
+    }
+
     /// Materializes one row, computing access facts from the catalog.
     pub fn row(&self, id: usize) -> Option<Row> {
+        self.row_mode(id, false)
+    }
+
+    fn row_mode(&self, id: usize, generic: bool) -> Option<Row> {
         let signals = self.signals();
         if let Some(entry) = self.annotations.descriptive(id as u64) {
             return Some(Row {
                 name: entry.name.clone(),
+                concrete_path: None,
                 leaf: entry.name.clone(),
                 ty: "A2L".into(),
                 address: String::new(),
@@ -222,23 +306,43 @@ impl Index {
             });
         }
         let meta = signals.metadata(self.id(id)).ok()?;
+        if generic {
+            let (path, leaf) = signals.generic_path(self.id(id)).ok()?;
+            if path != meta.path {
+                return Some(Row {
+                    leaf: path[leaf..].to_owned(),
+                    name: path,
+                    concrete_path: Some(meta.path),
+                    ty: meta.type_name,
+                    address: String::new(),
+                    selection: None,
+                    facts: Err("Choose concrete array indices first".into()),
+                    depth: meta.depth,
+                    expandable: meta.expandable,
+                });
+            }
+        }
         let selection = meta
             .selector
             .clone()
             .and_then(|key| Selection::from_key(key, None));
-        let facts = facts_for(
-            self.catalog.borrow_dependent(),
-            selection.as_ref(),
-            meta.address.is_some(),
-            meta.depth,
-            meta.expandable,
-        );
+        let catalog = self.catalog.borrow_dependent();
+        let facts = match selection.as_ref() {
+            Some(s) if !meta.expandable => scalar_facts(catalog, s),
+            _ => Err("Select a supported static scalar".into()),
+        };
+        // A persisted presentation index is not authoritative for addresses.
+        let address = selection
+            .as_ref()
+            .and_then(|s| super::metadata::resolve(catalog, &s.key()).ok())
+            .map_or_else(String::new, |resolved| {
+                format!("0x{:X}", resolved.address_candidate())
+            });
         Some(Row {
+            concrete_path: None,
             leaf: meta.leaf().to_owned(),
             ty: meta.type_name,
-            address: meta
-                .address
-                .map_or_else(String::new, |a| format!("0x{a:X}")),
+            address,
             selection,
             facts,
             depth: meta.depth,
@@ -298,16 +402,19 @@ impl Index {
                 Err(_) => TemplateClass::default(),
             }
         };
-        let signals = SignalIndex::build(
-            dwarf,
-            engine::source_identity(artifact.bytes()),
-            &BuildOptions {
-                cancel: Some(progress.cancel.clone()),
-                classify: Some(&classify),
-                progress: Some(&progress.scanned),
-                ..BuildOptions::default()
-            },
-        )
+        let source = engine::source_identity(artifact.bytes());
+        let signals = shared_signals(project, source.clone(), progress, || {
+            SignalIndex::build(
+                dwarf,
+                source,
+                &BuildOptions {
+                    cancel: Some(progress.cancel.clone()),
+                    classify: Some(&classify),
+                    progress: Some(&progress.scanned),
+                    ..BuildOptions::default()
+                },
+            )
+        })
         .map_err(|e| engine_error(e, "Indexing cancelled"))?;
         let mut builder = AnnotationsBuilder::new();
         for ecu in &owners.ecus {
@@ -328,11 +435,16 @@ impl Index {
             builder.descriptive(ecu, name);
         }
         let annotations = builder.build(&signals);
-        let scanned = signals.signal_count() as usize + annotations.descriptive_entries().len();
-        progress.scanned.store(scanned, Ordering::Relaxed);
+        let templates = signals.statistics().templates;
+        let scanned = usize::try_from(signals.signal_count())
+            .unwrap_or(usize::MAX)
+            .saturating_add(annotations.descriptive_entries().len());
+        progress.scanned.store(templates, Ordering::Relaxed);
         let mut index = Self {
             complete: signals.is_complete(),
-            engine: SearchEngine::new(Arc::new(signals)),
+            disk_cached: signals.from_cache(),
+            templates,
+            engine: SearchEngine::new(signals),
             annotations,
             catalog: Arc::clone(&catalog),
             scanned,
@@ -363,32 +475,19 @@ impl Index {
     }
 
     pub fn validate(&self, s: &Selection) -> Result<ScalarFacts, String> {
+        if !self.current() {
+            return Err("ELF revision is no longer current".into());
+        }
         if s.ecu
             .as_ref()
             .is_some_and(|ecu| !self.owners.ecus.contains(ecu))
         {
             return Err("ECU and artifact mismatch".into());
         }
-        if !self.complete {
-            return Err("Incomplete hierarchy · exact identity unverified".into());
-        }
-        let ids = self.find(&s.label());
-        if ids.is_empty() {
-            return Err("Missing variable or member".into());
-        }
-        let mut exact = ids
-            .into_iter()
-            .filter_map(|id| self.row(id))
-            .filter(|r| r.selection.as_ref().is_some_and(|key| key.key() == s.key()));
-        let row = exact
-            .next()
-            .ok_or("Missing exact scope or compilation unit")?;
-        if exact.next().is_some() {
-            return Err("Ambiguous variable".into());
-        }
-        let facts = row.facts.clone()?;
-        s.compatible(&facts)?;
-        Ok(facts)
+        // The full DWARF catalog, not the presentation hierarchy, proves the
+        // exact root/unit/scope and each member/element step. Unsupported
+        // unrelated subtrees must not disable an otherwise proven selector.
+        scalar_facts(self.catalog.borrow_dependent(), s)
     }
 }
 
@@ -467,6 +566,7 @@ pub(super) fn inspect(
         };
         let row = index.row(input.ordinal as usize).unwrap_or_else(|| Row {
             name: input.path.to_owned(),
+            concrete_path: None,
             leaf: input.leaf.to_owned(),
             ty: input.type_name.to_owned(),
             address: String::new(),
@@ -480,7 +580,30 @@ pub(super) fn inspect(
     };
     let mut search = SearchQuery::new(&request.filter, &view.options);
     search.access = view.access.into();
-    search.only = view.only_favorites.then_some(&favorites);
+    // Numeric subscripts request an exact concrete path. Otherwise search
+    // the generic hierarchy; a wildcard result is never a binding.
+    let explicit = view.options.mode != engine::SearchMode::Regex
+        && request
+            .filter
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'[' && w[1].is_ascii_digit());
+    let concrete: BTreeSet<u64> = if explicit {
+        index
+            .find(&request.filter)
+            .into_iter()
+            .map(|id| id as u64)
+            .filter(|id| !view.only_favorites || favorites.contains(id))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    search.generic_arrays = !explicit && !view.only_favorites;
+    search.only = if explicit {
+        Some(&concrete)
+    } else {
+        view.only_favorites.then_some(&favorites)
+    };
     search.annotations = Some(&index.annotations);
     search.context = view
         .ecu
@@ -499,7 +622,7 @@ pub(super) fn inspect(
     let filtered = view.filtered(&request.filter);
     let mut outline = BTreeSet::new();
     let mut retained = BTreeSet::new();
-    let (total, candidates) = if view.tree(&request.filter) {
+    let (total, candidates) = if view.tree(&request.filter) && search.only.is_none() {
         let expanded: BTreeSet<u64> = view.expanded.iter().map(|&id| id as u64).collect();
         let collapsed: BTreeSet<u64> = view.collapsed.iter().map(|&id| id as u64).collect();
         let tree = index
@@ -583,7 +706,7 @@ pub(super) fn inspect(
         if progress.cancel.is_cancelled() {
             return Err(cancelled.into());
         }
-        if let Some(row) = index.row(id) {
+        if let Some(row) = index.row_mode(id, search.generic_arrays) {
             rows.insert(id, row);
         }
     }

@@ -99,3 +99,7 @@ Owner requested complete #455 review follow-up. Existing Accepted IDs refined in
 ## Owner direction — resident ELF/DWARF resources (2026-12-15)
 
 The owner approved on-demand asynchronous preparation, retaining a shared immutable ELF/catalog in RAM for the opened project, automatic safe revision replacement and no arbitrary firmware size/count ceilings. Trace, recording, history and runtime queue limits remain independent. No persistent SSD index in the initial design; evaluate cold/warm benchmarks before introducing one. See REQ-XCP-UX-019 and A19. No implementation acceptance or release scope change.
+
+## Owner direction — generic array browsing and demand-loaded cache (2026-12-17)
+
+Supersedes only the project-lifetime retention and no-SSD portions of the 2026-12-15 direction and DEV-DEC-046. Default interactive array searches use generic templates and explicit checked indices. Retain heavy ELF/catalog/index objects only while needed by consumers; release inactive browser ownership after a short grace period (initially 60 seconds). Use the existing versioned cache in machine-local storage, never as live address authority or a portable configuration source. Preserve actual allocation-failure diagnostics, revision fencing, worktree isolation and independent runtime queue limits. Combined delivery in #506; no verification or release-scope promotion.

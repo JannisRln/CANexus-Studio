@@ -66,6 +66,9 @@ pub struct SearchQuery<'q> {
     pub text: &'q str,
     pub options: &'q Options,
     pub access: Access,
+    /// Search array templates once, using [*] instead of concrete indices.
+    /// Results represent definitions, not selected array elements.
+    pub generic_arrays: bool,
     /// Restrict results to these ordinals (for example favorites).
     pub only: Option<&'q BTreeSet<u64>>,
     pub annotations: Option<&'q Annotations>,
@@ -81,6 +84,7 @@ impl<'q> SearchQuery<'q> {
             text,
             options,
             access: Access::All,
+            generic_arrays: false,
             only: None,
             annotations: None,
             context: None,
@@ -101,6 +105,7 @@ impl std::fmt::Debug for SearchQuery<'_> {
             .field("text", &self.text)
             .field("options", self.options)
             .field("access", &self.access)
+            .field("generic_arrays", &self.generic_arrays)
             .field("only", &self.only.map(BTreeSet::len))
             .field("context", &self.context)
             .field("secondary", &self.secondary.is_some())
@@ -384,7 +389,12 @@ impl SearchEngine {
             let leaf_start = if descriptive {
                 0
             } else {
-                ix.metadata(ix.signal(key.ordinal)?)?.leaf_start
+                let id = ix.signal(key.ordinal)?;
+                if prepared.request.generic_arrays {
+                    ix.generic_path(id)?.1
+                } else {
+                    ix.metadata(id)?.leaf_start
+                }
             };
             (leaf_start, None)
         };

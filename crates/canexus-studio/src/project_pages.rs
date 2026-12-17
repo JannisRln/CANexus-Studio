@@ -278,6 +278,7 @@ impl Default for MonitorView {
 }
 
 mod xcp;
+pub(crate) use xcp::release_idle_indices;
 use xcp::XcpView;
 
 #[derive(Clone)]

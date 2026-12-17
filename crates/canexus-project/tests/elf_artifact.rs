@@ -456,3 +456,21 @@ fn dropping_watch_scope_revokes_even_when_host_receiver_has_closed() {
     drop(watch);
     assert!(!monitor.is_current());
 }
+
+#[test]
+fn idle_project_releases_catalog_and_preserves_revision_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let loaded = project(dir.path());
+    let artifact = ElfArtifact::load(&loaded, 0, MAX_ELF_BYTES).unwrap();
+    let monitor = artifact.monitor();
+    let catalog = artifact.prepare_catalog().unwrap();
+    let weak = std::sync::Arc::downgrade(&catalog);
+    drop(catalog);
+    drop(artifact);
+    assert!(weak.upgrade().is_none());
+    assert!(monitor.is_current());
+    let next = ElfArtifact::load(&loaded, 0, MAX_ELF_BYTES).unwrap();
+    assert!(next.prepare_catalog().is_ok());
+    next.monitor().invalidate_generation();
+    assert!(!monitor.is_current());
+}

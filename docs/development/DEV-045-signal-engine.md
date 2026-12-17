@@ -85,8 +85,15 @@ It prints highlighted results with type and address, parse/build/search timings,
 
 ## Remaining gaps
 
-- The persistent cache is not wired into the Studio: owner direction (2026-12-15) keeps the in-RAM index for the initial design. Benchmarks above give the cold/warm data for that decision.
+- The 2026-12-17 owner direction supersedes the earlier resident-only policy; see the combined DEV-043/045 increment below. Warm end-to-end measurements still required.
 - No end-to-end keystroke-to-visible measurement in the native GUI, no Windows benchmark and no real customer firmware measurement; native GUI qualification follows CI.md.
 - Memory figures are index estimates and RSS deltas; no DHAT/heaptrack run (no unsafe global allocator is allowed).
 - Exact and Prefix modes are available in the engine and CLI; the Studio keeps its existing mode set.
 - Single-threaded 10M fuzzy search exceeds the proposed 200 ms target.
+
+## Combined DEV-043/045 increment (2026-12-17, PR #506)
+
+- Owner requested generic array definitions, explicit concrete indices and demand-loaded machine-local caches, replacing the resident-only decision. Studio searches wildcard templates instead of virtual instances; concrete path lookup stays checked and does not enumerate other elements. A generic row cannot be used as a measurement or favorite without a concrete selection.
+- Studio reuses the CXSIGIX format with a version bump, project/content-scoped names, shared weak in-memory indices and non-fatal disk fallback. The project keeps weak ELF and DWARF references plus the lightweight generation fence. Browser ownership expires after 60 seconds when hidden; DAQ validation is explicit and retains bounded draft facts. The current disk format avoids rebuilding the search index but still reads ELF bytes and prepares DWARF on a cold reopen, because selectors are independently checked against the real catalog.
+- Exact selector validation uses the complete parsed catalog and no longer rejects unrelated unsupported hierarchy branches. Shared alias replacement still requires its original uniqueness proof. All live identity, mapping, authorization and generation gates remain unchanged.
+- Limitations pending qualification: generic mode currently searches wildcard text, not all concrete array addresses or regex matches; use an exact concrete path for such elements. Eviction resets generation-local expansion, favorites and selection, preserving the search text and options. Checked per-dimension index inputs are provided; range and multi-element selection remain open. Cache disk quota/pruning and real-firmware GUI latency/RSS evidence remain open. No completion or verified status claimed.

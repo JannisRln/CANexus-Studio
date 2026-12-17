@@ -1,5 +1,15 @@
 # Implementation status
 
+## DEV-043 — Canonical firmware integer and bitfield types (2026-12-17)
+
+- In Progress; owner/session: ChatGPT; branch `feat/DEV-043-canonical-firmware-types`; base `4721ab7d`. Scope: `canexus-firmware-debug` DWARF facts, canonical type and read-only codec APIs, independent fixtures, Core XCP scalar integer codec reuse; REQ-FW-001/004/005/006/010 and F01/F03/F04/F05 partial. Reuse the parser extracted by #505; no changes to DEV-044, project schema, XCP permission, physical access or external provider ABI. Exact-head platform CI and independent review required; no requirement status promotion.
+
+- Implemented: canonical graph over the shared catalog, raw enum constant forms and DWARF version/alignment facts, constant member offsets, exact integer and enum codecs, signed and cross-byte bitfield read decoding in both endian modes, checked aggregate/member validation and Core scalar integer codec reuse. Independent DWARF2–5 wire and exact byte fixtures added. No live enum/bitfield access or external provider ABI. Local Git DNS and Rust toolchain unavailable; exact-head CI and independent review remain required. See [DEV-043](DEV-043-firmware-providers.md#canonical-type-engine-increment-2026-12-17).
+
+- Previous exact head `0f683fd2` passed workspace, native desktop, script and diagnostic smoke CI (49978541694, 49978541645, 49978541686, 49978541815). Reconcile current main `1a899850` without changing Rust source; preserve DEV-044 and all other concurrent records. New merge candidate requires exact-head CI and independent review; no requirement promotion.
+
+- Exact refreshed head `55bab87e` passed all four workflows (workspace 50016889139, desktop 50016889086, script 50016889115, smoke 50016889071). Main advanced to `e700d328`; reconcile status without source changes and retain Trace and all other concurrent records. Requalify the new candidate; independent review remains required.
+
 ## DEV-022 / DEV-024 — Coordinated framework repin (2026-12-17)
 
 - In Progress; owner/session: DEV-022 continuation, PR #510, branch `feat/DEV-022-viewport-physical-recovery`, refreshed base `c9689a14e0a69ffd338f758957ca8043fd5bf27b`. Owner requested coordinated update of Craft-next, egui/eframe and winit. Own root/desktop manifests, generated workspace lockfile, temporary read-only lock resolution workflow, dependency guard and framework/native evidence; preserve the bounded legacy Craft compatibility dependency and existing production host. Other open PRs may modify workspace manifests for their own crates; reconcile dependency edits before integration. No change to product scope, layout schema or measurement authority.
@@ -1374,3 +1384,11 @@ Integration candidate: prior combined head `8636376f` failed only the two report
 - Follow-up: reserve directory-entry headroom for same-directory temporary files and no-clobber publication in each scanned root, including unrelated directory entries. A fourth regression test covers preflight refusal, readable single-page publication and deletion at the directory limit. This is a conservative safety gate, not a way to increase configured limits. No guarantee against non-cooperating writers or new nested directory entries racing publication.
 
 - Additional relocation regression in `crates/canexus-project/tests/modular.rs`: physically rename a saved non-Git project containing all six modular kinds, leave a decoy firmware at the old location, verify moved resource resolution and missing/rebuilt resource handling, and check exact portable bytes after both explicit no-op saves. This is headless test coverage, not native launcher/monitor recovery or a passing test result. Current task remains In Progress.
+
+## DEV-045 · Generic array search and demand-loaded ELF cache (2026-12-17)
+
+- In Progress; owner/session: user firmware regression, branch `fix/DEV-045-generic-array-cache`, base `e700d328`. Own signal-engine search/index/cache, the Studio XCP explorer adapter and project ELF cache lifecycle only. REQ-XCP-UX-004/017/019 and REQ-GIT-014. Coordinate compiler parser support with #506 (existing DWARF2 block and DW_OP_plus_uconst support); do not duplicate that patch. No change to live authorization or shared alias uniqueness gates. Real firmware inspected locally only; no firmware bytes, paths, symbol names or addresses are published. Windows/Linux exact-head CI and real-firmware GUI acceptance required. Local checkout DNS and Cargo unavailable.
+
+- Owner requested consolidation into #506. Combined candidate retains the current main and DEV-045 branch as parents; previous CI does not qualify the combined head. Local Cargo/DNS unavailable; requalify before merge.
+
+- Combined into owner-requested PR #506: generic array template search, explicit concrete selector paths, symbol-local static validation, local versioned disk index, weak resource references, idle browser eviction and explicit DAQ validation. Retained small generation-bound draft facts; no new live authority. Updated REQ-XCP-UX-004/019 and the acceptance matrix. Added deterministic generic search and weak-cache lifetime tests; not executed locally (Cargo/DNS unavailable). Reconcile current main and inspect exact-head CI before integration. Cache warm reopen still parses the real catalog; native memory/performance qualification, disk quota and richer array selection remain open.
