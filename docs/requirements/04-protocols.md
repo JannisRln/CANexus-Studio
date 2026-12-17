@@ -2,7 +2,7 @@
 
 > **Owner review 2026-12-16 ([DEV-DEC-043](../development/DECISIONS.md)):** Requirements in this document that were Proposed are Accepted with their listed priorities, except those still marked Proposed, which await discussion. Acceptance implies no Implemented or Verified status. References to Slint read as the production egui/eframe/Craft desktop (ADR-012).
 
-**Status:** Accepted (owner review 2026-12-16) except REQ-OPEN-005 · **Revision:** 0.7
+**Status:** Accepted (owner review 2026-12-16) except REQ-OPEN-005 · **Revision:** 0.8
 
 ## Shared principles
 
@@ -77,12 +77,9 @@ Acceptance: load two DBCs defining CAN 0x123 differently; first wins as default 
 These product features are Accepted; their details and milestone allocations are defined in [Diagnostics/Flashing/Simulation](13-diagnostics-flashing-simulation.md) and [XCP/CANopen](14-xcp-canopen.md). The existing base protocol requirements remain applicable. No unvalidated claim of complete support for arbitrary vendor file versions or ECU flashing recovery is made.
 
 
-## J1939 Classic CAN (owner-requested extension; proposed detail)
+## J1939 Classic CAN (accepted integrated scope)
 
-The first increment is a trusted internal, passive protocol plugin. A project
-must explicitly select a source/channel route; arbitrary extended CAN traffic
-is not automatically classified as J1939. Active operations and public SDK
-stabilization remain subject to DEV-DEC-021 and REQ-NET-014.
+The existing trusted internal passive protocol plugin remains receive-only. A project must explicitly enable J1939 on a logical CAN channel; arbitrary extended CAN traffic is not automatically classified as J1939. Owner direction 2026-12-16 ([DEV-DEC-047](../development/DECISIONS.md)) limits specialized UI to Network Explorer and Diagnostics and extends the ordinary Trace and Interactive Generator. Active requests and diagnostic resets are separate authorized service operations; DEV-DEC-021/027, REQ-TX-020–028 and REQ-NET-014 remain applicable.
 
 | ID | Priority | Status | Requirement / acceptance |
 |---|---|---|---|
@@ -93,5 +90,15 @@ stabilization remain subject to DEV-DEC-021 and REQ-NET-014.
 | REQ-J1939-005 | P1 | Accepted | Integrate explicit logical-channel configuration, passive live/replay/Trace inspection, PGN-aware DBC/SPN definitions and diagnostic views; verify independent sessions and Windows/Linux workflows. |
 | REQ-J1939-006 | P2 | Accepted | Provide passive destination-specific RTS/CTS analysis, address-management and active requests; active operations only through authorized service and scheduler contracts. Qualify protocol timing and hardware interoperability separately. |
 
-J1939-22/CAN FD, ETP, the full J1939-73 diagnostic catalogue and licensed
-SAE Digital Annex data are outside this first increment.
+### Integrated desktop and active operations (owner-confirmed 2026-12-16)
+
+| ID | Priority | Status | Requirement / acceptance |
+|---|---|---|---|
+| REQ-J1939-007 | P1 | Accepted | Offer only J1939 Network Explorer and J1939 Diagnostics as specialized catalog widgets. Network Explorer lists observed route-scoped source addresses (including ordinary PGN traffic without a NAME), known NAME/address claims, moves, conflicts, Cannot Claim, last observation and evidence quality; explicit requests for Address Claimed and selected-ECU PGNs (including VIN and Component ID) use the shared request service. Diagnostics displays independently observed DM1/DM2 lists, lamps/flash, DTC fields, timestamps and quality. No separate workspace, PGN Explorer, Transport Monitor, Diagnostic Timeline UI, protocol-specific Inspector or forced selection coupling. Verify two independent docked/floating instances, save/reopen, minimize/restore and no implicit transmission. |
+| REQ-J1939-008 | P1 | Accepted | Interpret J1939 in the ordinary Trace (Semantic/Combined, existing modes); decode protocol headers and known control/diagnostic PGNs in Core, use the common DBC codec with explicit route-scoped canonical PGN lookup and resource priorities for application signals, with raw fallback. Show passive BAM/RTS/CTS interpretation and reassembled payloads inline, linked to exact original retained frames when available; never fabricate CAN frames, priorities or missing telemetry. Verify mixed CAN/J1939, PDU1/PDU2, conflicting resources, capture loss, malformed/incomplete transport, source navigation and live/replay/offline isolation. No separate J1939 Trace profile or capture history. |
+| REQ-J1939-009 | P1 | Accepted | Interactive Generator offers J1939 PGN Request (59904/0xEA00) from numeric PGN or applicable DBC definitions, explicit source identity, logical channel and addressed/global destination, encoded-frame preview, one-shot or explicitly started cyclic requests for approved read-only PGNs. Use the existing scheduler/owner identities. Unknown or state-changing requests are not assumed read-only; protected operations require exact current authorization; DM3/DM11/DM22 are never cyclic. Validate canonical PGN/address/priority, source claim and conflicts, stop/revoke, no auto-start on restore/duplicate/reconnect, and virtual request/response cases. |
+| REQ-J1939-010 | P1 | Accepted | Diagnostics exposes explicit DM1/DM2 requests, DM3 (65228) and DM11 (65235) list reset via Request, and DM22 (49920) individual active/previously active DTC clear/reset with its own response semantics. Default to selected ECU; global reset only where supported, with explicit scope confirmation and protected authorization. Verify negative/positive acknowledgement, access denial, timeout, malformed/foreign/stale responses and no inferred list clearing; new observed DM1/DM2 evidence alone changes displayed lists. Support active RTS/CTS receiver participation only for an explicitly authorized local endpoint/session, never foreign transfers; common scheduler and Stop all apply. No direct hardware access or ECU reboot implied. |
+
+The scope decisions above refine REQ-J1939-005/006, not the general Trace, Signal Explorer, measurement, DBC or security requirements. Existing generic capabilities may be reused without creating J1939-specific parallel surfaces. New design references are illustrative; implementation and qualification remain separate. See [integration design](../design/j1939-integrated.md) and [DEV-046](../development/DEV-046-j1939-integration.md).
+
+J1939-22/CAN FD, ETP, the full J1939-73 diagnostic catalogue and licensed SAE Digital Annex data remain outside this scope.

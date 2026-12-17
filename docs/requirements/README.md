@@ -118,3 +118,7 @@ See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted produc
 - [DEV-DEC-043](../development/DECISIONS.md): 360 previously Proposed requirements accepted with their listed priorities, plus the ADR-007 detail requirements (REQ-ELF/SYM/META/DASH/XCP-ELF/PROJ-013/014). References to Slint read as the egui/eframe/Craft desktop. Still Proposed pending discussion: REQ-HAL-003, REQ-CAN-014, REQ-TX-018, REQ-OPEN-005, REQ-PLG-006, REQ-CMD-005, REQ-SCR-031, REQ-DASH-006 and the AI/MCP feature scope (all REQ-AI except the protective REQ-AI-002/027–032/035). Proposed performance targets and the analysis release baseline remain benchmark-gated proposals. No requirement became Implemented or Verified.
 - [DEV-DEC-044](../development/DECISIONS.md): discussion outcome. Accepted: REQ-HAL-003 (Vector XL is the first Windows adapter; PCAN optional), REQ-CAN-014/REQ-TX-018 (ASC, BLF, CSV and MDF4 import/export), REQ-PLG-006/REQ-CMD-005/REQ-DASH-006 (reworded from a single project file to the manifest plus ADR-014 discovered files) and REQ-SCR-031 (native bounded execution plan). Still Proposed: REQ-OPEN-005 and the AI/MCP feature scope.
 
+
+## Integrated J1939 (owner-confirmed 2026-12-16)
+
+[REQ-J1939-001–010](04-protocols.md#j1939-classic-can-accepted-integrated-scope) and DEV-DEC-047 define the reduced UI, PGN-based DBC/Trace, authorized requests and diagnostic resets. Accepted does not imply implementation or verification.
