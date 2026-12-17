@@ -218,6 +218,26 @@ pub struct ElementLayout {
     pub byte_size: u64,
 }
 
+/// ELF-level target evidence. ELF class alone is not a pointer ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArtifactContext {
+    pub elf_address_bytes: u8,
+    pub machine: u16,
+    pub flags: u32,
+    pub byte_order: ByteOrder,
+}
+
+/// Raw evidence for a defining compilation unit, not an inferred ABI profile.
+/// Kept once per unit instead of repeating compiler strings on every DIE.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompilationContext<'a> {
+    pub root: DieId,
+    pub dwarf_version: u16,
+    pub address_size: u8,
+    pub language: Fact<u16>,
+    pub producer: Fact<&'a [u8]>,
+}
+
 /// All parsed entries, including scopes and unresolved types, in DIE order.
 #[derive(Debug)]
 pub struct Catalog<'a> {
@@ -226,6 +246,8 @@ pub struct Catalog<'a> {
     nodes: Vec<Node<'a>>,
     variable_index: Vec<usize>,
     byte_order: ByteOrder,
+    artifact: ArtifactContext,
+    units: Vec<CompilationContext<'a>>,
 }
 
 fn number(entry: &Entry<'_, '_, '_>, attr: gimli::DwAt) -> Result<Fact<Number>, Error> {
@@ -464,6 +486,19 @@ impl<'a> Catalog<'a> {
             nodes: Vec::new(),
             variable_index: Vec::new(),
             byte_order: elf.reader.order,
+            artifact: ArtifactContext {
+                elf_address_bytes: match elf.reader.class {
+                    Class::Elf32 => 4,
+                    Class::Elf64 => 8,
+                },
+                machine: elf.reader.u16(18)?,
+                flags: elf.reader.u32(match elf.reader.class {
+                    Class::Elf32 => 36,
+                    Class::Elf64 => 48,
+                })?,
+                byte_order: elf.reader.order,
+            },
+            units: Vec::new(),
         };
         let mut units = dwarf.units();
         let mut units_left = limits.max_units;
@@ -544,6 +579,35 @@ impl<'a> Catalog<'a> {
                     Some(AttributeValue::Language(value)) => Fact::Value(value.0),
                     Some(_) => Fact::Unsupported,
                 };
+                if parent.is_none() {
+                    let producer = match entry.attr_value(gimli::DW_AT_producer)? {
+                        None => Fact::Missing,
+                        Some(value) => match dwarf.attr_string(&unit, value) {
+                            Ok(value) => {
+                                let value = value.slice();
+                                if value.len() > limits.max_name_bytes {
+                                    return Err(Error::LimitExceeded);
+                                }
+                                names_left = names_left
+                                    .checked_sub(value.len())
+                                    .ok_or(Error::LimitExceeded)?;
+                                Fact::Value(value)
+                            }
+                            Err(_) => Fact::Unsupported,
+                        },
+                    };
+                    catalog
+                        .units
+                        .try_reserve(1)
+                        .map_err(|_| Error::AllocationFailed)?;
+                    catalog.units.push(CompilationContext {
+                        root: id,
+                        dwarf_version: unit.encoding().version,
+                        address_size: unit.encoding().address_size,
+                        language,
+                        producer,
+                    });
+                }
                 let (constant, constant_bits) = constant(entry)?;
                 let node = Node {
                     id,
@@ -631,6 +695,19 @@ impl<'a> Catalog<'a> {
     #[must_use]
     pub const fn byte_order(&self) -> ByteOrder {
         self.byte_order
+    }
+
+    /// Raw ELF target evidence, independent of GNU build identity.
+    pub const fn artifact_context(&self) -> ArtifactContext {
+        self.artifact
+    }
+
+    /// Lookup raw per-unit compiler evidence by its artifact-local root DIE.
+    pub fn compilation_context(&self, root: DieId) -> Option<&CompilationContext<'a>> {
+        self.units
+            .binary_search_by_key(&root, |context| context.root)
+            .ok()
+            .map(|index| &self.units[index])
     }
 
     /// An empty result means no supported .debug_info entries were present.
