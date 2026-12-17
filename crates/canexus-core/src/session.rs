@@ -801,13 +801,20 @@ impl<T> TypedSubscription<T> {
     /// returns the final counters for as long as this handle is retained.
     #[must_use]
     pub fn status(&self) -> Option<SubscriptionStatus> {
+        self.status_and_pending_batches().map(|(status, _)| status)
+    }
+
+    /// Reads delivery counters and the current queue depth under the same lock.
+    /// Detached subscriptions have no pending batches.
+    #[must_use]
+    pub fn status_and_pending_batches(&self) -> Option<(SubscriptionStatus, usize)> {
         let state = self.shared.state.lock().expect("capture state");
         state
             .subscribers
             .get(&self.id)
             .filter(|entry| entry.attached)
-            .map(|entry| entry.status)
-            .or_else(|| self.detached.get().copied())
+            .map(|entry| (entry.status, entry.queue.len()))
+            .or_else(|| self.detached.get().copied().map(|status| (status, 0)))
     }
 
     /// Takes one delivery, waiting at most the supplied duration. An empty
