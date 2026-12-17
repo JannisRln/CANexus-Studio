@@ -86,7 +86,9 @@ use canexus_core::{
     plugin_host::trace_view,
     trace_history::SequenceAnchor,
 };
-use canexus_studio::{design_system, toolbar_icons};
+use canexus_studio::{
+    design_system, interactive_generator_host, interactive_generator_ui, toolbar_icons,
+};
 use capture::{Capture, CapturePressure, PageRequests, Snapshot, TriggerLink, TxLink, ROW_LIMIT};
 use craft_ui::{
     docking::{Action, DockContent, Layout, Node, Permissions, Placement, Target},
@@ -100,6 +102,7 @@ use eframe::egui;
 use native_renderer::configure_renderer;
 use shell_preferences::Group as ToolbarGroup;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
@@ -138,7 +141,7 @@ fn panel_label(panel: &Panel) -> &'static str {
         Panel::Canopen => "CANopen",
         Panel::Signals => "Signals",
         Panel::Plot => "Plot",
-        Panel::Send => "Send",
+        Panel::Send => "Interactive Generator",
         Panel::Trigger => "Trigger",
         Panel::BusStatistics => "Bus Statistics",
         Panel::AccessAudit => "Access & Audit",
@@ -872,6 +875,8 @@ struct Panels<'a> {
     canopen_service: Option<service_link::LiveService>,
     signals: &'a mut signals::SignalWorkspace,
     send: &'a mut send_panel::SendPanel,
+    interactive_identities: Rc<RefCell<Option<interactive_generator_host::MeasurementIdentities>>>,
+    interactive_clock: Instant,
     tx: Option<TxLink>,
     trigger: &'a mut trigger_panel::TriggerPanel,
     trigger_link: Option<TriggerLink>,
@@ -883,6 +888,172 @@ struct Panels<'a> {
     timing_choice: &'a mut msg_timing::TimeoutChoice,
     write_console: &'a mut write_console::Host,
     service: Option<service_link::ServiceLink>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_interactive_generator(
+    ui: &mut egui::Ui,
+    binding: &mut project_pages::Binding,
+    project: &project_ui::ProjectUi,
+    signals: &signals::SignalWorkspace,
+    tx: Option<&TxLink>,
+    identities: &Rc<RefCell<Option<interactive_generator_host::MeasurementIdentities>>>,
+    clock: Instant,
+    directory: &Path,
+) {
+    let project_definition = project.open_project().map(|project| &project.definition);
+    let channels: Vec<_> = project_definition
+        .into_iter()
+        .flat_map(|definition| definition.channels.keys())
+        .map(|key| interactive_generator_ui::Channel {
+            key: key.clone(),
+            label: key.clone(),
+            ready: tx.is_some_and(|tx| {
+                let status = tx.status();
+                status.armed && !status.disposed
+            }),
+        })
+        .collect();
+    let channel_map: std::collections::BTreeMap<_, _> = channels
+        .iter()
+        .enumerate()
+        .filter_map(|(index, channel)| {
+            Some((
+                channel.key.clone(),
+                canexus_core::event::ChannelId::new(u32::try_from(index).ok()?),
+            ))
+        })
+        .collect();
+    let dbc_slots = signals.dbc_library().slots();
+    let dbcs = project_pages::generator_dbc_choices(dbc_slots, directory);
+    let tx_status = tx.map(TxLink::status);
+    let runtime = tx_status
+        .as_ref()
+        .and_then(|status| status.interactive.clone());
+    let mut identities = identities.borrow_mut();
+    if let Some(snapshot) = runtime.as_ref() {
+        if identities
+            .as_ref()
+            .is_none_or(|current| current.generation() != snapshot.generation)
+        {
+            *identities = Some(interactive_generator_host::MeasurementIdentities::new(
+                snapshot.generation,
+            ));
+        }
+    } else {
+        *identities = None;
+    }
+
+    let mut progress = None;
+    if let (Some(host), Some(snapshot)) = (identities.as_mut(), runtime.as_ref()) {
+        if let Some(config) = binding.interactive_config() {
+            if let Err(error) = host.register(binding.instance_id(), config) {
+                ds::status(ui, StatusKind::Error, &error);
+            }
+        }
+        progress = Some(host.observe(Some(snapshot), clock.elapsed()));
+    }
+    if matches!(
+        progress,
+        Some(interactive_generator_host::CommandProgress::Uncertain { .. })
+    ) {
+        if let Some(tx) = tx {
+            tx.request_stop_all();
+        }
+        ds::status(
+            ui,
+            StatusKind::Error,
+            "Interactive command acknowledgement is uncertain; Stop all requested.",
+        );
+    }
+    let pending = identities.as_ref().is_some_and(|host| host.has_pending());
+    let actions = binding.show_interactive_generator(
+        ui,
+        &channels,
+        &dbcs,
+        dbc_slots,
+        directory,
+        identities.as_ref(),
+        runtime.as_ref(),
+        pending,
+    );
+    let Some(tx) = tx else {
+        if !actions.is_empty() {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Start requires an active measurement.",
+            );
+        }
+        return;
+    };
+    let Some(snapshot) = runtime.as_ref() else {
+        if !actions.is_empty() {
+            ds::status(
+                ui,
+                StatusKind::Warning,
+                "Start requires an active measurement.",
+            );
+        }
+        return;
+    };
+    let Some(host) = identities.as_mut() else {
+        return;
+    };
+    let Some(config) = binding.interactive_config().cloned() else {
+        return;
+    };
+    for action in actions {
+        let widget = binding.instance_id().to_owned();
+        let request = match action {
+            interactive_generator_ui::Action::Start(selected) => {
+                let resolver_config = config.clone();
+                host.submit(
+                    snapshot,
+                    clock.elapsed(),
+                    Duration::from_secs(2),
+                    |host, serial| {
+                        let route = host.binding(&widget, &channel_map)?;
+                        route.start(&resolver_config, &selected, serial, |reference| {
+                            resolver_config
+                                .messages
+                                .iter()
+                                .find(|row| row.dbc.as_ref() == Some(reference))
+                                .and_then(|row| {
+                                    project_pages::resolve_generator_dbc(
+                                        row, &channels, dbc_slots, directory,
+                                    )
+                                })
+                        })
+                    },
+                    |request| {
+                        tx.send(send_engine::TxCommand::Interactive(Box::new(request)))
+                            .map_err(|error| format!("{error:?}"))
+                    },
+                )
+            }
+            interactive_generator_ui::Action::Stop(selected) if selected.len() == 1 => host.submit(
+                snapshot,
+                clock.elapsed(),
+                Duration::from_secs(2),
+                |host, serial| {
+                    host.binding(&widget, &channel_map)?
+                        .stop_message(&selected[0], serial)
+                },
+                |request| {
+                    tx.send(send_engine::TxCommand::Interactive(Box::new(request)))
+                        .map_err(|error| format!("{error:?}"))
+                },
+            ),
+            interactive_generator_ui::Action::Stop(_) => {
+                Err("Stop selected rows individually to preserve owner-scoped cancellation".into())
+            }
+            _ => continue,
+        };
+        if let Err(error) = request {
+            ds::status(ui, StatusKind::Error, &error);
+        }
+    }
 }
 
 /// Shared read-only inputs of a Trace table.
@@ -1111,6 +1282,25 @@ impl DockContent<Panel> for Panels<'_> {
                                     self.measurement_configuration_locked,
                                 );
                             });
+                        } else if binding.is_interactive_generator() {
+                            if let Some(directory) = project_dir.as_deref() {
+                                render_interactive_generator(
+                                    ui,
+                                    binding,
+                                    self.project,
+                                    self.signals,
+                                    self.tx.as_ref(),
+                                    &self.interactive_identities,
+                                    self.interactive_clock,
+                                    directory,
+                                );
+                            } else {
+                                ds::status(
+                                    ui,
+                                    StatusKind::Warning,
+                                    "Open a project before configuring the Interactive Generator.",
+                                );
+                            }
                         } else {
                             binding.render_extra(
                                 ui,
@@ -1160,7 +1350,7 @@ impl DockContent<Panel> for Panels<'_> {
             Panel::Canopen => "CANopen",
             Panel::Signals => "Signals",
             Panel::Plot => "Plot",
-            Panel::Send => "Send",
+            Panel::Send => "Interactive Generator",
             Panel::Trigger => "Trigger",
             Panel::BusStatistics => "Bus Statistics",
             Panel::AccessAudit => "Access & Audit",
@@ -4076,6 +4266,8 @@ struct App {
     canopen_read: send_engine::canopen::SdoStatus,
     signals: signals::SignalWorkspace,
     send: send_panel::SendPanel,
+    interactive_identities: Rc<RefCell<Option<interactive_generator_host::MeasurementIdentities>>>,
+    interactive_clock: Instant,
     trigger: trigger_panel::TriggerPanel,
     /// Link of the most recent capture; readable after it ended so the final
     /// trigger status still reaches the panel.
@@ -4407,12 +4599,12 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         id: CommandId::FloatPanel(Panel::Send),
-        label: "Float Send",
+        label: "Float Interactive Generator",
         keywords: "undock panel window",
     },
     Command {
         id: CommandId::DockPanel(Panel::Send),
-        label: "Dock Send",
+        label: "Dock Interactive Generator",
         keywords: "redock panel window",
     },
     Command {
@@ -4658,6 +4850,8 @@ impl App {
             canopen_read: send_engine::canopen::SdoStatus::default(),
             signals: signals::SignalWorkspace::new(),
             send: send_panel::SendPanel::new(),
+            interactive_identities: Rc::default(),
+            interactive_clock: Instant::now(),
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             bus_stats: bus_stats::BusStatsSnapshot::default(),
@@ -6276,7 +6470,11 @@ impl App {
             (Panel::Canopen, "Hide CANopen", "Show CANopen"),
             (Panel::Signals, "Hide Signals", "Show Signals"),
             (Panel::Plot, "Hide Plot", "Show Plot"),
-            (Panel::Send, "Hide Send", "Show Send"),
+            (
+                Panel::Send,
+                "Hide Interactive Generator",
+                "Show Interactive Generator",
+            ),
             (Panel::Trigger, "Hide Trigger", "Show Trigger"),
             (
                 Panel::BusStatistics,
@@ -8268,6 +8466,8 @@ impl eframe::App for App {
                     canopen_service: canopen_service.clone(),
                     signals: &mut self.signals,
                     send: &mut self.send,
+                    interactive_identities: self.interactive_identities.clone(),
+                    interactive_clock: self.interactive_clock,
                     tx: tx.clone(),
                     trigger: &mut self.trigger,
                     trigger_link: trigger_link.clone(),

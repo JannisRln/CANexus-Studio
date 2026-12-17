@@ -327,7 +327,7 @@ pub(crate) fn write_page_toml(page: &WorkspacePage, order: Option<i64>) -> Strin
             "configuration_version = {}",
             widget.configuration_version
         );
-        if widget.kind == crate::interactive_generator::WIDGET_KIND
+        if crate::interactive_generator::is_widget_kind(&widget.kind)
             && widget.configuration.contains('\n')
         {
             out.push_str("configuration = \"\"\"\n");

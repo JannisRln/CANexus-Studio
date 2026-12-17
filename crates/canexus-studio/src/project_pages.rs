@@ -8,14 +8,18 @@ use std::{
 };
 
 use canexus_project::{
+    interactive_generator::{GeneratorConfig, MessageConfig, MessageGroup, SendMode, WIDGET_KIND},
     DockAxis, DockNode, FloatingGroup, WidgetInstance, WorkspaceCommand, WorkspaceDefinition,
     WorkspacePage, MAX_WORKSPACE_PAGES, MAX_WORKSPACE_WIDGETS,
 };
-use canexus_studio::design_system::{
-    self,
-    components::{self as ds, ButtonKind, ChromeKind, StatusKind},
-};
 use canexus_studio::toolbar_icons::{toolbar_icon, ToolbarIcon};
+use canexus_studio::{
+    design_system::{
+        self,
+        components::{self as ds, ButtonKind, ChromeKind, StatusKind},
+    },
+    interactive_generator_ui,
+};
 use craft_ui::{
     docking::{Floating, Layout, Node},
     layout::{SplitAxis, SplitSize},
@@ -30,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     canopen_panel::ViewPreferences as CanopenPreferences,
     capture::Snapshot,
+    interactive_generator_host,
+    interactive_generator_ui::{Action as GeneratorAction, DbcChoice, DbcKey, GeneratorUi},
     panel_label,
     plot::PlotPreferences,
     plugin_ui::{NativeWidget, NativeWidgetType, PluginUi, NATIVE_WIDGET_KIND},
@@ -94,7 +100,7 @@ const CATALOG: &[Builtin] = &[
     Builtin::new("builtin.xcp.preview", "XCP Signal Preview").in_group(XCP_GROUP),
     Builtin::new("builtin.xcp.virtual_ecu", "Virtual ECU").in_group(XCP_GROUP),
     Builtin::new("builtin.diagnostics", "Diagnostics"),
-    Builtin::new("builtin.send", "Transmit"),
+    Builtin::new(WIDGET_KIND, "Interactive Generator"),
     Builtin::new("builtin.trigger", "Trigger"),
     Builtin::new("builtin.bus_statistics", "Bus Statistics").in_measurement(),
     Builtin::new("builtin.access_audit", "Access & Audit"),
@@ -296,6 +302,11 @@ enum View {
     Scripts,
     WriteConsole,
     Native(NativeWidget),
+    InteractiveGenerator {
+        config: GeneratorConfig,
+        ui: GeneratorUi,
+        message: Option<String>,
+    },
     Unavailable(String),
 }
 
@@ -316,6 +327,10 @@ impl Binding {
         &self.instance.title
     }
 
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance.id
+    }
+
     pub(crate) fn is_inspector(&self) -> bool {
         matches!(self.view, View::Inspector)
     }
@@ -333,6 +348,104 @@ impl Binding {
             View::Database(view) => Some(view),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_interactive_generator(&self) -> bool {
+        matches!(self.view, View::InteractiveGenerator { .. })
+    }
+
+    pub(crate) fn interactive_config(&self) -> Option<&GeneratorConfig> {
+        match &self.view {
+            View::InteractiveGenerator { config, .. } => Some(config),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show_interactive_generator(
+        &mut self,
+        ui: &mut egui::Ui,
+        channels: &[interactive_generator_ui::Channel],
+        dbcs: &[DbcChoice],
+        dbc_slots: &[crate::dbc_library::DbcSlot],
+        directory: &Path,
+        identities: Option<&crate::interactive_generator_host::MeasurementIdentities>,
+        runtime: Option<&canexus_core::transmit::interactive::InteractiveSnapshot>,
+        pending: bool,
+    ) -> Vec<GeneratorAction> {
+        let View::InteractiveGenerator {
+            config,
+            ui: state,
+            message,
+        } = &mut self.view
+        else {
+            return Vec::new();
+        };
+        if let Some(message) = message.take() {
+            ds::status(ui, StatusKind::Warning, &message);
+        }
+        let rows: Vec<_> = config
+            .messages
+            .iter()
+            .map(|row| {
+                let resolved = resolve_generator_dbc(row, channels, dbc_slots, directory);
+                let status = identities.zip(runtime).and_then(|(identities, snapshot)| {
+                    identities.status(snapshot, &self.instance.id, &row.id)
+                });
+                interactive_generator_host::project_message(row, status, pending, resolved.as_ref())
+            })
+            .collect();
+        let groups: Vec<_> = config
+            .groups
+            .iter()
+            .map(|group| interactive_generator_ui::Group {
+                id: group.id.clone(),
+                name: group.name.clone(),
+            })
+            .collect();
+        let actions = state.show(
+            ui,
+            interactive_generator_ui::View {
+                widget_key: &self.instance.id,
+                rows: &rows,
+                channels,
+                groups: &groups,
+                dbc: dbcs,
+            },
+            |ui, _, signal| {
+                if !signal.editable {
+                    ui.label(format!("{} {}", signal.value, signal.unit));
+                    return None;
+                }
+                let mut value = signal.value;
+                let response = ui.add(egui::DragValue::new(&mut value).speed(0.1));
+                ui.label(signal.unit.as_str());
+                response.changed().then_some(value)
+            },
+        );
+        let mut pending = Vec::new();
+        for action in actions {
+            if matches!(action, GeneratorAction::Start(_) | GeneratorAction::Stop(_)) {
+                pending.push(action);
+                continue;
+            }
+            let mut candidate = config.clone();
+            match apply_generator_action(
+                &mut candidate,
+                &action,
+                ui,
+                channels,
+                dbc_slots,
+                directory,
+            ) {
+                Ok(()) => match candidate.validate() {
+                    Ok(()) => *config = candidate,
+                    Err(error) => *message = Some(error),
+                },
+                Err(error) => *message = Some(error),
+            }
+        }
+        pending
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -446,7 +559,7 @@ fn static_kind(panel: Panel) -> Option<&'static str> {
         Panel::Canopen => "builtin.canopen",
         Panel::Signals => "builtin.signals",
         Panel::Plot => "builtin.graphics",
-        Panel::Send => "builtin.send",
+        Panel::Send => WIDGET_KIND,
         Panel::Trigger => "builtin.trigger",
         Panel::BusStatistics => "builtin.bus_statistics",
         Panel::AccessAudit => "builtin.access_audit",
@@ -466,7 +579,330 @@ fn candidate(kind: &str, used: &HashSet<Panel>) -> Option<Panel> {
         Panel::AccessAudit,
     ]
     .into_iter()
-    .find(|panel| static_kind(*panel) == Some(kind) && !used.contains(panel))
+    .find(|panel| {
+        let expected = static_kind(*panel);
+        let legacy = *panel == Panel::Send
+            && kind == canexus_project::interactive_generator::LEGACY_WIDGET_KIND;
+        (expected == Some(kind) || legacy) && !used.contains(panel)
+    })
+}
+
+pub(crate) fn generator_dbc_choices(
+    slots: &[crate::dbc_library::DbcSlot],
+    directory: &Path,
+) -> Vec<DbcChoice> {
+    let mut choices = Vec::new();
+    for slot in slots.iter().filter(|slot| slot.enabled) {
+        let Some(path) = slot
+            .entry
+            .path
+            .as_deref()
+            .and_then(|path| path.strip_prefix(directory).ok())
+        else {
+            continue;
+        };
+        let path = path
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        if path.is_empty() {
+            continue;
+        }
+        for message in slot.entry.messages.iter() {
+            choices.push(DbcChoice {
+                key: DbcKey {
+                    path: path.clone(),
+                    message: message.message.name.clone(),
+                    can_id: message.can_id.raw(),
+                    extended: message.can_id.is_extended(),
+                },
+                label: format!("{} · {}", slot.entry.label, message.message.name),
+            });
+        }
+    }
+    choices
+}
+
+pub(crate) fn resolve_generator_dbc(
+    row: &MessageConfig,
+    channels: &[interactive_generator_ui::Channel],
+    slots: &[crate::dbc_library::DbcSlot],
+    directory: &Path,
+) -> Option<canexus_project::interactive_generator_binding::ResolvedDbc> {
+    use canexus_core::{can::CanId, event::ChannelId};
+
+    let reference = row.dbc.as_ref()?;
+    let channel = channels
+        .iter()
+        .position(|channel| channel.key == row.channel)?;
+    let channel = ChannelId::new(u32::try_from(channel).ok()?);
+    let id = if row.extended {
+        CanId::extended(row.can_id)?
+    } else {
+        u16::try_from(row.can_id).ok().and_then(CanId::standard)?
+    };
+    for slot in slots
+        .iter()
+        .filter(|slot| slot.enabled && slot.scope.applies_to(channel))
+    {
+        let Some(path) = slot
+            .entry
+            .path
+            .as_deref()
+            .and_then(|path| path.strip_prefix(directory).ok())
+        else {
+            continue;
+        };
+        let path = path
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        if path != reference.path {
+            continue;
+        }
+        let message = slot.entry.message(id)?;
+        if message.message.name != reference.message {
+            continue;
+        }
+        return Some(
+            canexus_project::interactive_generator_binding::ResolvedDbc {
+                path,
+                id,
+                message: (*message.message).clone(),
+            },
+        );
+    }
+    None
+}
+
+fn apply_generator_action(
+    config: &mut GeneratorConfig,
+    action: &GeneratorAction,
+    ui: &egui::Ui,
+    channels: &[interactive_generator_ui::Channel],
+    dbc_slots: &[crate::dbc_library::DbcSlot],
+    directory: &Path,
+) -> Result<(), String> {
+    use canexus_project::{interactive_generator::DbcReference, valid_channel_name};
+
+    match action {
+        GeneratorAction::AddManual => {
+            if config.messages.len() >= canexus_project::interactive_generator::MAX_MESSAGES {
+                return Err("Interactive Generator message limit reached".into());
+            }
+            let channel = channels
+                .first()
+                .map(|channel| channel.key.clone())
+                .filter(|channel| valid_channel_name(channel))
+                .ok_or("Add a project channel before creating a frame")?;
+            config.messages.push(MessageConfig {
+                id: canexus_project::new_workspace_id()?,
+                name: format!("Frame {}", config.messages.len() + 1),
+                group: None,
+                enabled: true,
+                channel,
+                can_id: 0x123,
+                extended: false,
+                fd: false,
+                brs: false,
+                payload: vec![0, 0],
+                mode: SendMode::OneShot,
+                period_ms: 100,
+                delay_ms: 0,
+                repetitions: 1,
+                dbc: None,
+                waveform: None,
+            });
+        }
+        GeneratorAction::AddDbc(key) => {
+            if config.messages.len() >= canexus_project::interactive_generator::MAX_MESSAGES {
+                return Err("Interactive Generator message limit reached".into());
+            }
+            let channel = channels
+                .first()
+                .map(|channel| channel.key.clone())
+                .filter(|channel| valid_channel_name(channel))
+                .ok_or("Add a project channel before creating a DBC message")?;
+            let can_id = if key.extended {
+                canexus_core::can::CanId::extended(key.can_id)
+            } else {
+                u16::try_from(key.can_id)
+                    .ok()
+                    .and_then(canexus_core::can::CanId::standard)
+            }
+            .ok_or("Invalid DBC message identifier")?;
+            let initial_values = dbc_slots
+                .iter()
+                .filter(|slot| slot.enabled)
+                .filter_map(|slot| {
+                    let path = slot.entry.path.as_deref()?.strip_prefix(directory).ok()?;
+                    let path = path
+                        .components()
+                        .filter_map(|component| component.as_os_str().to_str())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    (path == key.path).then_some(slot)
+                })
+                .find_map(|slot| slot.entry.message(can_id))
+                .filter(|message| message.message.name == key.message)
+                .map(|message| {
+                    message
+                        .message
+                        .signals
+                        .iter()
+                        .map(|signal| {
+                            let value = if signal.minimum <= 0.0 && signal.maximum >= 0.0 {
+                                0.0
+                            } else {
+                                signal.minimum
+                            };
+                            (signal.name.clone(), value)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            config.messages.push(MessageConfig {
+                id: canexus_project::new_workspace_id()?,
+                name: key.message.clone(),
+                group: None,
+                enabled: true,
+                channel,
+                can_id: key.can_id,
+                extended: key.extended,
+                fd: false,
+                brs: false,
+                payload: Vec::new(),
+                mode: SendMode::OneShot,
+                period_ms: 100,
+                delay_ms: 0,
+                repetitions: 1,
+                dbc: Some(DbcReference {
+                    path: key.path.clone(),
+                    message: key.message.clone(),
+                    signals: initial_values,
+                }),
+                waveform: None,
+            });
+        }
+        GeneratorAction::Edit(id, draft) => {
+            let row = config
+                .messages
+                .iter_mut()
+                .find(|row| row.id == *id)
+                .ok_or("message no longer exists")?;
+            if row.dbc.is_some() {
+                if draft.can_id != format!("0x{:X}", row.can_id)
+                    || draft.extended != row.extended
+                    || draft.fd != row.fd
+                    || draft.brs != row.brs
+                {
+                    return Err("DBC message identity and payload are read-only".into());
+                }
+            } else {
+                let id_text = draft
+                    .can_id
+                    .trim()
+                    .strip_prefix("0x")
+                    .or_else(|| draft.can_id.trim().strip_prefix("0X"))
+                    .unwrap_or(draft.can_id.trim());
+                row.can_id =
+                    u32::from_str_radix(id_text, 16).map_err(|_| "Invalid hexadecimal CAN ID")?;
+                row.extended = draft.extended;
+                row.fd = draft.fd;
+                row.brs = draft.brs;
+                row.payload = draft
+                    .payload
+                    .split_ascii_whitespace()
+                    .map(|byte| u8::from_str_radix(byte, 16).map_err(|_| "Invalid payload"))
+                    .collect::<Result<_, _>>()?;
+            }
+            row.name = draft.name.clone();
+            row.enabled = draft.enabled;
+            row.channel = draft.channel.clone();
+            row.mode = match draft.mode {
+                interactive_generator_ui::Mode::OneShot => SendMode::OneShot,
+                interactive_generator_ui::Mode::Cyclic => SendMode::Cyclic,
+                interactive_generator_ui::Mode::OnChange => SendMode::OnChange,
+                interactive_generator_ui::Mode::Waveform => SendMode::Waveform,
+            };
+            row.period_ms = draft.cycle_ms;
+        }
+        GeneratorAction::SignalValue(id, signal, value) => {
+            let row = config
+                .messages
+                .iter_mut()
+                .find(|row| row.id == *id)
+                .ok_or("message no longer exists")?;
+            let reference = row.dbc.as_mut().ok_or("message has no DBC binding")?;
+            if !value.is_finite() {
+                return Err("signal value must be finite".into());
+            }
+            reference.signals.insert(signal.clone(), *value);
+        }
+        GeneratorAction::Duplicate(ids) => {
+            if config.messages.len() + ids.len()
+                > canexus_project::interactive_generator::MAX_MESSAGES
+            {
+                return Err("Interactive Generator message limit reached".into());
+            }
+            let originals: Vec<_> = config
+                .messages
+                .iter()
+                .filter(|row| ids.contains(&row.id))
+                .cloned()
+                .collect();
+            if originals.len() != ids.len() {
+                return Err("selected message no longer exists".into());
+            }
+            for mut row in originals {
+                row.id = canexus_project::new_workspace_id()?;
+                row.name = format!("{} copy", row.name);
+                config.messages.push(row);
+            }
+        }
+        GeneratorAction::Delete(ids) => {
+            if ids
+                .iter()
+                .any(|id| !config.messages.iter().any(|row| &row.id == id))
+            {
+                return Err("selected message no longer exists".into());
+            }
+            config.messages.retain(|row| !ids.contains(&row.id));
+        }
+        GeneratorAction::SetGroup(ids, group) => {
+            if group
+                .as_ref()
+                .is_some_and(|group| !config.groups.iter().any(|entry| &entry.id == group))
+            {
+                return Err("selected group no longer exists".into());
+            }
+            for row in &mut config.messages {
+                if ids.contains(&row.id) {
+                    row.group.clone_from(group);
+                }
+            }
+        }
+        GeneratorAction::CreateGroup(name) => {
+            if config.groups.len() >= canexus_project::interactive_generator::MAX_GROUPS {
+                return Err("Interactive Generator group limit reached".into());
+            }
+            config.groups.push(MessageGroup {
+                id: canexus_project::new_workspace_id()?,
+                name: name.clone(),
+            });
+        }
+        GeneratorAction::Copy(ids) => {
+            ui.ctx()
+                .copy_text(interactive_generator_host::copy_messages(config, ids)?);
+        }
+        GeneratorAction::Paste(text) => {
+            *config = interactive_generator_host::paste_messages(config, text)?;
+        }
+        GeneratorAction::Start(_) | GeneratorAction::Stop(_) => {}
+    }
+    Ok(())
 }
 
 fn read_view(
@@ -479,6 +915,14 @@ fn read_view(
     }
     let config = &instance.configuration;
     match instance.kind.as_str() {
+        kind if canexus_project::interactive_generator::is_widget_kind(kind) => {
+            let config = GeneratorConfig::from_widget(instance)?;
+            Ok(View::InteractiveGenerator {
+                config,
+                ui: GeneratorUi::default(),
+                message: None,
+            })
+        }
         NATIVE_WIDGET_KIND => {
             let binding: NativeWidget =
                 serde_json::from_str(config).map_err(|error| error.to_string())?;
@@ -580,6 +1024,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         View::Monitor(value) => encode(value),
         View::Xcp(value) => encode(value),
         View::Native(value) => encode(value),
+        View::InteractiveGenerator { config, .. } => config.encode(),
         View::Scripts
         | View::WriteConsole
         | View::Stateless
@@ -647,6 +1092,7 @@ fn projected_binding(
         | View::Scripts
         | View::WriteConsole
         | View::Native(_)
+        | View::InteractiveGenerator { .. }
         | View::Trace(_)
         | View::Plot(_)
         | View::Numeric(_) => slots.panel(&instance.id)?,
@@ -1119,7 +1565,7 @@ pub(crate) fn sample_project_workspace() -> Result<WorkspaceDefinition, String> 
             widget("inspector-1", "builtin.inspector", "Inspector"),
             widget("signals-1", "builtin.signals", "Signal Explorer"),
             widget("stats-1", "builtin.bus_statistics", "Bus Statistics"),
-            widget("send-1", "builtin.send", "Transmit"),
+            widget("send-1", "builtin.send", "Interactive Generator"),
             widget("trigger-1", "builtin.trigger", "Trigger"),
         ],
         nodes: vec![

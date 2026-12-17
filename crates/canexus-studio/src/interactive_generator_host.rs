@@ -90,6 +90,16 @@ impl MeasurementIdentities {
         }
     }
 
+    #[must_use]
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Register the validated portable IDs before dispatching any user intent.
     ///
     /// All capacity checks precede mutation. Re-registering an existing widget

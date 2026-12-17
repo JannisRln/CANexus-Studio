@@ -1,6 +1,12 @@
 # DEV-012/025 — Interactive Generator integration contract
 
-Status: requirements and integration handoff only; no new runtime, renderer or persistence implementation in this branch. No tests marked passed for IG. Owner direction 2026-12-09; REQ-TX-021–028. The post-v1 waveform/XCP generator (DEV-014/015) is not promoted or replaced by this interactive editor.
+Status: accepted integration contract; implementation is partial and not integrated. No end-to-end acceptance gate is marked passed for IG. Owner direction 2026-12-09; REQ-TX-021–028. The post-v1 waveform/XCP generator (DEV-014/015) is not promoted or replaced by this interactive editor.
+
+## Current implementation checkpoint (2026-12-17)
+
+Branch `feat/DEV-012-interactive-generator-production-label` (base `621e12d`) connects the portable generator widget to project pages and the existing desktop renderer/TX worker. It adds the canonical `builtin.interactive_generator` key with a `builtin.send` decoder alias, per-widget configuration editing, DBC message selection and basic measurement-local start/scoped-stop submission. This is an implementation checkpoint, not completion of DEV-012/025 or verification of REQ-TX-021–028.
+
+Remaining acceptance work includes owner-specific acknowledged cancellation before widget/page removal, multi-row Stop behavior, exact DBC revision fencing and atomic active signal edits, sequence/trigger integration, robust queue/ack lifecycle coverage, Save/Restore no-transmit evidence, and native/end-to-end qualification. The existing matrix below remains open; no physical TX or hardware qualification is claimed.
 
 ## Package H checkpoint (2026-12-12)
 

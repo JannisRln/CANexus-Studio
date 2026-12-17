@@ -9,13 +9,18 @@ use crate::{
     new_workspace_id, valid_channel_name, ProjectInstance, ResourceStatus, WidgetInstance,
 };
 
-pub const WIDGET_KIND: &str = "builtin.send";
+pub const WIDGET_KIND: &str = "builtin.interactive_generator";
+pub const LEGACY_WIDGET_KIND: &str = "builtin.send";
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_CONFIG_BYTES: usize = 16_384;
 pub const MAX_MESSAGES: usize = 64;
 pub const MAX_GROUPS: usize = 64;
 const FORMAT: &str = "canexus-interactive-generator";
 const MAX_TIME_MS: u64 = 3_600_000;
+
+pub fn is_widget_kind(kind: &str) -> bool {
+    matches!(kind, WIDGET_KIND | LEGACY_WIDGET_KIND)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -238,7 +243,7 @@ impl GeneratorConfig {
 
     /// Decode without altering unknown or damaged provider data.
     pub fn from_widget(widget: &WidgetInstance) -> Result<Self, String> {
-        if widget.kind != WIDGET_KIND || widget.configuration_version != CONFIG_VERSION {
+        if !is_widget_kind(&widget.kind) || widget.configuration_version != CONFIG_VERSION {
             return Err("unsupported generator widget kind or version".into());
         }
         if widget.configuration.is_empty() {
@@ -254,15 +259,18 @@ impl GeneratorConfig {
     /// A semantically unchanged payload keeps its original bytes and comments.
     pub fn update_widget(&self, widget: &mut WidgetInstance) -> Result<bool, String> {
         let old = Self::from_widget(widget)?;
-        if &old == self {
+        if &old == self && widget.kind == WIDGET_KIND {
             return Ok(false);
         }
-        let text = self.encode()?;
-        widget.configuration = if widget.configuration.is_empty() {
-            text
-        } else {
-            patch_payload(&widget.configuration, &text)?
-        };
+        if &old != self {
+            let text = self.encode()?;
+            widget.configuration = if widget.configuration.is_empty() {
+                text
+            } else {
+                patch_payload(&widget.configuration, &text)?
+            };
+        }
+        widget.kind = WIDGET_KIND.into();
         Ok(true)
     }
 
@@ -591,4 +599,23 @@ struct LegacyRow {
     period_ms: u64,
     delay_ms: u64,
     repetitions: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_send_widget_converts_to_canonical_kind_without_rewriting_payload() {
+        let config = GeneratorConfig::default();
+        let mut widget = config.new_widget("Interactive Generator".into()).unwrap();
+        let payload = widget.configuration.clone();
+        widget.kind = LEGACY_WIDGET_KIND.into();
+
+        assert_eq!(GeneratorConfig::from_widget(&widget).unwrap(), config);
+        assert!(config.update_widget(&mut widget).unwrap());
+        assert_eq!(widget.kind, WIDGET_KIND);
+        assert_eq!(widget.configuration, payload);
+        assert!(!config.update_widget(&mut widget).unwrap());
+    }
 }
