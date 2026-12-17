@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-025 — Native Add XCP ECU (2026-12-17)
+
+- In Progress; owner/session: XCP ECU creation; branch `feat/DEV-025-add-xcp-ecu`; base `e700d328acb90677263a06fe13b651ffb979bffb`. Scope: XCP creation dialog, shared project object draft and focused tests; REQ-XCP-UX-002/017/018 and REQ-GIT-011/012 partial. Reuse DEV-029 object publication; do not change transport authorization or other open PRs. Local Rust and network checkout unavailable; exact-head workspace/native CI required. No status promotion.
+
 ## DEV-008 / DEV-010 / DEV-025 — Error frames and developer diagnostics (2026-12-17)
 
 - In Progress; owner/session: ChatGPT Trace diagnostics; branch `fix/DEV-008-error-frame-diagnostics`; base `4721ab7d`. Owns bus-event snapshot loss classification, Trace bus-event presentation and the read-only developer diagnostics window. Scope: `canexus-core/src/can/bus_event.rs`, `canexus-studio/src/trace_bus_events.rs`, Trace and diagnostics-only hunks in `main.rs`, scoped evidence. REQ-TRACE-019/050, REQ-CAN-013. No change to TX authorization, capture hot path or portable workspace schema. Coordinate DEV-013 replay and hardware-provider capability gaps separately.
