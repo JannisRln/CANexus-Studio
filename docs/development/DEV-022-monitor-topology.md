@@ -96,3 +96,16 @@ powershell -NoProfile -File crates/canexus-studio/packaging/test_windows_layout_
 ```
 
 All new native and physical acceptance results remain pending. Only promote DEV-022 after exact-revision integrated verification of applicable accepted requirements and the outstanding owner gates.
+
+## Per-viewport physical recovery — 2026-12-17
+
+The production Craft-next float host and detached page loop now use the same bounded winit physical topology sample, projected into each reporting viewport's own effective points (native DPI times egui zoom). This is separate from the legacy common-scale projection used for initial placement and layout recovery. Live title-bar reachability, recovery commands and parent-relative float observations no longer compare points from different DPI spaces. Recovery publishes observed placement rather than the requested destination. A detached page's existing local position has no saved scale; the common-scale persistence contract is unchanged. Mixed-DPI startup placement, project-owned float placement persistence, and native drag qualification remain open.
+
+Source inspection at pinned Craft `09947505e1f81a1ad7c7be5297ca1de57ae8c405`: [WindowHost](https://github.com/storytold/craft-libs/blob/09947505e1f81a1ad7c7be5297ca1de57ae8c405/crates/ui-contract/src/runtime/windows/host.rs#L554-L632) uses untranslated per-window rectangles in `pointer_in`, `offset_between`, `to_desktop` and `desktop_in`; its separate `desktop_scale_of` helper is not used by that mapping. [Pinned egui-winit](https://github.com/storytold/egui/blob/c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe/crates/egui-winit/src/lib.rs#L3841-L3862) divides desktop positions by the reporting viewport's effective scale, and `OuterPosition` multiplies by the receiver's scale. Native cross-DockArea drag needs a coordinated upstream or dependency-level correction; this recovery change does not claim to fix its pointer mapping.
+
+| Requirement | Implementation | Test and status |
+|---|---|---|
+| REQ-UX-009/013, ADR-012 | `native_monitors::ViewportGeometry`, per-viewport monitor projection, production float/page recovery | Deterministic mixed-scale 100/125/150/175/200%, zoom and negative-origin tests; simulated removal, invalid snapshot, parent-relative projection; not executed locally, exact-head CI required. |
+| REQ-UX-004/016/017, ADR-013/014 | Existing DockArea and layout identities retained; no runtime or portable schema changes | Existing topology/float and native capture/recovery fixtures; new exact-head evidence pending. Full project local geometry and native measurement/recording acceptance remain open. |
+
+No local checkout or Rust toolchain: DNS to github.com fails in the execution container and Cargo/rustfmt are absent. GitHub API source edits require all applicable exact-head checks. Physical mixed-DPI, hotplug, keyboard/screen-reader and complete widget parity have not been executed. DEV-022 remains In Progress.

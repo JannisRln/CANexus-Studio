@@ -146,9 +146,9 @@ impl Host {
         id: egui::Id,
         layout: &LegacyLayout<Panel>,
         content: &mut C,
-        monitors: &[Monitor],
-        wait_for_monitors: bool,
+        monitor_update: &native_monitors::MonitorUpdate,
     ) -> Result<Drawn, String> {
+        let monitors = &monitor_update.monitors;
         // Preflight every tree before painting anything. Falling back after
         // rendering a widget would run its body twice in one pass.
         layout.validate().map_err(|error| error.to_string())?;
@@ -181,7 +181,7 @@ impl Host {
         let mut windows = Vec::with_capacity(layout.floating.len());
         let mut redock = Vec::new();
         for window in &layout.floating {
-            if wait_for_monitors {
+            if monitor_update.waiting {
                 windows.push(window.clone());
                 continue;
             }
@@ -248,21 +248,7 @@ impl Host {
                 let geometry = if class == egui::ViewportClass::EmbeddedWindow {
                     None
                 } else {
-                    ui.input(|input| {
-                        let info = input.viewport();
-                        info.inner_rect
-                            .zip(info.outer_rect)
-                            .and_then(|(inner, outer)| {
-                                if !inner.is_finite()
-                                    || !outer.is_finite()
-                                    || !(64.0..=16_384.0).contains(&inner.width())
-                                    || !(64.0..=16_384.0).contains(&inner.height())
-                                {
-                                    return None;
-                                }
-                                Some([outer.left(), outer.top(), inner.width(), inner.height()])
-                            })
-                    })
+                    native_monitors::ViewportGeometry::read(ui.ctx())
                 };
                 (false, drawn, geometry)
             };
@@ -316,37 +302,29 @@ impl Host {
                 }
                 Err(problem) => error = Some(problem),
             }
-            if let Some([x, y, width, height]) = geometry {
+            if let Some(geometry) = geometry {
+                let [_, _, width, height] = geometry.logical_rect();
                 updated.rect[2] = width.round();
                 updated.rect[3] = height.round();
-                // Only retain coordinates in a comparable monitor space.
-                if !monitors.is_empty() {
-                    let position = [x.round() as i32, y.round() as i32];
-                    let size = [width.round() as u32, height.round() as u32];
-                    let reachable =
-                        native_monitors::page_position_reachable(position, size, monitors);
-                    let position = if reachable {
-                        Some([x, y])
-                    } else {
-                        native_monitors::recover_page_position(size, monitors).map(|[x, y]| {
-                            context.send_viewport_cmd_to(
-                                viewport,
-                                egui::ViewportCommand::OuterPosition(egui::pos2(
-                                    x as f32, y as f32,
-                                )),
-                            );
-                            [x as f32, y as f32]
-                        })
-                    };
-                    if let Some([x, y]) = position {
-                        let parent = context.input(|input| input.viewport().inner_rect);
-                        record_native_geometry(
-                            &mut updated,
-                            [x, y, width, height],
-                            parent,
-                            monitors,
-                        );
-                    }
+                let monitors = monitor_update.viewport_monitors(geometry);
+                if geometry.reachable(&monitors) {
+                    let relative = native_monitors::ViewportGeometry::read(&context)
+                        .and_then(|parent| geometry.relative_to(parent));
+                    record_native_geometry(
+                        &mut updated,
+                        geometry.logical_rect(),
+                        relative,
+                        &monitors,
+                    );
+                } else if let Some([x, y]) =
+                    native_monitors::recover_page_position(geometry.size(), &monitors)
+                {
+                    // OuterPosition consumes the receiving viewport's points.
+                    // Persist the actual observation, not the requested move.
+                    context.send_viewport_cmd_to(
+                        viewport,
+                        egui::ViewportCommand::OuterPosition(egui::pos2(x as f32, y as f32)),
+                    );
                 }
             }
             windows.push(updated);
@@ -544,11 +522,11 @@ pub(crate) fn smoke_layout() -> LegacyLayout<Panel> {
 }
 
 /// Record the current monitor, not the stale display from a loaded layout.
-/// A heterogeneous or missing topology is handled by the caller.
+/// The monitor rectangles are projected into the reporting viewport's points.
 fn record_native_geometry(
     window: &mut LegacyFloating<Panel>,
     native: [f32; 4],
-    parent: Option<egui::Rect>,
+    parent_relative: Option<[f32; 2]>,
     monitors: &[Monitor],
 ) {
     let [x, y, width, height] = native;
@@ -564,9 +542,9 @@ fn record_native_geometry(
         .min_by(|a, b| distance(a).total_cmp(&distance(b)))
         .cloned();
     window.monitor_size = None;
-    if let Some(parent) = parent.filter(egui::Rect::is_finite) {
-        window.rect[0] = x - parent.left();
-        window.rect[1] = y - parent.top();
+    if let Some([x, y]) = parent_relative {
+        window.rect[0] = x;
+        window.rect[1] = y;
     }
 }
 
@@ -787,11 +765,10 @@ mod tests {
         window.monitor = Some(stale);
         window.native = Some([90_080.0, 100.0, 480.0, 360.0]);
         let root = window.root.clone();
-        let parent = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1000.0, 680.0));
         record_native_geometry(
             window,
             [100.0, 120.0, 480.0, 360.0],
-            Some(parent),
+            Some([90.0, 100.0]),
             std::slice::from_ref(&current),
         );
         assert_eq!(window.monitor, Some(current));
