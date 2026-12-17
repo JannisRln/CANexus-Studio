@@ -150,8 +150,18 @@ impl QueryState {
         )
     }
 
-    /// Explicit limits and staleness of the result, one sentence each.
+    /// Explicit limits and staleness of the result for the refresh tooltip.
     pub(crate) fn warnings(&self) -> Vec<String> {
+        self.warnings_impl(true)
+    }
+
+    /// Keep actionable query problems visible without constantly displaying
+    /// the routine difference between the query snapshot and live capture.
+    pub(crate) fn header_warnings(&self) -> Vec<String> {
+        self.warnings_impl(false)
+    }
+
+    fn warnings_impl(&self, include_newer: bool) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(cap) = self.truncated_at {
             let which = if self.kept_last { "Last" } else { "First" };
@@ -160,7 +170,7 @@ impl QueryState {
                 self.total_matches
             ));
         }
-        if self.newer_events > 0 {
+        if include_newer && self.newer_events > 0 {
             warnings.push(format!("{} newer events not included", self.newer_events));
         }
         if self.released > 0 {
@@ -1183,6 +1193,12 @@ mod tests {
             ..QueryState::default()
         };
         assert!(released.warnings()[0].starts_with("Gap: 3 matched events (sequence 4–9)"));
+        let state = QueryState {
+            newer_events: 28,
+            ..released
+        };
+        assert_eq!(state.header_warnings(), released.warnings());
+        assert!(state.warnings().contains(&"28 newer events not included".to_owned()));
     }
 
     /// A capture worker stand-in: owns the history, answers the probe and
