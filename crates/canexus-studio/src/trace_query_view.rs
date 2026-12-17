@@ -1193,12 +1193,15 @@ mod tests {
             ..QueryState::default()
         };
         assert!(released.warnings()[0].starts_with("Gap: 3 matched events (sequence 4–9)"));
+        let expected = released.warnings();
         let state = QueryState {
             newer_events: 28,
             ..released
         };
-        assert_eq!(state.header_warnings(), released.warnings());
-        assert!(state.warnings().contains(&"28 newer events not included".to_owned()));
+        assert_eq!(state.header_warnings(), expected);
+        assert!(state
+            .warnings()
+            .contains(&"28 newer events not included".to_owned()));
     }
 
     /// A capture worker stand-in: owns the history, answers the probe and
