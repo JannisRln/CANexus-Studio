@@ -33,6 +33,7 @@ fn page(id: &str, title: &str) -> WorkspaceDefinition {
             nodes: vec![],
             floating_groups: vec![],
             minimized: Vec::new(),
+            anchors: Vec::new(),
         }],
     )
     .unwrap()

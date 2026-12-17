@@ -1670,6 +1670,81 @@ def choose_project_folder(directory):
         bus.unregister_object(registration)
 
 
+def key(name):
+    subprocess.run(["xdotool", "key", "--clearmodifiers", name], check=True, timeout=5)
+
+
+def verify_widget_lifecycle_keyboard(title, tab_present):
+    """Minimize, restore and the delete confirmation are reachable by keyboard."""
+    tab_to_accessible("Save Project", f"Minimize widget {title}", max_tabs=40)
+    key("space")
+    tab_present(title, False)
+    tab_to_accessible("Save Project", title, max_tabs=40)
+    key("space")
+    tab_present(title, True)
+    tab_to_accessible("Save Project", f"More actions for {title}", max_tabs=40)
+    key("space")
+    tab_to_accessible(f"More actions for {title}", "Delete widget…", max_tabs=8)
+    key("space")
+    find("Delete widget?", "label")
+    # Focus starts on the safe choice, so Enter or Space would also cancel.
+    poll(lambda nodes: True if ("button", "Cancel") in focused_accessibles(nodes) else None,
+         "the delete confirmation did not focus Cancel")
+    key("Escape")
+    poll(lambda nodes: True if not any(n == "Delete widget?" for _, n, _ in nodes) else None,
+         "Escape did not cancel the delete confirmation")
+    tab_present(title, True)
+    print("Passed keyboard-only widget minimize, restore and cancelled delete", flush=True)
+
+
+def verify_widget_lifecycle(page):
+    """Minimize keeps a widget and its settings; only a confirmed Delete removes it."""
+
+    def tab_present(name, present):
+        poll(lambda nodes: True if any(
+            r == "page tab" and n == name for r, n, _ in nodes) == present else None,
+             f"{name!r} page tab presence is not {present}")
+
+    title = "Measurement Configuration"
+    click(f"Minimize widget {title}")
+    tab_present(title, False)
+    find("Minimized", "label")
+    find("Engine | 2 widgets", "label")
+    click("Save Project")
+    poll(lambda _: True if "minimized = [" in page.read_text(encoding="utf-8") else None,
+         "minimized widget was not saved in the page file")
+    saved = page.read_text(encoding="utf-8")
+    assert "builtin.measurement_configuration" in saved, saved
+    assert "[[page.anchors]]" in saved, saved
+
+    # The toolbar entry restores the same instance next to its former neighbour.
+    click(title, "button")
+    tab_present(title, True)
+    poll(lambda nodes: True if not any(n == "Minimized" for _, n, _ in nodes) else None,
+         "minimized toolbar stayed visible after restoring the last widget")
+
+    verify_widget_lifecycle_keyboard(title, tab_present)
+
+    # Delete is explicit: the More menu opens a confirmation first.
+    click(title, "page tab")
+    click(f"More actions for {title}")
+    click("Delete widget…")
+    find("Delete widget?", "label")
+    find("Engine | 2 widgets", "label")
+    click("Cancel")
+    tab_present(title, True)
+    click(f"More actions for {title}")
+    click("Delete widget…")
+    click("Delete widget")
+    tab_present(title, False)
+    find("Engine | 1 widget", "label")
+    click("Save Project")
+    poll(lambda _: True if "builtin.measurement_configuration"
+         not in page.read_text(encoding="utf-8") else None,
+         "deleted widget remained in the page file")
+    print("Passed widget minimize, save, restore, cancelled and confirmed delete")
+
+
 def verify_project_start(restart=False):
     """Normal desktop startup must require explicit project and page creation."""
     state = Path(os.environ["XDG_STATE_HOME"])
@@ -1704,6 +1779,7 @@ def verify_project_start(restart=False):
         click("Measurement Configuration", "page tab")
         find("Drive", "label")
         assert page.is_file()
+        verify_widget_lifecycle(page)
         return
 
     directory.mkdir()

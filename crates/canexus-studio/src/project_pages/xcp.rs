@@ -17,7 +17,7 @@ use std::{
     collections::HashSet,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -194,7 +194,7 @@ struct WorkerPermit;
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.progress.cancel.store(true, Ordering::Relaxed);
+        self.progress.cancel.cancel();
     }
 }
 
@@ -1176,8 +1176,7 @@ impl XcpView {
             .page
             .as_ref()
             .filter(|p| {
-                !p.index.streaming
-                    && p.request.artifact == request.artifact
+                p.request.artifact == request.artifact
                     && state.elf_generation == generation
                     && state.elf_revision == Some(revision)
                     && p.index.current()
@@ -2052,9 +2051,9 @@ mod tests {
         let binding = &index.owners.bindings[0];
         assert_eq!(binding.uses.len(), 1);
         assert!(binding.status(index).is_err());
-        let row = |name: &str| &index.rows[index.paths[name][0]];
-        assert!(binding.proposed(&ui, index, row("duplicate")).is_err());
-        let proposed = binding.proposed(&ui, index, row("motor.speed")).unwrap();
+        let row = |name: &str| index.row(index.find(name)[0]).unwrap();
+        assert!(binding.proposed(&ui, index, &row("duplicate")).is_err());
+        let proposed = binding.proposed(&ui, index, &row("motor.speed")).unwrap();
         assert!(!ui.configuration_dirty());
         let owner = base.join("canexus/symbols/motor.toml");
         let consumer = base.join("canexus/measurements/motor.toml");
@@ -2280,28 +2279,22 @@ mod tests {
             filter: "speed".into(),
             ..request.clone()
         };
-        // Force the second pass with a cache smaller than one logical row.
-        let streamed = symbol_index::inspect_with_budget(
-            Some(&project),
-            search.clone(),
-            None,
-            &Default::default(),
-            0,
-        )
-        .unwrap();
-        assert!(streamed.index.streaming && streamed.index.complete);
-        let page = inspect(&project, search).unwrap();
-        assert_eq!(streamed.filtered_tree, page.filtered_tree);
-        assert_eq!(streamed.total, page.total);
-        assert!(streamed
+        let page = inspect(&project, search.clone()).unwrap();
+        // A retained index generation answers identically without rebuilding.
+        let reused =
+            symbol_index::inspect(None, search, Some(page.index.clone()), &Default::default())
+                .unwrap();
+        assert!(reused.index.complete);
+        assert_eq!(reused.filtered_tree, page.filtered_tree);
+        assert_eq!(reused.total, page.total);
+        assert!(reused
             .candidates
             .iter()
             .zip(&page.candidates)
             .all(|(a, b)| a.id == b.id && a.name == b.name && a.facts == b.facts));
-        assert_eq!(streamed.index.paths["speed"].len(), 1);
-        assert!(!streamed.index.paths.contains_key("duplicate"));
+        assert_eq!(reused.index.find("speed").len(), 1);
         let cancelled = symbol_index::Progress::default();
-        cancelled.cancel.store(true, Ordering::Relaxed);
+        cancelled.cancel.cancel();
         assert!(symbol_index::inspect(Some(&project), request.clone(), None, &cancelled).is_err());
         assert_eq!(page.total, 3);
         assert_eq!(page.filtered_tree.len(), 5);

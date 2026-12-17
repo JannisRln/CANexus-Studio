@@ -650,13 +650,22 @@ dependencies = [
 name = "canexus-core"
 version = "0.1.0"
 dependencies = [
- "gimli",
+ "canexus-firmware-debug",
+ "canexus-signal-engine",
  "miniz_oxide 0.9.1",
- "regex",
  "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "canexus-firmware-debug"
+version = "0.1.0"
+dependencies = [
+ "gimli",
+ "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -707,6 +716,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "canexus-signal-engine"
+version = "0.1.0"
+dependencies = [
+ "canexus-firmware-debug",
+ "memchr",
+ "regex",
+ "regex-syntax",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "canexus-studio"
 version = "0.1.0"
 dependencies = [
@@ -716,6 +737,7 @@ dependencies = [
  "canexus-plugin-isotp",
  "canexus-plugin-native",
  "canexus-project",
+ "canexus-signal-engine",
  "chrono",
  "craft-behavior",
  "craft-dialogs",
