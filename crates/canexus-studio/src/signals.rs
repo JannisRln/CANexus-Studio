@@ -1319,10 +1319,13 @@ impl SignalWorkspace {
             // Decoder counters stay one compact line; details are in the hover.
             let c = hub.counters();
             let details = format!(
-                "Decoded {}   ring evicted {}   queue dropped {}   decode errors {}   out of order {}   clock mismatch {}",
+                "Decoded {}   ring evicted {}   dropped frames {}   dropped measurement samples {}   provider drops {}   foreign samples {}   decode errors {}   out of order {}   clock mismatch {}",
                 c.decoded_samples,
                 c.evicted_samples,
                 c.queue_dropped_frames,
+                c.queue_dropped_samples,
+                c.provider_dropped_samples,
+                c.foreign_samples,
                 c.decode_errors,
                 c.out_of_order,
                 c.clock_mismatch
