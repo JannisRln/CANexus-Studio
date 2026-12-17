@@ -4,6 +4,8 @@ Use **Widgets → XCP → Symbol Explorer** or **Symbol Resolution Manager**, or
 
 ## Search and identity
 
+Since DEV-045 the search index, ranking and paging come from the isolated [`canexus-signal-engine`](DEV-045-signal-engine.md); this page's identity, owner and repair rules are unchanged.
+
 A GNU build-ID extraction error is independent of offline DWARF readiness. The Symbol Explorer keeps the typed diagnostic with its immutable artifact index, displays a warning, and supplies no build ID to operations requiring verified identity. The strict live identity checks are unchanged. A missing build ID is distinct from a malformed note. A replaced artifact is inspected under its new revision. Actual owner firmware and native Windows acceptance remain open until verified.
 
 The interaction follows [search, collapse and resolution screens 03, 04 and 15](../design/xcp-screens/README.md) and [A04 and A16](../requirements/xcp-acceptance.md).

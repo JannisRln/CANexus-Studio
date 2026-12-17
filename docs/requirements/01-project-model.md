@@ -32,7 +32,7 @@ dbc = ["config/network.dbc", "config/body.dbc"]
 elf = ["build/firmware.elf"]
 diagnostics = ["diagnostics/uds.yaml"]
 
-# The channel-local order defines interpretation priority (DEV-DEC-046).
+# The channel-local order defines interpretation priority (DEV-DEC-048).
 # Unassigned library resources never decode frames.
 [channels.CAN1]
 type = "can"

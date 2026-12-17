@@ -3556,23 +3556,32 @@ mod calibration_tests {
     }
 }
 
+/// All signal rows of the engine index in preorder, with completeness.
+fn engine_rows(bytes: &[u8]) -> (Vec<canexus_signal_engine::SignalMetadata>, bool) {
+    use canexus_signal_engine::{BuildOptions, ElfArtifact};
+    let index = ElfArtifact::from_bytes(bytes.to_vec())
+        .build_index(&BuildOptions::default())
+        .unwrap();
+    let rows = (0..index.signal_count())
+        .map(|ordinal| index.metadata(index.signal(ordinal).unwrap()).unwrap())
+        .collect();
+    (rows, index.is_complete())
+}
+
 #[test]
 fn offline_hierarchy_keeps_logical_steps_and_never_follows_pointers() {
-    use canexus_core::xcp::{hierarchy::walk, metadata::resolve};
+    use canexus_core::xcp::metadata::resolve;
     let (info, ab) = fixture_sections(4, false);
     let bytes = elf(&info, &ab, false, false, 2);
     let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
-    let mut rows = Vec::new();
-    assert!(walk(&cat, |row| {
-        rows.push(row);
-        true
-    }));
+    let (rows, complete) = engine_rows(&bytes);
+    assert!(complete);
     for (path, address) in [("motor.speed", 0x2004), ("table[1][2]", 0x2034)] {
         let row = rows.iter().find(|row| row.path == path).unwrap();
         assert_eq!(row.depth, 1);
         assert_eq!(row.address, Some(address));
         assert_eq!(
-            resolve(&cat, row.key.as_ref().unwrap())
+            resolve(&cat, row.selector.as_ref().unwrap())
                 .unwrap()
                 .address_candidate(),
             address
@@ -3586,17 +3595,10 @@ fn offline_hierarchy_keeps_logical_steps_and_never_follows_pointers() {
             "duplicate" | "motor.flags" | "register_only"
         ))
         .all(|row| row.address.is_none()));
-    let mut count = 0;
-    assert!(!walk(&cat, |_| {
-        count += 1;
-        count < 3
-    }));
-    assert_eq!(count, 3);
 }
 
 #[test]
 fn hierarchy_walks_namespaced_record_arrays_and_stops_recursive_layouts() {
-    use canexus_core::xcp::hierarchy::walk;
     let (mut info, mut ab) = fixture_sections(4, false);
     ab.pop();
     abbrev(&mut ab, 13, 0x39, true, &[(3, 8)]);
@@ -3617,25 +3619,19 @@ fn hierarchy_walks_namespaced_record_arrays_and_stops_recursive_layouts() {
     let length = info.len() - 4;
     put(&mut info, 0, length as u64, 4, false);
     let bytes = elf(&info, &ab, false, false, 2);
-    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
-    let mut address = None;
-    assert!(walk(&cat, |e| {
-        if e.path == "Engine::motors[1].speed" {
-            address = e.address;
-        }
-        true
-    }));
+    let (rows, complete) = engine_rows(&bytes);
+    assert!(complete);
+    let address = rows
+        .iter()
+        .find(|row| row.path == "Engine::motors[1].speed")
+        .and_then(|row| row.address);
     assert_eq!(address, Some(0x3014));
     let speed = info.windows(6).position(|w| w == b"speed\0").unwrap();
     put(&mut info, speed + 6, record as u64, 4, false);
     let bytes = elf(&info, &ab, false, false, 2);
-    let cat = Catalog::parse(&bytes, Limits::default()).unwrap();
-    let mut count = 0;
-    assert!(!walk(&cat, |_| {
-        count += 1;
-        true
-    }));
-    assert!(count < 40);
+    let (rows, complete) = engine_rows(&bytes);
+    assert!(!complete);
+    assert!(rows.len() < 40);
 }
 
 #[test]
