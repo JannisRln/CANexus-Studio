@@ -309,6 +309,56 @@ impl SignalIndex {
         Ok((path, leaf))
     }
 
+    /// Bounds of every array dimension on a path, in selector order.
+    pub fn array_dimensions(&self, id: SignalId) -> Result<Vec<u64>> {
+        let ordinal = self.check(id)?;
+        let mut chain = Vec::new();
+        self.decode(ordinal, &mut chain)?;
+        let mut dimensions = Vec::new();
+        for step in chain {
+            if self.kind[step.template as usize] == KIND_ELEMENT {
+                let (_, dims, _) = self.shape_of(step.template);
+                dimensions.extend_from_slice(dims);
+            }
+        }
+        Ok(dimensions)
+    }
+
+    /// Instantiate the same definition at explicit zero-based array ordinals.
+    /// No concrete elements are enumerated and every bound is checked.
+    pub fn instantiate(&self, id: SignalId, indices: &[u64]) -> Result<SignalId> {
+        let ordinal = self.check(id)?;
+        let mut chain = Vec::new();
+        self.decode(ordinal, &mut chain)?;
+        let mut remaining = indices;
+        for step in &mut chain {
+            if self.kind[step.template as usize] != KIND_ELEMENT {
+                continue;
+            }
+            let (_, dims, _) = self.shape_of(step.template);
+            if remaining.len() < dims.len() {
+                return Err(EngineError::InvalidQuery("Missing array indices".into()));
+            }
+            let (selected, rest) = remaining.split_at(dims.len());
+            remaining = rest;
+            let mut linear = 0u64;
+            for (&index, &length) in selected.iter().zip(dims) {
+                if index >= length {
+                    return Err(EngineError::InvalidQuery("Array index out of bounds".into()));
+                }
+                linear = linear
+                    .checked_mul(length)
+                    .and_then(|offset| offset.checked_add(index))
+                    .ok_or(EngineError::UnknownSignal)?;
+            }
+            step.linear = linear;
+        }
+        if !remaining.is_empty() {
+            return Err(EngineError::InvalidQuery("Too many array indices".into()));
+        }
+        self.signal(self.encode(&chain))
+    }
+
     /// Parent of a signal, or `None` for a root.
     pub fn parent(&self, id: SignalId) -> Result<Option<SignalId>> {
         let ordinal = self.check(id)?;

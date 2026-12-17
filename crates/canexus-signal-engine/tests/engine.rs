@@ -724,3 +724,38 @@ fn generic_array_search_and_tree_visit_templates_not_elements() {
         .unwrap();
     assert!(tree.total <= index.statistics().templates as u64);
 }
+
+#[test]
+fn billion_element_array_search_and_explicit_indices_remain_bounded() {
+    use canexus_signal_engine::fixture::{encoding, Fixture};
+
+    let mut fixture = Fixture::default();
+    let scalar = fixture.base("uint16_t", 2, encoding::UNSIGNED);
+    let sample = fixture.record("Sample", &[("rpm", scalar)]);
+    let array = fixture.array(sample, &[1_000_000_000, 2]);
+    let unit = fixture.unit("fixture.c");
+    fixture.variable(unit, "samples", array, Some(0x1000));
+    let index = Arc::new(build(&fixture));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let fields = SearchFields::default();
+    let mut query = SearchQuery::new("rpm", &fields);
+    query.generic_arrays = true;
+    let page = engine.search(&query, &SearchOptions::default()).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.stats.visited, 3);
+    assert_eq!(page.results[0].path, "samples[*][*].rpm");
+    let template = page.results[0].id;
+    assert_eq!(
+        index.array_dimensions(template).unwrap(),
+        vec![1_000_000_000, 2]
+    );
+    let concrete = index.instantiate(template, &[999_999_999, 1]).unwrap();
+    let metadata = index.metadata(concrete).unwrap();
+    assert_eq!(metadata.path, "samples[999999999][1].rpm");
+    assert_eq!(metadata.address, Some(0x1000 + 3_999_999_998));
+    assert_eq!(index.find_path(&metadata.path), vec![concrete]);
+    assert!(index.instantiate(template, &[1_000_000_000, 0]).is_err());
+    assert!(index.instantiate(template, &[0, 2]).is_err());
+    assert!(index.instantiate(template, &[0]).is_err());
+    assert!(index.instantiate(template, &[0, 0, 0]).is_err());
+}

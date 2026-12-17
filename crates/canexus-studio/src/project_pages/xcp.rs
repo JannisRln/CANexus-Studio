@@ -1600,9 +1600,17 @@ impl XcpView {
                             .selected
                             .iter()
                             .map(|selection| {
-                                state.page.as_ref().and_then(|page| page.facts(selection)).or_else(|| {
-                                    state.checked.iter().find(|(s, _)| s == selection).map(|(_, facts)| facts)
-                                })
+                                state
+                                    .page
+                                    .as_ref()
+                                    .and_then(|page| page.facts(selection))
+                                    .or_else(|| {
+                                        state
+                                            .checked
+                                            .iter()
+                                            .find(|(s, _)| s == selection)
+                                            .map(|(_, facts)| facts)
+                                    })
                             })
                             .collect();
                         let widths: Option<Vec<_>> = facts

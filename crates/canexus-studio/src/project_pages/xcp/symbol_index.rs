@@ -193,11 +193,11 @@ fn cache_path(project: &LoadedProject, source: &engine::SourceIdentity) -> Optio
     Some(
         state
             .join("symbol-index")
-            .join(crate::diagnostics::hex(&project_hash.content_hash))
+            .join(crate::diagnostics::hex(&project_hash.content_hash).replace(' ', ""))
             .join(format!(
                 "studio-v{}-{}.cxsigix",
                 engine::persist::FORMAT_VERSION,
-                crate::diagnostics::hex(&source.content_hash)
+                crate::diagnostics::hex(&source.content_hash).replace(' ', "")
             )),
     )
 }
@@ -268,6 +268,16 @@ impl Index {
             .into_iter()
             .map(|id| id.ordinal as usize)
             .collect()
+    }
+
+    pub fn array_dimensions(&self, id: usize) -> Vec<u64> {
+        self.signals().array_dimensions(self.id(id)).unwrap_or_default()
+    }
+
+    pub fn instantiate_path(&self, id: usize, indices: &[u64]) -> Option<String> {
+        let signals = self.signals();
+        let concrete = signals.instantiate(self.id(id), indices).ok()?;
+        signals.path(concrete).ok()
     }
 
     /// Materializes one row, computing access facts from the catalog.
@@ -691,9 +701,7 @@ pub(super) fn inspect(
         if progress.cancel.is_cancelled() {
             return Err(cancelled.into());
         }
-        if let Some(row) =
-            index.row_mode(id, search.generic_arrays)
-        {
+        if let Some(row) = index.row_mode(id, search.generic_arrays) {
             rows.insert(id, row);
         }
     }

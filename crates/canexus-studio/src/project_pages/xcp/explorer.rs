@@ -54,6 +54,8 @@ pub(super) struct Explorer {
     preview: Option<usize>,
     pub(super) marked: BTreeSet<usize>,
     focus: Option<usize>,
+    array_focus: Option<usize>,
+    array_indices: Vec<String>,
     scroll_target: Option<usize>,
     notice: Option<String>,
     browse_offset: usize,
@@ -167,6 +169,8 @@ impl Explorer {
         self.clear_target();
         self.marked.clear();
         self.focus = None;
+        self.array_focus = None;
+        self.array_indices.clear();
         self.scroll_target = None;
         self.browse_offset = 0;
         self.pending = None;
@@ -1072,11 +1076,40 @@ impl Explorer {
             .fields(self.view.ecu.as_deref(), &row.name);
         pane(ui, "Symbol actions", |ui| {
             let resolving = self.target.is_some();
-            if let Some(path) = &row.concrete_path {
-                if ui.button("Choose array indices").clicked() {
-                    actions.choose = Some(path.clone());
+            if row.concrete_path.is_some() {
+                let dimensions = page.index.array_dimensions(id);
+                if self.array_focus != Some(id)
+                    || self.array_indices.len() != dimensions.len()
+                {
+                    self.array_focus = Some(id);
+                    self.array_indices = vec![String::new(); dimensions.len()];
                 }
-                ui.small("Edit the numeric subscripts in the search field.");
+                for (dimension, (input, &length)) in
+                    self.array_indices.iter_mut().zip(&dimensions).enumerate()
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Index {} (0–{})", dimension + 1, length - 1));
+                        ui.add(egui::TextEdit::singleline(input).desired_width(90.0).char_limit(20));
+                    });
+                }
+                let indices: Option<Vec<u64>> = self
+                    .array_indices
+                    .iter()
+                    .zip(&dimensions)
+                    .map(|(input, &length)| {
+                        input.parse::<u64>().ok().filter(|&value| value < length)
+                    })
+                    .collect();
+                let path = indices
+                    .filter(|_| !dimensions.is_empty())
+                    .and_then(|indices| page.index.instantiate_path(id, &indices));
+                if ui
+                    .add_enabled(path.is_some(), egui::Button::new("Resolve array element"))
+                    .clicked()
+                {
+                    actions.choose = path;
+                }
+                ui.small("A wildcard definition is not a measurement. Resolve explicit indices first.");
             }
             if components::button(
                 ui,
@@ -1106,14 +1139,16 @@ impl Explorer {
                 }
                 let favorite = self.view.favorites.contains(&id);
                 if ui
-                    .add_enabled_ui(row.concrete_path.is_none(), |ui| ui.selectable_label(
-                        favorite,
-                        if favorite {
-                            "Remove favorite"
-                        } else {
-                            "Add favorite"
-                        },
-                    ))
+                    .add_enabled_ui(row.concrete_path.is_none(), |ui| {
+                        ui.selectable_label(
+                            favorite,
+                            if favorite {
+                                "Remove favorite"
+                            } else {
+                                "Add favorite"
+                            },
+                        )
+                    })
                     .inner
                     .clicked()
                 {
