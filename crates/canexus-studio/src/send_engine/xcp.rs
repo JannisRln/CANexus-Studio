@@ -518,7 +518,7 @@ impl Controller {
                     .zip(&d.values)
                     .map(|(descriptor, value)| {
                         (
-                            format!("{} · {}", descriptor.key.name(), descriptor.unit),
+                            descriptor.key.name().to_owned(),
                             value
                                 .and_then(|observation| observation.reading.physical())
                                 .map(MeasurementScalar::as_f64),
