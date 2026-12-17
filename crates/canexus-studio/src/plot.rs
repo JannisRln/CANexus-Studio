@@ -26,9 +26,7 @@ use canexus_studio::design_system::{
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 use serde::{Deserialize, Serialize};
 
-use crate::signal_store::{
-    Freshness, Sample, Series, SignalHub, StoreState,
-};
+use crate::signal_store::{Freshness, Sample, Series, SignalHub, StoreState};
 
 /// Shortest and longest visible time span in seconds.
 const MIN_SPAN_S: f64 = 1e-3;
