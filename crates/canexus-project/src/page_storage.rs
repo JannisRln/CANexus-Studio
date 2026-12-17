@@ -1151,6 +1151,30 @@ mod tests {
     }
 
     #[test]
+    fn intermediate_byte_budget_is_checked_before_publication() {
+        let mut current = PageStore::default();
+        for index in 0..4 {
+            let id = format!("page-{index}");
+            current.files.insert(
+                id.clone(),
+                PageFile {
+                    root: "canexus/pages".into(),
+                    page: page(&id, "Page"),
+                    order: None,
+                    text: " ".repeat(MAX_PROJECT_FILE_BYTES as usize),
+                },
+            );
+        }
+        let mut candidate = current.clone();
+        let mut renamed = candidate.files.remove("page-0").unwrap();
+        renamed.page.id = "renamed".into();
+        candidate.files.insert("renamed".into(), renamed);
+        let error = current.validate_publication(&candidate).unwrap_err();
+        assert!(error.to_string().contains("intermediate page publication"));
+        assert!(current.validate_publication(&current).is_ok());
+    }
+
+    #[test]
     fn partial_rename_retry_merges_independent_external_edit() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("canexus.toml");
@@ -1169,11 +1193,9 @@ mod tests {
             widgets: vec!["trace-widget".into()],
             active: 0,
         });
-        let mut draft = WorkspaceDefinition::new(
-            "analysis".into(),
-            vec![source, page("other", "Other")],
-        )
-        .unwrap();
+        let mut draft =
+            WorkspaceDefinition::new("analysis".into(), vec![source, page("other", "Other")])
+                .unwrap();
         let mut store = PageStore::read(&project).unwrap();
         store.save(&project, Some(&draft)).unwrap();
         draft
@@ -1204,9 +1226,15 @@ mod tests {
 
         store.save(&project, Some(&draft)).unwrap();
         let reopened = PageStore::read(&project).unwrap();
-        assert!(reopened.model().unwrap().unwrap().same_portable_layout(&draft));
+        assert!(reopened
+            .model()
+            .unwrap()
+            .unwrap()
+            .same_portable_layout(&draft));
         assert!(!reopened.files.contains_key("analysis"));
-        assert!(reopened.files["other"].text.starts_with("# independent edit\n"));
+        assert!(reopened.files["other"]
+            .text
+            .starts_with("# independent edit\n"));
         assert!(store.pending.is_none());
     }
 
