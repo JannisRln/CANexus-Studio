@@ -2147,6 +2147,16 @@ impl Panels<'_> {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             trace_bus_events::loss_status(ui, snapshot.bus_events.upstream_dropped);
+                            if snapshot.receiver_loss != 0 || snapshot.rejected != 0 {
+                                ds::status(
+                                    ui,
+                                    StatusKind::Warning,
+                                    &format!(
+                                        "Capture drops: {}",
+                                        snapshot.receiver_loss.saturating_add(snapshot.rejected)
+                                    ),
+                                );
+                            }
                             if snapshot.bus_events.evicted != 0 {
                                 ui.label(format!("Bus history evicted: {}", snapshot.bus_events.evicted));
                             }
@@ -2852,10 +2862,10 @@ impl Panels<'_> {
             {
                 let events = trace.bus_events.filter(&snapshot.bus_events.events);
                 if let Some(event) = trace_bus_events::separate(ui, &events, mode, &view) {
-                        trace.selected = None;
-                        trace.expansion.clear_signal_focus();
-                        trace.bus_events.selected = Some(event);
-                        *inspector_source = *panel;
+                    trace.selected = None;
+                    trace.expansion.clear_signal_focus();
+                    trace.bus_events.selected = Some(event);
+                    *inspector_source = *panel;
                 }
             }
             let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
@@ -5246,9 +5256,10 @@ impl App {
         } else {
             ToolbarIcon::Pulse
         };
+        let mut open_developer = false;
         ds::icon_menu(ui, icon, label, |ui| {
             if ui.button("Developer diagnostics…").clicked() {
-                self.developer_diagnostics_open = true;
+                open_developer = true;
                 ui.close();
             }
             ui.label("Current application diagnostics");
@@ -5296,6 +5307,9 @@ impl App {
                 ui.label("Waiting for previous capture memory release");
             }
         });
+        if open_developer {
+            self.developer_diagnostics_open = true;
+        }
     }
 
     /// Developer-only details are read-only and use already published snapshots.
@@ -5342,7 +5356,16 @@ impl App {
                     capture_pressure_status(ui, pressure);
                 }
                 ui.label(self.managed_ram_text());
-                ui.label("Capture drop counts do not identify a CAN error or a missing bus transmission. Channel and precise loss time are not attributable from these totals.");
+                ui.label("Capture drops are not CAN errors. Channel and precise loss time are not known from these counters.");
+                for (title, loss) in [
+                    ("Last producer rejection", snapshot.last_rejection),
+                    ("Last receiver loss", snapshot.last_receiver_loss),
+                ] {
+                    if let Some(loss) = loss {
+                        ui.strong(title);
+                        ui.label(loss_details_text(loss));
+                    }
+                }
                 ui.separator();
                 ui.heading("Trace history — retention, not capture loss");
                 ui.label(format!("Retained frames: {} · Evicted frames: {}", snapshot.retained, snapshot.evicted));
@@ -8588,6 +8611,14 @@ impl eframe::App for App {
     }
 }
 
+/// Describe only observed loss evidence; IDs delimit a batch, not a dense interval.
+fn loss_details_text(loss: canexus_core::ingest::BatchLoss) -> String {
+    format!(
+        "Reason: {:?} · Source: {:?} · Observations: {} · Sequence bounds: {}–{} · Time/channel: unavailable",
+        loss.reason, loss.source, loss.event_count, loss.first_sequence, loss.last_sequence,
+    )
+}
+
 /// Distinguish acquisition losses from ordinary history eviction.
 fn acquisition_loss_status(ui: &mut egui::Ui, snapshot: &Snapshot) {
     let label = format!(
@@ -8893,6 +8924,21 @@ mod tests {
         SourceId,
     };
     use craft_ui::docking::Floating;
+
+    #[test]
+    fn loss_details_report_count_not_sequence_span() {
+        let detail = loss_details_text(canexus_core::ingest::BatchLoss {
+            source: SourceId::new(1),
+            first_sequence: 10,
+            last_sequence: 30,
+            event_count: 2,
+            reason: canexus_core::ingest::LossReason::QueueFull,
+        });
+        assert!(detail.contains("QueueFull"));
+        assert!(detail.contains("Observations: 2"));
+        assert!(detail.contains("10–30"));
+        assert!(detail.contains("Time/channel: unavailable"));
+    }
 
     #[test]
     fn essential_and_secondary_status_text_are_split() {
