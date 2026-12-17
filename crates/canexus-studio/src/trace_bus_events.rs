@@ -533,7 +533,10 @@ pub(crate) fn separate(
                         let label = format!(
                             "{} · {} · {} · {}",
                             if recorded {
-                                format!("{} ticks ({:?})", event.timestamp.ticks, event.timestamp.domain)
+                                format!(
+                                    "{} ticks ({:?})",
+                                    event.timestamp.ticks, event.timestamp.domain
+                                )
                             } else {
                                 view.time_cell(&event.timestamp)
                             },
@@ -542,7 +545,12 @@ pub(crate) fn separate(
                             event.value.describe(),
                         );
                         if ui
-                            .button(egui::RichText::new(label).color(color(ui, &event.value)))
+                            .add_sized(
+                                [ui.available_width(), height],
+                                egui::Button::new(
+                                    egui::RichText::new(label).color(color(ui, &event.value)),
+                                ),
+                            )
                             .clicked()
                         {
                             selected = Some(*event);
