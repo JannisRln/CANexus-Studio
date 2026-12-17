@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-008 / DEV-010 / DEV-025 — Error frames and developer diagnostics (2026-12-17)
+
+- In Progress; owner/session: ChatGPT Trace diagnostics; branch `fix/DEV-008-error-frame-diagnostics`; base `4721ab7d`. Owns bus-event snapshot loss classification, Trace bus-event presentation and the read-only developer diagnostics window. Scope: `canexus-core/src/can/bus_event.rs`, `canexus-studio/src/trace_bus_events.rs`, Trace and diagnostics-only hunks in `main.rs`, scoped evidence. REQ-TRACE-019/050, REQ-CAN-013. No change to TX authorization, capture hot path or portable workspace schema. Coordinate DEV-013 replay and hardware-provider capability gaps separately.
+- Local checkout unavailable (DNS); Rust toolchain absent. Exact-head workspace and native CI required; no status promotion or hardware qualification.
+
 ## DEV-045 — Isolated Signal Engine and Studio integration (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/ecstatic-ramanujan-9tkjxs`; base PR #502 (`d47b5d8`), merged with main `2fcaa31`. Owned scope: new crates `canexus-firmware-debug` and `canexus-signal-engine`, Core `symbol_search`/`xcp` re-exports and removal of `xcp::hierarchy`, Studio `project_pages/xcp/symbol_index.rs`, `resolution.rs`, `explorer.rs` and XCP tests. No authorization, gate, transport or persistence-format change. Issue #501; REQ-XCP-UX-004/005/014/019, REQ-ELF-002/003. [Architecture and evidence](DEV-045-signal-engine.md).
