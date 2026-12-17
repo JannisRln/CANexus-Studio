@@ -4,6 +4,7 @@
 //! never derive target layout from the host ABI and confer no XCP access.
 
 use crate::dwarf::{is_declaration, Catalog, DieId, Fact, Kind, Node, Number, ResolveError};
+use crate::selector::{Cursor, ResolutionError, Step, SymbolKey};
 use crate::ByteOrder;
 use std::collections::HashSet;
 
@@ -11,6 +12,7 @@ use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LayoutError {
     Resolution(ResolveError),
+    Selection(ResolutionError),
     MissingEvidence,
     Unsupported,
     Conflict,
@@ -22,6 +24,12 @@ pub enum LayoutError {
 impl From<ResolveError> for LayoutError {
     fn from(error: ResolveError) -> Self {
         Self::Resolution(error)
+    }
+}
+
+impl From<ResolutionError> for LayoutError {
+    fn from(error: ResolutionError) -> Self {
+        Self::Selection(error)
     }
 }
 
@@ -363,6 +371,18 @@ pub enum MemberStorage {
     },
 }
 
+/// A normalized static ELF symbol candidate. Never an ECU address or access grant.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ResolvedSymbol<'a> {
+    pub root: DieId,
+    pub member: Option<DieId>,
+    pub address_candidate: u64,
+    pub byte_size: u64,
+    pub ty: TypeLayout<'a>,
+    pub bitfield: Option<BitfieldLayout>,
+    pub const_qualified: bool,
+}
+
 /// Canonical view over the single existing raw graph. No duplicate parser,
 /// persistent addresses, host ABI inference or access authority.
 pub struct TypeGraph<'catalog, 'elf> {
@@ -532,8 +552,10 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
                         continue;
                     }
                     let name = child.name.ok_or(LayoutError::MissingEvidence)?;
-                    let Fact::Value(raw) = child.constant else {
-                        return Err(LayoutError::MissingEvidence);
+                    let raw = match child.constant {
+                        Fact::Value(raw) => raw,
+                        Fact::Missing => return Err(LayoutError::MissingEvidence),
+                        Fact::Unsupported => return Err(LayoutError::Unsupported),
                     };
                     let value = storage.constant(raw, child.constant_bits)?;
                     variants
@@ -615,7 +637,7 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         {
             let layout = self.catalog.member_layout_by_id(owner.id, member.id)?;
             if let Some(alignment) = optional_number(member.alignment)? {
-                if !alignment.is_power_of_two() || layout.byte_offset % alignment != 0 {
+                if !alignment.is_power_of_two() || !layout.byte_offset.is_multiple_of(alignment) {
                     return Err(LayoutError::Conflict);
                 }
             }
@@ -692,6 +714,61 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
             member: member.id,
             type_id,
             layout,
+        })
+    }
+
+    /// Resolve the existing logical selector through static members and array
+    /// elements. Only a terminal bitfield can have non-byte storage.
+    /// No implicit pointer traversal or live ECU binding is introduced.
+    pub fn resolve_symbol(&self, key: &SymbolKey) -> Result<ResolvedSymbol<'elf>, LayoutError> {
+        let mut cursor = Cursor::for_selector(self.catalog, key)?;
+        for (index, step) in key.steps.iter().enumerate() {
+            if let (true, Step::Member { name }) = (index + 1 == key.steps.len(), step) {
+                let parent = cursor.resolved(self.catalog)?;
+                if let MemberStorage::Bits {
+                    member,
+                    type_id,
+                    layout,
+                } = self.member(parent.selected_type(), name.as_bytes())?
+                {
+                    let bytes = layout.byte_size() as u64;
+                    if layout
+                        .byte_offset()
+                        .checked_add(bytes)
+                        .is_none_or(|end| end > parent.byte_size())
+                    {
+                        return Err(LayoutError::OutOfRange);
+                    }
+                    let ty = self.layout(type_id)?;
+                    return Ok(ResolvedSymbol {
+                        root: parent.root().id,
+                        member: Some(member),
+                        address_candidate: parent
+                            .address_candidate()
+                            .checked_add(layout.byte_offset())
+                            .ok_or(LayoutError::OutOfRange)?,
+                        byte_size: bytes,
+                        const_qualified: parent.read_only() || ty.read_only,
+                        ty,
+                        bitfield: Some(layout),
+                    });
+                }
+            }
+            cursor = cursor.step(self.catalog, step)?;
+        }
+        let resolved = cursor.resolved(self.catalog)?;
+        let ty = self.layout(resolved.selected_type())?;
+        if ty.byte_size != resolved.byte_size() {
+            return Err(LayoutError::Conflict);
+        }
+        Ok(ResolvedSymbol {
+            root: resolved.root().id,
+            member: None,
+            address_candidate: resolved.address_candidate(),
+            byte_size: resolved.byte_size(),
+            const_qualified: resolved.read_only() || ty.read_only,
+            ty,
+            bitfield: None,
         })
     }
 
