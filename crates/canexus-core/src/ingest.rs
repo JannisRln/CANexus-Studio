@@ -587,7 +587,10 @@ impl<T> BoundedIngest<T> {
                     reason,
                     first_timestamp: Some(first.timestamp),
                     last_timestamp: Some(last.timestamp),
-                    channel: events.iter().all(|event| event.channel == first.channel).then_some(first.channel),
+                    channel: events
+                        .iter()
+                        .all(|event| event.channel == first.channel)
+                        .then_some(first.channel),
                 });
             }
         }
