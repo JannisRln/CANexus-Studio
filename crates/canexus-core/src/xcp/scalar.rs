@@ -5,6 +5,7 @@
 //! inferred from a symbol's address.
 
 use super::{AddressGranularity, ByteOrder, Command, Session, State, WriteAccess};
+use canexus_firmware_debug::types::{IntegerLayout, IntegerValue, LayoutError};
 
 /// Supported integer storage widths in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,7 +102,27 @@ pub struct Codec {
     order: ByteOrder,
 }
 
+fn integer_error(error: LayoutError) -> CodecError {
+    match error {
+        LayoutError::WrongLength { expected, actual } => CodecError::WrongLength { expected, actual },
+        LayoutError::OutOfRange => CodecError::OutOfRange,
+        LayoutError::Conflict => CodecError::WrongType,
+        _ => CodecError::UnsupportedRepresentation,
+    }
+}
+
 impl Codec {
+    fn integer_layout(self) -> Result<Option<IntegerLayout>, CodecError> {
+        let (width, signed) = match self.kind {
+            ScalarType::Unsigned(width) => (width, false),
+            ScalarType::Signed(width) => (width, true),
+            _ => return Ok(None),
+        };
+        IntegerLayout::new(width.bytes() as u64, signed, self.order)
+            .map(Some)
+            .map_err(integer_error)
+    }
+
     #[must_use]
     pub const fn new(kind: ScalarType, order: ByteOrder) -> Self {
         Self { kind, order }
@@ -139,22 +160,18 @@ impl Codec {
 
     pub fn encode(self, value: RawValue) -> Result<Encoded, CodecError> {
         let len = self.kind.bytes();
+        if let Some(layout) = self.integer_layout()? {
+            let value = match value {
+                RawValue::Unsigned(value) => IntegerValue::Unsigned(value),
+                RawValue::Signed(value) => IntegerValue::Signed(value),
+                _ => return Err(CodecError::WrongType),
+            };
+            let encoded = layout.encode(value).map_err(integer_error)?;
+            let mut bytes = [0; 8];
+            bytes[..len].copy_from_slice(encoded.as_bytes());
+            return Ok(Encoded { bytes, len });
+        }
         let bits = match (self.kind, value) {
-            (ScalarType::Unsigned(width), RawValue::Unsigned(value)) => {
-                if width != Width::Eight && value >= 1u64 << (len * 8) {
-                    return Err(CodecError::OutOfRange);
-                }
-                value
-            }
-            (ScalarType::Signed(width), RawValue::Signed(value)) => {
-                if width != Width::Eight {
-                    let bound = 1i64 << (len * 8 - 1);
-                    if !(-bound..bound).contains(&value) {
-                        return Err(CodecError::OutOfRange);
-                    }
-                }
-                value as u64
-            }
             (ScalarType::Float32, RawValue::Float32Bits(bits)) => u64::from(bits),
             (ScalarType::Float64, RawValue::Float64Bits(bits)) => bits,
             (ScalarType::Bool, RawValue::Bool(value)) => u64::from(value),
@@ -169,6 +186,12 @@ impl Codec {
     }
 
     pub fn decode(self, bytes: &[u8]) -> Result<RawValue, CodecError> {
+        if let Some(layout) = self.integer_layout()? {
+            return layout.decode(bytes).map_err(integer_error).map(|value| match value {
+                IntegerValue::Signed(value) => RawValue::Signed(value),
+                IntegerValue::Unsigned(value) => RawValue::Unsigned(value),
+            });
+        }
         let len = self.kind.bytes();
         if bytes.len() != len {
             return Err(CodecError::WrongLength {
@@ -188,10 +211,8 @@ impl Codec {
             }
         };
         Ok(match self.kind {
-            ScalarType::Unsigned(_) => RawValue::Unsigned(bits),
-            ScalarType::Signed(_) => {
-                let shift = 64 - len * 8;
-                RawValue::Signed(((bits << shift) as i64) >> shift)
+            ScalarType::Unsigned(_) | ScalarType::Signed(_) => {
+                return Err(CodecError::UnsupportedRepresentation);
             }
             ScalarType::Float32 => RawValue::Float32Bits(bits as u32),
             ScalarType::Float64 => RawValue::Float64Bits(bits),
