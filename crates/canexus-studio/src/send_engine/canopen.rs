@@ -1474,7 +1474,23 @@ mod tests {
                 route,
                 prepared,
                 artifact.monitor(),
-                vec!["speed".into()],
+                vec![canexus_core::measurement::xcp::XcpSignalDescriptor {
+                    key: canexus_core::measurement::xcp::XcpSignalKey::new(
+                        "fixture".into(),
+                        None,
+                        route.channel,
+                        route.master,
+                        route.slave,
+                        canexus_core::xcp::metadata::SymbolKey {
+                            root: "speed".into(),
+                            unit: Some("motor.c".into()),
+                            scope: Some(vec![]),
+                            steps: vec![],
+                        },
+                    )
+                    .unwrap(),
+                    unit: String::new(),
+                }],
             );
             let target = Probe {
                 mode: Mode::Dynamic(ListSpec { list: 0, ..SPEC }, plan.id),
