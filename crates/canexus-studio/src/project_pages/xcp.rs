@@ -3,6 +3,7 @@
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
 mod dynamic;
+mod ecu_create;
 mod explorer;
 mod link;
 mod link_check;
@@ -323,6 +324,7 @@ struct Runtime {
     job: Option<Job>,
     message: Option<String>,
     focus: Option<usize>,
+    ecu_create: Option<ecu_create::Draft>,
 }
 
 /// Portable, backwards-compatible configuration of the existing XCP widget.
@@ -1047,6 +1049,9 @@ impl XcpView {
             self.link_adopt();
             state = runtime.borrow_mut();
         }
+        if matches!(state.tab, Tab::Setup | Tab::Link) {
+            self.ecu_creation_controls(ui, &mut state, project);
+        }
         self.poll(&mut state, project);
         state.check.dynamic.refresh(project, self);
         if state.tab != Tab::Link {
@@ -1271,6 +1276,60 @@ impl XcpView {
                 state.message = None;
             }
             Err(message) => state.message = Some(message),
+        }
+    }
+
+    /// Project configuration only; the physical route remains independently authorized.
+    fn ecu_creation_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut Runtime,
+        project: &mut ProjectUi,
+    ) {
+        if let Some(opened) = project.open_project() {
+            ui.horizontal_wrapped(|ui| {
+                if components::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Add ECU…",
+                    !project.workspace_busy() && state.ecu_create.is_none(),
+                )
+                .clicked()
+                {
+                    state.ecu_create = Some(ecu_create::Draft::new(opened));
+                }
+                let pending = project.symbol_catalog().map_or(0, |catalog| {
+                    catalog
+                        .files()
+                        .keys()
+                        .filter(|id| {
+                            id.0 == canexus_project::discovery::Kind::Ecus
+                                && !opened.objects.files().contains_key(*id)
+                        })
+                        .count()
+                });
+                if pending > 0 {
+                    components::status(
+                        ui,
+                        StatusKind::Info,
+                        &format!("{pending} new ECU draft(s) — Save Project to publish"),
+                    );
+                }
+            });
+            if state.tab == Tab::Link {
+                self.context_controls(ui, opened);
+                components::note(
+                    ui,
+                    "ECU context is a logical project reference. The physical session uses the explicit CAN route below.",
+                );
+            }
+        }
+        if state
+            .ecu_create
+            .as_mut()
+            .is_some_and(|draft| draft.show(ui, project))
+        {
+            state.ecu_create = None;
         }
     }
 

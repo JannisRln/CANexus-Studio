@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-025 — Native Add XCP ECU (2026-12-17)
+
+- In Progress; owner/session: XCP ECU creation; branch `feat/DEV-025-add-xcp-ecu`; refreshed base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Scope: XCP creation dialog, shared project object draft and focused tests; REQ-XCP-UX-002/017/018 and REQ-GIT-011/012 partial. Reuse DEV-029 object publication; no transport authorization or dependency changes.
+- Implemented native Add ECU in XCP setup and Session Manager; portable ID, optional ELF/A2L, optional Classic-CAN logical route, typed parser validation, manual connection default. Shared ObjectEdit is staged in memory and published only by Save Project, with duplicate/no-clobber checks. Added focused draft parsing and save/discard/reopen tests. Newly referenced firmware requires explicit project reload; the existing session route remains independently configured and authorized. Local Rust and network checkout unavailable; exact-head workspace/native CI required. No manual GUI/hardware evidence or status promotion.
+- Initial Windows/Linux CI [50042590645](https://github.com/JannisRln/CANexus-Studio/actions/runs/50042590645) failed formatting only; applied the exact rustfmt diagnostic in `ecu_create.rs`. Fresh exact-candidate checks required.
 ## DEV-043 — Canonical firmware integer and bitfield types (2026-12-17)
 
 - In Progress; owner/session: ChatGPT; branch `feat/DEV-043-canonical-firmware-types`; base `4721ab7d`. Scope: `canexus-firmware-debug` DWARF facts, canonical type and read-only codec APIs, independent fixtures, Core XCP scalar integer codec reuse; REQ-FW-001/004/005/006/010 and F01/F03/F04/F05 partial. Reuse the parser extracted by #505; no changes to DEV-044, project schema, XCP permission, physical access or external provider ABI. Exact-head platform CI and independent review required; no requirement status promotion.
