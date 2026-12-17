@@ -27,7 +27,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stro
 use serde::{Deserialize, Serialize};
 
 use crate::signal_store::{
-    classify, Freshness, Sample, Series, SignalHub, StoreState, STALE_AFTER_S,
+    Freshness, Sample, Series, SignalHub, StoreState,
 };
 
 /// Shortest and longest visible time span in seconds.
@@ -200,7 +200,7 @@ pub enum LaneMode {
 /// Stable signal binding, independent of the catalog's runtime import ID.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SignalBinding {
+pub(crate) struct DbcSignalBinding {
     /// Absolute DBC path, or None for the bundled demo.
     pub(crate) path: Option<PathBuf>,
     /// None means all channels; otherwise the exact configured channel.
@@ -210,7 +210,7 @@ pub(crate) struct SignalBinding {
     pub(crate) signal: String,
 }
 
-impl SignalBinding {
+impl DbcSignalBinding {
     pub(crate) fn can_id(&self) -> Option<CanId> {
         if self.extended {
             CanId::extended(self.message)
@@ -227,6 +227,44 @@ impl SignalBinding {
                 .path
                 .as_ref()
                 .is_none_or(|path| path.is_absolute() && path.as_os_str().len() <= 8192)
+    }
+}
+
+/// A portable provider-specific object selection. DBC and XCP have distinct,
+/// strict field sets; neither uses the other provider's IDs as placeholders.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum SignalBinding {
+    Dbc(DbcSignalBinding),
+    Xcp(canexus_core::measurement::xcp::XcpSignalBinding),
+}
+
+impl SignalBinding {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Dbc(binding) => binding.valid(),
+            Self::Xcp(binding) => binding.resolve().is_some(),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Dbc(binding) => format!(
+                "{} · {} · 0x{:X} {} · {}",
+                binding.path.as_ref().map_or_else(
+                    || "Bundled demo".to_owned(),
+                    |path| path.display().to_string(),
+                ),
+                binding.channel.map_or_else(
+                    || "all channels".to_owned(),
+                    |channel| format!("channel {channel}"),
+                ),
+                binding.message,
+                if binding.extended { "extended" } else { "standard" },
+                binding.signal,
+            ),
+            Self::Xcp(binding) => binding.label(),
+        }
     }
 }
 
@@ -738,7 +776,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             samples: series.len(),
             invalid: series.invalid(),
             evicted: series.evicted(),
-            freshness: classify(state.effective_age(series), STALE_AFTER_S),
+            freshness: state.freshness(series),
         });
     }
     for meta in state
@@ -771,12 +809,20 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 meta.key.source_label()
             ),
             unit: meta.unit.clone(),
-            readout: "no data".to_owned(),
+            readout: if state.object_available(&meta.key) {
+                "no data".to_owned()
+            } else {
+                "unavailable".to_owned()
+            },
             sample: None,
             samples: 0,
             invalid: 0,
             evicted: 0,
-            freshness: Freshness::NoData,
+            freshness: if state.object_available(&meta.key) {
+                Freshness::NoData
+            } else {
+                Freshness::Unavailable
+            },
         });
     }
     Capture {
@@ -1024,6 +1070,8 @@ impl PlotState {
                         }
                         if entry.freshness == Freshness::Stale {
                             ds::status(ui, StatusKind::Warning, "Stale");
+                        } else if entry.freshness == Freshness::Unavailable {
+                            ds::status(ui, StatusKind::Warning, "Unavailable");
                         } else if entry.freshness == Freshness::NoData {
                             ds::status(ui, StatusKind::Neutral, "No data");
                         }
