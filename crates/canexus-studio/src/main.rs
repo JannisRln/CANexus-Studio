@@ -2157,7 +2157,23 @@ impl Panels<'_> {
                     .auto_shrink([true, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            trace_bus_events::loss_status(ui, snapshot.bus_events.dropped);
+                            trace_bus_events::loss_status(ui, snapshot.bus_events.upstream_dropped);
+                            if snapshot.receiver_loss != 0 || snapshot.rejected != 0 {
+                                ds::status(
+                                    ui,
+                                    StatusKind::Warning,
+                                    &format!(
+                                        "Capture drops: {}",
+                                        snapshot.receiver_loss.saturating_add(snapshot.rejected)
+                                    ),
+                                );
+                            }
+                            if snapshot.bus_events.evicted != 0 {
+                                ui.label(format!(
+                                    "Bus history evicted: {}",
+                                    snapshot.bus_events.evicted
+                                ));
+                            }
                             if let Some(text) = &trace.unseen_label {
                                 ui.label(text);
                             }
@@ -2775,6 +2791,19 @@ impl Panels<'_> {
                 Ok(rows) => rows,
                 Err(error) => {
                     ui.label(error);
+                    let events = trace.bus_events.filter(&snapshot.bus_events.events);
+                    if let Some(event) = trace_bus_events::separate(
+                        ui,
+                        &events,
+                        mode,
+                        &view,
+                        snapshot.replay_page_probe.is_some(),
+                    ) {
+                        trace.selected = None;
+                        trace.expansion.clear_signal_focus();
+                        trace.bus_events.selected = Some(event);
+                        *inspector_source = *panel;
+                    }
                     return;
                 }
             };
@@ -2834,15 +2863,54 @@ impl Panels<'_> {
                 let active = trace_tools::TraceTools::is_active(ui.ctx(), *panel);
                 trace.bookmarks.borrow_mut().shortcut(ui.ctx(), *panel, active, selected);
             }
+            if mode == TraceMode::Chronological
+                && (snapshot.last_rejection.is_some() || snapshot.last_receiver_loss.is_some())
+            {
+                ui.collapsing("Capture loss evidence — latest per cause", |ui| {
+                    ui.label("Lost observation timestamps, not the instant the queue overflowed.");
+                    for (title, loss) in [
+                        ("Producer rejection", snapshot.last_rejection),
+                        ("Receiver loss", snapshot.last_receiver_loss),
+                    ] {
+                        if let Some(loss) = loss {
+                            ds::status(ui, StatusKind::Warning, title);
+                            ui.label(loss_details_text(loss));
+                        }
+                    }
+                });
+            }
             // Bus events are merged into the visible slice by timestamp; an
             // empty slice keeps the frame rows untouched.
             let descending = trace.controls.get(mode).descending;
-            let candidate = if trace.bus_events.merges(mode, trace.controls.get(mode)) {
-                trace_bus_events::window(snapshot)
+            let merge_enabled = snapshot.replay_page_probe.is_none()
+                && trace.bus_events.merges(mode, trace.controls.get(mode));
+            let candidate = if merge_enabled {
+                trace.bus_events.filter(trace_bus_events::window(snapshot))
             } else {
-                &[]
+                std::borrow::Cow::Borrowed(&[][..])
             };
-            let bus_slice = trace.bus_events.visible_events(&rows, candidate, descending);
+            let bus_slice = trace.bus_events.visible_events(&rows, &candidate, descending);
+            // Do not assign arbitrary timestamps or message IDs to bus events.
+            // If merging is unsafe or incompatible with the frame query, keep
+            // the retained events available in an independently labelled section.
+            if !merge_enabled
+                || (!candidate.is_empty() && bus_slice.is_empty())
+                || (snapshot.rows.is_empty() && snapshot.retained != 0)
+            {
+                let events = trace.bus_events.filter(&snapshot.bus_events.events);
+                if let Some(event) = trace_bus_events::separate(
+                    ui,
+                    &events,
+                    mode,
+                    &view,
+                    snapshot.replay_page_probe.is_some(),
+                ) {
+                    trace.selected = None;
+                    trace.expansion.clear_signal_focus();
+                    trace.bus_events.selected = Some(event);
+                    *inspector_source = *panel;
+                }
+            }
             let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
             if merged.is_empty() {
                 // A zero-row Trace keeps its ordinary toolbar and column headers.
@@ -4015,6 +4083,7 @@ struct App {
     /// Latest Bus Statistics of the running or last capture (REQ-CAN-013);
     /// cleared when a new capture starts.
     bus_stats: bus_stats::BusStatsSnapshot,
+    developer_diagnostics_open: bool,
     /// Timeout policy of the live message timing table (DEV-032).
     timing_choice: msg_timing::TimeoutChoice,
     recording: recording_ui::RecordingUi,
@@ -4592,6 +4661,7 @@ impl App {
             trigger: trigger_panel::TriggerPanel::new(),
             trigger_last: None,
             bus_stats: bus_stats::BusStatsSnapshot::default(),
+            developer_diagnostics_open: false,
             timing_choice: msg_timing::TimeoutChoice::default(),
             recording: recording_ui::RecordingUi::new(),
             spill: spill_ui::SpillUi::new(),
@@ -5208,7 +5278,7 @@ impl App {
     }
 
     /// Keep critical acquisition loss and diagnostic access outside the scrolling detail strip.
-    fn shell_diagnostics(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+    fn shell_diagnostics(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         let error = self.error.as_deref().or(snapshot.error.as_deref());
         let project_error = self.project.error();
         let spill_error = self.spill_pager.error();
@@ -5229,7 +5299,12 @@ impl App {
         } else {
             ToolbarIcon::Pulse
         };
+        let mut open_developer = false;
         ds::icon_menu(ui, icon, label, |ui| {
+            if ui.button("Developer diagnostics…").clicked() {
+                open_developer = true;
+                ui.close();
+            }
             ui.label("Current application diagnostics");
             if let Some(error) = self.error.as_deref() {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -5275,6 +5350,89 @@ impl App {
                 ui.label("Waiting for previous capture memory release");
             }
         });
+        if open_developer {
+            self.developer_diagnostics_open = true;
+        }
+    }
+
+    /// Developer-only details are read-only and use already published snapshots.
+    fn developer_diagnostics_window(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
+        if !self.developer_diagnostics_open {
+            return;
+        }
+        let recording = self.recording.recording_view();
+        let mut open = self.developer_diagnostics_open;
+        egui::Window::new("Developer diagnostics")
+            .id(egui::Id::unique("developer-diagnostics"))
+            .open(&mut open)
+            .default_width(550.0)
+            .default_height(420.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.label(format!("Trace source generation: {}", snapshot.epoch));
+                ui.label("Capture counters are session-wide unless marked per channel.");
+                if self.recording.is_offline_open() {
+                    ui.label("Trace is offline. Channel statistics and recording counters below describe the last or current live measurement, not this file.");
+                }
+                ui.separator();
+                ui.heading("CAN bus — live channel statistics");
+                if self.bus_stats.channels.is_empty() {
+                    ui.label("No channel statistics available.");
+                }
+                for channel in &self.bus_stats.channels {
+                    ui.strong(format!("CAN {} — {}", u64::from(channel.channel) + 1, channel.label));
+                    ui.label(format!("Received: {} · TX echoes: {}", channel.rx_total, channel.tx_total));
+                    if let Some(controller) = channel.controller {
+                        ui.label(format!("CAN error frames: {}", controller.error_frames));
+                        if controller.chip_state_reports == 0 {
+                            ui.label("TEC / REC: not reported");
+                        } else {
+                            ui.label(format!("TEC: {} · REC: {}", controller.tx_errors, controller.rx_errors));
+                        }
+                        ui.label(format!("Controller state: {:?} · Driver overflow reports: {}", controller.state, controller.driver_overflow_reports));
+                    } else {
+                        ui.label("Controller error counters and driver overflow reports unavailable.");
+                    }
+                }
+                ui.separator();
+                ui.heading("Capture integrity");
+                ui.label(format!("Accepted frames: {}", snapshot.accepted));
+                ui.label(format!("Capture receiver drops: {}", snapshot.receiver_loss));
+                ui.label(format!("Memory rejected frames: {}", snapshot.rejected));
+                ui.label(format!("Bus event queue drops: {}", snapshot.bus_events.upstream_dropped));
+                if let Some(pressure) = snapshot.pressure {
+                    capture_pressure_status(ui, pressure);
+                }
+                ui.label(self.managed_ram_text());
+                ui.label("Capture drops are not CAN errors. Timestamps refer to lost observations, not the instant of loss. Channel is shown only when unambiguous.");
+                for (title, loss) in [
+                    ("Last producer rejection", snapshot.last_rejection),
+                    ("Last receiver loss", snapshot.last_receiver_loss),
+                ] {
+                    if let Some(loss) = loss {
+                        ui.strong(title);
+                        ui.label(loss_details_text(loss));
+                    }
+                }
+                ui.separator();
+                ui.heading("Trace history — retention, not capture loss");
+                ui.label(format!("Retained frames: {} · Evicted frames: {}", snapshot.retained, snapshot.evicted));
+                ui.label(format!("Retained bus events: {} · Evicted bus events: {}", snapshot.bus_events.events.len(), snapshot.bus_events.evicted));
+                if snapshot.replay_page_probe.is_some() {
+                    ui.label("Recorded bus-event overview is independent of the playback position. Earlier records remain on disk.");
+                }
+                if let Some(spill) = &snapshot.spill {
+                    ui.label(spill_ui::health_text(&spill.stats()));
+                }
+                ui.separator();
+                ui.heading("Recorder — independent of Trace");
+                ui.label(recording_ui::recording_status_text(&recording));
+                if let Some(error) = &recording.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.label("Driver overflow reports are reports, not a count of lost frames.");
+            });
+        self.developer_diagnostics_open = open;
     }
 
     /// Theme and density label shared by the launcher and the application status bar.
@@ -7925,6 +8083,7 @@ impl eframe::App for App {
         self.plugins.window(ui.ctx());
         self.setup_window(ui.ctx(), &snapshot);
         self.recording.dialogs(ui.ctx());
+        self.developer_diagnostics_window(ui.ctx(), &snapshot);
         self.recording.open_status(ui);
         if self.source_choice == SourceChoice::Vector && self.capture.is_none() {
             if let Err(reason) = self.hardware_request() {
@@ -8506,6 +8665,40 @@ impl eframe::App for App {
     }
 }
 
+/// Describe only observed loss evidence; IDs delimit a batch, not a dense interval.
+fn loss_details_text(loss: canexus_core::ingest::BatchLoss) -> String {
+    let stamp = |value: Option<canexus_core::time::EventTimestamp>| {
+        value.map_or_else(
+            || "unavailable".into(),
+            |ts| {
+                format!(
+                    "{} ticks · {:?} · {}/{} ns/tick · {:?}",
+                    ts.ticks,
+                    ts.domain,
+                    ts.resolution.numerator_ns(),
+                    ts.resolution.denominator(),
+                    ts.quality
+                )
+            },
+        )
+    };
+    let channel = loss.channel.map_or_else(
+        || "mixed or unavailable".into(),
+        |channel| format!("CAN {}", u64::from(channel.get()) + 1),
+    );
+    format!(
+        "Reason: {:?} · Source: {:?} · Observations: {} · Sequence bounds: {}–{} · Channel: {}\nFirst observation: {}\nLast observation: {}",
+        loss.reason,
+        loss.source,
+        loss.event_count,
+        loss.first_sequence,
+        loss.last_sequence,
+        channel,
+        stamp(loss.first_timestamp),
+        stamp(loss.last_timestamp),
+    )
+}
+
 /// Distinguish acquisition losses from ordinary history eviction.
 fn acquisition_loss_status(ui: &mut egui::Ui, snapshot: &Snapshot) {
     let label = format!(
@@ -8518,7 +8711,7 @@ fn acquisition_loss_status(ui: &mut egui::Ui, snapshot: &Snapshot) {
         StatusKind::Neutral
     };
     let response = ds::status(ui, kind, &label);
-    response.on_hover_text("Acquisition loss counters; Trace retention eviction is separate.");
+    response.on_hover_text("Memory rejection and capture receiver queue drops are acquisition losses. They are not CAN Error Frames or ordinary Trace history eviction.");
 }
 
 /// Essential project-first counters: accepted events and acquisition losses.
@@ -8557,14 +8750,14 @@ fn essential_counters_job(ui: &egui::Ui, snapshot: &Snapshot) -> egui::text::Lay
 /// Secondary engineering details shown in the counter tooltip.
 fn secondary_details_text(snapshot: &Snapshot) -> String {
     let mut text = format!(
-        "RAM rejection and queue loss are acquisition losses. Trace evicted {} is history retention.",
-        snapshot.evicted
+        "RAM rejection and queue loss are acquisition losses, not CAN Error Frames. Trace evicted {} is history retention. Bus event queue drops: {}. Bus history evicted: {}.",
+        snapshot.evicted, snapshot.bus_events.upstream_dropped, snapshot.bus_events.evicted
     );
     if let Some(pressure) = snapshot.pressure {
         text.push('\n');
         text.push_str(&capture_pressure_text(pressure));
     }
-    text.push_str("\nFull details: Diagnostics menu.");
+    text.push_str("\nFull details: Diagnostics menu → Developer diagnostics.");
     text
 }
 
@@ -8811,6 +9004,25 @@ mod tests {
         SourceId,
     };
     use craft_ui::docking::Floating;
+
+    #[test]
+    fn loss_details_report_count_not_sequence_span() {
+        let detail = loss_details_text(canexus_core::ingest::BatchLoss {
+            source: SourceId::new(1),
+            first_sequence: 10,
+            last_sequence: 30,
+            event_count: 2,
+            reason: canexus_core::ingest::LossReason::QueueFull,
+            first_timestamp: None,
+            last_timestamp: None,
+            channel: None,
+        });
+        assert!(detail.contains("QueueFull"));
+        assert!(detail.contains("Observations: 2"));
+        assert!(detail.contains("10–30"));
+        assert!(detail.contains("First observation: unavailable"));
+        assert!(detail.contains("Channel: mixed or unavailable"));
+    }
 
     #[test]
     fn essential_and_secondary_status_text_are_split() {

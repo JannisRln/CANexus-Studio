@@ -159,8 +159,12 @@ impl CanBusEvent {
 pub struct BusEventSet {
     /// Retained events, ascending by hardware ticks (stable for ties).
     pub events: Arc<[Observed<CanBusEvent>]>,
-    /// Events dropped because a bounded queue or this ring was full.
+    /// Combined unavailable events (queue drops plus history eviction).
     pub dropped: u64,
+    /// Events lost before reaching the history ring.
+    pub upstream_dropped: u64,
+    /// Previously captured events evicted by the bounded history ring.
+    pub evicted: u64,
 }
 
 /// Bounded store of bus events of one capture session. Pushing into a full
@@ -252,6 +256,8 @@ impl BusEventRing {
         BusEventSet {
             events: events.into(),
             dropped: self.dropped(),
+            upstream_dropped: self.upstream_dropped,
+            evicted: self.overflowed,
         }
     }
 }
@@ -342,6 +348,8 @@ mod tests {
         assert_eq!(ring.dropped(), 6);
         let set = ring.snapshot();
         assert_eq!(set.dropped, 6);
+        assert_eq!(set.upstream_dropped, 4);
+        assert_eq!(set.evicted, 2);
         let ticks: Vec<_> = set.events.iter().map(|e| e.timestamp.ticks).collect();
         assert_eq!(ticks, [2, 3, 4]);
         // The memory bound never moves.

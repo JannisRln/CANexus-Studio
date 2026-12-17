@@ -24,10 +24,12 @@ static_assert(sizeof(Device) == 16);
 static_assert(sizeof(Timing) == 44);
 static_assert(sizeof(Record) == 80);
 
-// ABI revision 2.
+// ABI revision 3.
 //
 // Read status values: 0 empty/success, 1 frame, 2 overflow (count unknown),
-// 3 bus health, 4 other event, -1 fatal.
+// 3 bus health, 4 other event, 5 PCAN error report, -1 fatal.
+// Result 5: Record.ticks = hardware microseconds, id = PCAN error class,
+// data[0] = direction (0 TX, 1 RX). Class 0 is counter-only, not an error frame.
 // Open modes: CX_MODE_LISTEN_ONLY never transmits; CX_MODE_TRANSMIT opens the
 // channel with exclusive configuration rights and normal (acknowledging)
 // output: the controller ACKs other nodes' frames from open on, even while

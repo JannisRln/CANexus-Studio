@@ -1,5 +1,14 @@
 # Implementation status
 
+## DEV-008 / DEV-010 / DEV-025 — Error frames and developer diagnostics (2026-12-17)
+
+- In Progress; owner/session: ChatGPT Trace diagnostics; branch `fix/DEV-008-error-frame-diagnostics`; base `4721ab7d`. Owns bus-event snapshot loss classification, Trace bus-event presentation and the read-only developer diagnostics window. Scope: `canexus-core/src/can/bus_event.rs`, `canexus-studio/src/trace_bus_events.rs`, Trace and diagnostics-only hunks in `main.rs`, scoped evidence. REQ-TRACE-019/050, REQ-CAN-013. No change to TX authorization, capture hot path or portable workspace schema. Coordinate DEV-013 replay and hardware-provider capability gaps separately.
+- Local checkout unavailable (DNS); Rust toolchain absent. Exact-head workspace and native CI required; no status promotion or hardware qualification.
+
+- CI recovery 2026-12-17: refreshed against main `c9689a14`; preserved the integrated Database Inspector and DBC override changes. Previous native/mock, desktop, layout recovery, script and diagnostic smoke passed at `c5589966`; workspace formatting failed and the exact reported changes were applied. No qualification is claimed for the refreshed candidate.
+
+- Exact head `dbfd403c` passed all six CI workflows (workspace 49993277859, desktop 49993277794, recovery 49993277835, hardware ABI 49993277871, scripts 49993277890, smoke 49993277873). Refreshed against main `1a899850` after DEV-044 integration; preserve live/replay feed binding and retirement and XCP measurement delivery. New exact-head checks required; physical and replay qualification holds unchanged.
+
 ## DEV-044 — Central measurement engine: consolidated DBC and XCP increment (2026-12-17)
 
 - In Progress; owner/session: ChatGPT; consolidated PR #507, branch `feat/DEV-044-xcp-measurement-provider`; main base `c9689a14e0a69ffd338f758957ca8043fd5bf27b`. Includes all commits of #499 and #503 (verified ancestor heads `e5d55cd`, `0ca77b1`); those PRs are superseded, not separately merged. DEV-028 Done; DEV-011 ongoing. Scope: common measurement identity and history, subscriptions, existing DBC capture/replay and authorized XCP DAQ, Graphics/Numeric bindings, regression tests. No TX authorization change or competing ECU runtime.

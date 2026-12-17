@@ -56,8 +56,23 @@ fn dynamic_driver_lifecycle() {
     };
     assert_eq!(third.timestamp.quality, TimestampQuality::Discontinuous);
     assert!(matches!(port.poll(), Ok(Poll::BusStatus(8))));
-    // ABI 2 carries no event payload: shim adapters report no typed bus event.
     assert!(port.take_bus_event().is_none());
+    assert!(matches!(port.poll(), Ok(Poll::BusStatus(0))));
+    let event = port.take_bus_event().expect("typed PCAN error frame");
+    assert_eq!(event.channel, channel);
+    assert_eq!(event.timestamp.elapsed_ns(), Some(70_000));
+    assert_eq!(event.direction, canexus_core::event::EventDirection::Rx);
+    assert_eq!(
+        event.value,
+        canexus_core::can::bus_event::CanBusEvent::ErrorFrame {
+            kind: canexus_core::can::bus_event::CanErrorKind::Stuff,
+        }
+    );
+    assert_eq!(port.bus_health().error_frames, 1);
+    assert!(port.take_bus_event().is_none());
+    assert!(matches!(port.poll(), Ok(Poll::BusStatus(0))));
+    assert!(port.take_bus_event().is_none());
+    assert_eq!(port.bus_health().error_frames, 1);
     assert!(matches!(port.poll(), Ok(Poll::Empty)));
     assert!(matches!(port.poll(), Err(Error::Driver(99))));
     assert!(matches!(port.poll(), Err(Error::Faulted)));
@@ -123,11 +138,11 @@ fn worker_routes_frames_and_reports_driver_loss_out_of_band() {
     assert_eq!(health.received_frames, 3);
     assert_eq!(health.submitted_frames, 3);
     assert_eq!(health.driver_overflow_reports, 1);
-    assert_eq!(health.bus_status_reports, 1);
-    // Shim adapters surface no typed bus events (nothing queued, nothing lost).
+    assert_eq!(health.bus_status_reports, 3);
+    assert_eq!(health.bus.error_frames, 1);
     let mut seen = 0;
     worker.drain_bus_events(16, |_| seen += 1);
-    assert_eq!((seen, worker.bus_events_dropped()), (0, 0));
+    assert_eq!((seen, worker.bus_events_dropped()), (1, 0));
     assert_eq!(health.fault, Some(Fault::Driver(99)));
     assert_eq!(health.close_fault, None);
     assert_eq!(session.stop().sources[0].ingest.accepted_events, 3);

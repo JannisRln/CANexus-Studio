@@ -538,6 +538,7 @@ pub(crate) fn open_import_in(
             channels: Some(SourceChannels::observed(&interfaces)),
         },
         warnings,
+        bus_events: Default::default(),
     })
 }
 

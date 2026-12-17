@@ -1260,18 +1260,18 @@ impl<T> Subscriber<T> {
         let events = batch.events();
         let (first, last, count) = if let Some(channel) = self.channel {
             let mut matching = events.iter().filter(|event| event.channel == channel);
-            let first = matching.next().expect("queued batch has a match").id;
+            let first = matching.next().expect("queued batch has a match");
             let mut last = first;
             let mut count = 1;
             for event in matching {
-                last = event.id;
+                last = event;
                 count += 1;
             }
             (first, last, count)
         } else {
             (
-                events.first().expect("published batch is nonempty").id,
-                events.last().expect("published batch is nonempty").id,
+                events.first().expect("published batch is nonempty"),
+                events.last().expect("published batch is nonempty"),
                 batch.len(),
             )
         };
@@ -1285,11 +1285,19 @@ impl<T> Subscriber<T> {
         stats.dropped_batches = stats.dropped_batches.saturating_add(1);
         stats.dropped_events = stats.dropped_events.saturating_add(count as u64);
         stats.last_loss = Some(BatchLoss {
-            source: first.source,
-            first_sequence: first.sequence,
-            last_sequence: last.sequence,
+            source: first.id.source,
+            first_sequence: first.id.sequence,
+            last_sequence: last.id.sequence,
             event_count: count,
             reason,
+            first_timestamp: Some(first.timestamp),
+            last_timestamp: Some(last.timestamp),
+            channel: self.channel.or_else(|| {
+                events
+                    .iter()
+                    .all(|event| event.channel == first.channel)
+                    .then_some(first.channel)
+            }),
         });
     }
 }
