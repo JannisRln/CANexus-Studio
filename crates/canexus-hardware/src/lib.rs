@@ -464,8 +464,9 @@ impl Handle for ShimHandle {
                     2 => CanErrorKind::Form,
                     4 => CanErrorKind::Stuff,
                     8 => CanErrorKind::Other,
-                    code => u8::try_from(code)
-                        .map_or(CanErrorKind::Unspecified, CanErrorKind::Unknown),
+                    code => {
+                        u8::try_from(code).map_or(CanErrorKind::Unspecified, CanErrorKind::Unknown)
+                    }
                 };
                 self.pending_event = Some(RawBusEvent {
                     ticks: out.ticks,
