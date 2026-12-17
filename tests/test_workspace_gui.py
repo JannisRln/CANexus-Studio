@@ -182,7 +182,7 @@ class WorkspaceGuiTests(unittest.TestCase):
         self.assertEqual(selected["package"], "craft-ui")
         git, revision = selected["git"], selected["rev"]
         self.assertEqual(git, "https://github.com/storytold/craft-libs.git")
-        for name in ("craft-behavior", "craft-host", "craft-theme", "craft-window"):
+        for name in ("craft-behavior", "craft-host", "craft-dialogs", "craft-theme", "craft-window"):
             self.assertEqual((desktop[name]["git"], desktop[name]["rev"]), (git, revision))
         current = f"git+{git}?rev={revision}#{revision}"
         old_revision = "249a41bd9306a1b34330ac94e596a1a8b881378a"

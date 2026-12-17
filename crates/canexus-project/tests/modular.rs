@@ -140,6 +140,83 @@ fn parallel_additions_edits_and_rebuild_keep_git_clean() {
 }
 
 #[test]
+fn moved_project_reopens_and_saves_without_using_the_old_location() {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = tmp.path().join("original");
+    let moved = tmp.path().join("relocated");
+    fs::create_dir(&original).unwrap();
+    init(&original, "");
+    write_set(&original, "engine", "Engine");
+    fs::create_dir(original.join("build")).unwrap();
+    fs::write(original.join("build/app.elf"), b"original build").unwrap();
+
+    let mut portable_files = vec![PathBuf::from("canexus.toml")];
+    portable_files.extend(
+        Kind::ALL
+            .into_iter()
+            .map(|kind| PathBuf::from(format!("canexus/{}/engine.toml", kind.key()))),
+    );
+    let snapshot: Vec<_> = portable_files
+        .iter()
+        .map(|path| fs::read(original.join(path)).unwrap())
+        .collect();
+    fs::rename(&original, &moved).unwrap();
+    // An identically named build at the former location must never satisfy
+    // the moved project's resource lookup.
+    fs::create_dir_all(original.join("build")).unwrap();
+    fs::write(original.join("build/app.elf"), b"unrelated build").unwrap();
+
+    let manifest = moved.join("canexus.toml");
+    let (loaded, mut edit) = WorkspaceEdit::open_project(&manifest).unwrap();
+    assert_eq!(loaded.objects.files().len(), 5);
+    assert_eq!(loaded.resources.len(), 1);
+    assert_eq!(loaded.resources[0].path, moved.join("build/app.elf"));
+    assert_eq!(
+        loaded.resources[0].status,
+        canexus_project::ResourceStatus::Present
+    );
+    let expected = page("engine", "Engine");
+    assert!(edit.workspace().unwrap().same_portable_layout(&expected));
+
+    fs::remove_file(moved.join("build/app.elf")).unwrap();
+    let missing = edit.discard_draft().unwrap();
+    assert_eq!(missing.resources[0].path, moved.join("build/app.elf"));
+    assert_eq!(
+        missing.resources[0].status,
+        canexus_project::ResourceStatus::Missing
+    );
+    let draft = edit.saved_draft().unwrap();
+    let report = edit.save_project(&draft).unwrap();
+    assert!(report.is_complete());
+    assert!(report.files.is_empty());
+
+    fs::write(moved.join("build/app.elf"), b"rebuilt firmware").unwrap();
+    let restored = load(&manifest).unwrap();
+    assert_eq!(
+        restored.resources[0].status,
+        canexus_project::ResourceStatus::Present
+    );
+    let mut objects = ObjectEdit::shared(&manifest).unwrap();
+    for (key, file) in restored.objects.files() {
+        objects
+            .stage(key.clone(), Some(file.text.parse().unwrap()))
+            .unwrap();
+    }
+    objects.save().unwrap();
+    assert!(objects.outcomes().is_empty());
+
+    for (path, expected) in portable_files.iter().zip(snapshot) {
+        assert_eq!(fs::read(moved.join(path)).unwrap(), expected);
+        assert!(!original.join(path).exists());
+    }
+    assert_eq!(
+        fs::read(original.join("build/app.elf")).unwrap(),
+        b"unrelated build"
+    );
+    assert!(!moved.join(".git").exists());
+}
+
+#[test]
 fn multiple_roots_preserve_origin_comments_and_dirty_conflicts() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

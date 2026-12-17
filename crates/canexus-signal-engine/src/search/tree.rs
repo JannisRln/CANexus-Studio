@@ -169,7 +169,12 @@ impl Tree<'_, '_, '_> {
             let size = ix.size[element as usize];
             let len = self.worker.path.len();
             let mut ords = [0u64; 32];
-            for linear in 0..shape.count {
+            let count = if self.worker.generic_arrays() {
+                shape.count.min(1)
+            } else {
+                shape.count
+            };
+            for linear in 0..count {
                 if self.cut.is_some() {
                     break;
                 }
@@ -177,7 +182,11 @@ impl Tree<'_, '_, '_> {
                 let mut delta = n.delta;
                 for k in 0..rank {
                     self.worker.path.push('[');
-                    push_decimal(&mut self.worker.path, ords[k]);
+                    if self.worker.generic_arrays() {
+                        self.worker.path.push('*');
+                    } else {
+                        push_decimal(&mut self.worker.path, ords[k]);
+                    }
                     self.worker.path.push(']');
                     delta = delta.wrapping_add(ords[k].wrapping_mul(strides[k]));
                 }

@@ -25,7 +25,7 @@ const OTHER: u32 = 44;
 /// Mask with the bits of all ten decimal digits.
 pub const DIGITS: u64 = 0x3ff << DIGIT0;
 /// Superset mask of any formatted array index suffix such as `[12][3]`.
-pub const INDEX_SUFFIX: u64 = DIGITS | (1 << OPEN) | (1 << CLOSE);
+pub const INDEX_SUFFIX: u64 = DIGITS | (1 << OPEN) | (1 << CLOSE) | (1 << OTHER);
 /// Superset mask of any `0x…` uppercase hexadecimal address text.
 pub const ADDRESS: u64 =
     DIGITS | (1 << (b'x' - b'a')) | 0b11_1111 /* a-f */;

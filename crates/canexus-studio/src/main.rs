@@ -8309,14 +8309,9 @@ impl eframe::App for App {
                 None
             } else {
                 let work_area = ui.available_rect_before_wrap();
-                let drawn = self.next_dock.show(
-                    ui,
-                    dock_id,
-                    &self.layout,
-                    &mut panels,
-                    &monitor_update.monitors,
-                    monitor_update.waiting,
-                );
+                let drawn =
+                    self.next_dock
+                        .show(ui, dock_id, &self.layout, &mut panels, &monitor_update);
                 if empty_work_area {
                     // Shown after the dock so its background cannot cover the first actions.
                     let busy = self.project.workspace_busy();
@@ -8455,8 +8450,7 @@ impl eframe::App for App {
                             ui.push_id((area, "maximized", panel), |ui| panels.body(ui, &panel));
                         } else {
                             match self.next_dock.show(
-                                ui, area, &window.layout, &mut panels, &monitor_update.monitors,
-                                monitor_update.waiting,
+                                ui, area, &window.layout, &mut panels, &monitor_update,
                             ) {
                                 Ok(drawn) => {
                                     next_detached_layout = drawn.replacement;
@@ -8473,46 +8467,29 @@ impl eframe::App for App {
                         let geometry = if class == egui::ViewportClass::EmbeddedWindow {
                             None
                         } else {
-                            ui.input(|input| {
-                                let info = input.viewport();
-                                info.inner_rect.zip(info.outer_rect).and_then(|(inner, outer)| {
-                                    if !inner.is_finite() || !outer.is_finite() {
-                                        return None;
-                                    }
-                                    Some(([inner.width().round() as u32, inner.height().round() as u32],
-                                        [outer.left().round() as i32, outer.top().round() as i32]))
-                                })
-                            })
+                            native_monitors::ViewportGeometry::read(ui.ctx())
                         };
                         (command, chrome, geometry)
                     },
                 );
-                if let Some((size, position)) = geometry {
-                    if !monitor_update.monitors.is_empty()
-                        && !native_monitors::page_position_reachable(
-                            position,
-                            size,
-                            &monitor_update.monitors,
-                        )
-                    {
-                        if let Some(recovered) =
-                            native_monitors::recover_page_position(size, &monitor_update.monitors)
-                        {
-                            context.send_viewport_cmd_to(
-                                viewport,
-                                egui::ViewportCommand::OuterPosition(egui::pos2(
-                                    recovered[0] as f32,
-                                    recovered[1] as f32,
-                                )),
-                            );
-                            geometries.push((window_id, size, Some(recovered)));
-                        }
-                    } else {
+                if let Some(geometry) = geometry {
+                    let monitors = monitor_update.viewport_monitors(geometry);
+                    let size = geometry.size();
+                    if geometry.reachable(&monitors) {
                         geometries.push((
                             window_id,
                             size,
-                            (!monitor_update.monitors.is_empty()).then_some(position),
+                            monitor_update.comparable_position(geometry),
                         ));
+                    } else if let Some([x, y]) =
+                        native_monitors::recover_page_position(size, &monitors)
+                    {
+                        context.send_viewport_cmd_to(
+                            viewport,
+                            egui::ViewportCommand::OuterPosition(egui::pos2(x as f32, y as f32)),
+                        );
+                    } else if monitors.is_empty() {
+                        geometries.push((window_id, size, None));
                     }
                 }
                 if let Some(layout) = next_detached_layout {

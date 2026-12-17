@@ -141,6 +141,15 @@ impl SignalIndex {
 
     /// Writes the path of a decoded chain and returns the leaf start.
     pub(crate) fn write_chain(&self, chain: &[Step0], out: &mut String) -> usize {
+        self.write_chain_mode(chain, out, false)
+    }
+
+    pub(crate) fn write_chain_mode(
+        &self,
+        chain: &[Step0],
+        out: &mut String,
+        generic: bool,
+    ) -> usize {
         out.clear();
         let mut leaf_start = 0;
         let mut scratch = [0u64; 32];
@@ -162,7 +171,11 @@ impl SignalIndex {
                     ordinals(dims, step.linear, ords);
                     for &ordinal in ords.iter() {
                         out.push('[');
-                        push_decimal(out, ordinal);
+                        if generic {
+                            out.push('*');
+                        } else {
+                            push_decimal(out, ordinal);
+                        }
                         out.push(']');
                     }
                 }
@@ -284,6 +297,16 @@ impl SignalIndex {
         let mut path = String::new();
         self.write_chain(&chain, &mut path);
         Ok(path)
+    }
+
+    /// Generic path and leaf offset, with one wildcard per array dimension.
+    pub fn generic_path(&self, id: SignalId) -> Result<(String, usize)> {
+        let ordinal = self.check(id)?;
+        let mut chain = Vec::new();
+        self.decode(ordinal, &mut chain)?;
+        let mut path = String::new();
+        let leaf = self.write_chain_mode(&chain, &mut path, true);
+        Ok((path, leaf))
     }
 
     /// Parent of a signal, or `None` for a root.

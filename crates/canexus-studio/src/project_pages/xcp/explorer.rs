@@ -343,6 +343,7 @@ fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::
 
 fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
     let row = &page.rows[id];
+    row.facts.as_ref().map_err(Clone::clone)?;
     let mut s = row.selection.clone().ok_or("Unavailable selector")?;
     s.ecu = page.request.view.ecu.clone();
     if !page.index.owners.ecus.is_empty() && s.ecu.is_none() {
@@ -574,6 +575,7 @@ impl XcpView {
             }
             explorer.view.reveal = None;
             explorer.preview = None;
+            explorer.marked.clear();
             state.job = None;
             go = None;
             explorer.pending = Some(now + 0.045);
@@ -662,7 +664,7 @@ impl XcpView {
                 && page.request.view == explorer.view;
             let index = &page.index;
             ui.small(format!(
-                "{} indexed · generation {} · build {}",
+                "{} logical entries · generation {} · build {}",
                 index.scanned,
                 state.elf_generation,
                 page.build_id
@@ -685,7 +687,7 @@ impl XcpView {
                 components::status(
                     ui,
                     StatusKind::Warning,
-                    "Incomplete hierarchy · some layouts are unsupported. Identity and uniqueness are unverified.",
+                    "Incomplete hierarchy · unsupported layouts omitted. Exact selected symbols are checked independently.",
                 );
             }
             if applied && explorer.preview.is_some() {
@@ -740,9 +742,14 @@ impl XcpView {
                         }
                     }
                 });
-                if page.total == 0 && index.complete {
-                    ui.label("No matches. Check the search mode and filters.");
+                if page.total == 0 {
+                    ui.label(if index.complete {
+                        "No matches. Check the search mode and filters."
+                    } else {
+                        "No matches in the discoverable hierarchy. Check the qualified path and array indices."
+                    });
                 }
+                ui.small("Arrays use [*] definitions. Choose array indices to select a concrete element.");
                 let mut actions = Actions::default();
                 explorer.panels(ui, page, state.tab, &mut actions);
                 if actions.refresh {
@@ -753,6 +760,15 @@ impl XcpView {
                         Ok(()) => "Added to measurement draft".into(),
                         Err(e) => e,
                     });
+                }
+                if let Some(path) = actions.choose {
+                    state.search = path;
+                    explorer.view.options.mode = canexus_signal_engine::SearchMode::Literal;
+                    explorer.view.tree = Some(false);
+                    explorer.view.only_favorites = false;
+                    explorer.marked.clear();
+                    explorer.focus = None;
+                    go = Some(0);
                 }
                 if let Some(id) = actions.reveal {
                     state.search.clear();
@@ -780,6 +796,7 @@ impl XcpView {
 struct Actions {
     add: Option<usize>,
     reveal: Option<usize>,
+    choose: Option<String>,
     refresh: bool,
 }
 
@@ -1038,6 +1055,12 @@ impl Explorer {
             .fields(self.view.ecu.as_deref(), &row.name);
         pane(ui, "Symbol actions", |ui| {
             let resolving = self.target.is_some();
+            if let Some(path) = &row.concrete_path {
+                if ui.button("Choose array indices").clicked() {
+                    actions.choose = Some(path.clone());
+                }
+                ui.small("Edit the numeric subscripts in the search field.");
+            }
             if components::button(
                 ui,
                 components::ButtonKind::Primary,

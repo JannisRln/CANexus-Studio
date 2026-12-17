@@ -15,13 +15,13 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 [patch.crates-io]
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "e5ef8d206d4534296b198ea1299011910e785874" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "2d57eb587d2aca5d58b965ff48a5a59e435f08cf" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }

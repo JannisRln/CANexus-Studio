@@ -683,3 +683,44 @@ fn highlight_spans_lie_within_paths() {
         assert!(result.path[result.leaf_start..].len() <= result.path.len());
     }
 }
+
+#[test]
+fn generic_array_search_and_tree_visit_templates_not_elements() {
+    let index = Arc::new(build(&rich_fixture()));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let fields = SearchFields::default();
+    let mut query = SearchQuery::new("pressure", &fields);
+    query.generic_arrays = true;
+    let page = engine.search(&query, &SearchOptions::default()).unwrap();
+    assert!(page.results.iter().any(|r| r.path == "fleet[*].pressure"));
+    assert!(page.stats.visited <= index.template_count() as u64);
+    assert!(!page.results.iter().any(|r| r.path.contains("fleet[299]")));
+    let concrete = engine
+        .search(
+            &SearchQuery::new("pressure", &fields),
+            &SearchOptions::default(),
+        )
+        .unwrap();
+    assert!(concrete.total > page.total);
+    let id = index.find_path("fleet[299].pressure")[0];
+    assert_eq!(index.generic_path(id).unwrap().0, "fleet[*].pressure");
+
+    let expanded = BTreeSet::from([index.find_path("fleet")[0].ordinal]);
+    let collapsed = BTreeSet::new();
+    let mut browse = SearchQuery::new("", &fields);
+    browse.generic_arrays = true;
+    let tree = engine
+        .tree_page(
+            &browse,
+            &TreeRequest {
+                expanded: &expanded,
+                collapsed: &collapsed,
+                offset: 0,
+                page_size: 100,
+                reveal: None,
+            },
+            &SearchOptions::default(),
+        )
+        .unwrap();
+    assert!(tree.total <= index.template_count() as u64);
+}
