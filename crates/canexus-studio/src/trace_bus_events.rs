@@ -8,13 +8,12 @@
 //! two-pointer iterator walks it, so the per-frame cost is `O(log n)` plus the
 //! visible rows and nothing is allocated.
 //!
-//! Limits (documented in `docs/development/REQ-CAN-013-bus-statistics.md`):
-//! bus events are not shown in Fixed mode, while a filter is active, or when
-//! the rows are sorted by a column other than Sequence or Time, because they
-//! have no identifier, payload or message identity to filter, sort or group by.
+//! When frame filtering, sorting, Fixed mode or incompatible clocks prevent
+//! a meaningful merge, an independent retained-event section stays visible.
+//! Frame predicates never silently suppress bus events.
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
-use std::ops::Range;
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use canexus_core::{
     can::bus_event::{CanBusEvent, CanBusState},
@@ -35,6 +34,8 @@ use crate::{
 pub(crate) struct BusEventView {
     /// Whether bus events are shown (default: yes).
     pub(crate) show: bool,
+    show_errors: bool,
+    show_states: bool,
     /// Whether this view could not merge actual bus events on the last page.
     time_merge_blocked: bool,
     /// Bus event selected for the Inspector, if any. Mutually exclusive with
@@ -46,6 +47,8 @@ impl Default for BusEventView {
     fn default() -> Self {
         Self {
             show: true,
+            show_errors: true,
+            show_states: true,
             time_merge_blocked: false,
             selected: None,
         }
@@ -61,7 +64,21 @@ impl BusEventView {
             && !controls.any_filter_active()
     }
 
-    /// Keep a time-order diagnostic only when there are actual events to hide.
+    /// Filter event types independently of message predicates.
+    pub(crate) fn filter<'a>(&self, events: &'a [Observed<CanBusEvent>]) -> Cow<'a, [Observed<CanBusEvent>]> {
+        if !self.show || (!self.show_errors && !self.show_states) {
+            return Cow::Borrowed(&[]);
+        }
+        if self.show_errors && self.show_states {
+            return Cow::Borrowed(events);
+        }
+        Cow::Owned(events.iter().copied().filter(|event| match event.value {
+            CanBusEvent::ErrorFrame { .. } => self.show_errors,
+            CanBusEvent::StateChange { .. } => self.show_states,
+        }).collect())
+    }
+
+    /// Keep a time-order diagnostic only when there are actual events to separate.
     pub(crate) fn visible_events<'a>(
         &mut self,
         rows: &[TraceRow<'_>],
@@ -87,6 +104,13 @@ pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
         // or the page is loading or failed while frames are retained, where
         // showing only bus rows would mislead.
         return if snapshot.retained > 0 { &[] } else { events };
+    }
+    // Never clip incomparable hardware clocks using another domain's ticks.
+    let domain = snapshot.rows[0].timestamp.domain;
+    if snapshot.rows.iter().any(|row| row.timestamp.domain != domain)
+        || events.iter().any(|event| event.timestamp.domain != domain)
+    {
+        return events;
     }
     // A page of a sorted or descending search is not in capture order, so
     // its span comes from the extremes, not from the first and last row.
@@ -121,7 +145,9 @@ pub(crate) fn mergeable(
     descending: bool,
 ) -> bool {
     let Some(first) = rows.first() else {
-        return true;
+        return events.first().is_none_or(|first| {
+            events.iter().all(|event| event.timestamp.domain == first.timestamp.domain)
+        });
     };
     let domain = first.event.timestamp.domain;
     rows.iter().all(|row| row.event.timestamp.domain == domain)
@@ -297,46 +323,36 @@ pub(crate) fn toolbar(
     mode: TraceMode,
     comparison: bool,
 ) {
-    let fixed = mode == TraceMode::Fixed;
     let response = components::icon_toggle_button(
         ui,
-        view.show && !fixed,
+        view.show,
         ToolbarIcon::Bolt,
         "Bus events",
-        !fixed,
+        true,
     );
-    let response = if fixed {
-        response.on_disabled_hover_text(
-            "Bus events (error frames, controller state changes) are only shown in \
-             Chronological mode: Fixed mode has one row per message.",
-        )
-    } else if view.show && view.time_merge_blocked {
-        response.on_hover_text(
-            "Bus events cannot be shown on this page because the timestamps are out of order \
-             or use different clock domains. Frame rows remain visible.",
-        )
+    let response = response.on_hover_text(if mode == TraceMode::Fixed {
+        "Show independent bus-event totals in Fixed mode."
     } else {
-        response.on_hover_text(
-            "Show CAN error frames and controller state changes as rows of the \
-             Chronological Trace. They are hidden while a filter is active, when the \
-             rows are sorted by a column other than Sequence or Time, or when the \
-             timestamps cannot be merged safely.",
-        )
-    };
+        "Show CAN error frames and controller state changes. When the frame view cannot merge them safely, a separate event section is shown."
+    });
     if comparison {
         response.clone().accessible_name("Comparison Bus events");
     }
     if response.clicked() {
         view.show = !view.show;
     }
+    response.context_menu(|ui| {
+        ui.checkbox(&mut view.show_errors, "Error frames");
+        ui.checkbox(&mut view.show_states, "Controller state changes");
+    });
 }
 
-/// Displays bus-event loss independently of the toolbar's button geometry.
+/// Displays acquisition loss independently of the toolbar's button geometry.
 pub(crate) fn loss_status(ui: &mut egui::Ui, lost: u64) {
     if lost > 0 {
         components::status(ui, StatusKind::Warning, &format!("Bus events lost: {lost}"))
             .on_hover_text(
-            "Bus events dropped because a bounded queue or the per-session event ring was full \
+            "Bus events dropped before reaching Trace history because a bounded queue was full \
              (for example during an error storm). Frames are not affected.",
         );
     }
@@ -356,7 +372,7 @@ fn color(ui: &egui::Ui, event: &CanBusEvent) -> egui::Color32 {
         CanBusEvent::StateChange {
             state: CanBusState::ErrorActive,
             ..
-        } => ui.visuals().text_color(),
+        } => StatusKind::Success.foreground(ui.visuals()),
         _ => StatusKind::Warning.foreground(ui.visuals()),
     }
 }
@@ -411,7 +427,7 @@ pub(crate) fn draw_row(
                     .truncate()
                     .sense(egui::Sense::CLICK),
             ),
-            Column::Data => {
+            Column::Data | Column::Interpretation | Column::Name if !described => {
                 described = true;
                 ui.add_sized(
                     [width, height],
@@ -443,6 +459,72 @@ pub(crate) fn draw_row(
     clicked
 }
 
+/// Render retained bus events separately when ordinary frame rows cannot be
+/// merged. Fixed mode counts only retained observations, not the entire run.
+pub(crate) fn separate(
+    ui: &mut egui::Ui,
+    events: &[Observed<CanBusEvent>],
+    mode: TraceMode,
+    view: &ViewContext<'_>,
+) -> Option<Observed<CanBusEvent>> {
+    if events.is_empty() {
+        return None;
+    }
+    let mut selected = None;
+    ui.group(|ui| {
+        ui.strong(format!("Bus events — {} retained (independent of frame filters)", events.len()));
+        if mode == TraceMode::Fixed {
+            ui.label("Retained counts by source, channel, direction and event type");
+            let mut groups = BTreeMap::new();
+            for event in events {
+                let key = (
+                    format!("{:?}", event.id.source),
+                    channel_text(event),
+                    direction_name(event.direction),
+                    match event.value {
+                        CanBusEvent::ErrorFrame { .. } => event.value.describe(),
+                        CanBusEvent::StateChange { state, .. } => state.label().to_owned(),
+                    },
+                );
+                let entry = groups.entry(key).or_insert((0_u64, event));
+                entry.0 += 1;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("fixed-bus-events")
+                .max_height(100.0)
+                .show(ui, |ui| {
+                    for ((source, channel, direction, name), (count, event)) in groups {
+                        let label = format!("{source} · {channel} · {direction} · {name} × {count}");
+                        if ui.button(egui::RichText::new(label).color(color(ui, &event.value))).clicked() {
+                            selected = Some(*event);
+                        }
+                    }
+                });
+        } else {
+            ui.label("Separate event history; timestamps from different clocks are not correlated.");
+            let height = crate::trace_signals::line_height(ui);
+            egui::ScrollArea::vertical()
+                .id_salt("separate-bus-events")
+                .max_height(100.0)
+                .show_rows(ui, height, events.len(), |ui, range| {
+                    for event in &events[range] {
+                        let label = format!(
+                            "{} · {} · {} · {}",
+                            view.time_cell(&event.timestamp),
+                            channel_text(event),
+                            direction_name(event.direction),
+                            event.value.describe(),
+                        );
+                        if ui.button(egui::RichText::new(label).color(color(ui, &event.value))).clicked() {
+                            selected = Some(*event);
+                        }
+                    }
+                });
+        }
+    });
+    selected
+}
+
 /// Inspector content of a selected bus event. Returns whether the user asked
 /// to clear the selection.
 pub(crate) fn inspector(
@@ -472,7 +554,7 @@ pub(crate) fn inspector(
             ui.label(format!("Receive error counter (REC): {rec}"));
         }
     }
-    ui.label("Bus events are shown in this Trace only; they are not recorded yet.");
+    ui.label("The event retains its original source timestamp and channel. Recording and replay availability depend on the source.");
     ui.add(icon_button(ToolbarIcon::Close, "Clear selection"))
         .clicked()
 }
@@ -697,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn events_are_hidden_when_sorting_by_other_columns_or_filtering() {
+    fn events_require_separate_section_when_sorting_by_other_columns_or_filtering() {
         let view = BusEventView::default();
         let mut controls = ModeControls::default();
         assert!(view.merges(TraceMode::Chronological, &controls));
@@ -722,10 +804,24 @@ mod tests {
             newest: Some(newest),
             bus_events: canexus_core::can::bus_event::BusEventSet {
                 events: events.to_vec().into(),
-                dropped: 0,
+                ..Default::default()
             },
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn independent_type_filter_keeps_errors_or_states_without_frame_predicates() {
+        let (_, events) = fixture(&[], &[1, 2]);
+        let mut view = BusEventView::default();
+        assert_eq!(view.filter(&events).len(), 2);
+        view.show_errors = false;
+        assert!(view.filter(&events).is_empty());
+        view.show_errors = true;
+        view.show_states = false;
+        assert_eq!(view.filter(&events).len(), 2);
+        view.show = false;
+        assert!(view.filter(&events).is_empty());
     }
 
     #[test]
