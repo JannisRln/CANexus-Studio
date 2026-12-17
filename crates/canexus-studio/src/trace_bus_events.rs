@@ -475,6 +475,7 @@ pub(crate) fn separate(
     events: &[Observed<CanBusEvent>],
     mode: TraceMode,
     view: &ViewContext<'_>,
+    recorded: bool,
 ) -> Option<Observed<CanBusEvent>> {
     if events.is_empty() {
         return None;
@@ -485,6 +486,9 @@ pub(crate) fn separate(
             "Bus events — {} retained (independent of frame filters)",
             events.len()
         ));
+        if recorded {
+            ui.label("Recorded event overview; not synchronized to the replay position.");
+        }
         if mode == TraceMode::Fixed {
             ui.label("Retained counts by source, channel, direction and event type");
             let mut groups = BTreeMap::new();
@@ -528,7 +532,11 @@ pub(crate) fn separate(
                     for event in &events[range] {
                         let label = format!(
                             "{} · {} · {} · {}",
-                            view.time_cell(&event.timestamp),
+                            if recorded {
+                                format!("{} ticks ({:?})", event.timestamp.ticks, event.timestamp.domain)
+                            } else {
+                                view.time_cell(&event.timestamp)
+                            },
                             channel_text(event),
                             direction_name(event.direction),
                             event.value.describe(),
