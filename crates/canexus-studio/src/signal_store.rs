@@ -251,6 +251,8 @@ pub enum Freshness {
     Fresh,
     /// Not updated for longer than the threshold.
     Stale,
+    /// A selected provider or acquisition is not currently available.
+    Unavailable,
 }
 
 /// Classifies a value by its age in data time.
@@ -389,16 +391,32 @@ impl StoreState {
         })
     }
 
-    /// The catalog revision of the last verified XCP acquisition.
-    #[must_use]
-    pub fn xcp_catalog_generation(&self) -> Option<u64> {
-        self.xcp.as_ref().map(|acquisition| acquisition.generation())
-    }
-
     /// Whether this XCP acquisition can still deliver observations.
     #[must_use]
     pub fn xcp_active(&self) -> bool {
         self.xcp.as_ref().is_some_and(|acquisition| acquisition.is_active())
+    }
+
+    /// Whether this object has a currently available provider. A saved XCP
+    /// selection does not authorize or start a new acquisition.
+    #[must_use]
+    pub fn object_available(&self, key: &SignalKey) -> bool {
+        key.as_xcp().is_none_or(|key| {
+            self.xcp.as_ref().is_some_and(|acquisition| {
+                acquisition.is_active()
+                    && acquisition.descriptors().iter().any(|entry| &entry.key == key)
+            })
+        })
+    }
+
+    /// The latest-value freshness, including provider retirement.
+    #[must_use]
+    pub fn freshness(&self, series: &Series) -> Freshness {
+        if self.object_available(&series.meta.key) {
+            classify(self.effective_age(series), STALE_AFTER_S)
+        } else {
+            Freshness::Unavailable
+        }
     }
 
     /// Selected signals, whether or not data has been observed yet.
@@ -482,8 +500,8 @@ impl StoreState {
     /// Data-time age plus idle time, so a silent source also goes stale.
     #[must_use]
     pub fn effective_age(&self, series: &Series) -> Option<f64> {
-        if series.meta.key.as_xcp().is_some() && !self.xcp_active() {
-            return series.latest().map(|_| f64::INFINITY);
+        if !self.object_available(&series.meta.key) {
+            return None;
         }
         self.age_of(series).map(|age| age + self.idle_s())
     }
@@ -560,6 +578,12 @@ impl StoreState {
     /// Index of the series of `key` on `bus`, creating it if the selection
     /// still contains the signal and the series bound allows it.
     fn series_index(&mut self, key: &SignalKey, bus: Bus) -> Option<usize> {
+        let selection = self.selection.iter().position(|meta| &meta.key == key)?;
+        self.series_index_from_selection(selection, bus)
+    }
+
+    fn series_index_from_selection(&mut self, selection: usize, bus: Bus) -> Option<usize> {
+        let key = &self.selection.get(selection)?.key;
         if let Some(index) = self
             .series
             .iter()
@@ -571,7 +595,7 @@ impl StoreState {
             self.counters.series_limit += 1;
             return None;
         }
-        let mut meta = self.selection.iter().find(|meta| &meta.key == key)?.clone();
+        let mut meta = self.selection[selection].clone();
         // A second bus of the same signal gets its own palette slot.
         if self
             .series
@@ -648,21 +672,23 @@ impl StoreState {
                 event_id,
                 channel,
                 origin,
-                ..
+                message,
             } = observation.provenance
             else {
                 self.counters.foreign_samples += 1;
                 continue;
             };
-            if origin.signal != index as u64 + 1 {
+            if origin.signal != index as u64 + 1
+                || channel != descriptor.key.channel()
+                || message != descriptor.key.response_id()
+            {
                 self.counters.foreign_samples += 1;
                 continue;
             }
-            let Some(key) = self
+            let Some(selection) = self
                 .selection
                 .iter()
-                .find(|meta| meta.key.as_xcp() == Some(&descriptor.key))
-                .map(|meta| meta.key.clone())
+                .position(|meta| meta.key.as_xcp() == Some(&descriptor.key))
             else {
                 continue;
             };
@@ -675,27 +701,21 @@ impl StoreState {
                 source: event_id.source.get(),
                 channel: channel.get(),
             };
-            let observed_key = MeasurementKey {
-                source: MeasurementSourceId {
-                    session,
-                    source: event_id.source,
-                    channel,
-                    artifact_revision: batch.acquisition.generation(),
-                    data_generation: self.data_generation,
-                },
-                object: descriptor.key.clone().into_object(),
+            let source = MeasurementSourceId {
+                session,
+                source: event_id.source,
+                channel,
+                artifact_revision: batch.acquisition.generation(),
+                data_generation: self.data_generation,
             };
-            // Reject invalid routes before allocating a new history ring.
-            if MeasurementSample::bind(&observed_key, &observed_key, &observation).is_none() {
-                self.counters.foreign_samples += 1;
-                continue;
-            }
-            let Some(series_index) = self.series_index(&key, bus) else {
+            let Some(series_index) = self.series_index_from_selection(selection, bus) else {
                 continue;
             };
             let series = &mut self.series[series_index];
             if series.measurement_key().is_none_or(|expected| {
-                MeasurementSample::bind(expected, &observed_key, &observation).is_none()
+                expected.source != source
+                    || expected.object.as_xcp() != Some(&descriptor.key)
+                    || MeasurementSample::bind(expected, expected, &observation).is_none()
             }) {
                 self.counters.foreign_samples += 1;
                 continue;
