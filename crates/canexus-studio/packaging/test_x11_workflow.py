@@ -1614,6 +1614,8 @@ def choose_project_folder(directory):
         </interface></node>
     """)
     requests = []
+    pending_responses = {}
+    responses = []
 
     def respond(connection, sender, _path, _interface, _method, parameters, invocation):
         parent, title, options = parameters.unpack()
@@ -1621,9 +1623,24 @@ def choose_project_folder(directory):
         client = sender[1:].replace(".", "_")
         handle = f"{path}/request/{client}/{options['handle_token']}"
         invocation.return_value(GLib.Variant("(o)", (handle,)))
-        results = {"uris": GLib.Variant("as", [directory.as_uri()])}
-        connection.emit_signal(sender, handle, "org.freedesktop.portal.Request",
-                               "Response", GLib.Variant("(ua{sv})", (0, results)))
+        # A portal returns its request handle before the user chooses a folder.
+        # Do not emit Response in the method callback: rfd 0.17.2 uses a
+        # blocking method reply followed by read_write(-1) before popping the
+        # signal queue, so an already queued response can stall the fixture.
+        # Model a single asynchronous user response, not a second request or
+        # an injected path in the application.
+        def complete():
+            pending_responses.pop(handle)
+            results = {"uris": GLib.Variant("as", [directory.as_uri()])}
+            sent = connection.emit_signal(
+                sender, handle, "org.freedesktop.portal.Request", "Response",
+                GLib.Variant("(ua{sv})", (0, results)),
+            )
+            connection.flush_sync(None)
+            responses.append((handle, sent))
+            return GLib.SOURCE_REMOVE
+
+        pending_responses[handle] = GLib.timeout_add(500, complete)
 
     registration = bus.register_object(path, interface.interfaces[0], respond)
     acquired = []
@@ -1657,15 +1674,22 @@ def choose_project_folder(directory):
 
         def selected(nodes):
             dispatch()
-            if trace_entry_value(nodes, "Project folder") == str(directory):
+            if len(requests) != 1:
+                raise AssertionError(f"expected exactly one native portal request: {requests!r}")
+            if responses and not responses[0][1]:
+                raise AssertionError(f"test portal could not emit Response: {responses!r}")
+            if responses and trace_entry_value(nodes, "Project folder") == str(directory):
                 return True
 
-        poll(selected, f"native chooser did not populate Project folder ({len(requests)} portal request(s))")
+        poll(selected, "native chooser did not populate Project folder after portal response")
         assert len(requests) == 1, requests
+        assert len(responses) == 1 and responses[0][1], responses
         parent, title, options = requests[0]
         assert parent.startswith("x11:") and title == "Choose project folder", requests
         assert options["directory"] and not options.get("multiple"), requests
     finally:
+        for source in pending_responses.values():
+            GLib.source_remove(source)
         Gio.bus_unown_name(owner)
         bus.unregister_object(registration)
 

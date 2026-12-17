@@ -1,12 +1,17 @@
 //! Native monitor discovery and conservative floating-window recovery.
 //!
 //! egui reports desktop positions in the reporting viewport's logical points.
-//! A single shared Craft desktop coordinate space is reliable when all monitors
-//! use the same scale. Mixed-scale configurations deliberately retain Craft's
-//! fallback until per-viewport coordinate conversion is supported.
+//! The legacy layout recovery path requires one common scale. Native viewport
+//! observations instead project a physical topology into that viewport's own
+//! effective points. No rectangle in one window's points is compared with
+//! a rectangle in another window's points.
 
 use std::{
-    sync::mpsc::{self, Receiver, TryRecvError},
+    borrow::Cow,
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -39,7 +44,7 @@ pub(crate) struct MonitorTracker {
     pending: Option<Receiver<Vec<PhysicalMonitor>>>,
     discard_pending: bool,
     started: Option<Instant>,
-    sample: Option<Vec<PhysicalMonitor>>,
+    sample: Option<Arc<Vec<PhysicalMonitor>>>,
     previous: Vec<Monitor>,
 }
 
@@ -47,6 +52,141 @@ pub(crate) struct MonitorUpdate {
     pub(crate) monitors: Vec<Monitor>,
     pub(crate) waiting: bool,
     pub(crate) recovered: usize,
+    physical: Option<Arc<Vec<PhysicalMonitor>>>,
+}
+
+/// Effective conversion between physical desktop pixels and one viewport's points.
+/// OS DPI and interface zoom must both be valid; neither is inferred from another window.
+#[derive(Clone, Copy, Debug)]
+struct DesktopScale(f32);
+
+impl DesktopScale {
+    fn new(native: f32, zoom: f32) -> Option<Self> {
+        let effective = native * zoom;
+        (native.is_finite()
+            && native > 0.0
+            && zoom.is_finite()
+            && zoom > 0.0
+            && effective.is_finite()
+            && effective > 0.0)
+            .then_some(Self(effective))
+    }
+
+    fn px_to_pt(self, pixels: f32) -> f32 {
+        pixels / self.0
+    }
+
+    fn pt_to_px(self, points: f32) -> f32 {
+        points * self.0
+    }
+}
+
+/// A native observation carries its own coordinate basis, including egui zoom.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewportGeometry {
+    inner: egui::Rect,
+    outer: egui::Rect,
+    scale: DesktopScale,
+}
+
+impl ViewportGeometry {
+    fn new(inner: egui::Rect, outer: egui::Rect, scale: DesktopScale) -> Option<Self> {
+        (inner.is_finite()
+            && outer.is_finite()
+            && (64.0..=MAX_SIZE).contains(&inner.width())
+            && (64.0..=MAX_SIZE).contains(&inner.height())
+            && outer.width() > 0.0
+            && outer.height() > 0.0)
+            .then_some(Self {
+                inner,
+                outer,
+                scale,
+            })
+    }
+
+    pub(crate) fn read(ctx: &egui::Context) -> Option<Self> {
+        let zoom = ctx.zoom_factor();
+        ctx.input(|input| {
+            let info = input.viewport();
+            Self::new(
+                info.inner_rect?,
+                info.outer_rect?,
+                DesktopScale::new(info.native_pixels_per_point?, zoom)?,
+            )
+        })
+    }
+
+    pub(crate) fn logical_rect(self) -> [f32; 4] {
+        [
+            self.outer.left(),
+            self.outer.top(),
+            self.inner.width(),
+            self.inner.height(),
+        ]
+    }
+
+    pub(crate) fn size(self) -> [u32; 2] {
+        [
+            self.inner.width().round() as u32,
+            self.inner.height().round() as u32,
+        ]
+    }
+
+    /// Convert via physical pixels before subtracting the parent's origin.
+    pub(crate) fn relative_to(self, parent: Self) -> Option<[f32; 2]> {
+        let relative = [
+            parent
+                .scale
+                .px_to_pt(self.scale.pt_to_px(self.outer.left()))
+                - parent.inner.left(),
+            parent.scale.px_to_pt(self.scale.pt_to_px(self.outer.top())) - parent.inner.top(),
+        ];
+        relative
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(relative)
+    }
+
+    pub(crate) fn reachable(self, monitors: &[Monitor]) -> bool {
+        bar_reachable(
+            [
+                self.outer.left(),
+                self.outer.top(),
+                self.outer.width(),
+                self.outer.height(),
+            ],
+            monitors,
+        )
+    }
+}
+
+impl MonitorUpdate {
+    /// Compare only in the reporting viewport's coordinate space. The common
+    /// logical projection is reused without allocating when scales agree.
+    pub(crate) fn viewport_monitors(&self, geometry: ViewportGeometry) -> Cow<'_, [Monitor]> {
+        if self
+            .monitors
+            .first()
+            .is_some_and(|monitor| monitor.scale == geometry.scale.0)
+        {
+            return Cow::Borrowed(&self.monitors);
+        }
+        Cow::Owned(
+            self.physical
+                .as_deref()
+                .map_or_else(Vec::new, |sample| project_monitors(sample, geometry.scale)),
+        )
+    }
+
+    /// Detached page positions currently have no persisted scale. Keep their
+    /// existing common-space contract rather than saving ambiguous mixed-DPI points.
+    pub(crate) fn comparable_position(&self, geometry: ViewportGeometry) -> Option<[i32; 2]> {
+        let common = DesktopScale(self.monitors.first()?.scale);
+        let x = common.px_to_pt(geometry.scale.pt_to_px(geometry.outer.left()));
+        let y = common.px_to_pt(geometry.scale.pt_to_px(geometry.outer.top()));
+        (x.is_finite() && y.is_finite() && x.abs() <= 100_000.0 && y.abs() <= 100_000.0)
+            .then_some([x.round() as i32, y.round() as i32])
+    }
 }
 
 impl MonitorTracker {
@@ -75,7 +215,7 @@ impl MonitorTracker {
             self.discard_pending = false;
             self.started = None;
         } else {
-            self.sample = Some(sample);
+            self.sample = Some(Arc::new(sample));
         }
     }
 
@@ -84,7 +224,7 @@ impl MonitorTracker {
         // disappeared. Keep the last comparable topology for the next valid
         // sample, but never reuse it for drawing. Invalid/mixed-scale data or
         // a changed root scale invalidate the previous coordinate space.
-        if self.sample.as_ref().is_some_and(Vec::is_empty)
+        if self.sample.as_ref().is_some_and(|sample| sample.is_empty())
             && self.previous.first().is_some_and(|old| {
                 effective_scale.is_some_and(|scale| (old.scale - scale).abs() <= SCALE_TOLERANCE)
             })
@@ -110,6 +250,7 @@ impl MonitorTracker {
                 monitors: Vec::new(),
                 waiting: false,
                 recovered: 0,
+                physical: None,
             };
         }
         let now = Instant::now();
@@ -151,10 +292,10 @@ impl MonitorTracker {
                 if worker.is_ok() {
                     self.pending = Some(receive);
                 } else {
-                    self.sample = Some(Vec::new());
+                    self.sample = Some(Arc::new(Vec::new()));
                 }
             } else {
-                self.sample = Some(Vec::new());
+                self.sample = Some(Arc::new(Vec::new()));
             }
         }
 
@@ -190,6 +331,7 @@ impl MonitorTracker {
             monitors,
             waiting,
             recovered,
+            physical: self.sample.clone(),
         }
     }
 }
@@ -198,16 +340,26 @@ impl MonitorTracker {
 /// Reject incomplete, oversized, invalid or heterogeneous snapshots rather
 /// than feeding contradictory positions to the native docking renderer.
 fn logical_monitors(physical: &[PhysicalMonitor], native_scale: f32, zoom: f32) -> Vec<Monitor> {
-    let scale = native_scale * zoom;
+    let Some(scale) = DesktopScale::new(native_scale, zoom) else {
+        return Vec::new();
+    };
+    if physical
+        .iter()
+        .any(|monitor| (monitor.scale - native_scale).abs() > SCALE_TOLERANCE)
+    {
+        return Vec::new();
+    }
+    project_monitors(physical, scale)
+}
+
+/// Project the physical topology using the receiving window's effective scale,
+/// not each monitor's scale. The latter would create overlapping/gapped rectangles
+/// at monitor boundaries. Invalid or incomplete snapshots remain unavailable.
+fn project_monitors(physical: &[PhysicalMonitor], scale: DesktopScale) -> Vec<Monitor> {
     if physical.is_empty()
         || physical.len() > MAX_MONITORS
-        || !scale.is_finite()
-        || scale <= 0.0
         || physical.iter().any(|monitor| {
-            !monitor.scale.is_finite()
-                || monitor.scale <= 0.0
-                || (monitor.scale - native_scale).abs() > SCALE_TOLERANCE
-                || monitor.size.contains(&0)
+            !monitor.scale.is_finite() || monitor.scale <= 0.0 || monitor.size.contains(&0)
         })
     {
         return Vec::new();
@@ -217,12 +369,12 @@ fn logical_monitors(physical: &[PhysicalMonitor], native_scale: f32, zoom: f32) 
         .map(|monitor| Monitor {
             name: monitor.name.clone(),
             rect: [
-                monitor.position[0] as f32 / scale,
-                monitor.position[1] as f32 / scale,
-                monitor.size[0] as f32 / scale,
-                monitor.size[1] as f32 / scale,
+                scale.px_to_pt(monitor.position[0] as f32),
+                scale.px_to_pt(monitor.position[1] as f32),
+                scale.px_to_pt(monitor.size[0] as f32),
+                scale.px_to_pt(monitor.size[1] as f32),
             ],
-            scale,
+            scale: scale.0,
             // winit does not expose a portable per-monitor work area.
             work_area: None,
         })
@@ -401,7 +553,7 @@ mod tests {
         let mut tracker = MonitorTracker {
             pending: Some(receive),
             started: Some(Instant::now()),
-            sample: Some(vec![physical(0, 1920, 1.0)]),
+            sample: Some(Arc::new(vec![physical(0, 1920, 1.0)])),
             previous: logical_monitors(&[physical(0, 1920, 1.0)], 1.0, 1.0),
             ..MonitorTracker::default()
         };
@@ -446,7 +598,7 @@ mod tests {
     fn empty_probe_retains_only_a_comparable_previous_topology() {
         let old = logical_monitors(&[physical(0, 1920, 1.0)], 1.0, 1.0);
         let mut tracker = MonitorTracker {
-            sample: Some(Vec::new()),
+            sample: Some(Arc::new(Vec::new())),
             previous: old.clone(),
             ..MonitorTracker::default()
         };
@@ -457,7 +609,10 @@ mod tests {
         assert!(tracker.previous.is_empty());
 
         tracker.previous = old;
-        tracker.sample = Some(vec![physical(0, 1920, 1.0), physical(1920, 1920, 1.5)]);
+        tracker.sample = Some(Arc::new(vec![
+            physical(0, 1920, 1.0),
+            physical(1920, 1920, 1.5),
+        ]));
         tracker.remember_topology(&[], Some(1.0));
         assert!(tracker.previous.is_empty());
     }
@@ -489,6 +644,84 @@ mod tests {
         assert!(
             logical_monitors(&vec![physical(0, 1920, 1.0); MAX_MONITORS + 1], 1.0, 1.0).is_empty()
         );
+    }
+
+    fn geometry(position: [f32; 2], native: f32, zoom: f32) -> ViewportGeometry {
+        let scale = DesktopScale::new(native, zoom).unwrap();
+        let outer = egui::Rect::from_min_size(
+            egui::pos2(scale.px_to_pt(position[0]), scale.px_to_pt(position[1])),
+            egui::vec2(480.0, 360.0),
+        );
+        ViewportGeometry::new(outer, outer, scale).unwrap()
+    }
+
+    fn update(physical: Vec<PhysicalMonitor>) -> MonitorUpdate {
+        MonitorUpdate {
+            monitors: logical_monitors(&physical, 1.0, 1.0),
+            waiting: false,
+            recovered: 0,
+            physical: Some(Arc::new(physical)),
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_viewports_compare_in_one_coordinate_basis() {
+        let update = update(vec![
+            physical(-1920, 1920, 1.25),
+            physical(0, 1920, 1.0),
+            physical(1920, 2560, 2.0),
+        ]);
+        assert!(update.monitors.is_empty());
+        for native in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for zoom in [0.8, 1.0, 1.25] {
+                let viewport = geometry([-1700.0, 100.0], native, zoom);
+                let monitors = update.viewport_monitors(viewport);
+                assert_eq!(monitors.len(), 3);
+                assert!(viewport.reachable(&monitors));
+                let seam = monitors[0].rect[0] + monitors[0].rect[2];
+                assert_eq!(seam, monitors[1].rect[0]);
+                assert!(update.comparable_position(viewport).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_removal_recovers_in_receiving_window_points() {
+        let viewport = geometry([-1700.0, 100.0], 1.75, 1.25);
+        let connected = update(vec![physical(0, 1920, 1.0), physical(1920, 2560, 1.5)]);
+        let monitors = connected.viewport_monitors(viewport);
+        assert!(!viewport.reachable(&monitors));
+        let position = recover_page_position(viewport.size(), &monitors).unwrap();
+        let physical_position = [
+            viewport.scale.pt_to_px(position[0] as f32),
+            viewport.scale.pt_to_px(position[1] as f32),
+        ];
+        let after = geometry(physical_position, 1.0, 1.25);
+        assert!(after.reachable(&connected.viewport_monitors(after)));
+    }
+
+    #[test]
+    fn relative_origin_and_common_position_use_physical_pixels() {
+        let parent = geometry([100.0, 50.0], 1.0, 1.25);
+        let child = geometry([300.0, 250.0], 2.0, 1.25);
+        assert_eq!(child.relative_to(parent), Some([160.0, 160.0]));
+        let connected = update(vec![physical(0, 1920, 1.0)]);
+        assert_eq!(connected.comparable_position(child), Some([300, 250]));
+        assert!(matches!(
+            connected.viewport_monitors(geometry([10.0, 10.0], 1.0, 1.0)),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_scale_and_topology_do_not_produce_recovery_coordinates() {
+        assert!(DesktopScale::new(-1.0, -1.0).is_none());
+        assert!(DesktopScale::new(1.0, f32::NAN).is_none());
+        let viewport = geometry([0.0, 0.0], 1.5, 1.0);
+        let connected = update(vec![physical(0, 1920, 0.0)]);
+        let monitors = connected.viewport_monitors(viewport);
+        assert!(monitors.is_empty());
+        assert!(recover_page_position(viewport.size(), &monitors).is_none());
     }
 
     #[test]
