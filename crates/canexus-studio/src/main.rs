@@ -1539,7 +1539,7 @@ impl Panels<'_> {
             {
                 ui.label(query.state.headline());
             }
-            for warning in query.state.warnings() {
+            for warning in query.state.header_warnings() {
                 ui.label(warning);
             }
             if frozen {
@@ -1607,9 +1607,10 @@ impl Panels<'_> {
         }
         let stale = state.newer_events > 0 || state.released > 0;
         let details = format!(
-            "Refresh search — update the whole-history query.\n{}\n{} events indexed",
+            "Refresh search — update the whole-history query.\n{}\n{} events indexed\n{}",
             state.headline(),
-            state.scanned
+            state.scanned,
+            state.warnings().join("\n")
         );
         if toolbar_icon(
             ui,
@@ -2167,12 +2168,6 @@ impl Panels<'_> {
                                         snapshot.receiver_loss.saturating_add(snapshot.rejected)
                                     ),
                                 );
-                            }
-                            if snapshot.bus_events.evicted != 0 {
-                                ui.label(format!(
-                                    "Bus history evicted: {}",
-                                    snapshot.bus_events.evicted
-                                ));
                             }
                             if let Some(text) = &trace.unseen_label {
                                 ui.label(text);
@@ -2791,20 +2786,7 @@ impl Panels<'_> {
                 Ok(rows) => rows,
                 Err(error) => {
                     ui.label(error);
-                    let events = trace.bus_events.filter(&snapshot.bus_events.events);
-                    if let Some(event) = trace_bus_events::separate(
-                        ui,
-                        &events,
-                        mode,
-                        &view,
-                        snapshot.replay_page_probe.is_some(),
-                    ) {
-                        trace.selected = None;
-                        trace.expansion.clear_signal_focus();
-                        trace.bus_events.selected = Some(event);
-                        *inspector_source = *panel;
-                    }
-                    return;
+                    Vec::new()
                 }
             };
             // Change highlighting runs on presentation time (REQ-TRACE-069).
@@ -2863,55 +2845,16 @@ impl Panels<'_> {
                 let active = trace_tools::TraceTools::is_active(ui.ctx(), *panel);
                 trace.bookmarks.borrow_mut().shortcut(ui.ctx(), *panel, active, selected);
             }
-            if mode == TraceMode::Chronological
-                && (snapshot.last_rejection.is_some() || snapshot.last_receiver_loss.is_some())
-            {
-                ui.collapsing("Capture loss evidence — latest per cause", |ui| {
-                    ui.label("Lost observation timestamps, not the instant the queue overflowed.");
-                    for (title, loss) in [
-                        ("Producer rejection", snapshot.last_rejection),
-                        ("Receiver loss", snapshot.last_receiver_loss),
-                    ] {
-                        if let Some(loss) = loss {
-                            ds::status(ui, StatusKind::Warning, title);
-                            ui.label(loss_details_text(loss));
-                        }
-                    }
-                });
-            }
-            // Bus events are merged into the visible slice by timestamp; an
-            // empty slice keeps the frame rows untouched.
+            // The one virtualized table contains frames and typed bus events.
+            // Detailed loss evidence belongs to System Diagnostics.
             let descending = trace.controls.get(mode).descending;
-            let merge_enabled = snapshot.replay_page_probe.is_none()
-                && trace.bus_events.merges(mode, trace.controls.get(mode));
-            let candidate = if merge_enabled {
-                trace.bus_events.filter(trace_bus_events::window(snapshot))
-            } else {
-                std::borrow::Cow::Borrowed(&[][..])
-            };
-            let bus_slice = trace.bus_events.visible_events(&rows, &candidate, descending);
-            // Do not assign arbitrary timestamps or message IDs to bus events.
-            // If merging is unsafe or incompatible with the frame query, keep
-            // the retained events available in an independently labelled section.
-            if !merge_enabled
-                || (!candidate.is_empty() && bus_slice.is_empty())
-                || (snapshot.rows.is_empty() && snapshot.retained != 0)
-            {
-                let events = trace.bus_events.filter(&snapshot.bus_events.events);
-                if let Some(event) = trace_bus_events::separate(
-                    ui,
-                    &events,
-                    mode,
-                    &view,
-                    snapshot.replay_page_probe.is_some(),
-                ) {
-                    trace.selected = None;
-                    trace.expansion.clear_signal_focus();
-                    trace.bus_events.selected = Some(event);
-                    *inspector_source = *panel;
-                }
-            }
-            let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
+            let bus_rows = trace.bus_events.presentation(
+                snapshot,
+                &rows,
+                mode,
+                trace.controls.get(mode),
+            );
+            let merged = bus_rows.merged(&rows, descending);
             if merged.is_empty() {
                 // A zero-row Trace keeps its ordinary toolbar and column headers.
                 return;
@@ -3022,7 +2965,15 @@ impl Panels<'_> {
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
-                                if trace_bus_events::draw_row(ui, bus, &row_columns, selected, &view) {
+                                if trace_bus_events::draw_row(
+                                    ui,
+                                    bus,
+                                    &row_columns,
+                                    selected,
+                                    &view,
+                                    bus_rows.placement,
+                                    bus_rows.count(bus),
+                                ) {
                                     trace.selected = None;
                                     trace.expansion.clear_signal_focus();
                                     trace.bus_events.selected = Some(*bus);
@@ -4852,6 +4803,11 @@ impl App {
                     self.menu_command(ui, CommandId::OpenSetup(section), section.action());
                 }
                 self.menu_command(ui, CommandId::PluginManager, "Plugin manager");
+                ui.separator();
+                if ui.button("System Diagnostics…").clicked() {
+                    self.developer_diagnostics_open = true;
+                    ui.close();
+                }
             });
             if self.project_first && self.setup_restore_focus.take().is_some() {
                 tools.response.request_focus();
@@ -5301,7 +5257,7 @@ impl App {
         };
         let mut open_developer = false;
         ds::icon_menu(ui, icon, label, |ui| {
-            if ui.button("Developer diagnostics…").clicked() {
+            if ui.button("System Diagnostics…").clicked() {
                 open_developer = true;
                 ui.close();
             }
@@ -5355,14 +5311,14 @@ impl App {
         }
     }
 
-    /// Developer-only details are read-only and use already published snapshots.
+    /// System diagnostics are read-only and use already published snapshots.
     fn developer_diagnostics_window(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
         if !self.developer_diagnostics_open {
             return;
         }
         let recording = self.recording.recording_view();
         let mut open = self.developer_diagnostics_open;
-        egui::Window::new("Developer diagnostics")
+        egui::Window::new("System Diagnostics")
             .id(egui::Id::unique("developer-diagnostics"))
             .open(&mut open)
             .default_width(550.0)
@@ -5400,9 +5356,25 @@ impl App {
                 ui.label(format!("Capture receiver drops: {}", snapshot.receiver_loss));
                 ui.label(format!("Memory rejected frames: {}", snapshot.rejected));
                 ui.label(format!("Bus event queue drops: {}", snapshot.bus_events.upstream_dropped));
+                ui.separator();
+                ui.heading("Queue monitoring");
                 if let Some(pressure) = snapshot.pressure {
+                    queue_progress(
+                        ui,
+                        "Trace receiver",
+                        pressure.queue_pending_batches,
+                        pressure.queue_capacity_batches,
+                        pressure.queue_peak_batches,
+                    );
+                    ui.label(format!(
+                        "Pending observations: {} · Overflow observations: {}",
+                        pressure.queue_pending_events, pressure.queue_overflow_events
+                    ));
                     capture_pressure_status(ui, pressure);
+                } else {
+                    ui.label("Trace receiver queue: N/A (no capture snapshot)");
                 }
+                ui.label("Driver RX, decoder, recorder and protocol queue occupancy: N/A where the provider does not publish depth.");
                 ui.label(self.managed_ram_text());
                 ui.label("Capture drops are not CAN errors. Timestamps refer to lost observations, not the instant of loss. Channel is shown only when unambiguous.");
                 for (title, loss) in [
@@ -8734,7 +8706,7 @@ fn secondary_details_text(snapshot: &Snapshot) -> String {
         text.push('\n');
         text.push_str(&capture_pressure_text(pressure));
     }
-    text.push_str("\nFull details: Diagnostics menu → Developer diagnostics.");
+    text.push_str("\nFull details: Tools → System Diagnostics.");
     text
 }
 
@@ -8773,6 +8745,29 @@ fn capture_pressure_text(pressure: CapturePressure) -> String {
 
 fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
     ui.label(capture_pressure_text(pressure));
+}
+
+/// A bounded queue sample. Full occupancy is not itself a loss count.
+fn queue_progress(ui: &mut egui::Ui, label: &str, pending: usize, capacity: usize, peak: usize) {
+    ui.strong(label);
+    if capacity == 0 {
+        ui.label("N/A");
+        return;
+    }
+    let fraction = pending as f32 / capacity as f32;
+    let color = if pending >= capacity {
+        StatusKind::Error.foreground(ui.visuals())
+    } else if fraction >= 0.8 {
+        StatusKind::Warning.foreground(ui.visuals())
+    } else {
+        StatusKind::Success.foreground(ui.visuals())
+    };
+    ui.add(
+        egui::ProgressBar::new(fraction.min(1.0))
+            .fill(color)
+            .text(format!("{pending} / {capacity}")),
+    );
+    ui.label(format!("Peak: {peak} / {capacity}"));
 }
 
 fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
@@ -10258,7 +10253,9 @@ mod tests {
                     &event,
                     &shown,
                     false,
-                    &ViewContext::default()
+                    &ViewContext::default(),
+                    trace_bus_events::Placement::Timestamp,
+                    None,
                 ));
             }
             assert!(!trace_bus_events::inspector(
