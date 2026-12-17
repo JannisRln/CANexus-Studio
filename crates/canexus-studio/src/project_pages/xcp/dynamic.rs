@@ -4,6 +4,7 @@ use super::{
     StatusKind, WorkerPermit, XcpView, MAX_ELF_BYTES,
 };
 use crate::send_engine::xcp::{DynamicPlan, Probe};
+use canexus_core::measurement::xcp::{XcpSignalDescriptor, XcpSignalKey};
 use canexus_core::xcp::{
     calibration::{CalibrationSession, Config, MemoryMap},
     dwarf,
@@ -144,14 +145,39 @@ impl Key {
         let prepared = session
             .prepare_daq(&signals)
             .map_err(|e| format!("DAQ mapping: {e:?}"))?;
-        let names = self
+        let descriptors = self
             .selected
             .iter()
-            .map(|s| format!("{} · {}", s.label(), s.unit))
-            .collect();
+            .map(|selection| {
+                let ecu = selection
+                    .ecu
+                    .as_deref()
+                    .map(canexus_core::xcp::sessions::EcuKey::new)
+                    .transpose()
+                    .map_err(|_| "Invalid logical ECU key")?;
+                let key = XcpSignalKey::new(
+                    self.artifact.clone(),
+                    ecu,
+                    self.route.channel,
+                    self.route.master,
+                    self.route.slave,
+                    selection.key(),
+                )
+                .ok_or("Invalid measurement object")?;
+                Ok::<_, &str>(XcpSignalDescriptor {
+                    key,
+                    unit: String::new(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         elf.verify_contents()
             .map_err(|e| format!("ELF verification: {e:?}"))?;
-        Ok(DynamicPlan::new(self.route, prepared, elf.monitor(), names))
+        Ok(DynamicPlan::new(
+            self.route,
+            prepared,
+            elf.monitor(),
+            descriptors,
+        ))
     }
 }
 
