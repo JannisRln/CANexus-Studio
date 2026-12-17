@@ -2158,7 +2158,10 @@ impl Panels<'_> {
                                 );
                             }
                             if snapshot.bus_events.evicted != 0 {
-                                ui.label(format!("Bus history evicted: {}", snapshot.bus_events.evicted));
+                                ui.label(format!(
+                                    "Bus history evicted: {}",
+                                    snapshot.bus_events.evicted
+                                ));
                             }
                             if let Some(text) = &trace.unseen_label {
                                 ui.label(text);
