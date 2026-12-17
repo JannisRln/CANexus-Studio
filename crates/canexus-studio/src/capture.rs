@@ -276,6 +276,10 @@ pub struct Snapshot {
     pub accepted: u64,
     pub rejected: u64,
     pub receiver_loss: u64,
+    /// Latest producer admission rejection, with source and observed ID bounds.
+    pub last_rejection: Option<canexus_core::ingest::BatchLoss>,
+    /// Latest receiver delivery loss with original observation timestamps.
+    pub last_receiver_loss: Option<canexus_core::ingest::BatchLoss>,
     pub evicted: u64,
     /// Capture queue and shared backing high-water marks from the worker.
     pub pressure: Option<CapturePressure>,
@@ -304,8 +308,8 @@ pub struct Snapshot {
     pub(crate) time_origins: crate::trace_format::TimeOrigins,
     /// Bus error frames and controller state transitions of this session,
     /// ordered by hardware time (REQ-TRACE-019). Kept beside, never inside,
-    /// the frame history. Empty for virtual, imported and shim-adapter
-    /// sessions; not recorded (recording formats are unchanged).
+    /// the frame history. Direct Vector capture also submits these events to
+    /// the separate native recording companion; replay synchronization is not yet available.
     pub bus_events: BusEventSet,
 }
 
@@ -3047,6 +3051,8 @@ fn publish(
         accepted: status.sources[0].ingest.accepted_events,
         rejected: status.sources[0].ingest.rejected_events,
         receiver_loss: receiver_status.delivery.dropped_events,
+        last_rejection: status.sources[0].ingest.last_rejection,
+        last_receiver_loss: receiver_status.delivery.last_loss,
         evicted: history.stats().evicted_events,
         pressure: Some(CapturePressure {
             queue_peak_batches: receiver_status.peak_pending_batches,
