@@ -4223,7 +4223,8 @@ const COMMANDS: &[Command] = &[
     Command {
         id: CommandId::SystemDiagnostics,
         label: "System Diagnostics",
-        keywords: "queues overflow drops memory loss retention hardware recorder developer diagnostics",
+        keywords:
+            "queues overflow drops memory loss retention hardware recorder developer diagnostics",
     },
     Command {
         id: CommandId::ShowBusStatistics,
@@ -9446,7 +9447,9 @@ mod tests {
         assert!(matching_commands("system diagnostics")
             .iter()
             .any(|command| command.id == CommandId::SystemDiagnostics));
-        assert!(app.command_availability(CommandId::SystemDiagnostics).is_none());
+        assert!(app
+            .command_availability(CommandId::SystemDiagnostics)
+            .is_none());
         app.execute_command(CommandId::SystemDiagnostics);
         assert!(app.developer_diagnostics_open);
         assert_eq!(app.layout, before);
