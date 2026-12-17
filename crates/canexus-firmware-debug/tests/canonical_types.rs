@@ -307,3 +307,134 @@ fn raw_dwarf_forms_drive_enum_and_bitfield_decoding() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compiled_c_memory_oracle_matches_canonical_types() {
+    use std::{fs, process::Command};
+
+    let dir = std::env::temp_dir().join(format!("canexus-canonical-types-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("fixture.c");
+    let binary = dir.join("fixture.elf");
+    fs::write(
+        &source,
+        r#"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+enum Mode { Fault = -2, Idle = 0, Run = 5 };
+struct Flags { unsigned int ready:3; signed int error:5; unsigned int state:6; };
+struct Packet { uint8_t prefix; enum Mode mode; struct Flags flags; uint16_t grid[2][3]; };
+struct Packet packet = {
+    .prefix = 0x5a, .mode = Fault,
+    .flags = { .ready = 5, .error = -7, .state = 42 },
+    .grid = {{1, 2, 3}, {4, 5, 0xabcd}}
+};
+int main(void) {
+    unsigned char *p = (unsigned char *)&packet;
+    printf("%zu %zu %zu %zu %zu %llx\n", sizeof packet, sizeof(enum Mode),
+        offsetof(struct Packet, mode), offsetof(struct Packet, flags),
+        offsetof(struct Packet, grid), (unsigned long long)(uintptr_t)&packet);
+    for (size_t i = 0; i < sizeof packet; ++i) printf("%02x", p[i]);
+    puts("");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    for version in [2, 3, 4, 5] {
+        let output = Command::new("cc")
+            .args(["-std=c11", "-g", "-fshort-enums", "-O0", "-fno-pie", "-no-pie"])
+            .arg(format!("-gdwarf-{version}"))
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new(&binary).output().unwrap();
+        assert!(output.status.success());
+        let oracle = String::from_utf8(output.stdout).unwrap();
+        let mut lines = oracle.lines();
+        let mut facts = lines.next().unwrap().split_whitespace();
+        let size = facts.next().unwrap().parse::<u64>().unwrap();
+        let enum_size = facts.next().unwrap().parse::<u64>().unwrap();
+        let mode_offset = facts.next().unwrap().parse::<u64>().unwrap();
+        let flags_offset = facts.next().unwrap().parse::<u64>().unwrap();
+        let grid_offset = facts.next().unwrap().parse::<u64>().unwrap();
+        let address = u64::from_str_radix(facts.next().unwrap(), 16).unwrap();
+        let hex = lines.next().unwrap();
+        let memory: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect();
+        let bytes = fs::read(&binary).unwrap();
+        let catalog = Catalog::parse(&bytes, Limits::default()).unwrap();
+        let graph = TypeGraph::new(&catalog);
+        let mut key = SymbolKey {
+            root: "packet".into(),
+            unit: None,
+            scope: Some(vec![]),
+            steps: vec![],
+        };
+        let root = graph.resolve_symbol(&key).unwrap();
+        assert_eq!((root.address_candidate, root.byte_size), (address, size));
+        assert_eq!(memory.len() as u64, size);
+        graph.validate(root.ty.selected).unwrap();
+
+        let member = |name: &str| Step::Member { name: name.into() };
+        key.steps = vec![member("mode")];
+        let mode = graph.resolve_symbol(&key).unwrap();
+        assert_eq!(mode.address_candidate, address + mode_offset);
+        assert_eq!(mode.byte_size, enum_size);
+        let TypeShape::Enumeration(mode) = mode.ty.shape else {
+            panic!("expected enum");
+        };
+        let raw = mode
+            .storage
+            .decode(&memory[mode_offset as usize..(mode_offset + enum_size) as usize])
+            .unwrap();
+        assert_eq!(raw, IntegerValue::Signed(-2));
+        assert_eq!(mode.labels(raw).next(), Some(b"Fault".as_slice()));
+
+        key.steps = vec![member("flags")];
+        let flags = graph.resolve_symbol(&key).unwrap();
+        assert_eq!(flags.address_candidate, address + flags_offset);
+        for (name, expected) in [
+            ("ready", IntegerValue::Unsigned(5)),
+            ("error", IntegerValue::Signed(-7)),
+            ("state", IntegerValue::Unsigned(42)),
+        ] {
+            key.steps = vec![member("flags"), member(name)];
+            let field = graph.resolve_symbol(&key).unwrap();
+            let start = (field.address_candidate - address) as usize;
+            let end = start + field.byte_size as usize;
+            assert_eq!(
+                field.bitfield.unwrap().decode(&memory[start..end]),
+                Ok(expected)
+            );
+        }
+        key.steps = vec![
+            member("grid"),
+            Step::Element {
+                ordinals: vec![1, 2],
+            },
+        ];
+        let grid = graph.resolve_symbol(&key).unwrap();
+        assert_eq!(grid.address_candidate, address + grid_offset + 10);
+        let TypeShape::Integer(integer) = grid.ty.shape else {
+            panic!("expected integer");
+        };
+        let start = (grid.address_candidate - address) as usize;
+        assert_eq!(
+            integer.decode(&memory[start..start + 2]),
+            Ok(IntegerValue::Unsigned(0xabcd))
+        );
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
