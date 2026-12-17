@@ -40,6 +40,7 @@ pub(crate) struct CacheKey {
     text: String,
     options: Options,
     access: Access,
+    generic_arrays: bool,
     context: Option<u32>,
     offset: usize,
     limit: usize,
@@ -64,6 +65,7 @@ impl CacheKey {
             text: request.text.to_owned(),
             options: request.options.clone(),
             access: request.access,
+            generic_arrays: request.generic_arrays,
             context: request.context.map(|c| c.0),
             offset: options.offset,
             limit: options.limit,
@@ -76,6 +78,7 @@ impl CacheKey {
             && self.annotations == other.annotations
             && self.options == other.options
             && self.access == other.access
+            && self.generic_arrays == other.generic_arrays
             && self.context == other.context
     }
 

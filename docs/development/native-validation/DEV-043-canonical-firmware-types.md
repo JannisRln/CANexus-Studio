@@ -1,0 +1,3 @@
+# DEV-043 canonical firmware types native validation
+
+PR #506 changes the shared firmware parser and the integer codec used by the desktop XCP runtime. The complete native Windows/Linux validation is requested under CI.md, in addition to the locked workspace gates. Verify the exact candidate; previous #505 evidence does not qualify this change. Initial Linux formatting failure in CI 49977410350 was addressed using the emitted rustfmt hunks. No native test or actual firmware/ECU qualification is claimed before results. Compiler-specific ABI profiles, live enum/bitfield access and physical acceptance remain separate.

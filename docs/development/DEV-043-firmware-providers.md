@@ -1,6 +1,6 @@
 # DEV-043 — Firmware type engine and compiler/provider support
 
-**Status:** Planned implementation; owner-directed product requirements recorded in [firmware providers](../requirements/firmware-providers.md), REQ-FW-001–020. No runtime or SDK implementation claimed. The existing DEV-029 artifact/resource store, DEV-017 authorization/measurement service and DEV-025 native views remain authoritative. DEV-026/DEV-033 public SDK gates are not waived. Independent increments can proceed under AGENTS.md while unrelated parent gates remain open.
+**Status:** In Progress on the canonical type branch; owner-directed product requirements recorded in [firmware providers](../requirements/firmware-providers.md), REQ-FW-001–020. No runtime or SDK implementation claimed. The existing DEV-029 artifact/resource store, DEV-017 authorization/measurement service and DEV-025 native views remain authoritative. DEV-026/DEV-033 public SDK gates are not waived. Independent increments can proceed under AGENTS.md while unrelated parent gates remain open.
 
 ## Starting evidence and boundaries
 
@@ -20,6 +20,21 @@
 | 6 — Toolchain qualification | DEV-043 with DEV-009, owner test bench | Golden fixtures, generic GCC/Clang and TriCore candidate provider qualification; compatibility matrix; actual memory/ABI oracle, Windows/Linux native and performance evidence. | 019/020, F01–F12 |
 
 Each increment records exact base/head, owned interfaces, tests and remaining gaps. Requirements remain Accepted until evidenced; parent tasks remain open. No schema or permission change without coordinated implementation. Follow cargo fmt, locked Clippy/build/workspace tests, applicable native CI and independent review as required. Real hardware and proprietary compiler/firmware qualification may require an owner-side bench and cannot be inferred from synthetic CI.
+
+## Canonical type engine increment (2026-12-17)
+
+Branch `feat/DEV-043-canonical-firmware-types`, base `4721ab7d` (#505). The existing `canexus-firmware-debug::dwarf::Catalog` remains the only raw graph. New `types::TypeGraph` provides checked, artifact-local normalized views and by-value validation, retaining DIE and compilation-unit identity and raw facts. No host ABI inference or duplicate parser. Array dimensions remain lazy; pointer targets are not followed. Existing XCP integer scalar encoding/decoding delegates to the same exact integer codec; no change to XCP access, scheduling or write authorization.
+
+| Requirement | Implementation | Evidence / limitation |
+|---|---|---|
+| REQ-FW-001/006 | Canonical type views, checked size, alignment, member extents, array shape, qualifier chains, by-value recursion/overlap detection; bitfield and union storage differentiated | Independent wire fixture and codec tests added; actual platform results pending |
+| REQ-FW-004 | Explicit signed/unsigned enum storage, raw fixed-width forms and SLEB/ULEB values, exact 64-bit values, aliases, unknown discriminants | DWARF2–5 synthetic ELF fixtures; no signedness inference for missing representation |
+| REQ-FW-005 | DWARF2 legacy high-order offsets, DWARF4+ data-bit offsets, constant member expressions, cross-byte and 64-bit decode, explicit storage extent where known | Both byte orders and malformed bounds tested in fixtures; vendor ABI and unproved layouts remain unsupported |
+| REQ-FW-007/010 | Raw facts retained, normalized type provenance and separate offline access API; no fabricated build identity or permission | Existing identity and live operation gates unchanged |
+
+Unsupported representations (including unknown enum signedness, conflicting layout, dynamic locations, unqualified special float/boolean ABI, unsupported type encodings, vendor-specific offsets, implicit pointer access) remain unavailable. New enum/bitfield codecs are offline, not yet live polling/DAQ or writes. No change to external provider SDK/selection or portable schema. Actual compiler-memory oracle, real owner firmware, per-unit producer/profile evidence and remaining F01–F12 qualification are separate open gates.
+
+Local checkout DNS and Cargo/Rustfmt unavailable. Source reviewed; exact-head Windows/Linux workspace and native desktop checks required before integration. No requirement or task completion claimed.
 
 ## Definition of done
 

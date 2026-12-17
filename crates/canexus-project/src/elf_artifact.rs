@@ -7,7 +7,7 @@
 use std::{
     io::{self, Read},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use canexus_core::xcp::{
@@ -16,6 +16,7 @@ use canexus_core::xcp::{
 };
 
 use crate::{FileRevision, LoadedProject, ResourceKind, RevisionedInput};
+use sha2::{Digest, Sha256};
 
 /// Compatibility sentinel for callers requesting no fixed ELF size ceiling.
 /// Address-space and allocation failures still apply.
@@ -33,7 +34,7 @@ self_cell::self_cell!(
 
 struct ElfData {
     bytes: Arc<Vec<u8>>,
-    catalog: Mutex<Option<Arc<PreparedElfCatalog>>>,
+    catalog: Arc<Mutex<Weak<PreparedElfCatalog>>>,
     generation: ArtifactGeneration,
 }
 
@@ -47,9 +48,18 @@ impl std::fmt::Debug for ElfData {
 
 /// One opened project's on-demand resource cache. Clones of the project
 /// share it; independent opens never share it, even at the same path.
+#[derive(Debug)]
+struct ElfCacheEntry {
+    bytes: Weak<Vec<u8>>,
+    catalog: Arc<Mutex<Weak<PreparedElfCatalog>>>,
+    generation: ArtifactGeneration,
+    content_hash: [u8; 32],
+}
+
+/// Only the revision fence and weak references survive the last consumer.
 #[derive(Debug, Default)]
 pub(crate) struct ElfCache {
-    entries: Mutex<Vec<(RevisionedInput, Arc<ElfData>)>>,
+    entries: Mutex<Vec<(RevisionedInput, ElfCacheEntry)>>,
 }
 
 /// Loading or validating an explicitly selected ELF resource failed.
@@ -102,7 +112,7 @@ pub struct ElfArtifact {
 impl ElfArtifact {
     /// Reads the ELF at the given configuration index and exact load-time
     /// revision. An explicit caller budget is optional via MAX_ELF_BYTES.
-    /// The opened project retains the shared bytes until its last owner drops.
+    /// Shared bytes are retained only by active artifact or catalog consumers.
     /// Never reads other resources or follows external resource paths.
     pub fn load(
         project: &LoadedProject,
@@ -157,12 +167,21 @@ impl ElfArtifact {
                 false
             }
         });
-        if let Some((_, data)) = entries.iter().find(|(previous, _)| previous == &input) {
-            return Ok(Self {
-                input,
-                data: Arc::clone(data),
-                validity: ArtifactValidity::for_generation(&data.generation),
-            });
+        let cached = entries.iter().position(|(previous, _)| previous == &input);
+        if let Some(entry) = cached.map(|i| &entries[i].1) {
+            if let Some(bytes) = entry.bytes.upgrade() {
+                let data = Arc::new(ElfData {
+                    bytes,
+                    catalog: Arc::clone(&entry.catalog),
+                    generation: entry.generation.clone(),
+                });
+                let validity = ArtifactValidity::for_generation(&data.generation);
+                return Ok(Self {
+                    input,
+                    data,
+                    validity,
+                });
+            }
         }
         let size = usize::try_from(actual).map_err(|_| ElfArtifactError::TooLarge {
             actual,
@@ -178,15 +197,39 @@ impl ElfArtifact {
             return Err(ElfArtifactError::Changed);
         }
         input.verify(&file)?;
+        let content_hash: [u8; 32] = Sha256::digest(&bytes).into();
+        let bytes = Arc::new(bytes);
+        let entry = if let Some(i) = cached {
+            let entry = &mut entries[i].1;
+            // An active revision monitor may outlive the heavy bytes. Check
+            // the content before reusing its generation, even if metadata
+            // remained unchanged during an external replacement.
+            if entry.content_hash != content_hash {
+                entry.generation.invalidate();
+                return Err(ElfArtifactError::Changed);
+            }
+            entry.bytes = Arc::downgrade(&bytes);
+            entry
+        } else {
+            entries
+                .try_reserve(1)
+                .map_err(|_| ElfArtifactError::Allocation)?;
+            entries.push((
+                input.clone(),
+                ElfCacheEntry {
+                    bytes: Arc::downgrade(&bytes),
+                    catalog: Arc::new(Mutex::new(Weak::new())),
+                    generation: ArtifactGeneration::new(),
+                    content_hash,
+                },
+            ));
+            &mut entries.last_mut().expect("entry just inserted").1
+        };
         let data = Arc::new(ElfData {
-            bytes: Arc::new(bytes),
-            catalog: Mutex::new(None),
-            generation: ArtifactGeneration::new(),
+            bytes,
+            catalog: Arc::clone(&entry.catalog),
+            generation: entry.generation.clone(),
         });
-        entries
-            .try_reserve(1)
-            .map_err(|_| ElfArtifactError::Allocation)?;
-        entries.push((input.clone(), Arc::clone(&data)));
         let validity = ArtifactValidity::for_generation(&data.generation);
         Ok(Self {
             input,
@@ -203,7 +246,7 @@ impl ElfArtifact {
         self.data.bytes.as_slice()
     }
 
-    /// Prepare a complete catalog once per cached firmware revision.
+    /// Prepare a complete catalog once while that revision has active consumers.
     /// Call on a resource worker; concurrent consumers share the same index.
     /// This does not establish ECU compatibility or grant TX.
     pub fn prepare_catalog(&self) -> Result<Arc<PreparedElfCatalog>, ElfArtifactError> {
@@ -218,8 +261,8 @@ impl ElfArtifact {
         if !self.validity.is_current() {
             return Err(ElfArtifactError::Changed);
         }
-        if let Some(catalog) = cached.as_ref() {
-            return Ok(Arc::clone(catalog));
+        if let Some(catalog) = cached.upgrade() {
+            return Ok(catalog);
         }
         let catalog = PreparedElfCatalog::try_new(Arc::clone(&self.data.bytes), |bytes| {
             Catalog::parse(bytes.as_slice(), dwarf::Limits::default())
@@ -227,7 +270,7 @@ impl ElfArtifact {
         .map_err(ElfArtifactError::Dwarf)?;
         self.verify_contents()?;
         let catalog = Arc::new(catalog);
-        *cached = Some(Arc::clone(&catalog));
+        *cached = Arc::downgrade(&catalog);
         Ok(catalog)
     }
 

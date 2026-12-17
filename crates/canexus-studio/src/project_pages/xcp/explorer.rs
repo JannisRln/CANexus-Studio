@@ -54,6 +54,8 @@ pub(super) struct Explorer {
     preview: Option<usize>,
     pub(super) marked: BTreeSet<usize>,
     focus: Option<usize>,
+    array_focus: Option<usize>,
+    array_indices: Vec<String>,
     scroll_target: Option<usize>,
     notice: Option<String>,
     browse_offset: usize,
@@ -157,6 +159,23 @@ impl Explorer {
     pub fn reset_results(&mut self) {
         *self = Self::default();
     }
+    /// Discard generation-local row identities, keeping query and display options.
+    pub fn release_rows(&mut self) {
+        self.view.expanded.clear();
+        self.view.collapsed.clear();
+        self.view.favorites.clear();
+        self.view.only_favorites = false;
+        self.view.reveal = None;
+        self.clear_target();
+        self.marked.clear();
+        self.focus = None;
+        self.array_focus = None;
+        self.array_indices.clear();
+        self.scroll_target = None;
+        self.browse_offset = 0;
+        self.pending = None;
+    }
+
     pub fn accept(&mut self, page: &Page) {
         self.scroll_target = page.request.view.reveal;
         if !page.candidates.iter().any(|c| Some(c.id) == self.focus)
@@ -343,6 +362,7 @@ fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::
 
 fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
     let row = &page.rows[id];
+    row.facts.as_ref().map_err(Clone::clone)?;
     let mut s = row.selection.clone().ok_or("Unavailable selector")?;
     s.ecu = page.request.view.ecu.clone();
     if !page.index.owners.ecus.is_empty() && s.ecu.is_none() {
@@ -574,6 +594,7 @@ impl XcpView {
             }
             explorer.view.reveal = None;
             explorer.preview = None;
+            explorer.marked.clear();
             state.job = None;
             go = None;
             explorer.pending = Some(now + 0.045);
@@ -662,8 +683,14 @@ impl XcpView {
                 && page.request.view == explorer.view;
             let index = &page.index;
             ui.small(format!(
-                "{} indexed · generation {} · build {}",
+                "{} templates · {} logical entries · {} · generation {} · build {}",
+                index.templates,
                 index.scanned,
+                if index.disk_cached {
+                    "SSD cache"
+                } else {
+                    "Built index"
+                },
                 state.elf_generation,
                 page.build_id
                     .as_deref()
@@ -685,7 +712,7 @@ impl XcpView {
                 components::status(
                     ui,
                     StatusKind::Warning,
-                    "Incomplete hierarchy · some layouts are unsupported. Identity and uniqueness are unverified.",
+                    "Incomplete hierarchy · unsupported layouts omitted. Exact selected symbols are checked independently.",
                 );
             }
             if applied && explorer.preview.is_some() {
@@ -740,9 +767,14 @@ impl XcpView {
                         }
                     }
                 });
-                if page.total == 0 && index.complete {
-                    ui.label("No matches. Check the search mode and filters.");
+                if page.total == 0 {
+                    ui.label(if index.complete {
+                        "No matches. Check the search mode and filters."
+                    } else {
+                        "No matches in the discoverable hierarchy. Check the qualified path and array indices."
+                    });
                 }
+                ui.small("Arrays use [*] definitions. Choose array indices to select a concrete element.");
                 let mut actions = Actions::default();
                 explorer.panels(ui, page, state.tab, &mut actions);
                 if actions.refresh {
@@ -753,6 +785,15 @@ impl XcpView {
                         Ok(()) => "Added to measurement draft".into(),
                         Err(e) => e,
                     });
+                }
+                if let Some(path) = actions.choose {
+                    state.search = path;
+                    explorer.view.options.mode = canexus_signal_engine::SearchMode::Literal;
+                    explorer.view.tree = Some(false);
+                    explorer.view.only_favorites = false;
+                    explorer.marked.clear();
+                    explorer.focus = None;
+                    go = Some(0);
                 }
                 if let Some(id) = actions.reveal {
                     state.search.clear();
@@ -780,6 +821,7 @@ impl XcpView {
 struct Actions {
     add: Option<usize>,
     reveal: Option<usize>,
+    choose: Option<String>,
     refresh: bool,
 }
 
@@ -1038,6 +1080,45 @@ impl Explorer {
             .fields(self.view.ecu.as_deref(), &row.name);
         pane(ui, "Symbol actions", |ui| {
             let resolving = self.target.is_some();
+            if row.concrete_path.is_some() {
+                let dimensions = page.index.array_dimensions(id);
+                if self.array_focus != Some(id) || self.array_indices.len() != dimensions.len() {
+                    self.array_focus = Some(id);
+                    self.array_indices = vec![String::new(); dimensions.len()];
+                }
+                for (dimension, (input, &length)) in
+                    self.array_indices.iter_mut().zip(&dimensions).enumerate()
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Index {} (0–{})", dimension + 1, length - 1));
+                        ui.add(
+                            egui::TextEdit::singleline(input)
+                                .desired_width(90.0)
+                                .char_limit(20),
+                        );
+                    });
+                }
+                let indices: Option<Vec<u64>> = self
+                    .array_indices
+                    .iter()
+                    .zip(&dimensions)
+                    .map(|(input, &length)| {
+                        input.parse::<u64>().ok().filter(|&value| value < length)
+                    })
+                    .collect();
+                let path = indices
+                    .filter(|_| !dimensions.is_empty())
+                    .and_then(|indices| page.index.instantiate_path(id, &indices));
+                if ui
+                    .add_enabled(path.is_some(), egui::Button::new("Resolve array element"))
+                    .clicked()
+                {
+                    actions.choose = path;
+                }
+                ui.small(
+                    "A wildcard definition is not a measurement. Resolve explicit indices first.",
+                );
+            }
             if components::button(
                 ui,
                 components::ButtonKind::Primary,
@@ -1066,14 +1147,17 @@ impl Explorer {
                 }
                 let favorite = self.view.favorites.contains(&id);
                 if ui
-                    .selectable_label(
-                        favorite,
-                        if favorite {
-                            "Remove favorite"
-                        } else {
-                            "Add favorite"
-                        },
-                    )
+                    .add_enabled_ui(row.concrete_path.is_none(), |ui| {
+                        ui.selectable_label(
+                            favorite,
+                            if favorite {
+                                "Remove favorite"
+                            } else {
+                                "Add favorite"
+                            },
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     if favorite {

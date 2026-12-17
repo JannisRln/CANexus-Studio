@@ -212,6 +212,10 @@ impl<'a, 'q> Worker<'a, 'q> {
         Ok(())
     }
 
+    pub(crate) fn generic_arrays(&self) -> bool {
+        self.p.request.generic_arrays
+    }
+
     fn access_subtree(&self, t: u32) -> bool {
         let flags = self.ix.subtree_flags[t as usize];
         match self.p.request.access {
@@ -400,11 +404,20 @@ impl<'a, 'q> Worker<'a, 'q> {
         ordinals(dims, lo, &mut ords[..rank]);
         let size = ix.size[element as usize];
         let len = self.path.len();
+        let hi = if self.p.request.generic_arrays {
+            hi.min(lo.saturating_add(1))
+        } else {
+            hi
+        };
         for linear in lo..hi {
             let mut delta = parent.delta;
             for k in 0..rank {
                 self.path.push('[');
-                push_decimal(&mut self.path, ords[k]);
+                if self.p.request.generic_arrays {
+                    self.path.push('*');
+                } else {
+                    push_decimal(&mut self.path, ords[k]);
+                }
                 self.path.push(']');
                 delta = delta.wrapping_add(ords[k].wrapping_mul(strides[k]));
             }
@@ -538,7 +551,8 @@ impl<'a, 'q> Worker<'a, 'q> {
         for &ordinal in only.range(..ix.signal_count()) {
             self.poll()?;
             ix.decode(ordinal, &mut chain)?;
-            let leaf_start = ix.write_chain(&chain, &mut self.path);
+            let leaf_start =
+                ix.write_chain_mode(&chain, &mut self.path, self.p.request.generic_arrays);
             let root = chain[0].template;
             let info = ix.root_info[ix.root_index(root)];
             self.root_unit = info.unit.is_some().then(|| ix.strings.get(info.unit));
@@ -653,6 +667,14 @@ pub(crate) fn ranked(
     if let Some(only) = p.request.only {
         let mut worker = Worker::new(ix, p, options, restriction.as_ref(), window, collect);
         worker.restricted(only)?;
+        return Ok(finish(ix, vec![worker], window));
+    }
+    // Generic search is bounded by the stored templates, not virtual ordinals.
+    // Do not partition an array into billions of concrete work units.
+    if p.request.generic_arrays {
+        let mut worker = Worker::new(ix, p, options, restriction.as_ref(), window, collect);
+        worker.run(&Unit::Roots(0, ix.roots.len()))?;
+        worker.run(&Unit::Descriptive)?;
         return Ok(finish(ix, vec![worker], window));
     }
     let threads = thread_count(options, ix.signal_count());
@@ -786,7 +808,7 @@ pub(crate) fn describe(
     let mut chain = Vec::new();
     ix.decode(ordinal, &mut chain)?;
     let mut path = String::new();
-    let leaf_start = ix.write_chain(&chain, &mut path);
+    let leaf_start = ix.write_chain_mode(&chain, &mut path, p.request.generic_arrays);
     let t = chain.last().ok_or(EngineError::UnknownSignal)?.template;
     let options = SearchOptions {
         prefilter: false,
