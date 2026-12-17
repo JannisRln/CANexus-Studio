@@ -394,7 +394,9 @@ impl StoreState {
     /// Whether this XCP acquisition can still deliver observations.
     #[must_use]
     pub fn xcp_active(&self) -> bool {
-        self.xcp.as_ref().is_some_and(|acquisition| acquisition.is_active())
+        self.xcp
+            .as_ref()
+            .is_some_and(|acquisition| acquisition.is_active())
     }
 
     /// Whether this object has a currently available provider. A saved XCP
@@ -404,7 +406,10 @@ impl StoreState {
         key.as_xcp().is_none_or(|key| {
             self.xcp.as_ref().is_some_and(|acquisition| {
                 acquisition.is_active()
-                    && acquisition.descriptors().iter().any(|entry| &entry.key == key)
+                    && acquisition
+                        .descriptors()
+                        .iter()
+                        .any(|entry| &entry.key == key)
             })
         })
     }
@@ -657,7 +662,8 @@ impl StoreState {
             .as_ref()
             .is_none_or(|old| !Arc::ptr_eq(old, &batch.acquisition))
         {
-            self.series.retain(|series| series.meta.key.as_xcp().is_none());
+            self.series
+                .retain(|series| series.meta.key.as_xcp().is_none());
             self.xcp = Some(Arc::clone(&batch.acquisition));
         }
         let Some(session) = self.session else {
@@ -1090,7 +1096,9 @@ impl SignalFeed {
             xcp: Some(batch),
         };
         if self.sender.try_send(chunk).is_err() && self.accepts_owner(producer, epoch) {
-            self.shared.queue_dropped_samples.fetch_add(count, Ordering::Relaxed);
+            self.shared
+                .queue_dropped_samples
+                .fetch_add(count, Ordering::Relaxed);
         }
     }
 

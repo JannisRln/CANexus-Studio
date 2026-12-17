@@ -45,8 +45,8 @@ use crate::{
         SignalDisplay,
     },
     signal_store::{
-        type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
-        SignalHub, MAX_SELECTED,
+        type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
+        MAX_SELECTED,
     },
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
@@ -372,7 +372,9 @@ fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> 
     if let Some(key) = key.as_xcp() {
         return Some(SignalBinding::Xcp(key.binding()));
     }
-    let slot = slots.iter().find(|slot| Some(slot.entry.id) == key.dbc_source())?;
+    let slot = slots
+        .iter()
+        .find(|slot| Some(slot.entry.id) == key.dbc_source())?;
     binding_for(slot, key)
 }
 
@@ -2874,7 +2876,10 @@ mod tests {
             assert_eq!(rows[0].freshness, Freshness::Unavailable);
             assert_eq!(rows[0].value, "unavailable");
         });
-        assert_eq!(workspace.project_graphics_preferences(), vec![(a, saved.clone()), (b, saved)]);
+        assert_eq!(
+            workspace.project_graphics_preferences(),
+            vec![(a, saved.clone()), (b, saved)]
+        );
     }
 
     #[test]

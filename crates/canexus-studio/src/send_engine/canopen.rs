@@ -1633,7 +1633,10 @@ mod tests {
             feed.submit_xcp(batch);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while hub.with_state(|state| state.series().is_empty()) {
-                assert!(std::time::Instant::now() < deadline, "DAQ sample not delivered");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "DAQ sample not delivered"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             hub.with_state(|state| {

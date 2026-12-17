@@ -284,8 +284,7 @@ impl TxEngine {
     /// Drains the bounded typed output only after the actual verified START
     /// transition. Pending, failed or stopping contexts never publish.
     pub(crate) fn take_xcp_measurements(&mut self) -> Option<XcpBatch> {
-        let ready = self.xcp.current()
-            && matches!(self.xcp.status.phase, Phase::Measuring { .. });
+        let ready = self.xcp.current() && matches!(self.xcp.status.phase, Phase::Measuring { .. });
         let pending = self.xcp.pending.as_mut()?;
         let dynamic = pending.dynamic.as_mut()?;
         if !ready || pending.end {

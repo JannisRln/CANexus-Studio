@@ -393,7 +393,9 @@ mod tests {
             MeasurementKey, MeasurementSample, MeasurementSessionId, MeasurementSourceId,
             ReplaySessionId,
         },
-        time::{ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
         xcp::{daq::EcuTimestamp, metadata::Step, scalar::CodecError},
         SourceId,
     };

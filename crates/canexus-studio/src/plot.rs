@@ -258,7 +258,11 @@ impl SignalBinding {
                     |channel| format!("channel {channel}"),
                 ),
                 binding.message,
-                if binding.extended { "extended" } else { "standard" },
+                if binding.extended {
+                    "extended"
+                } else {
+                    "standard"
+                },
                 binding.signal,
             ),
             Self::Xcp(binding) => binding.label(),
