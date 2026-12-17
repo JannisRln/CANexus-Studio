@@ -65,17 +65,26 @@ impl BusEventView {
     }
 
     /// Filter event types independently of message predicates.
-    pub(crate) fn filter<'a>(&self, events: &'a [Observed<CanBusEvent>]) -> Cow<'a, [Observed<CanBusEvent>]> {
+    pub(crate) fn filter<'a>(
+        &self,
+        events: &'a [Observed<CanBusEvent>],
+    ) -> Cow<'a, [Observed<CanBusEvent>]> {
         if !self.show || (!self.show_errors && !self.show_states) {
             return Cow::Borrowed(&[]);
         }
         if self.show_errors && self.show_states {
             return Cow::Borrowed(events);
         }
-        Cow::Owned(events.iter().copied().filter(|event| match event.value {
-            CanBusEvent::ErrorFrame { .. } => self.show_errors,
-            CanBusEvent::StateChange { .. } => self.show_states,
-        }).collect())
+        Cow::Owned(
+            events
+                .iter()
+                .copied()
+                .filter(|event| match event.value {
+                    CanBusEvent::ErrorFrame { .. } => self.show_errors,
+                    CanBusEvent::StateChange { .. } => self.show_states,
+                })
+                .collect(),
+        )
     }
 
     /// Keep a time-order diagnostic only when there are actual events to separate.
@@ -107,7 +116,10 @@ pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
     }
     // Never clip incomparable hardware clocks using another domain's ticks.
     let domain = snapshot.rows[0].timestamp.domain;
-    if snapshot.rows.iter().any(|row| row.timestamp.domain != domain)
+    if snapshot
+        .rows
+        .iter()
+        .any(|row| row.timestamp.domain != domain)
         || events.iter().any(|event| event.timestamp.domain != domain)
     {
         return events;
@@ -146,7 +158,9 @@ pub(crate) fn mergeable(
 ) -> bool {
     let Some(first) = rows.first() else {
         return events.first().is_none_or(|first| {
-            events.iter().all(|event| event.timestamp.domain == first.timestamp.domain)
+            events
+                .iter()
+                .all(|event| event.timestamp.domain == first.timestamp.domain)
         });
     };
     let domain = first.event.timestamp.domain;
@@ -323,13 +337,8 @@ pub(crate) fn toolbar(
     mode: TraceMode,
     comparison: bool,
 ) {
-    let response = components::icon_toggle_button(
-        ui,
-        view.show,
-        ToolbarIcon::Bolt,
-        "Bus events",
-        true,
-    );
+    let response =
+        components::icon_toggle_button(ui, view.show, ToolbarIcon::Bolt, "Bus events", true);
     let response = response.on_hover_text(if mode == TraceMode::Fixed {
         "Show independent bus-event totals in Fixed mode."
     } else {
@@ -472,7 +481,10 @@ pub(crate) fn separate(
     }
     let mut selected = None;
     ui.group(|ui| {
-        ui.strong(format!("Bus events — {} retained (independent of frame filters)", events.len()));
+        ui.strong(format!(
+            "Bus events — {} retained (independent of frame filters)",
+            events.len()
+        ));
         if mode == TraceMode::Fixed {
             ui.label("Retained counts by source, channel, direction and event type");
             let mut groups = BTreeMap::new();
@@ -494,14 +506,20 @@ pub(crate) fn separate(
                 .max_height(100.0)
                 .show(ui, |ui| {
                     for ((source, channel, direction, name), (count, event)) in groups {
-                        let label = format!("{source} · {channel} · {direction} · {name} × {count}");
-                        if ui.button(egui::RichText::new(label).color(color(ui, &event.value))).clicked() {
+                        let label =
+                            format!("{source} · {channel} · {direction} · {name} × {count}");
+                        if ui
+                            .button(egui::RichText::new(label).color(color(ui, &event.value)))
+                            .clicked()
+                        {
                             selected = Some(*event);
                         }
                     }
                 });
         } else {
-            ui.label("Separate event history; timestamps from different clocks are not correlated.");
+            ui.label(
+                "Separate event history; timestamps from different clocks are not correlated.",
+            );
             let height = crate::trace_signals::line_height(ui);
             egui::ScrollArea::vertical()
                 .id_salt("separate-bus-events")
@@ -515,7 +533,10 @@ pub(crate) fn separate(
                             direction_name(event.direction),
                             event.value.describe(),
                         );
-                        if ui.button(egui::RichText::new(label).color(color(ui, &event.value))).clicked() {
+                        if ui
+                            .button(egui::RichText::new(label).color(color(ui, &event.value)))
+                            .clicked()
+                        {
                             selected = Some(*event);
                         }
                     }
