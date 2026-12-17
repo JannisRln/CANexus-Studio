@@ -148,7 +148,7 @@ impl Draft {
         let channels: Vec<_> = opened.definition.channels.keys().cloned().collect();
         let response = components::dialog(
             ui.ctx(),
-            ui.id().with("add-xcp-ecu"),
+            ui.scope_id().with("add-xcp-ecu"),
             "Add XCP ECU",
             |ui| {
                 ui.set_width(440.0);
