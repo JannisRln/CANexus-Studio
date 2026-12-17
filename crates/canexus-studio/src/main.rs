@@ -4176,6 +4176,7 @@ enum CommandId {
     OpenProject,
     PluginManager,
     About,
+    SystemDiagnostics,
     ShowBusStatistics,
     ShowAccessAudit,
     StopAllTransmit,
@@ -4218,6 +4219,11 @@ const COMMANDS: &[Command] = &[
         id: CommandId::DockFloatingPanels,
         label: "Dock floating panels",
         keywords: "workspace panels dock floating return",
+    },
+    Command {
+        id: CommandId::SystemDiagnostics,
+        label: "System Diagnostics",
+        keywords: "queues overflow drops memory loss retention hardware recorder developer diagnostics",
     },
     Command {
         id: CommandId::ShowBusStatistics,
@@ -4804,10 +4810,7 @@ impl App {
                 }
                 self.menu_command(ui, CommandId::PluginManager, "Plugin manager");
                 ui.separator();
-                if ui.button("System Diagnostics…").clicked() {
-                    self.developer_diagnostics_open = true;
-                    ui.close();
-                }
+                self.menu_command(ui, CommandId::SystemDiagnostics, "System Diagnostics…");
             });
             if self.project_first && self.setup_restore_focus.take().is_some() {
                 tools.response.request_focus();
@@ -5307,7 +5310,7 @@ impl App {
             }
         });
         if open_developer {
-            self.developer_diagnostics_open = true;
+            self.execute_command(CommandId::SystemDiagnostics);
         }
     }
 
@@ -6626,6 +6629,7 @@ impl App {
             && !matches!(
                 id,
                 CommandId::About
+                    | CommandId::SystemDiagnostics
                     | CommandId::NewProject
                     | CommandId::OpenProject
                     | CommandId::OpenSetup(SetupSection::Project)
@@ -6960,6 +6964,7 @@ impl App {
                 self.set_setup_section(Some(SetupSection::Project));
             }
             CommandId::PluginManager => self.plugins.open(),
+            CommandId::SystemDiagnostics => self.developer_diagnostics_open = true,
             CommandId::StartCapture => self.start(),
             CommandId::StopCapture => {
                 if let Some(capture) = &mut self.capture {
@@ -9432,6 +9437,20 @@ mod tests {
         assert!(App::new(false, None)
             .command_availability(CommandId::NewProject)
             .is_some());
+    }
+
+    #[test]
+    fn system_diagnostics_command_is_read_only_and_discoverable() {
+        let mut app = App::new(false, None);
+        let before = app.layout.clone();
+        assert!(matching_commands("system diagnostics")
+            .iter()
+            .any(|command| command.id == CommandId::SystemDiagnostics));
+        assert!(app.command_availability(CommandId::SystemDiagnostics).is_none());
+        app.execute_command(CommandId::SystemDiagnostics);
+        assert!(app.developer_diagnostics_open);
+        assert_eq!(app.layout, before);
+        assert!(app.capture.is_none());
     }
 
     #[test]
