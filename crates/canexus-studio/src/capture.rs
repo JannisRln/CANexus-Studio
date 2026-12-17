@@ -2530,10 +2530,8 @@ fn run(
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
         let emissions = runtime.engine.step(now, TX_BATCH);
-        if let Some(batch) = runtime.engine.take_xcp_measurements() {
-            if let Some(feed) = signals {
-                feed.submit_xcp(batch);
-            }
+        if let (Some(batch), Some(feed)) = (runtime.engine.take_xcp_measurements(), signals) {
+            feed.submit_xcp(batch);
         }
         let emissions = match hw.as_deref() {
             Some(hw) => {
