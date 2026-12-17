@@ -14,7 +14,11 @@ use std::{
     },
 };
 
-use crate::{event::Observed, SourceId};
+use crate::{
+    event::{ChannelId, Observed},
+    time::EventTimestamp,
+    SourceId,
+};
 
 mod budget;
 mod payload;
@@ -135,6 +139,12 @@ pub struct BatchLoss {
     pub event_count: usize,
     /// Reason these observations could not be admitted or delivered.
     pub reason: LossReason,
+    /// Original timestamp of the first rejected observation, when known.
+    pub first_timestamp: Option<EventTimestamp>,
+    /// Original timestamp of the last rejected observation, when known.
+    pub last_timestamp: Option<EventTimestamp>,
+    /// Logical channel only when every rejected observation shares it.
+    pub channel: Option<ChannelId>,
 }
 
 /// Subscriber-local delivery and loss counters.
@@ -433,6 +443,9 @@ impl<T> BoundedIngest<T> {
                         last_sequence: event.id.sequence,
                         event_count: 1,
                         reason,
+                        first_timestamp: Some(event.timestamp),
+                        last_timestamp: Some(event.timestamp),
+                        channel: Some(event.channel),
                     });
                     return Err(error);
                 }
@@ -519,8 +532,6 @@ impl<T> BoundedIngest<T> {
             .expect("staging exists before publication");
         let events = &storage.events;
         let count = events.len();
-        let first = events.first().expect("nonempty batch").id;
-        let last = events.last().expect("nonempty batch").id;
         let batch = SharedBatch(Arc::new(storage));
         self.stats.published_batches = self.stats.published_batches.saturating_add(1);
         if self.consumers.is_empty() {
@@ -565,12 +576,18 @@ impl<T> BoundedIngest<T> {
                 consumer.stats.dropped_batches = consumer.stats.dropped_batches.saturating_add(1);
                 consumer.stats.dropped_events =
                     consumer.stats.dropped_events.saturating_add(count as u64);
+                let events = batch.events();
+                let first = events.first().expect("nonempty batch");
+                let last = events.last().expect("nonempty batch");
                 consumer.stats.last_loss = Some(BatchLoss {
-                    source: first.source,
-                    first_sequence: first.sequence,
-                    last_sequence: last.sequence,
+                    source: first.id.source,
+                    first_sequence: first.id.sequence,
+                    last_sequence: last.id.sequence,
                     event_count: count,
                     reason,
+                    first_timestamp: Some(first.timestamp),
+                    last_timestamp: Some(last.timestamp),
+                    channel: events.iter().all(|event| event.channel == first.channel).then_some(first.channel),
                 });
             }
         }
@@ -717,6 +734,9 @@ mod tests {
                 last_sequence: 5,
                 event_count: 2,
                 reason: LossReason::QueueFull,
+                first_timestamp: Some(frame_event(4).timestamp),
+                last_timestamp: Some(frame_event(5).timestamp),
+                channel: Some(ChannelId::new(1)),
             })
         );
         let recorder_info = ingest.consumer_snapshot(rec_id).unwrap();
@@ -852,6 +872,9 @@ mod tests {
                 last_sequence: 3,
                 event_count: 1,
                 reason: LossReason::BatchBudgetExhausted,
+                first_timestamp: Some(frame_event(3).timestamp),
+                last_timestamp: Some(frame_event(3).timestamp),
+                channel: Some(ChannelId::new(1)),
             })
         );
         assert!(!first.flush().unwrap());
