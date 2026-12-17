@@ -5,6 +5,7 @@
 
 use crate::dwarf::{is_declaration, Catalog, DieId, Fact, Kind, Node, Number, ResolveError};
 use crate::ByteOrder;
+use std::collections::HashSet;
 
 /// Failure to establish a complete, consistent target representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,7 +208,7 @@ pub enum TypeShape<'a> {
     Base {
         encoding: u16,
     },
-    Aggregate,
+    Aggregate { kind: Kind },
     Array {
         dimensions: Vec<u64>,
         element: DieId,
@@ -243,9 +244,27 @@ pub struct BitfieldLayout {
     first_bit: u8,
     width: u8,
     integer: IntegerLayout,
+    container: Option<StorageRange>,
+}
+
+/// Explicit storage extent, relative to the containing object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageRange {
+    pub byte_offset: u64,
+    pub byte_size: u64,
 }
 
 impl BitfieldLayout {
+    /// The full DWARF storage container, when its extent is known.
+    /// The minimum read range is exposed separately by byte_offset/byte_size.
+    pub const fn container(self) -> Option<StorageRange> {
+        self.container
+    }
+
+    pub const fn integer(self) -> IntegerLayout {
+        self.integer
+    }
+
     pub const fn byte_offset(self) -> u64 {
         self.offset
     }
@@ -304,6 +323,7 @@ impl BitfieldLayout {
             first_bit: (start % 8) as u8,
             width: width as u8,
             integer,
+            container: None,
         })
     }
 
@@ -336,7 +356,11 @@ impl BitfieldLayout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemberStorage {
     Bytes(crate::dwarf::MemberLayout),
-    Bits(BitfieldLayout),
+    Bits {
+        member: DieId,
+        type_id: DieId,
+        layout: BitfieldLayout,
+    },
 }
 
 /// Canonical view over the single existing raw graph. No duplicate parser,
@@ -523,7 +547,7 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
                 }
                 TypeShape::Enumeration(EnumLayout { storage, variants })
             }
-            Kind::Structure | Kind::Class | Kind::Union => TypeShape::Aggregate,
+            Kind::Structure | Kind::Class | Kind::Union => TypeShape::Aggregate { kind: node.kind },
             Kind::Array => TypeShape::Array {
                 dimensions: self.catalog.array_extents(node.id)?,
                 element: reference(node.type_ref)?,
@@ -567,14 +591,38 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         if matches.next().is_some() {
             return Err(ResolveError::Ambiguous.into());
         }
+        self.member_by_id(owner.id, member.id)
+    }
+
+    /// Validate a direct member by its DIE, including unnamed members.
+    pub fn member_by_id(
+        &self,
+        owner: DieId,
+        member: DieId,
+    ) -> Result<MemberStorage, LayoutError> {
+        let (owner, _) = self.definition(owner)?;
+        let member = self.catalog.get(member).ok_or(ResolveError::Missing)?;
+        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union)
+            || member.parent != Some(owner.id)
+            || member.kind != Kind::Member
+        {
+            return Err(LayoutError::Unsupported);
+        }
         validate_node(member)?;
         if member.bit_size == Fact::Missing
             && member.data_bit_offset == Fact::Missing
             && member.legacy_bit_offset == Fact::Missing
         {
-            return Ok(MemberStorage::Bytes(self.catalog.member_layout(owner.id, name)?));
+            let layout = self.catalog.member_layout_by_id(owner.id, member.id)?;
+            if let Some(alignment) = optional_number(member.alignment)? {
+                if !alignment.is_power_of_two() || layout.byte_offset % alignment != 0 {
+                    return Err(LayoutError::Conflict);
+                }
+            }
+            return Ok(MemberStorage::Bytes(layout));
         }
-        let (base, _) = self.definition(reference(member.type_ref)?)?;
+        let type_id = reference(member.type_ref)?;
+        let (base, _) = self.definition(type_id)?;
         let integer = match base.kind {
             Kind::Enumeration => self.enum_storage(base)?,
             Kind::BaseType => self.integer_base(base)?,
@@ -584,19 +632,28 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         let owner_bytes = self.catalog.type_byte_size(owner.id)?;
         let explicit_bytes = optional_number(member.byte_size)?;
         let offset = optional_number(member.member_offset)?;
+        let mut container = None;
         let start = match (member.data_bit_offset, member.legacy_bit_offset) {
             (Fact::Value(data), Fact::Missing) if member.dwarf_version >= 4 => {
                 let start = number(Fact::Value(data))?;
                 if let Some(offset) = offset {
-                    let bytes = explicit_bytes.unwrap_or(u64::from(integer.bytes));
-                    let end = offset.checked_add(bytes).ok_or(LayoutError::OutOfRange)?;
-                    if end > owner_bytes
-                        || start / 8 < offset
-                        || start
-                            .checked_add(width)
-                            .is_none_or(|bit_end| bit_end.div_ceil(8) > end)
-                    {
+                    if start / 8 < offset {
                         return Err(LayoutError::Conflict);
+                    }
+                    if let Some(bytes) = explicit_bytes {
+                        let end = offset.checked_add(bytes).ok_or(LayoutError::OutOfRange)?;
+                        if bytes == 0
+                            || end > owner_bytes
+                            || start
+                                .checked_add(width)
+                                .is_none_or(|bit_end| bit_end.div_ceil(8) > end)
+                        {
+                            return Err(LayoutError::Conflict);
+                        }
+                        container = Some(StorageRange {
+                            byte_offset: offset,
+                            byte_size: bytes,
+                        });
                     }
                 } else if explicit_bytes.is_some() {
                     // Without a container origin its declared extent cannot be checked.
@@ -614,6 +671,10 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
                 {
                     return Err(LayoutError::OutOfRange);
                 }
+                container = Some(StorageRange {
+                    byte_offset: offset,
+                    byte_size: bytes,
+                });
                 BitfieldLayout::legacy_start(
                     offset,
                     bytes,
@@ -625,12 +686,92 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
             (Fact::Missing, Fact::Missing) => return Err(LayoutError::MissingEvidence),
             _ => return Err(LayoutError::Unsupported),
         };
-        Ok(MemberStorage::Bits(BitfieldLayout::from_memory_bits(
-            start,
-            width,
-            owner_bytes,
-            integer,
-        )?))
+        let mut layout = BitfieldLayout::from_memory_bits(start, width, owner_bytes, integer)?;
+        layout.container = container;
+        Ok(MemberStorage::Bits {
+            member: member.id,
+            type_id,
+            layout,
+        })
+    }
+
+    /// Validate all reachable by-value type edges without materializing arrays.
+    /// Pointer/reference targets are never dereferenced or recursively expanded.
+    /// Reject unproved layouts and overlapping non-union value ranges.
+    pub fn validate(&self, id: DieId) -> Result<(), LayoutError> {
+        self.validate_at(id, &mut Vec::new(), &mut HashSet::new())
+    }
+
+    fn validate_at(
+        &self,
+        id: DieId,
+        active: &mut Vec<DieId>,
+        complete: &mut HashSet<usize>,
+    ) -> Result<(), LayoutError> {
+        if complete.contains(&id.0) {
+            return Ok(());
+        }
+        if active.len() >= 64 || active.contains(&id) {
+            return Err(ResolveError::ReferenceCycleOrLimit.into());
+        }
+        active.try_reserve(1).map_err(|_| LayoutError::AllocationFailed)?;
+        active.push(id);
+        let layout = self.layout(id)?;
+        match layout.shape {
+            TypeShape::Aggregate { kind } => {
+                let mut ranges = Vec::new();
+                for child in self.catalog.children(layout.definition) {
+                    if child.kind != Kind::Member {
+                        // Inheritance and discriminated variants need their own
+                        // explicit structural semantics; never silently omit them.
+                        if matches!(child.kind, Kind::Other(0x1c | 0x19 | 0x33)) {
+                            return Err(LayoutError::Unsupported);
+                        }
+                        continue;
+                    }
+                    let (type_id, start, width) = match self.member_by_id(layout.definition, child.id)? {
+                        MemberStorage::Bytes(member) => (
+                            member.type_id,
+                            member.byte_offset.checked_mul(8).ok_or(LayoutError::OutOfRange)?,
+                            member.byte_size.checked_mul(8).ok_or(LayoutError::OutOfRange)?,
+                        ),
+                        MemberStorage::Bits { type_id, layout, .. } => (
+                            type_id,
+                            layout.byte_offset().checked_mul(8)
+                                .and_then(|offset| offset.checked_add(u64::from(layout.first_bit())))
+                                .ok_or(LayoutError::OutOfRange)?,
+                            u64::from(layout.bit_size()),
+                        ),
+                    };
+                    let end = start.checked_add(width).ok_or(LayoutError::OutOfRange)?;
+                    if kind != Kind::Union {
+                        ranges.try_reserve(1).map_err(|_| LayoutError::AllocationFailed)?;
+                        ranges.push((start, end));
+                    }
+                    self.validate_at(type_id, active, complete)?;
+                }
+                ranges.sort_unstable();
+                if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+                    return Err(LayoutError::Conflict);
+                }
+            }
+            TypeShape::Array { element, .. } => self.validate_at(element, active, complete)?,
+            TypeShape::Pointer { pointee } => {
+                if let Fact::Value(id) = pointee {
+                    self.catalog.get(id).ok_or(ResolveError::Missing)?;
+                } else if pointee == Fact::Unsupported {
+                    return Err(LayoutError::Unsupported);
+                }
+            }
+            TypeShape::Reference { referent } => {
+                self.catalog.get(reference(referent)?).ok_or(ResolveError::Missing)?;
+            }
+            _ => {}
+        }
+        active.pop();
+        complete.try_reserve(1).map_err(|_| LayoutError::AllocationFailed)?;
+        complete.insert(id.0);
+        Ok(())
     }
 }
 
@@ -678,7 +819,10 @@ mod tests {
         let big = IntegerLayout::new(2, false, ByteOrder::BigEndian).unwrap();
         assert_eq!(little.decode(&[0x34, 0x12]), Ok(IntegerValue::Unsigned(0x1234)));
         assert_eq!(big.decode(&[0x12, 0x34]), Ok(IntegerValue::Unsigned(0x1234)));
-        assert_eq!(IntegerLayout::new(3, false, ByteOrder::LittleEndian), Err(LayoutError::Unsupported));
+        assert_eq!(
+            IntegerLayout::new(3, false, ByteOrder::LittleEndian),
+            Err(LayoutError::Unsupported)
+        );
     }
 
     #[test]
