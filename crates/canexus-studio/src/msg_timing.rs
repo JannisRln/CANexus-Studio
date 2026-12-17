@@ -176,7 +176,7 @@ fn plan_channel(
         .filter(|slot| slot.enabled && slot.scope.applies_to(traffic.channel))
     {
         let dbc: Arc<str> = Arc::from(slot.entry.label.as_str());
-        for message in &slot.entry.messages {
+        for message in slot.entry.messages.iter() {
             // A higher-priority definition hides this one, with or without
             // a cycle time of its own.
             if !claimed.insert(message.can_id) {
@@ -227,7 +227,7 @@ fn plan_channel(
 fn cycle_messages(set: &DbcSet) -> usize {
     let mut ids = HashSet::new();
     for slot in set.iter().filter(|slot| slot.enabled) {
-        for message in &slot.entry.messages {
+        for message in slot.entry.messages.iter() {
             if message.cycle_time.is_some() {
                 ids.insert(message.can_id);
             }
