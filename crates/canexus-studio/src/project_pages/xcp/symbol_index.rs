@@ -274,7 +274,9 @@ impl Index {
     }
 
     pub fn array_dimensions(&self, id: usize) -> Vec<u64> {
-        self.signals().array_dimensions(self.id(id)).unwrap_or_default()
+        self.signals()
+            .array_dimensions(self.id(id))
+            .unwrap_or_default()
     }
 
     pub fn instantiate_path(&self, id: usize, indices: &[u64]) -> Option<String> {

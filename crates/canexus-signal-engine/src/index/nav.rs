@@ -344,7 +344,9 @@ impl SignalIndex {
             let mut linear = 0u64;
             for (&index, &length) in selected.iter().zip(dims) {
                 if index >= length {
-                    return Err(EngineError::InvalidQuery("Array index out of bounds".into()));
+                    return Err(EngineError::InvalidQuery(
+                        "Array index out of bounds".into(),
+                    ));
                 }
                 linear = linear
                     .checked_mul(length)

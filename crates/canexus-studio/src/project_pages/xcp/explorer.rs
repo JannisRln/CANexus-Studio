@@ -1115,7 +1115,9 @@ impl Explorer {
                 {
                     actions.choose = path;
                 }
-                ui.small("A wildcard definition is not a measurement. Resolve explicit indices first.");
+                ui.small(
+                    "A wildcard definition is not a measurement. Resolve explicit indices first.",
+                );
             }
             if components::button(
                 ui,
