@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-008 / DEV-010 / DEV-025 — Inline bus events and system diagnostics (2026-12-17)
+
+- In Progress; owner/session: Trace UX follow-up; branch `fix/DEV-008-inline-bus-events`; base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Owner requests ordinary red Trace rows instead of the independent event strip, no bus-history eviction or routine newer-event label in the Trace header, and accessible queue diagnostics. Scope: typed bus-event retention metadata, capture receiver snapshots, Trace rendering/query presentation, and existing diagnostics window; no TX or recording authorization changes. REQ-TRACE-019/050, REQ-CAN-013 and REQ-UX-024. Local checkout and Rust toolchain unavailable; exact-head CI and native qualification required.
+
 ## DEV-022 / DEV-024 — Coordinated framework repin (2026-12-17)
 
 - In Progress; owner/session: DEV-022 continuation, PR #510, branch `feat/DEV-022-viewport-physical-recovery`, refreshed base `c9689a14e0a69ffd338f758957ca8043fd5bf27b`. Owner requested coordinated update of Craft-next, egui/eframe and winit. Own root/desktop manifests, generated workspace lockfile, temporary read-only lock resolution workflow, dependency guard and framework/native evidence; preserve the bounded legacy Craft compatibility dependency and existing production host. Other open PRs may modify workspace manifests for their own crates; reconcile dependency edits before integration. No change to product scope, layout schema or measurement authority.
