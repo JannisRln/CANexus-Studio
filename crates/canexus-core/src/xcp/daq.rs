@@ -201,6 +201,31 @@ pub struct Entry {
     pub conversion: Conversion,
 }
 
+impl Entry {
+    /// Decodes one scalar using the exact acknowledged layout and metadata.
+    /// A failed conversion retains the original raw representation.
+    #[must_use]
+    pub fn decode_sample(&self, bytes: &[u8]) -> Sample {
+        let raw = self.codec.decode(bytes);
+        let physical = raw
+            .and_then(|value| self.codec.exact_number(value))
+            .map_err(ValueError::Codec)
+            .and_then(|value| {
+                Metadata {
+                    conversion: self.conversion,
+                    ..Metadata::default()
+                }
+                .physical(value)
+                .map_err(ValueError::Conversion)
+            });
+        Sample {
+            signal: self.signal,
+            raw,
+            physical,
+        }
+    }
+}
+
 /// A dense ODT with no implicit alignment, bitfields, or packed-mode entries.
 #[derive(Clone, Copy, Debug)]
 pub struct Odt<'a> {
@@ -250,6 +275,39 @@ pub struct EcuTimestamp {
     pub timestamp_ticks: u16,
 }
 
+impl EcuTimestamp {
+    /// Decodes exactly the negotiated timestamp bytes. No host-clock
+    /// conversion or wrap reconstruction is implied.
+    #[must_use]
+    pub fn decode(bytes: &[u8], order: ByteOrder, resolution: ResolutionInfo) -> Option<Self> {
+        let width = usize::from(resolution.timestamp_mode & 7);
+        if !matches!(width, 1 | 2 | 4)
+            || bytes.len() != width
+            || resolution.timestamp_ticks == 0
+            || resolution.timestamp_mode >> 4 > 12
+        {
+            return None;
+        }
+        let mut raw = [0; 4];
+        let counter = match order {
+            ByteOrder::LittleEndian => {
+                raw[..width].copy_from_slice(bytes);
+                u32::from_le_bytes(raw)
+            }
+            ByteOrder::BigEndian => {
+                raw[4 - width..].copy_from_slice(bytes);
+                u32::from_be_bytes(raw)
+            }
+        };
+        Some(Self {
+            counter,
+            width: width as u8,
+            unit_code: resolution.timestamp_mode >> 4,
+            timestamp_ticks: resolution.timestamp_ticks,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValueError {
     Codec(CodecError),
@@ -285,23 +343,7 @@ impl Dto<'_> {
         self.entries.iter().scan(self.data, |remaining, entry| {
             let (bytes, rest) = remaining.split_at(entry.codec.kind().bytes());
             *remaining = rest;
-            let raw = entry.codec.decode(bytes);
-            let physical = raw
-                .and_then(|value| entry.codec.exact_number(value))
-                .map_err(ValueError::Codec)
-                .and_then(|value| {
-                    Metadata {
-                        conversion: entry.conversion,
-                        ..Metadata::default()
-                    }
-                    .physical(value)
-                    .map_err(ValueError::Conversion)
-                });
-            Some(Sample {
-                signal: entry.signal,
-                raw,
-                physical,
-            })
+            Some(entry.decode_sample(bytes))
         })
     }
 }
@@ -546,23 +588,14 @@ impl<'a> Decoder<'a> {
         let ecu_timestamp = if width == 0 {
             None
         } else {
-            let mut raw = [0; 4];
-            let counter = match self.config.connection.byte_order {
-                ByteOrder::LittleEndian => {
-                    raw[..width].copy_from_slice(&packet[1..1 + width]);
-                    u32::from_le_bytes(raw)
-                }
-                ByteOrder::BigEndian => {
-                    raw[4 - width..].copy_from_slice(&packet[1..1 + width]);
-                    u32::from_be_bytes(raw)
-                }
+            let Some(timestamp) = EcuTimestamp::decode(
+                &packet[1..1 + width],
+                self.config.connection.byte_order,
+                self.config.resolution,
+            ) else {
+                return self.fail(Error::InvalidTimestamp);
             };
-            Some(EcuTimestamp {
-                counter,
-                width: width as u8,
-                unit_code: self.config.resolution.timestamp_mode >> 4,
-                timestamp_ticks: self.config.resolution.timestamp_ticks,
-            })
+            Some(timestamp)
         };
         Ok(Some(Dto {
             list: layout.spec.list,
