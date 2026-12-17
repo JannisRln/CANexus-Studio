@@ -72,11 +72,11 @@ impl DesktopScale {
             .then_some(Self(effective))
     }
 
-    fn from_pixels(self, pixels: f32) -> f32 {
+    fn px_to_pt(self, pixels: f32) -> f32 {
         pixels / self.0
     }
 
-    fn to_pixels(self, points: f32) -> f32 {
+    fn pt_to_px(self, points: f32) -> f32 {
         points * self.0
     }
 }
@@ -135,12 +135,19 @@ impl ViewportGeometry {
     /// Convert via physical pixels before subtracting the parent's origin.
     pub(crate) fn relative_to(self, parent: Self) -> Option<[f32; 2]> {
         let relative = [
-            parent.scale.from_pixels(self.scale.to_pixels(self.outer.left()))
+            parent
+                .scale
+                .px_to_pt(self.scale.pt_to_px(self.outer.left()))
                 - parent.inner.left(),
-            parent.scale.from_pixels(self.scale.to_pixels(self.outer.top()))
+            parent
+                .scale
+                .px_to_pt(self.scale.pt_to_px(self.outer.top()))
                 - parent.inner.top(),
         ];
-        relative.iter().all(|value| value.is_finite()).then_some(relative)
+        relative
+            .iter()
+            .all(|value| value.is_finite())
+            .then_some(relative)
     }
 
     pub(crate) fn reachable(self, monitors: &[Monitor]) -> bool {
@@ -167,17 +174,19 @@ impl MonitorUpdate {
         {
             return Cow::Borrowed(&self.monitors);
         }
-        Cow::Owned(self.physical.as_deref().map_or_else(Vec::new, |sample| {
-            project_monitors(sample, geometry.scale)
-        }))
+        Cow::Owned(
+            self.physical
+                .as_deref()
+                .map_or_else(Vec::new, |sample| project_monitors(sample, geometry.scale)),
+        )
     }
 
     /// Detached page positions currently have no persisted scale. Keep their
     /// existing common-space contract rather than saving ambiguous mixed-DPI points.
     pub(crate) fn comparable_position(&self, geometry: ViewportGeometry) -> Option<[i32; 2]> {
         let common = DesktopScale(self.monitors.first()?.scale);
-        let x = common.from_pixels(geometry.scale.to_pixels(geometry.outer.left()));
-        let y = common.from_pixels(geometry.scale.to_pixels(geometry.outer.top()));
+        let x = common.px_to_pt(geometry.scale.pt_to_px(geometry.outer.left()));
+        let y = common.px_to_pt(geometry.scale.pt_to_px(geometry.outer.top()));
         (x.is_finite() && y.is_finite() && x.abs() <= 100_000.0 && y.abs() <= 100_000.0)
             .then_some([x.round() as i32, y.round() as i32])
     }
@@ -363,10 +372,10 @@ fn project_monitors(physical: &[PhysicalMonitor], scale: DesktopScale) -> Vec<Mo
         .map(|monitor| Monitor {
             name: monitor.name.clone(),
             rect: [
-                scale.from_pixels(monitor.position[0] as f32),
-                scale.from_pixels(monitor.position[1] as f32),
-                scale.from_pixels(monitor.size[0] as f32),
-                scale.from_pixels(monitor.size[1] as f32),
+                scale.px_to_pt(monitor.position[0] as f32),
+                scale.px_to_pt(monitor.position[1] as f32),
+                scale.px_to_pt(monitor.size[0] as f32),
+                scale.px_to_pt(monitor.size[1] as f32),
             ],
             scale: scale.0,
             // winit does not expose a portable per-monitor work area.
@@ -644,8 +653,8 @@ mod tests {
         let scale = DesktopScale::new(native, zoom).unwrap();
         let outer = egui::Rect::from_min_size(
             egui::pos2(
-                scale.from_pixels(position[0]),
-                scale.from_pixels(position[1]),
+                scale.px_to_pt(position[0]),
+                scale.px_to_pt(position[1]),
             ),
             egui::vec2(480.0, 360.0),
         );
@@ -685,16 +694,13 @@ mod tests {
     #[test]
     fn mixed_dpi_removal_recovers_in_receiving_window_points() {
         let viewport = geometry([-1700.0, 100.0], 1.75, 1.25);
-        let connected = update(vec![
-            physical(0, 1920, 1.0),
-            physical(1920, 2560, 1.5),
-        ]);
+        let connected = update(vec![physical(0, 1920, 1.0), physical(1920, 2560, 1.5)]);
         let monitors = connected.viewport_monitors(viewport);
         assert!(!viewport.reachable(&monitors));
         let position = recover_page_position(viewport.size(), &monitors).unwrap();
         let physical_position = [
-            viewport.scale.to_pixels(position[0] as f32),
-            viewport.scale.to_pixels(position[1] as f32),
+            viewport.scale.pt_to_px(position[0] as f32),
+            viewport.scale.pt_to_px(position[1] as f32),
         ];
         let after = geometry(physical_position, 1.0, 1.25);
         assert!(after.reachable(&connected.viewport_monitors(after)));

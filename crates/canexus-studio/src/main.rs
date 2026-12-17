@@ -8150,13 +8150,9 @@ impl eframe::App for App {
                 None
             } else {
                 let work_area = ui.available_rect_before_wrap();
-                let drawn = self.next_dock.show(
-                    ui,
-                    dock_id,
-                    &self.layout,
-                    &mut panels,
-                    &monitor_update,
-                );
+                let drawn =
+                    self.next_dock
+                        .show(ui, dock_id, &self.layout, &mut panels, &monitor_update);
                 if empty_work_area {
                     // Shown after the dock so its background cannot cover the first actions.
                     let busy = self.project.workspace_busy();
