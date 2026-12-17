@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-046 — Integrated J1939 scope (2026-12-16)
+
+- Planned implementation; owner/session: ChatGPT design review; documentation branch `docs/DEV-045-j1939-integrated-scope`, original base `3081634b` (#496), updated bases `4721ab7d` (#505) and `fa1df813` (#500); reassigned J1939 to DEV-046/DEV-DEC-047 to preserve main's Signal Engine IDs. Owner confirmed two specialized widgets, common Trace and Interactive Generator, active requests and diagnostic reset scope (DEV-DEC-047; REQ-J1939-007–010).
+- Existing #303/#322/#326/#342/#374/#387 and #454/#495/#496 are baseline; preserve passive decoder and common host. [Work packages and acceptance](DEV-046-j1939-integration.md); [design](../design/j1939-integrated.md); [four HTML/SVG reference states](../design/j1939-screens/README.md). Historical private workbench docs remain evidence only. No competing UI, runtime, scheduler or project store.
+- Documentation-only scope; no Rust change, native test, benchmark, physical transmission or requirement verification. Implementation remains Planned; qualify per work package and exact-head CI.
+
 ## DEV-025 / DEV-029 — Channel-owned Database widget (2026-12-16)
 
 - In Progress; owner/session: ChatGPT; branch `feat/DEV-025-database-widget`, PR #500, refreshed base `4721ab7d`. DEV-DEC-048 supersedes DEV-DEC-032. Owned project DBC schema, save, Database view, runtime slot activation and scoped import sharing. #499 DEV-044 also edits signals.rs; reconcile on integration.
