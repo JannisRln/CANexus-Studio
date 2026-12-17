@@ -4,7 +4,14 @@
 //! acknowledgement, current artifact bindings and lifecycle fencing. These
 //! types do not configure DAQ, issue uploads or correlate ECU and host clocks.
 
-use std::hash::{Hash, Hasher};
+use serde::{Deserialize, Serialize};
+use std::{
+    hash::{Hash, Hasher},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use crate::{
     can::{CanFrame, CanId},
@@ -12,7 +19,7 @@ use crate::{
     xcp::{
         calibration,
         daq::{self, Dto},
-        metadata::SymbolKey,
+        metadata::{Step, SymbolKey},
         scalar::RawValue,
         sessions::EcuKey,
     },
@@ -33,6 +40,7 @@ pub struct XcpSignalKey {
     request: CanId,
     response: CanId,
     symbol: SymbolKey,
+    name: String,
 }
 
 impl Hash for XcpSignalKey {
@@ -72,6 +80,25 @@ impl XcpSignalKey {
         {
             return None;
         }
+        let mut name = symbol.scope.as_ref()?.join("::");
+        if !name.is_empty() {
+            name.push_str("::");
+        }
+        name.push_str(&symbol.root);
+        for step in &symbol.steps {
+            match step {
+                Step::Member { name: member } => {
+                    name.push('.');
+                    name.push_str(member);
+                }
+                Step::Element { ordinals } => {
+                    for index in ordinals {
+                        use std::fmt::Write as _;
+                        let _ = write!(name, "[{index}]");
+                    }
+                }
+            }
+        }
         Some(Self {
             artifact,
             ecu,
@@ -79,6 +106,7 @@ impl XcpSignalKey {
             request,
             response,
             symbol,
+            name,
         })
     }
 
@@ -118,10 +146,10 @@ impl XcpSignalKey {
         &self.symbol
     }
 
-    /// Root name for generic consumers; not an identity.
+    /// Qualified display path for generic consumers; not an identity.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.symbol.root
+        &self.name
     }
 
     /// Human-readable source label.
@@ -133,11 +161,160 @@ impl XcpSignalKey {
         )
     }
 
+    /// Converts the logical object into a portable binding, without runtime
+    /// IDs, addresses, DAQ list numbers or capture sequence values.
+    #[must_use]
+    pub fn binding(&self) -> XcpSignalBinding {
+        XcpSignalBinding {
+            artifact: self.artifact.clone(),
+            ecu: self.ecu.as_ref().map(|ecu| ecu.as_str().to_owned()),
+            channel: self.channel.get(),
+            master: self.request.raw(),
+            slave: self.response.raw(),
+            extended: self.request.is_extended(),
+            root: self.symbol.root.clone(),
+            unit: self.symbol.unit.clone().expect("qualified selector"),
+            scope: self.symbol.scope.clone().expect("qualified selector"),
+            steps: self.symbol.steps.clone(),
+        }
+    }
+
     /// Qualified common object identity.
     #[must_use]
     pub fn into_object(self) -> MeasurementObjectKey {
         MeasurementObjectKey::Xcp(self)
     }
+}
+
+/// Portable, explicitly qualified XCP subscription. Resolving this data
+/// never establishes ECU access or a valid artifact/address binding.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct XcpSignalBinding {
+    artifact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ecu: Option<String>,
+    channel: u32,
+    master: u32,
+    slave: u32,
+    extended: bool,
+    root: String,
+    unit: String,
+    scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    steps: Vec<Step>,
+}
+
+impl XcpSignalBinding {
+    /// Validates portable fields, preserving standard/extended route identity.
+    #[must_use]
+    pub fn resolve(&self) -> Option<XcpSignalKey> {
+        let id = |raw| {
+            if self.extended {
+                CanId::extended(raw)
+            } else {
+                CanId::standard(u16::try_from(raw).ok()?)
+            }
+        };
+        let ecu = match &self.ecu {
+            Some(ecu) => Some(EcuKey::new(ecu).ok()?),
+            None => None,
+        };
+        XcpSignalKey::new(
+            self.artifact.clone(),
+            ecu,
+            ChannelId::new(self.channel),
+            id(self.master)?,
+            id(self.slave)?,
+            SymbolKey {
+                root: self.root.clone(),
+                unit: Some(self.unit.clone()),
+                scope: Some(self.scope.clone()),
+                steps: self.steps.clone(),
+            },
+        )
+    }
+
+    /// Describes an unresolved binding without inventing a live value.
+    #[must_use]
+    pub fn label(&self) -> String {
+        self.resolve().map_or_else(
+            || "Invalid XCP binding".into(),
+            |key| format!("{} · {}", key.source_label(), key.name()),
+        )
+    }
+}
+
+/// Read-only metadata of a verified acquisition field.
+#[derive(Clone, Debug)]
+pub struct XcpSignalDescriptor {
+    /// Exact logical measurement object.
+    pub key: XcpSignalKey,
+    /// Physical unit from the provider's metadata, if known.
+    pub unit: String,
+}
+
+/// Shared generation lease for a single verified dynamic DAQ acquisition.
+/// The existing protocol owner revokes the lease on stop, cancellation,
+/// loss or artifact change. Consumers do not gain any protocol authority.
+#[derive(Debug)]
+pub struct XcpAcquisition {
+    generation: u64,
+    descriptors: Arc<[XcpSignalDescriptor]>,
+    active: AtomicBool,
+}
+
+impl XcpAcquisition {
+    /// Creates a private acquisition context; it is inactive until the
+    /// protocol owner confirms successful start.
+    #[must_use]
+    pub fn new(generation: u64, descriptors: Arc<[XcpSignalDescriptor]>) -> Self {
+        Self {
+            generation,
+            descriptors,
+            active: AtomicBool::new(false),
+        }
+    }
+
+    /// Current prepared-layout generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Exact field identities and metadata in plan-local signal order.
+    #[must_use]
+    pub fn descriptors(&self) -> &[XcpSignalDescriptor] {
+        &self.descriptors
+    }
+
+    /// Called only by the existing verified protocol owner.
+    pub fn activate(&self) {
+        self.active.store(true, Ordering::Release);
+    }
+
+    /// Revokes future publication before releasing the protocol context.
+    pub fn retire(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    /// Whether this acquisition may still publish observations.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+/// A bounded batch offered by the existing XCP protocol owner.
+/// Indices refer to the acquisition's immutable descriptors, not addresses.
+#[derive(Debug)]
+pub struct XcpBatch {
+    /// Exact verified acquisition generation.
+    pub acquisition: Arc<XcpAcquisition>,
+    /// Decoded observations in source order; the index is zero-based.
+    pub samples: Vec<(usize, MeasurementObservation)>,
+    /// Samples lost in the provider's bounded handoff queue.
+    pub dropped: u64,
 }
 
 /// Preserves exact raw representations even when conversion is unavailable.
@@ -193,7 +370,7 @@ pub fn daq_observation(
 pub fn dto_observations<'a>(
     dto: &'a Dto<'_>,
 ) -> impl Iterator<Item = (u64, MeasurementObservation)> + 'a {
-    dto.samples().filter_map(|sample| {
+    dto.samples().filter_map(move |sample| {
         let signal = sample.signal;
         let origin = XcpDaqOrigin {
             list: dto.list,
@@ -251,6 +428,11 @@ mod tests {
             key(1, "firmware", "ecu1", "speed"),
         ]);
         assert_eq!(keys.len(), 5);
+        let object = key(1, "firmware", "ecu1", "speed");
+        let text = serde_json::to_string(&object.binding()).unwrap();
+        let portable: XcpSignalBinding = serde_json::from_str(&text).unwrap();
+        assert_eq!(portable.resolve(), Some(object));
+        assert!(!text.contains("address"));
     }
 
     #[test]
