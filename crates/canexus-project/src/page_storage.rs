@@ -482,14 +482,19 @@ impl PageStore {
                 }
             }
             for (old, new) in changes {
-                if new.is_some() && count >= MAX_DIRECTORY_ENTRIES {
+                // No-clobber publication may temporarily retain both the
+                // new directory entry and its source temporary file.
+                let needed = if old.is_none() { 2 } else { 1 };
+                if new.is_some() && count > MAX_DIRECTORY_ENTRIES - needed {
                     return Err(WorkspaceSaveError::Edit(format!(
                         "page directory {root} has no room for a publication temporary file"
                     )));
                 }
                 match (old, new) {
                     (None, Some(_)) => count += 1,
-                    (Some(_), None) => count -= 1,
+                    (Some(_), None) => {
+                        count = count.checked_sub(1).ok_or(WorkspaceSaveError::Conflict)?;
+                    }
                     _ => {}
                 }
             }
@@ -1209,7 +1214,7 @@ mod tests {
         fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
         let pages = dir.path().join("canexus/pages");
         fs::create_dir_all(&pages).unwrap();
-        for index in 0..MAX_DIRECTORY_ENTRIES - 1 {
+        for index in 0..MAX_DIRECTORY_ENTRIES - 2 {
             fs::write(pages.join(format!("unrelated-{index}.txt")), "").unwrap();
         }
 
@@ -1229,7 +1234,7 @@ mod tests {
         assert!(files.is_empty());
         assert_eq!(
             fs::read_dir(&pages).unwrap().count(),
-            MAX_DIRECTORY_ENTRIES - 1
+            MAX_DIRECTORY_ENTRIES - 2
         );
         assert!(store.model().unwrap().is_none());
 
@@ -1237,8 +1242,13 @@ mod tests {
             WorkspaceDefinition::new("analysis".into(), vec![page("analysis", "Analysis")])
                 .unwrap();
         store.save(&project, Some(&single)).unwrap();
+        fs::write(pages.join("additional.txt"), "").unwrap();
         assert_eq!(fs::read_dir(&pages).unwrap().count(), MAX_DIRECTORY_ENTRIES);
-        assert!(PageStore::read(&project).unwrap().model().unwrap().is_some());
+        assert!(PageStore::read(&project)
+            .unwrap()
+            .model()
+            .unwrap()
+            .is_some());
         // Deleting requires no temporary file and remains possible.
         store.save(&project, None).unwrap();
         assert_eq!(
