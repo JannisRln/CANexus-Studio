@@ -32,9 +32,13 @@ use std::{
 use tempfile::TempDir;
 
 use canexus_core::{
-    can::CanFrame,
+    can::{
+        bus_event::{BusEventRing, BusEventSet},
+        CanFrame,
+    },
     event::{ChannelId, Observed},
     recording::{
+        bus_events::{BusEventReader, NAME as BUS_EVENT_FILE},
         reader::{
             build_index, CancelToken, FileSource, IndexConfig, IndexError, PcapNgReader, ReadError,
             ReaderLimits, RecordedFrame, TableSnapshot,
@@ -284,6 +288,8 @@ pub struct OpenedRecording {
     pub(crate) metadata: SourceMetadata,
     /// Incomplete, truncated or inconsistent recording conditions.
     pub warnings: Vec<String>,
+    /// Original bus-event companion, not mapped to the packet timeline.
+    pub(crate) bus_events: BusEventSet,
 }
 
 /// Why an open did not produce a source.
@@ -471,13 +477,43 @@ pub(crate) fn open_recording_in(
         );
     }
     if metadata.is_dir() {
-        if is_mdf4_directory(path, cancel)? {
-            open_mdf4_set(path, label, cancel)
+        let mut opened = if is_mdf4_directory(path, cancel)? {
+            open_mdf4_set(path, label, cancel)?
         } else {
-            open_set(path, label, cancel, progress, limits)
+            open_set(path, label, cancel, progress, limits)?
+        };
+        let companion = path.join(BUS_EVENT_FILE);
+        match fs::symlink_metadata(&companion) {
+            Ok(_) => {
+                opened.bus_events = read_bus_history(&companion, cancel)?;
+                if opened.bus_events.evicted != 0 {
+                    opened.warnings.push(format!(
+                        "Bus-event overview retains the last 4096 records; {} earlier records remain on disk",
+                        opened.bus_events.evicted
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&companion, &error)),
         }
+        Ok(opened)
     } else {
         open_file(path, label, cancel, progress, limits)
+    }
+}
+
+/// Read the companion on the cancellable indexing worker, with bounded memory.
+fn read_bus_history(path: &Path, cancel: &CancelToken) -> Result<BusEventSet, OpenError> {
+    let mut reader = BusEventReader::open(path).map_err(|error| io_error(path, &error))?;
+    let mut ring = BusEventRing::new(4096);
+    loop {
+        if cancel.is_cancelled() {
+            return Err(OpenError::Cancelled);
+        }
+        match reader.next_event().map_err(|error| io_error(path, &error))? {
+            Some(event) => ring.push(event),
+            None => return Ok(ring.snapshot()),
+        }
     }
 }
 
@@ -534,6 +570,7 @@ fn open_mdf4_set(
             channels: None,
         },
         warnings: Vec::new(),
+        bus_events: BusEventSet::default(),
     })
 }
 
@@ -594,6 +631,7 @@ pub(crate) fn open_file(
         label,
         metadata,
         warnings,
+        bus_events: BusEventSet::default(),
     })
 }
 
@@ -644,6 +682,7 @@ fn open_set(
         label,
         metadata,
         warnings,
+        bus_events: BusEventSet::default(),
     })
 }
 
@@ -877,6 +916,7 @@ pub fn range_error_text(error: ReplayError) -> String {
 pub struct OfflinePlayer<S: FrameSource> {
     engine: ReplayEngine<S>,
     window: VecDeque<Observed<CanFrame>>,
+    bus_events: BusEventSet,
     page_probe: HistoryProbe<CanFrame>,
     page_epoch: u64,
     scratch: Vec<RecordedFrame>,
@@ -931,6 +971,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
         Ok(Self {
             engine,
             window: VecDeque::new(),
+            bus_events: BusEventSet::default(),
             page_probe: HistoryProbe::new(),
             page_epoch: 0,
             scratch: Vec::new(),
@@ -1256,6 +1297,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             replay_page_probe: Some(self.page_probe.clone()),
             error: self.error.clone(),
             time_origins: self.time_origins.clone(),
+            bus_events: self.bus_events.clone(),
             ..Snapshot::default()
         }
     }
@@ -1317,9 +1359,11 @@ impl OfflineSession {
             label,
             metadata,
             warnings,
+            bus_events,
         } = opened;
         let wall_hint = source.wall_hint();
         let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
+        player.bus_events = bus_events;
         player.set_signal_feed(signals);
         let (replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
