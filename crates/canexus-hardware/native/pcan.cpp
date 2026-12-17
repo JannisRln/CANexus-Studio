@@ -146,7 +146,7 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, uint32_t m
         CAN_Uninitialize(channel);
         return -1;
     }
-    const BYTE allow_errors = PCAN_PARAMETER_ON;
+    DWORD allow_errors = PCAN_PARAMETER_ON;
     *status = CAN_SetValue(channel, PCAN_ALLOW_ERROR_FRAMES, &allow_errors, sizeof(allow_errors));
     if (*status != PCAN_ERROR_OK) {
         CAN_Uninitialize(channel);
