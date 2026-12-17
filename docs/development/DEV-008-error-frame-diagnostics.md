@@ -10,3 +10,15 @@ Owner requested CANalyzer-like red Error Frame rows, independent developer diagn
 - Regression tests extend the ring's split accounting, independent type filtering, loss evidence text, native shim error delivery/counter-only handling, and offline companion provenance/cancellation. Required follow-ups: real adapter fault injection, synchronized desktop companion replay (including seek/loop and error-only runs), and a durable history of every capture-gap occurrence (the current snapshot reports the latest per cause). Do not equate reported overflow counts with lost frames.
 
 Verification: remote connector only; local Git DNS and Rust toolchain unavailable. Require exact-head workspace, native desktop and any applicable hardware contract CI. Native UI, performance and physical tests remain unexecuted. DEV/REQ status unchanged; do not merge on pending or failed gates.
+
+
+## Follow-up — inline Trace events and System Diagnostics (2026-12-17)
+
+Owner direction supersedes the separate bus-event panel and routine Trace header counters described above.
+
+- Render typed bus errors and state transitions as ordinary rows in the virtualized Trace table. Comparable original timestamps support time ordering. Incompatible clocks use the observed Trace receipt boundary in Sequence order (a delivery-order approximation, not wire chronology); independent rows for other sorts and unsynchronized replay carry an explicit placement marker. Preserve original timestamps and event identity. Fixed mode groups retained events by source/channel/direction/type. Channel and direction predicates apply to both kinds of rows; frame-specific ID and payload predicates do not silently discard bus events.
+- Remove routine bus-history eviction and newer-events-not-included labels from the Trace header. Keep genuine loss, unavailable range and query truncation warnings; query staleness remains in the refresh tooltip.
+- Reuse the read-only diagnostics window as System Diagnostics (Tools menu, command palette, status diagnostics). Show measured depth/capacity/peak and overflow counts for the Trace receiver and hardware bus-event/relay queues, last bus-event overflow age, and live recorder depth/capacity. Distinguish evictions from capture losses. Unsupported metrics are N/A; native driver FIFO occupancy, complete decoder/protocol instrumentation, recorder peak and synchronized replay are not established.
+- Added deterministic tests for bounded receipt metadata, mixed-clock merge in both directions, independently placed events, channel-filtered Fixed counts, suppression of routine query warnings, hardware bus-event queue pressure and the diagnostics command. Native visual and real-adapter verification remain outstanding.
+
+Verification pending: local Rust/Git toolchain access unavailable; require exact-head CI before integration. No DEV/REQ status promotion.
