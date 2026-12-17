@@ -79,6 +79,7 @@ const CATALOG: &[Builtin] = &[
         "builtin.measurement_configuration",
         "Measurement Configuration",
     ),
+    Builtin::new("builtin.database", "Database"),
     Builtin::new("builtin.inspector", "Inspector"),
     Builtin::new("builtin.graphics", "Graphics").in_measurement(),
     Builtin::new("builtin.numeric", "Numeric Display").in_measurement(),
@@ -106,6 +107,7 @@ fn widget_icon(kind: &str) -> ToolbarIcon {
     match kind {
         "builtin.trace" => ToolbarIcon::Table,
         "builtin.measurement_configuration" => ToolbarIcon::Settings,
+        "builtin.database" => ToolbarIcon::Table,
         "builtin.inspector" => ToolbarIcon::Properties,
         "builtin.graphics" => ToolbarIcon::Plot,
         "builtin.numeric" | "builtin.xcp.virtual_ecu" => ToolbarIcon::Gauge,
@@ -179,9 +181,11 @@ pub(crate) fn measurement_widget_list(ui: &mut egui::Ui, model: &WorkspaceDefini
 fn catalog_matches(kind: &str, label: &str, query: &str) -> bool {
     let label = label.to_ascii_lowercase();
     let query = query.to_ascii_lowercase();
-    query
-        .split_whitespace()
-        .all(|word| kind.contains(word) || label.contains(word))
+    query.split_whitespace().all(|word| {
+        kind.contains(word)
+            || label.contains(word)
+            || (kind == "builtin.database" && "dbc".contains(word))
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -285,6 +289,7 @@ enum View {
     Stateless,
     Inspector,
     MeasurementConfiguration,
+    Database(crate::project_ui::DatabaseViewState),
     Monitor(MonitorView),
     Xcp(Box<XcpView>),
     Scripts,
@@ -322,6 +327,13 @@ impl Binding {
         matches!(self.view, View::MeasurementConfiguration)
     }
 
+    pub(crate) fn database_view(&self) -> Option<&crate::project_ui::DatabaseViewState> {
+        match &self.view {
+            View::Database(view) => Some(view),
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_extra(
         &mut self,
@@ -333,9 +345,16 @@ impl Binding {
         project: &mut crate::project_ui::ProjectUi,
         plugins: &mut PluginUi,
         console: &mut crate::write_console::Host,
+        signals: &crate::signals::SignalWorkspace,
+        inspector_source: &mut Panel,
     ) {
         match &mut self.view {
             View::WriteConsole => console.show(ui),
+            View::Database(view) => {
+                if project.database_configuration(ui, view, signals) {
+                    *inspector_source = self.panel;
+                }
+            }
             View::Monitor(view) => {
                 crate::canopen_live::show(ui, canopen.0, canopen.1, &mut view.timeout_ms)
             }
@@ -487,6 +506,8 @@ fn read_view(
         "builtin.measurement_configuration" => {
             Err("Measurement Configuration does not accept instance settings".into())
         }
+        "builtin.database" if config.is_empty() => Ok(View::Database(Default::default())),
+        "builtin.database" => Err("Database does not accept instance settings".into()),
         "builtin.inspector" if config.is_empty() => Ok(View::Inspector),
         "builtin.inspector" => Err("Unsupported Inspector configuration".into()),
         "builtin.graphics" => Ok(View::Plot(decode_plot(config, directory)?)),
@@ -557,6 +578,7 @@ fn encode_view(view: &View, directory: &Path) -> Result<String, String> {
         | View::Stateless
         | View::Inspector
         | View::MeasurementConfiguration
+        | View::Database(_)
         | View::Unavailable(_) => Ok(String::new()),
     }
 }
@@ -612,6 +634,7 @@ fn projected_binding(
         View::Unavailable(_)
         | View::Monitor(_)
         | View::MeasurementConfiguration
+        | View::Database(_)
         | View::Inspector
         | View::Xcp(_)
         | View::Scripts
@@ -1235,6 +1258,7 @@ fn widget_room(widget: &WidgetInstance, target: &WorkspacePage) -> bool {
         | "builtin.xcp.preview"
         | "builtin.xcp.virtual_ecu"
         | "builtin.measurement_configuration"
+        | "builtin.database"
         | "builtin.scripts" => true,
         _ => count == 0 || builtin(&widget.kind).is_none(),
     }
@@ -3837,8 +3861,16 @@ mod tests {
 
     #[test]
     fn measurement_configuration_moves_duplicates_closes_and_restores() {
+        configuration_widget_lifecycle("builtin.measurement_configuration");
+    }
+
+    #[test]
+    fn database_moves_duplicates_closes_and_restores() {
+        configuration_widget_lifecycle("builtin.database");
+    }
+
+    fn configuration_widget_lifecycle(kind: &str) {
         let directory = tempfile::tempdir().unwrap();
-        let kind = "builtin.measurement_configuration";
         let project_dir = directory.path().to_path_buf();
         let (mut pages, _, _) = ProjectPages::open(None, project_dir).unwrap();
         pages
@@ -3901,9 +3933,27 @@ mod tests {
             ProjectPages::open(Some(saved.clone()), directory.path().to_path_buf()).unwrap();
         assert_eq!(restored.model(), &saved);
         assert_eq!(restored.bindings.len(), 2);
-        assert!(restored.bindings.iter().all(|binding| {
-            binding.is_measurement_configuration() && layout.contains(&binding.panel())
-        }));
+        assert!(restored
+            .bindings
+            .iter()
+            .all(|binding| { binding.instance.kind == kind && layout.contains(&binding.panel()) }));
+    }
+
+    #[test]
+    fn database_catalog_and_configuration_contract() {
+        let kind = "builtin.database";
+        let entry = builtin(kind).unwrap();
+        assert_eq!(entry.label, "Database");
+        assert!(!entry.measurement);
+        assert!(catalog_matches(kind, entry.label, "dbc"));
+        assert_ne!(widget_icon(kind), ToolbarIcon::Plugin);
+        let mut instance = widget("database", kind, entry.label);
+        let directory = tempfile::tempdir().unwrap();
+        let view = read_view(&instance, directory.path(), None).unwrap();
+        assert!(matches!(view, View::Database(_)));
+        assert!(encode_view(&view, directory.path()).unwrap().is_empty());
+        instance.configuration = "{}".into();
+        assert!(read_view(&instance, directory.path(), None).is_err());
     }
 
     #[test]

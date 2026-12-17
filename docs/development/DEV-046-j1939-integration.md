@@ -1,6 +1,6 @@
 # DEV-046 — Integrated J1939
 
-Status: Planned. Owner direction DEV-DEC-047; REQ-J1939-001–010. Original design baseline 3081634b4c2eae14646d39f3338ba9c7c9fa0d88 (#496); updated against 4721ab7d8c4d30e409c20b0a25db01ff6cab50e0 (#505), preserving the isolated Signal Engine DEV-045 and DEV-DEC-046 on main; #303, #322, #326, #342, #374, #387, #454, #495 integrated. No open PRs returned at baseline review. Existing branch names are not evidence of active ownership.
+Status: Planned. Owner direction DEV-DEC-047; REQ-J1939-001–010. Original design baseline 3081634b4c2eae14646d39f3338ba9c7c9fa0d88 (#496); updated against 4721ab7d8c4d30e409c20b0a25db01ff6cab50e0 (#505), preserving the isolated Signal Engine DEV-045 and DEV-DEC-046 on main; refreshed again against fa1df8132010293fb8d9a1ee2d1af21246e313e0 (#500, DEV-DEC-048); #303, #322, #326, #342, #374, #387, #454, #495 integrated. No open PRs returned at baseline review. Existing branch names are not evidence of active ownership.
 
 ## Work packages and ownership
 
@@ -14,6 +14,10 @@ Status: Planned. Owner direction DEV-DEC-047; REQ-J1939-001–010. Original desi
 | F — qualification | DEV-009/022/025 and all packages. | Virtual and replay/offline fixtures, Windows/Linux native workflows, resource/queue tests, physical interoperability separately authorized. |
 
 Packages A–F are increments of DEV-046, not competing DEV tasks. Before implementation claim disjoint files on a branch and record exact head/ownership in STATUS. Shared host/schema changes must coordinate with existing owners. No package is marked Done.
+
+## DBC integration baseline
+
+Reuse DEV-DEC-048: project `resources.dbc`, ordered logical-channel `dbc` assignments, first matching enabled definition wins per channel, session-local temporary activation reset on project open/reload. PGN-aware matching extends that resolver; no parallel J1939 assignment store. Unassigned resources do not decode. Coordinate with the Database widget.
 
 ## Acceptance and evidence matrix
 

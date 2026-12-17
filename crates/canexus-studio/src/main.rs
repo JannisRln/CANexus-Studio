@@ -1121,6 +1121,8 @@ impl DockContent<Panel> for Panels<'_> {
                                 self.project,
                                 self.plugins,
                                 self.write_console,
+                                self.signals,
+                                self.inspector_source,
                             );
                         }
                     });
@@ -1319,7 +1321,7 @@ impl Panels<'_> {
             |bindings| {
                 bindings
                     .iter()
-                    .filter(|binding| binding.is_trace())
+                    .filter(|binding| binding.is_trace() || binding.database_view().is_some())
                     .map(|binding| (binding.panel(), binding.title()))
                     .collect()
             },
@@ -1350,9 +1352,18 @@ impl Panels<'_> {
         let source = state.source(followed);
         let Some((_, name)) = choices.iter().find(|(candidate, _)| *candidate == source) else {
             ds::status(ui, StatusKind::Warning, "Inspector source unavailable");
-            ds::empty_state(ui, "Choose an available Trace on this page.");
+            ds::empty_state(ui, "Choose an available Trace or Database on this page.");
             return;
         };
+        if let Some(view) = self.project_bindings.as_deref().and_then(|bindings| {
+            bindings
+                .iter()
+                .find(|binding| binding.panel() == source)?
+                .database_view()
+        }) {
+            self.project.database_inspector(ui, view, self.signals);
+            return;
+        }
         let (trace, snapshot) = if let Some(extra) = self.extra_traces.get_mut(&source) {
             let (trace, snapshot, _) = extra.parts();
             (trace, snapshot)
@@ -7648,6 +7659,9 @@ impl eframe::App for App {
         // Invalidate ephemeral project modes even when Device setup is hidden.
         if self.source_choice == SourceChoice::Vector && self.project.hardware_setup().is_err() {
             self.hardware.clear_project_modes();
+        }
+        if let Some(disabled) = self.project.take_dbc_overrides() {
+            self.signals.set_project_dbc_overrides(disabled);
         }
         self.signals.poll();
         self.signals
