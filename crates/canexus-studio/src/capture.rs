@@ -3,7 +3,7 @@ use crate::{
     canopen_live,
     hardware_source::{
         bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
-        HardwareRequest, HardwareStatus, TxBridge, VECTOR_BACKEND,
+        HardwareRequest, HardwareStatus, RelayQueuePressure, TxBridge, VECTOR_BACKEND,
     },
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
@@ -1207,6 +1207,16 @@ impl ChannelRuntime {
     fn status(&self, health: canexus_hardware::worker::Health) -> HardwareStatus {
         HardwareStatus {
             health,
+            bus_event_queue: self.worker.bus_event_queue_pressure(),
+            relay_queue: self.relay.as_ref().and_then(|relay| {
+                let (status, pending_batches) = relay.receiver.status_and_pending_batches()?;
+                Some(RelayQueuePressure {
+                    pending_batches,
+                    capacity_batches: CAPTURE_QUEUE_BATCHES,
+                    peak_batches: status.peak_pending_batches,
+                    overflow_events: status.overflow_events,
+                })
+            }),
             mode: self.request.mode,
             label: self.request.device_label(),
             desktop_channel: self.request.desktop_channel,
