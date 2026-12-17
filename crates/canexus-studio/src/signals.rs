@@ -41,11 +41,12 @@ use crate::{
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
-        format_value, BindingDisplay, PlotPreferences, PlotState, SignalBinding, SignalDisplay,
+        format_value, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState, SignalBinding,
+        SignalDisplay,
     },
     signal_store::{
-        classify, type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
-        SignalHub, MAX_SELECTED, STALE_AFTER_S,
+        type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed,
+        SignalHub, MAX_SELECTED,
     },
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
@@ -355,7 +356,7 @@ fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
         Some(path) => Some(std::path::absolute(path).ok()?),
         None => None,
     };
-    Some(SignalBinding {
+    Some(SignalBinding::Dbc(DbcSignalBinding {
         path,
         channel: match slot.scope {
             ChannelScope::All => None,
@@ -364,13 +365,33 @@ fn binding_for(slot: &DbcSlot, key: &SignalKey) -> Option<SignalBinding> {
         message: key.message.raw(),
         extended: key.message.is_extended(),
         signal: key.signal.clone(),
-    })
+    }))
+}
+
+fn binding_for_key(slots: &[DbcSlot], key: &SignalKey) -> Option<SignalBinding> {
+    if let Some(key) = key.as_xcp() {
+        return Some(SignalBinding::Xcp(key.binding()));
+    }
+    let slot = slots.iter().find(|slot| Some(slot.entry.id) == key.dbc_source())?;
+    binding_for(slot, key)
 }
 
 fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesMeta> {
-    let id = binding.can_id()?;
+    let dbc = match binding {
+        SignalBinding::Dbc(dbc) => dbc,
+        SignalBinding::Xcp(xcp) => {
+            return Some(SeriesMeta {
+                key: xcp.resolve()?.into_object(),
+                message_name: "XCP".into(),
+                unit: String::new(),
+                labels: Vec::new(),
+                color: 0,
+            });
+        }
+    };
+    let id = dbc.can_id()?;
     let mut matching = slots.iter().filter(|slot| {
-        let key = SignalKey::dbc(slot.entry.id, id, binding.signal.clone());
+        let key = SignalKey::dbc(slot.entry.id, id, dbc.signal.clone());
         binding_for(slot, &key).as_ref() == Some(binding)
     });
     let slot = matching.next()?;
@@ -382,7 +403,7 @@ fn resolve_binding(slots: &[DbcSlot], binding: &SignalBinding) -> Option<SeriesM
         .message
         .signals
         .iter()
-        .find(|signal| signal.name == binding.signal)?;
+        .find(|signal| signal.name == dbc.signal)?;
     Some(SeriesMeta::new(
         slot.entry.id.get(),
         id,
@@ -532,13 +553,13 @@ impl ProjectGraphics {
             if target.channel != dbc.scope {
                 return Err("The signal channel scope cannot be represented by this widget.");
             }
-            let binding = SignalBinding {
+            let binding = SignalBinding::Dbc(DbcSignalBinding {
                 path: dbc.path.clone(),
                 channel: dbc.scope,
                 message: target.id,
                 extended: target.extended,
                 signal: signal.clone(),
-            };
+            });
             let meta = resolve_binding(slots, &binding)
                 .ok_or("Signal resource is missing or ambiguous.")?;
             let key = meta.key.as_dbc().ok_or("Select DBC signals only.")?;
@@ -988,20 +1009,9 @@ impl SignalWorkspace {
         egui::CollapsingHeader::new("Unresolved plot bindings")
             .default_open(true)
             .show(ui, |ui| {
-                ui.label("Load the matching DBC with its saved channel scope. No file is opened automatically.");
+                ui.label("Resolve the matching resource and channel scope. No file or ECU session is opened automatically.");
                 for binding in &self.pending_bindings {
-                    let resource = binding.path.as_ref().map_or_else(
-                        || "Bundled demo".to_owned(),
-                        |path| path.display().to_string(),
-                    );
-                    ui.label(format!(
-                        "{} · {} · 0x{:X} {} · {}",
-                        resource,
-                        binding.channel.map_or_else(|| "all channels".to_owned(), |channel| format!("channel {channel}")),
-                        binding.message,
-                        if binding.extended { "extended" } else { "standard" },
-                        binding.signal
-                    ));
+                    ui.label(binding.label());
                 }
                 if ui.add(icon_button(ToolbarIcon::Delete, "Forget unresolved bindings")).clicked() {
                     self.pending_bindings.clear();
@@ -1021,15 +1031,8 @@ impl SignalWorkspace {
                             .iter_mut()
                             .find(|view| Some(view.panel) == graphics.target)
                         {
-                            if let Some(slot) = self
-                                .library
-                                .slots()
-                                .iter()
-                                .find(|slot| Some(slot.entry.id) == key.dbc_source())
-                            {
-                                if let Some(binding) = binding_for(slot, &key) {
-                                    view.bindings.retain(|candidate| candidate != &binding);
-                                }
+                            if let Some(binding) = binding_for_key(self.library.slots(), &key) {
+                                view.bindings.retain(|candidate| candidate != &binding);
                             }
                         }
                         graphics.reconcile(self.library.slots(), self.hub.as_ref());
@@ -1082,7 +1085,6 @@ impl SignalWorkspace {
     }
 
     fn select(&mut self, slot: usize, message: usize, signal: usize) {
-        let Some(hub) = &self.hub else { return };
         let Some(slot) = self.library.slots().get(slot) else {
             return;
         };
@@ -1099,6 +1101,11 @@ impl SignalWorkspace {
             signal,
         );
         let binding = binding_for(slot, &meta.key);
+        self.select_meta(meta, binding);
+    }
+
+    fn select_meta(&mut self, meta: SeriesMeta, binding: Option<SignalBinding>) {
+        let Some(hub) = &self.hub else { return };
         if let Some(graphics) = &mut self.project_graphics {
             let Some(view) = graphics
                 .instances
@@ -1196,7 +1203,7 @@ impl SignalWorkspace {
                         LatestView {
                             text,
                             raw: sample.raw_display(),
-                            freshness: classify(age_s, STALE_AFTER_S),
+                            freshness: state.freshness(series),
                             age_s,
                             valid: sample.valid() && sample.value().is_finite(),
                         }
@@ -1209,6 +1216,58 @@ impl SignalWorkspace {
             }
             live
         })
+    }
+
+    fn show_xcp_signals(&mut self, ui: &mut egui::Ui, latest: &Live) {
+        let Some(hub) = &self.hub else { return };
+        let (catalog, active) = hub.with_state(|state| (state.xcp_catalog(), state.xcp_active()));
+        if catalog.is_empty() {
+            return;
+        }
+        let query = self.search.to_lowercase();
+        let mut selected = Vec::new();
+        let mut removed = Vec::new();
+        egui::CollapsingHeader::new("XCP DAQ measurements")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.weak(if active {
+                    "Verified acquisition · shared with Graphics and Numeric"
+                } else {
+                    "Acquisition stopped · saved bindings remain available"
+                });
+                for meta in catalog {
+                    if !query.is_empty()
+                        && !meta.key.name().to_lowercase().contains(&query)
+                        && !meta.key.source_label().to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let mut checked = latest.selected.contains(&meta.key);
+                    ui.horizontal_wrapped(|ui| {
+                        if ds::checkbox(ui, &mut checked, meta.key.name()).changed() {
+                            if checked {
+                                selected.push(meta.clone());
+                            } else {
+                                removed.push(Action::Deselect(meta.key.clone()));
+                            }
+                        }
+                        ui.weak(meta.key.source_label());
+                        if let Some(views) = latest.views.get(&meta.key) {
+                            for (bus, view) in views {
+                                ui.monospace(format!("{bus} · {}", view.text));
+                                if view.freshness == Freshness::Unavailable {
+                                    ds::status(ui, StatusKind::Warning, "Unavailable");
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        for meta in selected {
+            let binding = binding_for_key(self.library.slots(), &meta.key);
+            self.select_meta(meta, binding);
+        }
+        self.apply(removed);
     }
 
     /// Draws the Signal Explorer panel.
@@ -1281,6 +1340,7 @@ impl SignalWorkspace {
         if let Some(message) = &self.message {
             ui.label(message);
         }
+        self.show_xcp_signals(ui, &latest);
         ui.separator();
 
         let key = (self.revision, self.search.clone());
@@ -1703,7 +1763,7 @@ impl SignalWorkspace {
             egui::CollapsingHeader::new("Unresolved signal bindings").default_open(true).show(ui, |ui| {
                 ui.label("Resource missing or ambiguous, or the shared decoder budget is exhausted. Bindings are retained until explicitly removed.");
                 for binding in &view.unresolved {
-                    ui.label(format!("{} · 0x{:X} · {}", binding.path.as_ref().map_or_else(|| "Bundled demo".into(), |path| path.display().to_string()), binding.message, binding.signal));
+                    ui.label(binding.label());
                 }
                 if ui.add(icon_button(ToolbarIcon::Delete, "Forget unresolved bindings")).clicked() {
                     view.bindings.retain(|binding| !view.unresolved.contains(binding));
@@ -1732,16 +1792,9 @@ impl SignalWorkspace {
             .iter()
             .any(|binding| !view.bindings.contains(binding));
         for key in removed {
-            if let Some(slot) = self
-                .library
-                .slots()
-                .iter()
-                .find(|slot| Some(slot.entry.id) == key.dbc_source())
-            {
-                if let Some(binding) = binding_for(slot, &key) {
-                    view.bindings.retain(|candidate| candidate != &binding);
-                    changed = true;
-                }
+            if let Some(binding) = binding_for_key(self.library.slots(), &key) {
+                view.bindings.retain(|candidate| candidate != &binding);
+                changed = true;
             }
         }
         if request.is_some() {
@@ -1777,12 +1830,7 @@ impl SignalWorkspace {
         {
             hub.with_state(|state| {
                 for meta in state.selection() {
-                    let slot = self
-                        .library
-                        .slots()
-                        .iter()
-                        .find(|slot| Some(slot.entry.id) == meta.key.dbc_source());
-                    if let Some(binding) = slot.and_then(|slot| binding_for(slot, &meta.key)) {
+                    if let Some(binding) = binding_for_key(self.library.slots(), &meta.key) {
                         push(binding, self.plot.display_settings(&meta.key));
                     }
                 }
@@ -1905,7 +1953,7 @@ fn numeric_rows(
                 bus: series.bus.label(),
                 value,
                 raw: sample.map_or_else(String::new, |sample| sample.raw_display()),
-                freshness: classify(age_s, STALE_AFTER_S),
+                freshness: state.freshness(series),
                 valid: sample.is_some_and(|sample| sample.valid() && sample.value().is_finite()),
                 age_s,
                 sample: sample.and_then(|sample| Some((sample.event_id()?, sample.t))),
@@ -1916,9 +1964,17 @@ fn numeric_rows(
                 key: meta.key.clone(),
                 name,
                 bus: String::new(),
-                value: "no data".into(),
+                value: if state.object_available(&meta.key) {
+                    "no data".into()
+                } else {
+                    "unavailable".into()
+                },
                 raw: String::new(),
-                freshness: Freshness::NoData,
+                freshness: if state.object_available(&meta.key) {
+                    Freshness::NoData
+                } else {
+                    Freshness::Unavailable
+                },
                 valid: false,
                 age_s: None,
                 sample: None,
@@ -2006,6 +2062,9 @@ fn show_numeric(
                                 }
                                 Freshness::NoData => {
                                     ds::status(ui, StatusKind::Neutral, "No data");
+                                }
+                                Freshness::Unavailable => {
+                                    ds::status(ui, StatusKind::Warning, "Unavailable");
                                 }
                             }
                         });
@@ -2248,12 +2307,15 @@ fn row_ui(
                     Freshness::Fresh => ("fresh", ui.visuals().text_color()),
                     Freshness::Stale => ("stale", ui.visuals().warn_fg_color),
                     Freshness::NoData => ("no data", ui.visuals().weak_text_color()),
+                    Freshness::Unavailable => ("unavailable", ui.visuals().warn_fg_color),
                 };
                 let age = live
                     .age_s
                     .map_or(String::new(), |age| format!(" {age:.2} s"));
                 ui.colored_label(color, format!("{text}{age}"));
-                if !live.valid && live.freshness != Freshness::NoData {
+                if !live.valid
+                    && !matches!(live.freshness, Freshness::NoData | Freshness::Unavailable)
+                {
                     ui.colored_label(ui.visuals().error_fg_color, "invalid");
                 }
             }
@@ -2364,6 +2426,9 @@ fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
 fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
     counters
         .queue_dropped_frames
+        .saturating_add(counters.provider_dropped_samples)
+        .saturating_add(counters.queue_dropped_samples)
+        .saturating_add(counters.foreign_samples)
         .saturating_add(counters.decode_errors)
         .saturating_add(counters.out_of_order)
         .saturating_add(counters.clock_mismatch)
@@ -2927,7 +2992,10 @@ mod tests {
         );
         assert_eq!(preferences[1].1.bindings.len(), 1);
         let scope = signal.dbc.as_ref().unwrap().scope;
-        assert_eq!(preferences[1].1.bindings[0].channel, scope);
+        let SignalBinding::Dbc(binding) = &preferences[1].1.bindings[0] else {
+            panic!("expected DBC binding");
+        };
+        assert_eq!(binding.channel, scope);
 
         // Frames, empty and unknown signals are refused and change nothing.
         for refused in [
@@ -3060,7 +3128,10 @@ mod tests {
         assert_eq!(workspace.selected_count(), 0);
         assert_eq!(workspace.pending_bindings.len(), 1);
         let mut wrong_scope = saved;
-        wrong_scope.bindings[0].channel = Some(2);
+        let SignalBinding::Dbc(binding) = &mut wrong_scope.bindings[0] else {
+            panic!("expected DBC binding");
+        };
+        binding.channel = Some(2);
         workspace.restore_plot_preferences(wrong_scope);
         assert_eq!(workspace.selected_count(), 0);
         assert_eq!(workspace.pending_bindings.len(), 1);
