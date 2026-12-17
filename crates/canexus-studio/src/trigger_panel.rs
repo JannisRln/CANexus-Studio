@@ -1381,7 +1381,7 @@ fn message_picker(ui: &mut egui::Ui, library: &DbcLibrary, filter: &str) -> Opti
     let mut shown = 0_usize;
     let mut any = false;
     for slot in library.slots().iter().filter(|slot| slot.enabled) {
-        for message in &slot.entry.messages {
+        for message in slot.entry.messages.iter() {
             any = true;
             let label = format!(
                 "{} · {} (0x{:X})",
