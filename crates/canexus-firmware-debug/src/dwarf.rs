@@ -262,13 +262,24 @@ fn member_offset(
     Ok(Fact::Value(Number::Unsigned(value)))
 }
 
-fn constant_bits(entry: &Entry<'_, '_, '_>) -> Result<Option<u8>, Error> {
-    Ok(match entry.attr(gimli::DW_AT_const_value)?.map(|attr| attr.raw_value()) {
-        Some(AttributeValue::Data1(_)) => Some(8),
-        Some(AttributeValue::Data2(_)) => Some(16),
-        Some(AttributeValue::Data4(_)) => Some(32),
-        Some(AttributeValue::Data8(_)) => Some(64),
-        _ => None,
+fn constant(
+    entry: &Entry<'_, '_, '_>,
+) -> Result<(Fact<Number>, Option<u8>), Error> {
+    Ok(match entry.attr_value_raw(gimli::DW_AT_const_value)? {
+        None => (Fact::Missing, None),
+        Some(AttributeValue::Data1(value)) => {
+            (Fact::Value(Number::Unsigned(u64::from(value))), Some(8))
+        }
+        Some(AttributeValue::Data2(value)) => {
+            (Fact::Value(Number::Unsigned(u64::from(value))), Some(16))
+        }
+        Some(AttributeValue::Data4(value)) => {
+            (Fact::Value(Number::Unsigned(u64::from(value))), Some(32))
+        }
+        Some(AttributeValue::Data8(value)) => (Fact::Value(Number::Unsigned(value)), Some(64)),
+        Some(AttributeValue::Sdata(value)) => (Fact::Value(Number::Signed(value)), None),
+        Some(AttributeValue::Udata(value)) => (Fact::Value(Number::Unsigned(value)), None),
+        Some(_) => (Fact::Unsupported, None),
     })
 }
 
@@ -533,6 +544,7 @@ impl<'a> Catalog<'a> {
                     Some(AttributeValue::Language(value)) => Fact::Value(value.0),
                     Some(_) => Fact::Unsupported,
                 };
+                let (constant, constant_bits) = constant(entry)?;
                 let node = Node {
                     id,
                     parent,
@@ -549,8 +561,8 @@ impl<'a> Catalog<'a> {
                     count: number(entry, gimli::DW_AT_count)?,
                     byte_stride: number(entry, gimli::DW_AT_byte_stride)?,
                     bit_stride: number(entry, gimli::DW_AT_bit_stride)?,
-                    constant: number(entry, gimli::DW_AT_const_value)?,
-                    constant_bits: constant_bits(entry)?,
+                    constant,
+                    constant_bits,
                     encoding,
                     endianity,
                     declaration,
