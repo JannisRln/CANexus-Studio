@@ -5344,7 +5344,12 @@ impl App {
                     ui.strong(format!("CAN {} — {}", u64::from(channel.channel) + 1, channel.label));
                     ui.label(format!("Received: {} · TX echoes: {}", channel.rx_total, channel.tx_total));
                     if let Some(controller) = channel.controller {
-                        ui.label(format!("CAN error frames: {} · TEC: {} · REC: {}", controller.error_frames, controller.tx_errors, controller.rx_errors));
+                        ui.label(format!("CAN error frames: {}", controller.error_frames));
+                        if controller.chip_state_reports == 0 {
+                            ui.label("TEC / REC: not reported");
+                        } else {
+                            ui.label(format!("TEC: {} · REC: {}", controller.tx_errors, controller.rx_errors));
+                        }
                         ui.label(format!("Controller state: {:?} · Driver overflow reports: {}", controller.state, controller.driver_overflow_reports));
                     } else {
                         ui.label("Controller error counters and driver overflow reports unavailable.");
@@ -5374,6 +5379,9 @@ impl App {
                 ui.heading("Trace history — retention, not capture loss");
                 ui.label(format!("Retained frames: {} · Evicted frames: {}", snapshot.retained, snapshot.evicted));
                 ui.label(format!("Retained bus events: {} · Evicted bus events: {}", snapshot.bus_events.events.len(), snapshot.bus_events.evicted));
+                if snapshot.replay_page_probe.is_some() {
+                    ui.label("Recorded bus-event overview is independent of the playback position. Earlier records remain on disk.");
+                }
                 if let Some(spill) = &snapshot.spill {
                     ui.label(spill_ui::health_text(&spill.stats()));
                 }
