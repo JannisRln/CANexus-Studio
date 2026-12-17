@@ -2072,6 +2072,8 @@ fn show_numeric(
                             if let Some(slot) = source {
                                 ui.weak(&slot.entry.label);
                                 ui.weak(slot.scope.label());
+                            } else if row.key.as_xcp().is_some() {
+                                ui.weak(row.key.source_label());
                             } else {
                                 ds::status(ui, StatusKind::Error, "Missing database");
                             }
