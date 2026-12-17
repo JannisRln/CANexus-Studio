@@ -2781,7 +2781,7 @@ impl Panels<'_> {
                 Err(error) => {
                     ui.label(error);
                     let events = trace.bus_events.filter(&snapshot.bus_events.events);
-                    if let Some(event) = trace_bus_events::separate(ui, &events, mode, &view) {
+                    if let Some(event) = trace_bus_events::separate(ui, &events, mode, &view, snapshot.replay_page_probe.is_some()) {
                         trace.selected = None;
                         trace.expansion.clear_signal_focus();
                         trace.bus_events.selected = Some(event);
@@ -2849,7 +2849,8 @@ impl Panels<'_> {
             // Bus events are merged into the visible slice by timestamp; an
             // empty slice keeps the frame rows untouched.
             let descending = trace.controls.get(mode).descending;
-            let merge_enabled = trace.bus_events.merges(mode, trace.controls.get(mode));
+            let merge_enabled = snapshot.replay_page_probe.is_none()
+                && trace.bus_events.merges(mode, trace.controls.get(mode));
             let candidate = if merge_enabled {
                 trace.bus_events.filter(trace_bus_events::window(snapshot))
             } else {
@@ -2864,7 +2865,7 @@ impl Panels<'_> {
                 || (snapshot.rows.is_empty() && snapshot.retained != 0)
             {
                 let events = trace.bus_events.filter(&snapshot.bus_events.events);
-                if let Some(event) = trace_bus_events::separate(ui, &events, mode, &view) {
+                if let Some(event) = trace_bus_events::separate(ui, &events, mode, &view, snapshot.replay_page_probe.is_some()) {
                     trace.selected = None;
                     trace.expansion.clear_signal_focus();
                     trace.bus_events.selected = Some(event);
