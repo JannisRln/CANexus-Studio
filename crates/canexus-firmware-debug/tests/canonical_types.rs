@@ -1,6 +1,7 @@
 //! Independent wire fixtures for canonical target types (no host ABI oracle).
 
 use canexus_firmware_debug::dwarf::{Catalog, Limits};
+use canexus_firmware_debug::selector::{Step, SymbolKey};
 use canexus_firmware_debug::types::{IntegerValue, LayoutError, MemberStorage, TypeGraph, TypeShape};
 
 fn push(out: &mut Vec<u8>, value: u64, width: usize, big: bool) {
@@ -120,6 +121,13 @@ fn type_fixture(version: u16, big: bool) -> Vec<u8> {
         true,
         &[(3, 8), (0x0b, 0x0b), (0x49, 0x13), (0x3e, 0x0b)],
     );
+    abbrev(
+        &mut ab,
+        11,
+        0x34,
+        false,
+        &[(3, 8), (0x49, 0x13), (2, if version >= 4 { 0x18 } else { 0x0a })],
+    );
     ab.push(0);
 
     let mut info = vec![0; 4];
@@ -173,6 +181,7 @@ fn type_fixture(version: u16, big: bool) -> Vec<u8> {
     info.push(1);
     push(&mut info, i8_id, 4, big);
     info.extend_from_slice(&[7, 0]); // conflicts with signed underlying type
+    let flags_id = info.len() as u64;
     info.push(6);
     string(&mut info, b"Flags");
     info.push(4);
@@ -190,7 +199,13 @@ fn type_fixture(version: u16, big: bool) -> Vec<u8> {
     string(&mut info, b"legacy");
     push(&mut info, i16_id, 4, big);
     info.extend_from_slice(&[2, 5, 3, 2, 0x23, 2]);
-    info.extend_from_slice(&[0, 0]);
+    info.push(0);
+    info.push(11);
+    string(&mut info, b"flags");
+    push(&mut info, flags_id, 4, big);
+    info.extend_from_slice(&[5, 3]);
+    push(&mut info, 0x2000, 4, big);
+    info.push(0);
     let length = info.len() as u64 - 4;
     put(&mut info, 0, length, 4, big);
     elf(&info, &ab, false, big, 2)
@@ -242,6 +257,17 @@ fn raw_dwarf_forms_drive_enum_and_bitfield_decoding() {
             assert_eq!(legacy.byte_offset(), if big { 2 } else { 3 });
             assert_eq!(legacy.decode(&[0x1e]), Ok(IntegerValue::Signed(-2)));
             assert!(catalog.member_layout(flags, b"legacy").is_err());
+            let selector = SymbolKey {
+                root: "flags".into(),
+                unit: None,
+                scope: None,
+                steps: vec![Step::Member { name: "legacy".into() }],
+            };
+            let resolved = graph.resolve_symbol(&selector).unwrap();
+            assert_eq!(resolved.address_candidate, if big { 0x2002 } else { 0x2003 });
+            assert_eq!(resolved.byte_size, 1);
+            assert_eq!(resolved.bitfield, Some(legacy));
+            assert!(resolved.member.is_some());
             if version >= 4 {
                 let MemberStorage::Bits { layout: cross, .. } = graph.member(flags, b"cross").unwrap() else {
                     panic!("expected bitfield");
