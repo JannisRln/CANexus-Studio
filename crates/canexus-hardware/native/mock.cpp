@@ -24,7 +24,7 @@ struct Context {
 constexpr Device channel{42, 123, 1, 1};
 constexpr unsigned echo_limit = 64;
 }
-CX_EXPORT uint32_t cx_version() { return 2; }
+CX_EXPORT uint32_t cx_version() { return 3; }
 CX_EXPORT uint32_t cx_vendor() { return 2; }
 CX_EXPORT int32_t cx_discover(Device* devices, uint32_t capacity, uint32_t* count,
                               uint32_t* status) {
@@ -91,6 +91,14 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
             *status = 8;
             return 3;
         case 5:
+            out->ticks = 70;
+            out->id = 4;
+            out->data[0] = 1;
+            return 5;
+        case 6:
+            out->ticks = 80;
+            return 5;
+        case 7:
             return 0;
         default:
             *status = 99;
