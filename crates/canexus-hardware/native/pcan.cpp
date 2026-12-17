@@ -71,7 +71,7 @@ int32_t read_status(uint32_t status) {
     return -1;
 }
 }
-CX_EXPORT uint32_t cx_version() { return 2; }
+CX_EXPORT uint32_t cx_version() { return 3; }
 CX_EXPORT uint32_t cx_vendor() { return 2; }
 
 CX_EXPORT int32_t cx_discover(Device* devices, uint32_t capacity, uint32_t* count,
@@ -146,6 +146,12 @@ CX_EXPORT int32_t cx_open(const Device* device, const Timing* timing, uint32_t m
         CAN_Uninitialize(channel);
         return -1;
     }
+    DWORD allow_errors = PCAN_PARAMETER_ON;
+    *status = CAN_SetValue(channel, PCAN_ALLOW_ERROR_FRAMES, &allow_errors, sizeof(allow_errors));
+    if (*status != PCAN_ERROR_OK) {
+        CAN_Uninitialize(channel);
+        return -1;
+    }
     auto* context = new (std::nothrow) Context{channel, fd};
     if (!context) { CAN_Uninitialize(channel); *status = CX_ERR_CAPACITY; return -1; }
     active[slot] = channel;
@@ -173,8 +179,11 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
             return *status ? read_status(*status) : 3;
         }
         if (msg.MSGTYPE & PCAN_MESSAGE_ERRFRAME) {
-            *status = msg.DATA[0];
-            return 3;
+            *out = {};
+            out->ticks = timestamp;
+            out->id = msg.ID;
+            out->data[0] = msg.DATA[0];
+            return 5;
         }
         decode(out, msg.ID, msg.MSGTYPE, msg.DLC, msg.DATA, 64, timestamp);
     } else {
@@ -187,12 +196,15 @@ CX_EXPORT int32_t cx_read(void* handle, Record* out, uint32_t* status) {
                     | (uint32_t(msg.DATA[2]) << 8) | uint32_t(msg.DATA[3]);
             return *status ? read_status(*status) : 3;
         }
-        if (msg.MSGTYPE & PCAN_MESSAGE_ERRFRAME) {
-            *status = msg.DATA[0];
-            return 3;
-        }
         const uint64_t ticks = ((uint64_t(timestamp.millis_overflow) << 32)
                               + timestamp.millis) * 1000 + timestamp.micros;
+        if (msg.MSGTYPE & PCAN_MESSAGE_ERRFRAME) {
+            *out = {};
+            out->ticks = ticks;
+            out->id = msg.ID;
+            out->data[0] = msg.DATA[0];
+            return 5;
+        }
         decode(out, msg.ID, msg.MSGTYPE, msg.LEN, msg.DATA, 8, ticks);
     }
     return 1;

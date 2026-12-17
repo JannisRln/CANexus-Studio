@@ -5,7 +5,7 @@ use std::{path::Path, ptr::NonNull, sync::Arc};
 
 use canexus_core::{
     can::{
-        bus_event::{CanBusEvent, CanBusState},
+        bus_event::{CanBusEvent, CanBusState, CanErrorKind},
         payload_len_from_dlc, CanFormat, CanFrame, CanFrameError, CanFrameFlags, CanId,
     },
     event::{ChannelId, EventDirection, Observed, RawEventId},
@@ -20,7 +20,7 @@ pub mod worker;
 
 pub use vector::{locate_vector_dll, VECTOR_DLL_ENV, VECTOR_DLL_NAME};
 
-const ABI: u32 = 2;
+const ABI: u32 = 3;
 
 /// Status codes the native adapters report in addition to vendor statuses
 /// (mirrors `CX_ERR_*` in `native/adapter.h`).
@@ -113,9 +113,7 @@ impl BusState {
 /// domain are attached by [`Channel::take_bus_event`]. Kept separate from the
 /// frame [`Record`]: the `cx_read` ABI and the frame path are unchanged.
 ///
-/// Only the direct Vector backend produces these. The PCAN shim and the mock
-/// shim speak ABI 2, which carries no event payload, so they report none
-/// (their bus health stays `Unknown` and no error frame is surfaced).
+/// The direct Vector backend and ABI 3 PCAN shims produce these.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RawBusEvent {
     /// Hardware timestamp ticks of the event.
@@ -430,6 +428,8 @@ impl Backend for ShimBackend {
         Ok(Box::new(ShimHandle {
             api: Arc::clone(&self.0),
             handle: Some(handle),
+            health: BusHealth::default(),
+            pending_event: None,
         }))
     }
 }
@@ -437,6 +437,8 @@ impl Backend for ShimBackend {
 struct ShimHandle {
     api: Arc<ShimApi>,
     handle: Option<NonNull<std::ffi::c_void>>,
+    health: BusHealth,
+    pending_event: Option<RawBusEvent>,
 }
 
 impl Handle for ShimHandle {
@@ -452,8 +454,38 @@ impl Handle for ShimHandle {
         };
         let mut status = 0;
         // SAFETY: the handle is uniquely owned and the output buffer is live.
+        self.pending_event = None;
         let result = unsafe { (self.api.read)(handle.as_ptr(), out, &mut status) };
+        if result == 5 && self.api.vendor == Vendor::Pcan {
+            // PCAN class zero reports counters, not a physical error frame.
+            if out.id != 0 {
+                let kind = match out.id {
+                    1 => CanErrorKind::Bit,
+                    2 => CanErrorKind::Form,
+                    4 => CanErrorKind::Stuff,
+                    8 => CanErrorKind::Other,
+                    code => {
+                        u8::try_from(code).map_or(CanErrorKind::Unspecified, CanErrorKind::Unknown)
+                    }
+                };
+                self.pending_event = Some(RawBusEvent {
+                    ticks: out.ticks,
+                    kind: CanBusEvent::ErrorFrame { kind },
+                    tx: out.data[0] == 0,
+                });
+                self.health.error_frames = self.health.error_frames.saturating_add(1);
+            }
+            return (3, status);
+        }
         (result, status)
+    }
+
+    fn bus_health(&self) -> BusHealth {
+        self.health
+    }
+
+    fn take_bus_event(&mut self) -> Option<RawBusEvent> {
+        self.pending_event.take()
     }
 
     fn transmit(&mut self, frame: &Record) -> (i32, u32) {
@@ -680,7 +712,7 @@ impl Channel {
     /// latest [`Poll::BusStatus`], with this channel's identity and the
     /// adapter's hardware timestamp. Call it right after a `BusStatus` poll;
     /// periodic chip-state replies that repeat the known state yield `None`.
-    /// Adapters without event support (PCAN, mock shim) never yield one.
+    /// Adapters without event support never yield one.
     pub fn take_bus_event(&mut self) -> Option<Observed<CanBusEvent>> {
         let raw = self.handle.as_mut()?.take_bus_event()?;
         let sequence = self.bus_sequence;
