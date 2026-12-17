@@ -693,7 +693,7 @@ fn generic_array_search_and_tree_visit_templates_not_elements() {
     query.generic_arrays = true;
     let page = engine.search(&query, &SearchOptions::default()).unwrap();
     assert!(page.results.iter().any(|r| r.path == "fleet[*].pressure"));
-    assert!(page.stats.visited <= index.template_count() as u64);
+    assert!(page.stats.visited <= index.statistics().templates as u64);
     assert!(!page.results.iter().any(|r| r.path.contains("fleet[299]")));
     let concrete = engine
         .search(
@@ -722,5 +722,5 @@ fn generic_array_search_and_tree_visit_templates_not_elements() {
             &SearchOptions::default(),
         )
         .unwrap();
-    assert!(tree.total <= index.template_count() as u64);
+    assert!(tree.total <= index.statistics().templates as u64);
 }

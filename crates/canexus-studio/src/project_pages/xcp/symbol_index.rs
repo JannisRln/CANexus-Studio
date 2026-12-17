@@ -19,7 +19,11 @@ use canexus_signal_engine::{
     EngineError, ScoreInput, SearchEngine, SearchOptions, SearchQuery, SignalId, SignalIndex,
     TemplateClass, TemplateFacts, TreeRequest,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Mutex, OnceLock, Weak},
+};
 
 #[derive(Default, Debug)]
 pub(super) struct Progress {
@@ -114,6 +118,8 @@ pub(super) struct Index {
     catalog: Arc<PreparedElfCatalog>,
     /// Signals and description-only entries of this generation.
     pub scanned: usize,
+    pub templates: usize,
+    pub disk_cached: bool,
     pub owners: Owners,
     pub complete: bool,
     pub impact: BTreeMap<String, Impact>,
@@ -168,6 +174,63 @@ fn engine_error(error: EngineError, cancelled: &str) -> String {
         EngineError::InvalidQuery(message) => message,
         other => format!("Signal index: {other}"),
     }
+}
+
+type SharedIndices = BTreeMap<(PathBuf, [u8; 32]), Weak<SignalIndex>>;
+static SHARED_INDICES: OnceLock<Mutex<SharedIndices>> = OnceLock::new();
+
+fn cache_path(project: &LoadedProject, source: &engine::SourceIdentity) -> Option<PathBuf> {
+    // Tests do not write to the real user's cache.
+    if cfg!(test) {
+        return None;
+    }
+    let project_file = project.instance.project_file();
+    let state = crate::workspace_layout::state_dir()?;
+    if state.starts_with(project_file.parent()?) {
+        return None;
+    }
+    let project_hash = engine::source_identity(project_file.as_os_str().as_encoded_bytes());
+    Some(
+        state
+            .join("symbol-index")
+            .join(crate::diagnostics::hex(&project_hash.content_hash))
+            .join(format!(
+                "studio-v{}-{}.cxsigix",
+                engine::persist::FORMAT_VERSION,
+                crate::diagnostics::hex(&source.content_hash)
+            )),
+    )
+}
+
+fn shared_signals(
+    project: &LoadedProject,
+    source: engine::SourceIdentity,
+    progress: &Progress,
+    build: impl FnOnce() -> engine::Result<SignalIndex>,
+) -> engine::Result<Arc<SignalIndex>> {
+    let key = (project.instance.project_file().to_owned(), source.content_hash);
+    let mut shared = SHARED_INDICES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .map_err(|_| EngineError::Io("Shared symbol cache lock failed".into()))?;
+    shared.retain(|_, index| index.strong_count() > 0);
+    if progress.cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    if let Some(index) = shared.get(&key).and_then(Weak::upgrade) {
+        return Ok(index);
+    }
+    let index = if let Some(path) = cache_path(project, &source) {
+        engine::persist::load_or_build(&path, &source, build)?.0
+    } else {
+        build()?
+    };
+    if progress.cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    let index = Arc::new(index);
+    shared.insert(key, Arc::downgrade(&index));
+    Ok(index)
 }
 
 impl Index {
@@ -248,20 +311,23 @@ impl Index {
             .selector
             .clone()
             .and_then(|key| Selection::from_key(key, None));
-        let facts = facts_for(
-            self.catalog.borrow_dependent(),
-            selection.as_ref(),
-            meta.address.is_some(),
-            meta.depth,
-            meta.expandable,
-        );
+        let catalog = self.catalog.borrow_dependent();
+        let facts = match selection.as_ref() {
+            Some(s) if !meta.expandable => scalar_facts(catalog, s),
+            _ => Err("Select a supported static scalar".into()),
+        };
+        // A persisted presentation index is not authoritative for addresses.
+        let address = selection
+            .as_ref()
+            .and_then(|s| super::metadata::resolve(catalog, &s.key()).ok())
+            .map_or_else(String::new, |resolved| {
+                format!("0x{:X}", resolved.address_candidate())
+            });
         Some(Row {
             concrete_path: None,
             leaf: meta.leaf().to_owned(),
             ty: meta.type_name,
-            address: meta
-                .address
-                .map_or_else(String::new, |a| format!("0x{a:X}")),
+            address,
             selection,
             facts,
             depth: meta.depth,
@@ -321,16 +387,19 @@ impl Index {
                 Err(_) => TemplateClass::default(),
             }
         };
-        let signals = SignalIndex::build(
-            dwarf,
-            engine::source_identity(artifact.bytes()),
-            &BuildOptions {
-                cancel: Some(progress.cancel.clone()),
-                classify: Some(&classify),
-                progress: Some(&progress.scanned),
-                ..BuildOptions::default()
-            },
-        )
+        let source = engine::source_identity(artifact.bytes());
+        let signals = shared_signals(project, source.clone(), progress, || {
+            SignalIndex::build(
+                dwarf,
+                source,
+                &BuildOptions {
+                    cancel: Some(progress.cancel.clone()),
+                    classify: Some(&classify),
+                    progress: Some(&progress.scanned),
+                    ..BuildOptions::default()
+                },
+            )
+        })
         .map_err(|e| engine_error(e, "Indexing cancelled"))?;
         let mut builder = AnnotationsBuilder::new();
         for ecu in &owners.ecus {
@@ -351,11 +420,16 @@ impl Index {
             builder.descriptive(ecu, name);
         }
         let annotations = builder.build(&signals);
-        let scanned = signals.signal_count() as usize + annotations.descriptive_entries().len();
-        progress.scanned.store(scanned, Ordering::Relaxed);
+        let templates = signals.statistics().templates;
+        let scanned = usize::try_from(signals.signal_count())
+            .unwrap_or(usize::MAX)
+            .saturating_add(annotations.descriptive_entries().len());
+        progress.scanned.store(templates, Ordering::Relaxed);
         let mut index = Self {
             complete: signals.is_complete(),
-            engine: SearchEngine::new(Arc::new(signals)),
+            disk_cached: signals.from_cache(),
+            templates,
+            engine: SearchEngine::new(signals),
             annotations,
             catalog: Arc::clone(&catalog),
             scanned,
@@ -386,6 +460,9 @@ impl Index {
     }
 
     pub fn validate(&self, s: &Selection) -> Result<ScalarFacts, String> {
+        if !self.current() {
+            return Err("ELF revision is no longer current".into());
+        }
         if s.ecu
             .as_ref()
             .is_some_and(|ecu| !self.owners.ecus.contains(ecu))
@@ -615,7 +692,7 @@ pub(super) fn inspect(
             return Err(cancelled.into());
         }
         if let Some(row) =
-            index.row_mode(id, search.generic_arrays && !request.marked.contains(&id))
+            index.row_mode(id, search.generic_arrays)
         {
             rows.insert(id, row);
         }

@@ -157,6 +157,21 @@ impl Explorer {
     pub fn reset_results(&mut self) {
         *self = Self::default();
     }
+    /// Discard generation-local row identities, keeping query and display options.
+    pub fn release_rows(&mut self) {
+        self.view.expanded.clear();
+        self.view.collapsed.clear();
+        self.view.favorites.clear();
+        self.view.only_favorites = false;
+        self.view.reveal = None;
+        self.clear_target();
+        self.marked.clear();
+        self.focus = None;
+        self.scroll_target = None;
+        self.browse_offset = 0;
+        self.pending = None;
+    }
+
     pub fn accept(&mut self, page: &Page) {
         self.scroll_target = page.request.view.reveal;
         if !page.candidates.iter().any(|c| Some(c.id) == self.focus)
@@ -664,8 +679,10 @@ impl XcpView {
                 && page.request.view == explorer.view;
             let index = &page.index;
             ui.small(format!(
-                "{} logical entries · generation {} · build {}",
+                "{} templates · {} logical entries · {} · generation {} · build {}",
+                index.templates,
                 index.scanned,
+                if index.disk_cached { "SSD cache" } else { "Built index" },
                 state.elf_generation,
                 page.build_id
                     .as_deref()
@@ -1089,14 +1106,15 @@ impl Explorer {
                 }
                 let favorite = self.view.favorites.contains(&id);
                 if ui
-                    .selectable_label(
+                    .add_enabled_ui(row.concrete_path.is_none(), |ui| ui.selectable_label(
                         favorite,
                         if favorite {
                             "Remove favorite"
                         } else {
                             "Add favorite"
                         },
-                    )
+                    ))
+                    .inner
                     .clicked()
                 {
                     if favorite {

@@ -389,7 +389,12 @@ impl SearchEngine {
             let leaf_start = if descriptive {
                 0
             } else {
-                ix.metadata(ix.signal(key.ordinal)?)?.leaf_start
+                let id = ix.signal(key.ordinal)?;
+                if prepared.request.generic_arrays {
+                    ix.generic_path(id)?.1
+                } else {
+                    ix.metadata(id)?.leaf_start
+                }
             };
             (leaf_start, None)
         };

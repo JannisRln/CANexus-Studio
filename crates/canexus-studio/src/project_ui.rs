@@ -1456,6 +1456,7 @@ impl ProjectUi {
     /// Polls project loading and metadata scans. Only an explicit open,
     /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<ProjectDbcInput>> {
+        crate::project_pages::release_idle_indices(self.close_pending || self.job.is_some());
         if self.close_pending || self.job.is_some() {
             for monitor in self.xcp_monitors.get_mut().drain(..) {
                 monitor.invalidate();
