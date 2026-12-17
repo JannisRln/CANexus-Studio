@@ -14,7 +14,8 @@
 //!
 //! - **Exactness:** every candidate is evaluated by the shared [`matcher`];
 //!   pruning is sound (no false negatives) and results equal an exhaustive
-//!   evaluation ([`oracle::exhaustive`]).
+//!   evaluation ([`oracle::exhaustive`]) in concrete mode; generic mode
+//!   intentionally matches array definitions once rather than all instances.
 //! - **Determinism:** ranking uses a total key `(rank, secondary score,
 //!   depth, path, compilation unit, ordinal)`; pages are identical for any
 //!   thread count.

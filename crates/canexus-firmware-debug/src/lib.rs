@@ -11,6 +11,7 @@ pub mod dwarf;
 pub mod elf;
 pub mod selector;
 pub mod symbols;
+pub mod types;
 
 /// Target byte order of an artifact or ECU.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

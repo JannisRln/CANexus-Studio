@@ -3,6 +3,7 @@
 //! Physical commands run only on the authorized capture worker. Offline ELF work is bounded and runs off the GUI thread.
 
 mod dynamic;
+mod ecu_create;
 mod explorer;
 mod link;
 mod link_check;
@@ -15,12 +16,13 @@ use crate::toolbar_icons::{icon_button, ToolbarIcon};
 use std::{
     cell::RefCell,
     collections::HashSet,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use canexus_core::xcp::{
@@ -313,12 +315,16 @@ struct Runtime {
     rail: explorer::Rail,
     symbol_generation: u64,
     page: Option<Page>,
+    /// Lightweight, revision-bound facts retained after releasing the browser.
+    checked: Vec<(Selection, Result<ScalarFacts, String>)>,
+    last_index_use: Option<Instant>,
     elf_generation: u64,
     elf_revision: Option<FileRevision>,
     attempted_artifact: Option<String>,
     job: Option<Job>,
     message: Option<String>,
     focus: Option<usize>,
+    ecu_create: Option<ecu_create::Draft>,
 }
 
 /// Portable, backwards-compatible configuration of the existing XCP widget.
@@ -431,6 +437,50 @@ impl Default for WorkingSet {
 thread_local! {
     static LINKS: RefCell<link::Registry<WorkingSet, Runtime>> =
         RefCell::new(link::Registry::default());
+    static INDEX_USERS: RefCell<Vec<Weak<RefCell<Runtime>>>> = const { RefCell::new(Vec::new()) };
+}
+
+const INDEX_IDLE: Duration = Duration::from_secs(60);
+
+/// Release hidden or no longer needed index consumers on the application tick.
+pub(crate) fn release_idle_indices(force: bool) {
+    INDEX_USERS.with_borrow_mut(|users| {
+        users.retain(|weak| {
+            let Some(runtime) = weak.upgrade() else {
+                return false;
+            };
+            if let Ok(mut state) = runtime.try_borrow_mut() {
+                if force
+                    || state
+                        .last_index_use
+                        .is_some_and(|at| at.elapsed() >= INDEX_IDLE)
+                {
+                    state.job = None;
+                    state.page = None;
+                    state.last_index_use = None;
+                    state.explorer.release_rows();
+                    if force {
+                        state.checked.clear();
+                        state.elf_revision = None;
+                        state.attempted_artifact = None;
+                    }
+                }
+            }
+            true
+        });
+    });
+}
+
+fn use_index(runtime: &Rc<RefCell<Runtime>>, ctx: &egui::Context) {
+    INDEX_USERS.with_borrow_mut(|users| {
+        users.retain(|weak| weak.strong_count() > 0);
+        let weak = Rc::downgrade(runtime);
+        if !users.iter().any(|existing| existing.ptr_eq(&weak)) {
+            users.push(weak);
+        }
+    });
+    runtime.borrow_mut().last_index_use = Some(Instant::now());
+    ctx.request_repaint_after(INDEX_IDLE);
 }
 
 /// Fixed tool of an XCP widget kind; `None` for an unknown kind.
@@ -935,6 +985,9 @@ impl XcpView {
         tx: Option<&crate::capture::TxLink>,
     ) {
         self.link_before(page);
+        if matches!(self.runtime.borrow().tab, Tab::Symbols | Tab::Resolution) {
+            use_index(&self.runtime, ui.ctx());
+        }
         design_system::native_scope(ui, |ui| self.show_contents(ui, page, snapshot, project, tx));
         self.link_after();
     }
@@ -995,6 +1048,9 @@ impl XcpView {
             drop(state);
             self.link_adopt();
             state = runtime.borrow_mut();
+        }
+        if matches!(state.tab, Tab::Setup | Tab::Link) {
+            self.ecu_creation_controls(ui, &mut state, project);
         }
         self.poll(&mut state, project);
         state.check.dynamic.refresh(project, self);
@@ -1103,6 +1159,7 @@ impl XcpView {
                     );
                 }
             }
+            state.checked.clear();
             state.elf_revision = None;
             state.attempted_artifact = None;
             state.elf_generation = project.elf_generation();
@@ -1125,6 +1182,12 @@ impl XcpView {
         match result {
             Ok(page) if page.index.current() => {
                 state.explorer.accept(&page);
+                state.checked = page
+                    .request
+                    .selected
+                    .iter()
+                    .filter_map(|s| page.facts(s).map(|facts| (s.clone(), facts.clone())))
+                    .collect();
                 state.page = Some(page);
                 state.message = None;
             }
@@ -1190,6 +1253,16 @@ impl XcpView {
             }
             snapshot
         });
+        // Validation also uses an index, even if the browser is not visible.
+        INDEX_USERS.with_borrow_mut(|users| {
+            let weak = Rc::downgrade(&self.runtime);
+            users.retain(|entry| entry.strong_count() > 0);
+            if !users.iter().any(|entry| entry.ptr_eq(&weak)) {
+                users.push(weak);
+            }
+        });
+        state.last_index_use = Some(Instant::now());
+        ctx.request_repaint_after(INDEX_IDLE);
         match Job::start(project, request, ctx.clone(), cache) {
             Ok(job) => {
                 if state.elf_generation != generation || state.elf_revision != Some(revision) {
@@ -1203,6 +1276,60 @@ impl XcpView {
                 state.message = None;
             }
             Err(message) => state.message = Some(message),
+        }
+    }
+
+    /// Project configuration only; the physical route remains independently authorized.
+    fn ecu_creation_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &mut Runtime,
+        project: &mut ProjectUi,
+    ) {
+        if let Some(opened) = project.open_project() {
+            ui.horizontal_wrapped(|ui| {
+                if components::button(
+                    ui,
+                    ButtonKind::Secondary,
+                    "Add ECU…",
+                    !project.workspace_busy() && state.ecu_create.is_none(),
+                )
+                .clicked()
+                {
+                    state.ecu_create = Some(ecu_create::Draft::new(opened));
+                }
+                let pending = project.symbol_catalog().map_or(0, |catalog| {
+                    catalog
+                        .files()
+                        .keys()
+                        .filter(|id| {
+                            id.0 == canexus_project::discovery::Kind::Ecus
+                                && !opened.objects.files().contains_key(*id)
+                        })
+                        .count()
+                });
+                if pending > 0 {
+                    components::status(
+                        ui,
+                        StatusKind::Info,
+                        &format!("{pending} new ECU draft(s) — Save Project to publish"),
+                    );
+                }
+            });
+            if state.tab == Tab::Link {
+                self.context_controls(ui, opened);
+                components::note(
+                    ui,
+                    "ECU context is a logical project reference. The physical session uses the explicit CAN route below.",
+                );
+            }
+        }
+        if state
+            .ecu_create
+            .as_mut()
+            .is_some_and(|draft| draft.show(ui, project))
+        {
+            state.ecu_create = None;
         }
     }
 
@@ -1378,6 +1505,7 @@ impl XcpView {
                     } else {
                         state.page = None;
                         state.job = None;
+                        state.checked.clear();
                         state.explorer = Default::default();
                         state.message = None;
                     }
@@ -1396,7 +1524,9 @@ impl XcpView {
                 (current, revision)
             },
         );
-        if current && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
+        if state.tab != Tab::Setup
+            && current
+            && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
         {
             self.start(state, project, ui.ctx(), 0);
         }
@@ -1533,7 +1663,17 @@ impl XcpView {
                             .selected
                             .iter()
                             .map(|selection| {
-                                state.page.as_ref().and_then(|page| page.facts(selection))
+                                state
+                                    .page
+                                    .as_ref()
+                                    .and_then(|page| page.facts(selection))
+                                    .or_else(|| {
+                                        state
+                                            .checked
+                                            .iter()
+                                            .find(|(s, _)| s == selection)
+                                            .map(|(_, facts)| facts)
+                                    })
                             })
                             .collect();
                         let widths: Option<Vec<_>> = facts

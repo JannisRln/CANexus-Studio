@@ -698,6 +698,42 @@ impl ProjectUi {
         Ok(())
     }
 
+    /// Stage a new shared ECU without publishing files or enabling runtime access.
+    pub(crate) fn stage_new_xcp_ecu(
+        &mut self,
+        id: String,
+        table: toml::Table,
+    ) -> Result<(), String> {
+        if self.workspace_busy() || self.save_recovery_required || self.workspace_merge_pending {
+            return Err("Finish the pending project operation before adding an ECU".into());
+        }
+        let project = self.open.as_ref().ok_or("No project is open")?;
+        let key = ObjectId(ObjectKind::Ecus, id);
+        let mut edit = self.symbol_draft.as_ref().map_or_else(
+            || ObjectEdit::from_open_project(project),
+            |(edit, _)| edit.clone(),
+        );
+        if edit.baseline().files().contains_key(&key) || edit.drafts().contains_key(&key) {
+            return Err("An ECU with this ID already exists".into());
+        }
+        let text = toml::to_string(&table).map_err(|error| error.to_string())?;
+        let ecu = canexus_project::xcp_ecu::parse_ecu(&key.1, &text)
+            .map_err(|error| format!("{}: {:?}", error.field, error.reason))?;
+        if let Some(route) = &ecu.transport {
+            if !project.definition.channels.contains_key(&route.channel) {
+                return Err("Select a saved logical project channel".into());
+            }
+        }
+        edit.stage(key, Some(table))
+            .map_err(|error| error.to_string())?;
+        let view = edit
+            .staged_catalog(&project.definition)
+            .map_err(|error| error.to_string())?;
+        self.symbol_draft = Some((edit, view));
+        self.symbol_generation = self.symbol_generation.wrapping_add(1);
+        Ok(())
+    }
+
     /// Synchronizes the project-wide controller even when no widget is visible.
     pub(crate) fn poll_scripts(
         &self,
@@ -1303,7 +1339,7 @@ impl ProjectUi {
                         if let Some(error) = symbol_error {
                             self.save_status = StatusKind::Warning;
                             self.save_recovery_required = true;
-                            format!("Project save incomplete ({published} file(s) published). Symbol drafts retained: {error}")
+                            format!("Project save incomplete ({published} file(s) published). Object drafts retained: {error}")
                         } else if published == 0
                             && outcome == WorkspaceSaveOutcome::Unchanged
                             && report.manifest == WorkspaceSaveOutcome::Unchanged
@@ -1456,6 +1492,7 @@ impl ProjectUi {
     /// Polls project loading and metadata scans. Only an explicit open,
     /// reload or close publishes a new set of DBC inputs.
     pub fn poll(&mut self) -> Option<Vec<ProjectDbcInput>> {
+        crate::project_pages::release_idle_indices(self.close_pending || self.job.is_some());
         if self.close_pending || self.job.is_some() {
             for monitor in self.xcp_monitors.get_mut().drain(..) {
                 monitor.invalidate();
@@ -3799,6 +3836,45 @@ mod tests {
         assert!(saved.contains("after") && saved.contains("# keep"));
         assert_eq!(ui.open_project().unwrap().objects.files()[&id].text, saved);
         assert_eq!(fs::read(file).unwrap(), manifest);
+    }
+
+    #[test]
+    fn new_xcp_ecu_uses_shared_save_and_never_overwrites_an_existing_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_project(dir.path(), &toml("ecu", &[]), &[]);
+        let manifest = fs::read(&file).unwrap();
+        let mut ui = ProjectUi::with_store_path(None);
+        open(&mut ui, &mut SignalWorkspace::new(), &file);
+        let id = ObjectId(ObjectKind::Ecus, "engine".into());
+        let target = dir.path().join("canexus/ecus/engine.toml");
+        let draft = || {
+            "schema_version=1\nid='engine'\nname='Engine ECU'"
+                .parse::<toml::Table>()
+                .unwrap()
+        };
+        ui.stage_new_xcp_ecu(id.1.clone(), draft()).unwrap();
+        assert!(ui.configuration_dirty());
+        assert!(!target.exists());
+        assert!(ui.symbol_catalog().unwrap().files().contains_key(&id));
+        assert!(ui.stage_new_xcp_ecu(id.1.clone(), draft()).is_err());
+        ui.discard_configuration_drafts();
+        assert!(!ui.configuration_dirty());
+        assert!(!target.exists());
+        ui.stage_new_xcp_ecu(id.1.clone(), draft()).unwrap();
+        ui.request_project_save(None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ui.is_loading() {
+            ui.poll();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ui.workspace_message(), Some("Project saved"));
+        assert!(!ui.configuration_dirty());
+        assert!(target.exists());
+        assert_eq!(fs::read(&file).unwrap(), manifest);
+        assert!(ui.open_project().unwrap().objects.files().contains_key(&id));
+        assert!(load(&file).unwrap().objects.files().contains_key(&id));
+        assert!(ui.stage_new_xcp_ecu(id.1, draft()).is_err());
     }
 
     #[test]

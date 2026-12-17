@@ -176,6 +176,8 @@ pub struct Node<'a> {
     pub byte_stride: Fact<Number>,
     pub bit_stride: Fact<Number>,
     pub constant: Fact<Number>,
+    /// Fixed-width constant form, when present; distinct from ULEB128/SLEB128.
+    pub constant_bits: Option<u8>,
     pub encoding: Fact<u16>,
     pub endianity: Fact<u16>,
     pub declaration: Fact<bool>,
@@ -183,6 +185,8 @@ pub struct Node<'a> {
     pub ordering: Fact<u16>,
     pub language: Fact<u16>,
     pub address_size: u8,
+    pub dwarf_version: u16,
+    pub alignment: Fact<Number>,
     pub location: Location,
     subtree_end: usize,
 }
@@ -214,6 +218,26 @@ pub struct ElementLayout {
     pub byte_size: u64,
 }
 
+/// ELF-level target evidence. ELF class alone is not a pointer ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArtifactContext {
+    pub elf_address_bytes: u8,
+    pub machine: u16,
+    pub flags: u32,
+    pub byte_order: ByteOrder,
+}
+
+/// Raw evidence for a defining compilation unit, not an inferred ABI profile.
+/// Kept once per unit instead of repeating compiler strings on every DIE.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompilationContext<'a> {
+    pub root: DieId,
+    pub dwarf_version: u16,
+    pub address_size: u8,
+    pub language: Fact<u16>,
+    pub producer: Fact<&'a [u8]>,
+}
+
 /// All parsed entries, including scopes and unresolved types, in DIE order.
 #[derive(Debug)]
 pub struct Catalog<'a> {
@@ -222,6 +246,8 @@ pub struct Catalog<'a> {
     nodes: Vec<Node<'a>>,
     variable_index: Vec<usize>,
     byte_order: ByteOrder,
+    artifact: ArtifactContext,
+    units: Vec<CompilationContext<'a>>,
 }
 
 fn number(entry: &Entry<'_, '_, '_>, attr: gimli::DwAt) -> Result<Fact<Number>, Error> {
@@ -231,6 +257,49 @@ fn number(entry: &Entry<'_, '_, '_>, attr: gimli::DwAt) -> Result<Fact<Number>, 
         Some(value) => value.udata_value().map_or(Fact::Unsupported, |value| {
             Fact::Value(Number::Unsigned(value))
         }),
+    })
+}
+
+// DWARF2 commonly represents a constant member offset as a block containing
+// DW_OP_plus_uconst. Evaluate only this single relative operation.
+fn member_offset(
+    entry: &Entry<'_, '_, '_>,
+    unit: &gimli::Unit<Slice<'_>>,
+) -> Result<Fact<Number>, Error> {
+    let Some(value) = entry.attr_value(gimli::DW_AT_data_member_location)? else {
+        return Ok(Fact::Missing);
+    };
+    let expression = match value {
+        AttributeValue::Block(reader) => gimli::Expression(reader),
+        AttributeValue::Exprloc(expression) => expression,
+        _ => return number(entry, gimli::DW_AT_data_member_location),
+    };
+    let mut ops = expression.operations(unit.encoding());
+    let Some(gimli::Operation::PlusConstant { value }) = ops.next()? else {
+        return Ok(Fact::Unsupported);
+    };
+    if ops.next()?.is_some() {
+        return Ok(Fact::Unsupported);
+    }
+    Ok(Fact::Value(Number::Unsigned(value)))
+}
+
+fn constant(entry: &Entry<'_, '_, '_>) -> Result<(Fact<Number>, Option<u8>), Error> {
+    Ok(match entry.attr_value_raw(gimli::DW_AT_const_value)? {
+        None => (Fact::Missing, None),
+        Some(AttributeValue::Data1(value)) => {
+            (Fact::Value(Number::Unsigned(u64::from(value))), Some(8))
+        }
+        Some(AttributeValue::Data2(value)) => {
+            (Fact::Value(Number::Unsigned(u64::from(value))), Some(16))
+        }
+        Some(AttributeValue::Data4(value)) => {
+            (Fact::Value(Number::Unsigned(u64::from(value))), Some(32))
+        }
+        Some(AttributeValue::Data8(value)) => (Fact::Value(Number::Unsigned(value)), Some(64)),
+        Some(AttributeValue::Sdata(value)) => (Fact::Value(Number::Signed(value)), None),
+        Some(AttributeValue::Udata(value)) => (Fact::Value(Number::Unsigned(value)), None),
+        Some(_) => (Fact::Unsupported, None),
     })
 }
 
@@ -256,8 +325,10 @@ fn location(
     let Some(value) = entry.attr_value(gimli::DW_AT_location)? else {
         return Ok(Location::Missing);
     };
-    let Some(expression) = value.exprloc_value() else {
-        return Ok(Location::DynamicOrUnsupported);
+    let expression = match value {
+        AttributeValue::Block(reader) if unit.encoding().version <= 3 => gimli::Expression(reader),
+        AttributeValue::Exprloc(expression) => expression,
+        _ => return Ok(Location::DynamicOrUnsupported),
     };
     let mut ops = expression.operations(unit.encoding());
     let Some(gimli::Operation::Address { address }) = ops.next()? else {
@@ -415,6 +486,19 @@ impl<'a> Catalog<'a> {
             nodes: Vec::new(),
             variable_index: Vec::new(),
             byte_order: elf.reader.order,
+            artifact: ArtifactContext {
+                elf_address_bytes: match elf.reader.class {
+                    Class::Elf32 => 4,
+                    Class::Elf64 => 8,
+                },
+                machine: elf.reader.u16(18)?,
+                flags: elf.reader.u32(match elf.reader.class {
+                    Class::Elf32 => 36,
+                    Class::Elf64 => 48,
+                })?,
+                byte_order: elf.reader.order,
+            },
+            units: Vec::new(),
         };
         let mut units = dwarf.units();
         let mut units_left = limits.max_units;
@@ -495,6 +579,36 @@ impl<'a> Catalog<'a> {
                     Some(AttributeValue::Language(value)) => Fact::Value(value.0),
                     Some(_) => Fact::Unsupported,
                 };
+                if parent.is_none() {
+                    let producer = match entry.attr_value(gimli::DW_AT_producer)? {
+                        None => Fact::Missing,
+                        Some(value) => match dwarf.attr_string(&unit, value) {
+                            Ok(value) => {
+                                let value = value.slice();
+                                if value.len() > limits.max_name_bytes {
+                                    return Err(Error::LimitExceeded);
+                                }
+                                names_left = names_left
+                                    .checked_sub(value.len())
+                                    .ok_or(Error::LimitExceeded)?;
+                                Fact::Value(value)
+                            }
+                            Err(_) => Fact::Unsupported,
+                        },
+                    };
+                    catalog
+                        .units
+                        .try_reserve(1)
+                        .map_err(|_| Error::AllocationFailed)?;
+                    catalog.units.push(CompilationContext {
+                        root: id,
+                        dwarf_version: unit.encoding().version,
+                        address_size: unit.encoding().address_size,
+                        language,
+                        producer,
+                    });
+                }
+                let (constant, constant_bits) = constant(entry)?;
                 let node = Node {
                     id,
                     parent,
@@ -502,7 +616,7 @@ impl<'a> Catalog<'a> {
                     name,
                     type_ref: type_ref(entry, &unit)?,
                     byte_size: number(entry, gimli::DW_AT_byte_size)?,
-                    member_offset: number(entry, gimli::DW_AT_data_member_location)?,
+                    member_offset: member_offset(entry, &unit)?,
                     bit_size: number(entry, gimli::DW_AT_bit_size)?,
                     data_bit_offset: number(entry, gimli::DW_AT_data_bit_offset)?,
                     legacy_bit_offset: number(entry, gimli::DW_AT_bit_offset)?,
@@ -511,7 +625,8 @@ impl<'a> Catalog<'a> {
                     count: number(entry, gimli::DW_AT_count)?,
                     byte_stride: number(entry, gimli::DW_AT_byte_stride)?,
                     bit_stride: number(entry, gimli::DW_AT_bit_stride)?,
-                    constant: number(entry, gimli::DW_AT_const_value)?,
+                    constant,
+                    constant_bits,
                     encoding,
                     endianity,
                     declaration,
@@ -519,6 +634,8 @@ impl<'a> Catalog<'a> {
                     ordering,
                     language,
                     address_size: unit.encoding().address_size,
+                    dwarf_version: unit.encoding().version,
+                    alignment: number(entry, gimli::DW_AT_alignment)?,
                     location: location(entry, &unit, elf.file_type == 2)?,
                     subtree_end: 0,
                 };
@@ -578,6 +695,19 @@ impl<'a> Catalog<'a> {
     #[must_use]
     pub const fn byte_order(&self) -> ByteOrder {
         self.byte_order
+    }
+
+    /// Raw ELF target evidence, independent of GNU build identity.
+    pub const fn artifact_context(&self) -> ArtifactContext {
+        self.artifact
+    }
+
+    /// Lookup raw per-unit compiler evidence by its artifact-local root DIE.
+    pub fn compilation_context(&self, root: DieId) -> Option<&CompilationContext<'a>> {
+        self.units
+            .binary_search_by_key(&root, |context| context.root)
+            .ok()
+            .map(|index| &self.units[index])
     }
 
     /// An empty result means no supported .debug_info entries were present.
@@ -833,13 +963,32 @@ impl<'a> Catalog<'a> {
         {
             return Err(ResolveError::Unsupported);
         }
-        let owner_size = self.type_byte_size(owner.id)?;
         let mut members = self
             .children(owner.id)
             .filter(|node| node.kind == Kind::Member && node.name == Some(name));
         let member = members.next().ok_or(ResolveError::Missing)?;
         if members.next().is_some() {
             return Err(ResolveError::Ambiguous);
+        }
+        self.member_layout_by_id(owner.id, member.id)
+    }
+
+    /// Checked byte layout of a direct member, including unnamed members.
+    pub fn member_layout_by_id(
+        &self,
+        owner: DieId,
+        member: DieId,
+    ) -> Result<MemberLayout, ResolveError> {
+        let owner = self.underlying_type(owner)?;
+        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union)
+            || is_declaration(owner)
+        {
+            return Err(ResolveError::Unsupported);
+        }
+        let owner_size = self.type_byte_size(owner.id)?;
+        let member = self.get(member).ok_or(ResolveError::Missing)?;
+        if member.parent != Some(owner.id) || member.kind != Kind::Member {
+            return Err(ResolveError::Unsupported);
         }
         if is_declaration(member)
             || member.bit_size != Fact::Missing
