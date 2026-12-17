@@ -407,6 +407,9 @@ fn portable_plot(mut value: PlotPreferences, directory: &Path) -> Result<PlotPre
         return Err("Invalid graphics configuration".into());
     }
     for binding in &mut value.bindings {
+        let crate::plot::SignalBinding::Dbc(binding) = binding else {
+            continue;
+        };
         if let Some(path) = &binding.path {
             let relative = path.strip_prefix(directory).map_err(|_| {
                 "Graphics uses a DBC outside this project; remove that binding before saving"
@@ -420,6 +423,9 @@ fn portable_plot(mut value: PlotPreferences, directory: &Path) -> Result<PlotPre
 fn decode_plot(configuration: &str, directory: &Path) -> Result<PlotPreferences, String> {
     let mut value: PlotPreferences = decode(configuration)?;
     for binding in &mut value.bindings {
+        let crate::plot::SignalBinding::Dbc(binding) = binding else {
+            continue;
+        };
         if let Some(path) = &binding.path {
             let relative = portable_path(path)?;
             binding.path = Some(directory.join(relative));

@@ -1474,7 +1474,23 @@ mod tests {
                 route,
                 prepared,
                 artifact.monitor(),
-                vec!["speed".into()],
+                vec![canexus_core::measurement::xcp::XcpSignalDescriptor {
+                    key: canexus_core::measurement::xcp::XcpSignalKey::new(
+                        "fixture".into(),
+                        None,
+                        route.channel,
+                        route.master,
+                        route.slave,
+                        canexus_core::xcp::metadata::SymbolKey {
+                            root: "speed".into(),
+                            unit: Some("motor.c".into()),
+                            scope: Some(vec![]),
+                            steps: vec![],
+                        },
+                    )
+                    .unwrap(),
+                    unit: String::new(),
+                }],
             );
             let target = Probe {
                 mode: Mode::Dynamic(ListSpec { list: 0, ..SPEC }, plan.id),
@@ -1559,6 +1575,7 @@ mod tests {
         fn xcp_dynamic_maps_elf_speed_and_decodes_only_acknowledged_samples() {
             let (_dir, _plan, target, mut f) = dynamic_fixture();
             dynamic_discover(&mut f);
+            assert!(f.engine.take_xcp_measurements().is_none());
             for (i, request) in [
                 &[0xd6][..],
                 &[0xd5, 0, 1, 0],
@@ -1586,11 +1603,61 @@ mod tests {
                 f.engine.snapshot().xcp.signals.as_ref(),
                 &[("speed".to_owned(), Some(4660.0))]
             );
+            let batch = f.engine.take_xcp_measurements().unwrap();
+            assert_eq!(batch.samples.len(), 1);
+            assert_eq!(batch.dropped, 0);
+            let acquisition = batch.acquisition.clone();
+            assert!(acquisition.is_active());
+            let observation = batch.samples[0].1;
+            assert_eq!(observation.reading.physical().unwrap().as_f64(), 4660.0);
+            assert_eq!(observation.reading.raw().unwrap().as_f64(), 4660.0);
+            assert!(matches!(
+                observation.provenance,
+                canexus_core::measurement::SampleProvenance::XcpDaq { .. }
+            ));
+            use crate::signal_store::{FeedOrigin, Freshness, SeriesMeta, SignalHub};
+            let hub = SignalHub::with_capacity(8).unwrap();
+            let feed = hub.feed(FeedOrigin::Live).bind_fixture();
+            let descriptor = &acquisition.descriptors()[0];
+            hub.with_state(|state| {
+                state
+                    .select(SeriesMeta {
+                        key: descriptor.key.clone().into_object(),
+                        message_name: "XCP".into(),
+                        unit: descriptor.unit.clone(),
+                        labels: Vec::new(),
+                        color: 0,
+                    })
+                    .unwrap();
+            });
+            feed.submit_xcp(batch);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while hub.with_state(|state| state.series().is_empty()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "DAQ sample not delivered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            hub.with_state(|state| {
+                let series = &state.series()[0];
+                assert_eq!(series.latest().unwrap().observation, observation);
+                assert_eq!(
+                    series.measurement_key().unwrap().source.artifact_revision,
+                    acquisition.generation()
+                );
+                assert_eq!(state.freshness(series), Freshness::Fresh);
+            });
             end(&mut f, target, 410);
             exchange(&mut f, 420, &[0xde, 0, 0, 0], &[0xff, 0x21]);
             exchange(&mut f, 430, &[0xfe], &[0xff]);
             assert!(matches!(f.engine.probe_status().phase, Phase::Verified(_)));
             assert!(f.engine.snapshot().xcp.signals.is_empty());
+            assert!(!acquisition.is_active());
+            assert!(f.engine.take_xcp_measurements().is_none());
+            hub.with_state(|state| {
+                assert_eq!(state.freshness(&state.series()[0]), Freshness::Unavailable);
+            });
         }
 
         fn ready_for_start() -> Fixture {

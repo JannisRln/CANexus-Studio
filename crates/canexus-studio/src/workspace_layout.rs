@@ -1617,13 +1617,15 @@ mod tests {
                     y_range: Some((-5.0, 100.0)),
                 },
             }],
-            bindings: vec![crate::plot::SignalBinding {
-                path: None,
-                channel: Some(0),
-                message: 0x123,
-                extended: false,
-                signal: "Throttle".into(),
-            }],
+            bindings: vec![crate::plot::SignalBinding::Dbc(
+                crate::plot::DbcSignalBinding {
+                    path: None,
+                    channel: Some(0),
+                    message: 0x123,
+                    extended: false,
+                    signal: "Throttle".into(),
+                },
+            )],
         };
         let columns = TraceColumns::default();
         save_with_preferences(
