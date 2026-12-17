@@ -2843,6 +2843,41 @@ mod tests {
     }
 
     #[test]
+    fn saved_xcp_binding_is_shared_and_unavailable_without_verified_acquisition() {
+        let binding = serde_json::from_value::<SignalBinding>(serde_json::json!({
+            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
+            "master": 1536, "slave": 1537, "extended": false,
+            "root": "speed", "unit": "main.c", "scope": []
+        }))
+        .unwrap();
+        let meta = resolve_binding(&[], &binding).unwrap();
+        let mut saved = PlotPreferences::default();
+        saved.bindings.push(binding);
+        let encoded = serde_json::to_string(&saved).unwrap();
+        assert!(!encoded.contains("generation"));
+        let decoded: PlotPreferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved, decoded);
+        let mut workspace = SignalWorkspace::new();
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        workspace.install_project_graphics(
+            vec![(a, saved.clone()), (b, decoded)],
+            vec![(a, "Graphics".into(), false), (b, "Numeric".into(), true)],
+            |_| true,
+            false,
+        );
+        assert_eq!(workspace.selected_count(), 1);
+        let hub = workspace.hub.as_ref().unwrap();
+        hub.with_state(|state| {
+            let rows = numeric_rows(state, &HashSet::from([meta.key]), None);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].freshness, Freshness::Unavailable);
+            assert_eq!(rows[0].value, "unavailable");
+        });
+        assert_eq!(workspace.project_graphics_preferences(), vec![(a, saved.clone()), (b, saved)]);
+    }
+
+    #[test]
     fn project_graphics_share_decoder_but_not_bindings_or_view_state() {
         let mut workspace = SignalWorkspace::new();
         workspace.load_demo_blocking();
