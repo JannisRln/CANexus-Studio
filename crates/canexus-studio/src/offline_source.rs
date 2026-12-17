@@ -980,8 +980,13 @@ impl<S: FrameSource> OfflinePlayer<S> {
 
     /// Delivers every emitted frame to the signal decoder and clears its
     /// samples whenever the position jumps.
-    pub fn set_signal_feed(&mut self, feed: Option<SignalFeed>) {
-        self.signals = feed;
+    pub fn set_signal_feed(&mut self, feed: Option<SignalFeed>) -> Result<(), String> {
+        let bound = feed.map(|feed| feed.bind_replay()).transpose()?;
+        if let Some(previous) = &self.signals {
+            previous.retire();
+        }
+        self.signals = bound;
+        Ok(())
     }
 
     /// Token that cancels reads and seeks of the underlying engine.
@@ -1296,6 +1301,7 @@ pub struct OfflineSession {
     metadata: SourceMetadata,
     warnings: Vec<String>,
     worker: Option<thread::JoinHandle<()>>,
+    signal_feed: Option<SignalFeed>,
 }
 
 impl OfflineSession {
@@ -1320,7 +1326,8 @@ impl OfflineSession {
         } = opened;
         let wall_hint = source.wall_hint();
         let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
-        player.set_signal_feed(signals);
+        player.set_signal_feed(signals)?;
+        let signal_feed = player.signals.clone();
         let (replay_triggers, triggers, triggers_enabled) =
             crate::replay_triggers::ReplayTriggers::new();
         player.set_triggers(replay_triggers);
@@ -1362,6 +1369,7 @@ impl OfflineSession {
             metadata,
             warnings,
             worker: Some(worker),
+            signal_feed,
         })
     }
 
@@ -1490,6 +1498,9 @@ impl OfflineSession {
 impl Drop for OfflineSession {
     /// Cancels outstanding reads and detaches the worker without waiting.
     fn drop(&mut self) {
+        if let Some(feed) = &self.signal_feed {
+            feed.retire();
+        }
         self.cancel.cancel();
         let _ = self.commands.send(Command::Close);
     }
@@ -2060,7 +2071,9 @@ mod tests {
                 ))
                 .unwrap();
         });
-        player.set_signal_feed(Some(hub.feed(FeedOrigin::Replay)));
+        player
+            .set_signal_feed(Some(hub.feed(FeedOrigin::Replay)))
+            .unwrap();
         player.seek(Duration::ZERO, 100 * STEP_NS);
         drain(&mut player);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2079,7 +2092,7 @@ mod tests {
         };
         // 100 ms into the recording, not 0 s after the reset.
         assert_eq!(first.t, 0.1);
-        assert_eq!(first.value, 100.0);
+        assert_eq!(first.value(), 100.0);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::{
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{Observed, RawEventId},
+    measurement::MeasurementObjectKey as SignalKey,
     statistics::{summarize, SampleStatistics},
 };
 use canexus_studio::design_system::{
@@ -25,9 +26,7 @@ use canexus_studio::design_system::{
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 use serde::{Deserialize, Serialize};
 
-use crate::signal_store::{
-    classify, Freshness, Sample, Series, SignalHub, SignalKey, StoreState, STALE_AFTER_S,
-};
+use crate::signal_store::{Freshness, Sample, Series, SignalHub, StoreState};
 
 /// Shortest and longest visible time span in seconds.
 const MIN_SPAN_S: f64 = 1e-3;
@@ -52,7 +51,7 @@ pub struct Point {
 
 /// Whether a sample can be drawn (decoded and finite).
 fn plottable(sample: &Sample) -> bool {
-    sample.valid && sample.value.is_finite()
+    sample.valid() && sample.value().is_finite()
 }
 
 /// Gap marker: a point with a `NaN` value breaks the line.
@@ -96,7 +95,7 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
             if plottable(sample) {
                 out.push(Point {
                     t: sample.t,
-                    v: sample.value,
+                    v: sample.value(),
                 });
             } else {
                 push_gap(&mut out, sample.t);
@@ -117,7 +116,7 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
         let column = (((sample.t - t0) * scale) as usize).min(columns - 1);
         let point = Point {
             t: sample.t,
-            v: sample.value,
+            v: sample.value(),
         };
         match &mut bucket {
             Some((current, extrema)) if *current == column => {
@@ -199,7 +198,7 @@ pub enum LaneMode {
 /// Stable signal binding, independent of the catalog's runtime import ID.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SignalBinding {
+pub(crate) struct DbcSignalBinding {
     /// Absolute DBC path, or None for the bundled demo.
     pub(crate) path: Option<PathBuf>,
     /// None means all channels; otherwise the exact configured channel.
@@ -209,7 +208,7 @@ pub(crate) struct SignalBinding {
     pub(crate) signal: String,
 }
 
-impl SignalBinding {
+impl DbcSignalBinding {
     pub(crate) fn can_id(&self) -> Option<CanId> {
         if self.extended {
             CanId::extended(self.message)
@@ -226,6 +225,48 @@ impl SignalBinding {
                 .path
                 .as_ref()
                 .is_none_or(|path| path.is_absolute() && path.as_os_str().len() <= 8192)
+    }
+}
+
+/// A portable provider-specific object selection. DBC and XCP have distinct,
+/// strict field sets; neither uses the other provider's IDs as placeholders.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum SignalBinding {
+    Dbc(DbcSignalBinding),
+    Xcp(canexus_core::measurement::xcp::XcpSignalBinding),
+}
+
+impl SignalBinding {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Dbc(binding) => binding.valid(),
+            Self::Xcp(binding) => binding.resolve().is_some(),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Dbc(binding) => format!(
+                "{} · {} · 0x{:X} {} · {}",
+                binding.path.as_ref().map_or_else(
+                    || "Bundled demo".to_owned(),
+                    |path| path.display().to_string(),
+                ),
+                binding.channel.map_or_else(
+                    || "all channels".to_owned(),
+                    |channel| format!("channel {channel}"),
+                ),
+                binding.message,
+                if binding.extended {
+                    "extended"
+                } else {
+                    "standard"
+                },
+                binding.signal,
+            ),
+            Self::Xcp(binding) => binding.label(),
+        }
     }
 }
 
@@ -589,7 +630,7 @@ fn readout(series: &Series, sample: Option<&Sample>) -> String {
     if !plottable(sample) {
         return "invalid".to_owned();
     }
-    let mut text = format_value(sample.value);
+    let mut text = format_value(sample.value());
     if !series.meta.unit.is_empty() {
         text.push(' ');
         text.push_str(&series.meta.unit);
@@ -635,7 +676,7 @@ fn range_samples(samples: &VecDeque<Sample>, range: (f64, f64)) -> RangeSamples 
     let mut invalid = 0;
     for sample in samples.range(first..last) {
         if plottable(sample) {
-            values.push(sample.value);
+            values.push(sample.value());
         } else {
             invalid += 1;
         }
@@ -706,31 +747,38 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 let last = samples.partition_point(|sample| sample.t <= t);
                 samples
                     .range(first..last)
-                    .find(|sample| sample.event_id == id)
+                    .find(|sample| sample.event_id() == Some(id))
             }
             (None, Some(t)) => series.sample_at(t),
-            (_, None) => series.latest.as_ref(),
+            (_, None) => series.latest(),
         };
         let unit = if series.meta.unit.is_empty() {
             String::new()
         } else {
             format!(" [{}]", series.meta.unit)
         };
-        let bus = format!(" @{} · DBC #{}", series.bus.label(), series.meta.key.dbc);
+        let bus = format!(
+            " @{} · {}",
+            series.bus.label(),
+            series.meta.key.source_label()
+        );
         legend.push(LegendEntry {
             key: series.meta.key.clone(),
             color: series.meta.color,
             title: format!(
                 "{}.{}{}{}",
-                series.meta.message_name, series.meta.key.signal, unit, bus
+                series.meta.message_name,
+                series.meta.key.name(),
+                unit,
+                bus
             ),
             unit: series.meta.unit.clone(),
             readout: readout(series, shown),
-            sample: shown.map(|sample| (sample.event_id, sample.t)),
+            sample: shown.and_then(|sample| Some((sample.event_id()?, sample.t))),
             samples: series.len(),
-            invalid: series.invalid,
-            evicted: series.evicted,
-            freshness: classify(state.effective_age(series), STALE_AFTER_S),
+            invalid: series.invalid(),
+            evicted: series.evicted(),
+            freshness: state.freshness(series),
         });
     }
     for meta in state
@@ -757,16 +805,26 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             key: meta.key.clone(),
             color: meta.color,
             title: format!(
-                "{}.{} · DBC #{}",
-                meta.message_name, meta.key.signal, meta.key.dbc
+                "{}.{} · {}",
+                meta.message_name,
+                meta.key.name(),
+                meta.key.source_label()
             ),
             unit: meta.unit.clone(),
-            readout: "no data".to_owned(),
+            readout: if state.object_available(&meta.key) {
+                "no data".to_owned()
+            } else {
+                "unavailable".to_owned()
+            },
             sample: None,
             samples: 0,
             invalid: 0,
             evicted: 0,
-            freshness: Freshness::NoData,
+            freshness: if state.object_available(&meta.key) {
+                Freshness::NoData
+            } else {
+                Freshness::Unavailable
+            },
         });
     }
     Capture {
@@ -1014,6 +1072,8 @@ impl PlotState {
                         }
                         if entry.freshness == Freshness::Stale {
                             ds::status(ui, StatusKind::Warning, "Stale");
+                        } else if entry.freshness == Freshness::Unavailable {
+                            ds::status(ui, StatusKind::Warning, "Unavailable");
                         } else if entry.freshness == Freshness::NoData {
                             ds::status(ui, StatusKind::Neutral, "No data");
                         }
@@ -1417,19 +1477,32 @@ fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signal_store::{StoredRaw, NO_LABEL};
+    use crate::signal_store::{test_support::observed, NO_LABEL};
+    use canexus_core::{
+        can::CanFrameFlags,
+        measurement::{MeasurementObservation, MeasurementReading, MeasurementScalar},
+    };
+
+    fn reading(value: f64) -> MeasurementReading {
+        MeasurementReading::Valid {
+            raw: Some(MeasurementScalar::Unsigned(0)),
+            physical: MeasurementScalar::Float(value),
+        }
+    }
 
     fn sample(t: f64, value: f64) -> Sample {
+        let frame = CanFrame::new(
+            CanId::standard(0x123).unwrap(),
+            CanFrameFlags::CLASSIC,
+            0,
+            &[],
+        )
+        .unwrap();
+        let event = observed(frame, 0, 0, 0);
         Sample {
-            event_id: RawEventId {
-                source: canexus_core::SourceId::new(1),
-                sequence: 0,
-            },
+            observation: MeasurementObservation::from_dbc_frame(&event, reading(value)),
             t,
-            value,
-            raw: StoredRaw::Unsigned(0),
             label: NO_LABEL,
-            valid: true,
         }
     }
 
@@ -1512,8 +1585,7 @@ mod tests {
     #[test]
     fn invalid_samples_are_gaps_and_empty_inputs_are_safe() {
         let mut samples = ring((0..4).map(|i| (f64::from(i), 1.0)));
-        samples[1].valid = false;
-        samples[1].value = f64::NAN;
+        samples[1].observation.reading = MeasurementReading::Invalid;
         let points = decimate(&samples, 0.0, 3.0, 10);
         let values: Vec<bool> = points.iter().map(is_gap).collect();
         assert_eq!(values, [false, true, false, false]);
@@ -1525,7 +1597,7 @@ mod tests {
     #[test]
     fn decimated_column_never_connects_across_an_invalid_sample() {
         let mut samples = ring((0..20).map(|i| (f64::from(i), f64::from(i))));
-        samples[10].valid = false;
+        samples[10].observation.reading = MeasurementReading::Invalid;
         let points = decimate(&samples, 0.0, 20.0, 1);
         assert!(points.len() <= 8);
         assert!(points.iter().any(is_gap));
@@ -1543,19 +1615,19 @@ mod tests {
     fn non_finite_samples_are_gaps_in_both_paths_and_never_enter_the_range() {
         // Raw path.
         let mut samples = ring((0..6).map(|i| (f64::from(i), f64::from(i))));
-        samples[2].value = f64::INFINITY;
-        samples[4].value = f64::NAN;
+        samples[2].observation.reading = reading(f64::INFINITY);
+        samples[4].observation.reading = reading(f64::NAN);
         let points = decimate(&samples, 0.0, 5.0, 50);
         assert_eq!(points.iter().filter(|p| is_gap(p)).count(), 2);
         assert!(points.iter().all(|p| is_gap(p) || p.v.is_finite()));
         // Decimated path: many samples, infinities scattered.
         let mut many = ring((0..10_000).map(|i| (f64::from(i) * 1e-3, f64::from(i % 7))));
         for index in (0..10_000).step_by(97) {
-            many[index].value = if index % 2 == 0 {
+            many[index].observation.reading = reading(if index % 2 == 0 {
                 f64::INFINITY
             } else {
                 f64::NAN
-            };
+            });
         }
         let points = decimate(&many, 0.0, 10.0, 20);
         assert!(points.len() <= 20 * 8);
@@ -1590,7 +1662,7 @@ mod tests {
         let mut samples =
             ring((0..1_000_000).map(|i| (f64::from(i) * 1e-5, (f64::from(i) * 0.01).sin())));
         for index in (0..samples.len()).step_by(97) {
-            samples[index].valid = false;
+            samples[index].observation.reading = MeasurementReading::Invalid;
         }
         for columns in [640, 1280, 2560] {
             let start = std::time::Instant::now();
@@ -1686,7 +1758,14 @@ mod tests {
         }
         assert_eq!(frame.legend[0].readout, "9 %");
         assert_eq!(frame.legend[1].readout, "52 (Sport)");
-        assert!(frame.legend[0].title.starts_with("EngineStatus.Throttle"));
+        assert_eq!(
+            frame.legend[0].title,
+            format!(
+                "EngineStatus.Throttle [%] @{} · DBC #{}",
+                state.series()[0].bus.label(),
+                id.get()
+            )
+        );
         // Without a cursor the latest value is shown; fresh data is not stale.
         let frame = build_frame(&state, &plot, 50, None);
         assert_eq!(frame.legend[0].readout, "9 %");
@@ -1714,7 +1793,7 @@ mod tests {
     #[test]
     fn measurement_uses_inclusive_original_range_and_excludes_invalid_samples() {
         let mut invalid = sample(3.0, 1000.0);
-        invalid.valid = false;
+        invalid.observation.reading = MeasurementReading::Invalid;
         let samples = VecDeque::from([
             sample(0.0, 999.0),
             sample(1.0, 4.0),
@@ -1885,7 +1964,9 @@ mod tests {
             }
         };
         let live_frames: Vec<_> = (0..700).map(frame).collect();
-        hub.feed(FeedOrigin::Live).submit(&live_frames);
+        hub.feed(FeedOrigin::Live)
+            .bind_fixture()
+            .submit(&live_frames);
         let live = collect();
         let mut plot = PlotState {
             measurement: Some((0.0, 0.7)),
@@ -1907,7 +1988,9 @@ mod tests {
         )
         .unwrap();
         let mut player = OfflinePlayer::new(opened.source, opened.frames, POLL_BATCH).unwrap();
-        player.set_signal_feed(Some(hub.feed(FeedOrigin::Replay)));
+        player
+            .set_signal_feed(Some(hub.feed(FeedOrigin::Replay)))
+            .unwrap();
         player.set_speed(Duration::ZERO, Speed::Unbounded);
         player.play(Duration::ZERO);
         for _ in 0..10_000 {
