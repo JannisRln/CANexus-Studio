@@ -142,8 +142,8 @@ impl BusEventView {
         } else {
             Cow::Borrowed(&[][..])
         };
-        let time_ordered = self.visible_events(rows, &time_candidate, descending).len()
-            == time_candidate.len();
+        let time_ordered =
+            self.visible_events(rows, &time_candidate, descending).len() == time_candidate.len();
         if !offline
             && self.merges(mode, controls)
             && time_ordered
@@ -157,9 +157,7 @@ impl BusEventView {
             return BusRows::fixed(&events);
         }
         if !offline && controls.sort == Column::Sequence {
-            if let Some((events, boundaries)) =
-                receipt_page(snapshot, rows, &events, descending)
-            {
+            if let Some((events, boundaries)) = receipt_page(snapshot, rows, &events, descending) {
                 return BusRows {
                     events: Cow::Owned(events),
                     boundaries,
@@ -257,9 +255,7 @@ impl<'a> BusRows<'a> {
     ) -> Merged<'b, 's> {
         match self.placement {
             Placement::Timestamp => Merged::new(rows, &self.events, descending),
-            Placement::Receipt => {
-                Merged::receipt(rows, &self.events, &self.boundaries, descending)
-            }
+            Placement::Receipt => Merged::receipt(rows, &self.events, &self.boundaries, descending),
             Placement::Independent => Merged::independent(rows, &self.events, descending),
         }
     }
@@ -295,8 +291,7 @@ fn receipt_page(
             snapshot.oldest.is_some_and(|oldest| oldest < low) && boundary <= low
         });
         let after_page = high.is_some_and(|high| {
-            snapshot.newest.is_some_and(|newest| high < newest)
-                && boundary > high.saturating_add(1)
+            snapshot.newest.is_some_and(|newest| high < newest) && boundary > high.saturating_add(1)
         });
         if !before_page && !after_page {
             placed.push((boundary, *event));
@@ -675,10 +670,7 @@ pub(crate) fn draw_row(
         let response = match column {
             Column::Sequence => ui.add_sized(
                 [width, height],
-                egui::Button::selectable(
-                    selected,
-                    text(format!("Bus{}", placement.marker())),
-                )
+                egui::Button::selectable(selected, text(format!("Bus{}", placement.marker())))
                     .truncate()
                     .corner_radius(0)
                     .frame_when_inactive(false),
@@ -689,11 +681,7 @@ pub(crate) fn draw_row(
                     text(match view.time_mode {
                         // Delta is defined between frame rows only.
                         TimeMode::Delta => "—".to_owned(),
-                        _ => format!(
-                            "{}{}",
-                            view.time_cell(&event.timestamp),
-                            placement.marker()
-                        ),
+                        _ => format!("{}{}", view.time_cell(&event.timestamp), placement.marker()),
                     })
                     .monospace(),
                 )
