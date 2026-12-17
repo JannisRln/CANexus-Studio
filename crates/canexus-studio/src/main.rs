@@ -2846,6 +2846,22 @@ impl Panels<'_> {
                 let active = trace_tools::TraceTools::is_active(ui.ctx(), *panel);
                 trace.bookmarks.borrow_mut().shortcut(ui.ctx(), *panel, active, selected);
             }
+            if mode == TraceMode::Chronological
+                && (snapshot.last_rejection.is_some() || snapshot.last_receiver_loss.is_some())
+            {
+                ui.collapsing("Capture loss evidence — latest per cause", |ui| {
+                    ui.label("Lost observation timestamps, not the instant the queue overflowed.");
+                    for (title, loss) in [
+                        ("Producer rejection", snapshot.last_rejection),
+                        ("Receiver loss", snapshot.last_receiver_loss),
+                    ] {
+                        if let Some(loss) = loss {
+                            ds::status(ui, StatusKind::Warning, title);
+                            ui.label(loss_details_text(loss));
+                        }
+                    }
+                });
+            }
             // Bus events are merged into the visible slice by timestamp; an
             // empty slice keeps the frame rows untouched.
             let descending = trace.controls.get(mode).descending;
@@ -5365,7 +5381,7 @@ impl App {
                     capture_pressure_status(ui, pressure);
                 }
                 ui.label(self.managed_ram_text());
-                ui.label("Capture drops are not CAN errors. Channel and precise loss time are not known from these counters.");
+                ui.label("Capture drops are not CAN errors. Timestamps refer to lost observations, not the instant of loss. Channel is shown only when unambiguous.");
                 for (title, loss) in [
                     ("Last producer rejection", snapshot.last_rejection),
                     ("Last receiver loss", snapshot.last_receiver_loss),
@@ -8625,9 +8641,35 @@ impl eframe::App for App {
 
 /// Describe only observed loss evidence; IDs delimit a batch, not a dense interval.
 fn loss_details_text(loss: canexus_core::ingest::BatchLoss) -> String {
+    let stamp = |value: Option<canexus_core::time::EventTimestamp>| {
+        value.map_or_else(
+            || "unavailable".into(),
+            |ts| {
+                format!(
+                    "{} ticks · {:?} · {}/{} ns/tick · {:?}",
+                    ts.ticks,
+                    ts.domain,
+                    ts.resolution.numerator_ns(),
+                    ts.resolution.denominator(),
+                    ts.quality
+                )
+            },
+        )
+    };
+    let channel = loss.channel.map_or_else(
+        || "mixed or unavailable".into(),
+        |channel| format!("CAN {}", u64::from(channel.get()) + 1),
+    );
     format!(
-        "Reason: {:?} · Source: {:?} · Observations: {} · Sequence bounds: {}–{} · Time/channel: unavailable",
-        loss.reason, loss.source, loss.event_count, loss.first_sequence, loss.last_sequence,
+        "Reason: {:?} · Source: {:?} · Observations: {} · Sequence bounds: {}–{} · Channel: {}\nFirst observation: {}\nLast observation: {}",
+        loss.reason,
+        loss.source,
+        loss.event_count,
+        loss.first_sequence,
+        loss.last_sequence,
+        channel,
+        stamp(loss.first_timestamp),
+        stamp(loss.last_timestamp),
     )
 }
 
@@ -8945,11 +8987,15 @@ mod tests {
             last_sequence: 30,
             event_count: 2,
             reason: canexus_core::ingest::LossReason::QueueFull,
+            first_timestamp: None,
+            last_timestamp: None,
+            channel: None,
         });
         assert!(detail.contains("QueueFull"));
         assert!(detail.contains("Observations: 2"));
         assert!(detail.contains("10–30"));
-        assert!(detail.contains("Time/channel: unavailable"));
+        assert!(detail.contains("First observation: unavailable"));
+        assert!(detail.contains("Channel: mixed or unavailable"));
     }
 
     #[test]
