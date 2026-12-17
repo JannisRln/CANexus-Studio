@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-008 / DEV-010 / DEV-025 — Inline bus events and system diagnostics (2026-12-17)
+
+- In Progress; owner/session: Trace UX follow-up; branch `fix/DEV-008-inline-bus-events`; base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Owner requests ordinary red Trace rows instead of the independent event strip, no bus-history eviction or routine newer-event label in the Trace header, and accessible queue diagnostics. Scope: typed bus-event retention metadata, capture receiver snapshots, Trace rendering/query presentation, and existing diagnostics window; no TX or recording authorization changes. REQ-TRACE-019/050, REQ-CAN-013 and REQ-UX-024. Local checkout and Rust toolchain unavailable; exact-head CI and native qualification required.
+
+- CI recovery: original head `d1ac250c` failed workspace formatting on Windows/Linux ([50051767902](https://github.com/JannisRln/CANexus-Studio/actions/runs/50051767902)); desktop, hardware ABI, script engine, headless smoke and Windows recovery passed on that revision. Applied all eight rustfmt diffs at `fc5773d3`. Reconciled the only overlapping file (STATUS.md) with main `621e12d88d50bca99a6233d3893a5c94f9ba482e`; preserve all other agents' changes. Fresh merged-head workspace and applicable native CI required; no physical acceptance or requirement promotion.
+
 ## DEV-025 — Native Add XCP ECU (2026-12-17)
 
 - In Progress; owner/session: XCP ECU creation; branch `feat/DEV-025-add-xcp-ecu`; refreshed base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Scope: XCP creation dialog, shared project object draft and focused tests; REQ-XCP-UX-002/017/018 and REQ-GIT-011/012 partial. Reuse DEV-029 object publication; no transport authorization or dependency changes.

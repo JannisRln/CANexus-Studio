@@ -772,6 +772,20 @@ impl ModeControls {
         }
     }
 
+    /// Bus events have a channel and direction, but no message ID, payload
+    /// or decoded signal. Compile the shared applicable column filters once.
+    pub(crate) fn bus_event_predicate(&self) -> impl Fn(u32, EventDirection) -> bool {
+        let channels = parse_number_filter(&self.channel, parse_channel_number);
+        let direction = self.dir;
+        move |channel, dir| {
+            channels.as_ref().is_some_and(|filter| {
+                filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches(u64::from(channel) + 1))
+            }) && direction.is_none_or(|direction| direction == dir)
+        }
+    }
+
     /// Parses every column filter without a DBC; the signal filter is not
     /// bound (it needs the DBC, see [`Self::parse_filters_with`]).
     pub(crate) fn parse_filters(&self) -> Result<TraceFilters, &'static str> {
