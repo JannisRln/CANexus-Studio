@@ -266,7 +266,7 @@ impl PageStore {
         desired: Option<&WorkspaceDefinition>,
     ) -> Result<(), WorkspaceSaveError> {
         let current = Self::scan(project, self.roots.clone())?;
-        self.candidate(&current, desired)?;
+        self.candidate(project, &current, desired)?;
         Ok(())
     }
 
@@ -282,6 +282,7 @@ impl PageStore {
 
     fn candidate(
         &self,
+        project: &Path,
         current: &Self,
         desired: Option<&WorkspaceDefinition>,
     ) -> Result<Self, WorkspaceSaveError> {
@@ -317,6 +318,7 @@ impl PageStore {
             candidate.validate()?;
         }
         current.validate_publication(&candidate)?;
+        current.validate_directory_publication(project, &candidate)?;
         Ok(candidate)
     }
 
@@ -333,7 +335,7 @@ impl PageStore {
         ) -> Result<(), WorkspaceSaveError>,
     ) -> Result<WorkspaceSaveOutcome, WorkspaceSaveError> {
         let current = Self::scan(project, self.roots.clone())?;
-        let candidate = self.candidate(&current, desired)?;
+        let candidate = self.candidate(project, &current, desired)?;
         // Do not advance the baseline on conflict; the caller retains its draft.
         if candidate.files == current.files {
             *self = current;
@@ -440,6 +442,56 @@ impl PageStore {
                     "intermediate page publication exceeds the page or byte budget; save fewer pages in a separate operation first"
                         .into(),
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reserve room for each temporary file as well as each new page. The
+    /// discovery entry budget includes unrelated files and abandoned temps.
+    fn validate_directory_publication(
+        &self,
+        project: &Path,
+        candidate: &Self,
+    ) -> Result<(), WorkspaceSaveError> {
+        let order = self.publication_order(candidate);
+        for root in &self.roots {
+            let mut changes = order
+                .iter()
+                .filter_map(|id| {
+                    let old = self.files.get(id);
+                    let new = candidate.files.get(id);
+                    if old != new && new.or(old).is_some_and(|file| file.root == *root) {
+                        Some((old, new))
+                    } else {
+                        None
+                    }
+                })
+                .peekable();
+            if changes.peek().is_none() {
+                continue;
+            }
+            let mut count = 0;
+            if let Some(dir) = directory(project, root, false)? {
+                for entry in fs::read_dir(&dir).map_err(|error| io_error(&dir, error))? {
+                    entry.map_err(|error| io_error(&dir, error))?;
+                    count += 1;
+                    if count > MAX_DIRECTORY_ENTRIES {
+                        return Err(invalid(&dir, "page directory entry limit exceeded").into());
+                    }
+                }
+            }
+            for (old, new) in changes {
+                if new.is_some() && count >= MAX_DIRECTORY_ENTRIES {
+                    return Err(WorkspaceSaveError::Edit(format!(
+                        "page directory {root} has no room for a publication temporary file"
+                    )));
+                }
+                match (old, new) {
+                    (None, Some(_)) => count += 1,
+                    (Some(_), None) => count -= 1,
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -1148,6 +1200,51 @@ mod tests {
         assert!(files.is_empty());
         assert_eq!(store, baseline);
         assert_eq!(PageStore::read(&project).unwrap(), baseline);
+    }
+
+    #[test]
+    fn directory_budget_reserves_space_for_publication_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("canexus.toml");
+        fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let pages = dir.path().join("canexus/pages");
+        fs::create_dir_all(&pages).unwrap();
+        for index in 0..MAX_DIRECTORY_ENTRIES - 1 {
+            fs::write(pages.join(format!("unrelated-{index}.txt")), "").unwrap();
+        }
+
+        let mut store = PageStore::read(&project).unwrap();
+        let draft = WorkspaceDefinition::new(
+            "analysis".into(),
+            vec![page("analysis", "Analysis"), page("other", "Other")],
+        )
+        .unwrap();
+        let mut files = Vec::new();
+        let error = store
+            .save_with(&project, Some(&draft), &mut files, |_, _, _, _| {
+                panic!("publication must not begin")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("publication temporary file"));
+        assert!(files.is_empty());
+        assert_eq!(
+            fs::read_dir(&pages).unwrap().count(),
+            MAX_DIRECTORY_ENTRIES - 1
+        );
+        assert!(store.model().unwrap().is_none());
+
+        let single =
+            WorkspaceDefinition::new("analysis".into(), vec![page("analysis", "Analysis")])
+                .unwrap();
+        store.save(&project, Some(&single)).unwrap();
+        assert_eq!(fs::read_dir(&pages).unwrap().count(), MAX_DIRECTORY_ENTRIES);
+        assert!(PageStore::read(&project).unwrap().model().unwrap().is_some());
+        // Deleting requires no temporary file and remains possible.
+        store.save(&project, None).unwrap();
+        assert_eq!(
+            fs::read_dir(&pages).unwrap().count(),
+            MAX_DIRECTORY_ENTRIES - 1
+        );
     }
 
     #[test]
