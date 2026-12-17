@@ -303,8 +303,10 @@ fn location(
     let Some(value) = entry.attr_value(gimli::DW_AT_location)? else {
         return Ok(Location::Missing);
     };
-    let Some(expression) = value.exprloc_value() else {
-        return Ok(Location::DynamicOrUnsupported);
+    let expression = match value {
+        AttributeValue::Block(reader) if unit.encoding().version <= 3 => gimli::Expression(reader),
+        AttributeValue::Exprloc(expression) => expression,
+        _ => return Ok(Location::DynamicOrUnsupported),
     };
     let mut ops = expression.operations(unit.encoding());
     let Some(gimli::Operation::Address { address }) = ops.next()? else {
