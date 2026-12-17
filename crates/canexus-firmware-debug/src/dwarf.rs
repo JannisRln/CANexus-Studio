@@ -262,9 +262,7 @@ fn member_offset(
     Ok(Fact::Value(Number::Unsigned(value)))
 }
 
-fn constant(
-    entry: &Entry<'_, '_, '_>,
-) -> Result<(Fact<Number>, Option<u8>), Error> {
+fn constant(entry: &Entry<'_, '_, '_>) -> Result<(Fact<Number>, Option<u8>), Error> {
     Ok(match entry.attr_value_raw(gimli::DW_AT_const_value)? {
         None => (Fact::Missing, None),
         Some(AttributeValue::Data1(value)) => {
@@ -886,13 +884,32 @@ impl<'a> Catalog<'a> {
         {
             return Err(ResolveError::Unsupported);
         }
-        let owner_size = self.type_byte_size(owner.id)?;
         let mut members = self
             .children(owner.id)
             .filter(|node| node.kind == Kind::Member && node.name == Some(name));
         let member = members.next().ok_or(ResolveError::Missing)?;
         if members.next().is_some() {
             return Err(ResolveError::Ambiguous);
+        }
+        self.member_layout_by_id(owner.id, member.id)
+    }
+
+    /// Checked byte layout of a direct member, including unnamed members.
+    pub fn member_layout_by_id(
+        &self,
+        owner: DieId,
+        member: DieId,
+    ) -> Result<MemberLayout, ResolveError> {
+        let owner = self.underlying_type(owner)?;
+        if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union)
+            || is_declaration(owner)
+        {
+            return Err(ResolveError::Unsupported);
+        }
+        let owner_size = self.type_byte_size(owner.id)?;
+        let member = self.get(member).ok_or(ResolveError::Missing)?;
+        if member.parent != Some(owner.id) || member.kind != Kind::Member {
+            return Err(ResolveError::Unsupported);
         }
         if is_declaration(member)
             || member.bit_size != Fact::Missing
