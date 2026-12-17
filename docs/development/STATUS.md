@@ -2,7 +2,9 @@
 
 ## DEV-043 — Canonical firmware integer and bitfield types (2026-12-17)
 
-- In Progress; owner/session: ChatGPT; branch `feat/DEV-043-canonical-firmware-types`; base `4721ab7d`. Scope: `canexus-firmware-debug` DWARF facts, canonical type and read-only codec APIs, independent fixtures; REQ-FW-001/004/005/006/010 and F01/F03/F04/F05 partial. Reuse the parser extracted by #505; no changes to DEV-044, project schema, XCP permission, physical access or external provider ABI. Exact-head platform CI and independent review required; no requirement status promotion.
+- In Progress; owner/session: ChatGPT; branch `feat/DEV-043-canonical-firmware-types`; base `4721ab7d`. Scope: `canexus-firmware-debug` DWARF facts, canonical type and read-only codec APIs, independent fixtures, Core XCP scalar integer codec reuse; REQ-FW-001/004/005/006/010 and F01/F03/F04/F05 partial. Reuse the parser extracted by #505; no changes to DEV-044, project schema, XCP permission, physical access or external provider ABI. Exact-head platform CI and independent review required; no requirement status promotion.
+
+- Implemented: canonical graph over the shared catalog, raw enum constant forms and DWARF version/alignment facts, constant member offsets, exact integer and enum codecs, signed and cross-byte bitfield read decoding in both endian modes, checked aggregate/member validation and Core scalar integer codec reuse. Independent DWARF2–5 wire and exact byte fixtures added. No live enum/bitfield access or external provider ABI. Local Git DNS and Rust toolchain unavailable; exact-head CI and independent review remain required. See [DEV-043](DEV-043-firmware-providers.md#canonical-type-engine-increment-2026-12-17).
 
 ## DEV-045 — Isolated Signal Engine and Studio integration (2026-12-16)
 
