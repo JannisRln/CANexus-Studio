@@ -1,6 +1,6 @@
 //! Independent wire fixtures for canonical target types (no host ABI oracle).
 
-use canexus_firmware_debug::dwarf::{Catalog, Limits};
+use canexus_firmware_debug::dwarf::{Catalog, Fact, Limits};
 use canexus_firmware_debug::selector::{Step, SymbolKey};
 use canexus_firmware_debug::types::{
     IntegerValue, LayoutError, MemberStorage, TypeGraph, TypeShape,
@@ -75,7 +75,7 @@ fn elf(info: &[u8], ab: &[u8], wide: bool, big: bool, file_type: u16) -> Vec<u8>
 
 fn type_fixture(version: u16, big: bool) -> Vec<u8> {
     let mut ab = Vec::new();
-    abbrev(&mut ab, 1, 0x11, true, &[]);
+    abbrev(&mut ab, 1, 0x11, true, &[(0x25, 8)]);
     abbrev(
         &mut ab,
         2,
@@ -141,6 +141,7 @@ fn type_fixture(version: u16, big: bool) -> Vec<u8> {
         info.push(4);
     }
     info.push(1);
+    string(&mut info, b"Independent fixture compiler");
     let mut base = |name: &[u8], size: u8, encoding: u8| {
         let id = info.len() as u64;
         info.push(2);
@@ -209,7 +210,10 @@ fn type_fixture(version: u16, big: bool) -> Vec<u8> {
     info.push(0);
     let length = info.len() as u64 - 4;
     put(&mut info, 0, length, 4, big);
-    elf(&info, &ab, false, big, 2)
+    let mut bytes = elf(&info, &ab, false, big, 2);
+    put(&mut bytes, 18, 44, 2, big);
+    put(&mut bytes, 36, 0x1234, 4, big);
+    bytes
 }
 
 #[test]
@@ -228,7 +232,14 @@ fn raw_dwarf_forms_drive_enum_and_bitfield_decoding() {
                     .id
             };
             let layout = graph.layout(id(b"Mode")).unwrap();
-            assert_eq!(layout.dwarf_version, version);
+            assert_eq!(layout.compilation_unit.dwarf_version, version);
+            assert_eq!(
+                layout.compilation_unit.producer,
+                Fact::Value(b"Independent fixture compiler".as_slice())
+            );
+            assert_eq!(layout.compilation_unit.address_size, 4);
+            assert_eq!(layout.artifact.machine, 44);
+            assert_eq!(layout.artifact.flags, 0x1234);
             assert_eq!(layout.byte_size, 1);
             let TypeShape::Enumeration(mode) = layout.shape else {
                 panic!("expected enum");
