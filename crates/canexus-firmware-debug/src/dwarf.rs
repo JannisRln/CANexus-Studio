@@ -176,6 +176,8 @@ pub struct Node<'a> {
     pub byte_stride: Fact<Number>,
     pub bit_stride: Fact<Number>,
     pub constant: Fact<Number>,
+    /// Fixed-width constant form, when present; distinct from ULEB128/SLEB128.
+    pub constant_bits: Option<u8>,
     pub encoding: Fact<u16>,
     pub endianity: Fact<u16>,
     pub declaration: Fact<bool>,
@@ -183,6 +185,8 @@ pub struct Node<'a> {
     pub ordering: Fact<u16>,
     pub language: Fact<u16>,
     pub address_size: u8,
+    pub dwarf_version: u16,
+    pub alignment: Fact<Number>,
     pub location: Location,
     subtree_end: usize,
 }
@@ -231,6 +235,40 @@ fn number(entry: &Entry<'_, '_, '_>, attr: gimli::DwAt) -> Result<Fact<Number>, 
         Some(value) => value.udata_value().map_or(Fact::Unsupported, |value| {
             Fact::Value(Number::Unsigned(value))
         }),
+    })
+}
+
+// DWARF2 commonly represents a constant member offset as a block containing
+// DW_OP_plus_uconst. Evaluate only this single relative operation.
+fn member_offset(
+    entry: &Entry<'_, '_, '_>,
+    unit: &gimli::Unit<Slice<'_>>,
+) -> Result<Fact<Number>, Error> {
+    let Some(value) = entry.attr_value(gimli::DW_AT_data_member_location)? else {
+        return Ok(Fact::Missing);
+    };
+    let expression = match value {
+        AttributeValue::Block(reader) => gimli::Expression(reader),
+        AttributeValue::Exprloc(expression) => expression,
+        _ => return number(entry, gimli::DW_AT_data_member_location),
+    };
+    let mut ops = expression.operations(unit.encoding());
+    let Some(gimli::Operation::PlusConstant { value }) = ops.next()? else {
+        return Ok(Fact::Unsupported);
+    };
+    if ops.next()?.is_some() {
+        return Ok(Fact::Unsupported);
+    }
+    Ok(Fact::Value(Number::Unsigned(value)))
+}
+
+fn constant_bits(entry: &Entry<'_, '_, '_>) -> Result<Option<u8>, Error> {
+    Ok(match entry.attr(gimli::DW_AT_const_value)?.map(|attr| attr.raw_value()) {
+        Some(AttributeValue::Data1(_)) => Some(8),
+        Some(AttributeValue::Data2(_)) => Some(16),
+        Some(AttributeValue::Data4(_)) => Some(32),
+        Some(AttributeValue::Data8(_)) => Some(64),
+        _ => None,
     })
 }
 
@@ -502,7 +540,7 @@ impl<'a> Catalog<'a> {
                     name,
                     type_ref: type_ref(entry, &unit)?,
                     byte_size: number(entry, gimli::DW_AT_byte_size)?,
-                    member_offset: number(entry, gimli::DW_AT_data_member_location)?,
+                    member_offset: member_offset(entry, &unit)?,
                     bit_size: number(entry, gimli::DW_AT_bit_size)?,
                     data_bit_offset: number(entry, gimli::DW_AT_data_bit_offset)?,
                     legacy_bit_offset: number(entry, gimli::DW_AT_bit_offset)?,
@@ -512,6 +550,7 @@ impl<'a> Catalog<'a> {
                     byte_stride: number(entry, gimli::DW_AT_byte_stride)?,
                     bit_stride: number(entry, gimli::DW_AT_bit_stride)?,
                     constant: number(entry, gimli::DW_AT_const_value)?,
+                    constant_bits: constant_bits(entry)?,
                     encoding,
                     endianity,
                     declaration,
@@ -519,6 +558,8 @@ impl<'a> Catalog<'a> {
                     ordering,
                     language,
                     address_size: unit.encoding().address_size,
+                    dwarf_version: unit.encoding().version,
+                    alignment: number(entry, gimli::DW_AT_alignment)?,
                     location: location(entry, &unit, elf.file_type == 2)?,
                     subtree_end: 0,
                 };
