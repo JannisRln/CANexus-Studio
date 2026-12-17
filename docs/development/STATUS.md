@@ -1,5 +1,10 @@
 # Implementation status
 
+## DEV-044 — XCP typed measurement provider (2026-12-17)
+
+- In Progress; owner/session: ChatGPT; branch `feat/DEV-044-xcp-measurement-provider`; base `0ca77b1b515cafa501b9be9d7e2dba056903a8a8` (dependent on #499 and #503). Owned scope: Core measurement key/provenance and XCP DAQ projection, existing verified XCP dynamic DAQ output and related tests; coordinate with #500 before any shared desktop DBC binding changes. REQ-MEAS-002/003/009/020/021/022/023/024. No new ECU session, commands, authorization, write access or assumed timestamp correlation.
+- Goal: convert validated DAQ scalars and original host/ECU clock facts into the same typed measurement model as DBC, including exact raw values when physical conversion fails. Reuse existing DAQ codec and verified dynamic-plan ownership. Keep source/route/artifact/symbol identity distinct; no legacy signal-preview removal until its replacement is qualified. Workspace/native CI required on the exact combined candidate.
+
 ## DEV-044 — Runtime identity and typed observations (2026-12-16)
 
 - In Progress; owner/session: ChatGPT; branch `feat/DEV-044-measurement-sample-model`; based on PR #499 at `00c27b5d0ebaca10b29581eaa74eb6294efa558d`. PR #503 is a dependent draft targeting main for CI; integrate #499 first and qualify the resulting exact main-based head. Scope: measurement contract, Core history and acquisition planner, DBC capture/replay producer binding and existing Graphics/Numeric projections. No authorization changes or new physical protocol requests.
