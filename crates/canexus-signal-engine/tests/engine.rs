@@ -1,0 +1,685 @@
+//! Engine integration tests: navigation, differential search against the
+//! exhaustive oracle, tree pages, caches, persistence, cancellation and
+//! generation fences. No application crate is involved.
+
+mod common;
+
+use canexus_signal_engine::fixture::{count_signals, dataset, Item, Shape};
+use canexus_signal_engine::oracle::{exhaustive, Reference};
+use canexus_signal_engine::{
+    persist, Access, Annotation, AnnotationsBuilder, CancellationToken, CandidateSource,
+    EngineError, SearchEngine, SearchFields, SearchMode, SearchOptions, SearchQuery, SignalIndex,
+    TreeRequest,
+};
+use common::{build, rich_fixture};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+fn expected_signals(f: &canexus_signal_engine::fixture::Fixture) -> u64 {
+    fn walk(f: &canexus_signal_engine::fixture::Fixture, list: &[Item]) -> u64 {
+        list.iter()
+            .map(|item| match item {
+                Item::Variable { ty, .. } => count_signals(f, *ty),
+                Item::Namespace { items, .. } => walk(f, items),
+            })
+            .sum()
+    }
+    f.units.iter().map(|u| walk(f, &u.items)).sum()
+}
+
+#[test]
+fn ordinals_paths_children_and_lookup_round_trip() {
+    let fixture = rich_fixture();
+    let index = build(&fixture);
+    assert_eq!(index.signal_count(), expected_signals(&fixture));
+    // The unnamed union member is skipped, so discovery is incomplete
+    // (unchanged rule of the former hierarchy walk).
+    assert!(!index.is_complete());
+    assert!(build(&dataset(Shape::Arrays, 1000, 1)).is_complete());
+    let mut paths = Vec::new();
+    for ordinal in 0..index.signal_count() {
+        let id = index.signal(ordinal).unwrap();
+        let meta = index.metadata(id).unwrap();
+        // Children are contiguous in preorder: first child follows directly.
+        let children: Vec<_> = index.children(id).unwrap().collect();
+        assert_eq!(children.len() as u64, meta.child_count);
+        if let Some(first) = children.first() {
+            assert_eq!(first.ordinal, ordinal + 1);
+        }
+        for child in &children {
+            assert_eq!(index.parent(*child).unwrap(), Some(id));
+        }
+        let ancestors = index.ancestors(id).unwrap();
+        assert_eq!(ancestors.len(), meta.depth);
+        assert!(index.find_path(&meta.path).contains(&id), "{}", meta.path);
+        paths.push(meta.path);
+    }
+    assert!(paths.contains(&"car.wheels[3].limit".to_string()));
+    assert!(paths.contains(&"car.grid[1][2]".to_string()));
+    assert!(paths.contains(&"car.nested[1][2]".to_string()));
+    assert!(paths.contains(&"ctrl::engineRpm".to_string()));
+    assert!(paths.contains(&"fleet[299].pressure".to_string()));
+    assert_eq!(
+        index.find_path("engineRpm").len(),
+        2,
+        "duplicate across units"
+    );
+    assert!(index.find_path("car.wheels[4]").is_empty());
+    assert!(index.find_path("car.wheels[03]").is_empty());
+    assert!(index.find_path("car.whee").is_empty());
+    let speed = index.find_path("car.wheels[2].speed")[0];
+    let meta = index.metadata(speed).unwrap();
+    assert_eq!(meta.leaf(), "speed");
+    assert_eq!(meta.address, Some(0x1000 + 2 * 10));
+    assert!(meta.scalar && !meta.read_only);
+    let limit = index
+        .metadata(index.find_path("car.wheels[1].limit")[0])
+        .unwrap();
+    assert!(limit.read_only, "const member");
+    let element = index
+        .metadata(index.find_path("car.grid[1][2]")[0])
+        .unwrap();
+    assert_eq!(element.leaf(), "grid[1][2]");
+    assert_eq!(element.address, Some(0x1000 + 40 + (3 + 2) * 2));
+    let selector = element.selector.unwrap();
+    assert_eq!(selector.unit.as_deref(), Some("a.c"));
+    assert_eq!(
+        format!("{:?}", selector.steps.last().unwrap()),
+        "Element { ordinals: [1, 2] }"
+    );
+    let pointer = index.metadata(index.find_path("active")[0]).unwrap();
+    assert!(!pointer.expandable, "pointers are never followed");
+    let missing = index.metadata(index.find_path("noLocation")[0]).unwrap();
+    assert_eq!(missing.address, None);
+    assert!(!missing.scalar);
+    // The virtual elements are not materialized: 300 elements, 1 template.
+    let stats = index.statistics();
+    assert!(stats.templates < 60, "{stats:?}");
+    assert!(stats.materialized_path_bytes_estimate > stats.string_bytes as u128);
+}
+
+fn queries() -> Vec<(&'static str, SearchMode)> {
+    let mut all = Vec::new();
+    for text in [
+        "",
+        "rpm",
+        "eng rpm",
+        "speed",
+        "wheels",
+        "w 3 sp",
+        "kelvin",
+        "ü",
+        "1]",
+        "car.wheels[2]",
+    ] {
+        for mode in [
+            SearchMode::Fuzzy,
+            SearchMode::Literal,
+            SearchMode::Word,
+            SearchMode::Exact,
+            SearchMode::Prefix,
+        ] {
+            all.push((text, mode));
+        }
+    }
+    for regex in [
+        r"wheels\[\d+\]\.speed$",
+        r"^ctrl::",
+        r"(rpm|speed)",
+        r"grid\[1\]\[[0-2]\]",
+        r"[Ss]peed",
+        r"fleet\[2[0-9]{2}\]\.limit",
+        r"^$",
+    ] {
+        all.push((regex, SearchMode::Regex));
+    }
+    all
+}
+
+fn assert_page_matches_oracle(
+    index: &SignalIndex,
+    engine: &SearchEngine,
+    request: &SearchQuery<'_>,
+    options: &SearchOptions,
+) {
+    let reference = exhaustive(index, request).unwrap();
+    check_page(engine, request, options, &reference);
+}
+
+fn check_page(
+    engine: &SearchEngine,
+    request: &SearchQuery<'_>,
+    options: &SearchOptions,
+    reference: &[canexus_signal_engine::oracle::OracleHit],
+) {
+    let page = engine.search(request, options).unwrap();
+    assert_eq!(page.total, reference.len() as u64, "{request:?}");
+    let expected: Vec<u64> = reference
+        .iter()
+        .skip(options.offset)
+        .take(options.limit)
+        .map(|h| h.ordinal)
+        .collect();
+    let actual: Vec<u64> = page.results.iter().map(|r| r.id.ordinal).collect();
+    assert_eq!(actual, expected, "{request:?} {options:?}");
+    for (result, hit) in page
+        .results
+        .iter()
+        .zip(reference.iter().skip(options.offset))
+    {
+        assert_eq!(result.path, hit.path);
+        assert_eq!(result.rank, hit.rank);
+    }
+}
+
+#[test]
+fn ranked_pages_equal_exhaustive_reference() {
+    let index = Arc::new(build(&rich_fixture()));
+    let reference = Reference::new(&index).unwrap();
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let accesses = [Access::All, Access::Static, Access::Scalar, Access::Mutable];
+    let configs = [(1, 0, 25), (4, 0, 7), (3, 5, 40)];
+    let mut case = 0usize;
+    for (text, mode) in queries() {
+        for case_sensitive in [false, true] {
+            for (types, addresses) in [(false, false), (true, true)] {
+                let fields = SearchFields {
+                    mode,
+                    case_sensitive,
+                    types,
+                    addresses,
+                    ..SearchFields::default()
+                };
+                // Rotate filters and execution configurations across cases.
+                for step in 0..2 {
+                    case += 1;
+                    let mut request = SearchQuery::new(text, &fields);
+                    request.access = accesses[(case + step) % 4];
+                    let (threads, offset, limit) = configs[case % 3];
+                    let options = SearchOptions {
+                        threads,
+                        offset,
+                        limit,
+                        parallel_threshold: 0,
+                        incremental: false,
+                        ..SearchOptions::default()
+                    };
+                    let expected = reference.search(&index, &request).unwrap();
+                    check_page(&engine, &request, &options, &expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_datasets_match_reference_in_parallel() {
+    for shape in [Shape::Flat, Shape::Arrays] {
+        let index = Arc::new(build(&dataset(shape, 20_000, 7)));
+        assert!(index.signal_count() >= 20_000);
+        let engine = SearchEngine::new(Arc::clone(&index));
+        for (text, mode) in [
+            ("eng rpm", SearchMode::Fuzzy),
+            ("tmpr", SearchMode::Fuzzy),
+            ("channels", SearchMode::Literal),
+            (r"channels\[\d+\]\.rpm$", SearchMode::Regex),
+            ("map", SearchMode::Word),
+            ("speed", SearchMode::Exact),
+            ("motor_", SearchMode::Prefix),
+            ("", SearchMode::Fuzzy),
+        ] {
+            let fields = SearchFields {
+                mode,
+                ..SearchFields::default()
+            };
+            let request = SearchQuery::new(text, &fields);
+            for threads in [1, 4] {
+                let options = SearchOptions {
+                    threads,
+                    limit: 50,
+                    parallel_threshold: 0,
+                    incremental: false,
+                    ..SearchOptions::default()
+                };
+                assert_page_matches_oracle(&index, &engine, &request, &options);
+            }
+        }
+    }
+}
+
+#[test]
+fn incremental_typing_and_page_cache_are_exact() {
+    let index = Arc::new(build(&dataset(Shape::Arrays, 30_000, 3)));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let fields = SearchFields::default();
+    let cold = SearchOptions {
+        incremental: false,
+        limit: 30,
+        ..SearchOptions::default()
+    };
+    let warm = SearchOptions {
+        limit: 30,
+        ..SearchOptions::default()
+    };
+    let mut sources = Vec::new();
+    for text in [
+        "e", "en", "eng", "eng ", "eng r", "eng rp", "eng rpm", "eng rp", "eng rpm", "eng rpm",
+    ] {
+        let request = SearchQuery::new(text, &fields);
+        let expected = engine.search(&request, &cold).unwrap();
+        let actual = engine.search(&request, &warm).unwrap();
+        assert_eq!(actual.total, expected.total, "{text}");
+        assert_eq!(actual.results, expected.results, "{text}");
+        sources.push(actual.stats.source);
+    }
+    assert!(sources.contains(&CandidateSource::Incremental));
+    assert!(sources.contains(&CandidateSource::Cached));
+    let stats = engine.cache_statistics();
+    assert!(stats.page_hits >= 1 && stats.candidate_hits >= 1);
+    assert!(stats.retained_bytes <= stats.budget_bytes);
+    // Regex and word edits are never narrowed from a previous result.
+    for (mode, texts) in [
+        (SearchMode::Regex, ["rpm", "rpm|speed"]),
+        (SearchMode::Word, ["rp", "rpm"]),
+    ] {
+        let fields = SearchFields {
+            mode,
+            ..SearchFields::default()
+        };
+        for text in texts {
+            let request = SearchQuery::new(text, &fields);
+            let page = engine.search(&request, &warm).unwrap();
+            assert_ne!(page.stats.source, CandidateSource::Incremental);
+            assert_eq!(page.total, engine.search(&request, &cold).unwrap().total);
+        }
+    }
+}
+
+#[test]
+fn cancellation_and_generation_fences() {
+    let index = Arc::new(build(&dataset(Shape::Arrays, 50_000, 5)));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let fields = SearchFields::default();
+    let request = SearchQuery::new("zz", &fields);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    for threads in [1, 4] {
+        let options = SearchOptions {
+            cancel: Some(cancel.clone()),
+            threads,
+            parallel_threshold: 0,
+            prefilter: false,
+            incremental: false,
+            ..SearchOptions::default()
+        };
+        assert_eq!(
+            engine.search(&request, &options).unwrap_err(),
+            EngineError::Cancelled
+        );
+    }
+    let other = build(&rich_fixture());
+    let foreign = other.signal(0).unwrap();
+    assert_eq!(
+        index.metadata(foreign).unwrap_err(),
+        EngineError::StaleGeneration
+    );
+    let annotations = AnnotationsBuilder::new().build(&other);
+    let mut request = SearchQuery::new("x", &fields);
+    request.annotations = Some(&annotations);
+    assert_eq!(
+        engine
+            .search(&request, &SearchOptions::default())
+            .unwrap_err(),
+        EngineError::StaleGeneration
+    );
+    // A rebuilt index of identical bytes has a new generation.
+    let again = build(&rich_fixture());
+    assert_ne!(again.generation(), other.generation());
+    // Build cancellation.
+    let token = CancellationToken::new();
+    token.cancel();
+    let artifact =
+        canexus_signal_engine::ElfArtifact::from_bytes(dataset(Shape::Flat, 5_000, 1).elf());
+    let options = canexus_signal_engine::BuildOptions {
+        cancel: Some(token),
+        ..Default::default()
+    };
+    assert_eq!(
+        artifact.build_index(&options).unwrap_err(),
+        EngineError::Cancelled
+    );
+}
+
+#[test]
+fn build_limits_fail_without_partial_index() {
+    let artifact = canexus_signal_engine::ElfArtifact::from_bytes(rich_fixture().elf());
+    for limits in [
+        canexus_signal_engine::IndexLimits {
+            max_templates: 5,
+            ..Default::default()
+        },
+        canexus_signal_engine::IndexLimits {
+            max_signals: 10,
+            ..Default::default()
+        },
+        canexus_signal_engine::IndexLimits {
+            max_memory_bytes: 1000,
+            ..Default::default()
+        },
+    ] {
+        let options = canexus_signal_engine::BuildOptions {
+            limits,
+            ..Default::default()
+        };
+        assert!(matches!(
+            artifact.build_index(&options),
+            Err(EngineError::LimitExceeded(_))
+        ));
+    }
+}
+
+#[test]
+fn annotations_aliases_and_descriptive_entries() {
+    let index = Arc::new(build(&rich_fixture()));
+    let mut builder = AnnotationsBuilder::new();
+    builder.annotate(
+        "ECU1",
+        "car.rpm",
+        Annotation {
+            unit: "1/min".into(),
+            description: "Crank speed".into(),
+            aliases: vec!["motorDrehzahl".into()],
+        },
+    );
+    builder.annotate(
+        "ECU1",
+        "OnlyInA2L",
+        Annotation {
+            description: "Calibration only".into(),
+            ..Annotation::default()
+        },
+    );
+    builder.descriptive("ECU1", "OnlyInA2L");
+    builder.descriptive("ECU1", "car.rpm"); // a real path: skipped
+    builder.descriptive("ECU2", "Other");
+    let annotations = builder.build(&index);
+    assert_eq!(annotations.descriptive_entries().len(), 2);
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let ecu1 = annotations.context("ECU1");
+    for (text, descriptions) in [
+        ("drehzahl", false),
+        ("crank", true),
+        ("calibration", true),
+        ("OnlyIn", false),
+        ("Other", false),
+    ] {
+        let fields = SearchFields {
+            descriptions,
+            ..SearchFields::default()
+        };
+        let mut request = SearchQuery::new(text, &fields);
+        request.annotations = Some(&annotations);
+        request.context = ecu1;
+        assert_page_matches_oracle(
+            &index,
+            &engine,
+            &request,
+            &SearchOptions {
+                incremental: false,
+                ..SearchOptions::default()
+            },
+        );
+    }
+    let fields = SearchFields::default();
+    let mut request = SearchQuery::new("drehzahl", &fields);
+    request.annotations = Some(&annotations);
+    request.context = ecu1;
+    let page = engine.search(&request, &SearchOptions::default()).unwrap();
+    assert_eq!(page.results.len(), 1);
+    assert_eq!(page.results[0].evidence, "Alias: motorDrehzahl");
+    request.text = "OnlyIn";
+    let page = engine.search(&request, &SearchOptions::default()).unwrap();
+    assert!(page.results[0].descriptive);
+    request.context = annotations.context("ECU2");
+    assert_eq!(
+        engine
+            .search(&request, &SearchOptions::default())
+            .unwrap()
+            .total,
+        0
+    );
+}
+
+/// Reference tree projection over all rows (the former Explorer algorithm).
+fn reference_tree(
+    index: &SignalIndex,
+    request: &SearchQuery<'_>,
+    expanded: &BTreeSet<u64>,
+    collapsed: &BTreeSet<u64>,
+) -> Vec<u64> {
+    let matches: BTreeSet<u64> = exhaustive(index, request)
+        .unwrap()
+        .into_iter()
+        .map(|h| h.ordinal)
+        .collect();
+    let filtered = request.filtered();
+    let mut rows = Vec::new();
+    let mut last: Option<u64> = None;
+    let mut stack: Vec<u64> = Vec::new();
+    for ordinal in 0..index.signal_count() {
+        let meta = index.metadata(index.signal(ordinal).unwrap()).unwrap();
+        stack.truncate(meta.depth);
+        if matches.contains(&ordinal) {
+            let mut hidden = false;
+            for &parent in &stack {
+                if filtered && last.is_none_or(|l| l < parent) {
+                    rows.push(parent);
+                    last = Some(parent);
+                }
+                let closed = if filtered {
+                    collapsed.contains(&parent)
+                } else {
+                    !expanded.contains(&parent)
+                };
+                if closed {
+                    hidden = true;
+                    break;
+                }
+            }
+            if !hidden {
+                rows.push(ordinal);
+                last = Some(ordinal);
+            }
+        }
+        stack.push(ordinal);
+    }
+    rows
+}
+
+#[test]
+fn tree_pages_equal_reference_projection() {
+    let index = Arc::new(build(&rich_fixture()));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let car = index.find_path("car")[0].ordinal;
+    let wheels = index.find_path("car.wheels")[0].ordinal;
+    let wheel2 = index.find_path("car.wheels[2]")[0].ordinal;
+    let fleet = index.find_path("fleet")[0].ordinal;
+    let states: Vec<(BTreeSet<u64>, BTreeSet<u64>)> = vec![
+        (BTreeSet::new(), BTreeSet::new()),
+        ([car, wheels].into(), BTreeSet::new()),
+        ([car, wheels, wheel2, fleet].into(), [wheel2].into()),
+        (BTreeSet::new(), [car].into()),
+        (BTreeSet::new(), [wheels, fleet].into()),
+    ];
+    for (text, mode) in [
+        ("", SearchMode::Fuzzy),
+        ("speed", SearchMode::Fuzzy),
+        (r"\[2\]", SearchMode::Regex),
+        ("rpm", SearchMode::Literal),
+    ] {
+        let fields = SearchFields {
+            mode,
+            ..SearchFields::default()
+        };
+        for access in [Access::All, Access::Scalar] {
+            let mut request = SearchQuery::new(text, &fields);
+            request.access = access;
+            for (expanded, collapsed) in &states {
+                let reference = reference_tree(&index, &request, expanded, collapsed);
+                for page_size in [7usize, 1000] {
+                    for offset in [0usize, 7] {
+                        let tree = TreeRequest {
+                            expanded,
+                            collapsed,
+                            offset,
+                            page_size,
+                            reveal: None,
+                        };
+                        let page = engine
+                            .tree_page(&request, &tree, &SearchOptions::default())
+                            .unwrap();
+                        assert_eq!(
+                            page.total,
+                            reference.len() as u64,
+                            "{text} {expanded:?} {collapsed:?}"
+                        );
+                        let expected: Vec<u64> = reference
+                            .iter()
+                            .copied()
+                            .skip(offset)
+                            .take(page_size)
+                            .collect();
+                        let actual: Vec<u64> = page.rows.iter().map(|r| r.id.ordinal).collect();
+                        assert_eq!(
+                            actual, expected,
+                            "{text} {access:?} {expanded:?} {collapsed:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Reveal moves the page to the one containing the row.
+    let fields = SearchFields::default();
+    let request = SearchQuery::new("", &fields);
+    let expanded: BTreeSet<u64> = [fleet].into();
+    let target = index.find_path("fleet[250]")[0].ordinal;
+    let tree = TreeRequest {
+        expanded: &expanded,
+        collapsed: &BTreeSet::new(),
+        offset: 0,
+        page_size: 50,
+        reveal: Some(target),
+    };
+    let page = engine
+        .tree_page(&request, &tree, &SearchOptions::default())
+        .unwrap();
+    assert!(page.rows.iter().any(|r| r.id.ordinal == target));
+    assert_eq!(page.offset % 50, 0);
+}
+
+#[test]
+fn persistent_index_round_trip_and_corruption() {
+    let fixture = dataset(Shape::Arrays, 10_000, 11);
+    let artifact = canexus_signal_engine::ElfArtifact::from_bytes(fixture.elf());
+    let index = artifact.build_index(&Default::default()).unwrap();
+    let image = persist::encode(&index);
+    let loaded = persist::decode(&image, artifact.source()).unwrap();
+    assert!(loaded.from_cache());
+    assert_ne!(loaded.generation(), index.generation());
+    assert_eq!(loaded.signal_count(), index.signal_count());
+    let fields = SearchFields {
+        mode: SearchMode::Regex,
+        ..SearchFields::default()
+    };
+    let request = SearchQuery::new(r"input\.(rpm|speed)", &fields);
+    let a = SearchEngine::new(Arc::new(index))
+        .search(&request, &SearchOptions::default())
+        .unwrap();
+    let b = SearchEngine::new(Arc::new(loaded))
+        .search(&request, &SearchOptions::default())
+        .unwrap();
+    assert_eq!(a.total, b.total);
+    assert_eq!(
+        a.results
+            .iter()
+            .map(|r| (&r.path, r.id.ordinal))
+            .collect::<Vec<_>>(),
+        b.results
+            .iter()
+            .map(|r| (&r.path, r.id.ordinal))
+            .collect::<Vec<_>>()
+    );
+    // Wrong artifact.
+    let other = canexus_signal_engine::ElfArtifact::from_bytes(rich_fixture().elf());
+    assert_eq!(
+        persist::decode(&image, other.source()).unwrap_err(),
+        EngineError::InvalidCache("artifact mismatch")
+    );
+    // Truncation and bit flips anywhere are rejected.
+    for cut in [0, 7, image.len() / 2, image.len() - 1] {
+        assert!(persist::decode(&image[..cut], artifact.source()).is_err());
+    }
+    for at in (0..image.len()).step_by(image.len() / 97 + 1) {
+        let mut corrupt = image.clone();
+        corrupt[at] ^= 0x40;
+        assert!(
+            persist::decode(&corrupt, artifact.source()).is_err(),
+            "flip at {at}"
+        );
+    }
+    // Atomic store and load_or_build fallback.
+    let dir = std::env::temp_dir().join(format!("canexus-engine-cache-{}", std::process::id()));
+    let path = dir.join("index.cxidx");
+    let _ = std::fs::remove_dir_all(&dir);
+    let build = || artifact.build_index(&Default::default());
+    let (_, outcome) = persist::load_or_build(&path, artifact.source(), build).unwrap();
+    assert_eq!(outcome, persist::CacheOutcome::Miss);
+    let (_, outcome) = persist::load_or_build(&path, artifact.source(), build).unwrap();
+    assert_eq!(outcome, persist::CacheOutcome::Hit);
+    std::fs::write(&path, b"garbage").unwrap();
+    let (_, outcome) = persist::load_or_build(&path, artifact.source(), build).unwrap();
+    assert!(matches!(outcome, persist::CacheOutcome::Rebuilt(_)));
+    let leftovers = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(leftovers, 1, "no temporary files remain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn favorites_restriction_and_secondary_score() {
+    let index = Arc::new(build(&rich_fixture()));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let only: BTreeSet<u64> = (0..index.signal_count()).step_by(3).collect();
+    let fields = SearchFields::default();
+    let mut request = SearchQuery::new("e", &fields);
+    request.only = Some(&only);
+    let score = |input: &canexus_signal_engine::ScoreInput<'_>| (input.path.len() % 5) as u32;
+    request.secondary = Some(&score);
+    let options = SearchOptions {
+        limit: 1000,
+        ..SearchOptions::default()
+    };
+    assert_page_matches_oracle(&index, &engine, &request, &options);
+    let page = engine.search(&request, &options).unwrap();
+    assert_eq!(page.stats.source, CandidateSource::Restricted);
+    assert!(page.results.iter().all(|r| only.contains(&r.id.ordinal)));
+}
+
+#[test]
+fn highlight_spans_lie_within_paths() {
+    let index = Arc::new(build(&rich_fixture()));
+    let engine = SearchEngine::new(Arc::clone(&index));
+    let fields = SearchFields::default();
+    let request = SearchQuery::new("w sp", &fields);
+    let page = engine.search(&request, &SearchOptions::default()).unwrap();
+    assert!(page.total > 0);
+    for result in &page.results {
+        assert!(!result.spans.is_empty());
+        for span in &result.spans {
+            assert!(
+                result.path.is_char_boundary(span.start) && result.path.is_char_boundary(span.end)
+            );
+        }
+        assert!(result.path[result.leaf_start..].len() <= result.path.len());
+    }
+}

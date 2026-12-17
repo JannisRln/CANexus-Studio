@@ -1025,6 +1025,7 @@ mod tests {
             nodes: vec![],
             floating_groups: vec![],
             minimized: Vec::new(),
+            anchors: Vec::new(),
         }
     }
 

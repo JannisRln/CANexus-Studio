@@ -96,7 +96,7 @@ impl ReplaySessionId {
     #[must_use]
     pub fn allocate() -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .ok()
             .map(Self)
     }

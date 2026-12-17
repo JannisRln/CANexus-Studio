@@ -69,6 +69,7 @@ fn page(name: &str, widgets: Vec<WidgetInstance>) -> WorkspacePage {
         widgets,
         floating_groups: vec![],
         minimized: Vec::new(),
+        anchors: Vec::new(),
     }
 }
 

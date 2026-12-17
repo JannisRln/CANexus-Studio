@@ -783,7 +783,7 @@ impl Shared {
         }
         let id = self
             .next_producer
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |id| id.checked_add(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |id| id.checked_add(1))
             .map_err(|_| "Measurement producer identity exhausted".to_owned())?;
         self.producers[origin as usize].store(id, Ordering::SeqCst);
         if self.active_origin(origin) {

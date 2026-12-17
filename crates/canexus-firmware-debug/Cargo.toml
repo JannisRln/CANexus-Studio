@@ -1,0 +1,16 @@
+[package]
+name = "canexus-firmware-debug"
+version = "0.1.0"
+description = "Lean headless ELF and DWARF readers shared by CANexus Core and the signal engine"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gimli = { version = "=0.32.3", default-features = false, features = ["read"] }
+memchr = "=2.8.3"
+serde = { version = "=1.0.229", features = ["derive"] }
+
+[lints]
+workspace = true
