@@ -1,0 +1,260 @@
+//! Independent wire fixtures for canonical target types (no host ABI oracle).
+
+use canexus_firmware_debug::dwarf::{Catalog, Limits};
+use canexus_firmware_debug::types::{IntegerValue, LayoutError, MemberStorage, TypeGraph, TypeShape};
+
+fn push(out: &mut Vec<u8>, value: u64, width: usize, big: bool) {
+    let encoded = if big {
+        value.to_be_bytes()
+    } else {
+        value.to_le_bytes()
+    };
+    if big {
+        out.extend_from_slice(&encoded[8 - width..]);
+    } else {
+        out.extend_from_slice(&encoded[..width]);
+    }
+}
+
+fn put(out: &mut [u8], at: usize, value: u64, width: usize, big: bool) {
+    let mut encoded = Vec::new();
+    push(&mut encoded, value, width, big);
+    out[at..at + width].copy_from_slice(&encoded);
+}
+
+fn string(out: &mut Vec<u8>, value: &[u8]) {
+    out.extend_from_slice(value);
+    out.push(0);
+}
+
+fn abbrev(out: &mut Vec<u8>, code: u8, tag: u8, children: bool, attrs: &[(u8, u8)]) {
+    out.extend_from_slice(&[code, tag, u8::from(children)]);
+    for &(attr, form) in attrs {
+        out.extend_from_slice(&[attr, form]);
+    }
+    out.extend_from_slice(&[0, 0]);
+}
+
+fn elf(info: &[u8], ab: &[u8], wide: bool, big: bool, file_type: u16) -> Vec<u8> {
+    let header = if wide { 64 } else { 52 };
+    let stride = if wide { 64 } else { 40 };
+    let names = b"\0.shstrtab\0.debug_info\0.debug_abbrev\0";
+    let mut bytes = vec![0; header + stride * 4];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[4] = if wide { 2 } else { 1 };
+    bytes[5] = if big { 2 } else { 1 };
+    bytes[6] = 1;
+    put(&mut bytes, 16, u64::from(file_type), 2, big);
+    put(&mut bytes, 20, 1, 4, big);
+    let (shoff, ehsize, phentsize, shentsize, shnum, shstrndx, width) = if wide {
+        (40, 52, 54, 58, 60, 62, 8)
+    } else {
+        (32, 40, 42, 46, 48, 50, 4)
+    };
+    put(&mut bytes, shoff, header as u64, width, big);
+    put(&mut bytes, ehsize, header as u64, 2, big);
+    put(&mut bytes, phentsize, if wide { 56 } else { 32 }, 2, big);
+    put(&mut bytes, shentsize, stride as u64, 2, big);
+    put(&mut bytes, shnum, 4, 2, big);
+    put(&mut bytes, shstrndx, 1, 2, big);
+    for (index, name, kind, section) in [(1, 1, 3, &names[..]), (2, 11, 1, info), (3, 23, 1, ab)] {
+        let start = bytes.len() as u64;
+        let at = header + stride * index;
+        put(&mut bytes, at, name, 4, big);
+        put(&mut bytes, at + 4, kind, 4, big);
+        let (offset, size) = if wide { (24, 32) } else { (16, 20) };
+        put(&mut bytes, at + offset, start, width, big);
+        put(&mut bytes, at + size, section.len() as u64, width, big);
+        bytes.extend_from_slice(section);
+    }
+    bytes
+}
+
+
+fn type_fixture(version: u16, big: bool) -> Vec<u8> {
+    let mut ab = Vec::new();
+    abbrev(&mut ab, 1, 0x11, true, &[]);
+    abbrev(
+        &mut ab,
+        2,
+        0x24,
+        false,
+        &[(3, 8), (0x0b, 0x0b), (0x3e, 0x0b)],
+    );
+    abbrev(
+        &mut ab,
+        3,
+        0x04,
+        true,
+        &[(3, 8), (0x0b, 0x0b), (0x49, 0x13)],
+    );
+    abbrev(&mut ab, 4, 0x28, false, &[(3, 8), (0x1c, 0x0b)]);
+    abbrev(&mut ab, 5, 0x28, false, &[(3, 8), (0x1c, 0x07)]);
+    abbrev(&mut ab, 6, 0x13, true, &[(3, 8), (0x0b, 0x0b)]);
+    abbrev(
+        &mut ab,
+        7,
+        0x0d,
+        false,
+        &[(3, 8), (0x49, 0x13), (0x0d, 0x0b), (0x6b, 0x0b)],
+    );
+    abbrev(
+        &mut ab,
+        8,
+        0x0d,
+        false,
+        &[
+            (3, 8),
+            (0x49, 0x13),
+            (0x0b, 0x0b),
+            (0x0d, 0x0b),
+            (0x0c, 0x0b),
+            (0x38, 0x0a),
+        ],
+    );
+    abbrev(&mut ab, 9, 0x04, true, &[(3, 8), (0x0b, 0x0b)]);
+    abbrev(
+        &mut ab,
+        10,
+        0x04,
+        true,
+        &[(3, 8), (0x0b, 0x0b), (0x49, 0x13), (0x3e, 0x0b)],
+    );
+    ab.push(0);
+
+    let mut info = vec![0; 4];
+    push(&mut info, u64::from(version), 2, big);
+    if version == 5 {
+        info.extend_from_slice(&[1, 4]);
+        push(&mut info, 0, 4, big);
+    } else {
+        push(&mut info, 0, 4, big);
+        info.push(4);
+    }
+    info.push(1);
+    let mut base = |name: &[u8], size: u8, encoding: u8| {
+        let id = info.len() as u64;
+        info.push(2);
+        string(&mut info, name);
+        info.extend_from_slice(&[size, encoding]);
+        id
+    };
+    let i8_id = base(b"int8", 1, 5);
+    let i16_id = base(b"int16", 2, 5);
+    let u16_id = base(b"uint16", 2, 7);
+    let u64_id = base(b"uint64", 8, 7);
+    info.push(3);
+    string(&mut info, b"Mode");
+    info.push(1);
+    push(&mut info, i8_id, 4, big);
+    for name in [b"Fault".as_slice(), b"Alias".as_slice()] {
+        info.push(4);
+        string(&mut info, name);
+        info.push(0xfe);
+    }
+    info.push(0);
+    info.push(3);
+    string(&mut info, b"Wide");
+    info.push(8);
+    push(&mut info, u64_id, 4, big);
+    info.push(5);
+    string(&mut info, b"Max");
+    push(&mut info, u64::MAX, 8, big);
+    info.push(0);
+    info.push(9);
+    string(&mut info, b"Unknown");
+    info.push(1);
+    info.push(4);
+    string(&mut info, b"Value");
+    info.push(1);
+    info.push(0);
+    info.push(10);
+    string(&mut info, b"Conflict");
+    info.push(1);
+    push(&mut info, i8_id, 4, big);
+    info.extend_from_slice(&[7, 0]); // conflicts with signed underlying type
+    info.push(6);
+    string(&mut info, b"Flags");
+    info.push(4);
+    if version >= 4 {
+        info.push(7);
+        string(&mut info, b"cross");
+        push(&mut info, u16_id, 4, big);
+        info.extend_from_slice(&[5, 6]);
+        info.push(7);
+        string(&mut info, b"outside");
+        push(&mut info, u16_id, 4, big);
+        info.extend_from_slice(&[5, 30]);
+    }
+    info.push(8);
+    string(&mut info, b"legacy");
+    push(&mut info, i16_id, 4, big);
+    info.extend_from_slice(&[2, 5, 3, 2, 0x23, 2]);
+    info.extend_from_slice(&[0, 0]);
+    let length = info.len() as u64 - 4;
+    put(&mut info, 0, length, 4, big);
+    elf(&info, &ab, false, big, 2)
+}
+
+#[test]
+fn raw_dwarf_forms_drive_enum_and_bitfield_decoding() {
+    for version in [2, 3, 4, 5] {
+        for big in [false, true] {
+            let bytes = type_fixture(version, big);
+            let catalog = Catalog::parse(&bytes, Limits::default()).unwrap();
+            let graph = TypeGraph::new(&catalog);
+            let id = |name: &[u8]| {
+                catalog
+                    .nodes()
+                    .iter()
+                    .find(|node| node.name == Some(name))
+                    .unwrap()
+                    .id
+            };
+            let layout = graph.layout(id(b"Mode")).unwrap();
+            assert_eq!(layout.dwarf_version, version);
+            assert_eq!(layout.byte_size, 1);
+            let TypeShape::Enumeration(mode) = layout.shape else {
+                panic!("expected enum");
+            };
+            let raw = mode.storage.decode(&[0xfe]).unwrap();
+            assert_eq!(raw, IntegerValue::Signed(-2));
+            assert_eq!(
+                mode.labels(raw).collect::<Vec<_>>(),
+                vec![b"Fault".as_slice(), b"Alias".as_slice()]
+            );
+            assert_eq!(mode.labels(IntegerValue::Signed(0)).count(), 0);
+            let TypeShape::Enumeration(wide) = graph.layout(id(b"Wide")).unwrap().shape else {
+                panic!("expected enum");
+            };
+            assert_eq!(wide.variants[0].value, IntegerValue::Unsigned(u64::MAX));
+            assert_eq!(
+                graph.layout(id(b"Unknown")),
+                Err(LayoutError::MissingEvidence)
+            );
+            assert_eq!(graph.layout(id(b"Conflict")), Err(LayoutError::Conflict));
+            let flags = id(b"Flags");
+            let MemberStorage::Bits(legacy) = graph.member(flags, b"legacy").unwrap() else {
+                panic!("expected bitfield");
+            };
+            assert_eq!(legacy.byte_offset(), if big { 2 } else { 3 });
+            assert_eq!(legacy.decode(&[0x1e]), Ok(IntegerValue::Signed(-2)));
+            assert!(catalog.member_layout(flags, b"legacy").is_err());
+            if version >= 4 {
+                let MemberStorage::Bits(cross) = graph.member(flags, b"cross").unwrap() else {
+                    panic!("expected bitfield");
+                };
+                assert_eq!(cross.byte_offset(), 0);
+                assert_eq!(cross.byte_size(), 2);
+                assert_eq!(
+                    cross.decode(if big { &[0x02, 0xa0] } else { &[0x40, 0x05] }),
+                    Ok(IntegerValue::Unsigned(21))
+                );
+                assert_eq!(
+                    graph.member(flags, b"outside"),
+                    Err(LayoutError::OutOfRange)
+                );
+            }
+        }
+    }
+}
