@@ -2,7 +2,9 @@
 
 use canexus_firmware_debug::dwarf::{Catalog, Limits};
 use canexus_firmware_debug::selector::{Step, SymbolKey};
-use canexus_firmware_debug::types::{IntegerValue, LayoutError, MemberStorage, TypeGraph, TypeShape};
+use canexus_firmware_debug::types::{
+    IntegerValue, LayoutError, MemberStorage, TypeGraph, TypeShape,
+};
 
 fn push(out: &mut Vec<u8>, value: u64, width: usize, big: bool) {
     let encoded = if big {
@@ -70,7 +72,6 @@ fn elf(info: &[u8], ab: &[u8], wide: bool, big: bool, file_type: u16) -> Vec<u8>
     }
     bytes
 }
-
 
 fn type_fixture(version: u16, big: bool) -> Vec<u8> {
     let mut ab = Vec::new();
@@ -251,7 +252,9 @@ fn raw_dwarf_forms_drive_enum_and_bitfield_decoding() {
             let flags = id(b"Flags");
             assert_eq!(graph.validate(flags).is_ok(), version < 4);
             assert_eq!(graph.validate(id(b"Mode")), Ok(()));
-            let MemberStorage::Bits { layout: legacy, .. } = graph.member(flags, b"legacy").unwrap() else {
+            let MemberStorage::Bits { layout: legacy, .. } =
+                graph.member(flags, b"legacy").unwrap()
+            else {
                 panic!("expected bitfield");
             };
             assert_eq!(legacy.byte_offset(), if big { 2 } else { 3 });
@@ -261,15 +264,22 @@ fn raw_dwarf_forms_drive_enum_and_bitfield_decoding() {
                 root: "flags".into(),
                 unit: None,
                 scope: None,
-                steps: vec![Step::Member { name: "legacy".into() }],
+                steps: vec![Step::Member {
+                    name: "legacy".into(),
+                }],
             };
             let resolved = graph.resolve_symbol(&selector).unwrap();
-            assert_eq!(resolved.address_candidate, if big { 0x2002 } else { 0x2003 });
+            assert_eq!(
+                resolved.address_candidate,
+                if big { 0x2002 } else { 0x2003 }
+            );
             assert_eq!(resolved.byte_size, 1);
             assert_eq!(resolved.bitfield, Some(legacy));
             assert!(resolved.member.is_some());
             if version >= 4 {
-                let MemberStorage::Bits { layout: cross, .. } = graph.member(flags, b"cross").unwrap() else {
+                let MemberStorage::Bits { layout: cross, .. } =
+                    graph.member(flags, b"cross").unwrap()
+                else {
                     panic!("expected bitfield");
                 };
                 assert_eq!(cross.byte_offset(), 0);
