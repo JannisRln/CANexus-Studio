@@ -306,10 +306,17 @@ impl PageStore {
             self.prepare(desired)?
         };
         if current.files != self.files {
-            current.validate()?;
+            // A partial rename or widget move can temporarily leave duplicate
+            // widget identities on disk. Its exact published prefix is retained
+            // in self.files. Permit a three-way retry against that baseline,
+            // but still require a fully valid merged target.
+            if self.pending.is_none() || self.model().is_ok() {
+                current.validate()?;
+            }
             candidate = merge_stores(self, &candidate, current)?;
             candidate.validate()?;
         }
+        current.validate_publication(&candidate)?;
         Ok(candidate)
     }
 
@@ -341,19 +348,8 @@ impl PageStore {
             submitted: desired.cloned(),
             files: candidate.files.clone(),
         });
-        let mut ids: Vec<_> = self
-            .files
-            .keys()
-            .chain(candidate.files.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        // Publish new names before deleting old files. On interruption the
-        // old page remains recoverable rather than being lost.
-        ids.sort_by_key(|id| !candidate.files.contains_key(id));
         let mut published = Vec::new();
-        for id in ids {
+        for id in self.publication_order(&candidate) {
             let previous = self.files.get(&id);
             let next = candidate.files.get(&id).cloned();
             if previous == next.as_ref() {
@@ -407,6 +403,46 @@ impl PageStore {
         }
         self.pending = None;
         Ok(WorkspaceSaveOutcome::Updated)
+    }
+
+    fn publication_order(&self, candidate: &Self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .files
+            .keys()
+            .chain(candidate.files.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // Publish new names before deleting old files. On interruption the
+        // old page remains recoverable rather than being lost.
+        ids.sort_by_key(|id| !candidate.files.contains_key(id));
+        ids
+    }
+
+    /// Check every published prefix, not merely the final graph. Otherwise a
+    /// failed delete after a rename at the page/byte limit would leave a
+    /// directory that even the retry scanner refuses to read.
+    fn validate_publication(&self, candidate: &Self) -> Result<(), WorkspaceSaveError> {
+        let mut count = self.files.len();
+        let mut bytes: usize = self.files.values().map(|file| file.text.len()).sum();
+        for id in self.publication_order(candidate) {
+            if let Some(old) = self.files.get(&id) {
+                count -= 1;
+                bytes -= old.text.len();
+            }
+            if let Some(new) = candidate.files.get(&id) {
+                count += 1;
+                bytes += new.text.len();
+            }
+            if count > MAX_WORKSPACE_PAGES || bytes > MAX_AGGREGATE_BYTES {
+                return Err(WorkspaceSaveError::Edit(
+                    "intermediate page publication exceeds the page or byte budget; save fewer pages in a separate operation first"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn prepare(&self, desired: Option<&WorkspaceDefinition>) -> Result<Self, WorkspaceSaveError> {
@@ -1081,6 +1117,96 @@ mod tests {
         assert_eq!(reopened.files.len(), 4);
         assert_eq!(reopened.files[d].page.name, "D");
         assert_eq!(reopened.files[a].page.name, "Renamed");
+        assert!(store.pending.is_none());
+    }
+
+    #[test]
+    fn rename_at_page_limit_is_refused_before_any_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("canexus.toml");
+        fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let pages = (0..MAX_WORKSPACE_PAGES)
+            .map(|index| page(&format!("page-{index:02}"), "Page"))
+            .collect();
+        let mut draft = WorkspaceDefinition::new("page-00".into(), pages).unwrap();
+        let mut store = PageStore::read(&project).unwrap();
+        store.save(&project, Some(&draft)).unwrap();
+        let baseline = store.clone();
+        draft
+            .apply(crate::WorkspaceCommand::RenamePageFile {
+                page: "page-00".into(),
+                new_id: "renamed".into(),
+            })
+            .unwrap();
+        let mut files = Vec::new();
+        let error = store
+            .save_with(&project, Some(&draft), &mut files, |_, _, _, _| {
+                panic!("publication must not begin")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("intermediate page publication"));
+        assert!(files.is_empty());
+        assert_eq!(store, baseline);
+        assert_eq!(PageStore::read(&project).unwrap(), baseline);
+    }
+
+    #[test]
+    fn partial_rename_retry_merges_independent_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("canexus.toml");
+        fs::write(&project, "schema_version = 1\n[project]\nname = 'ECU'\n").unwrap();
+        let mut source = page("analysis", "Analysis");
+        source.root = Some("root".into());
+        source.widgets.push(crate::WidgetInstance {
+            id: "trace-widget".into(),
+            kind: "builtin.trace".into(),
+            title: "Trace".into(),
+            configuration_version: 1,
+            configuration: String::new(),
+        });
+        source.nodes.push(crate::DockNode::Tabs {
+            id: "root".into(),
+            widgets: vec!["trace-widget".into()],
+            active: 0,
+        });
+        let mut draft = WorkspaceDefinition::new(
+            "analysis".into(),
+            vec![source, page("other", "Other")],
+        )
+        .unwrap();
+        let mut store = PageStore::read(&project).unwrap();
+        store.save(&project, Some(&draft)).unwrap();
+        draft
+            .apply(crate::WorkspaceCommand::RenamePageFile {
+                page: "analysis".into(),
+                new_id: "renamed".into(),
+            })
+            .unwrap();
+        let mut files = Vec::new();
+        let error = store
+            .save_with(
+                &project,
+                Some(&draft),
+                &mut files,
+                |project, path, old, new| {
+                    if new.is_none() {
+                        return Err(io::Error::other("injected delete failure").into());
+                    }
+                    publish(project, path, old, new)
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("partial page save"));
+        assert!(store.model().is_err());
+        let other = dir.path().join("canexus/pages/other.toml");
+        let text = fs::read_to_string(&other).unwrap();
+        fs::write(&other, format!("# independent edit\n{text}")).unwrap();
+
+        store.save(&project, Some(&draft)).unwrap();
+        let reopened = PageStore::read(&project).unwrap();
+        assert!(reopened.model().unwrap().unwrap().same_portable_layout(&draft));
+        assert!(!reopened.files.contains_key("analysis"));
+        assert!(reopened.files["other"].text.starts_with("# independent edit\n"));
         assert!(store.pending.is_none());
     }
 
