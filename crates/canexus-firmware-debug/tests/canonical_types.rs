@@ -127,7 +127,11 @@ fn type_fixture(version: u16, big: bool) -> Vec<u8> {
         11,
         0x34,
         false,
-        &[(3, 8), (0x49, 0x13), (2, if version >= 4 { 0x18 } else { 0x0a })],
+        &[
+            (3, 8),
+            (0x49, 0x13),
+            (2, if version >= 4 { 0x18 } else { 0x0a }),
+        ],
     );
     ab.push(0);
 
@@ -345,7 +349,14 @@ int main(void) {
     .unwrap();
     for version in [2, 3, 4, 5] {
         let output = Command::new("cc")
-            .args(["-std=c11", "-g", "-fshort-enums", "-O0", "-fno-pie", "-no-pie"])
+            .args([
+                "-std=c11",
+                "-g",
+                "-fshort-enums",
+                "-O0",
+                "-fno-pie",
+                "-no-pie",
+            ])
             .arg(format!("-gdwarf-{version}"))
             .arg(&source)
             .arg("-o")
