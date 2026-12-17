@@ -234,14 +234,16 @@ fn raw_dwarf_forms_drive_enum_and_bitfield_decoding() {
             );
             assert_eq!(graph.layout(id(b"Conflict")), Err(LayoutError::Conflict));
             let flags = id(b"Flags");
-            let MemberStorage::Bits(legacy) = graph.member(flags, b"legacy").unwrap() else {
+            assert_eq!(graph.validate(flags).is_ok(), version < 4);
+            assert_eq!(graph.validate(id(b"Mode")), Ok(()));
+            let MemberStorage::Bits { layout: legacy, .. } = graph.member(flags, b"legacy").unwrap() else {
                 panic!("expected bitfield");
             };
             assert_eq!(legacy.byte_offset(), if big { 2 } else { 3 });
             assert_eq!(legacy.decode(&[0x1e]), Ok(IntegerValue::Signed(-2)));
             assert!(catalog.member_layout(flags, b"legacy").is_err());
             if version >= 4 {
-                let MemberStorage::Bits(cross) = graph.member(flags, b"cross").unwrap() else {
+                let MemberStorage::Bits { layout: cross, .. } = graph.member(flags, b"cross").unwrap() else {
                     panic!("expected bitfield");
                 };
                 assert_eq!(cross.byte_offset(), 0);
