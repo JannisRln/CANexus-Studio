@@ -510,7 +510,10 @@ fn read_bus_history(path: &Path, cancel: &CancelToken) -> Result<BusEventSet, Op
         if cancel.is_cancelled() {
             return Err(OpenError::Cancelled);
         }
-        match reader.next_event().map_err(|error| io_error(path, &error))? {
+        match reader
+            .next_event()
+            .map_err(|error| io_error(path, &error))?
+        {
             Some(event) => ring.push(event),
             None => return Ok(ring.snapshot()),
         }
