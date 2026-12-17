@@ -1211,11 +1211,11 @@ mod tests {
             sample.observation.reading.raw(),
             Some(MeasurementScalar::Unsigned(0x34))
         );
-        assert_eq!(mode.label_of(&sample), Some("Sport"));
+        assert_eq!(mode.label_of(sample), Some("Sport"));
 
         let selector = series(&state, &selector);
         let sample = selector.latest().unwrap();
-        assert_eq!(selector.label_of(&sample), Some("Block A"));
+        assert_eq!(selector.label_of(sample), Some("Block A"));
         // Multiplexing: m165 is active for 0xA5, m3 is not.
         assert_eq!(series(&state, &temp).latest().unwrap().value(), 125.0);
         assert!(state.series().iter().all(|s| s.meta.key != other));
