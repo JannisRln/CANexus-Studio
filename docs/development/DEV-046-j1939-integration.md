@@ -1,6 +1,6 @@
-# DEV-045 — Integrated J1939
+# DEV-046 — Integrated J1939
 
-Status: Planned. Owner direction DEV-DEC-046; REQ-J1939-001–010. Baseline 3081634b4c2eae14646d39f3338ba9c7c9fa0d88 (#496); #303, #322, #326, #342, #374, #387, #454, #495 integrated. No open PRs returned at baseline review. Existing branch names are not evidence of active ownership.
+Status: Planned. Owner direction DEV-DEC-047; REQ-J1939-001–010. Original design baseline 3081634b4c2eae14646d39f3338ba9c7c9fa0d88 (#496); updated against 4721ab7d8c4d30e409c20b0a25db01ff6cab50e0 (#505), preserving the isolated Signal Engine DEV-045 and DEV-DEC-046 on main; #303, #322, #326, #342, #374, #387, #454, #495 integrated. No open PRs returned at baseline review. Existing branch names are not evidence of active ownership.
 
 ## Work packages and ownership
 
@@ -13,7 +13,7 @@ Status: Planned. Owner direction DEV-DEC-046; REQ-J1939-001–010. Baseline 3081
 | E — diagnostic operations | DEV-017/012/025; shared request service from D and Diagnostics from B. | B/D; DM1/DM2 requests, DM3/DM11 list clear/reset and DM22 individual clear/reset; exact scoped approval, explicit confirmation, acknowledgement correlation, no cyclic clears, preserve observed lists until new valid observations. |
 | F — qualification | DEV-009/022/025 and all packages. | Virtual and replay/offline fixtures, Windows/Linux native workflows, resource/queue tests, physical interoperability separately authorized. |
 
-Packages A–F are increments of DEV-045, not competing DEV tasks. Before implementation claim disjoint files on a branch and record exact head/ownership in STATUS. Shared host/schema changes must coordinate with existing owners. No package is marked Done.
+Packages A–F are increments of DEV-046, not competing DEV tasks. Before implementation claim disjoint files on a branch and record exact head/ownership in STATUS. Shared host/schema changes must coordinate with existing owners. No package is marked Done.
 
 ## Acceptance and evidence matrix
 

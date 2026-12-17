@@ -1,6 +1,6 @@
 # Integrated J1939 — reduced Design V2 scope
 
-Owner-confirmed 2026-12-16 (DEV-DEC-046; REQ-J1939-007–010). This replaces the broad exploratory J1939 design, not existing general product requirements. Shared [DESIGN.md](../../DESIGN.md), [tokens](design-tokens.json), [Semantic Trace](TRACE-SEMANTIC.md), ADR-012/013/014 and DEV-DEC-045 govern implementation. [Four reference screens](j1939-screens/README.md).
+Owner-confirmed 2026-12-16 (DEV-DEC-047; REQ-J1939-007–010). This replaces the broad exploratory J1939 design, not existing general product requirements. Shared [DESIGN.md](../../DESIGN.md), [tokens](design-tokens.json), [Semantic Trace](TRACE-SEMANTIC.md), ADR-012/013/014 and DEV-DEC-045 govern implementation. [Four reference screens](j1939-screens/README.md).
 
 ## Widget catalog
 
@@ -24,7 +24,7 @@ Existing widget: add J1939 Request message type. Numeric canonical PGN or DBC ch
 
 ## Runtime boundaries
 
-The trusted passive monitor stays read-only and session/route scoped. A separate service-owned active operation uses exact current endpoint/measurement/client authorization; valid local address/NAME and claim state are prerequisites for active participation (protocol-permitted exceptions explicitly validated). Only authorized own-endpoint directed TP may emit CTS/EOM ACK/Abort; no response to unrelated traffic. Stop all, measurement stop, revoke, conflict and stale generation fence pending jobs. Restore, duplicate, opening, selecting and minimizing never initiate transmission; minimized widgets do not request regular repaint. Store portable settings with existing Save Project, no approvals, handles, captured data or physical mapping. See DEV-045 acceptance matrix.
+The trusted passive monitor stays read-only and session/route scoped. A separate service-owned active operation uses exact current endpoint/measurement/client authorization; valid local address/NAME and claim state are prerequisites for active participation (protocol-permitted exceptions explicitly validated). Only authorized own-endpoint directed TP may emit CTS/EOM ACK/Abort; no response to unrelated traffic. Stop all, measurement stop, revoke, conflict and stale generation fence pending jobs. Restore, duplicate, opening, selecting and minimizing never initiate transmission; minimized widgets do not request regular repaint. Store portable settings with existing Save Project, no approvals, handles, captured data or physical mapping. See DEV-046 acceptance matrix.
 
 ## Visual rules
 

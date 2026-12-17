@@ -342,7 +342,7 @@ fn highlighted(ui: &egui::Ui, row: &Candidate, leaf: &str, tree: bool) -> egui::
 }
 
 fn chosen(page: &Page, id: usize) -> Result<Selection, String> {
-    let row = &page.index.rows[id];
+    let row = &page.rows[id];
     let mut s = row.selection.clone().ok_or("Unavailable selector")?;
     s.ecu = page.request.view.ecu.clone();
     if !page.index.owners.ecus.is_empty() && s.ecu.is_none() {
@@ -400,7 +400,7 @@ impl XcpView {
         let (Some(target), Some(id)) = (&explorer.target, explorer.preview) else {
             return Ok(false);
         };
-        let row = &page.index.rows[id];
+        let row = &page.rows[id];
         ui.group(|ui| {
             ui.strong("File diff preview");
             ui.label(target.owner());
@@ -857,7 +857,7 @@ impl Explorer {
                             page.filtered_tree.len(),
                             |ui, range| {
                                 for &id in &page.filtered_tree[range] {
-                                    let row = &page.index.rows[id];
+                                    let row = &page.rows[id];
                                     ui.horizontal(|ui| {
                                         self.expander(ui, page, id, actions);
                                         let label =
@@ -886,7 +886,7 @@ impl Explorer {
     }
 
     fn expander(&mut self, ui: &mut egui::Ui, page: &Page, id: usize, actions: &mut Actions) {
-        let row = &page.index.rows[id];
+        let row = &page.rows[id];
         ui.add_space((row.depth as f32 * 15.).min(ui.available_width() * 0.4));
         if !row.expandable {
             ui.add_space(19.);
@@ -926,7 +926,7 @@ impl Explorer {
         actions: &mut Actions,
     ) {
         let id = c.id;
-        let row = &page.index.rows[id];
+        let row = &page.rows[id];
         let extra = page.index.owners.fields(self.view.ecu.as_deref(), &c.name);
         ui.horizontal(|ui| {
             let width = ui.available_width() * 0.66;
@@ -1031,7 +1031,7 @@ impl Explorer {
             });
             return;
         };
-        let row = &page.index.rows[id];
+        let row = &page.rows[id];
         let extra = page
             .index
             .owners

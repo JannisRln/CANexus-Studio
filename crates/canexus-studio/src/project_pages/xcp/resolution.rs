@@ -98,10 +98,10 @@ impl Binding {
         if !index.complete {
             return Err("Incomplete catalog. Cannot prove a unique shared target.".into());
         }
-        match index.paths.get(&row.name).map(Vec::len) {
-            Some(1) => {}
-            Some(_) => return Err("Ambiguous qualified path".into()),
-            None => return Err("Missing selector".into()),
+        match index.find(&row.name).len() {
+            1 => {}
+            0 => return Err("Missing selector".into()),
+            _ => return Err("Ambiguous qualified path".into()),
         }
         let facts = row.facts.as_ref().map_err(Clone::clone)?;
         let extra = index.owners.fields(Some(&self.ecu), &row.name);
@@ -115,10 +115,10 @@ impl Binding {
     }
 
     pub fn status(&self, index: &Index) -> Result<(), String> {
-        let id = index
-            .paths
-            .get(&self.path)
-            .and_then(|v| v.first())
+        let row = index
+            .find(&self.path)
+            .first()
+            .and_then(|&id| index.row(id))
             .ok_or_else(|| {
                 if index.complete {
                     "Missing"
@@ -127,7 +127,7 @@ impl Binding {
                 }
                 .to_owned()
             })?;
-        self.compatible(index, &index.rows[*id])
+        self.compatible(index, &row)
     }
 
     pub fn proposed(
@@ -224,6 +224,15 @@ pub(super) fn check_ecu(
 }
 
 impl Owners {
+    /// Every annotated path per ECU, for the signal engine's annotations.
+    pub fn annotations(&self) -> impl Iterator<Item = (&str, &str, &Extra)> {
+        self.fields.iter().flat_map(|(ecu, paths)| {
+            paths
+                .iter()
+                .map(move |(path, extra)| (ecu.as_str(), path.as_str(), extra))
+        })
+    }
+
     pub fn fields(&self, ecu: Option<&str>, path: &str) -> &Extra {
         ecu.and_then(|id| self.fields.get(id))
             .and_then(|m| m.get(path))

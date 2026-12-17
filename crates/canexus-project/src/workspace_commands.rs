@@ -1,16 +1,9 @@
 //! Transactional mutations of the portable workspace graph.
 
-use crate::{DockAxis, DockNode, LoadError, WidgetInstance, WorkspaceDefinition, WorkspacePage};
-
-/// Docks a restored widget in a new tabs group split beside an existing one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DockSplit {
-    pub axis: DockAxis,
-    /// Share of the first child, 1..=999.
-    pub ratio_per_mille: u16,
-    /// Whether the restored widget takes the first (left/top) side.
-    pub first: bool,
-}
+use crate::{
+    DockNode, DockSplit, LoadError, RestoreAnchor, WidgetInstance, WorkspaceDefinition,
+    WorkspacePage,
+};
 
 /// One portable workspace edit. No command starts an acquisition or a protocol.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,12 +67,10 @@ pub enum WorkspaceCommand {
     MinimizeWidget {
         widget: String,
     },
-    /// Docks a minimized widget again on its own page: as a tab of `tabs`,
-    /// or, with `split`, in a new group split beside the `tabs` group.
+    /// Docks a minimized widget again on its own page, beside its recorded
+    /// former neighbour when that is still docked, else in the first group.
     RestoreWidget {
         widget: String,
-        tabs: String,
-        split: Option<DockSplit>,
     },
     /// Permanently deletes a docked or minimized widget instance.
     RemoveWidget {
@@ -118,6 +109,7 @@ impl WorkspaceDefinition {
                     nodes: Vec::new(),
                     floating_groups: Vec::new(),
                     minimized: Vec::new(),
+                    anchors: Vec::new(),
                 });
             }
             WorkspaceCommand::DuplicatePage {
@@ -156,6 +148,14 @@ impl WorkspaceDefinition {
                                 .clone();
                         }
                         *active = 0;
+                    }
+                }
+                for anchor in &mut copy.anchors {
+                    for id in [&mut anchor.widget, &mut anchor.peer] {
+                        *id = ids
+                            .get(id)
+                            .ok_or_else(|| invalid("missing anchor widget ID mapping"))?
+                            .clone();
                     }
                 }
                 for widget in &mut copy.minimized {
@@ -269,20 +269,29 @@ impl WorkspaceDefinition {
                 if page.minimized.contains(&widget) {
                     return Ok(());
                 }
+                let anchor = restore_anchor(page, &widget);
                 undock(page, &widget)?;
+                page.anchors.retain(|anchor| anchor.widget != widget);
+                page.anchors.extend(anchor);
                 page.minimized.push(widget);
             }
-            WorkspaceCommand::RestoreWidget {
-                widget,
-                tabs,
-                split,
-            } => {
+            WorkspaceCommand::RestoreWidget { widget } => {
                 let (page, index) = widget_index(&pages, &widget)?;
                 let page = &mut pages[page];
                 let Some(slot) = page.minimized.iter().position(|id| id == &widget) else {
                     return Ok(());
                 };
                 page.minimized.remove(slot);
+                let anchor = page
+                    .anchors
+                    .iter()
+                    .position(|anchor| anchor.widget == widget)
+                    .map(|index| page.anchors.remove(index));
+                let (tabs, split) = anchor
+                    .and_then(|anchor| {
+                        tabs_of(page, &anchor.peer).map(|(tabs, _)| (tabs.to_owned(), anchor.split))
+                    })
+                    .unwrap_or_else(|| (first_tabs(page), None));
                 // Re-dock in place: the instance keeps its position in the
                 // page's widget order.
                 let instance = page.widgets.remove(index);
@@ -363,6 +372,80 @@ fn insert_widget(
     Ok(())
 }
 
+fn tabs_of<'a>(page: &'a WorkspacePage, widget: &str) -> Option<(&'a str, &'a [String])> {
+    page.nodes.iter().find_map(|node| match node {
+        DockNode::Tabs { id, widgets, .. } if widgets.iter().any(|w| w == widget) => {
+            Some((id.as_str(), widgets.as_slice()))
+        }
+        _ => None,
+    })
+}
+
+/// The first tabs group of the page, or a fresh root group name.
+fn first_tabs(page: &WorkspacePage) -> String {
+    page.nodes
+        .iter()
+        .find_map(|node| match node {
+            DockNode::Tabs { id, .. } => Some(id.clone()),
+            DockNode::Split { .. } => None,
+        })
+        .unwrap_or_else(|| "root".into())
+}
+
+/// A widget of the subtree `node`, nearest to its first or second edge.
+fn edge_widget(page: &WorkspacePage, node: &str, first: bool) -> Option<String> {
+    match page.nodes.iter().find(|candidate| candidate.id() == node)? {
+        DockNode::Tabs { widgets, .. } => widgets.first().cloned(),
+        DockNode::Split {
+            first: a,
+            second: b,
+            ..
+        } => edge_widget(page, if first { a } else { b }, first),
+    }
+}
+
+/// Records a docked widget's neighbour: a tab peer, or the adjacent group of
+/// its parent split with axis, ratio and side.
+fn restore_anchor(page: &WorkspacePage, widget: &str) -> Option<RestoreAnchor> {
+    let (tabs, members) = tabs_of(page, widget)?;
+    if let Some(peer) = members.iter().find(|member| *member != widget) {
+        return Some(RestoreAnchor {
+            widget: widget.to_owned(),
+            peer: peer.clone(),
+            split: None,
+        });
+    }
+    let (axis, ratio_per_mille, first, sibling) =
+        page.nodes.iter().find_map(|node| match node {
+            DockNode::Split {
+                axis,
+                ratio_per_mille,
+                first,
+                second,
+                ..
+            } if first == tabs => Some((*axis, *ratio_per_mille, true, second)),
+            DockNode::Split {
+                axis,
+                ratio_per_mille,
+                first,
+                second,
+                ..
+            } if second == tabs => Some((*axis, *ratio_per_mille, false, first)),
+            _ => None,
+        })?;
+    // The neighbour touching the widget's side of the split.
+    let peer = edge_widget(page, sibling, first)?;
+    Some(RestoreAnchor {
+        widget: widget.to_owned(),
+        peer,
+        split: Some(DockSplit {
+            axis,
+            ratio_per_mille,
+            first,
+        }),
+    })
+}
+
 /// Replaces the `tabs` group with a split of itself and a new group holding
 /// `widget`, keeping the group's position in its parent or window.
 fn split_beside(
@@ -429,6 +512,8 @@ fn split_beside(
 
 fn detach_widget(page: &mut WorkspacePage, index: usize) -> Result<WidgetInstance, LoadError> {
     let instance = page.widgets.remove(index);
+    page.anchors
+        .retain(|anchor| anchor.widget != instance.id && anchor.peer != instance.id);
     if let Some(slot) = page.minimized.iter().position(|id| id == &instance.id) {
         page.minimized.remove(slot);
     } else {

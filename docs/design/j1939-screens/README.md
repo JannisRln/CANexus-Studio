@@ -1,6 +1,6 @@
 # Integrated J1939 reference states
 
-Owner-confirmed reduced scope (DEV-DEC-046). Static design references, not native screenshots. English UI labels match the common design system. Four screens only; no dedicated J1939 workspace or additional analysis surface. HTML and SVG are self-contained; no hardware actions.
+Owner-confirmed reduced scope (DEV-DEC-047). Static design references, not native screenshots. English UI labels match the common design system. Four screens only; no dedicated J1939 workspace or additional analysis surface. HTML and SVG are self-contained; no hardware actions.
 
 | Screen | HTML | SVG |
 |---|---|---|

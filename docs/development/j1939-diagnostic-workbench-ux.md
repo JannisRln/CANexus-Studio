@@ -1,6 +1,6 @@
 # J1939 diagnostic workbench UX
 
-> Historical implementation evidence. The owner-confirmed target scope is now [REQ-J1939-007–010](../requirements/04-protocols.md) and [DEV-045](DEV-045-j1939-integration.md). The private window/traffic/history UI is not the target; preserve applicable bounded Core evidence and passive authorization. Active operations belong to the separate checked service.
+> Historical implementation evidence. The owner-confirmed target scope is now [REQ-J1939-007–010](../requirements/04-protocols.md) and [DEV-046](DEV-046-j1939-integration.md). The private window/traffic/history UI is not the target; preserve applicable bounded Core evidence and passive authorization. Active operations belong to the separate checked service.
 
 Status: implementation in progress on feat/j1939-diagnostic-workbench-ux.
 Scope: REQ-J1939-005, REQ-UX-001/007/012, partial. Do not promote requirements.

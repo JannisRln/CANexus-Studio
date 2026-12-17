@@ -121,4 +121,4 @@ See [v0.7 decision and conflict register](17-decisions-v0.7.md). Accepted produc
 
 ## Integrated J1939 (owner-confirmed 2026-12-16)
 
-[REQ-J1939-001–010](04-protocols.md#j1939-classic-can-accepted-integrated-scope) and DEV-DEC-046 define the reduced UI, PGN-based DBC/Trace, authorized requests and diagnostic resets. Accepted does not imply implementation or verification.
+[REQ-J1939-001–010](04-protocols.md#j1939-classic-can-accepted-integrated-scope) and DEV-DEC-047 define the reduced UI, PGN-based DBC/Trace, authorized requests and diagnostic resets. Accepted does not imply implementation or verification.
