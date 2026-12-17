@@ -104,7 +104,9 @@ pub struct Codec {
 
 fn integer_error(error: LayoutError) -> CodecError {
     match error {
-        LayoutError::WrongLength { expected, actual } => CodecError::WrongLength { expected, actual },
+        LayoutError::WrongLength { expected, actual } => {
+            CodecError::WrongLength { expected, actual }
+        }
         LayoutError::OutOfRange => CodecError::OutOfRange,
         LayoutError::Conflict => CodecError::WrongType,
         _ => CodecError::UnsupportedRepresentation,
@@ -187,10 +189,13 @@ impl Codec {
 
     pub fn decode(self, bytes: &[u8]) -> Result<RawValue, CodecError> {
         if let Some(layout) = self.integer_layout()? {
-            return layout.decode(bytes).map_err(integer_error).map(|value| match value {
-                IntegerValue::Signed(value) => RawValue::Signed(value),
-                IntegerValue::Unsigned(value) => RawValue::Unsigned(value),
-            });
+            return layout
+                .decode(bytes)
+                .map_err(integer_error)
+                .map(|value| match value {
+                    IntegerValue::Signed(value) => RawValue::Signed(value),
+                    IntegerValue::Unsigned(value) => RawValue::Unsigned(value),
+                });
         }
         let len = self.kind.bytes();
         if bytes.len() != len {
