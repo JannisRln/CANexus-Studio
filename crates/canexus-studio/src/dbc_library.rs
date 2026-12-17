@@ -44,7 +44,7 @@ pub const MAX_DBC_FILES: usize = 16;
 pub const DEMO_DBC: &str = include_str!("../assets/demo.dbc");
 
 /// Channels a DBC applies to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChannelScope {
     /// Every channel of every source.
     All,
@@ -118,7 +118,7 @@ impl DbcMessageRef {
 }
 
 /// Immutable result of importing one DBC file.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DbcEntry {
     /// Catalog identity, unique within the library.
     pub id: DbcSourceId,
@@ -127,9 +127,10 @@ pub struct DbcEntry {
     /// Source file, `None` for the built-in demo (REQ-SIG-008).
     pub path: Option<PathBuf>,
     /// Messages sorted by identifier.
-    pub messages: Vec<DbcMessageRef>,
+    pub messages: Arc<[DbcMessageRef]>,
+    signal_count: usize,
     /// Import findings, at most the core limit.
-    pub diagnostics: Vec<DbcDiagnostic>,
+    pub diagnostics: Arc<[DbcDiagnostic]>,
     /// More findings existed than were retained.
     pub diagnostics_truncated: bool,
     /// The file was not valid UTF-8 and was decoded lossily.
@@ -143,10 +144,7 @@ impl DbcEntry {
     /// Number of signals over all messages.
     #[must_use]
     pub fn signal_count(&self) -> usize {
-        self.messages
-            .iter()
-            .map(|message| message.message.signals.len())
-            .sum()
+        self.signal_count
     }
 
     /// Finds a message by identifier.
@@ -203,9 +201,24 @@ impl DbcLibrary {
         Arc::new(self.slots.clone())
     }
 
+    /// Counts distinct imported resources, not their channel assignments.
+    pub fn resource_count(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| slot.entry.generation)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
     /// Adds a DBC at the lowest priority.
     pub fn add(&mut self, entry: DbcEntry, scope: ChannelScope) -> Result<(), String> {
-        if self.slots.len() >= MAX_DBC_FILES {
+        if self.slots.len() >= MAX_DBC_FILES * canexus_project::MAX_CHANNELS
+            || (self.resource_count() >= MAX_DBC_FILES
+                && !self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.entry.generation == entry.generation))
+        {
             return Err(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
         }
         if self.position(entry.id).is_some() {
@@ -337,12 +350,17 @@ pub fn import_text(
         })
         .collect();
     messages.sort_by_key(|message| sort_key(message.can_id));
+    let signal_count = messages
+        .iter()
+        .map(|message| message.message.signals.len())
+        .sum();
     Ok(DbcEntry {
         id,
         label,
         path,
-        messages,
-        diagnostics,
+        messages: messages.into(),
+        signal_count,
+        diagnostics: diagnostics.into(),
         diagnostics_truncated,
         lossy_text,
         generation: NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),

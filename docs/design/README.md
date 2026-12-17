@@ -88,3 +88,7 @@ Use DEV-024/025 to verify egui/Craft behavior on Windows and Linux and build the
 ## XCP detailed screen supplement
 
 [Standalone XCP Design V2 screen catalog](xcp-screens/README.md) extends the #455 overview with dedicated static HTML and scalable SVG reference states; no external assets, no native or hardware qualification implied.
+
+## Integrated J1939 (owner-confirmed 2026-12-16)
+
+[Integrated J1939 design](j1939-integrated.md) and [four HTML/SVG reference states](j1939-screens/README.md) replace the broader J1939 design exploration. Only Network Explorer and Diagnostics are specialized widgets; ordinary Trace and Interactive Generator are extended. Synthetic examples, no native or hardware evidence.

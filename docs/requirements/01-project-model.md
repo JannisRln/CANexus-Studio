@@ -29,13 +29,20 @@ name = "My ECU"
 
 [resources]
 dbc = ["config/network.dbc", "config/body.dbc"]
-elf = "build/firmware.elf"
+elf = ["build/firmware.elf"]
 diagnostics = ["diagnostics/uds.yaml"]
 
-# Optional (DEV-DEC-032): logical channel a DBC decodes. DBCs without an
-# entry apply to all channels; the `dbc` order is the interpretation priority.
-[dbc_channels]
-"config/body.dbc" = "CAN2"
+# The channel-local order defines interpretation priority (DEV-DEC-048).
+# Unassigned library resources never decode frames.
+[channels.CAN1]
+type = "can"
+bitrate = 500000
+dbc = ["config/network.dbc"]
+
+[channels.CAN2]
+type = "can"
+bitrate = 500000
+dbc = ["config/body.dbc", "config/network.dbc"]
 ```
 
 The root filename is decided by DEV-DEC-015; the modular format follows [ADR-014](29-adr-014-modular-project-storage.md).

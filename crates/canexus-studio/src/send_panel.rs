@@ -845,7 +845,7 @@ impl SendPanel {
         let mut chosen = None;
         let mut any = false;
         for slot in library.slots().iter().filter(|slot| slot.enabled) {
-            for message in &slot.entry.messages {
+            for message in slot.entry.messages.iter() {
                 any = true;
                 let label = format!(
                     "{} · {} (0x{:X})",

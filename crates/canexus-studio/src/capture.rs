@@ -278,7 +278,7 @@ pub struct Snapshot {
     pub receiver_loss: u64,
     /// Latest producer admission rejection, with source and observed ID bounds.
     pub last_rejection: Option<canexus_core::ingest::BatchLoss>,
-    /// Latest receiver delivery loss; no hardware timestamp is available.
+    /// Latest receiver delivery loss with original observation timestamps.
     pub last_receiver_loss: Option<canexus_core::ingest::BatchLoss>,
     pub evicted: u64,
     /// Capture queue and shared backing high-water marks from the worker.

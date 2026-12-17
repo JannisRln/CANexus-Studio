@@ -13,6 +13,7 @@ use crate::toolbar_icons::{icon_button, small_icon_button, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use canexus_core::{
@@ -32,8 +33,8 @@ use eframe::egui;
 
 use crate::{
     dbc_library::{
-        shadowed_by, ChannelScope, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot, SignalDoc,
-        MAX_DBC_FILES,
+        shadowed_by, ChannelScope, DbcEntry, DbcLibrary, DbcLoadJob, DbcMessageRef, DbcSlot,
+        SignalDoc, MAX_DBC_FILES,
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
@@ -601,6 +602,10 @@ pub struct SignalWorkspace {
     load_job: Option<DbcLoadJob>,
     /// DBC identities that came from the open project (DEV-029).
     project_ids: HashSet<u64>,
+    project_entries: HashMap<PathBuf, Arc<DbcEntry>>,
+    project_errors: HashMap<PathBuf, String>,
+    project_job: Option<(PathBuf, Option<ChannelScope>)>,
+    project_disabled: HashSet<(PathBuf, ChannelScope)>,
     /// Project DBC files still to be imported, in project order.
     project_queue: VecDeque<crate::project_ui::ProjectDbcInput>,
     /// Incremented per project application; stale project jobs are dropped.
@@ -649,6 +654,10 @@ impl SignalWorkspace {
             library: DbcLibrary::default(),
             load_job: None,
             project_ids: HashSet::new(),
+            project_entries: HashMap::new(),
+            project_errors: HashMap::new(),
+            project_job: None,
+            project_disabled: HashSet::new(),
             project_queue: VecDeque::new(),
             project_generation: 0,
             job_generation: None,
@@ -764,7 +773,33 @@ impl SignalWorkspace {
         }
         self.project_generation += 1;
         self.project_notes.clear();
+        self.project_entries.clear();
+        self.project_errors.clear();
         self.project_queue = inputs.into();
+    }
+
+    /// Applies temporary project activation state without reimporting a DBC
+    /// or changing its priority or portable binding identity.
+    pub(crate) fn set_project_dbc_overrides(&mut self, disabled: HashSet<(PathBuf, ChannelScope)>) {
+        self.project_disabled = disabled;
+        let changes: Vec<_> = self
+            .library
+            .slots()
+            .iter()
+            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
+            .filter_map(|slot| {
+                let enabled = !slot.entry.path.as_ref().is_some_and(|path| {
+                    self.project_disabled.contains(&(path.clone(), slot.scope))
+                });
+                (enabled != slot.enabled).then_some((slot.entry.id, enabled))
+            })
+            .collect();
+        if !changes.is_empty() {
+            for (id, enabled) in changes {
+                self.library.set_enabled(id, enabled);
+            }
+            self.publish();
+        }
     }
 
     /// Failures of the current project's DBC imports.
@@ -773,14 +808,29 @@ impl SignalWorkspace {
         &self.project_notes
     }
 
-    /// Number of loaded DBCs that came from the open project.
+    /// Imported definitions, including library-only resources.
+    pub(crate) fn project_dbc_entry(&self, path: &Path) -> Option<&Arc<DbcEntry>> {
+        self.project_entries.get(path)
+    }
+
+    /// Last import failure of a project resource, if any.
+    pub(crate) fn project_dbc_error(&self, path: &Path) -> Option<&str> {
+        self.project_errors.get(path).map(String::as_str)
+    }
+
+    /// Runtime assignment status for the exact project resource and channel.
+    pub(crate) fn project_dbc_slot(&self, path: &Path, scope: ChannelScope) -> Option<&DbcSlot> {
+        self.library.slots().iter().find(|slot| {
+            self.project_ids.contains(&slot.entry.id.get())
+                && slot.entry.path.as_deref() == Some(path)
+                && slot.scope == scope
+        })
+    }
+
+    /// Number of imported project resources, independently of assignments.
     #[must_use]
     pub fn project_dbc_count(&self) -> usize {
-        self.library
-            .slots()
-            .iter()
-            .filter(|slot| self.project_ids.contains(&slot.entry.id.get()))
-            .count()
+        self.project_entries.len()
     }
 
     /// Polls the background import. Call once per UI frame.
@@ -790,9 +840,25 @@ impl SignalWorkspace {
                 .load_job
                 .take()
                 .map_or(ChannelScope::All, |job| job.scope);
+            let project_job = self.project_job.take();
             match self.job_generation.take() {
                 Some(generation) if generation != self.project_generation => {}
-                Some(_) => self.finish_project_job(result, scope),
+                Some(_) => {
+                    if let Some((path, assignment)) = project_job {
+                        match result {
+                            Ok(entry) => {
+                                self.project_entries.insert(path, Arc::new(entry.clone()));
+                                if let Some(scope) = assignment {
+                                    self.finish_project_job(entry, scope);
+                                }
+                            }
+                            Err(error) => {
+                                self.project_errors.insert(path, error.clone());
+                                self.project_notes.push(error);
+                            }
+                        }
+                    }
+                }
                 None => self.finish_manual_job(result, scope),
             }
         }
@@ -822,24 +888,30 @@ impl SignalWorkspace {
         }
     }
 
-    fn finish_project_job(
-        &mut self,
-        result: crate::dbc_library::DbcLoadResult,
-        scope: ChannelScope,
-    ) {
-        match result {
-            Ok(entry) => {
-                let (id, label) = (entry.id.get(), entry.label.clone());
-                match self.library.add(entry, scope) {
-                    Ok(()) => {
-                        self.project_ids.insert(id);
-                        self.publish();
-                    }
-                    Err(error) => self.project_notes.push(format!("{label}: {error}")),
-                }
+    fn finish_project_job(&mut self, entry: DbcEntry, scope: ChannelScope) {
+        let (id, label) = (entry.id.get(), entry.label.clone());
+        let enabled = !entry
+            .path
+            .as_ref()
+            .is_some_and(|path| self.project_disabled.contains(&(path.clone(), scope)));
+        match self.library.add(entry, scope) {
+            Ok(()) => {
+                self.project_ids.insert(id);
+                self.library.set_enabled(DbcSourceId::new(id), enabled);
+                self.publish();
             }
-            Err(error) => self.project_notes.push(error),
+            Err(error) => self.project_notes.push(format!("{label}: {error}")),
         }
+    }
+
+    fn import_count(&self) -> usize {
+        self.project_entries.len()
+            + self
+                .library
+                .slots()
+                .iter()
+                .filter(|slot| !self.project_ids.contains(&slot.entry.id.get()))
+                .count()
     }
 
     fn start_next_project_job(&mut self) {
@@ -849,30 +921,51 @@ impl SignalWorkspace {
         let Some((input, scope)) = self.project_queue.pop_front() else {
             return;
         };
-        if self.library.slots().len() >= MAX_DBC_FILES {
-            self.project_notes.push(format!(
+        // One verified parse per project file. Library-only definitions never
+        // enter the decoder, and every assignment gets a distinct source ID.
+        if let Some(cached) = self.project_entries.get(input.path()) {
+            if let Some(scope) = scope {
+                let mut entry = cached.as_ref().clone();
+                entry.id = self.library.allocate_id();
+                self.finish_project_job(entry, scope);
+            }
+            return;
+        }
+        if self.project_errors.contains_key(input.path()) {
+            return;
+        }
+        if self.import_count() >= MAX_DBC_FILES {
+            let error = format!(
                 "{}: at most {MAX_DBC_FILES} DBC files can be loaded",
                 input.path().display()
-            ));
+            );
+            self.project_errors
+                .insert(input.path().to_path_buf(), error.clone());
+            self.project_notes.push(error);
             return;
         }
         let id = self.library.allocate_id();
         self.job_generation = Some(self.project_generation);
-        // The project's scope, never the manual-import selection.
-        self.load_job = Some(DbcLoadJob::start_project_file(id, input, scope));
+        self.project_job = Some((input.path().to_path_buf(), scope));
+        self.load_job = Some(DbcLoadJob::start_project_file(
+            id,
+            input,
+            scope.unwrap_or(ChannelScope::All),
+        ));
     }
 
     fn start_load(&mut self, job: impl FnOnce(DbcSourceId, ChannelScope) -> DbcLoadJob) {
         if self.load_job.is_some() {
             return;
         }
-        if self.library.slots().len() >= MAX_DBC_FILES {
+        if self.import_count() >= MAX_DBC_FILES {
             self.message = Some(format!("At most {MAX_DBC_FILES} DBC files can be loaded"));
             return;
         }
         let id = self.library.allocate_id();
         self.message = None;
         self.job_generation = None;
+        self.project_job = None;
         self.load_job = Some(job(id, self.load_scope));
     }
 
@@ -971,6 +1064,16 @@ impl SignalWorkspace {
                         self.plot
                             .set_display_settings(&key, SignalDisplay::default());
                     }
+                }
+                Action::SetEnabled(id, _)
+                | Action::MoveUp(id)
+                | Action::MoveDown(id)
+                | Action::Remove(id)
+                | Action::SetScope(id, _)
+                    if self.project_ids.contains(&id.get()) =>
+                {
+                    self.message =
+                        Some("Manage project DBC assignments in the Database widget.".into());
                 }
                 Action::SetEnabled(id, enabled) => {
                     self.library.set_enabled(id, enabled);
@@ -1288,6 +1391,7 @@ impl SignalWorkspace {
                             &mut selection,
                             index,
                             rows,
+                            &self.project_ids,
                         );
                     });
                 }
@@ -2033,13 +2137,21 @@ fn row_ui(
     selection: &mut crate::trace_filter_ui::SourceSelection,
     index: usize,
     rows: &[Row],
+    project_ids: &HashSet<u64>,
 ) {
     match row {
         Row::Dbc(slot_index) => {
             let Some(slot) = slots.get(slot_index) else {
                 return;
             };
-            dbc_header(ui, slot_index, slot, slots.len(), actions);
+            dbc_header(
+                ui,
+                slot_index,
+                slot,
+                slots.len(),
+                actions,
+                project_ids.contains(&slot.entry.id.get()),
+            );
         }
         Row::Diagnostic(slot_index, index) => {
             let Some(diagnostic) = slots
@@ -2202,6 +2314,7 @@ fn dbc_header(
     slot: &DbcSlot,
     count: usize,
     actions: &mut Vec<Action>,
+    project_owned: bool,
 ) {
     let id = slot.entry.id;
     if ui
@@ -2213,8 +2326,12 @@ fn dbc_header(
     }
     let mut enabled = slot.enabled;
     if ui
-        .checkbox(&mut enabled, "")
-        .on_hover_text("Enabled; disabled DBCs keep their priority")
+        .add_enabled(!project_owned, egui::Checkbox::new(&mut enabled, ""))
+        .on_hover_text(if project_owned {
+            "Change activation in the Database widget"
+        } else {
+            "Enabled; disabled DBCs keep their priority"
+        })
         .changed()
     {
         actions.push(Action::SetEnabled(id, enabled));
@@ -2231,11 +2348,17 @@ fn dbc_header(
     ))
     .on_hover_text(format!("Source file: {source}"));
     let mut scope = slot.scope;
-    if scope_combo(ui, ("scope", id.get()), &mut scope) {
+    if project_owned {
+        ui.weak(slot.scope.label())
+            .on_hover_text("Manage assignments in Database");
+    } else if scope_combo(ui, ("scope", id.get()), &mut scope) {
         actions.push(Action::SetScope(id, scope));
     }
     if ui
-        .add_enabled(index > 0, small_icon_button(ToolbarIcon::ArrowUp, "Up"))
+        .add_enabled(
+            !project_owned && index > 0,
+            small_icon_button(ToolbarIcon::ArrowUp, "Up"),
+        )
         .on_hover_text("Higher priority wins ID collisions")
         .clicked()
     {
@@ -2243,7 +2366,7 @@ fn dbc_header(
     }
     if ui
         .add_enabled(
-            index + 1 < count,
+            !project_owned && index + 1 < count,
             small_icon_button(ToolbarIcon::ArrowDown, "Down"),
         )
         .clicked()
@@ -2251,7 +2374,10 @@ fn dbc_header(
         actions.push(Action::MoveDown(id));
     }
     if ui
-        .add(small_icon_button(ToolbarIcon::Delete, "Remove"))
+        .add_enabled(
+            !project_owned,
+            small_icon_button(ToolbarIcon::Delete, "Remove"),
+        )
         .clicked()
     {
         actions.push(Action::Remove(id));
@@ -2276,7 +2402,7 @@ fn dbc_header(
     }
 }
 
-fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
+pub(crate) fn describe_diagnostic(diagnostic: &DbcDiagnostic) -> String {
     let message = diagnostic
         .message
         .map_or(String::new(), |id| format!(" 0x{:X}", id.raw()));
