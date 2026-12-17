@@ -1615,6 +1615,36 @@ mod tests {
                 observation.provenance,
                 canexus_core::measurement::SampleProvenance::XcpDaq { .. }
             ));
+            use crate::signal_store::{FeedOrigin, Freshness, SeriesMeta, SignalHub};
+            let hub = SignalHub::with_capacity(8).unwrap();
+            let feed = hub.feed(FeedOrigin::Live).bind_fixture();
+            let descriptor = &acquisition.descriptors()[0];
+            hub.with_state(|state| {
+                state
+                    .select(SeriesMeta {
+                        key: descriptor.key.clone().into_object(),
+                        message_name: "XCP".into(),
+                        unit: descriptor.unit.clone(),
+                        labels: Vec::new(),
+                        color: 0,
+                    })
+                    .unwrap();
+            });
+            feed.submit_xcp(batch);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while hub.with_state(|state| state.series().is_empty()) {
+                assert!(std::time::Instant::now() < deadline, "DAQ sample not delivered");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            hub.with_state(|state| {
+                let series = &state.series()[0];
+                assert_eq!(series.latest().unwrap().observation, observation);
+                assert_eq!(
+                    series.measurement_key().unwrap().source.artifact_revision,
+                    acquisition.generation()
+                );
+                assert_eq!(state.freshness(series), Freshness::Fresh);
+            });
             end(&mut f, target, 410);
             exchange(&mut f, 420, &[0xde, 0, 0, 0], &[0xff, 0x21]);
             exchange(&mut f, 430, &[0xfe], &[0xff]);
@@ -1622,6 +1652,9 @@ mod tests {
             assert!(f.engine.snapshot().xcp.signals.is_empty());
             assert!(!acquisition.is_active());
             assert!(f.engine.take_xcp_measurements().is_none());
+            hub.with_state(|state| {
+                assert_eq!(state.freshness(&state.series()[0]), Freshness::Unavailable);
+            });
         }
 
         fn ready_for_start() -> Fixture {
