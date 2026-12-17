@@ -37,11 +37,12 @@ use canexus_core::{
     event::{ChannelId, Observed, RawEventId},
     measurement::{
         history::{fair_capacity, HistorySample, LiveHistory, PushOutcome, DEFAULT_HISTORY_BYTES},
+        xcp::{XcpAcquisition, XcpBatch},
         MeasurementKey, MeasurementObjectKey as SignalKey, MeasurementObservation,
         MeasurementReading, MeasurementSample, MeasurementScalar, MeasurementSessionId,
-        MeasurementSourceId, ReplaySessionId,
+        MeasurementSourceId, ReplaySessionId, SampleProvenance,
     },
-    time::ClockDomainId,
+    time::{ClockDomainId, EventTimestamp},
     SourceId,
 };
 
@@ -267,6 +268,10 @@ pub fn classify(age_s: Option<f64>, stale_after_s: f64) -> Freshness {
 pub struct Counters {
     /// Decoded observations rejected by the qualified source check.
     pub foreign_samples: u64,
+    /// Typed samples lost in the provider handoff before the decoder queue.
+    pub provider_dropped_samples: u64,
+    /// Typed samples dropped because the common decode queue was full.
+    pub queue_dropped_samples: u64,
     /// Samples stored.
     pub decoded_samples: u64,
     /// Samples overwritten because a ring was full.
@@ -333,6 +338,7 @@ pub struct StoreState {
     data_generation: u64,
     artifact_revision: u64,
     session: Option<MeasurementSessionId>,
+    xcp: Option<Arc<XcpAcquisition>>,
     dbc: Arc<DbcSet>,
 }
 
@@ -353,6 +359,7 @@ impl StoreState {
             data_generation: 0,
             artifact_revision: 0,
             session: None,
+            xcp: None,
             dbc: Arc::new(Vec::new()),
         }
     }
@@ -361,6 +368,37 @@ impl StoreState {
     #[must_use]
     pub fn series(&self) -> &[Series] {
         &self.series
+    }
+
+    /// Metadata from the existing verified XCP acquisition, never inferred
+    /// from a Trace page or used to start a protocol session.
+    #[must_use]
+    pub fn xcp_catalog(&self) -> Vec<SeriesMeta> {
+        self.xcp.as_ref().map_or_else(Vec::new, |acquisition| {
+            acquisition
+                .descriptors()
+                .iter()
+                .map(|descriptor| SeriesMeta {
+                    key: descriptor.key.clone().into_object(),
+                    message_name: "XCP".into(),
+                    unit: descriptor.unit.clone(),
+                    labels: Vec::new(),
+                    color: 0,
+                })
+                .collect()
+        })
+    }
+
+    /// The catalog revision of the last verified XCP acquisition.
+    #[must_use]
+    pub fn xcp_catalog_generation(&self) -> Option<u64> {
+        self.xcp.as_ref().map(|acquisition| acquisition.generation())
+    }
+
+    /// Whether this XCP acquisition can still deliver observations.
+    #[must_use]
+    pub fn xcp_active(&self) -> bool {
+        self.xcp.as_ref().is_some_and(|acquisition| acquisition.is_active())
     }
 
     /// Selected signals, whether or not data has been observed yet.
@@ -388,11 +426,16 @@ impl StoreState {
                 includes(&series.meta.key)
                     && series.bus.source == event.id.source.get()
                     && series.bus.channel == event.channel.get()
-                    && series
+                    && (series
                         .meta
                         .key
                         .as_dbc()
                         .is_some_and(|key| key.message == event.value.id())
+                        || series
+                            .meta
+                            .key
+                            .as_xcp()
+                            .is_some_and(|key| key.response_id() == event.value.id()))
             })
             .find_map(|series| {
                 series
@@ -439,6 +482,9 @@ impl StoreState {
     /// Data-time age plus idle time, so a silent source also goes stale.
     #[must_use]
     pub fn effective_age(&self, series: &Series) -> Option<f64> {
+        if series.meta.key.as_xcp().is_some() && !self.xcp_active() {
+            return series.latest().map(|_| f64::INFINITY);
+        }
         self.age_of(series).map(|age| age + self.idle_s())
     }
 
@@ -504,6 +550,7 @@ impl StoreState {
         self.data_generation = self.data_generation.wrapping_add(1);
         self.series.clear();
         self.session = None;
+        self.xcp = None;
         self.counters = Counters::default();
         self.origin = None;
         self.newest_t = None;
@@ -535,12 +582,17 @@ impl StoreState {
                 .find(|slot| self.series.iter().all(|series| series.meta.color != *slot))
                 .unwrap_or(0);
         }
+        let artifact_revision = if key.as_xcp().is_some() {
+            self.xcp.as_ref()?.generation()
+        } else {
+            self.artifact_revision
+        };
         let qualified = self.session.map(|session| MeasurementKey {
             source: MeasurementSourceId {
                 session,
                 source: SourceId::new(bus.source),
                 channel: ChannelId::new(bus.channel),
-                artifact_revision: self.artifact_revision,
+                artifact_revision,
                 data_generation: self.data_generation,
             },
             object: key.clone(),
@@ -548,6 +600,123 @@ impl StoreState {
         self.series
             .push(Series::new(meta, bus, self.capacity, qualified));
         Some(self.series.len() - 1)
+    }
+
+    fn project_time(&mut self, timestamp: EventTimestamp) -> Option<f64> {
+        let Some(ns) = timestamp.elapsed_ns() else {
+            self.counters.untimed += 1;
+            return None;
+        };
+        let domain = timestamp.domain;
+        let (origin_domain, origin_ns) = *self.origin.get_or_insert((domain, ns));
+        if domain != origin_domain {
+            self.counters.clock_mismatch += 1;
+            return None;
+        }
+        let Some(relative) = ns.checked_sub(origin_ns) else {
+            self.counters.out_of_order += 1;
+            return None;
+        };
+        Some(relative as f64 / 1e9)
+    }
+
+    /// Routes typed data from an already verified XCP provider into the same
+    /// selected series and shared sample budget as CAN/DBC.
+    fn process_xcp(&mut self, batch: XcpBatch) {
+        self.counters.provider_dropped_samples += batch.dropped;
+        if !batch.acquisition.is_active() {
+            self.counters.foreign_samples += batch.samples.len() as u64;
+            return;
+        }
+        if self
+            .xcp
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &batch.acquisition))
+        {
+            self.series.retain(|series| series.meta.key.as_xcp().is_none());
+            self.xcp = Some(Arc::clone(&batch.acquisition));
+        }
+        let Some(session) = self.session else {
+            return;
+        };
+        for (index, observation) in batch.samples {
+            let Some(descriptor) = batch.acquisition.descriptors().get(index) else {
+                self.counters.foreign_samples += 1;
+                continue;
+            };
+            let SampleProvenance::XcpDaq {
+                event_id,
+                channel,
+                origin,
+                ..
+            } = observation.provenance
+            else {
+                self.counters.foreign_samples += 1;
+                continue;
+            };
+            if origin.signal != index as u64 + 1 {
+                self.counters.foreign_samples += 1;
+                continue;
+            }
+            let Some(key) = self
+                .selection
+                .iter()
+                .find(|meta| meta.key.as_xcp() == Some(&descriptor.key))
+                .map(|meta| meta.key.clone())
+            else {
+                continue;
+            };
+            let Some(t) = self.project_time(observation.timestamp) else {
+                continue;
+            };
+            self.newest_t = Some(self.newest_t.map_or(t, |newest| newest.max(t)));
+            self.last_frame = Some(Instant::now());
+            let bus = Bus {
+                source: event_id.source.get(),
+                channel: channel.get(),
+            };
+            let observed_key = MeasurementKey {
+                source: MeasurementSourceId {
+                    session,
+                    source: event_id.source,
+                    channel,
+                    artifact_revision: batch.acquisition.generation(),
+                    data_generation: self.data_generation,
+                },
+                object: descriptor.key.clone().into_object(),
+            };
+            // Reject invalid routes before allocating a new history ring.
+            if MeasurementSample::bind(&observed_key, &observed_key, &observation).is_none() {
+                self.counters.foreign_samples += 1;
+                continue;
+            }
+            let Some(series_index) = self.series_index(&key, bus) else {
+                continue;
+            };
+            let series = &mut self.series[series_index];
+            if series.measurement_key().is_none_or(|expected| {
+                MeasurementSample::bind(expected, &observed_key, &observation).is_none()
+            }) {
+                self.counters.foreign_samples += 1;
+                continue;
+            }
+            let sample = Sample {
+                observation,
+                t,
+                label: NO_LABEL,
+            };
+            if !sample.valid() {
+                self.counters.decode_errors += 1;
+            }
+            match series.push(sample) {
+                PushOutcome::Stored => self.counters.decoded_samples += 1,
+                PushOutcome::Evicted => {
+                    self.counters.decoded_samples += 1;
+                    self.counters.evicted_samples += 1;
+                }
+                PushOutcome::OutOfOrder => self.counters.out_of_order += 1,
+            }
+        }
     }
 }
 
@@ -612,21 +781,10 @@ impl Decoder {
             let t = if let Some(ns) = timeline_ns.and_then(|times| times.get(position)) {
                 *ns as f64 / 1e9
             } else {
-                let Some(ns) = event.timestamp.elapsed_ns() else {
-                    state.counters.untimed += 1;
+                let Some(t) = state.project_time(event.timestamp) else {
                     continue;
                 };
-                let domain = event.timestamp.domain;
-                let (origin_domain, origin_ns) = *state.origin.get_or_insert((domain, ns));
-                if domain != origin_domain {
-                    state.counters.clock_mismatch += 1;
-                    continue;
-                }
-                let Some(relative) = ns.checked_sub(origin_ns) else {
-                    state.counters.out_of_order += 1;
-                    continue;
-                };
-                relative as f64 / 1e9
+                t
             };
             state.newest_t = Some(state.newest_t.map_or(t, |newest| newest.max(t)));
             let frame = &event.value;
@@ -743,6 +901,7 @@ struct Chunk {
     events: Vec<Observed<CanFrame>>,
     /// Optional caller-defined time axis in nanoseconds, one per event.
     timeline_ns: Option<Vec<u64>>,
+    xcp: Option<XcpBatch>,
 }
 
 struct Shared {
@@ -753,6 +912,7 @@ struct Shared {
     next_producer: AtomicU64,
     producers: [AtomicU64; 2],
     queue_dropped: AtomicU64,
+    queue_dropped_samples: AtomicU64,
     shutdown: AtomicBool,
 }
 
@@ -760,6 +920,7 @@ impl Shared {
     fn reset_locked(&self, state: &mut StoreState) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.queue_dropped.store(0, Ordering::SeqCst);
+        self.queue_dropped_samples.store(0, Ordering::SeqCst);
         state.reset_data();
     }
 
@@ -874,12 +1035,43 @@ impl SignalFeed {
         self.send(producer, epoch, events, Some(times));
     }
 
-    fn accepts(&self, producer: Producer, epoch: u64) -> bool {
+    fn accepts_owner(&self, producer: Producer, epoch: u64) -> bool {
         !self.shared.shutdown.load(Ordering::SeqCst)
-            && self.shared.selected.load(Ordering::Relaxed) != 0
             && self.shared.active_origin(self.origin)
             && self.shared.owns(self.origin, producer)
             && self.shared.epoch.load(Ordering::SeqCst) == epoch
+    }
+
+    fn accepts(&self, producer: Producer, epoch: u64) -> bool {
+        self.shared.selected.load(Ordering::Relaxed) != 0 && self.accepts_owner(producer, epoch)
+    }
+
+    /// Offers a typed DAQ batch from the actual live session. Catalog
+    /// discovery works even before a view selects a signal; no request is
+    /// sent to the ECU and the producer never waits for the UI.
+    pub fn submit_xcp(&self, batch: XcpBatch) {
+        let Some(producer) = self.producer else {
+            return;
+        };
+        let epoch = self.shared.epoch.load(Ordering::SeqCst);
+        if self.origin != FeedOrigin::Live
+            || !self.accepts_owner(producer, epoch)
+            || !batch.acquisition.is_active()
+        {
+            return;
+        }
+        let count = (batch.samples.len() as u64).saturating_add(batch.dropped);
+        let chunk = Chunk {
+            epoch,
+            origin: self.origin,
+            producer,
+            events: Vec::new(),
+            timeline_ns: None,
+            xcp: Some(batch),
+        };
+        if self.sender.try_send(chunk).is_err() && self.accepts_owner(producer, epoch) {
+            self.shared.queue_dropped_samples.fetch_add(count, Ordering::Relaxed);
+        }
     }
 
     fn admission(&self) -> Option<(Producer, u64)> {
@@ -905,6 +1097,7 @@ impl SignalFeed {
             producer,
             events,
             timeline_ns,
+            xcp: None,
         };
         match self.sender.try_send(chunk) {
             Ok(()) => {}
@@ -966,6 +1159,7 @@ impl SignalHub {
             next_producer: AtomicU64::new(1),
             producers: [AtomicU64::new(0), AtomicU64::new(0)],
             queue_dropped: AtomicU64::new(0),
+            queue_dropped_samples: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CHUNKS);
@@ -1031,6 +1225,7 @@ impl SignalHub {
     pub fn counters(&self) -> Counters {
         let mut counters = lock(&self.shared.state).counters();
         counters.queue_dropped_frames = self.shared.queue_dropped.load(Ordering::Relaxed);
+        counters.queue_dropped_samples = self.shared.queue_dropped_samples.load(Ordering::Relaxed);
         counters
     }
 }
@@ -1062,7 +1257,11 @@ fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
             continue;
         }
         state.session = Some(chunk.producer.session);
-        decoder.process_timed(&mut state, &chunk.events, chunk.timeline_ns.as_deref());
+        if let Some(batch) = chunk.xcp {
+            state.process_xcp(batch);
+        } else {
+            decoder.process_timed(&mut state, &chunk.events, chunk.timeline_ns.as_deref());
+        }
     }
 }
 
@@ -1611,6 +1810,7 @@ mod tests {
                 producer: old_producer,
                 events: virtual_frames(2),
                 timeline_ns: None,
+                xcp: None,
             })
             .unwrap_or_else(|_| panic!("fixture queue full"));
         fresh.submit(&virtual_frames(1));
@@ -1667,6 +1867,7 @@ mod tests {
             next_producer: AtomicU64::new(1),
             producers: [AtomicU64::new(0), AtomicU64::new(0)],
             queue_dropped: AtomicU64::new(0),
+            queue_dropped_samples: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         });
         let feed = SignalFeed {
