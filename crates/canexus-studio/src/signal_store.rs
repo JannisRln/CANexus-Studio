@@ -107,6 +107,9 @@ impl Sample {
             Some(MeasurementScalar::Signed(value)) => value.to_string(),
             Some(MeasurementScalar::Unsigned(value)) => format!("{value} (0x{value:X})"),
             Some(MeasurementScalar::Float(value)) => value.to_string(),
+            Some(MeasurementScalar::Float32Bits(bits)) => f32::from_bits(bits).to_string(),
+            Some(MeasurementScalar::Float64Bits(bits)) => f64::from_bits(bits).to_string(),
+            Some(MeasurementScalar::Bool(value)) => value.to_string(),
             None => String::new(),
         }
     }
