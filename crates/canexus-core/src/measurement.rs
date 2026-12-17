@@ -6,6 +6,7 @@
 
 pub mod history;
 pub mod subscriptions;
+pub mod xcp;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +19,7 @@ use crate::{
     },
     event::{ChannelId, EventDirection, Observed, RawEventId},
     time::EventTimestamp,
+    xcp::{daq::EcuTimestamp, scalar::RawValue},
     SourceId,
 };
 
@@ -41,6 +43,8 @@ pub struct DbcSignalKey {
 pub enum MeasurementObjectKey {
     /// A signal decoded from CAN/CAN FD using a DBC definition.
     Dbc(DbcSignalKey),
+    /// A resolved logical XCP measurement object, independent of ECU addresses.
+    Xcp(xcp::XcpSignalKey),
 }
 
 impl MeasurementObjectKey {
@@ -59,6 +63,16 @@ impl MeasurementObjectKey {
     pub fn as_dbc(&self) -> Option<&DbcSignalKey> {
         match self {
             Self::Dbc(key) => Some(key),
+            Self::Xcp(_) => None,
+        }
+    }
+
+    /// Returns the XCP-specific identity only for XCP objects.
+    #[must_use]
+    pub fn as_xcp(&self) -> Option<&xcp::XcpSignalKey> {
+        match self {
+            Self::Dbc(_) => None,
+            Self::Xcp(key) => Some(key),
         }
     }
 
@@ -73,6 +87,7 @@ impl MeasurementObjectKey {
     pub fn name(&self) -> &str {
         match self {
             Self::Dbc(key) => &key.signal,
+            Self::Xcp(key) => key.name(),
         }
     }
 
@@ -81,6 +96,7 @@ impl MeasurementObjectKey {
     pub fn source_label(&self) -> String {
         match self {
             Self::Dbc(key) => format!("DBC #{}", key.dbc.get()),
+            Self::Xcp(key) => key.source_label(),
         }
     }
 }
@@ -149,6 +165,12 @@ pub enum MeasurementScalar {
     Unsigned(u64),
     /// Floating-point value.
     Float(f64),
+    /// Original binary32 bit pattern (including NaN payload and signed zero).
+    Float32Bits(u32),
+    /// Original binary64 bit pattern.
+    Float64Bits(u64),
+    /// Canonical target boolean.
+    Bool(bool),
 }
 
 impl MeasurementScalar {
@@ -159,6 +181,9 @@ impl MeasurementScalar {
             Self::Signed(value) => value as f64,
             Self::Unsigned(value) => value as f64,
             Self::Float(value) => value,
+            Self::Float32Bits(bits) => f64::from(f32::from_bits(bits)),
+            Self::Float64Bits(bits) => f64::from_bits(bits),
+            Self::Bool(value) => f64::from(u8::from(value)),
         }
     }
 
@@ -168,7 +193,7 @@ impl MeasurementScalar {
         match self {
             Self::Signed(value) => Some(value),
             Self::Unsigned(value) => i64::try_from(value).ok(),
-            Self::Float(_) => None,
+            Self::Float(_) | Self::Float32Bits(_) | Self::Float64Bits(_) | Self::Bool(_) => None,
         }
     }
 }
@@ -179,6 +204,18 @@ impl From<DbcSignalRaw> for MeasurementScalar {
             DbcSignalRaw::Integer(DbcRawValue::Signed(value)) => Self::Signed(value),
             DbcSignalRaw::Integer(DbcRawValue::Unsigned(value)) => Self::Unsigned(value),
             DbcSignalRaw::Float(value) => Self::Float(value),
+        }
+    }
+}
+
+impl From<RawValue> for MeasurementScalar {
+    fn from(raw: RawValue) -> Self {
+        match raw {
+            RawValue::Unsigned(value) => Self::Unsigned(value),
+            RawValue::Signed(value) => Self::Signed(value),
+            RawValue::Float32Bits(bits) => Self::Float32Bits(bits),
+            RawValue::Float64Bits(bits) => Self::Float64Bits(bits),
+            RawValue::Bool(value) => Self::Bool(value),
         }
     }
 }
@@ -199,6 +236,8 @@ pub enum MeasurementReading {
     },
     /// Decoding or value validation failed.
     Invalid,
+    /// The raw value was decoded, but its physical conversion is invalid.
+    InvalidRaw(MeasurementScalar),
     /// Expected update did not arrive within its configured freshness policy.
     Stale,
     /// The provider or object is unavailable.
@@ -222,6 +261,7 @@ impl MeasurementReading {
     pub fn raw(self) -> Option<MeasurementScalar> {
         match self {
             Self::Valid { raw, .. } => raw,
+            Self::InvalidRaw(raw) => Some(raw),
             _ => None,
         }
     }
@@ -234,6 +274,21 @@ impl MeasurementReading {
             _ => None,
         }
     }
+}
+
+/// Provenance of a negotiated XCP DAQ field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XcpDaqOrigin {
+    /// Actual DAQ list number.
+    pub list: u16,
+    /// ODT ordinal in the acknowledged layout.
+    pub odt: usize,
+    /// ECU event channel.
+    pub event: u16,
+    /// Plan-local signal identity, never an address or persistent selector.
+    pub signal: u64,
+    /// Raw, potentially wrapping ECU timestamp; not correlated to host time.
+    pub ecu_timestamp: Option<EcuTimestamp>,
 }
 
 /// Exact source observation facts, distinct from a projected plot time.
@@ -251,6 +306,17 @@ pub enum SampleProvenance {
         /// Original receive/transmit direction.
         direction: EventDirection,
     },
+    /// XCP DAQ data from a validated received DTO.
+    XcpDaq {
+        /// Original captured event.
+        event_id: RawEventId,
+        /// Original logical channel.
+        channel: ChannelId,
+        /// Original slave response CAN ID.
+        message: CanId,
+        /// Validated DAQ field and independent ECU clock facts.
+        origin: XcpDaqOrigin,
+    },
 }
 
 impl SampleProvenance {
@@ -258,7 +324,7 @@ impl SampleProvenance {
     #[must_use]
     pub fn can_event_id(self) -> Option<RawEventId> {
         match self {
-            Self::CanFrame { event_id, .. } => Some(event_id),
+            Self::CanFrame { event_id, .. } | Self::XcpDaq { event_id, .. } => Some(event_id),
         }
     }
 }
@@ -328,6 +394,21 @@ impl<'a> MeasurementSample<'a> {
                     && channel == observed_source.channel
                     && message == object.message
             }
+            (
+                MeasurementObjectKey::Xcp(object),
+                SampleProvenance::XcpDaq {
+                    event_id,
+                    channel,
+                    message,
+                    ..
+                },
+            ) => {
+                event_id.source == observed_source.source
+                    && channel == observed_source.channel
+                    && channel == object.channel()
+                    && message == object.response_id()
+            }
+            _ => false,
         };
         matches.then_some(Self { key, observation })
     }
