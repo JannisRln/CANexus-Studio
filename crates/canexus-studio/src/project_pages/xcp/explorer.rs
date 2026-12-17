@@ -686,7 +686,11 @@ impl XcpView {
                 "{} templates · {} logical entries · {} · generation {} · build {}",
                 index.templates,
                 index.scanned,
-                if index.disk_cached { "SSD cache" } else { "Built index" },
+                if index.disk_cached {
+                    "SSD cache"
+                } else {
+                    "Built index"
+                },
                 state.elf_generation,
                 page.build_id
                     .as_deref()
@@ -1078,9 +1082,7 @@ impl Explorer {
             let resolving = self.target.is_some();
             if row.concrete_path.is_some() {
                 let dimensions = page.index.array_dimensions(id);
-                if self.array_focus != Some(id)
-                    || self.array_indices.len() != dimensions.len()
-                {
+                if self.array_focus != Some(id) || self.array_indices.len() != dimensions.len() {
                     self.array_focus = Some(id);
                     self.array_indices = vec![String::new(); dimensions.len()];
                 }
@@ -1089,7 +1091,11 @@ impl Explorer {
                 {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("Index {} (0–{})", dimension + 1, length - 1));
-                        ui.add(egui::TextEdit::singleline(input).desired_width(90.0).char_limit(20));
+                        ui.add(
+                            egui::TextEdit::singleline(input)
+                                .desired_width(90.0)
+                                .char_limit(20),
+                        );
                     });
                 }
                 let indices: Option<Vec<u64>> = self

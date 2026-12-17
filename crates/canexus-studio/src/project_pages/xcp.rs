@@ -448,7 +448,11 @@ pub(crate) fn release_idle_indices(force: bool) {
                 return false;
             };
             if let Ok(mut state) = runtime.try_borrow_mut() {
-                if force || state.last_index_use.is_some_and(|at| at.elapsed() >= INDEX_IDLE) {
+                if force
+                    || state
+                        .last_index_use
+                        .is_some_and(|at| at.elapsed() >= INDEX_IDLE)
+                {
                     state.job = None;
                     state.page = None;
                     state.last_index_use = None;

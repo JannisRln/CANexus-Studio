@@ -208,7 +208,10 @@ fn shared_signals(
     progress: &Progress,
     build: impl FnOnce() -> engine::Result<SignalIndex>,
 ) -> engine::Result<Arc<SignalIndex>> {
-    let key = (project.instance.project_file().to_owned(), source.content_hash);
+    let key = (
+        project.instance.project_file().to_owned(),
+        source.content_hash,
+    );
     let mut shared = SHARED_INDICES
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()

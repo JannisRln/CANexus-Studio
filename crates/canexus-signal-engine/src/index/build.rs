@@ -483,9 +483,9 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
         // array definition visible, but do not invent elements from impossible
         // bounds (e.g. a 32-bit all-ones upper bound on a multi-byte element).
         if matches!(ty.address_size, 1 | 2 | 4 | 8)
-            && catalog.type_byte_size(ty.id).is_ok_and(|bytes| {
-                u128::from(bytes) > (1u128 << (u32::from(ty.address_size) * 8))
-            })
+            && catalog
+                .type_byte_size(ty.id)
+                .is_ok_and(|bytes| u128::from(bytes) > (1u128 << (u32::from(ty.address_size) * 8)))
         {
             self.ix.complete = false;
             return Ok(());
