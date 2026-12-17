@@ -216,7 +216,9 @@ pub enum TypeShape<'a> {
     Base {
         encoding: u16,
     },
-    Aggregate { kind: Kind },
+    Aggregate {
+        kind: Kind,
+    },
     Array {
         dimensions: Vec<u64>,
         element: DieId,
@@ -617,11 +619,7 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
     }
 
     /// Validate a direct member by its DIE, including unnamed members.
-    pub fn member_by_id(
-        &self,
-        owner: DieId,
-        member: DieId,
-    ) -> Result<MemberStorage, LayoutError> {
+    pub fn member_by_id(&self, owner: DieId, member: DieId) -> Result<MemberStorage, LayoutError> {
         let (owner, _) = self.definition(owner)?;
         let member = self.catalog.get(member).ok_or(ResolveError::Missing)?;
         if !matches!(owner.kind, Kind::Structure | Kind::Class | Kind::Union)
@@ -791,7 +789,9 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         if active.len() >= 64 || active.contains(&id) {
             return Err(ResolveError::ReferenceCycleOrLimit.into());
         }
-        active.try_reserve(1).map_err(|_| LayoutError::AllocationFailed)?;
+        active
+            .try_reserve(1)
+            .map_err(|_| LayoutError::AllocationFailed)?;
         active.push(id);
         let layout = self.layout(id)?;
         match layout.shape {
@@ -806,23 +806,38 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
                         }
                         continue;
                     }
-                    let (type_id, start, width) = match self.member_by_id(layout.definition, child.id)? {
-                        MemberStorage::Bytes(member) => (
-                            member.type_id,
-                            member.byte_offset.checked_mul(8).ok_or(LayoutError::OutOfRange)?,
-                            member.byte_size.checked_mul(8).ok_or(LayoutError::OutOfRange)?,
-                        ),
-                        MemberStorage::Bits { type_id, layout, .. } => (
-                            type_id,
-                            layout.byte_offset().checked_mul(8)
-                                .and_then(|offset| offset.checked_add(u64::from(layout.first_bit())))
-                                .ok_or(LayoutError::OutOfRange)?,
-                            u64::from(layout.bit_size()),
-                        ),
-                    };
+                    let (type_id, start, width) =
+                        match self.member_by_id(layout.definition, child.id)? {
+                            MemberStorage::Bytes(member) => (
+                                member.type_id,
+                                member
+                                    .byte_offset
+                                    .checked_mul(8)
+                                    .ok_or(LayoutError::OutOfRange)?,
+                                member
+                                    .byte_size
+                                    .checked_mul(8)
+                                    .ok_or(LayoutError::OutOfRange)?,
+                            ),
+                            MemberStorage::Bits {
+                                type_id, layout, ..
+                            } => (
+                                type_id,
+                                layout
+                                    .byte_offset()
+                                    .checked_mul(8)
+                                    .and_then(|offset| {
+                                        offset.checked_add(u64::from(layout.first_bit()))
+                                    })
+                                    .ok_or(LayoutError::OutOfRange)?,
+                                u64::from(layout.bit_size()),
+                            ),
+                        };
                     let end = start.checked_add(width).ok_or(LayoutError::OutOfRange)?;
                     if kind != Kind::Union {
-                        ranges.try_reserve(1).map_err(|_| LayoutError::AllocationFailed)?;
+                        ranges
+                            .try_reserve(1)
+                            .map_err(|_| LayoutError::AllocationFailed)?;
                         ranges.push((start, end));
                     }
                     self.validate_at(type_id, active, complete)?;
@@ -841,12 +856,16 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
                 }
             }
             TypeShape::Reference { referent } => {
-                self.catalog.get(reference(referent)?).ok_or(ResolveError::Missing)?;
+                self.catalog
+                    .get(reference(referent)?)
+                    .ok_or(ResolveError::Missing)?;
             }
             _ => {}
         }
         active.pop();
-        complete.try_reserve(1).map_err(|_| LayoutError::AllocationFailed)?;
+        complete
+            .try_reserve(1)
+            .map_err(|_| LayoutError::AllocationFailed)?;
         complete.insert(id.0);
         Ok(())
     }
@@ -894,8 +913,14 @@ mod tests {
         }
         let little = IntegerLayout::new(2, false, ByteOrder::LittleEndian).unwrap();
         let big = IntegerLayout::new(2, false, ByteOrder::BigEndian).unwrap();
-        assert_eq!(little.decode(&[0x34, 0x12]), Ok(IntegerValue::Unsigned(0x1234)));
-        assert_eq!(big.decode(&[0x12, 0x34]), Ok(IntegerValue::Unsigned(0x1234)));
+        assert_eq!(
+            little.decode(&[0x34, 0x12]),
+            Ok(IntegerValue::Unsigned(0x1234))
+        );
+        assert_eq!(
+            big.decode(&[0x12, 0x34]),
+            Ok(IntegerValue::Unsigned(0x1234))
+        );
         assert_eq!(
             IntegerLayout::new(3, false, ByteOrder::LittleEndian),
             Err(LayoutError::Unsupported)
