@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-043 — Canonical firmware integer and bitfield types (2026-12-17)
+
+- In Progress; owner/session: ChatGPT; branch `feat/DEV-043-canonical-firmware-types`; base `4721ab7d`. Scope: `canexus-firmware-debug` DWARF facts, canonical type and read-only codec APIs, independent fixtures; REQ-FW-001/004/005/006/010 and F01/F03/F04/F05 partial. Reuse the parser extracted by #505; no changes to DEV-044, project schema, XCP permission, physical access or external provider ABI. Exact-head platform CI and independent review required; no requirement status promotion.
+
 ## DEV-045 — Isolated Signal Engine and Studio integration (2026-12-16)
 
 - In Progress; owner/session: Claude Code session; branch `claude/ecstatic-ramanujan-9tkjxs`; base PR #502 (`d47b5d8`), merged with main `2fcaa31`. Owned scope: new crates `canexus-firmware-debug` and `canexus-signal-engine`, Core `symbol_search`/`xcp` re-exports and removal of `xcp::hierarchy`, Studio `project_pages/xcp/symbol_index.rs`, `resolution.rs`, `explorer.rs` and XCP tests. No authorization, gate, transport or persistence-format change. Issue #501; REQ-XCP-UX-004/005/014/019, REQ-ELF-002/003. [Architecture and evidence](DEV-045-signal-engine.md).
