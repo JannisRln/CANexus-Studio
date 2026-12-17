@@ -1615,6 +1615,52 @@ mod tests {
     use crate::recording_fixtures::{first_segment, frame, record, STEP_NS};
     use std::time::Instant;
 
+    #[test]
+    fn recorded_bus_history_preserves_original_event_and_honours_cancel() {
+        use canexus_core::{
+            can::bus_event::{CanBusEvent, CanErrorKind},
+            event::{EventDirection, RawEventId},
+            ingest::BatchBudget,
+            recording::bus_events::BusEventRecorder,
+            time::{
+                ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality,
+                TimestampResolution,
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = BusEventRecorder::start(dir.path(), &BatchBudget::new(1_048_576)).unwrap();
+        let event = Observed {
+            id: RawEventId {
+                source: SourceId::new(9),
+                sequence: 17,
+            },
+            channel: ChannelId::new(2),
+            timestamp: EventTimestamp::new(
+                1234,
+                ClockDomainId::new(8),
+                TimestampResolution::new(1000, 1).unwrap(),
+                TimestampOrigin::Hardware,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction: EventDirection::Rx,
+            value: CanBusEvent::ErrorFrame {
+                kind: CanErrorKind::Stuff,
+            },
+        };
+        assert!(recorder.try_submit(event));
+        assert_eq!(recorder.finish(Duration::from_secs(5)).unwrap(), 1);
+        let path = dir.path().join(BUS_EVENT_FILE);
+        let cancel = CancelToken::new();
+        let events = read_bus_history(&path, &cancel).unwrap();
+        assert_eq!(&*events.events, &[event]);
+        assert_eq!(events.evicted, 0);
+        cancel.cancel();
+        assert!(matches!(
+            read_bus_history(&path, &cancel),
+            Err(OpenError::Cancelled)
+        ));
+    }
+
     fn open(path: &Path) -> Result<OpenedRecording, OpenError> {
         open_recording(path, &CancelToken::new(), &Arc::new(Progress::default()))
     }
