@@ -139,10 +139,7 @@ impl ViewportGeometry {
                 .scale
                 .px_to_pt(self.scale.pt_to_px(self.outer.left()))
                 - parent.inner.left(),
-            parent
-                .scale
-                .px_to_pt(self.scale.pt_to_px(self.outer.top()))
-                - parent.inner.top(),
+            parent.scale.px_to_pt(self.scale.pt_to_px(self.outer.top())) - parent.inner.top(),
         ];
         relative
             .iter()
@@ -652,10 +649,7 @@ mod tests {
     fn geometry(position: [f32; 2], native: f32, zoom: f32) -> ViewportGeometry {
         let scale = DesktopScale::new(native, zoom).unwrap();
         let outer = egui::Rect::from_min_size(
-            egui::pos2(
-                scale.px_to_pt(position[0]),
-                scale.px_to_pt(position[1]),
-            ),
+            egui::pos2(scale.px_to_pt(position[0]), scale.px_to_pt(position[1])),
             egui::vec2(480.0, 360.0),
         );
         ViewportGeometry::new(outer, outer, scale).unwrap()
