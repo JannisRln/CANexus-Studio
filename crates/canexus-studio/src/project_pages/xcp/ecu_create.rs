@@ -179,13 +179,7 @@ impl Draft {
                 ) {
                     self.error = Some(error);
                 }
-                if let Err(error) = self.a2l.show(
-                    ui,
-                    &directory,
-                    "A2L",
-                    "Choose A2L",
-                    &["a2l"],
-                ) {
+                if let Err(error) = self.a2l.show(ui, &directory, "A2L", "Choose A2L", &["a2l"]) {
                     self.error = Some(error);
                 }
                 ui.separator();
