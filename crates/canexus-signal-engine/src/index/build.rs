@@ -479,6 +479,17 @@ impl<'c, 'e> Walk<'c, 'e, '_> {
             self.ix.complete = false;
             return Ok(());
         }
+        // A declared object cannot exceed the target address space. Keep the
+        // array definition visible, but do not invent elements from impossible
+        // bounds (e.g. a 32-bit all-ones upper bound on a multi-byte element).
+        if matches!(ty.address_size, 1 | 2 | 4 | 8)
+            && catalog.type_byte_size(ty.id).is_ok_and(|bytes| {
+                u128::from(bytes) > (1u128 << (u32::from(ty.address_size) * 8))
+            })
+        {
+            self.ix.complete = false;
+            return Ok(());
+        }
         if item.keyed {
             self.key.steps.push(Step::Element {
                 ordinals: vec![0; lengths.len()],

@@ -24,7 +24,7 @@ use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CXSIGIX\0";
 /// On-disk format version; bump on any layout or semantic change.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// Default upper bound for a cache file that will be read.
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 << 30;
 

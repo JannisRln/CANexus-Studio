@@ -87,6 +87,7 @@ pub(super) struct Request {
 #[derive(Clone, Debug)]
 pub(super) struct Row {
     pub name: String,
+    pub concrete_path: Option<String>,
     pub leaf: String,
     pub ty: String,
     pub address: String,
@@ -208,10 +209,15 @@ impl Index {
 
     /// Materializes one row, computing access facts from the catalog.
     pub fn row(&self, id: usize) -> Option<Row> {
+        self.row_mode(id, false)
+    }
+
+    fn row_mode(&self, id: usize, generic: bool) -> Option<Row> {
         let signals = self.signals();
         if let Some(entry) = self.annotations.descriptive(id as u64) {
             return Some(Row {
                 name: entry.name.clone(),
+                concrete_path: None,
                 leaf: entry.name.clone(),
                 ty: "A2L".into(),
                 address: String::new(),
@@ -222,6 +228,22 @@ impl Index {
             });
         }
         let meta = signals.metadata(self.id(id)).ok()?;
+        if generic {
+            let (path, leaf) = signals.generic_path(self.id(id)).ok()?;
+            if path != meta.path {
+                return Some(Row {
+                    leaf: path[leaf..].to_owned(),
+                    name: path,
+                    concrete_path: Some(meta.path),
+                    ty: meta.type_name,
+                    address: String::new(),
+                    selection: None,
+                    facts: Err("Choose concrete array indices first".into()),
+                    depth: meta.depth,
+                    expandable: meta.expandable,
+                });
+            }
+        }
         let selection = meta
             .selector
             .clone()
@@ -234,6 +256,7 @@ impl Index {
             meta.expandable,
         );
         Some(Row {
+            concrete_path: None,
             leaf: meta.leaf().to_owned(),
             ty: meta.type_name,
             address: meta
@@ -369,26 +392,10 @@ impl Index {
         {
             return Err("ECU and artifact mismatch".into());
         }
-        if !self.complete {
-            return Err("Incomplete hierarchy · exact identity unverified".into());
-        }
-        let ids = self.find(&s.label());
-        if ids.is_empty() {
-            return Err("Missing variable or member".into());
-        }
-        let mut exact = ids
-            .into_iter()
-            .filter_map(|id| self.row(id))
-            .filter(|r| r.selection.as_ref().is_some_and(|key| key.key() == s.key()));
-        let row = exact
-            .next()
-            .ok_or("Missing exact scope or compilation unit")?;
-        if exact.next().is_some() {
-            return Err("Ambiguous variable".into());
-        }
-        let facts = row.facts.clone()?;
-        s.compatible(&facts)?;
-        Ok(facts)
+        // The full DWARF catalog, not the presentation hierarchy, proves the
+        // exact root/unit/scope and each member/element step. Unsupported
+        // unrelated subtrees must not disable an otherwise proven selector.
+        scalar_facts(self.catalog.borrow_dependent(), s)
     }
 }
 
@@ -467,6 +474,7 @@ pub(super) fn inspect(
         };
         let row = index.row(input.ordinal as usize).unwrap_or_else(|| Row {
             name: input.path.to_owned(),
+            concrete_path: None,
             leaf: input.leaf.to_owned(),
             ty: input.type_name.to_owned(),
             address: String::new(),
@@ -480,7 +488,30 @@ pub(super) fn inspect(
     };
     let mut search = SearchQuery::new(&request.filter, &view.options);
     search.access = view.access.into();
-    search.only = view.only_favorites.then_some(&favorites);
+    // Numeric subscripts request an exact concrete path. Otherwise search
+    // the generic hierarchy; a wildcard result is never a binding.
+    let explicit = view.options.mode != engine::SearchMode::Regex
+        && request
+            .filter
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'[' && w[1].is_ascii_digit());
+    let concrete: BTreeSet<u64> = if explicit {
+        index
+            .find(&request.filter)
+            .into_iter()
+            .map(|id| id as u64)
+            .filter(|id| !view.only_favorites || favorites.contains(id))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    search.generic_arrays = !explicit && !view.only_favorites;
+    search.only = if explicit {
+        Some(&concrete)
+    } else {
+        view.only_favorites.then_some(&favorites)
+    };
     search.annotations = Some(&index.annotations);
     search.context = view
         .ecu
@@ -499,7 +530,7 @@ pub(super) fn inspect(
     let filtered = view.filtered(&request.filter);
     let mut outline = BTreeSet::new();
     let mut retained = BTreeSet::new();
-    let (total, candidates) = if view.tree(&request.filter) {
+    let (total, candidates) = if view.tree(&request.filter) && search.only.is_none() {
         let expanded: BTreeSet<u64> = view.expanded.iter().map(|&id| id as u64).collect();
         let collapsed: BTreeSet<u64> = view.collapsed.iter().map(|&id| id as u64).collect();
         let tree = index
@@ -583,7 +614,9 @@ pub(super) fn inspect(
         if progress.cancel.is_cancelled() {
             return Err(cancelled.into());
         }
-        if let Some(row) = index.row(id) {
+        if let Some(row) =
+            index.row_mode(id, search.generic_arrays && !request.marked.contains(&id))
+        {
             rows.insert(id, row);
         }
     }
