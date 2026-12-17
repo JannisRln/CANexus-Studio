@@ -1293,7 +1293,10 @@ impl<T> Subscriber<T> {
             first_timestamp: Some(first.timestamp),
             last_timestamp: Some(last.timestamp),
             channel: self.channel.or_else(|| {
-                events.iter().all(|event| event.channel == first.channel).then_some(first.channel)
+                events
+                    .iter()
+                    .all(|event| event.channel == first.channel)
+                    .then_some(first.channel)
             }),
         });
     }
