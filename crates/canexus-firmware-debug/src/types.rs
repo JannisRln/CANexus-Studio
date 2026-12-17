@@ -3,7 +3,10 @@
 //! The existing DWARF catalog remains the only raw graph. These checked views
 //! never derive target layout from the host ABI and confer no XCP access.
 
-use crate::dwarf::{is_declaration, Catalog, DieId, Fact, Kind, Node, Number, ResolveError};
+use crate::dwarf::{
+    is_declaration, ArtifactContext, Catalog, CompilationContext, DieId, Fact, Kind, Node, Number,
+    ResolveError,
+};
 use crate::selector::{Cursor, ResolutionError, Step, SymbolKey};
 use crate::ByteOrder;
 use std::collections::HashSet;
@@ -236,8 +239,8 @@ pub enum TypeShape<'a> {
 pub struct TypeLayout<'a> {
     pub selected: DieId,
     pub definition: DieId,
-    pub compilation_unit: DieId,
-    pub dwarf_version: u16,
+    pub compilation_unit: CompilationContext<'a>,
+    pub artifact: ArtifactContext,
     pub byte_size: u64,
     pub byte_order: ByteOrder,
     pub alignment: Option<u64>,
@@ -591,8 +594,11 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         Ok(TypeLayout {
             selected: id,
             definition: node.id,
-            compilation_unit: self.unit(node)?,
-            dwarf_version: node.dwarf_version,
+            compilation_unit: *self
+                .catalog
+                .compilation_context(self.unit(node)?)
+                .ok_or(LayoutError::MissingEvidence)?,
+            artifact: self.catalog.artifact_context(),
             byte_size,
             byte_order: self.catalog.byte_order(),
             alignment,
@@ -720,14 +726,19 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
     /// No implicit pointer traversal or live ECU binding is introduced.
     pub fn resolve_symbol(&self, key: &SymbolKey) -> Result<ResolvedSymbol<'elf>, LayoutError> {
         let mut cursor = Cursor::for_selector(self.catalog, key)?;
+        let mut selected_member = None;
         for (index, step) in key.steps.iter().enumerate() {
             if let (true, Step::Member { name }) = (index + 1 == key.steps.len(), step) {
                 let parent = cursor.resolved(self.catalog)?;
+                let member_storage = self.member(parent.selected_type(), name.as_bytes())?;
+                if let MemberStorage::Bytes(member) = member_storage {
+                    selected_member = Some(member.member);
+                }
                 if let MemberStorage::Bits {
                     member,
                     type_id,
                     layout,
-                } = self.member(parent.selected_type(), name.as_bytes())?
+                } = member_storage
                 {
                     let bytes = layout.byte_size() as u64;
                     if layout
@@ -761,7 +772,7 @@ impl<'catalog, 'elf> TypeGraph<'catalog, 'elf> {
         }
         Ok(ResolvedSymbol {
             root: resolved.root().id,
-            member: None,
+            member: selected_member,
             address_candidate: resolved.address_candidate(),
             byte_size: resolved.byte_size(),
             const_qualified: resolved.read_only() || ty.read_only,
