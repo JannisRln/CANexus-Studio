@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-044 — Measurement consumer widget increment (2026-12-18)
+
+- In Progress; owner/session: ChatGPT consumer integration; branch `feat/DEV-044-consumer-widget-bindings`; base `775fa7e80d2d45ea58e37d3ce7d6f830184fc64c`. Owned scope: `canexus-studio/src/signals.rs`, `plot.rs`, `trace_filter_ui.rs`, focused consumer tests and this status entry; REQ-MEAS-020/022/023/024 and REQ-SIG/PLOT partial. The production head has the shared DBC/XCP SignalHub and Core typed observations/registry, but no headless MeasurementService or remaining provider integrations yet. Do not fork acquisition, sample storage, Python or recording contracts; coordinate service, provider and final qualification branches before integrating the full consumer migration. Local checkout TLS trust and Rust toolchain unavailable; exact-head workspace/native CI required. No task or requirement promotion.
+
 ## DEV-008 / DEV-010 / DEV-025 — Inline bus events and system diagnostics (2026-12-17)
 
 - In Progress; owner/session: Trace UX follow-up; branch `fix/DEV-008-inline-bus-events`; base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Owner requests ordinary red Trace rows instead of the independent event strip, no bus-history eviction or routine newer-event label in the Trace header, and accessible queue diagnostics. Scope: typed bus-event retention metadata, capture receiver snapshots, Trace rendering/query presentation, and existing diagnostics window; no TX or recording authorization changes. REQ-TRACE-019/050, REQ-CAN-013 and REQ-UX-024. Local checkout and Rust toolchain unavailable; exact-head CI and native qualification required.
