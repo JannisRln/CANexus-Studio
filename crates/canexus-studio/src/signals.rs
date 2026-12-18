@@ -1356,7 +1356,11 @@ impl SignalWorkspace {
     fn show_xcp_signals(&mut self, ui: &mut egui::Ui, latest: &Live) -> usize {
         let Some(hub) = &self.hub else { return 0 };
         let (mut catalog, active, data_generation) = hub.with_state(|state| {
-            (state.xcp_catalog(), state.xcp_active(), state.data_generation())
+            (
+                state.xcp_catalog(),
+                state.xcp_active(),
+                state.data_generation(),
+            )
         });
         if catalog.is_empty() {
             return 0;
@@ -2143,7 +2147,11 @@ fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
     };
     let source = key.source_label();
     let channel = format!("ch{} channel {}", key.channel().get(), key.channel().get());
-    let route = format!("0x{:X} 0x{:X}", key.request_id().raw(), key.response_id().raw());
+    let route = format!(
+        "0x{:X} 0x{:X}",
+        key.request_id().raw(),
+        key.response_id().raw()
+    );
     token_mask(
         query,
         [
@@ -3233,13 +3241,18 @@ mod tests {
             .as_ref()
             .unwrap()
             .with_state(|state| state.xcp_catalog());
-        assert!(xcp_catalog_matches(&catalog[0], &tokens("speed ECU1 rpm ch1")));
+        assert!(xcp_catalog_matches(
+            &catalog[0],
+            &tokens("speed ECU1 rpm ch1")
+        ));
         assert!(!xcp_catalog_matches(&catalog[0], &tokens("speed bar")));
         for panel in [a, b, c] {
             let bindings = workspace
                 .measurement_drop_bindings(panel, &binding, generation, revision, data_generation)
                 .unwrap();
-            workspace.install_graphics_bindings(panel, bindings).unwrap();
+            workspace
+                .install_graphics_bindings(panel, bindings)
+                .unwrap();
         }
         let graphics = workspace.project_graphics.as_ref().unwrap();
         assert_eq!(graphics.subscriptions.active().len(), 2);
@@ -3299,16 +3312,12 @@ mod tests {
             dropped: 0,
         });
         wait_for(&mut || {
-            workspace
-                .hub
-                .as_ref()
-                .unwrap()
-                .with_state(|state| {
-                    state
-                        .series()
-                        .iter()
-                        .any(|series| !series.samples().is_empty())
-                })
+            workspace.hub.as_ref().unwrap().with_state(|state| {
+                state
+                    .series()
+                    .iter()
+                    .any(|series| !series.samples().is_empty())
+            })
         });
         let keys = HashSet::from([meta.key]);
         let hub = workspace.hub.as_ref().unwrap();
