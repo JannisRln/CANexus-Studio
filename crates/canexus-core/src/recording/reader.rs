@@ -231,6 +231,9 @@ pub struct RecordedFrame {
     /// carries a `canexus-v1` comment; otherwise a synthetic nanosecond
     /// timestamp in clock domain 0 is derived from the block timestamp.
     pub observed: Observed<CanFrame>,
+    /// Original MDF4 source metadata when replaying a native indexed run.
+    /// Other recording sources leave this unset.
+    pub original_provenance: Option<super::mdf4::provenance::OriginalProvenance>,
     /// Replay timeline in nanoseconds (the PCAPNG block timestamp).
     pub timeline_ns: u64,
     /// Byte offset of the block in its file.
@@ -671,6 +674,7 @@ impl<R: Read> PcapNgReader<R> {
                 direction,
                 value: frame,
             },
+            original_provenance: None,
             timeline_ns,
             offset: start,
         }))

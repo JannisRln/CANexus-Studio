@@ -44,6 +44,7 @@ fn frame_at(timeline_ns: u64, n: u64) -> RecordedFrame {
             direction: EventDirection::Rx,
             value: CanFrame::new(id, CanFrameFlags::CLASSIC, 1, &[n as u8]).unwrap(),
         },
+        original_provenance: None,
         timeline_ns,
         offset: n,
     }

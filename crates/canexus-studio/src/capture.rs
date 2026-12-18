@@ -29,7 +29,7 @@ use canexus_core::{
         bus_event::{BusEventRing, BusEventSet},
         CanFrame,
     },
-    event::{ChannelId, EventDirection, Observed},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
@@ -306,10 +306,24 @@ pub struct Snapshot {
     pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
     /// First-frame timestamp per clock, fixed for the capture (REQ-TRACE-015).
     pub(crate) time_origins: crate::trace_format::TimeOrigins,
+    /// Original MDF4 source metadata for frames retained by offline replay.
+    pub(crate) original_provenance: Arc<
+        std::collections::HashMap<
+            (RawEventId, ChannelId),
+            canexus_core::recording::mdf4::provenance::OriginalProvenance,
+        >,
+    >,
+    /// Validated MDF4 calibration results for retained recorded bus events.
+    pub(crate) bus_event_correlations: Arc<
+        std::collections::HashMap<
+            (RawEventId, ChannelId),
+            canexus_core::time::correlation::CorrelatedTimestamp,
+        >,
+    >,
     /// Bus error frames and controller state transitions of this session,
     /// ordered by hardware time (REQ-TRACE-019). Kept beside, never inside,
     /// the frame history. Direct Vector capture also submits these events to
-    /// the separate native recording companion; replay synchronization is not yet available.
+    /// the separate native recording companion; unsupported routes stay independent.
     pub bus_events: BusEventSet,
 }
 
@@ -3064,6 +3078,8 @@ fn publish(
     *output.lock().expect("trace snapshot") = Snapshot {
         rows,
         comparison_rows,
+        original_provenance: Arc::default(),
+        bus_event_correlations: Arc::default(),
         anchors,
         retained: history.stats().retained_events,
         oldest: history.oldest().map(|id| id.sequence),
