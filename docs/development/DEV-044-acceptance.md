@@ -89,3 +89,15 @@ recorder input loss zero. Host arrival rates for first three objects at
 not establish configured device rates. No hardware, capture-loss telemetry,
 durable I/O, allocation counts, full provider utilization or reference SLA.
 DEV-009 reference qualification and full native acceptance remain open.
+
+## Review correction following 02c9663
+
+Independent review identified transient double reservation during full
+replanning. Obsolete histories and queues now drop before replacement
+reservations. full_generation_churn_retires_old_queues_and_preserves_quotas
+tests 32 complete generations. closing_with_undrained_recorder_input_cannot_report_success
+verifies that discarded EverySample input counts as loss and marks
+fail-closed delivery incomplete. Core library rerun 281 passed, 22 ignored.
+The benchmark above predates this correction. Allocator peak during
+replacement still needs instrumentation. Production durable writer
+finalization and controlled native project close remain open.

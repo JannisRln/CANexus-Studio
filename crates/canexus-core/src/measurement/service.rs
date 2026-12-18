@@ -70,8 +70,8 @@ pub struct Metrics {
     pub stale_route_rejections: u64,
 }
 
-/// Retirement returns every pending/discarded delivery (including recordings)
-/// to the control owner rather than silently presenting it as complete.
+/// Retirement reports queue depth at the fence. Undrained EverySample items
+/// are included in loss and force a fail-closed recording to be incomplete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetiredDelivery {
     pub subscription: SubscriptionId,
@@ -90,6 +90,17 @@ struct Delivery<S> {
 }
 
 impl<S: Copy> Delivery<S> {
+    fn retire(mut self, subscription: SubscriptionId) -> RetiredDelivery {
+        if self.mode == DeliveryMode::EverySample && !self.queue.is_empty() {
+            self.status.lost = self.status.lost.saturating_add(self.queue.len() as u64);
+            self.status.failed |= self.overflow == OverflowPolicy::FailClosed;
+        }
+        RetiredDelivery {
+            subscription,
+            status: self.status,
+        }
+    }
+
     fn push(&mut self, sample: S) {
         if self.status.failed {
             self.status.lost = self.status.lost.saturating_add(1);
@@ -222,6 +233,19 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
             .iter()
             .map(|(id, series)| ((series.key.clone(), series.acquisition), *id))
             .collect();
+        // Release obsolete rings before reserving replacements. Retained
+        // plus newly allocated rings never exceed max_acquisitions.
+        let retained: std::collections::HashSet<_> = self
+            .registry
+            .active()
+            .iter()
+            .filter_map(|plan| {
+                by_object
+                    .get(&(plan.key.clone(), plan.acquisition))
+                    .copied()
+            })
+            .collect();
+        old_routes.retain(|id, _| retained.contains(id));
         let mut sub_routes = HashMap::new();
         for plan in self.registry.active() {
             let id = by_object
@@ -249,6 +273,7 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
         }
         let mut old_deliveries = std::mem::take(&mut self.deliveries);
         let mut retired = Vec::new();
+        let mut pending = Vec::new();
         for (subscription, overflow) in self.registry.subscriptions().iter().zip(policies) {
             let route = sub_routes[&subscription.id];
             let mode = subscription.request.delivery;
@@ -273,31 +298,42 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
                 }
                 previous => {
                     if let Some(delivery) = previous {
-                        retired.push(RetiredDelivery {
-                            subscription: subscription.id,
-                            status: delivery.status,
-                        });
+                        retired.push(delivery.retire(subscription.id));
                     }
-                    Delivery {
+                    pending.push((
+                        subscription.id,
                         route,
                         mode,
                         interval_ns,
                         overflow,
-                        queue: VecDeque::with_capacity(capacity),
-                        last_delivery_ns: None,
-                        status: DeliveryStatus::default(),
                         capacity,
-                    }
+                    ));
+                    continue;
                 }
             };
             self.deliveries.insert(subscription.id, delivery);
         }
-        retired.extend(old_deliveries.into_iter().map(|(subscription, delivery)| {
-            RetiredDelivery {
-                subscription,
-                status: delivery.status,
-            }
-        }));
+        // Drain (and drop) all obsolete queues before reserving new ones.
+        retired.extend(
+            old_deliveries
+                .into_iter()
+                .map(|(subscription, delivery)| delivery.retire(subscription)),
+        );
+        for (id, route, mode, interval_ns, overflow, capacity) in pending {
+            self.deliveries.insert(
+                id,
+                Delivery {
+                    route,
+                    mode,
+                    interval_ns,
+                    overflow,
+                    queue: VecDeque::with_capacity(capacity),
+                    last_delivery_ns: None,
+                    status: DeliveryStatus::default(),
+                    capacity,
+                },
+            );
+        }
         Ok(retired)
     }
 
@@ -722,5 +758,58 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+    #[test]
+    fn closing_with_undrained_recorder_input_cannot_report_success() {
+        let mut service = service();
+        let key = (1, 1);
+        let recording = request(
+            1,
+            key,
+            1000,
+            DeliveryMode::EverySample,
+            None,
+            OverflowPolicy::FailClosed,
+        );
+        service.replace(vec![recording], caps, |_| true).unwrap();
+        let id = service.registry().subscriptions()[0].id;
+        let route = service.route(id).unwrap();
+        assert!(service.publish(route, &key, reading(1), 1));
+        let retired = service
+            .replace(Vec::new(), caps, |plan| plan.is_empty())
+            .unwrap();
+        assert_eq!(retired[0].status.lost, 1);
+        assert!(retired[0].status.failed);
+        assert!(!service.publish(route, &key, reading(2), 2));
+    }
+    #[test]
+    fn full_generation_churn_retires_old_queues_and_preserves_quotas() {
+        let mut service = service();
+        for generation in 0..32 {
+            let owners = (0..8)
+                .map(|owner| {
+                    request(
+                        owner,
+                        (u64::from(owner / 2), generation),
+                        1000,
+                        DeliveryMode::EverySample,
+                        None,
+                        OverflowPolicy::FailClosed,
+                    )
+                })
+                .collect();
+            let retired = service.replace(owners, caps, |_| true).unwrap();
+            assert_eq!(retired.len(), if generation == 0 { 0 } else { 8 });
+            assert!(retired
+                .iter()
+                .all(|r| r.status.failed && r.status.lost == 1));
+            assert_eq!(service.routes.len(), 4);
+            assert_eq!(service.deliveries.len(), 8);
+            for object in 0..4 {
+                let sub = service.registry().subscriptions()[object * 2].id;
+                let route = service.route(sub).unwrap();
+                assert!(service.publish(route, &(object as u64, generation), reading(1), 1));
+            }
+        }
     }
 }
