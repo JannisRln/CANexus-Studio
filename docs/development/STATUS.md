@@ -1,5 +1,9 @@
 # Implementation status
 
+## DEV-044 — Measurement qualification and external contract proof (2026-12-18)
+
+- In Progress; owner/session: ChatGPT DEV-044 acceptance audit, branch `feat/DEV-044-measurement-qualification`; base `775fa7e80d2d45ea58e37d3ce7d6f830184fc64c`. Consolidates no unrelated work. PR #513 owns generator/page integration; no overlapping source planned. Scope: measurement Core planner/service qualification and experimental separate measurement contract/virtual fixture; exact requirement/acceptance ledger and native opt-in. DEV-028 Done; DEV-011, DEV-017/026/033 and reference/native qualification remain open. No TX authorization, transport SDK freeze or status promotion. Local Git TLS and pinned Rust tooling unavailable; connector CI required, independent review only after successful applicable local tests.
+
 ## DEV-008 / DEV-010 / DEV-025 — Inline bus events and system diagnostics (2026-12-17)
 
 - In Progress; owner/session: Trace UX follow-up; branch `fix/DEV-008-inline-bus-events`; base `f6e3bbf5a5fe402ff7d9b393209fef961a9b6063`. Owner requests ordinary red Trace rows instead of the independent event strip, no bus-history eviction or routine newer-event label in the Trace header, and accessible queue diagnostics. Scope: typed bus-event retention metadata, capture receiver snapshots, Trace rendering/query presentation, and existing diagnostics window; no TX or recording authorization changes. REQ-TRACE-019/050, REQ-CAN-013 and REQ-UX-024. Local checkout and Rust toolchain unavailable; exact-head CI and native qualification required.
