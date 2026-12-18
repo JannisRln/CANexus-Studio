@@ -2,11 +2,15 @@
 #include "descriptor.h"
 #include "canexus_capture.h"
 #include <string.h>
+#include <stdbool.h>
 
 typedef struct {
     cx_instance id;
     uint64_t frames;
     uint8_t last_value;
+    uint64_t measurement_lease;
+    uint64_t measurement_sequence;
+    bool measurement_active;
 } state;
 static state instances[16];
 static cx_instance next_id = 1;
@@ -44,7 +48,7 @@ cx_status CX_CALL cx_plugin_create(cx_instance *out) {
     if (!next_id) return CX_ERR_LIMIT;
     for (size_t i = 0; i < 16; ++i) {
         if (!instances[i].id) {
-            instances[i] = (state){next_id++, 0, 0};
+            instances[i] = (state){.id = next_id++};
             *out = instances[i].id;
             return CX_OK;
         }
@@ -63,6 +67,10 @@ static int action_is(const uint8_t *p, uint32_t n, const char *name) {
     return p && n == strlen(name) && !memcmp(p, name, n);
 }
 
+#ifdef CX_EXAMPLE_MEASUREMENT
+#include "measurement_fixture.h"
+#endif
+
 #ifndef CX_OMIT_INVOKE
 cx_status CX_CALL cx_plugin_invoke(cx_instance id, const uint8_t *action,
     uint32_t action_len, const uint8_t *request, uint32_t request_len,
@@ -72,7 +80,9 @@ cx_status CX_CALL cx_plugin_invoke(cx_instance id, const uint8_t *action,
     state *s = find(id);
     if (!s) return CX_ERR_HANDLE;
     if (request_len && !request) return CX_ERR_ARGUMENT;
-#if CX_EXAMPLE_KIND == 1
+#if defined(CX_EXAMPLE_MEASUREMENT)
+    return measurement_command(s, action, action_len, request, request_len, reply, capacity, written);
+#elif CX_EXAMPLE_KIND == 1
     if (action_is(action, action_len, "sample.read") && !request_len) {
         uint8_t bytes[9];
         for (unsigned i = 0; i < 8; ++i)

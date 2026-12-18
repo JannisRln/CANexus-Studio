@@ -4,7 +4,10 @@
 //! project/session, concrete acquisition source/channel and generation must
 //! qualify it when binding acquisition. Never persist process-local catalog IDs.
 
+pub mod external;
+pub mod external_wire;
 pub mod history;
+pub mod service;
 pub mod subscriptions;
 pub mod xcp;
 
@@ -45,6 +48,8 @@ pub enum MeasurementObjectKey {
     Dbc(DbcSignalKey),
     /// A resolved logical XCP measurement object, independent of ECU addresses.
     Xcp(xcp::XcpSignalKey),
+    /// A separately versioned, host-qualified external provider object.
+    External(external::ExternalSignalKey),
 }
 
 impl MeasurementObjectKey {
@@ -63,7 +68,7 @@ impl MeasurementObjectKey {
     pub fn as_dbc(&self) -> Option<&DbcSignalKey> {
         match self {
             Self::Dbc(key) => Some(key),
-            Self::Xcp(_) => None,
+            Self::Xcp(_) | Self::External(_) => None,
         }
     }
 
@@ -71,7 +76,7 @@ impl MeasurementObjectKey {
     #[must_use]
     pub fn as_xcp(&self) -> Option<&xcp::XcpSignalKey> {
         match self {
-            Self::Dbc(_) => None,
+            Self::Dbc(_) | Self::External(_) => None,
             Self::Xcp(key) => Some(key),
         }
     }
@@ -88,6 +93,7 @@ impl MeasurementObjectKey {
         match self {
             Self::Dbc(key) => &key.signal,
             Self::Xcp(key) => key.name(),
+            Self::External(key) => &key.object,
         }
     }
 
@@ -97,6 +103,7 @@ impl MeasurementObjectKey {
         match self {
             Self::Dbc(key) => format!("DBC #{}", key.dbc.get()),
             Self::Xcp(key) => key.source_label(),
+            Self::External(key) => format!("{} / {}", key.provider, key.resource),
         }
     }
 }
@@ -317,6 +324,15 @@ pub enum SampleProvenance {
         /// Validated DAQ field and independent ECU clock facts.
         origin: XcpDaqOrigin,
     },
+    /// Passive external measurement observation, not a fabricated CAN event.
+    External {
+        source: SourceId,
+        channel: ChannelId,
+        object_id: u32,
+        sequence: u64,
+        /// Declared provider uncertainty; not a verified cross-clock mapping.
+        uncertainty_ns: Option<u64>,
+    },
 }
 
 impl SampleProvenance {
@@ -325,6 +341,7 @@ impl SampleProvenance {
     pub fn can_event_id(self) -> Option<RawEventId> {
         match self {
             Self::CanFrame { event_id, .. } | Self::XcpDaq { event_id, .. } => Some(event_id),
+            Self::External { .. } => None,
         }
     }
 }
@@ -407,6 +424,19 @@ impl<'a> MeasurementSample<'a> {
                     && channel == observed_source.channel
                     && channel == object.channel()
                     && message == object.response_id()
+            }
+            (
+                MeasurementObjectKey::External(object),
+                SampleProvenance::External {
+                    source,
+                    channel,
+                    object_id,
+                    ..
+                },
+            ) => {
+                source == observed_source.source
+                    && channel == observed_source.channel
+                    && object_id == object.wire_id
             }
             _ => false,
         };
