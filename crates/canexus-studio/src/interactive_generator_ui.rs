@@ -259,7 +259,7 @@ enum Sort {
 }
 
 /// Local-only view state. Create one per stable workspace widget identity.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GeneratorUi {
     selected: BTreeSet<MessageId>,
     expanded: BTreeSet<MessageId>,

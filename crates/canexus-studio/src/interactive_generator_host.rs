@@ -90,6 +90,16 @@ impl MeasurementIdentities {
         }
     }
 
+    #[must_use]
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Register the validated portable IDs before dispatching any user intent.
     ///
     /// All capacity checks precede mutation. Re-registering an existing widget
@@ -199,6 +209,24 @@ impl MeasurementIdentities {
         enqueue(request)?;
         self.pending = Some(PendingCommand { serial, deadline });
         Ok(serial)
+    }
+
+    /// Escalate a refused scoped Stop through the independent central fence.
+    /// A busy acknowledgement slot must not leave the operator unable to stop.
+    pub fn submit_stop(
+        &mut self,
+        snapshot: &InteractiveSnapshot,
+        now: Duration,
+        timeout: Duration,
+        prepare: impl FnOnce(&Self, u64) -> Result<InteractiveRequest, String>,
+        enqueue: impl FnOnce(InteractiveRequest) -> Result<(), String>,
+        request_stop_all: impl FnOnce(),
+    ) -> Result<u64, String> {
+        self.submit(snapshot, now, timeout, prepare, enqueue)
+            .map_err(|error| {
+                request_stop_all();
+                format!("Scoped Stop failed ({error}). Stop all requested.")
+            })
     }
 
     /// Reconcile the single worker result slot against the pending command.
