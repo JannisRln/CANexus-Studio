@@ -20,12 +20,39 @@ calibrated replay time. Cache identity includes the companion; initial
 index build reconciles every companion record with the standard frame's
 channel/time and calibration. Random reads verify those fields again.
 The ordinary replay FrameSource retains the calibrated timeline; GUI
-Inspector display of the original fields and single-file salvage of the
-companion are follow-up consumers. This is structural matching, not
-cryptographic authentication; externally mutated or malicious files
-are unsupported. The per-segment size cap applies to MDF4 data files;
-the companion is an additional 32 bytes per recorded frame plus bounded
-metadata and does not roll independently.
+Inspector display preserves that separation. Retained MDF4 bus events use the
+same persisted route calibration for replay-time alignment only when all
+events map to the frame page's saved reference epoch and inclusive uncertainty
+intervals establish an unambiguous order. The original bus timestamp remains
+available in its Inspector; unmapped events and overlapping intervals remain
+independently placed and are reported in the Trace.
+
+The companion can be salvaged explicitly into a new `.salvaged.cnxp` artifact.
+Recovery validates the bounded route table and each complete fixed record
+against its route and calibration, stops at the first invalid record, reports
+truncation, and never modifies the source. The artifact has a distinct magic
+and cannot be opened as a committed recording companion; it does not assert
+that the MDF4 data files or original measurement completed successfully. The
+CLI entry point is `recording-salvage-mdf4-provenance <COMPANION>
+<NEW_ARTIFACT>`.
+
+## Desktop Inspector delivery (2026-12-17)
+
+Branch `feat/DEV-013-031-replay-provenance` carries the indexed original
+metadata through `RecordedFrame` and the bounded offline Trace window.
+Selecting an MDF4 frame displays its original source, sequence, channel,
+raw ticks, clock domain, rational resolution, origin, quality and calibrated
+reference uncertainty in the Inspector's advanced properties. It does not
+replace the standard file's calibrated replay timeline. Per-frame metadata
+is discarded with the corresponding bounded Trace-window entry and on seek.
+Focused Core provenance/salvage tests pass locally. Studio focused tests still
+need exact-head verification; exact-head CI and native Inspector review remain
+required.
+
+This is structural matching, not cryptographic authentication; externally
+mutated or malicious files are unsupported. The per-segment size cap applies
+to MDF4 data files; the companion is an additional 32 bytes per recorded
+frame plus bounded metadata and does not roll independently.
 
 Cross-platform test: source and domain IDs beyond 32 bits, original
 rational ticks, nonzero uncertainty, source channel remapping, filter,

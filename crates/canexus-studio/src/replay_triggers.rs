@@ -226,6 +226,7 @@ mod tests {
                 )
                 .unwrap(),
             },
+            original_provenance: None,
             timeline_ns: ms * 1_000_000,
             offset: 0,
         }

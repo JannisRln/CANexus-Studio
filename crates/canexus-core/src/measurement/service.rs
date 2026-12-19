@@ -592,6 +592,56 @@ mod tests {
     }
 
     #[test]
+    fn late_sample_reaches_recorder_without_rewinding_widgets() {
+        let mut service = service();
+        let key = (1, 1);
+        let plot = request(
+            1,
+            key,
+            1000,
+            DeliveryMode::History,
+            Some(100),
+            OverflowPolicy::ReportGap,
+        );
+        let numeric = request(
+            2,
+            key,
+            20,
+            DeliveryMode::Latest,
+            Some(20),
+            OverflowPolicy::ReportGap,
+        );
+        let recorder = request(
+            3,
+            key,
+            1000,
+            DeliveryMode::EverySample,
+            None,
+            OverflowPolicy::FailClosed,
+        );
+        service
+            .replace(vec![plot, numeric, recorder], caps, |_| true)
+            .unwrap();
+        let ids: Vec<_> = service
+            .registry()
+            .subscriptions()
+            .iter()
+            .map(|sub| sub.id)
+            .collect();
+        let route = service.route(ids[0]).unwrap();
+        assert!(service.publish(route, &key, reading(10), 100));
+        assert!(service.publish(route, &key, reading(9), 101));
+        assert_eq!(service.metrics().history_rejected, 1);
+        for &widget in &ids[..2] {
+            assert_eq!(service.take(widget, 101), Some(reading(10)));
+            assert_eq!(service.take(widget, 1_000_000_000), None);
+        }
+        assert_eq!(service.take(ids[2], 101), Some(reading(10)));
+        assert_eq!(service.take(ids[2], 102), Some(reading(9)));
+        assert_eq!(service.delivery_status(ids[2]).unwrap().lost, 0);
+    }
+
+    #[test]
     fn recorder_input_overflow_is_sticky_and_never_starves_other_consumers() {
         let mut service = service();
         let key = (1, 1);
