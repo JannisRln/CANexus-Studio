@@ -1615,9 +1615,9 @@ mod tests {
                 observation.provenance,
                 canexus_core::measurement::SampleProvenance::XcpDaq { .. }
             ));
-            use crate::signal_store::{FeedOrigin, Freshness, SeriesMeta, SignalHub};
+            use crate::signal_store::{Freshness, SeriesMeta, SignalHub};
             let hub = SignalHub::with_capacity(8).unwrap();
-            let feed = hub.feed(FeedOrigin::Live).bind_fixture();
+            let (_service, feed) = crate::signal_store::live_fixture(&hub);
             let descriptor = &acquisition.descriptors()[0];
             hub.with_state(|state| {
                 state
