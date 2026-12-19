@@ -96,6 +96,22 @@ pub(crate) fn recover_mdf4(source: &str, destination: &str) -> Result<(), String
     Ok(())
 }
 
+pub(crate) fn salvage_mdf4_provenance(source: &str, destination: &str) -> Result<(), String> {
+    let report = canexus_core::recording::mdf4::provenance::salvage_companion(
+        Path::new(source),
+        Path::new(destination),
+        &canexus_core::recording::reader::CancelToken::new(),
+    )
+    .map_err(|error| {
+        format!("cannot salvage MDF4 provenance `{source}` to `{destination}`: {error}")
+    })?;
+    println!(
+        "MDF4 provenance salvage artifact: {} records, {} bytes, stopped at {:?}",
+        report.records, report.valid_bytes, report.end
+    );
+    Ok(())
+}
+
 fn print_mdf4(label: &str, report: mdf4::RecoveryReport) {
     println!(
         "{label}\tformat=MDF4\toriginal_unfinalized=true\tend={:?}\tencoding={:?}\tvalid_bytes={}\tframes={}\tdata_frames={}\tremote_frames={}",

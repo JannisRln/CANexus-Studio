@@ -11,12 +11,15 @@ use canexus_core::{
         mdf4::{
             index::{IndexConfig, RunIndex},
             inventory::{inspect_run, RunState},
-            provenance::PROVENANCE_BUFFER_BYTES,
+            provenance::{
+                salvage_companion, ProvenanceReader, SalvageEnd, PROVENANCE_BUFFER_BYTES,
+            },
             rolling::{RollingMdf4Config, RollingMdf4Recorder},
             Mdf4RecordingConfig, Mdf4Route, MDF4_RECORDING_BUFFER_BYTES,
         },
         pcapng::rolling::{CanRecordingFilter, RolloverPolicy},
         reader::CancelToken,
+        replay::FrameSource,
         RecordingPhase,
     },
     session::{CaptureSession, FlushClock, SessionConfig},
@@ -151,6 +154,117 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
     assert!(inventory.marker.unwrap().provenance);
     assert_eq!(inventory.sealed_frames, 4);
     assert!(inventory.sealed_segments > 1);
+    let provenance = ProvenanceReader::open(&directory, inventory.sealed_frames).unwrap();
+    let companion = directory.join("mdf4-provenance.cnxp");
+    let companion_bytes = fs::read(&companion).unwrap();
+    let truncated = root.0.join("truncated.cnxp");
+    let truncated_destination = root.0.join("prefix.salvaged.cnxp");
+    let mut truncated_bytes = companion_bytes.clone();
+    truncated_bytes.push(0xaa);
+    fs::write(&truncated, &truncated_bytes).unwrap();
+    let salvaged =
+        salvage_companion(&truncated, &truncated_destination, &CancelToken::new()).unwrap();
+    assert_eq!(salvaged.records, inventory.sealed_frames);
+    assert_eq!(salvaged.end, SalvageEnd::TruncatedRecord);
+    assert_eq!(fs::read(&truncated).unwrap(), truncated_bytes);
+    let artifact = fs::read(&truncated_destination).unwrap();
+    assert_eq!(&artifact[..8], b"CNXMPS01");
+    assert_eq!(artifact.len() as u64, salvaged.valid_bytes);
+    let artifact_directory = root.0.join("salvage-artifact");
+    fs::create_dir(&artifact_directory).unwrap();
+    fs::copy(
+        &truncated_destination,
+        artifact_directory.join("mdf4-provenance.cnxp"),
+    )
+    .unwrap();
+    assert!(ProvenanceReader::open(&artifact_directory, salvaged.records).is_err());
+    assert_eq!(
+        salvage_companion(&truncated, &truncated_destination, &CancelToken::new())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    #[cfg(unix)]
+    {
+        let linked_source = root.0.join("linked.cnxp");
+        std::os::unix::fs::symlink(&truncated, &linked_source).unwrap();
+        assert_eq!(
+            salvage_companion(
+                &linked_source,
+                &root.0.join("linked.salvaged.cnxp"),
+                &CancelToken::new()
+            )
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    let record_start = 12 + u32::from_le_bytes(companion_bytes[8..12].try_into().unwrap()) as usize;
+    let corrupt = root.0.join("corrupt.cnxp");
+    let corrupt_destination = root.0.join("corrupt-prefix.salvaged.cnxp");
+    let mut corrupt_bytes = companion_bytes.clone();
+    corrupt_bytes[record_start + 32..record_start + 36].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&corrupt, &corrupt_bytes).unwrap();
+    let salvaged = salvage_companion(&corrupt, &corrupt_destination, &CancelToken::new()).unwrap();
+    assert_eq!(salvaged.records, 1);
+    assert_eq!(salvaged.end, SalvageEnd::InvalidRecord);
+
+    let cancelled = root.0.join("cancelled.salvaged.cnxp");
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert_eq!(
+        salvage_companion(&companion, &cancelled, &cancel)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert!(!cancelled.exists());
+
+    let event_time = EventTimestamp::new(
+        12,
+        domain,
+        resolution,
+        TimestampOrigin::Hardware,
+        TimestampQuality::Uncorrelated,
+    );
+    let mapped = provenance
+        .correlate_timestamp(source, channel, event_time)
+        .unwrap();
+    assert_eq!(mapped.reference().domain, reference.domain);
+    assert_eq!(mapped.bounds_ns(), (218, 232));
+    assert_eq!(
+        provenance
+            .correlate_timestamp(SourceId::new(999), channel, event_time)
+            .unwrap_err(),
+        canexus_core::time::correlation::CorrelationError::SourceMismatch
+    );
+    let outside = EventTimestamp::new(
+        101,
+        domain,
+        resolution,
+        TimestampOrigin::Hardware,
+        TimestampQuality::Synchronized,
+    );
+    assert_eq!(
+        provenance
+            .correlate_timestamp(source, channel, outside)
+            .unwrap_err(),
+        canexus_core::time::correlation::CorrelationError::OutsideValidity
+    );
+    let discontinuous = EventTimestamp::new(
+        12,
+        domain,
+        resolution,
+        TimestampOrigin::Hardware,
+        TimestampQuality::Discontinuous,
+    );
+    assert_eq!(
+        provenance
+            .correlate_timestamp(source, channel, discontinuous)
+            .unwrap_err(),
+        canexus_core::time::correlation::CorrelationError::Discontinuous
+    );
     let cancel = CancelToken::new();
     let cache = root.0.join("run.cnxmfi");
     let config = IndexConfig {
@@ -175,8 +289,14 @@ fn original_metadata_survives_filter_rollover_index_cache_and_seek() {
         assert_eq!(original.reference_bounds_ns, (ns - 7, ns + 7));
     }
     drop(reader);
-    let provenance = directory.join("mdf4-provenance.cnxp");
-    fs::remove_file(provenance).unwrap();
+    let mut replay = index.cursor(cancel.clone());
+    let replayed = FrameSource::next_frame(&mut replay).unwrap().unwrap();
+    assert_eq!(
+        replayed.original_provenance.unwrap().id,
+        expected[0].id,
+        "the replay FrameSource must retain indexed provenance"
+    );
+    fs::remove_file(directory.join("mdf4-provenance.cnxp")).unwrap();
     assert_ne!(
         inspect_run(&directory, &AtomicBool::new(false))
             .unwrap()

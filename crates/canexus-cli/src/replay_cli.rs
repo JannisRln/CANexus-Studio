@@ -298,6 +298,7 @@ impl Interchange {
         };
         match reader.next() {
             Ok(Some(observed)) => Ok(Some(RecordedFrame {
+                original_provenance: None,
                 timeline_ns: nanos(&observed).saturating_sub(self.base_ns),
                 observed,
                 offset: 0,
