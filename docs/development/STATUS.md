@@ -1409,3 +1409,7 @@ Integration candidate: prior combined head `8636376f` failed only the two report
 - Owner requested consolidation into #506. Combined candidate retains the current main and DEV-045 branch as parents; previous CI does not qualify the combined head. Local Cargo/DNS unavailable; requalify before merge.
 
 - Combined into owner-requested PR #506: generic array template search, explicit concrete selector paths, symbol-local static validation, local versioned disk index, weak resource references, idle browser eviction and explicit DAQ validation. Retained small generation-bound draft facts; no new live authority. Updated REQ-XCP-UX-004/019 and the acceptance matrix. Added deterministic generic search and weak-cache lifetime tests; not executed locally (Cargo/DNS unavailable). Reconcile current main and inspect exact-head CI before integration. Cache warm reopen still parses the real catalog; native memory/performance qualification, disk quota and richer array selection remain open.
+
+## DEV-044 — Central service integration
+
+- In Progress. Codex integration, branch `feat/DEV-044-central-service`, base `0c7f4a6e`. REQ-MEAS-001–026/028–030. Extract the routing subset of held draft #516 (458c8b18), integrate Core signal runtime and desktop adapter. Exclude C preview and #514 widgets. Depends on #507 and DEV-011/028 foundations. Pending workspace and native gates.

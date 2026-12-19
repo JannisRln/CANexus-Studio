@@ -354,6 +354,7 @@ pub fn daq_observation(
     }
     Some(MeasurementObservation {
         timestamp: frame.timestamp,
+        uncertainty_ns: None,
         provenance: SampleProvenance::XcpDaq {
             event_id: frame.id,
             channel: frame.channel,

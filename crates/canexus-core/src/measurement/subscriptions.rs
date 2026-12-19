@@ -14,6 +14,17 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SubscriptionId(u64);
 
+/// Reserve disjoint identities across independently owned service instances.
+pub(super) fn reserve_ids(count: usize) -> Result<u64, PlanError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let count = u64::try_from(count).map_err(|_| PlanError::IdentityExhausted)?;
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        id.checked_add(count)
+    })
+    .map_err(|_| PlanError::IdentityExhausted)
+}
+
 /// Acquisition requirement, independent of UI delivery frequency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestedRate {
@@ -37,7 +48,7 @@ pub enum DeliveryMode {
 }
 
 /// Actual acquisition method selected from provider capabilities.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Acquisition {
     /// Passive traffic or replay.
     Passive,
@@ -182,7 +193,6 @@ pub enum PlanError {
 pub struct Registry<K, O> {
     subscriptions: Vec<Subscription<K, O>>,
     active: Vec<PlannedAcquisition<K>>,
-    next_id: u64,
     max_subscriptions: usize,
     max_acquisitions: usize,
 }
@@ -194,7 +204,6 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         Self {
             subscriptions: Vec::new(),
             active: Vec::new(),
-            next_id: 1,
             max_subscriptions,
             max_acquisitions,
         }
@@ -225,7 +234,6 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         if requests.len() > self.max_subscriptions {
             return Err(PlanError::Capacity);
         }
-        let mut next_id = self.next_id;
         let old_ids: HashMap<_, _> = self
             .subscriptions
             .iter()
@@ -243,15 +251,20 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
             let id = if let Some(&old) = old_ids.get(&(&request.owner, &request.key)) {
                 old
             } else {
-                let id = SubscriptionId(next_id);
-                next_id = next_id.checked_add(1).ok_or(PlanError::IdentityExhausted)?;
-                id
+                SubscriptionId(reserve_ids(1)?)
             };
             subscriptions.push(Subscription { id, request });
         }
 
         let mut active: Vec<PlannedAcquisition<K>> = Vec::new();
         let mut available = HashMap::new();
+        // Index only the object-local plans. Global scans multiplied the
+        // number of subscriptions by the number of unrelated objects.
+        let mut active_by_key: HashMap<&K, Vec<usize>> = HashMap::new();
+        let mut old_by_key: HashMap<&K, Vec<&PlannedAcquisition<K>>> = HashMap::new();
+        for old in &self.active {
+            old_by_key.entry(&old.key).or_default().push(old);
+        }
         // Exact and highest minimum-rate requirements go first, so compatible
         // lower-rate consumers reuse an existing feasible acquisition.
         let mut ordered: Vec<_> = subscriptions.iter().collect();
@@ -262,7 +275,7 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         });
         for subscription in ordered {
             let request = &subscription.request;
-            let caps = match available.entry(request.key.clone()) {
+            let caps = match available.entry(&request.key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(capabilities(&request.key).ok_or(PlanError::Unavailable)?)
@@ -278,26 +291,30 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
                         RequestedRate::Exact(exact) => acquisition.configured_hz() == Some(exact),
                     }
             };
-            let existing = active
-                .iter_mut()
-                .find(|p| p.key == request.key && compatible(p.acquisition));
-            if let Some(plan) = existing {
-                plan.subscriptions.push(subscription.id);
+            let indices = active_by_key.entry(&request.key).or_default();
+            let existing = indices
+                .iter()
+                .copied()
+                .find(|&index| compatible(active[index].acquisition));
+            if let Some(index) = existing {
+                active[index].subscriptions.push(subscription.id);
                 continue;
             }
             if active.len() >= self.max_acquisitions {
                 return Err(PlanError::Capacity);
             }
-            if active.iter().filter(|p| p.key == request.key).count() >= caps.max_acquisitions {
+            if indices.len() >= caps.max_acquisitions {
                 return Err(PlanError::Unsupported);
             }
-            let acquisition = self
-                .active
-                .iter()
-                .find(|p| p.key == request.key && compatible(p.acquisition))
+            let acquisition = old_by_key
+                .get(&request.key)
+                .into_iter()
+                .flatten()
+                .find(|p| compatible(p.acquisition))
                 .map(|p| p.acquisition)
                 .or_else(|| caps.choose(request.rate))
                 .ok_or(PlanError::Unsupported)?;
+            indices.push(active.len());
             active.push(PlannedAcquisition {
                 key: request.key.clone(),
                 acquisition,
@@ -306,16 +323,16 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         }
         let same_configuration = active.len() == self.active.len()
             && active.iter().all(|candidate| {
-                self.active
-                    .iter()
-                    .any(|old| old.key == candidate.key && old.acquisition == candidate.acquisition)
+                old_by_key.get(&candidate.key).is_some_and(|old| {
+                    old.iter()
+                        .any(|plan| plan.acquisition == candidate.acquisition)
+                })
             });
         if !same_configuration && !apply(&active) {
             return Err(PlanError::ApplyFailed);
         }
         self.subscriptions = subscriptions;
         self.active = active;
-        self.next_id = next_id;
         Ok(())
     }
 }

@@ -5,6 +5,8 @@
 //! qualify it when binding acquisition. Never persist process-local catalog IDs.
 
 pub mod history;
+pub mod runtime;
+pub mod service;
 pub mod subscriptions;
 pub mod xcp;
 
@@ -334,6 +336,8 @@ impl SampleProvenance {
 pub struct MeasurementObservation {
     /// Original timestamp, including clock domain, resolution and quality.
     pub timestamp: EventTimestamp,
+    /// Provider-reported clock error bound. None carries no synchronization guarantee.
+    pub uncertainty_ns: Option<u64>,
     /// Source provenance.
     pub provenance: SampleProvenance,
     /// Reading and value quality.
@@ -346,6 +350,7 @@ impl MeasurementObservation {
     pub fn from_dbc_frame(event: &Observed<CanFrame>, reading: MeasurementReading) -> Self {
         Self {
             timestamp: event.timestamp,
+            uncertainty_ns: None,
             provenance: SampleProvenance::CanFrame {
                 event_id: event.id,
                 channel: event.channel,
