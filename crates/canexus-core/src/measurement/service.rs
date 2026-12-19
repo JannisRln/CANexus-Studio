@@ -198,7 +198,7 @@ pub struct Service<K, O, S> {
     metrics: Metrics,
 }
 
-impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O, S> {
+impl<K: Clone + Eq + Hash, O: DeliveryOwner, S: HistorySample> Service<K, O, S> {
     /// Account for inline storage and bounded dynamic metadata. The control
     /// estimate allows sixteen copies per entry for hash slack, indexing,
     /// candidate plans and replacement. This is not a process RSS reading.
@@ -287,8 +287,10 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
         let mut policies = Vec::with_capacity(requests.len());
         let mut plain = Vec::with_capacity(requests.len());
         for entry in requests {
-            if entry.overflow == OverflowPolicy::FailClosed
-                && entry.request.delivery != DeliveryMode::EverySample
+            if (entry.request.owner.requires_recording()
+                && entry.overflow != OverflowPolicy::FailClosed)
+                || (entry.overflow == OverflowPolicy::FailClosed
+                    && entry.request.delivery != DeliveryMode::EverySample)
             {
                 return Err(PlanError::InvalidDelivery);
             }
@@ -368,12 +370,15 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
             };
             let previous = old_deliveries.remove(&subscription.id);
             let delivery = match previous {
-                Some(delivery)
-                    if delivery.route == route
+                Some(mut delivery)
+                    if (delivery.route == route || mode == DeliveryMode::EverySample)
                         && delivery.mode == mode
                         && delivery.interval_ns == interval_ns
                         && delivery.overflow == overflow =>
                 {
+                    // A shared rate change fences the producer but the same
+                    // owner/key still owes every queued item to its writer.
+                    delivery.route = route;
                     delivery
                 }
                 previous => {
@@ -549,6 +554,12 @@ mod tests {
         }
         fn is_valid(&self) -> bool {
             self.valid
+        }
+    }
+
+    impl DeliveryOwner for u32 {
+        fn requires_recording(&self) -> bool {
+            false
         }
     }
 

@@ -841,6 +841,7 @@ impl StoreState {
                 session,
                 source: SourceId::new(bus.source),
                 channel: ChannelId::new(bus.channel),
+                acquisition_lease: key.as_xcp().and_then(|_| self.xcp.as_ref()?.lease),
                 artifact_revision,
                 data_generation: self.data_generation,
             },
@@ -880,11 +881,16 @@ impl StoreState {
     /// Routes typed data from an already verified XCP provider into the same
     /// selected series and shared sample budget as CAN/DBC.
     fn process_xcp(&mut self, batch: XcpBatch) {
-        self.counters.provider_dropped_samples += batch.dropped;
-        if !batch.acquisition.is_active() {
+        if !batch.acquisition.is_active()
+            || self
+                .xcp
+                .as_ref()
+                .is_some_and(|active| active.lease > batch.acquisition.lease)
+        {
             self.counters.foreign_samples += batch.samples.len() as u64;
             return;
         }
+        self.counters.provider_dropped_samples += batch.dropped;
         if self
             .xcp
             .as_ref()
@@ -939,6 +945,7 @@ impl StoreState {
                 session,
                 source: event_id.source,
                 channel,
+                acquisition_lease: batch.acquisition.lease,
                 artifact_revision: batch.acquisition.generation(),
                 data_generation: self.data_generation,
             };
@@ -1521,9 +1528,9 @@ impl SignalHub {
     /// Runs `f` with the locked store. Keep it short: the decode thread waits.
     pub fn with_state<R>(&self, f: impl FnOnce(&mut StoreState) -> R) -> R {
         let mut state = lock(&self.shared.state);
-        let artifact_revision = state.artifact_revision;
+        let generation = state.data_generation;
         let result = f(&mut state);
-        if state.artifact_revision != artifact_revision {
+        if state.data_generation != generation {
             // In-flight frames from a retired catalog must not enter the
             // replacement interpretation context.
             self.shared.epoch.fetch_add(1, Ordering::SeqCst);
@@ -2172,6 +2179,38 @@ mod tests {
             hub.with_state(|state| state.series().first().map_or(0, Series::len)),
             0
         );
+    }
+
+    #[test]
+    fn resetting_through_state_fences_already_admitted_work() {
+        let hub = SignalHub::with_capacity(2).unwrap();
+        let (_, _, dbc) = demo_state(2);
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&dbc));
+            select(state, &dbc, CanId::standard(0x123).unwrap(), "Throttle");
+        });
+        let feed = hub.feed(FeedOrigin::Live).bind_fixture();
+        let (producer, epoch) = feed.admission().unwrap();
+        hub.with_state(StoreState::reset_data);
+        assert!(!feed.accepts(producer, epoch));
+        assert!(feed.admission().is_some());
+    }
+
+    #[test]
+    fn delayed_xcp_lease_cannot_replace_a_reconnected_layout() {
+        let mut state = StoreState::new(1);
+        let old = Arc::new(XcpAcquisition::new(1, Arc::from([])));
+        let current = Arc::new(XcpAcquisition::new(1, Arc::from([])));
+        for acquisition in [&current, &old] {
+            acquisition.activate();
+            state.process_xcp(XcpBatch {
+                acquisition: Arc::clone(acquisition),
+                samples: vec![],
+                dropped: 1,
+            });
+        }
+        assert!(Arc::ptr_eq(state.xcp.as_ref().unwrap(), &current));
+        assert_eq!(state.counters.provider_dropped_samples, 1);
     }
 
     #[test]

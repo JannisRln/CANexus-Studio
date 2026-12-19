@@ -17,6 +17,18 @@ pub enum ConsumerId {
     Other(u64),
 }
 
+/// Admission constraints for a service owner's delivery contract.
+pub trait DeliveryOwner: Clone + Eq + Hash {
+    /// Whether this owner requires fail-closed, uncapped EverySample delivery.
+    fn requires_recording(&self) -> bool;
+}
+
+impl DeliveryOwner for ConsumerId {
+    fn requires_recording(&self) -> bool {
+        matches!(self, Self::Recorder(_))
+    }
+}
+
 /// Successful mutation. Inspect every retirement, including those resulting
 /// from a rate change shared by other consumers.
 #[derive(Debug)]
@@ -58,7 +70,7 @@ impl CloseReport {
     }
 }
 
-impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O, S> {
+impl<K: Clone + Eq + Hash, O: DeliveryOwner, S: HistorySample> Service<K, O, S> {
     fn requests_except(
         &self,
         remove: impl Fn(SubscriptionId, &Request<K, O>) -> bool,
@@ -324,6 +336,42 @@ mod tests {
         session: 2,
         epoch: 3,
     };
+
+    #[test]
+    fn recorder_keeps_queue_and_failure_across_shared_rate_changes() {
+        let mut service = engine();
+        let mut provider = VirtualProvider::default();
+        let caps = VirtualProvider::capabilities;
+        let recorder = request(FIRST, ConsumerId::Recorder(1));
+        let mut unsafe_request = recorder.clone();
+        unsafe_request.overflow = OverflowPolicy::ReportGap;
+        assert_eq!(
+            service
+                .subscribe(unsafe_request, caps, |_| panic!())
+                .unwrap_err(),
+            PlanError::InvalidDelivery
+        );
+        let id = service
+            .subscribe(recorder, caps, |p| provider.apply(p))
+            .unwrap()
+            .id;
+        let old = service.route(id).unwrap();
+        for _ in 0..5 {
+            provider.emit(&mut service, FIRST, old);
+        }
+        let mut faster = request(FIRST, ConsumerId::Script(2));
+        faster.request.rate = RequestedRate::Exact(hz(100));
+        let change = service
+            .subscribe(faster, caps, |p| provider.apply(p))
+            .unwrap();
+        assert!(change.retired.is_empty());
+        assert_ne!(service.route(id), Some(old));
+        assert!(!service.publish(old, &FIRST, Point(0), 0));
+        let status = service.delivery_status(id).unwrap();
+        assert!(status.failed);
+        assert_eq!((status.pending, status.lost), (4, 1));
+        assert_eq!(service.take(id, 0), Some(Point(100_000_000)));
+    }
 
     #[test]
     fn compatible_owners_share_acquisition_across_moves_then_fence_on_stop() {
