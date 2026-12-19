@@ -1385,7 +1385,8 @@ impl Panels<'_> {
         if let Some(pin) = state.pin {
             ds::status(ui, StatusKind::Info, "Pinned frame · read only");
             if let Some(event) = pin.resolve(source, snapshot) {
-                inspector(ui, name, true, Some(event), &view);
+                let provenance = snapshot.original_provenance.get(&(event.id, event.channel));
+                inspector(ui, name, true, Some(event), provenance, &view);
             } else {
                 ds::status(ui, StatusKind::Warning, "Pinned frame unavailable");
                 ds::empty_state(
@@ -1396,7 +1397,11 @@ impl Panels<'_> {
             return;
         }
         if let Some(event) = trace.bus_events.selected {
-            if trace_bus_events::inspector(ui, &event, &view) {
+            let correlation = snapshot
+                .bus_event_correlations
+                .get(&(event.id, event.channel))
+                .copied();
+            if trace_bus_events::inspector(ui, &event, correlation, &view) {
                 trace.bus_events.selected = None;
             }
         } else {
@@ -1448,8 +1453,17 @@ impl Panels<'_> {
             if let Some(event) = selected.as_ref() {
                 trace.expansion.show_signal_focus(ui, event, view.dbc);
             }
-            let clear_selection =
-                inspector(ui, name, trace.selected.is_some(), selected.as_ref(), &view);
+            let provenance = selected
+                .as_ref()
+                .and_then(|event| snapshot.original_provenance.get(&(event.id, event.channel)));
+            let clear_selection = inspector(
+                ui,
+                name,
+                trace.selected.is_some(),
+                selected.as_ref(),
+                provenance,
+                &view,
+            );
             if clear_selection {
                 trace.selected = None;
                 trace.expansion.clear_signal_focus();
@@ -2855,6 +2869,13 @@ impl Panels<'_> {
                 trace.controls.get(mode),
             );
             let merged = bus_rows.merged(&rows, descending);
+            if trace.bus_events.alignment_blocked() {
+                ds::status(
+                    ui,
+                    StatusKind::Warning,
+                    "Bus events remain independently placed: saved MDF4 calibration or disjoint timing bounds are unavailable.",
+                );
+            }
             if merged.is_empty() {
                 // A zero-row Trace keeps its ordinary toolbar and column headers.
                 return;
@@ -2965,14 +2986,35 @@ impl Panels<'_> {
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
+                                let projected_time = if bus_rows.placement
+                                    == trace_bus_events::Placement::Correlated
+                                {
+                                    snapshot
+                                        .bus_event_correlations
+                                        .get(&(bus.id, bus.channel))
+                                        .copied()
+                                        .and_then(|correlation| {
+                                            rows.first().and_then(|row| {
+                                                trace_bus_events::projected_timestamp(
+                                                    correlation,
+                                                    row.event.timestamp,
+                                                )
+                                            })
+                                        })
+                                } else {
+                                    None
+                                };
                                 if trace_bus_events::draw_row(
                                     ui,
                                     bus,
                                     &row_columns,
                                     selected,
                                     &view,
-                                    bus_rows.placement,
-                                    bus_rows.count(bus),
+                                    trace_bus_events::RowPresentation {
+                                        placement: bus_rows.placement,
+                                        projected_time,
+                                        count: bus_rows.count(bus),
+                                    },
                                 ) {
                                     trace.selected = None;
                                     trace.expansion.clear_signal_focus();
@@ -3892,6 +3934,7 @@ fn inspector(
     trace_name: &str,
     has_selection: bool,
     selected: Option<&Observed<CanFrame>>,
+    original_provenance: Option<&canexus_core::recording::mdf4::provenance::OriginalProvenance>,
     view: &ViewContext<'_>,
 ) -> bool {
     use canexus_studio::design_system::{
@@ -3984,6 +4027,48 @@ fn inspector(
                 }
             });
             ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
+            if let Some(provenance) = original_provenance {
+                ui.strong("Original MDF4 provenance");
+                ds::property_grid(ui, "original-frame-provenance", |ui| {
+                    for (label, value) in [
+                        ("Source", provenance.id.source.get().to_string()),
+                        ("Sequence", provenance.id.sequence.to_string()),
+                        (
+                            "Channel",
+                            format!("CAN {}", u64::from(provenance.channel.get()) + 1),
+                        ),
+                        (
+                            "Clock",
+                            format!(
+                                "{} ticks · {}/{} ns · domain {}",
+                                provenance.timestamp.ticks,
+                                provenance.timestamp.resolution.numerator_ns(),
+                                provenance.timestamp.resolution.denominator(),
+                                provenance.timestamp.domain.get()
+                            ),
+                        ),
+                        (
+                            "Origin / quality",
+                            format!(
+                                "{} · {:?}",
+                                provenance.timestamp.origin.display_text(),
+                                provenance.timestamp.quality
+                            ),
+                        ),
+                        (
+                            "Mapped uncertainty",
+                            format!(
+                                "{} to {} ns",
+                                provenance.reference_bounds_ns.0, provenance.reference_bounds_ns.1
+                            ),
+                        ),
+                    ] {
+                        ui.label(label);
+                        ui.monospace(value);
+                        ui.end_row();
+                    }
+                });
+            }
             if let Some(note) = tx_timestamp_note(event) {
                 ds::status(ui, StatusKind::Info, &note);
             }
@@ -10122,12 +10207,14 @@ mod tests {
                                 "Trace",
                                 true,
                                 Some(&snapshot.rows[0]),
+                                None,
                                 &ViewContext::default(),
                             ));
                             assert!(!inspector(
                                 ui,
                                 "Trace",
                                 false,
+                                None,
                                 None,
                                 &ViewContext::default(),
                             ));
@@ -10309,6 +10396,7 @@ mod tests {
                 "Trace",
                 true,
                 Some(tx),
+                None,
                 &ViewContext::default()
             ));
         });
@@ -10355,13 +10443,17 @@ mod tests {
                     &shown,
                     false,
                     &ViewContext::default(),
-                    trace_bus_events::Placement::Timestamp,
-                    None,
+                    trace_bus_events::RowPresentation {
+                        placement: trace_bus_events::Placement::Timestamp,
+                        projected_time: None,
+                        count: None,
+                    },
                 ));
             }
             assert!(!trace_bus_events::inspector(
                 ui,
                 &event,
+                None,
                 &ViewContext::default()
             ));
             let mut view = trace_bus_events::BusEventView::default();

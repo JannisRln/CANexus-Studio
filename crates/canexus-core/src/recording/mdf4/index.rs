@@ -915,6 +915,7 @@ impl IndexedReader {
             provenance,
             segment: segment.identity.file.number,
             frame: RecordedFrame {
+                original_provenance: None,
                 timeline_ns: observed.timestamp.ticks,
                 observed,
                 offset,
@@ -1025,7 +1026,12 @@ fn replay_error(error: IndexError) -> ReadError {
 impl FrameSource for IndexedReader {
     fn next_frame(&mut self) -> std::result::Result<Option<RecordedFrame>, ReadError> {
         self.read_next()
-            .map(|frame| frame.map(|frame| frame.frame))
+            .map(|frame| {
+                frame.map(|mut frame| {
+                    frame.frame.original_provenance = frame.provenance;
+                    frame.frame
+                })
+            })
             .map_err(replay_error)
     }
 

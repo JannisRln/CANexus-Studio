@@ -3246,6 +3246,14 @@ mod tests {
             &tokens("speed ECU1 rpm ch1")
         ));
         assert!(!xcp_catalog_matches(&catalog[0], &tokens("speed bar")));
+        for (project, catalog_revision) in [
+            (generation.wrapping_add(1), revision),
+            (generation, revision.wrapping_add(1)),
+        ] {
+            assert!(workspace
+                .measurement_drop_bindings(a, &binding, project, catalog_revision, data_generation)
+                .is_err());
+        }
         for panel in [a, b, c] {
             let bindings = workspace
                 .measurement_drop_bindings(panel, &binding, generation, revision, data_generation)
