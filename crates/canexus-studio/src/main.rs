@@ -1032,19 +1032,21 @@ fn render_interactive_generator(
                     },
                 )
             }
-            interactive_generator_ui::Action::Stop(selected) if selected.len() == 1 => host.submit(
-                snapshot,
-                clock.elapsed(),
-                Duration::from_secs(2),
-                |host, serial| {
-                    host.binding(&widget, &channel_map)?
-                        .stop_message(&selected[0], serial)
-                },
-                |request| {
-                    tx.send(send_engine::TxCommand::Interactive(Box::new(request)))
-                        .map_err(|error| format!("{error:?}"))
-                },
-            ),
+            interactive_generator_ui::Action::Stop(selected) if selected.len() == 1 => host
+                .submit_stop(
+                    snapshot,
+                    clock.elapsed(),
+                    Duration::from_secs(2),
+                    |host, serial| {
+                        host.binding(&widget, &channel_map)?
+                            .stop_message(&selected[0], serial)
+                    },
+                    |request| {
+                        tx.send(send_engine::TxCommand::Interactive(Box::new(request)))
+                            .map_err(|error| format!("{error:?}"))
+                    },
+                    || tx.request_stop_all(),
+                ),
             interactive_generator_ui::Action::Stop(_) => {
                 Err("Stop selected rows individually to preserve owner-scoped cancellation".into())
             }

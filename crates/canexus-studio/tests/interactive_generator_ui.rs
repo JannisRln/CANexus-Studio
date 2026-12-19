@@ -295,8 +295,9 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
     let initial = worker.snapshot(&scheduler);
     let mut commands = Vec::new();
     let timeout = Duration::from_secs(1);
+    let mut stop_all_requests = 0;
     let serial = gate
-        .submit(
+        .submit_stop(
             &initial,
             Duration::ZERO,
             timeout,
@@ -305,21 +306,29 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
                 commands.push(request);
                 Ok(())
             },
+            || stop_all_requests += 1,
         )
         .unwrap();
+    assert_eq!(stop_all_requests, 0);
     assert_eq!(
         gate.observe(Some(&initial), Duration::ZERO),
         CommandProgress::Waiting(serial)
     );
     assert!(gate
-        .submit(
+        .submit_stop(
             &initial,
             Duration::ZERO,
             timeout,
             |ids, serial| Ok(ids.binding("widget-a", &channels)?.stop_generator(serial)),
             |_| panic!("pending command must prevent enqueue"),
+            || stop_all_requests += 1,
         )
         .is_err());
+    assert_eq!(stop_all_requests, 1);
+    assert_eq!(
+        gate.observe(Some(&initial), Duration::ZERO),
+        CommandProgress::Waiting(serial)
+    );
     worker
         .apply(
             &mut scheduler,
@@ -439,10 +448,16 @@ fn explicit_start_intent_uses_shared_scheduler_and_widget_identity() {
         Ok(ids.binding("widget-a", &channels)?.stop_generator(serial))
     };
     assert!(gate
-        .submit(&initial, Duration::ZERO, timeout, prepare, |_| {
-            Err("queue full".into())
-        })
+        .submit_stop(
+            &initial,
+            Duration::ZERO,
+            timeout,
+            prepare,
+            |_| Err("queue full".into()),
+            || stop_all_requests += 1,
+        )
         .is_err());
+    assert_eq!(stop_all_requests, 2);
     assert_eq!(
         gate.observe(Some(&initial), Duration::ZERO),
         CommandProgress::Idle
