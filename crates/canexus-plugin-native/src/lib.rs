@@ -5,6 +5,7 @@
 //! implied. The command-only panel session adapter keeps native calls off the UI thread.
 
 pub mod capture;
+pub mod measurement;
 pub mod panel_session;
 pub mod runtime;
 

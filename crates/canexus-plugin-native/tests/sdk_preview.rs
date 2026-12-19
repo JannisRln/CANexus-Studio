@@ -295,3 +295,143 @@ fn scoped_sdk_protocol_and_panel_commands() {
     assert_eq!(host.close_all(&mut service).failed, 0);
     assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
 }
+
+#[test]
+#[ignore = "requires independently built measurement package"]
+fn measurement_preview_delivers_typed_observations_and_fences_revocation() {
+    use canexus_core::{
+        event::ChannelId,
+        measurement::{
+            external::{MeasurementService, TimedObservation},
+            external_wire::{self as wire, Lifecycle},
+            service::{ConsumerRequest, OverflowPolicy},
+            subscriptions::{Capabilities, DeliveryMode, Request, RequestedRate},
+            MeasurementReading, MeasurementScalar, MeasurementSessionId, MeasurementSourceId,
+            ReplaySessionId, SampleProvenance,
+        },
+    };
+    use canexus_plugin_native::measurement::{Error as AdapterError, Provider};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("installed");
+    fs::create_dir(&root).unwrap();
+    let stage = stage(directory.path());
+    let (mut store, image) = prepare("measurement", &root);
+    // SAFETY: explicitly approved repository-owned virtual fixture in a private stage.
+    let module = unsafe { Module::load(&store, &image, &stage) }.unwrap();
+    let source = MeasurementSourceId {
+        session: MeasurementSessionId::Replay(ReplaySessionId::allocate().unwrap()),
+        source: SourceId::new(1),
+        channel: ChannelId::new(2),
+        artifact_revision: 1,
+        data_generation: 1,
+    };
+    let clock = |id| (id == 7).then_some(ClockDomainId::new(99));
+    assert!(matches!(
+        Provider::start(&module, &store, source, 1, false, clock),
+        Err(AdapterError::Wire(wire::Error::Unauthorized))
+    ));
+    let mut provider = Provider::start(&module, &store, source, 1, true, clock).unwrap();
+    let mut service = MeasurementService::new(canexus_core::measurement::service::Limits {
+        max_acquisitions: 2,
+        max_subscriptions: 2,
+        history_bytes: 65536,
+        history_per_series: 16,
+        delivery_bytes: 65536,
+        every_sample_capacity: 16,
+    })
+    .unwrap();
+    let requests = (1..=2)
+        .map(|id| ConsumerRequest {
+            request: Request {
+                owner: id,
+                key: provider.adapter().key(id).unwrap().clone(),
+                rate: RequestedRate::Passive,
+                delivery: DeliveryMode::EverySample,
+                delivery_hz: None,
+            },
+            overflow: OverflowPolicy::FailClosed,
+        })
+        .collect();
+    service
+        .replace(requests, |_| Some(Capabilities::passive()), |_| true)
+        .unwrap();
+    let ids: Vec<_> = service
+        .registry()
+        .subscriptions()
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(
+        provider.poll(&store, 0, |_| panic!()),
+        Err(AdapterError::Wire(wire::Error::Backpressure))
+    );
+    assert_eq!(
+        provider.poll(&store, 8, |sample| {
+            let observation = *sample.observation();
+            let SampleProvenance::External {
+                object_id,
+                sequence,
+                uncertainty_ns,
+                ..
+            } = observation.provenance
+            else {
+                panic!()
+            };
+            assert_eq!(uncertainty_ns, Some(250));
+            assert_eq!(observation.timestamp.domain, ClockDomainId::new(99));
+            assert_eq!(observation.provenance.can_event_id(), None);
+            let route = service.route(ids[object_id as usize - 1]).unwrap();
+            assert!(service.publish(
+                route,
+                sample.key(),
+                TimedObservation {
+                    timeline_seconds: sequence as f64 / 1000.,
+                    observation
+                },
+                sequence * 1_000_000
+            ));
+        }),
+        Ok(8)
+    );
+    assert_eq!(
+        service.take(ids[0], 0).unwrap().observation.reading.raw(),
+        Some(MeasurementScalar::Unsigned(u64::MAX))
+    );
+    assert_eq!(
+        service.take(ids[1], 0).unwrap().observation.reading.raw(),
+        Some(MeasurementScalar::Float32Bits(0x41c80000))
+    );
+    assert_eq!(
+        service
+            .history(service.route(ids[0]).unwrap())
+            .unwrap()
+            .latest()
+            .unwrap()
+            .observation
+            .reading,
+        MeasurementReading::Gap
+    );
+    provider.cancel(&store).unwrap();
+    let mut next = Provider::start(
+        &module,
+        &store,
+        MeasurementSourceId {
+            data_generation: 2,
+            ..source
+        },
+        2,
+        true,
+        clock,
+    )
+    .unwrap();
+    assert!(store.revoke(image.pin()));
+    assert_eq!(
+        next.poll(&store, 1, |_| panic!()),
+        Err(AdapterError::Native(Error::Unapproved))
+    );
+    assert_eq!(next.adapter().lifecycle(), Lifecycle::Revoked);
+    assert_eq!(
+        next.poll(&store, 1, |_| panic!()),
+        Err(AdapterError::Wire(wire::Error::Retired))
+    );
+}

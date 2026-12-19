@@ -1,5 +1,11 @@
 # Implementation status
 
+## DEV-044 — Measurement qualification and external contract proof (2026-12-18)
+
+- In Progress; owner/session: ChatGPT DEV-044 acceptance audit, branch `feat/DEV-044-measurement-qualification`; base `775fa7e80d2d45ea58e37d3ce7d6f830184fc64c`. Consolidates no unrelated work. PR #513 owns generator/page integration; no overlapping source planned. Scope: measurement Core planner/service qualification and experimental separate measurement contract/virtual fixture; exact requirement/acceptance ledger and native opt-in. DEV-028 Done; DEV-011, DEV-017/026/033 and reference/native qualification remain open. No TX authorization, transport SDK freeze or status promotion. PR #516. Recovered Rust 1.100.0 locally. See [audit](DEV-044-acceptance.md) for Core tests, trusted C fixture and benchmark results. Independent review identified transient buffer doubling during plan replacement. Corrected and tested with 32 generations. Full workspace, native and integration acceptance remains open. Coordinate #514 and #515.
+
+- PR #516 continuation (Codex): reconciled main 0c7f4a6e. Standalone Linux rustc 1.100 test harness over history, subscriptions and service passed 12 tests including late_sample_reaches_recorder_without_rewinding_widgets. Cargo test --locked -p canexus-core --lib measurement passed 24 tests. Full workspace and native gates remain pending.
+
 ## DEV-013 / DEV-031 — Native MDF4 replay provenance (2026-12-18)
 
 - In Progress; owner/session: autonomous DEV-013/031 completion; branch `feat/DEV-013-031-replay-provenance`; base `775fa7e80d2d45ea58e37d3ce7d6f830184fc64c`. Owned scope: indexed provenance into bounded offline Trace/Inspector, replay-time bus-event correlation from saved calibration, and explicit companion salvage artifact; changed Core recording, Studio offline Trace, CLI recovery and scoped evidence files. REQ-LOG-001/004/005, REQ-TX-016 and REQ-TRACE-046/047/048 partial. No TX authorization, existing companion layout or requirement status change.
