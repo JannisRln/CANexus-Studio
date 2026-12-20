@@ -1345,7 +1345,13 @@ impl SignalWorkspace {
                 for meta in catalog {
                     let mut checked = latest.selected.contains(&meta.key);
                     ui.horizontal_wrapped(|ui| {
-                        if ds::checkbox(ui, &mut checked, "").changed() {
+                        let checkbox = ds::checkbox(ui, &mut checked, "")
+                            .on_hover_text("Acquire and bind this measurement");
+                        let name = meta.key.name();
+                        checkbox.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name)
+                        });
+                        if checkbox.changed() {
                             if checked {
                                 selected.push(meta.clone());
                             } else {
@@ -3179,7 +3185,7 @@ mod tests {
             |_| true,
             false,
         );
-        let feed = workspace.feed(FeedOrigin::Live).unwrap().bind_fixture();
+        let (_service, feed) = crate::signal_store::live_fixture(workspace.hub.as_ref().unwrap());
         feed.submit_xcp(XcpBatch {
             acquisition: Arc::clone(&acquisition),
             samples: Vec::new(),
@@ -3227,8 +3233,13 @@ mod tests {
                 .install_graphics_bindings(panel, bindings)
                 .unwrap();
         }
+        assert_eq!(workspace.selected_count(), 2);
+        workspace.hub.as_ref().unwrap().with_state(|state| {
+            for id in 1..=3 {
+                assert!(state.view_contains(ConsumerId::Widget(id), &meta.key));
+            }
+        });
         let graphics = workspace.project_graphics.as_ref().unwrap();
-        assert_eq!(graphics.subscriptions.active().len(), 2);
         assert_eq!(graphics.instances[0].bindings.len(), 2);
         assert_eq!(
             graphics.instances[1].bindings.as_slice(),
@@ -3262,6 +3273,7 @@ mod tests {
         );
         let observation = MeasurementObservation {
             timestamp: event.timestamp,
+            uncertainty_ns: None,
             provenance: SampleProvenance::XcpDaq {
                 event_id: event.id,
                 channel: event.channel,
