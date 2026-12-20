@@ -1,0 +1,964 @@
+//! Decode context of an acknowledged dynamic XCP DAQ acquisition, saved
+//! with a raw recording, and the replay decoder that reproduces its
+//! measurement samples from the recorded frames (DEV-044, DEV-DEC-049).
+//!
+//! Durable recording stores raw bus traffic only. DAQ packets on CAN are
+//! raw frames, but their layout is negotiated per session and cannot be
+//! derived from the frames. The live owner therefore captures the exact
+//! acknowledged layout, signal bindings and firmware identity when its
+//! acquisition starts, and the recorder stores that context next to the run.
+//! Each context applies to frames of its route from the original capture
+//! sequence of the slave's START response onwards, until a later context of
+//! the same route takes over. Recordings keep original sequences (PCAPNG
+//! comments, MDF4 provenance companion), so no time mapping is involved.
+//!
+//! The decoder repeats the live decoding rule exactly: absolute ODT PIDs,
+//! the optional ECU timestamp on the first ODT, and fields in acknowledged
+//! entry order. Unexpected or truncated packets are counted and skipped,
+//! never decoded with a guessed layout.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    can::{CanFrame, CanId},
+    event::{ChannelId, EventDirection, Observed},
+    measurement::{
+        xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalBinding, XcpSignalDescriptor},
+        MeasurementObservation, XcpDaqOrigin,
+    },
+    xcp::{
+        daq::{self, EcuTimestamp, ResolutionInfo},
+        metadata::Conversion,
+        scalar::{Codec, ScalarType, Width},
+        ByteOrder,
+    },
+    SourceId,
+};
+
+/// Version of the serialized context.
+pub const CONTEXT_VERSION: u32 = 1;
+/// Companion file name inside a recording run directory.
+pub const CONTEXT_FILE: &str = "xcp-daq-contexts.jsonl";
+/// Most contexts kept for one recording.
+pub const MAX_CONTEXTS: usize = 256;
+/// Most entries over all ODTs of one context.
+pub const MAX_ENTRIES: usize = 4096;
+/// Largest accepted companion file.
+pub const MAX_CONTEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Most decoded samples held per context before they are counted as dropped.
+pub const MAX_PENDING_SAMPLES: usize = 4096;
+const MAX_ODTS: usize = 0xfc;
+const MAX_IDENTITY_HEX: usize = 128;
+
+/// Byte order of a recorded field or timestamp.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextByteOrder {
+    /// Least significant byte first.
+    Little,
+    /// Most significant byte first.
+    Big,
+}
+
+impl From<ByteOrder> for ContextByteOrder {
+    fn from(order: ByteOrder) -> Self {
+        match order {
+            ByteOrder::LittleEndian => Self::Little,
+            ByteOrder::BigEndian => Self::Big,
+        }
+    }
+}
+
+impl From<ContextByteOrder> for ByteOrder {
+    fn from(order: ContextByteOrder) -> Self {
+        match order {
+            ContextByteOrder::Little => Self::LittleEndian,
+            ContextByteOrder::Big => Self::BigEndian,
+        }
+    }
+}
+
+/// Target scalar type of a recorded field.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextScalar {
+    U8,
+    U16,
+    U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Bool,
+}
+
+impl From<ScalarType> for ContextScalar {
+    fn from(kind: ScalarType) -> Self {
+        match kind {
+            ScalarType::Unsigned(Width::One) => Self::U8,
+            ScalarType::Unsigned(Width::Two) => Self::U16,
+            ScalarType::Unsigned(Width::Four) => Self::U32,
+            ScalarType::Unsigned(Width::Eight) => Self::U64,
+            ScalarType::Signed(Width::One) => Self::I8,
+            ScalarType::Signed(Width::Two) => Self::I16,
+            ScalarType::Signed(Width::Four) => Self::I32,
+            ScalarType::Signed(Width::Eight) => Self::I64,
+            ScalarType::Float32 => Self::F32,
+            ScalarType::Float64 => Self::F64,
+            ScalarType::Bool => Self::Bool,
+        }
+    }
+}
+
+impl From<ContextScalar> for ScalarType {
+    fn from(kind: ContextScalar) -> Self {
+        match kind {
+            ContextScalar::U8 => Self::Unsigned(Width::One),
+            ContextScalar::U16 => Self::Unsigned(Width::Two),
+            ContextScalar::U32 => Self::Unsigned(Width::Four),
+            ContextScalar::U64 => Self::Unsigned(Width::Eight),
+            ContextScalar::I8 => Self::Signed(Width::One),
+            ContextScalar::I16 => Self::Signed(Width::Two),
+            ContextScalar::I32 => Self::Signed(Width::Four),
+            ContextScalar::I64 => Self::Signed(Width::Eight),
+            ContextScalar::F32 => Self::Float32,
+            ContextScalar::F64 => Self::Float64,
+            ContextScalar::Bool => Self::Bool,
+        }
+    }
+}
+
+/// Physical conversion of a recorded field.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContextConversion {
+    /// Physical equals raw.
+    Identity,
+    /// Physical = raw * scale + offset.
+    Linear { scale: f64, offset: f64 },
+}
+
+impl From<Conversion> for ContextConversion {
+    fn from(conversion: Conversion) -> Self {
+        match conversion {
+            Conversion::Identity {} => Self::Identity,
+            Conversion::Linear { scale, offset } => Self::Linear { scale, offset },
+        }
+    }
+}
+
+impl From<ContextConversion> for Conversion {
+    fn from(conversion: ContextConversion) -> Self {
+        match conversion {
+            ContextConversion::Identity => Self::Identity {},
+            ContextConversion::Linear { scale, offset } => Self::Linear { scale, offset },
+        }
+    }
+}
+
+/// One acknowledged ODT entry in exact ECU order.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextEntry {
+    /// One-based index into [`XcpDaqDecodeContext::signals`].
+    pub signal: u64,
+    /// Target scalar type.
+    pub scalar: ContextScalar,
+    /// Target byte order.
+    pub byte_order: ContextByteOrder,
+    /// Physical conversion.
+    pub conversion: ContextConversion,
+}
+
+impl ContextEntry {
+    fn entry(self) -> daq::Entry {
+        daq::Entry {
+            signal: self.signal,
+            codec: Codec::new(self.scalar.into(), self.byte_order.into()),
+            conversion: self.conversion.into(),
+        }
+    }
+}
+
+/// Negotiated ECU timestamp on the first ODT of each cycle.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextTimestamp {
+    /// Byte order of the ECU connection.
+    pub byte_order: ContextByteOrder,
+    /// GET_DAQ_RESOLUTION_INFO timestamp mode (size and unit).
+    pub timestamp_mode: u8,
+    /// GET_DAQ_RESOLUTION_INFO ticks per unit.
+    pub timestamp_ticks: u16,
+}
+
+impl ContextTimestamp {
+    fn width(self) -> usize {
+        usize::from(self.timestamp_mode & 7)
+    }
+
+    fn resolution(self) -> ResolutionInfo {
+        ResolutionInfo {
+            daq_granularity: 0,
+            max_entry_size: 0,
+            stim_granularity: 0,
+            max_stim_entry_size: 0,
+            timestamp_mode: self.timestamp_mode,
+            timestamp_ticks: self.timestamp_ticks,
+        }
+    }
+}
+
+/// Exact logical object and unit of one recorded signal.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextSignal {
+    /// Portable logical binding; resolving it grants no ECU access.
+    pub binding: XcpSignalBinding,
+    /// Physical unit from the provider metadata.
+    pub unit: String,
+}
+
+/// Everything needed to decode one dynamic DAQ acquisition from raw frames.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct XcpDaqDecodeContext {
+    /// Serialized format version ([`CONTEXT_VERSION`]).
+    pub version: u32,
+    /// Capture source of the route.
+    pub source: u64,
+    /// Logical CAN channel of the route.
+    pub channel: u32,
+    /// Master (request) identifier.
+    pub master: u32,
+    /// Slave (response and DTO) identifier.
+    pub slave: u32,
+    /// Whether both identifiers are 29-bit.
+    pub extended: bool,
+    /// Original capture sequence of the slave START response.
+    pub from_sequence: u64,
+    /// DAQ list number.
+    pub list: u16,
+    /// ECU event channel.
+    pub event: u16,
+    /// First absolute ODT PID acknowledged by START.
+    pub first_pid: u8,
+    /// Negotiated ECU timestamp, if enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<ContextTimestamp>,
+    /// Acknowledged entries per ODT in PID order.
+    pub odts: Vec<Vec<ContextEntry>>,
+    /// Signals referenced by one-based entry index.
+    pub signals: Vec<ContextSignal>,
+    /// Verified firmware build identity as lowercase hex, if checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_identity: Option<String>,
+}
+
+/// Why a context cannot be used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContextError {
+    /// Unknown serialized version.
+    Version,
+    /// Route identifiers are malformed or identical.
+    Route,
+    /// Empty or oversized layout, or an entry references a missing signal.
+    Layout,
+    /// A signal binding does not resolve to its declared route.
+    Signal,
+    /// Invalid timestamp configuration.
+    Timestamp,
+    /// Invalid build identity text.
+    Identity,
+}
+
+/// Live acquisition facts from which a context is captured.
+pub struct LiveDaq<'a> {
+    pub source: SourceId,
+    pub channel: ChannelId,
+    pub master: CanId,
+    pub slave: CanId,
+    pub from_sequence: u64,
+    pub spec: daq::ListSpec,
+    pub first_pid: u8,
+    pub byte_order: ByteOrder,
+    pub resolution: Option<ResolutionInfo>,
+    pub entries: &'a [Vec<daq::Entry>],
+    pub descriptors: &'a [XcpSignalDescriptor],
+    pub build_identity: Option<&'a [u8]>,
+}
+
+impl XcpDaqDecodeContext {
+    /// Captures the exact acknowledged layout of a running acquisition.
+    pub fn capture(live: &LiveDaq<'_>) -> Result<Self, ContextError> {
+        let context = Self {
+            version: CONTEXT_VERSION,
+            source: live.source.get(),
+            channel: live.channel.get(),
+            master: live.master.raw(),
+            slave: live.slave.raw(),
+            extended: live.master.is_extended(),
+            from_sequence: live.from_sequence,
+            list: live.spec.list,
+            event: live.spec.event,
+            first_pid: live.first_pid,
+            timestamp: if live.spec.timestamp {
+                let resolution = live.resolution.ok_or(ContextError::Timestamp)?;
+                Some(ContextTimestamp {
+                    byte_order: live.byte_order.into(),
+                    timestamp_mode: resolution.timestamp_mode,
+                    timestamp_ticks: resolution.timestamp_ticks,
+                })
+            } else {
+                None
+            },
+            odts: live
+                .entries
+                .iter()
+                .map(|odt| {
+                    odt.iter()
+                        .map(|entry| ContextEntry {
+                            signal: entry.signal,
+                            scalar: entry.codec.kind().into(),
+                            byte_order: entry.codec.order().into(),
+                            conversion: entry.conversion.into(),
+                        })
+                        .collect()
+                })
+                .collect(),
+            signals: live
+                .descriptors
+                .iter()
+                .map(|descriptor| ContextSignal {
+                    binding: descriptor.key.binding(),
+                    unit: descriptor.unit.clone(),
+                })
+                .collect(),
+            build_identity: live
+                .build_identity
+                .map(|bytes| bytes.iter().map(|byte| format!("{byte:02x}")).collect()),
+        };
+        context.prepare().map(|_| context)
+    }
+
+    fn route(&self) -> Result<(CanId, CanId), ContextError> {
+        let id = |raw: u32| {
+            if self.extended {
+                CanId::extended(raw)
+            } else {
+                CanId::standard(u16::try_from(raw).ok()?)
+            }
+        };
+        let master = id(self.master).ok_or(ContextError::Route)?;
+        let slave = id(self.slave).ok_or(ContextError::Route)?;
+        if master == slave {
+            return Err(ContextError::Route);
+        }
+        Ok((master, slave))
+    }
+
+    fn prepare(&self) -> Result<Prepared, ContextError> {
+        if self.version != CONTEXT_VERSION {
+            return Err(ContextError::Version);
+        }
+        let (master, slave) = self.route()?;
+        let entries: usize = self.odts.iter().map(Vec::len).sum();
+        if self.odts.is_empty()
+            || self.odts.len() > MAX_ODTS
+            || usize::from(self.first_pid) + self.odts.len() > MAX_ODTS
+            || entries == 0
+            || entries > MAX_ENTRIES
+            || self.signals.is_empty()
+            || self.signals.len() > MAX_ENTRIES
+            || self.odts.iter().flatten().any(|entry| {
+                entry.signal == 0
+                    || usize::try_from(entry.signal).map_or(true, |s| s > self.signals.len())
+            })
+        {
+            return Err(ContextError::Layout);
+        }
+        let mut descriptors = Vec::with_capacity(self.signals.len());
+        for signal in &self.signals {
+            let key = signal.binding.resolve().ok_or(ContextError::Signal)?;
+            if key.channel().get() != self.channel
+                || key.request_id() != master
+                || key.response_id() != slave
+            {
+                return Err(ContextError::Signal);
+            }
+            descriptors.push(XcpSignalDescriptor {
+                key,
+                unit: signal.unit.clone(),
+            });
+        }
+        if let Some(timestamp) = self.timestamp {
+            if !matches!(timestamp.width(), 1 | 2 | 4)
+                || timestamp.timestamp_ticks == 0
+                || timestamp.timestamp_mode >> 4 > 12
+            {
+                return Err(ContextError::Timestamp);
+            }
+        }
+        if let Some(identity) = &self.build_identity {
+            if identity.is_empty()
+                || identity.len() > MAX_IDENTITY_HEX
+                || identity.len() % 2 != 0
+                || !identity
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(ContextError::Identity);
+            }
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Ok(Prepared {
+            source: SourceId::new(self.source),
+            channel: ChannelId::new(self.channel),
+            slave,
+            from_sequence: self.from_sequence,
+            list: self.list,
+            event: self.event,
+            first_pid: self.first_pid,
+            timestamp: self.timestamp,
+            odts: self
+                .odts
+                .iter()
+                .map(|odt| odt.iter().map(|entry| entry.entry()).collect())
+                .collect(),
+            acquisition: Arc::new(XcpAcquisition::new(
+                NEXT.fetch_add(1, Ordering::Relaxed),
+                descriptors.into(),
+            )),
+            pending: Vec::new(),
+            timeline: Vec::new(),
+            dropped: 0,
+            published: false,
+        })
+    }
+}
+
+struct Prepared {
+    source: SourceId,
+    channel: ChannelId,
+    slave: CanId,
+    from_sequence: u64,
+    list: u16,
+    event: u16,
+    first_pid: u8,
+    timestamp: Option<ContextTimestamp>,
+    odts: Vec<Vec<daq::Entry>>,
+    acquisition: Arc<XcpAcquisition>,
+    pending: Vec<(usize, MeasurementObservation)>,
+    timeline: Vec<u64>,
+    dropped: u64,
+    published: bool,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        self.acquisition.retire();
+    }
+}
+
+impl Prepared {
+    fn matches(&self, frame: &Observed<CanFrame>) -> bool {
+        frame.id.source == self.source
+            && frame.channel == self.channel
+            && frame.value.id() == self.slave
+            && frame.id.sequence >= self.from_sequence
+    }
+
+    /// Mirrors the live dynamic decoder. Returns false for a rejected packet.
+    fn decode(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) -> bool {
+        let bytes = frame.value.data();
+        let Some(odt) = bytes[0].checked_sub(self.first_pid).map(usize::from) else {
+            return false;
+        };
+        let Some(group) = self.odts.get(odt) else {
+            return false;
+        };
+        let first = odt == 0;
+        let ecu_timestamp = match self.timestamp {
+            Some(timestamp) if first => {
+                let width = timestamp.width();
+                let Some(raw) = bytes.get(1..1 + width) else {
+                    return false;
+                };
+                let Some(decoded) =
+                    EcuTimestamp::decode(raw, timestamp.byte_order.into(), timestamp.resolution())
+                else {
+                    return false;
+                };
+                Some(decoded)
+            }
+            _ => None,
+        };
+        let mut offset = 1 + ecu_timestamp.map_or(0, |time| usize::from(time.width));
+        let mut decoded = Vec::with_capacity(group.len());
+        for entry in group {
+            let end = offset + entry.codec.kind().bytes();
+            let Some(field) = bytes.get(offset..end) else {
+                return false;
+            };
+            let index = (entry.signal - 1) as usize;
+            let Some(observation) = daq_observation(
+                frame,
+                XcpDaqOrigin {
+                    list: self.list,
+                    odt,
+                    event: self.event,
+                    signal: entry.signal,
+                    ecu_timestamp,
+                },
+                entry.decode_sample(field),
+            ) else {
+                return false;
+            };
+            decoded.push((index, observation));
+            offset = end;
+        }
+        for sample in decoded {
+            if self.pending.len() == MAX_PENDING_SAMPLES {
+                self.dropped = self.dropped.saturating_add(1);
+            } else {
+                self.pending.push(sample);
+                self.timeline.push(timeline_ns);
+            }
+        }
+        true
+    }
+
+    fn take(&mut self, announce: bool) -> Option<(XcpBatch, Vec<u64>)> {
+        if !(announce && !self.published) && self.pending.is_empty() && self.dropped == 0 {
+            return None;
+        }
+        self.acquisition.activate();
+        self.published = true;
+        Some((
+            XcpBatch {
+                acquisition: Arc::clone(&self.acquisition),
+                samples: std::mem::take(&mut self.pending),
+                dropped: std::mem::take(&mut self.dropped),
+            },
+            std::mem::take(&mut self.timeline),
+        ))
+    }
+}
+
+/// Replay counters. Rejected packets are never decoded with a guessed layout.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReplayCounters {
+    /// DTO packets decoded into samples.
+    pub decoded_packets: u64,
+    /// DTO packets on a context route that did not match its layout.
+    pub rejected_packets: u64,
+}
+
+/// Reproduces dynamic DAQ measurement samples from recorded raw frames.
+pub struct XcpReplayDecoder {
+    contexts: Vec<Prepared>,
+    counters: ReplayCounters,
+}
+
+impl XcpReplayDecoder {
+    /// Validates every context. Contexts are applied in `from_sequence` order.
+    pub fn new(mut contexts: Vec<XcpDaqDecodeContext>) -> Result<Self, ContextError> {
+        if contexts.len() > MAX_CONTEXTS {
+            return Err(ContextError::Layout);
+        }
+        contexts.sort_by_key(|context| context.from_sequence);
+        Ok(Self {
+            contexts: contexts
+                .iter()
+                .map(XcpDaqDecodeContext::prepare)
+                .collect::<Result<_, _>>()?,
+            counters: ReplayCounters::default(),
+        })
+    }
+
+    /// Whether any context was loaded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.contexts.is_empty()
+    }
+
+    /// Offers one replayed frame with its recording-relative timeline time.
+    /// Non-DTO frames, transmit echoes and frames before any context of
+    /// their route are ignored.
+    pub fn offer(&mut self, frame: &Observed<CanFrame>, timeline_ns: u64) {
+        let bytes = frame.value.data();
+        if frame.direction != EventDirection::Rx || bytes.is_empty() || bytes[0] > 0xfb {
+            return;
+        }
+        let Some(context) = self
+            .contexts
+            .iter_mut()
+            .rev()
+            .find(|context| context.matches(frame))
+        else {
+            return;
+        };
+        if context.decode(frame, timeline_ns) {
+            self.counters.decoded_packets += 1;
+        } else {
+            self.counters.rejected_packets += 1;
+        }
+    }
+
+    /// Drains decoded samples, one batch per context with news, each with
+    /// the timeline time of every sample. The first call also announces the
+    /// earliest context's catalog so its objects can be bound before
+    /// playback. The measurement store keeps one XCP acquisition at a time,
+    /// as in a live session; a later context replaces it when its samples
+    /// arrive.
+    pub fn take_batches(&mut self) -> Vec<(XcpBatch, Vec<u64>)> {
+        let announce = !self.contexts.iter().any(|context| context.published);
+        self.contexts
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, context)| context.take(announce && index == 0))
+            .collect()
+    }
+
+    /// Discards pending samples, for example after a seek.
+    pub fn clear(&mut self) {
+        for context in &mut self.contexts {
+            context.pending.clear();
+            context.timeline.clear();
+            context.dropped = 0;
+        }
+    }
+
+    /// Decoded and rejected packet counters.
+    #[must_use]
+    pub fn counters(&self) -> ReplayCounters {
+        self.counters
+    }
+}
+
+/// Appends one context to the companion file of a recording run directory
+/// and syncs it. Refuses to grow beyond [`MAX_CONTEXTS`] entries.
+pub fn append_context(run_dir: &Path, context: &XcpDaqDecodeContext) -> io::Result<()> {
+    let path = run_dir.join(CONTEXT_FILE);
+    let existing = match fs::read(&path) {
+        Ok(bytes) => bytes.iter().filter(|&&byte| byte == b'\n').count(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    if existing >= MAX_CONTEXTS {
+        return Err(io::Error::other(
+            "too many XCP DAQ contexts in one recording",
+        ));
+    }
+    let mut line = serde_json::to_vec(context).map_err(io::Error::other)?;
+    line.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&line)?;
+    file.sync_data()
+}
+
+/// Loads the contexts of a recording run directory. A missing companion is
+/// an empty list; a malformed or oversized one is an error, never ignored.
+pub fn load_contexts(run_dir: &Path) -> io::Result<Vec<XcpDaqDecodeContext>> {
+    let path = run_dir.join(CONTEXT_FILE);
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if metadata.len() > MAX_CONTEXT_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "XCP DAQ context companion is too large",
+        ));
+    }
+    let text = fs::read_to_string(path)?;
+    let mut contexts = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        if contexts.len() == MAX_CONTEXTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many XCP DAQ contexts",
+            ));
+        }
+        let context: XcpDaqDecodeContext = serde_json::from_str(line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        context
+            .prepare()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid XCP DAQ context"))?;
+        contexts.push(context);
+    }
+    Ok(contexts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        can::CanFrameFlags,
+        event::RawEventId,
+        measurement::{MeasurementReading, MeasurementScalar},
+        time::{
+            ClockDomainId, EventTimestamp, TimestampOrigin, TimestampQuality, TimestampResolution,
+        },
+    };
+
+    fn binding(root: &str) -> XcpSignalBinding {
+        serde_json::from_value(serde_json::json!({
+            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
+            "master": 0x600, "slave": 0x601, "extended": false,
+            "root": root, "unit": "main.c", "scope": []
+        }))
+        .unwrap()
+    }
+
+    fn context(from_sequence: u64, timestamp: bool) -> XcpDaqDecodeContext {
+        XcpDaqDecodeContext {
+            version: CONTEXT_VERSION,
+            source: 1,
+            channel: 1,
+            master: 0x600,
+            slave: 0x601,
+            extended: false,
+            from_sequence,
+            list: 0,
+            event: 2,
+            first_pid: 4,
+            timestamp: timestamp.then_some(ContextTimestamp {
+                byte_order: ContextByteOrder::Little,
+                timestamp_mode: 0x62, // 2 bytes, unit code 6
+                timestamp_ticks: 1,
+            }),
+            odts: vec![
+                vec![ContextEntry {
+                    signal: 1,
+                    scalar: ContextScalar::U16,
+                    byte_order: ContextByteOrder::Little,
+                    conversion: ContextConversion::Linear {
+                        scale: 0.5,
+                        offset: 10.0,
+                    },
+                }],
+                vec![ContextEntry {
+                    signal: 2,
+                    scalar: ContextScalar::I8,
+                    byte_order: ContextByteOrder::Little,
+                    conversion: ContextConversion::Identity,
+                }],
+            ],
+            signals: vec![
+                ContextSignal {
+                    binding: binding("speed"),
+                    unit: "rpm".into(),
+                },
+                ContextSignal {
+                    binding: binding("temp"),
+                    unit: "degC".into(),
+                },
+            ],
+            build_identity: Some("0a1b".into()),
+        }
+    }
+
+    fn frame(sequence: u64, id: u16, data: &[u8], direction: EventDirection) -> Observed<CanFrame> {
+        Observed {
+            id: RawEventId {
+                source: SourceId::new(1),
+                sequence,
+            },
+            channel: ChannelId::new(1),
+            timestamp: EventTimestamp::new(
+                sequence * 1000,
+                ClockDomainId::new(3),
+                TimestampResolution::new(1, 1).unwrap(),
+                TimestampOrigin::Hardware,
+                TimestampQuality::Uncorrelated,
+            ),
+            direction,
+            value: CanFrame::new(
+                CanId::standard(id).unwrap(),
+                CanFrameFlags::CLASSIC,
+                u8::try_from(data.len()).unwrap(),
+                data,
+            )
+            .unwrap(),
+        }
+    }
+
+    fn physical(batch: &XcpBatch, index: usize) -> MeasurementReading {
+        batch.samples[index].1.reading
+    }
+
+    #[test]
+    fn replay_reproduces_samples_with_original_clock_and_provenance() {
+        let mut decoder = XcpReplayDecoder::new(vec![context(10, true)]).unwrap();
+        let first = decoder.take_batches();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].0.samples.is_empty());
+        assert_eq!(first[0].0.acquisition.descriptors().len(), 2);
+        // Before the START response sequence: ignored.
+        decoder.offer(
+            &frame(9, 0x601, &[4, 0x10, 0, 20, 0], EventDirection::Rx),
+            0,
+        );
+        // START response, transmit echo, foreign route: ignored.
+        decoder.offer(&frame(10, 0x601, &[0xff, 4], EventDirection::Rx), 0);
+        decoder.offer(&frame(11, 0x601, &[4, 0, 0, 20, 0], EventDirection::Tx), 0);
+        decoder.offer(&frame(12, 0x602, &[4, 0, 0, 20, 0], EventDirection::Rx), 0);
+        // First ODT: PID 4, 2-byte timestamp 0x0010, u16 raw 20.
+        decoder.offer(
+            &frame(13, 0x601, &[4, 0x10, 0, 20, 0], EventDirection::Rx),
+            130,
+        );
+        // Second ODT: PID 5, i8 raw -3.
+        decoder.offer(&frame(14, 0x601, &[5, 0xfd], EventDirection::Rx), 140);
+        let batches = decoder.take_batches();
+        assert_eq!(batches.len(), 1);
+        let (batch, timeline) = &batches[0];
+        assert_eq!(timeline, &[130, 140]);
+        assert_eq!(batch.samples.len(), 2);
+        assert_eq!(batch.samples[0].0, 0);
+        assert_eq!(
+            physical(batch, 0),
+            MeasurementReading::Valid {
+                raw: Some(MeasurementScalar::Unsigned(20)),
+                physical: MeasurementScalar::Float(20.0),
+            }
+        );
+        assert_eq!(batch.samples[1].0, 1);
+        assert_eq!(
+            physical(batch, 1).raw(),
+            Some(MeasurementScalar::Signed(-3))
+        );
+        let observation = batch.samples[0].1;
+        assert_eq!(observation.timestamp.ticks, 13_000);
+        assert_eq!(observation.timestamp.origin, TimestampOrigin::Hardware);
+        let crate::measurement::SampleProvenance::XcpDaq {
+            event_id, origin, ..
+        } = observation.provenance
+        else {
+            panic!("DAQ provenance");
+        };
+        assert_eq!(event_id.sequence, 13);
+        assert_eq!(origin.ecu_timestamp.map(|t| t.counter), Some(0x10));
+        assert_eq!(
+            decoder.counters(),
+            ReplayCounters {
+                decoded_packets: 2,
+                rejected_packets: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn unexpected_and_truncated_packets_are_counted_not_guessed() {
+        let mut decoder = XcpReplayDecoder::new(vec![context(0, false)]).unwrap();
+        decoder.take_batches();
+        decoder.offer(&frame(1, 0x601, &[3, 1, 2], EventDirection::Rx), 0); // PID below first
+        decoder.offer(&frame(2, 0x601, &[6, 1, 2], EventDirection::Rx), 0); // PID beyond layout
+        decoder.offer(&frame(3, 0x601, &[4, 1], EventDirection::Rx), 0); // truncated u16
+        assert!(decoder.take_batches().is_empty());
+        assert_eq!(decoder.counters().rejected_packets, 3);
+    }
+
+    #[test]
+    fn later_context_takes_over_its_route_from_its_sequence() {
+        let mut second = context(100, false);
+        second.odts[0][0].conversion = ContextConversion::Identity;
+        let mut decoder = XcpReplayDecoder::new(vec![second, context(0, false)]).unwrap();
+        // Only the earliest catalog is announced before playback.
+        let catalogs = decoder.take_batches();
+        assert_eq!(catalogs.len(), 1);
+        decoder.offer(&frame(50, 0x601, &[4, 40, 0], EventDirection::Rx), 0);
+        decoder.offer(&frame(150, 0x601, &[4, 40, 0], EventDirection::Rx), 0);
+        let batches = decoder.take_batches();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|(batch, _)| batch.samples.iter())
+            .map(|(_, observation)| match observation.reading {
+                MeasurementReading::Valid { physical, .. } => physical.as_f64(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // Contexts are ordered by sequence: the linear layout, then identity.
+        assert_eq!(values, [30.0, 40.0]);
+    }
+
+    type Mutation = fn(&mut XcpDaqDecodeContext);
+
+    #[test]
+    fn invalid_contexts_are_refused() {
+        let cases: [(Mutation, ContextError); 6] = [
+            (|c| c.version = 2, ContextError::Version),
+            (|c| c.slave = c.master, ContextError::Route),
+            (|c| c.odts[0][0].signal = 3, ContextError::Layout),
+            (|c| c.odts.clear(), ContextError::Layout),
+            (|c| c.channel = 2, ContextError::Signal),
+            (
+                |c| c.build_identity = Some("XYZ".into()),
+                ContextError::Identity,
+            ),
+        ];
+        for (mutate, expected) in cases {
+            let mut c = context(0, false);
+            mutate(&mut c);
+            assert_eq!(XcpReplayDecoder::new(vec![c]).err(), Some(expected));
+        }
+        let mut c = context(0, true);
+        c.timestamp.as_mut().unwrap().timestamp_mode = 0x63;
+        assert_eq!(
+            XcpReplayDecoder::new(vec![c]).err(),
+            Some(ContextError::Timestamp)
+        );
+    }
+
+    #[test]
+    fn companion_file_round_trips_and_rejects_corruption() {
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        impl Dir {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!(
+            "canexus-xcp-replay-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )));
+        let _ = fs::remove_dir_all(dir.path());
+        fs::create_dir_all(dir.path()).unwrap();
+        assert!(load_contexts(dir.path()).unwrap().is_empty());
+        append_context(dir.path(), &context(0, true)).unwrap();
+        append_context(dir.path(), &context(7, false)).unwrap();
+        assert_eq!(
+            load_contexts(dir.path()).unwrap(),
+            vec![context(0, true), context(7, false)]
+        );
+        let path = dir.path().join(CONTEXT_FILE);
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("{\"version\":1}\n");
+        fs::write(&path, text).unwrap();
+        assert_eq!(
+            load_contexts(dir.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}

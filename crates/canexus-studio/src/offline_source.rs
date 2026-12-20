@@ -37,6 +37,7 @@ use canexus_core::{
         CanFrame,
     },
     event::{ChannelId, Observed, RawEventId},
+    measurement::xcp_replay::{load_contexts, ContextError, XcpDaqDecodeContext, XcpReplayDecoder},
     recording::{
         bus_events::{BusEventReader, NAME as BUS_EVENT_FILE},
         reader::{
@@ -293,6 +294,8 @@ pub struct OpenedRecording {
     /// Valid MDF4 route correlations for retained bus events.
     pub(crate) bus_event_correlations:
         Arc<HashMap<(RawEventId, ChannelId), canexus_core::time::correlation::CorrelatedTimestamp>>,
+    /// XCP DAQ decode contexts saved with the recording (DEV-DEC-049).
+    pub(crate) xcp_contexts: Vec<XcpDaqDecodeContext>,
 }
 
 /// Why an open did not produce a source.
@@ -456,7 +459,27 @@ pub fn open_recording(
 }
 
 /// Like [`open_recording`]; imported logs are converted below `temp_parent`.
+/// A recording directory also yields its XCP DAQ decode contexts
+/// (DEV-DEC-049); an unreadable companion is an explicit warning.
 pub(crate) fn open_recording_in(
+    path: &Path,
+    temp_parent: &Path,
+    cancel: &CancelToken,
+    progress: &Arc<Progress>,
+) -> Result<OpenedRecording, OpenError> {
+    let mut opened = open_recording_source(path, temp_parent, cancel, progress)?;
+    if path.is_dir() {
+        match load_contexts(path) {
+            Ok(contexts) => opened.xcp_contexts = contexts,
+            Err(error) => opened.warnings.push(format!(
+                "XCP DAQ decode context unreadable ({error}); XCP measurements are not replayed"
+            )),
+        }
+    }
+    Ok(opened)
+}
+
+fn open_recording_source(
     path: &Path,
     temp_parent: &Path,
     cancel: &CancelToken,
@@ -626,6 +649,7 @@ fn open_mdf4_set(
         warnings: Vec::new(),
         bus_events: BusEventSet::default(),
         bus_event_correlations: Arc::new(HashMap::new()),
+        xcp_contexts: Vec::new(),
     })
 }
 
@@ -688,6 +712,7 @@ pub(crate) fn open_file(
         warnings,
         bus_events: BusEventSet::default(),
         bus_event_correlations: Arc::new(HashMap::new()),
+        xcp_contexts: Vec::new(),
     })
 }
 
@@ -740,6 +765,7 @@ fn open_set(
         warnings,
         bus_events: BusEventSet::default(),
         bus_event_correlations: Arc::new(HashMap::new()),
+        xcp_contexts: Vec::new(),
     })
 }
 
@@ -991,6 +1017,9 @@ pub struct OfflinePlayer<S: FrameSource> {
     error: Option<String>,
     range_error: Option<ReplayError>,
     signals: Option<SignalFeed>,
+    /// Decoder of recorded XCP DAQ traffic (DEV-DEC-049); `None` without
+    /// a usable decode context.
+    xcp: Option<XcpReplayDecoder>,
     /// First-frame time origin of the open file; never moved by seek, range or loop.
     time_origins: crate::trace_format::TimeOrigins,
     /// Start time of an imported log; `None` uses the PCAPNG packet time.
@@ -1049,6 +1078,7 @@ impl<S: FrameSource> OfflinePlayer<S> {
             error: None,
             range_error: None,
             signals: None,
+            xcp: None,
             time_origins,
             wall_hint,
             triggers: None,
@@ -1084,6 +1114,19 @@ impl<S: FrameSource> OfflinePlayer<S> {
         if let Some(triggers) = &mut self.triggers {
             triggers.pump(false);
         }
+    }
+
+    /// Installs the recording's XCP DAQ decode contexts (DEV-DEC-049). An
+    /// invalid set replays no XCP measurement rather than guessing a layout.
+    pub(crate) fn set_xcp_contexts(
+        &mut self,
+        contexts: Vec<XcpDaqDecodeContext>,
+    ) -> Result<(), ContextError> {
+        self.xcp = None;
+        if !contexts.is_empty() {
+            self.xcp = Some(XcpReplayDecoder::new(contexts)?);
+        }
+        Ok(())
     }
 
     /// Delivers every emitted frame to the signal decoder and clears its
@@ -1171,6 +1214,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
         if let Some(feed) = &self.signals {
             feed.reset();
         }
+        if let Some(decoder) = &mut self.xcp {
+            decoder.clear();
+        }
         if let Some(triggers) = &mut self.triggers {
             triggers.jumped();
         }
@@ -1196,6 +1242,9 @@ impl<S: FrameSource> OfflinePlayer<S> {
                 self.clear_window();
                 if let Some(feed) = &self.signals {
                     feed.reset();
+                }
+                if let Some(decoder) = &mut self.xcp {
+                    decoder.clear();
                 }
                 if let Some(triggers) = &mut self.triggers {
                     triggers.jumped();
@@ -1239,6 +1288,14 @@ impl<S: FrameSource> OfflinePlayer<S> {
                         .iter()
                         .map(|frame| (frame.observed, frame.timeline_ns.saturating_sub(first))),
                 );
+                if let Some(decoder) = &mut self.xcp {
+                    for frame in &self.scratch {
+                        decoder.offer(&frame.observed, frame.timeline_ns.saturating_sub(first));
+                    }
+                    for (batch, timeline) in decoder.take_batches() {
+                        feed.submit_xcp_timeline(batch, timeline);
+                    }
+                }
             }
             if let Some(triggers) = &mut self.triggers {
                 triggers.feed(&self.scratch);
@@ -1449,14 +1506,20 @@ impl OfflineSession {
             frames,
             label,
             metadata,
-            warnings,
+            mut warnings,
             bus_events,
             bus_event_correlations,
+            xcp_contexts,
         } = opened;
         let wall_hint = source.wall_hint();
         let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
         player.bus_events = bus_events;
         player.bus_event_correlations = bus_event_correlations;
+        if let Err(error) = player.set_xcp_contexts(xcp_contexts) {
+            warnings.push(format!(
+                "XCP DAQ decode context rejected ({error:?}); XCP measurements are not replayed"
+            ));
+        }
         player.set_signal_feed(signals)?;
         let signal_feed = player.signals.clone();
         let (replay_triggers, triggers, triggers_enabled) =
@@ -2304,6 +2367,109 @@ mod tests {
         // 100 ms into the recording, not 0 s after the reset.
         assert_eq!(first.t, 0.1);
         assert_eq!(first.value(), 100.0);
+    }
+
+    #[test]
+    fn recorded_raw_xcp_daq_traffic_replays_typed_measurements() {
+        use crate::{
+            recording_fixtures::record_frames,
+            signal_store::{FeedOrigin, SignalHub},
+        };
+        use canexus_core::{
+            can::{CanFrameFlags, CanId},
+            event::EventDirection,
+        };
+        // DEV-DEC-049: raw frames only, decoded on replay with the saved
+        // DAQ context. Sequence 0 is the START response; 1.. are DTOs of
+        // ODT PID 4 (u16 little endian, 0.5 x + 10) on slave 0x601.
+        let mut frames: Vec<_> = (0..20).map(frame).collect();
+        for (sequence, event) in frames.iter_mut().enumerate() {
+            let data = if sequence == 0 {
+                vec![0xff, 4]
+            } else {
+                vec![4, sequence as u8 * 2, 0]
+            };
+            event.channel = ChannelId::new(1);
+            event.direction = EventDirection::Rx;
+            event.value = CanFrame::new(
+                CanId::standard(0x601).unwrap(),
+                CanFrameFlags::CLASSIC,
+                data.len() as u8,
+                &data,
+            )
+            .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let set = record_frames(dir.path(), &frames, 1 << 20);
+        let context = crate::recording_fixtures::xcp_context(0);
+        canexus_core::measurement::xcp_replay::append_context(&set, &context).unwrap();
+        let opened = open(&set).unwrap();
+        assert_eq!(opened.xcp_contexts.len(), 1, "{:?}", opened.warnings);
+        let contexts = opened.xcp_contexts.clone();
+        let mut player = player(opened);
+        player.set_xcp_contexts(contexts).unwrap();
+        let hub = SignalHub::with_capacity(64).unwrap();
+        hub.set_active_origin(FeedOrigin::Replay);
+        player
+            .set_signal_feed(Some(hub.feed(FeedOrigin::Replay)))
+            .unwrap();
+        drain(&mut player);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let catalog = loop {
+            let catalog = hub.with_state(|state| state.xcp_catalog());
+            if !catalog.is_empty() {
+                break catalog;
+            }
+            assert!(Instant::now() < deadline, "no XCP catalog announced");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].unit, "rpm");
+        hub.with_state(|state| state.select(catalog[0].clone()))
+            .unwrap();
+        // Replay from the start with the object bound.
+        player.seek(Duration::ZERO, 0);
+        drain(&mut player);
+        let samples = loop {
+            let samples: Vec<_> = hub.with_state(|state| {
+                state
+                    .series()
+                    .first()
+                    .map(|series| series.samples().iter().copied().collect())
+                    .unwrap_or_default()
+            });
+            if samples.len() == 19 {
+                break samples;
+            }
+            assert!(Instant::now() < deadline, "{} XCP samples", samples.len());
+            thread::sleep(Duration::from_millis(5));
+        };
+        // DTO n carries raw 2n: physical n + 10, at n ms on the recording timeline.
+        assert_eq!(samples[0].value(), 11.0);
+        assert_eq!(samples[0].t, 0.001);
+        assert_eq!(samples[18].value(), 29.0);
+        assert_eq!(samples[18].t, 0.019);
+    }
+
+    #[test]
+    fn unreadable_xcp_context_is_an_explicit_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let set = record(dir.path(), 10, 1 << 20);
+        std::fs::write(
+            set.join(canexus_core::measurement::xcp_replay::CONTEXT_FILE),
+            b"not json\n",
+        )
+        .unwrap();
+        let opened = open(&set).unwrap();
+        assert!(opened.xcp_contexts.is_empty());
+        assert!(
+            opened
+                .warnings
+                .iter()
+                .any(|w| w.contains("XCP DAQ decode context")),
+            "{:?}",
+            opened.warnings
+        );
     }
 
     #[test]

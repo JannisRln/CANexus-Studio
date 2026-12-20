@@ -540,6 +540,7 @@ pub(crate) fn open_import_in(
         warnings,
         bus_events: Default::default(),
         bus_event_correlations: Default::default(),
+        xcp_contexts: Vec::new(),
     })
 }
 

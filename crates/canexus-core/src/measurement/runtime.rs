@@ -880,7 +880,7 @@ impl StoreState {
 
     /// Routes typed data from an already verified XCP provider into the same
     /// selected series and shared sample budget as CAN/DBC.
-    fn process_xcp(&mut self, batch: XcpBatch) {
+    fn process_xcp(&mut self, batch: XcpBatch, timeline_ns: Option<&[u64]>) {
         if !batch.acquisition.is_active()
             || self
                 .xcp
@@ -903,7 +903,7 @@ impl StoreState {
         let Some(session) = self.session else {
             return;
         };
-        for (index, observation) in batch.samples {
+        for (position, (index, observation)) in batch.samples.into_iter().enumerate() {
             let Some(descriptor) = batch.acquisition.descriptors().get(index) else {
                 self.counters.foreign_samples += 1;
                 continue;
@@ -932,8 +932,13 @@ impl StoreState {
             else {
                 continue;
             };
-            let Some(t) = self.project_time(observation.timestamp) else {
-                continue;
+            let t = if let Some(ns) = timeline_ns.and_then(|times| times.get(position)) {
+                *ns as f64 / 1e9
+            } else {
+                let Some(t) = self.project_time(observation.timestamp) else {
+                    continue;
+                };
+                t
             };
             self.newest_t = Some(self.newest_t.map_or(t, |newest| newest.max(t)));
             self.last_frame = Some(Instant::now());
@@ -1363,14 +1368,35 @@ impl SignalFeed {
     /// discovery works even before a view selects a signal; no request is
     /// sent to the ECU and the producer never waits for the UI.
     pub fn submit_xcp(&self, batch: XcpBatch) {
+        if self.origin == FeedOrigin::Live {
+            self.send_xcp(batch, None);
+        }
+    }
+
+    /// Delivers XCP samples decoded from replayed raw frames (DEV-DEC-049).
+    /// `timeline_ns[i]` is the recording-relative time of `batch.samples[i]`
+    /// on the same axis as [`submit_timeline`](Self::submit_timeline).
+    /// A length mismatch is refused and counted as dropped input.
+    pub fn submit_xcp_timeline(&self, batch: XcpBatch, timeline_ns: Vec<u64>) {
+        if self.origin != FeedOrigin::Replay {
+            return;
+        }
+        if timeline_ns.len() != batch.samples.len() {
+            let count = (batch.samples.len() as u64).saturating_add(batch.dropped);
+            self.shared
+                .queue_dropped_samples
+                .fetch_add(count, Ordering::Relaxed);
+            return;
+        }
+        self.send_xcp(batch, Some(timeline_ns));
+    }
+
+    fn send_xcp(&self, batch: XcpBatch, timeline_ns: Option<Vec<u64>>) {
         let Some(producer) = self.producer else {
             return;
         };
         let epoch = self.shared.epoch.load(Ordering::SeqCst);
-        if self.origin != FeedOrigin::Live
-            || !self.accepts_owner(producer, epoch)
-            || !batch.acquisition.is_active()
-        {
+        if !self.accepts_owner(producer, epoch) || !batch.acquisition.is_active() {
             return;
         }
         let count = (batch.samples.len() as u64).saturating_add(batch.dropped);
@@ -1385,7 +1411,7 @@ impl SignalFeed {
             origin: self.origin,
             producer,
             events: Vec::new(),
-            timeline_ns: None,
+            timeline_ns,
             xcp: Some(batch),
         };
         if self.sender.try_send(chunk).is_err() && self.accepts_owner(producer, epoch) {
@@ -1581,7 +1607,7 @@ fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
         }
         state.session = Some(chunk.producer.session);
         if let Some(batch) = chunk.xcp {
-            state.process_xcp(batch);
+            state.process_xcp(batch, chunk.timeline_ns.as_deref());
         } else {
             decoder.process_timed(&mut state, &chunk.events, chunk.timeline_ns.as_deref());
         }
@@ -2203,11 +2229,14 @@ mod tests {
         let current = Arc::new(XcpAcquisition::new(1, Arc::from([])));
         for acquisition in [&current, &old] {
             acquisition.activate();
-            state.process_xcp(XcpBatch {
-                acquisition: Arc::clone(acquisition),
-                samples: vec![],
-                dropped: 1,
-            });
+            state.process_xcp(
+                XcpBatch {
+                    acquisition: Arc::clone(acquisition),
+                    samples: vec![],
+                    dropped: 1,
+                },
+                None,
+            );
         }
         assert!(Arc::ptr_eq(state.xcp.as_ref().unwrap(), &current));
         assert_eq!(state.counters.provider_dropped_samples, 1);

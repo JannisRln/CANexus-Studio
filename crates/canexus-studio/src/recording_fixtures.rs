@@ -68,6 +68,14 @@ fn batch(events: &[Observed<CanFrame>]) -> SharedBatch<CanFrame> {
 /// Records frames `0..count` into a new segment set below `parent`; returns
 /// the set directory. `max_bytes` forces rollover.
 pub(crate) fn record(parent: &Path, count: u64, max_bytes: u64) -> PathBuf {
+    let all: Vec<_> = (0..count).map(frame).collect();
+    record_frames(parent, &all, max_bytes)
+}
+
+/// Records `all` (source 1, channels 0 and 1) into a new segment set below
+/// `parent`; returns the set directory.
+pub(crate) fn record_frames(parent: &Path, all: &[Observed<CanFrame>], max_bytes: u64) -> PathBuf {
+    let count = all.len() as u64;
     let directory = parent.join("set");
     let clock = PcapNgClock {
         domain: DOMAIN,
@@ -94,7 +102,6 @@ pub(crate) fn record(parent: &Path, count: u64, max_bytes: u64) -> PathBuf {
         max_events_per_batch: 8,
     })
     .unwrap();
-    let all: Vec<_> = (0..count).map(frame).collect();
     for chunk in all.chunks(8) {
         // Retry while the bounded queue is full would fail the recording, so
         // pace submissions by waiting for the writer to catch up.
@@ -122,4 +129,27 @@ pub(crate) fn first_segment(directory: &Path) -> PathBuf {
         .collect();
     names.sort();
     names.remove(0)
+}
+
+/// A dynamic DAQ decode context for slave 0x601 on source 1, channel 1:
+/// ODT PID 4 carries one u16 little-endian field (0.5 x + 10, "rpm").
+pub(crate) fn xcp_context(
+    from_sequence: u64,
+) -> canexus_core::measurement::xcp_replay::XcpDaqDecodeContext {
+    let binding = serde_json::json!({
+        "artifact": "firmware", "ecu": "ecu1", "channel": 1,
+        "master": 0x600, "slave": 0x601, "extended": false,
+        "root": "speed", "unit": "main.c", "scope": []
+    });
+    serde_json::from_value(serde_json::json!({
+        "version": canexus_core::measurement::xcp_replay::CONTEXT_VERSION,
+        "source": 1, "channel": 1, "master": 0x600, "slave": 0x601,
+        "extended": false, "from_sequence": from_sequence, "list": 0, "event": 2,
+        "first_pid": 4, "timestamp": null,
+        "odts": [[{"signal": 1, "scalar": "u16", "byte_order": "little",
+                   "conversion": {"kind": "linear", "scale": 0.5, "offset": 10.0}}]],
+        "signals": [{"binding": binding, "unit": "rpm"}],
+        "build_identity": null
+    }))
+    .unwrap()
 }

@@ -5,6 +5,7 @@ use canexus_core::{
     event::{ChannelId, EventDirection, Observed},
     measurement::{
         xcp::{daq_observation, XcpAcquisition, XcpBatch, XcpSignalDescriptor},
+        xcp_replay::{ContextError, LiveDaq, XcpDaqDecodeContext},
         MeasurementObservation, MeasurementScalar, XcpDaqOrigin,
     },
     transmit::{JobId, RequestId, TxAuthorization, TxRequest, TxScheduler},
@@ -264,6 +265,8 @@ struct Pending {
     echo: bool,
     reply: Option<CanFrame>,
     info: Option<ConnectionInfo>,
+    /// The recording decode context of this acquisition was handed out.
+    context_taken: bool,
 }
 
 #[derive(Default)]
@@ -292,6 +295,43 @@ impl TxEngine {
             return None;
         }
         dynamic.take()
+    }
+
+    /// Captures the decode context of the verified dynamic acquisition once,
+    /// after the actual START transition (DEV-DEC-049). Recordings store it
+    /// so replay can decode the raw DAQ frames. A capture failure is
+    /// returned, never hidden, so a recording cannot claim decodable output.
+    pub(crate) fn take_xcp_context(&mut self) -> Option<Result<XcpDaqDecodeContext, ContextError>> {
+        let ready = self.xcp.current() && matches!(self.xcp.status.phase, Phase::Measuring { .. });
+        let pending = self.xcp.pending.as_mut()?;
+        if !ready || pending.end || pending.context_taken {
+            return None;
+        }
+        let dynamic = pending.dynamic.as_ref()?;
+        let stream = pending.stream.as_ref()?;
+        let Mode::Dynamic(spec, _) = pending.probe.mode else {
+            return None;
+        };
+        let probe = pending.probe;
+        let context = match pending.info {
+            Some(info) => XcpDaqDecodeContext::capture(&LiveDaq {
+                source: probe.source,
+                channel: probe.channel,
+                master: probe.master,
+                slave: probe.slave,
+                from_sequence: stream.start_sequence,
+                spec,
+                first_pid: stream.first_pid,
+                byte_order: info.byte_order,
+                resolution: pending.resolution,
+                entries: &dynamic.entries,
+                descriptors: &dynamic.plan.descriptors,
+                build_identity: probe.identity.as_ref().map(Expected::bytes),
+            }),
+            None => Err(ContextError::Timestamp),
+        };
+        pending.context_taken = true;
+        Some(context)
     }
 
     pub(crate) fn cancel_probe(&mut self, reason: &str) {
@@ -437,6 +477,7 @@ impl TxEngine {
             echo: false,
             reply: None,
             info: None,
+            context_taken: false,
         });
         self.dirty = true;
     }
@@ -657,6 +698,7 @@ impl Controller {
                 {
                     p.stream = Some(Stream {
                         history: VecDeque::with_capacity(HISTORY),
+                        start_sequence: event.id.sequence,
                         first_pid: *bytes.get(1).ok_or("Missing DAQ PID")?,
                         packets: 0,
                         latest: None,
@@ -671,6 +713,8 @@ impl Controller {
 
 struct Stream {
     history: VecDeque<(u64, CanFrame)>,
+    /// Original capture sequence of the slave's START response.
+    start_sequence: u64,
     first_pid: u8,
     packets: u64,
     latest: Option<CanFrame>,
