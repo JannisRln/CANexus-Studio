@@ -201,6 +201,9 @@ pub struct Series {
     delivery: Service<(), ConsumerId, Sample>,
     route: RouteId,
     started: Instant,
+    /// Input frames were lost since the last stored sample: the next one is
+    /// preceded by an explicit gap marker (ADR-008 acceptance case 11).
+    gap_pending: bool,
 }
 
 impl Series {
@@ -230,6 +233,7 @@ impl Series {
             delivery,
             route,
             started: Instant::now(),
+            gap_pending: false,
         })
     }
 
@@ -394,6 +398,9 @@ pub struct Counters {
     pub queue_dropped_frames: u64,
     /// Samples skipped because [`MAX_SERIES`] was reached.
     pub series_limit: u64,
+    /// Input discontinuities (lost frames before the decoder), each marked
+    /// with a gap in the affected DBC series.
+    pub discontinuities: u64,
 }
 
 /// Why a signal could not be selected.
@@ -789,6 +796,20 @@ impl StoreState {
     }
 
     /// Clears samples, series, counters and the time origin; keeps selection.
+    /// Records lost input frames of `source` (all sources with `None`).
+    /// Each affected DBC series stores a [`MeasurementReading::Gap`] before
+    /// its next decoded sample instead of joining across the loss.
+    pub fn mark_gap(&mut self, source: Option<SourceId>) {
+        self.counters.discontinuities = self.counters.discontinuities.saturating_add(1);
+        for series in &mut self.series {
+            if series.meta.key.as_dbc().is_some()
+                && source.is_none_or(|source| series.bus.source == source.get())
+            {
+                series.gap_pending = true;
+            }
+        }
+    }
+
     pub fn reset_data(&mut self) {
         self.data_generation = self.data_generation.wrapping_add(1);
         self.series.clear();
@@ -1180,6 +1201,21 @@ impl Decoder {
                         state.counters.foreign_samples += 1;
                         continue;
                     }
+                    if std::mem::take(&mut series.gap_pending) {
+                        // Same frame provenance and time as the recovery
+                        // sample, which follows it.
+                        let gap = Sample {
+                            observation: MeasurementObservation::from_dbc_frame(
+                                event,
+                                MeasurementReading::Gap,
+                            ),
+                            t,
+                            label: NO_LABEL,
+                        };
+                        if series.push(gap) == PushOutcome::Evicted {
+                            state.counters.evicted_samples += 1;
+                        }
+                    }
                     match series.push(sample) {
                         PushOutcome::Stored => state.counters.decoded_samples += 1,
                         PushOutcome::Evicted => {
@@ -1223,6 +1259,8 @@ struct Shared {
     producers: [AtomicU64; 2],
     queue_dropped: AtomicU64,
     queue_dropped_samples: AtomicU64,
+    /// Frames were dropped at the decode queue since the last frame chunk.
+    frame_gap: AtomicBool,
     shutdown: AtomicBool,
 }
 
@@ -1231,6 +1269,7 @@ impl Shared {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.queue_dropped.store(0, Ordering::SeqCst);
         self.queue_dropped_samples.store(0, Ordering::SeqCst);
+        self.frame_gap.store(false, Ordering::SeqCst);
         state.reset_data();
     }
 
@@ -1453,6 +1492,7 @@ impl SignalFeed {
                     self.shared
                         .queue_dropped
                         .fetch_add(count, Ordering::Relaxed);
+                    self.shared.frame_gap.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -1507,6 +1547,7 @@ impl SignalHub {
             producers: [AtomicU64::new(0), AtomicU64::new(0)],
             queue_dropped: AtomicU64::new(0),
             queue_dropped_samples: AtomicU64::new(0),
+            frame_gap: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CHUNKS);
@@ -1591,6 +1632,7 @@ impl Drop for SignalHub {
 
 fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
     let mut decoder = Decoder::default();
+    let mut continuity = Continuity::default();
     while !shared.shutdown.load(Ordering::SeqCst) {
         let chunk = match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => chunk,
@@ -1609,7 +1651,53 @@ fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
         if let Some(batch) = chunk.xcp {
             state.process_xcp(batch, chunk.timeline_ns.as_deref());
         } else {
+            if shared.frame_gap.swap(false, Ordering::SeqCst) {
+                state.mark_gap(None);
+                // Already marked: resynchronize instead of counting twice.
+                continuity.next.clear();
+            }
+            if chunk.origin == FeedOrigin::Live {
+                continuity.check(&mut state, chunk.epoch, &chunk.events);
+            }
             decoder.process_timed(&mut state, &chunk.events, chunk.timeline_ns.as_deref());
+        }
+    }
+}
+
+/// Most live sources whose raw sequence continuity is tracked at once.
+const TRACKED_SOURCES: usize = 64;
+
+/// Raw sequence continuity of live input per source. A forward jump means
+/// frames were lost before the decoder. Replay is not checked: a filtered
+/// recording or a seek legitimately skips sequence numbers.
+#[derive(Default)]
+struct Continuity {
+    epoch: u64,
+    next: HashMap<SourceId, u64>,
+}
+
+impl Continuity {
+    fn check(&mut self, state: &mut StoreState, epoch: u64, events: &[Observed<CanFrame>]) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.next.clear();
+        }
+        for event in events {
+            let source = event.id.source;
+            if self.next.len() >= TRACKED_SOURCES && !self.next.contains_key(&source) {
+                self.next.clear();
+            }
+            let following = event.id.sequence.saturating_add(1);
+            match self.next.insert(source, following) {
+                Some(expected) if event.id.sequence > expected => {
+                    state.mark_gap(Some(source));
+                }
+                Some(expected) if event.id.sequence < expected => {
+                    // Never move the expectation backwards.
+                    self.next.insert(source, expected);
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -2314,6 +2402,51 @@ mod tests {
         assert!(state.is_selected(&key));
     }
 
+    /// ADR-008 acceptance case 11: frames lost before the decoder leave an
+    /// explicit gap in each affected series; decoding then recovers.
+    #[test]
+    fn lost_input_frames_mark_a_gap_and_decoding_recovers() {
+        let (mut state, _, dbc) = demo_state(64);
+        let throttle = select(
+            &mut state,
+            &dbc,
+            CanId::standard(0x123).unwrap(),
+            "Throttle",
+        );
+        let mut decoder = Decoder::default();
+        let mut continuity = Continuity::default();
+        let frames = virtual_frames(6);
+        // Rounds 2 and 3 (sequences 8..16) never reach the decoder.
+        for chunk in [&frames[..8], &frames[16..]] {
+            continuity.check(&mut state, 0, chunk);
+            decoder.process(&mut state, chunk);
+        }
+        assert_eq!(state.counters().discontinuities, 1);
+        let readings: Vec<_> = series(&state, &throttle)
+            .samples()
+            .iter()
+            .map(|sample| (sample.t, sample.observation.reading))
+            .collect();
+        assert_eq!(readings.len(), 5);
+        assert!(matches!(readings[1].1, MeasurementReading::Valid { .. }));
+        // The gap carries the recovery frame's time, then the recovered value.
+        assert_eq!(readings[2].1, MeasurementReading::Gap);
+        assert_eq!(readings[2].0, readings[3].0);
+        assert!(matches!(readings[3].1, MeasurementReading::Valid { .. }));
+        assert!(series(&state, &throttle).latest().unwrap().valid());
+        // Contiguous input, a repeated sequence and a new epoch add no gap.
+        continuity.check(&mut state, 0, &frames[23..24]);
+        continuity.check(&mut state, 1, &frames[2..3]);
+        assert_eq!(state.counters().discontinuities, 1);
+        // A decode-queue loss marks every DBC series once.
+        state.mark_gap(None);
+        decoder.process(&mut state, &frames[20..21]);
+        let samples = series(&state, &throttle).samples();
+        assert_eq!(samples.len(), 7);
+        assert_eq!(samples[5].observation.reading, MeasurementReading::Gap);
+        assert_eq!(state.counters().discontinuities, 2);
+    }
+
     #[test]
     fn full_queue_drops_whole_chunks_without_blocking() {
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -2326,6 +2459,7 @@ mod tests {
             producers: [AtomicU64::new(0), AtomicU64::new(0)],
             queue_dropped: AtomicU64::new(0),
             queue_dropped_samples: AtomicU64::new(0),
+            frame_gap: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
         let feed = SignalFeed {
@@ -2340,9 +2474,11 @@ mod tests {
         feed.submit(&frames);
         feed.submit(&frames);
         assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 8);
-        // A reset clears the drop counter.
+        assert!(shared.frame_gap.load(Ordering::SeqCst), "loss is marked");
+        // A reset clears the drop counter and the pending gap.
         feed.reset();
         assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
+        assert!(!shared.frame_gap.load(Ordering::SeqCst));
         receiver.try_recv().unwrap();
         feed.submit_timeline((0..FRAMES_PER_CHUNK + 3).map(|i| (frames[0], i as u64)));
         let first = receiver.try_recv().unwrap();
