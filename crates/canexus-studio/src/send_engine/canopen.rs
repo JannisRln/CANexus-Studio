@@ -1571,6 +1571,78 @@ mod tests {
             assert_eq!(f.engine.snapshot().totals.pending, 0);
         }
 
+        /// ADR-008 acceptance case 13: capture loss during DAQ ends the
+        /// acquisition; bound series become unavailable and later DTOs are
+        /// never reported as fresh samples.
+        #[test]
+        fn xcp_dynamic_capture_loss_makes_samples_unavailable() {
+            let (_dir, _plan, _target, mut f) = dynamic_fixture();
+            dynamic_discover(&mut f);
+            for (i, request) in [
+                &[0xd6][..],
+                &[0xd5, 0, 1, 0],
+                &[0xd4, 0, 0, 0, 1],
+                &[0xd3, 0, 0, 0, 0, 1],
+                &[0xe2, 0, 0, 0, 0, 0],
+                &[0xe1, 0xff, 4, 2, 0x38, 1, 0, 0],
+                &[0xe0, 0, 0, 0, 3, 0, 1, 0],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                exchange(&mut f, 320 + i as u64 * 10, request, &[0xff]);
+            }
+            exchange(&mut f, 390, &[0xdf, 0, 0, 0], &[0xff, 0, 0, 0, 3, 0, 1, 0]);
+            exchange(&mut f, 400, &[0xde, 1, 0, 0], &[0xff, 0x21]);
+            f.observe(
+                EventDirection::Rx,
+                frame(0x601, &[0x21, 0x34, 0x12, 0, 0]),
+                405,
+            );
+            f.tick(406);
+            let batch = f.engine.take_xcp_measurements().unwrap();
+            let acquisition = batch.acquisition.clone();
+            use crate::signal_store::{Freshness, SeriesMeta, SignalHub};
+            let hub = SignalHub::with_capacity(8).unwrap();
+            let (_service, feed) = crate::signal_store::live_fixture(&hub);
+            let descriptor = &acquisition.descriptors()[0];
+            hub.with_state(|state| {
+                state
+                    .select(SeriesMeta {
+                        key: descriptor.key.clone().into_object(),
+                        message_name: "XCP".into(),
+                        unit: descriptor.unit.clone(),
+                        labels: Vec::new(),
+                        color: 0,
+                    })
+                    .unwrap();
+            });
+            feed.submit_xcp(batch);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while hub.with_state(|state| state.series().is_empty()) {
+                assert!(std::time::Instant::now() < deadline, "sample not delivered");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // The capture reports loss: the session ends without a fresh value.
+            f.loss = 1;
+            f.tick(410);
+            assert!(matches!(f.engine.probe_status().phase, Phase::Failed(_)));
+            assert!(!acquisition.is_active());
+            assert!(f.engine.snapshot().xcp.signals.is_empty());
+            f.observe(
+                EventDirection::Rx,
+                frame(0x601, &[0x21, 0x78, 0x56, 0, 0]),
+                415,
+            );
+            f.tick(416);
+            assert!(f.engine.take_xcp_measurements().is_none());
+            hub.with_state(|state| {
+                let series = &state.series()[0];
+                assert_eq!(state.freshness(series), Freshness::Unavailable);
+                assert_eq!(series.samples().len(), 1, "no sample after the loss");
+            });
+        }
+
         #[test]
         fn xcp_dynamic_maps_elf_speed_and_decodes_only_acknowledged_samples() {
             let (_dir, _plan, target, mut f) = dynamic_fixture();

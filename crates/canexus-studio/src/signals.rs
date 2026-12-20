@@ -2687,6 +2687,7 @@ fn decoder_issue_count(counters: &crate::signal_store::Counters) -> u64 {
         .saturating_add(counters.decode_errors)
         .saturating_add(counters.out_of_order)
         .saturating_add(counters.clock_mismatch)
+        .saturating_add(counters.discontinuities)
 }
 
 /// Graphics/Numeric bindings of typed signal targets dragged from Trace
