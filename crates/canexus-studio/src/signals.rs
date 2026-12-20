@@ -28,6 +28,7 @@ use canexus_core::{
         subscriptions::{DeliveryMode, Request, RequestedRate},
         MeasurementObjectKey as SignalKey,
     },
+    time::EventTimestamp,
 };
 use canexus_studio::design_system::{
     self,
@@ -43,8 +44,8 @@ use crate::{
     },
     file_picker::{browse_button, FileFilter, FilePicker},
     plot::{
-        format_value, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState, SignalBinding,
-        SignalDisplay,
+        clock_text, sample_text, BindingDisplay, DbcSignalBinding, PlotPreferences, PlotState,
+        SignalBinding, SignalDisplay,
     },
     signal_store::{
         type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
@@ -567,6 +568,42 @@ impl ProjectGraphics {
             if bindings.len() > MAX_SELECTED || keys.len() > MAX_OBJECTS {
                 return Err("Signal binding or shared decoder limit reached.");
             }
+        }
+        Ok(bindings)
+    }
+
+    /// Validate a provider catalog binding without interpreting it as a CAN
+    /// frame/filter target. This changes configuration only, not acquisition.
+    fn drop_catalog_binding(
+        &self,
+        panel: Panel,
+        binding: &SignalBinding,
+        slots: &[DbcSlot],
+        catalog: &[SeriesMeta],
+    ) -> Result<Vec<SignalBinding>, &'static str> {
+        let view = self
+            .instances
+            .iter()
+            .find(|view| view.panel == panel)
+            .filter(|_| self.active.iter().any(|(id, _, _)| *id == panel))
+            .ok_or("Destination widget is no longer available.")?;
+        let meta = catalog
+            .iter()
+            .find(|meta| binding_for_key(slots, &meta.key).as_ref() == Some(binding))
+            .ok_or("Measurement resource is no longer in the provider catalog.")?;
+        let mut keys: HashSet<_> = self
+            .instances
+            .iter()
+            .flat_map(|view| &view.bindings)
+            .filter_map(|binding| resolve_binding(slots, binding).map(|meta| meta.key))
+            .collect();
+        keys.insert(meta.key.clone());
+        let mut bindings = view.bindings.clone();
+        if !bindings.contains(binding) {
+            bindings.push(binding.clone());
+        }
+        if bindings.len() > MAX_SELECTED || keys.len() > MAX_SELECTED {
+            return Err("Signal binding or shared decoder limit reached.");
         }
         Ok(bindings)
     }
@@ -1242,7 +1279,12 @@ impl SignalWorkspace {
                 },
                 views: HashMap::new(),
             };
+            let xcp = state.xcp_catalog();
             for series in state.series() {
+                let unit = xcp
+                    .iter()
+                    .find(|meta| meta.key == series.meta.key)
+                    .map_or(series.meta.unit.as_str(), |meta| meta.unit.as_str());
                 let age_s = state.effective_age(series);
                 let view = match series.latest().copied() {
                     None => LatestView {
@@ -1253,19 +1295,7 @@ impl SignalWorkspace {
                         valid: false,
                     },
                     Some(sample) => {
-                        let text = if sample.valid() && sample.value().is_finite() {
-                            let mut text = format_value(sample.value());
-                            if !series.meta.unit.is_empty() {
-                                text.push(' ');
-                                text.push_str(&series.meta.unit);
-                            }
-                            if let Some(label) = series.label_of(&sample) {
-                                text.push_str(&format!(" ({label})"));
-                            }
-                            text
-                        } else {
-                            "invalid".to_owned()
-                        };
+                        let text = sample_text(series, &sample, unit, None);
                         LatestView {
                             text,
                             raw: sample.raw_display(),
@@ -1284,13 +1314,24 @@ impl SignalWorkspace {
         })
     }
 
-    fn show_xcp_signals(&mut self, ui: &mut egui::Ui, latest: &Live) {
-        let Some(hub) = &self.hub else { return };
-        let (catalog, active) = hub.with_state(|state| (state.xcp_catalog(), state.xcp_active()));
+    fn show_xcp_signals(&mut self, ui: &mut egui::Ui, latest: &Live) -> usize {
+        let Some(hub) = &self.hub else { return 0 };
+        let (mut catalog, active, data_generation) = hub.with_state(|state| {
+            (
+                state.xcp_catalog(),
+                state.xcp_active(),
+                state.data_generation(),
+            )
+        });
         if catalog.is_empty() {
-            return;
+            return 0;
         }
-        let query = self.search.to_lowercase();
+        let query = tokens(&self.search);
+        catalog.retain(|meta| xcp_catalog_matches(meta, &query));
+        let matches = catalog.len();
+        if matches == 0 {
+            return 0;
+        }
         let mut selected = Vec::new();
         let mut removed = Vec::new();
         egui::CollapsingHeader::new("XCP DAQ measurements")
@@ -1302,27 +1343,58 @@ impl SignalWorkspace {
                     "Acquisition stopped · saved bindings remain available"
                 });
                 for meta in catalog {
-                    if !query.is_empty()
-                        && !meta.key.name().to_lowercase().contains(&query)
-                        && !meta.key.source_label().to_lowercase().contains(&query)
-                    {
-                        continue;
-                    }
                     let mut checked = latest.selected.contains(&meta.key);
                     ui.horizontal_wrapped(|ui| {
-                        if ds::checkbox(ui, &mut checked, meta.key.name()).changed() {
+                        let checkbox = ds::checkbox(ui, &mut checked, "")
+                            .on_hover_text("Acquire and bind this measurement");
+                        let name = meta.key.name();
+                        checkbox.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, name)
+                        });
+                        if checkbox.changed() {
                             if checked {
                                 selected.push(meta.clone());
                             } else {
                                 removed.push(Action::Deselect(meta.key.clone()));
                             }
                         }
+                        let response = ui.add(
+                            egui::Button::selectable(checked, meta.key.name())
+                                .sense(egui::Sense::click_and_drag()),
+                        );
+                        if response.clicked() {
+                            if checked {
+                                removed.push(Action::Deselect(meta.key.clone()));
+                            } else {
+                                selected.push(meta.clone());
+                            }
+                        }
+                        if let Some(binding) = binding_for_key(self.library.slots(), &meta.key) {
+                            response.dnd_set_drag_payload(DragPayload::Measurement {
+                                binding,
+                                generation: self.project_generation,
+                                revision: self.revision,
+                                data_generation,
+                            });
+                        }
                         ui.weak(meta.key.source_label());
+                        if let Some(key) = meta.key.as_xcp() {
+                            ui.weak(format!("ch{}", key.channel().get()));
+                        }
+                        if !meta.unit.is_empty() {
+                            ui.weak(format!("[{}]", meta.unit));
+                        }
                         if let Some(views) = latest.views.get(&meta.key) {
                             for (bus, view) in views {
                                 ui.monospace(format!("{bus} · {}", view.text));
-                                if view.freshness == Freshness::Unavailable {
-                                    ds::status(ui, StatusKind::Warning, "Unavailable");
+                                match view.freshness {
+                                    Freshness::Stale => {
+                                        ds::status(ui, StatusKind::Warning, "Stale");
+                                    }
+                                    Freshness::Unavailable => {
+                                        ds::status(ui, StatusKind::Warning, "Unavailable");
+                                    }
+                                    Freshness::Fresh | Freshness::NoData => {}
                                 }
                             }
                         }
@@ -1334,6 +1406,7 @@ impl SignalWorkspace {
             self.select_meta(meta, binding);
         }
         self.apply(removed);
+        matches
     }
 
     /// Draws the Signal Explorer panel.
@@ -1377,7 +1450,7 @@ impl SignalWorkspace {
                 "signal-search",
                 "Search",
                 &mut self.search,
-                "name, ID (0x123), unit, value label",
+                "name, source, ID, unit, value label",
             );
             ui.monospace(format!("{selected}/{MAX_SELECTED} signals bound"));
         });
@@ -1409,7 +1482,7 @@ impl SignalWorkspace {
         if let Some(message) = &self.message {
             ui.label(message);
         }
-        self.show_xcp_signals(ui, &latest);
+        let xcp_matches = self.show_xcp_signals(ui, &latest);
         ui.separator();
 
         let key = (self.revision, self.search.clone());
@@ -1426,10 +1499,12 @@ impl SignalWorkspace {
             self.rows_key = Some(key.clone());
         }
         if self.library.slots().is_empty() {
-            ds::empty_state(ui, "No DBC loaded.");
+            if xcp_matches == 0 {
+                ds::empty_state(ui, "No matching measurement objects.");
+            }
             return;
         }
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && xcp_matches == 0 {
             ds::empty_state(ui, "No signal matches the search.");
         }
         let mut actions = Vec::new();
@@ -1711,12 +1786,46 @@ impl SignalWorkspace {
         panel: Panel,
         targets: &[Target],
     ) -> Result<(), &'static str> {
+        let bindings = self
+            .project_graphics
+            .as_ref()
+            .ok_or("Project measurement widgets are unavailable.")?
+            .drop_bindings(panel, targets, self.library.slots())?;
+        self.install_graphics_bindings(panel, bindings)
+    }
+
+    fn measurement_drop_bindings(
+        &self,
+        panel: Panel,
+        binding: &SignalBinding,
+        generation: u64,
+        revision: u64,
+        data_generation: u64,
+    ) -> Result<Vec<SignalBinding>, &'static str> {
+        if generation != self.project_generation || revision != self.revision {
+            return Err("Selection is stale; select the signals again.");
+        }
+        let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
+        let catalog = hub.with_state(|state| {
+            (state.data_generation() == data_generation).then(|| state.xcp_catalog())
+        });
+        let catalog = catalog.ok_or("Measurement session changed; select the signals again.")?;
+        self.project_graphics
+            .as_ref()
+            .ok_or("Project measurement widgets are unavailable.")?
+            .drop_catalog_binding(panel, binding, self.library.slots(), &catalog)
+    }
+
+    fn install_graphics_bindings(
+        &mut self,
+        panel: Panel,
+        bindings: Vec<SignalBinding>,
+    ) -> Result<(), &'static str> {
         let hub = self.hub.as_ref().ok_or("Signal decoder unavailable.")?;
         let graphics = self
             .project_graphics
             .as_mut()
             .ok_or("Project measurement widgets are unavailable.")?;
-        let bindings = graphics.drop_bindings(panel, targets, self.library.slots())?;
         let view = graphics
             .instances
             .iter_mut()
@@ -1782,6 +1891,20 @@ impl SignalWorkspace {
                                 })
                         })
                     }
+                    DragPayload::Measurement {
+                        binding,
+                        generation,
+                        revision,
+                        data_generation,
+                    } => self
+                        .measurement_drop_bindings(
+                            panel,
+                            binding,
+                            *generation,
+                            *revision,
+                            *data_generation,
+                        )
+                        .map(|_| ()),
                     _ => Err("Incompatible or stale selection"),
                 };
                 match result {
@@ -1800,8 +1923,22 @@ impl SignalWorkspace {
                     revision,
                 } => self.add_graphics_targets(panel, targets, *generation, *revision),
                 DragPayload::Add(targets) => self.add_trace_signal_targets(panel, targets),
+                DragPayload::Measurement {
+                    binding,
+                    generation,
+                    revision,
+                    data_generation,
+                } => self
+                    .measurement_drop_bindings(
+                        panel,
+                        binding,
+                        *generation,
+                        *revision,
+                        *data_generation,
+                    )
+                    .and_then(|bindings| self.install_graphics_bindings(panel, bindings)),
                 DragPayload::Move { .. } => {
-                    Err("Drop DBC signals from the Signal Explorer or a Trace signal line.")
+                    Err("Drop measurement signals from the Signal Explorer or a Trace signal line.")
                 }
             };
             if let Some(view) = self.project_graphics.as_mut().and_then(|graphics| {
@@ -1973,6 +2110,32 @@ impl SignalWorkspace {
     }
 }
 
+/// Match the same bounded token semantics as the DBC Explorer against
+/// verified XCP catalog metadata, not against an alternate symbol index.
+fn xcp_catalog_matches(meta: &SeriesMeta, query: &[String]) -> bool {
+    let Some(key) = meta.key.as_xcp() else {
+        return false;
+    };
+    let source = key.source_label();
+    let channel = format!("ch{} channel {}", key.channel().get(), key.channel().get());
+    let route = format!(
+        "0x{:X} 0x{:X}",
+        key.request_id().raw(),
+        key.response_id().raw()
+    );
+    token_mask(
+        query,
+        [
+            meta.key.name(),
+            source.as_str(),
+            channel.as_str(),
+            route.as_str(),
+            key.artifact(),
+            meta.unit.as_str(),
+        ],
+    ) == full_mask(query.len())
+}
+
 /// A latest-value projection contains no historical sample copies.
 struct NumericRow {
     key: SignalKey,
@@ -1984,6 +2147,7 @@ struct NumericRow {
     valid: bool,
     age_s: Option<f64>,
     sample: Option<(RawEventId, f64)>,
+    timestamp: Option<(EventTimestamp, f64)>,
 }
 
 fn numeric_rows(
@@ -1992,6 +2156,7 @@ fn numeric_rows(
     precision: Option<usize>,
 ) -> Vec<NumericRow> {
     let mut rows = Vec::new();
+    let xcp = state.xcp_catalog();
     for meta in state
         .selection()
         .iter()
@@ -2006,21 +2171,14 @@ fn numeric_rows(
         {
             let age_s = state.effective_age(series);
             let sample = series.latest().copied();
-            let value = match sample {
-                Some(sample) if sample.valid() && sample.value().is_finite() => {
-                    let mut text = numeric_value(sample.value(), precision);
-                    if !meta.unit.is_empty() {
-                        text.push(' ');
-                        text.push_str(&meta.unit);
-                    }
-                    if let Some(label) = series.label_of(&sample) {
-                        text.push_str(&format!(" ({label})"));
-                    }
-                    text
-                }
-                Some(_) => "invalid".into(),
-                None => "no data".into(),
-            };
+            let unit = xcp
+                .iter()
+                .find(|entry| entry.key == series.meta.key)
+                .map_or(series.meta.unit.as_str(), |entry| entry.unit.as_str());
+            let value = sample.map_or_else(
+                || "no data".to_owned(),
+                |sample| sample_text(series, &sample, unit, precision),
+            );
             rows.push(NumericRow {
                 key: meta.key.clone(),
                 name: name.clone(),
@@ -2031,6 +2189,7 @@ fn numeric_rows(
                 valid: sample.is_some_and(|sample| sample.valid() && sample.value().is_finite()),
                 age_s,
                 sample: sample.and_then(|sample| Some((sample.event_id()?, sample.t))),
+                timestamp: sample.map(|sample| (sample.observation.timestamp, sample.t)),
             });
         }
         if rows.len() == start {
@@ -2052,21 +2211,11 @@ fn numeric_rows(
                 valid: false,
                 age_s: None,
                 sample: None,
+                timestamp: None,
             });
         }
     }
     rows
-}
-
-/// Formats finite physical values with an optional bounded decimal precision.
-fn numeric_value(value: f64, precision: Option<usize>) -> String {
-    if !value.is_finite() {
-        return "invalid".to_owned();
-    }
-    precision.map_or_else(
-        || format_value(value),
-        |digits| format!("{value:.digits$}", digits = digits.min(9)),
-    )
 }
 
 fn show_numeric(
@@ -2124,13 +2273,11 @@ fn show_numeric(
                                     .font(TypographyRole::MonoMd.font())
                                     .strong(),
                             );
-                            if row.sample.is_some() && !row.valid {
-                                ds::status(ui, StatusKind::Error, "Invalid");
-                            }
                             match row.freshness {
-                                Freshness::Fresh => {
+                                Freshness::Fresh if row.valid => {
                                     ds::status(ui, StatusKind::Neutral, "Fresh");
                                 }
+                                Freshness::Fresh => {}
                                 Freshness::Stale => {
                                     ds::status(ui, StatusKind::Warning, "Stale");
                                 }
@@ -2160,8 +2307,20 @@ fn show_numeric(
                             if !row.raw.is_empty() {
                                 ui.monospace(format!("Raw: {}", row.raw));
                             }
-                            if let Some((id, time)) = row.sample {
-                                ui.monospace(format!("sample {time:.6} s"));
+                            if let Some((timestamp, time)) = row.timestamp {
+                                ui.monospace(format!(
+                                    "sample {time:.6} s · clock {} · {:?}",
+                                    timestamp.domain.get(),
+                                    timestamp.quality
+                                ))
+                                .on_hover_text(clock_text(timestamp));
+                                if timestamp.quality
+                                    == canexus_core::time::TimestampQuality::Discontinuous
+                                {
+                                    ds::status(ui, StatusKind::Warning, "Clock discontinuity");
+                                }
+                            }
+                            if let Some((id, _)) = row.sample {
                                 if ds::button(ui, ButtonKind::Quiet, "Inspect sample", true)
                                     .clicked()
                                 {
@@ -2388,7 +2547,8 @@ fn row_ui(
                 ui.monospace(&live.text)
                     .on_hover_text(format!("raw: {}", live.raw));
                 let (text, color) = match live.freshness {
-                    Freshness::Fresh => ("fresh", ui.visuals().text_color()),
+                    Freshness::Fresh if live.valid => ("fresh", ui.visuals().text_color()),
+                    Freshness::Fresh => ("", ui.visuals().text_color()),
                     Freshness::Stale => ("stale", ui.visuals().warn_fg_color),
                     Freshness::NoData => ("no data", ui.visuals().weak_text_color()),
                     Freshness::Unavailable => ("unavailable", ui.visuals().warn_fg_color),
@@ -2396,11 +2556,8 @@ fn row_ui(
                 let age = live
                     .age_s
                     .map_or(String::new(), |age| format!(" {age:.2} s"));
-                ui.colored_label(color, format!("{text}{age}"));
-                if !live.valid
-                    && !matches!(live.freshness, Freshness::NoData | Freshness::Unavailable)
-                {
-                    ui.colored_label(ui.visuals().error_fg_color, "invalid");
+                if !text.is_empty() || !age.is_empty() {
+                    ui.colored_label(color, format!("{text}{age}"));
                 }
             }
         }
@@ -2855,6 +3012,16 @@ mod tests {
     }
     #[test]
     fn numeric_precision_is_bounded_and_invalid_values_are_not_numbers() {
+        use canexus_core::measurement::{MeasurementReading, MeasurementScalar};
+        let numeric_value = |value, precision| {
+            crate::plot::reading_text(
+                MeasurementReading::Valid {
+                    raw: None,
+                    physical: MeasurementScalar::Float(value),
+                },
+                precision,
+            )
+        };
         assert_eq!(numeric_value(12.345, Some(2)), "12.35");
         assert_eq!(numeric_value(12.0, Some(0)), "12");
         assert_eq!(numeric_value(1.0, Some(usize::MAX)), "1.000000000");
@@ -2971,6 +3138,194 @@ mod tests {
             workspace.project_graphics_preferences(),
             vec![(a, saved.clone()), (b, saved)]
         );
+    }
+
+    #[test]
+    fn typed_xcp_catalog_drop_shares_samples_and_rejects_stale_session() {
+        use canexus_core::measurement::{
+            xcp::{XcpAcquisition, XcpBatch, XcpSignalDescriptor},
+            MeasurementObservation, MeasurementReading, MeasurementScalar, SampleProvenance,
+            XcpDaqOrigin,
+        };
+        use std::time::{Duration, Instant};
+
+        let binding = serde_json::from_value::<SignalBinding>(serde_json::json!({
+            "artifact": "firmware", "ecu": "ecu1", "channel": 1,
+            "master": 1536, "slave": 1537, "extended": false,
+            "root": "speed", "unit": "main.c", "scope": []
+        }))
+        .unwrap();
+        let meta = resolve_binding(&[], &binding).unwrap();
+        let acquisition = Arc::new(XcpAcquisition::new(
+            7,
+            Arc::from([XcpSignalDescriptor {
+                key: meta.key.as_xcp().unwrap().clone(),
+                unit: "rpm".into(),
+            }]),
+        ));
+        acquisition.activate();
+        let mut workspace = SignalWorkspace::new();
+        workspace.load_demo_blocking();
+        workspace.select_by_name("Throttle");
+        let a = Panel::ProjectWidget(1);
+        let b = Panel::ProjectWidget(2);
+        let c = Panel::ProjectWidget(3);
+        let saved = workspace.plot_preferences();
+        workspace.install_project_graphics(
+            vec![
+                (a, saved),
+                (b, PlotPreferences::default()),
+                (c, PlotPreferences::default()),
+            ],
+            vec![
+                (a, "Graphics A".into(), false),
+                (b, "Graphics B".into(), false),
+                (c, "Numeric".into(), true),
+            ],
+            |_| true,
+            false,
+        );
+        let (_service, feed) = crate::signal_store::live_fixture(workspace.hub.as_ref().unwrap());
+        feed.submit_xcp(XcpBatch {
+            acquisition: Arc::clone(&acquisition),
+            samples: Vec::new(),
+            dropped: 0,
+        });
+        let wait_for = |check: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !check() {
+                assert!(Instant::now() < deadline, "measurement worker timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for(&mut || {
+            workspace
+                .hub
+                .as_ref()
+                .unwrap()
+                .with_state(|state| !state.xcp_catalog().is_empty())
+        });
+        let data_generation = workspace.data_generation().unwrap();
+        let (generation, revision) = workspace.selection_scope();
+        let catalog = workspace
+            .hub
+            .as_ref()
+            .unwrap()
+            .with_state(|state| state.xcp_catalog());
+        assert!(xcp_catalog_matches(
+            &catalog[0],
+            &tokens("speed ECU1 rpm ch1")
+        ));
+        assert!(!xcp_catalog_matches(&catalog[0], &tokens("speed bar")));
+        for (project, catalog_revision) in [
+            (generation.wrapping_add(1), revision),
+            (generation, revision.wrapping_add(1)),
+        ] {
+            assert!(workspace
+                .measurement_drop_bindings(a, &binding, project, catalog_revision, data_generation)
+                .is_err());
+        }
+        for panel in [a, b, c] {
+            let bindings = workspace
+                .measurement_drop_bindings(panel, &binding, generation, revision, data_generation)
+                .unwrap();
+            workspace
+                .install_graphics_bindings(panel, bindings)
+                .unwrap();
+        }
+        assert_eq!(workspace.selected_count(), 2);
+        workspace.hub.as_ref().unwrap().with_state(|state| {
+            for id in 1..=3 {
+                assert!(state.view_contains(ConsumerId::Widget(id), &meta.key));
+            }
+        });
+        let graphics = workspace.project_graphics.as_ref().unwrap();
+        assert_eq!(graphics.instances[0].bindings.len(), 2);
+        assert_eq!(
+            graphics.instances[1].bindings.as_slice(),
+            std::slice::from_ref(&binding)
+        );
+        assert_eq!(
+            graphics.instances[2].bindings.as_slice(),
+            std::slice::from_ref(&binding)
+        );
+        assert!(workspace
+            .measurement_drop_bindings(
+                c,
+                &binding,
+                generation,
+                revision,
+                data_generation.wrapping_add(1),
+            )
+            .is_err());
+
+        let event = crate::signal_store::test_support::observed(
+            CanFrame::new(
+                CanId::standard(0x601).unwrap(),
+                canexus_core::can::CanFrameFlags::CLASSIC,
+                0,
+                &[],
+            )
+            .unwrap(),
+            1,
+            1,
+            1,
+        );
+        let observation = MeasurementObservation {
+            timestamp: event.timestamp,
+            uncertainty_ns: None,
+            provenance: SampleProvenance::XcpDaq {
+                event_id: event.id,
+                channel: event.channel,
+                message: event.value.id(),
+                origin: XcpDaqOrigin {
+                    list: 0,
+                    odt: 0,
+                    event: 0,
+                    signal: 1,
+                    ecu_timestamp: None,
+                },
+            },
+            reading: MeasurementReading::Valid {
+                raw: Some(MeasurementScalar::Unsigned(u64::MAX)),
+                physical: MeasurementScalar::Float(42.5),
+            },
+        };
+        feed.submit_xcp(XcpBatch {
+            acquisition: Arc::clone(&acquisition),
+            samples: vec![(0, observation)],
+            dropped: 0,
+        });
+        wait_for(&mut || {
+            workspace.hub.as_ref().unwrap().with_state(|state| {
+                state
+                    .series()
+                    .iter()
+                    .any(|series| !series.samples().is_empty())
+            })
+        });
+        let keys = HashSet::from([meta.key]);
+        let hub = workspace.hub.as_ref().unwrap();
+        hub.with_state(|state| {
+            let rows = numeric_rows(state, &keys, Some(2));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].value, "42.50 rpm");
+            assert!(rows[0].raw.starts_with("18446744073709551615"));
+            assert_eq!(rows[0].timestamp.unwrap().0, event.timestamp);
+        });
+        workspace.update_project_graphics(vec![(c, "Numeric".into(), true)], |panel| panel == c);
+        assert_eq!(workspace.selected_count(), 1);
+        workspace.hub.as_ref().unwrap().with_state(|state| {
+            assert_eq!(state.series()[0].len(), 1);
+            assert_eq!(numeric_rows(state, &keys, Some(2))[0].value, "42.50 rpm");
+        });
+        acquisition.retire();
+        workspace.hub.as_ref().unwrap().with_state(|state| {
+            assert_eq!(
+                numeric_rows(state, &keys, Some(2))[0].freshness,
+                Freshness::Unavailable
+            );
+        });
     }
 
     #[test]
