@@ -25,8 +25,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -41,6 +40,7 @@ use crate::{
         DbcCatalog, DbcSourceId,
     },
     event::{ChannelId, Observed, RawEventId},
+    ingest::{SharedBatch, WeakBatch},
     measurement::{
         history::{fair_capacity, HistorySample, LiveHistory, PushOutcome, DEFAULT_HISTORY_BYTES},
         xcp::{XcpAcquisition, XcpBatch},
@@ -59,8 +59,14 @@ use catalog::{build_catalog, DbcSet};
 pub const SAMPLE_CAPACITY: usize = 16_384;
 /// Simultaneous logical objects admitted by this decoder context.
 pub const MAX_OBJECTS: usize = 256;
-/// Pending frame chunks between acquisition and the decode thread.
-pub const QUEUE_CHUNKS: usize = 64;
+/// Default decode queue entries before a capture sizes it from its
+/// retained history (DEV-DEC-050). Storage grows only while the decoder
+/// lags and is released again once it catches up.
+pub const QUEUE_CHUNKS: usize = 4096;
+/// Upper bound on decode queue entries, whatever the RAM profile.
+pub const MAX_QUEUE_CHUNKS: usize = 1 << 21;
+/// Queue storage kept after the decoder has caught up.
+const IDLE_QUEUE_CAPACITY: usize = 256;
 /// Maximum retained frame payload per decoder queue slot.
 pub const FRAMES_PER_CHUNK: usize = 512;
 /// Maximum typed observations in one existing provider handoff.
@@ -401,6 +407,9 @@ pub struct Counters {
     /// Input discontinuities (lost frames before the decoder), each marked
     /// with a gap in the affected DBC series.
     pub discontinuities: u64,
+    /// Live frames whose batch the retained history had already released
+    /// when the decoder reached it (DEV-DEC-050).
+    pub retention_lost_frames: u64,
 }
 
 /// Why a signal could not be selected.
@@ -1244,10 +1253,136 @@ struct Chunk {
     epoch: u64,
     origin: FeedOrigin,
     producer: Producer,
-    events: Vec<Observed<CanFrame>>,
-    /// Optional caller-defined time axis in nanoseconds, one per event.
-    timeline_ns: Option<Vec<u64>>,
-    xcp: Option<XcpBatch>,
+    input: Input,
+}
+
+/// Decoder input carried by one queue entry.
+enum Input {
+    /// Copied frames; `timeline_ns` optionally gives one caller-defined time
+    /// in nanoseconds per event.
+    Frames {
+        events: Vec<Observed<CanFrame>>,
+        timeline_ns: Option<Vec<u64>>,
+    },
+    /// A live capture batch read from the retained history, never pinned.
+    Batch {
+        batch: WeakBatch<CanFrame>,
+        len: usize,
+        source: SourceId,
+    },
+    /// Typed provider observations.
+    Xcp {
+        batch: XcpBatch,
+        timeline_ns: Option<Vec<u64>>,
+    },
+}
+
+/// Frames resolved for one decode step.
+enum Frames {
+    Copied(Vec<Observed<CanFrame>>),
+    Shared(SharedBatch<CanFrame>),
+}
+
+impl Frames {
+    fn as_slice(&self) -> &[Observed<CanFrame>] {
+        match self {
+            Self::Copied(events) => events,
+            Self::Shared(batch) => batch.events(),
+        }
+    }
+}
+
+/// Multi-producer decode queue. Entries are small handles; storage grows
+/// only while the decoder lags and shrinks back once it caught up.
+struct DecodeQueue {
+    items: Mutex<VecDeque<Chunk>>,
+    ready: Condvar,
+    space: Condvar,
+    limit: AtomicUsize,
+}
+
+impl DecodeQueue {
+    fn new(limit: usize) -> Self {
+        Self {
+            items: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            space: Condvar::new(),
+            limit: AtomicUsize::new(limit.max(1)),
+        }
+    }
+
+    fn try_push(&self, chunk: Chunk) -> bool {
+        let mut items = lock(&self.items);
+        if items.len() >= self.limit.load(Ordering::SeqCst) {
+            return false;
+        }
+        items.push_back(chunk);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Waits for space while `keep_waiting` holds.
+    fn push_wait(&self, chunk: Chunk, keep_waiting: impl Fn() -> bool) -> bool {
+        let mut items = lock(&self.items);
+        while items.len() >= self.limit.load(Ordering::SeqCst) {
+            if !keep_waiting() {
+                return false;
+            }
+            items = self
+                .space
+                .wait_timeout(items, Duration::from_millis(20))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        items.push_back(chunk);
+        self.ready.notify_one();
+        true
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> Option<Chunk> {
+        let mut items = lock(&self.items);
+        if items.is_empty() {
+            items = self
+                .ready
+                .wait_timeout(items, timeout)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let chunk = items.pop_front();
+        if items.is_empty() && items.capacity() > IDLE_QUEUE_CAPACITY {
+            items.shrink_to(IDLE_QUEUE_CAPACITY);
+        }
+        if chunk.is_some() {
+            self.space.notify_all();
+        }
+        chunk
+    }
+
+    /// Waits until the queue is empty while `keep_waiting` holds.
+    fn wait_empty(&self, keep_waiting: impl Fn() -> bool) -> bool {
+        let mut items = lock(&self.items);
+        while !items.is_empty() {
+            if !keep_waiting() {
+                return false;
+            }
+            items = self
+                .space
+                .wait_timeout(items, Duration::from_millis(20))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    fn wake_all(&self) {
+        self.ready.notify_all();
+        self.space.notify_all();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock(&self.items).len()
+    }
 }
 
 struct Shared {
@@ -1261,6 +1396,7 @@ struct Shared {
     queue_dropped_samples: AtomicU64,
     /// Frames were dropped at the decode queue since the last frame chunk.
     frame_gap: AtomicBool,
+    queue: DecodeQueue,
     shutdown: AtomicBool,
 }
 
@@ -1314,7 +1450,6 @@ impl Shared {
 #[derive(Clone)]
 pub struct SignalFeed {
     shared: Arc<Shared>,
-    sender: SyncSender<Chunk>,
     origin: FeedOrigin,
     producer: Option<Producer>,
 }
@@ -1327,7 +1462,6 @@ impl SignalFeed {
         let producer = self.shared.register(self.origin, session)?;
         Ok(Self {
             shared: Arc::clone(&self.shared),
-            sender: self.sender.clone(),
             origin: self.origin,
             producer: Some(producer),
         })
@@ -1359,8 +1493,51 @@ impl SignalFeed {
         .unwrap()
     }
 
-    /// Offers frames to the decoder; never blocks and never allocates when no
-    /// signal is selected, another origin is active, or this owner is stale.
+    /// Offers a delivered capture batch without copying or pinning it: the
+    /// decoder reads the events while the capture's retained history still
+    /// holds the batch (DEV-DEC-050). Never blocks. Only a batch that the
+    /// history released before the decoder reached it is lost; that loss is
+    /// counted and marked as a gap.
+    pub fn submit_batch(&self, batch: &SharedBatch<CanFrame>) {
+        let Some((producer, epoch)) = self.admission() else {
+            return;
+        };
+        let Some(first) = batch.events().first() else {
+            return;
+        };
+        let input = Input::Batch {
+            batch: batch.downgrade(),
+            len: batch.len(),
+            source: first.id.source,
+        };
+        self.push(producer, epoch, input, batch.len() as u64);
+    }
+
+    /// Waits up to `timeout` until the decoder has taken every queued entry,
+    /// for example before a stopping capture releases its retained history.
+    /// Returns false on timeout or hub shutdown; never call it on a path
+    /// that must keep receiving.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        self.shared.queue.wait_empty(|| {
+            !self.shared.shutdown.load(Ordering::SeqCst) && Instant::now() < deadline
+        })
+    }
+
+    /// Raises the decode queue bound to at least `entries` (capped at
+    /// [`MAX_QUEUE_CHUNKS`]). A capture passes its retained batch count, so
+    /// the decoder may lag by the whole retained history.
+    pub fn reserve_queue(&self, entries: usize) {
+        self.shared
+            .queue
+            .limit
+            .fetch_max(entries.min(MAX_QUEUE_CHUNKS), Ordering::SeqCst);
+    }
+
+    /// Offers copied frames to the decoder. A live owner never blocks; a
+    /// replay owner waits for queue space instead of dropping. Nothing is
+    /// allocated when no signal is selected, another origin is active, or
+    /// this owner is stale.
     pub fn submit(&self, events: &[Observed<CanFrame>]) {
         self.submit_iter(events.iter().copied());
     }
@@ -1430,6 +1607,38 @@ impl SignalFeed {
         self.send_xcp(batch, Some(timeline_ns));
     }
 
+    /// Queues `input`. Live input never waits; a full queue counts `count`
+    /// as lost and marks a gap. Replay input waits until there is space or
+    /// the owner is fenced, so offline decoding never loses data.
+    fn push(&self, producer: Producer, epoch: u64, input: Input, count: u64) {
+        let frames = !matches!(input, Input::Xcp { .. });
+        let chunk = Chunk {
+            epoch,
+            origin: self.origin,
+            producer,
+            input,
+        };
+        let queued = if self.origin == FeedOrigin::Replay {
+            self.shared
+                .queue
+                .push_wait(chunk, || self.accepts_owner(producer, epoch))
+        } else {
+            self.shared.queue.try_push(chunk)
+        };
+        if !queued && self.accepts_owner(producer, epoch) {
+            if frames {
+                self.shared
+                    .queue_dropped
+                    .fetch_add(count, Ordering::Relaxed);
+                self.shared.frame_gap.store(true, Ordering::SeqCst);
+            } else {
+                self.shared
+                    .queue_dropped_samples
+                    .fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn send_xcp(&self, batch: XcpBatch, timeline_ns: Option<Vec<u64>>) {
         let Some(producer) = self.producer else {
             return;
@@ -1445,19 +1654,7 @@ impl SignalFeed {
                 .fetch_add(count, Ordering::Relaxed);
             return;
         }
-        let chunk = Chunk {
-            epoch,
-            origin: self.origin,
-            producer,
-            events: Vec::new(),
-            timeline_ns,
-            xcp: Some(batch),
-        };
-        if self.sender.try_send(chunk).is_err() && self.accepts_owner(producer, epoch) {
-            self.shared
-                .queue_dropped_samples
-                .fetch_add(count, Ordering::Relaxed);
-        }
+        self.push(producer, epoch, Input::Xcp { batch, timeline_ns }, count);
     }
 
     fn admission(&self) -> Option<(Producer, u64)> {
@@ -1477,25 +1674,15 @@ impl SignalFeed {
             return;
         }
         let count = events.len() as u64;
-        let chunk = Chunk {
-            epoch,
-            origin: self.origin,
+        self.push(
             producer,
-            events,
-            timeline_ns,
-            xcp: None,
-        };
-        match self.sender.try_send(chunk) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                if self.accepts(producer, epoch) {
-                    self.shared
-                        .queue_dropped
-                        .fetch_add(count, Ordering::Relaxed);
-                    self.shared.frame_gap.store(true, Ordering::SeqCst);
-                }
-            }
-        }
+            epoch,
+            Input::Frames {
+                events,
+                timeline_ns,
+            },
+            count,
+        );
     }
 
     /// Discards samples only if this acquisition owner is still active.
@@ -1526,7 +1713,6 @@ impl SignalFeed {
 /// Owner of the store and its decode thread.
 pub struct SignalHub {
     shared: Arc<Shared>,
-    sender: SyncSender<Chunk>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -1549,15 +1735,14 @@ impl SignalHub {
             queue_dropped_samples: AtomicU64::new(0),
             frame_gap: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            queue: DecodeQueue::new(QUEUE_CHUNKS),
         });
-        let (sender, receiver) = mpsc::sync_channel(QUEUE_CHUNKS);
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("signal-decode".into())
-            .spawn(move || run_worker(&worker_shared, &receiver))?;
+            .spawn(move || run_worker(&worker_shared))?;
         Ok(Self {
             shared,
-            sender,
             worker: Some(worker),
         })
     }
@@ -1567,7 +1752,6 @@ impl SignalHub {
     pub fn feed(&self, origin: FeedOrigin) -> SignalFeed {
         SignalFeed {
             shared: Arc::clone(&self.shared),
-            sender: self.sender.clone(),
             origin,
             producer: None,
         }
@@ -1623,6 +1807,7 @@ impl Drop for SignalHub {
     /// retired feed handles survive in detached transport workers.
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        self.shared.queue.wake_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -1630,14 +1815,12 @@ impl Drop for SignalHub {
     }
 }
 
-fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
+fn run_worker(shared: &Shared) {
     let mut decoder = Decoder::default();
     let mut continuity = Continuity::default();
     while !shared.shutdown.load(Ordering::SeqCst) {
-        let chunk = match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(chunk) => chunk,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        let Some(chunk) = shared.queue.pop_timeout(Duration::from_millis(50)) else {
+            continue;
         };
         let mut state = lock(&shared.state);
         if shared.shutdown.load(Ordering::SeqCst)
@@ -1648,19 +1831,40 @@ fn run_worker(shared: &Shared, receiver: &Receiver<Chunk>) {
             continue;
         }
         state.session = Some(chunk.producer.session);
-        if let Some(batch) = chunk.xcp {
-            state.process_xcp(batch, chunk.timeline_ns.as_deref());
-        } else {
-            if shared.frame_gap.swap(false, Ordering::SeqCst) {
-                state.mark_gap(None);
-                // Already marked: resynchronize instead of counting twice.
-                continuity.next.clear();
+        let (events, timeline_ns) = match chunk.input {
+            Input::Xcp { batch, timeline_ns } => {
+                state.process_xcp(batch, timeline_ns.as_deref());
+                continue;
             }
-            if chunk.origin == FeedOrigin::Live {
-                continuity.check(&mut state, chunk.epoch, &chunk.events);
-            }
-            decoder.process_timed(&mut state, &chunk.events, chunk.timeline_ns.as_deref());
+            Input::Frames {
+                events,
+                timeline_ns,
+            } => (Frames::Copied(events), timeline_ns),
+            Input::Batch { batch, len, source } => match batch.upgrade() {
+                Some(batch) => (Frames::Shared(batch), None),
+                None => {
+                    // The retained history released this batch before the
+                    // decoder reached it: account it once as a gap.
+                    state.counters.retention_lost_frames = state
+                        .counters
+                        .retention_lost_frames
+                        .saturating_add(len as u64);
+                    state.mark_gap(Some(source));
+                    continuity.next.remove(&source);
+                    continue;
+                }
+            },
+        };
+        let events = events.as_slice();
+        if shared.frame_gap.swap(false, Ordering::SeqCst) {
+            state.mark_gap(None);
+            // Already marked: resynchronize instead of counting twice.
+            continuity.next.clear();
         }
+        if chunk.origin == FeedOrigin::Live {
+            continuity.check(&mut state, chunk.epoch, events);
+        }
+        decoder.process_timed(&mut state, events, timeline_ns.as_deref());
     }
 }
 
@@ -1773,6 +1977,7 @@ mod tests {
     use super::*;
     const DEMO_DBC: &str = include_str!("../../../canexus-studio/assets/demo.dbc");
     use crate::can::CanFrameFlags;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     fn demo_state(capacity: usize) -> (StoreState, DbcLibrary, Arc<DbcSet>) {
@@ -2349,16 +2554,18 @@ mod tests {
         assert_eq!(hub.with_state(|state| state.data_generation()), before);
 
         // Model a producer that passed admission immediately before replacement.
-        old.sender
-            .try_send(Chunk {
+        assert!(
+            old.shared.queue.try_push(Chunk {
                 epoch: old_epoch,
                 origin: FeedOrigin::Live,
                 producer: old_producer,
-                events: virtual_frames(2),
-                timeline_ns: None,
-                xcp: None,
-            })
-            .unwrap_or_else(|_| panic!("fixture queue full"));
+                input: Input::Frames {
+                    events: virtual_frames(2),
+                    timeline_ns: None,
+                },
+            }),
+            "fixture queue full"
+        );
         fresh.submit(&virtual_frames(1));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2447,28 +2654,35 @@ mod tests {
         assert_eq!(state.counters().discontinuities, 2);
     }
 
-    #[test]
-    fn full_queue_drops_whole_chunks_without_blocking() {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let shared = Arc::new(Shared {
+    fn fixture_shared(limit: usize, origin: FeedOrigin) -> Arc<Shared> {
+        Arc::new(Shared {
             state: Mutex::new(StoreState::new(4)),
             epoch: AtomicU64::new(0),
             selected: AtomicUsize::new(1),
-            active: AtomicU8::new(FeedOrigin::Live as u8),
+            active: AtomicU8::new(origin as u8),
             next_producer: AtomicU64::new(1),
             producers: [AtomicU64::new(0), AtomicU64::new(0)],
             queue_dropped: AtomicU64::new(0),
             queue_dropped_samples: AtomicU64::new(0),
             frame_gap: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
-        });
-        let feed = SignalFeed {
-            shared: Arc::clone(&shared),
-            sender,
-            origin: FeedOrigin::Live,
+            queue: DecodeQueue::new(limit),
+        })
+    }
+
+    fn fixture_feed(shared: &Arc<Shared>, origin: FeedOrigin) -> SignalFeed {
+        SignalFeed {
+            shared: Arc::clone(shared),
+            origin,
             producer: None,
         }
-        .bind_fixture();
+        .bind_fixture()
+    }
+
+    #[test]
+    fn full_live_queue_drops_whole_chunks_without_blocking() {
+        let shared = fixture_shared(1, FeedOrigin::Live);
+        let feed = fixture_feed(&shared, FeedOrigin::Live);
         let frames = virtual_frames(1);
         feed.submit(&frames); // fills the single slot
         feed.submit(&frames);
@@ -2479,12 +2693,177 @@ mod tests {
         feed.reset();
         assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
         assert!(!shared.frame_gap.load(Ordering::SeqCst));
-        receiver.try_recv().unwrap();
-        feed.submit_timeline((0..FRAMES_PER_CHUNK + 3).map(|i| (frames[0], i as u64)));
-        let first = receiver.try_recv().unwrap();
-        assert_eq!(first.events.len(), FRAMES_PER_CHUNK);
-        assert_eq!(first.timeline_ns.unwrap().len(), FRAMES_PER_CHUNK);
-        assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 3);
+        // Reserving raises the bound; it never shrinks it.
+        feed.reserve_queue(3);
+        feed.reserve_queue(2);
+        feed.submit(&frames);
+        feed.submit(&frames);
+        assert_eq!(shared.queue.len(), 3);
+        assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
+        feed.reserve_queue(usize::MAX);
+        assert_eq!(shared.queue.limit.load(Ordering::SeqCst), MAX_QUEUE_CHUNKS);
+    }
+
+    /// DEV-DEC-050: replay waits for the decoder instead of dropping.
+    #[test]
+    fn replay_input_waits_for_queue_space_and_loses_nothing() {
+        let shared = fixture_shared(1, FeedOrigin::Replay);
+        let feed = fixture_feed(&shared, FeedOrigin::Replay);
+        let frames = virtual_frames(1);
+        let producer = {
+            let feed = feed.clone();
+            thread::spawn(move || {
+                feed.submit_timeline((0..FRAMES_PER_CHUNK + 3).map(|i| (frames[0], i as u64)));
+            })
+        };
+        let first = shared
+            .queue
+            .pop_timeout(Duration::from_secs(5))
+            .expect("first chunk");
+        let second = shared
+            .queue
+            .pop_timeout(Duration::from_secs(5))
+            .expect("second chunk after waiting");
+        producer.join().unwrap();
+        let lengths: Vec<_> = [first, second]
+            .into_iter()
+            .map(|chunk| match chunk.input {
+                Input::Frames {
+                    events,
+                    timeline_ns,
+                } => {
+                    assert_eq!(timeline_ns.unwrap().len(), events.len());
+                    events.len()
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(lengths, [FRAMES_PER_CHUNK, 3]);
+        assert!(feed.drain(Duration::from_secs(1)), "empty queue drains");
+        assert_eq!(shared.queue_dropped.load(Ordering::Relaxed), 0);
+        // A fenced replay owner stops waiting.
+        feed.submit(&virtual_frames(1));
+        assert!(
+            !feed.drain(Duration::from_millis(30)),
+            "no decoder runs here"
+        );
+        feed.retire();
+        let blocked = feed.clone();
+        thread::spawn(move || blocked.submit(&virtual_frames(1)))
+            .join()
+            .unwrap();
+        assert_eq!(shared.queue.len(), 1);
+    }
+
+    /// DEV-DEC-050: with the queue sized from retention, a decoder stalled
+    /// during a burst far beyond the former fixed queue loses nothing.
+    #[test]
+    fn stalled_decoder_catches_up_on_a_large_live_burst() {
+        use crate::ingest::{BoundedIngest, IngestConfig, OverflowPolicy as IngestOverflow};
+        const BATCHES: usize = 20_000;
+        let hub = SignalHub::with_capacity(64).unwrap();
+        let (_, _, dbc) = demo_state(64);
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&dbc));
+            select(state, &dbc, CanId::standard(0x123).unwrap(), "Throttle");
+        });
+        let feed = hub.feed(FeedOrigin::Live).bind_fixture();
+        feed.reserve_queue(BATCHES);
+        let mut ingest =
+            BoundedIngest::new(test_support::SRC, IngestConfig::new(4, BATCHES, 1).unwrap());
+        let (_, receiver) = ingest
+            .subscribe(IngestOverflow::DropNewest, BATCHES)
+            .unwrap();
+        ingest.start().unwrap();
+        // 80,000 frames: 2.4 times the former 32,768-frame queue.
+        let round = test_support::virtual_frames(1);
+        for sequence in 0..(BATCHES as u64 * 4) {
+            let template = round[(sequence % 4) as usize];
+            ingest
+                .push(test_support::observed(
+                    template.value,
+                    template.channel.get(),
+                    sequence * 75,
+                    sequence,
+                ))
+                .unwrap();
+        }
+        ingest.flush().unwrap();
+        let retained: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(retained.len(), BATCHES);
+        let decoder_paused = lock(&hub.shared.state);
+        for batch in &retained {
+            feed.submit_batch(batch);
+        }
+        drop(decoder_paused);
+        assert!(feed.drain(Duration::from_secs(30)));
+        let counters = hub.counters();
+        assert_eq!(counters.decoded_samples, BATCHES as u64, "{counters:?}");
+        assert_eq!(counters.queue_dropped_frames, 0);
+        assert_eq!(counters.retention_lost_frames, 0);
+        assert_eq!(counters.discontinuities, 0);
+    }
+
+    /// DEV-DEC-050: live batches are read from the retained history without
+    /// pinning it; a batch released before decoding is a counted gap.
+    #[test]
+    fn live_batches_decode_from_retention_and_released_ones_become_gaps() {
+        use crate::ingest::{BoundedIngest, IngestConfig, OverflowPolicy as IngestOverflow};
+        let hub = SignalHub::with_capacity(64).unwrap();
+        let (_, _, dbc) = demo_state(64);
+        let key = hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&dbc));
+            select(state, &dbc, CanId::standard(0x123).unwrap(), "Throttle")
+        });
+        let feed = hub.feed(FeedOrigin::Live).bind_fixture();
+        let mut ingest = BoundedIngest::new(test_support::SRC, IngestConfig::new(4, 8, 1).unwrap());
+        let (_, receiver) = ingest.subscribe(IngestOverflow::DropNewest, 8).unwrap();
+        ingest.start().unwrap();
+        let frames = virtual_frames(3);
+        let mut retained = Vec::new();
+        for event in &frames {
+            ingest.push(*event).unwrap();
+        }
+        ingest.flush().unwrap();
+        while let Ok(batch) = receiver.try_recv() {
+            retained.push(batch);
+        }
+        assert_eq!(retained.len(), 3);
+        // The history releases the middle batch before the decoder runs.
+        let decoder_paused = lock(&hub.shared.state);
+        for batch in &retained {
+            feed.submit_batch(batch);
+        }
+        retained.remove(1);
+        drop(decoder_paused);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = hub.with_state(|state| state.counters().retention_lost_frames == 4);
+            let samples = hub.with_state(|state| {
+                state
+                    .series()
+                    .iter()
+                    .find(|series| series.meta.key == key)
+                    .map_or(0, Series::len)
+            });
+            if done && samples == 3 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "decoder did not finish");
+            thread::sleep(Duration::from_millis(2));
+        }
+        hub.with_state(|state| {
+            let series = state.series().iter().find(|s| s.meta.key == key).unwrap();
+            let readings: Vec<_> = series
+                .samples()
+                .iter()
+                .map(|s| s.observation.reading)
+                .collect();
+            assert!(matches!(readings[0], MeasurementReading::Valid { .. }));
+            assert_eq!(readings[1], MeasurementReading::Gap);
+            assert!(matches!(readings[2], MeasurementReading::Valid { .. }));
+            assert_eq!(state.counters().discontinuities, 1);
+        });
     }
 
     #[test]
