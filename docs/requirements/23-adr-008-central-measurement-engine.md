@@ -184,6 +184,8 @@ A per-signal hard fixed duration alone cannot bound memory across high rates, an
 
 A separate bounded durable writer path, consistent with ADR-011. Queue overflow results in **failed/incomplete recording status and controlled stop**, never silent partial success. Distinguish raw CAN recording, measurement-sample recording and future mixed recording support; the exact direct interoperable file format remains open under accepted `REQ-LOG-001`.
 
+**Owner decision 2026-12-20 ([DEV-DEC-049](../development/DECISIONS.md)):** for v1 the durable path records raw bus traffic only, using the existing standard raw recorders, and replay decodes it through this engine. The recording carries the decode context that frames do not contain (XCP DAQ layout, signal descriptors, firmware identity, DBC/artifact revisions). No separate measurement-sample file is written. Values from non-CAN external providers are not recordable in v1.
+
 Historical sample retention is not equivalent to durable recording; if no disk data exists, requests for evicted time ranges report unavailability.
 
 ## 7. Project, panel and reconnect lifecycle
