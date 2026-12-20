@@ -945,6 +945,22 @@ impl XcpView {
                                 ui.label("No observed routes on the current page");
                             }
                         });
+                    if ui
+                        .add(icon_button(ToolbarIcon::Network, "Simulated ECU route"))
+                        .on_hover_text(format!(
+                            "Virtual CAN {}: master {:X}, slave {:X}, 11-bit. Answered by the simulated demo ECU during a virtual capture.",
+                            crate::virtual_xcp::CHANNEL.get() + 1,
+                            crate::virtual_xcp::MASTER_ID,
+                            crate::virtual_xcp::SLAVE_ID,
+                        ))
+                        .clicked()
+                    {
+                        self.channel = crate::virtual_xcp::CHANNEL.get();
+                        self.request_id = format!("{:X}", crate::virtual_xcp::MASTER_ID);
+                        self.response_id = format!("{:X}", crate::virtual_xcp::SLAVE_ID);
+                        self.extended = false;
+                        self.source = crate::capture::SOURCE.get().to_string();
+                    }
                     if let Err(message) = self.route() {
                         let kind = if self.request_id.is_empty() && self.response_id.is_empty() {
                             StatusKind::Info

@@ -1,0 +1,546 @@
+//! Simulated XCP ECU on the virtual CAN bus (demo bench, no hardware).
+//!
+//! The virtual capture hosts one [`SimEcu`] on [`CHANNEL`]. Requests the
+//! transmit engine sends to [`MASTER_ID`] are answered on [`SLAVE_ID`], and a
+//! started dynamic DAQ list produces DTOs every event period. The ECU memory
+//! follows the bundled demo firmware image `assets/demo-firmware/demo_ecu.elf`
+//! (Cortex-M4, DWARF 4), so the regular XCP workflow resolves its symbols,
+//! verifies the build ID through GET_ID type [`GET_ID_TYPE`] and configures
+//! DAQ exactly as it would on a physical ECU. A deterministic engine model
+//! updates the measurement variables from the virtual time.
+//!
+//! Only the in-process virtual bus reaches this simulator. It never opens a
+//! device and grants no permission: XCP still needs the armed capture and
+//! the explicit route and allocation confirmations.
+
+use std::time::Duration;
+
+use canexus_core::{
+    can::{CanFormat, CanFrame, CanFrameFlags, CanId},
+    event::ChannelId,
+    xcp::{
+        identity::elf_build_id,
+        sim_ecu::{SimConfig, SimEcu, SimRegion},
+        ByteOrder,
+    },
+};
+
+/// Bundled demo firmware image whose symbols the simulator serves.
+pub(crate) const DEMO_ELF: &[u8] = include_bytes!("../assets/demo-firmware/demo_ecu.elf");
+/// Virtual channel of the simulated ECU (shown as CAN 1).
+pub(crate) const CHANNEL: ChannelId = ChannelId::new(0);
+/// XCP request identifier (master to slave), 11 bit.
+pub(crate) const MASTER_ID: u16 = 0x7f0;
+/// XCP response and DTO identifier (slave to master), 11 bit.
+pub(crate) const SLAVE_ID: u16 = 0x7f1;
+/// Vendor GET_ID type that returns the ELF GNU build ID as ASCII hex.
+pub(crate) const GET_ID_TYPE: u8 = 0x80;
+/// DAQ event channel 0 period.
+const EVENT_PERIOD_MS: u8 = 10;
+/// Most DAQ event periods served per worker pass after a stall.
+const MAX_EVENTS_PER_PASS: usize = 4;
+
+/// Data RAM of the demo firmware (`.data` and `.bss`).
+const RAM_BASE: u32 = 0x2000_0000;
+const RAM_LEN: usize = 0x20;
+/// Flash with the read-only calibration constant `cal_idle_rpm`.
+const FLASH_BASE: u32 = 0x0800_0000;
+const FLASH_LEN: usize = 0x14;
+
+// Addresses of the demo firmware symbols; `symbols_match_the_demo_elf`
+// checks them against the bundled image.
+const ENGINE_SPEED_RPM: u32 = 0x2000_0000;
+const COOLANT_TEMP_DC: u32 = 0x2000_0002;
+const THROTTLE_PCT: u32 = 0x2000_0004;
+const GEAR: u32 = 0x2000_0005;
+const BATTERY_VOLTAGE_V: u32 = 0x2000_0008;
+const LAMBDA_PPM: u32 = 0x2000_000c;
+const CAL_FAN_ON_TEMP_C: u32 = 0x2000_0010;
+const VEHICLE_SPEED_KMH: u32 = 0x2000_0014;
+const TASK_COUNTER_10MS: u32 = 0x2000_0018;
+const FAN_ACTIVE: u32 = 0x2000_001c;
+const CAL_IDLE_RPM: u32 = 0x0800_0010;
+
+/// One simulated ECU and its CAN route.
+#[derive(Debug)]
+pub(crate) struct VirtualXcpEcu {
+    sim: SimEcu,
+    master: CanId,
+    slave: CanId,
+}
+
+impl VirtualXcpEcu {
+    /// Builds the simulator from the bundled firmware image.
+    pub(crate) fn new() -> Result<Self, String> {
+        let build_id = elf_build_id(DEMO_ELF)
+            .map_err(|error| format!("Demo firmware: {error:?}"))?
+            .ok_or("Demo firmware has no build ID")?;
+        let identity: String = build_id.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut flash = vec![0; FLASH_LEN];
+        let offset = (CAL_IDLE_RPM - FLASH_BASE) as usize;
+        flash[offset..offset + 2].copy_from_slice(&800_u16.to_le_bytes());
+        let sim = SimEcu::new(
+            SimConfig {
+                byte_order: ByteOrder::LittleEndian,
+                max_cto: 8,
+                max_dto: 8,
+                event_period_ms: EVENT_PERIOD_MS,
+            },
+            vec![
+                SimRegion {
+                    extension: 0,
+                    base: FLASH_BASE,
+                    data: flash,
+                    writable: false,
+                },
+                SimRegion {
+                    extension: 0,
+                    base: RAM_BASE,
+                    data: vec![0; RAM_LEN],
+                    writable: true,
+                },
+            ],
+        )
+        .and_then(|sim| sim.with_identity(GET_ID_TYPE, identity.as_bytes()))
+        .map_err(|error| format!("Virtual XCP ECU: {error:?}"))?;
+        let mut ecu = Self {
+            sim,
+            master: CanId::standard(MASTER_ID).ok_or("Invalid XCP master ID")?,
+            slave: CanId::standard(SLAVE_ID).ok_or("Invalid XCP slave ID")?,
+        };
+        ecu.sim.write(0, CAL_FAN_ON_TEMP_C, &95.0_f32.to_le_bytes());
+        ecu.update(Duration::ZERO);
+        Ok(ecu)
+    }
+
+    /// Answers one transmitted frame addressed to the ECU.
+    pub(crate) fn on_tx(
+        &mut self,
+        channel: ChannelId,
+        frame: &CanFrame,
+        now: Duration,
+    ) -> Option<CanFrame> {
+        if channel != CHANNEL
+            || frame.id() != self.master
+            || frame.flags().format != CanFormat::Classic
+        {
+            return None;
+        }
+        self.update(now);
+        let response = self.sim.process(frame.data(), micros(now))?;
+        self.frame(&response)
+    }
+
+    /// Emits the DTOs of every DAQ event due up to `now`.
+    pub(crate) fn tick(&mut self, now: Duration, mut emit: impl FnMut(CanFrame)) {
+        if self.sim.next_event().is_none_or(|due| micros(now) < due) {
+            return;
+        }
+        self.update(now);
+        let mut frames = Vec::new();
+        self.sim.tick(micros(now), MAX_EVENTS_PER_PASS, |dto| {
+            frames.push(dto.to_vec())
+        });
+        for dto in frames {
+            if let Some(frame) = self.frame(&dto) {
+                emit(frame);
+            }
+        }
+    }
+
+    /// Next DAQ event while a list runs.
+    pub(crate) fn next_wake(&self) -> Option<Duration> {
+        self.sim.next_event().map(Duration::from_micros)
+    }
+
+    fn frame(&self, bytes: &[u8]) -> Option<CanFrame> {
+        CanFrame::new(self.slave, CanFrameFlags::CLASSIC, bytes.len() as u8, bytes).ok()
+    }
+
+    /// Writes the engine model for virtual time `now` into ECU memory. The
+    /// fan threshold is read back from memory, so a calibration write to
+    /// `cal_fan_on_temp_c` changes the simulated behavior.
+    fn update(&mut self, now: Duration) {
+        let t = now.as_secs_f64();
+        let fan_on = self
+            .sim
+            .read(0, CAL_FAN_ON_TEMP_C, 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(95.0, |bytes: [u8; 4]| f64::from(f32::from_le_bytes(bytes)));
+        let state = model(t, fan_on);
+        let sim = &mut self.sim;
+        sim.write(0, ENGINE_SPEED_RPM, &state.rpm.to_le_bytes());
+        sim.write(0, COOLANT_TEMP_DC, &state.coolant_dc.to_le_bytes());
+        sim.write(0, THROTTLE_PCT, &[state.throttle]);
+        sim.write(0, GEAR, &[state.gear]);
+        sim.write(0, BATTERY_VOLTAGE_V, &state.battery.to_le_bytes());
+        sim.write(0, LAMBDA_PPM, &state.lambda_ppm.to_le_bytes());
+        sim.write(0, VEHICLE_SPEED_KMH, &state.speed.to_le_bytes());
+        sim.write(0, TASK_COUNTER_10MS, &state.counter.to_le_bytes());
+        sim.write(0, FAN_ACTIVE, &[u8::from(state.fan)]);
+    }
+}
+
+fn micros(now: Duration) -> u64 {
+    u64::try_from(now.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Simulated engine state at one instant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EngineState {
+    rpm: u16,
+    coolant_dc: i16,
+    throttle: u8,
+    gear: u8,
+    battery: f32,
+    lambda_ppm: i32,
+    speed: f32,
+    counter: u32,
+    fan: bool,
+}
+
+/// Deterministic 60 s drive cycle: idle, acceleration through the gears,
+/// cruise and coast-down. A pure function of time and the fan threshold.
+fn model(t: f64, fan_on_c: f64) -> EngineState {
+    let cycle = t % 60.0;
+    let throttle = if cycle < 5.0 {
+        0.0
+    } else if cycle < 25.0 {
+        35.0 + 30.0 * ((cycle - 5.0) / 20.0 * std::f64::consts::PI).sin()
+    } else if cycle < 45.0 {
+        22.0 + 4.0 * (cycle * 0.7).sin()
+    } else {
+        0.0
+    };
+    let speed = if cycle < 5.0 {
+        0.0
+    } else if cycle < 25.0 {
+        110.0 * (cycle - 5.0) / 20.0
+    } else if cycle < 45.0 {
+        110.0 + 3.0 * (cycle * 0.4).sin()
+    } else {
+        110.0 * (1.0 - (cycle - 45.0) / 15.0)
+    };
+    let gear: u8 = match speed {
+        s if s < 1.0 => 0,
+        s if s < 20.0 => 1,
+        s if s < 40.0 => 2,
+        s if s < 60.0 => 3,
+        s if s < 85.0 => 4,
+        _ => 5,
+    };
+    let ratio = [0.0, 115.0, 70.0, 48.0, 37.0, 30.0][usize::from(gear)];
+    let rpm = (800.0 + speed * ratio * 0.35 + throttle * 12.0).clamp(800.0, 6500.0);
+    // Warm-up towards 100 °C; above the fan threshold the fan pulls the
+    // temperature back towards it.
+    let warm = 20.0 + 80.0 * (1.0 - (-t / 120.0).exp());
+    let fan = warm > fan_on_c;
+    let coolant = if fan {
+        fan_on_c + (warm - fan_on_c) * 0.3
+    } else {
+        warm
+    };
+    let battery = if rpm > 1000.0 { 14.1 } else { 12.6 } + 0.05 * (t * 9.0).sin();
+    let lambda = 1.0 + 0.03 * (t * 6.0).sin() - throttle * 0.0008;
+    EngineState {
+        rpm: rpm.round() as u16,
+        coolant_dc: (coolant * 10.0).round() as i16,
+        throttle: throttle.round().clamp(0.0, 100.0) as u8,
+        gear,
+        battery: battery as f32,
+        lambda_ppm: (lambda * 1_000_000.0).round() as i32,
+        speed: speed.max(0.0) as f32,
+        counter: (t * 100.0) as u32,
+        fan,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canexus_core::xcp::symbols::{Catalog, Limits};
+
+    #[test]
+    fn symbols_match_the_demo_elf() {
+        let catalog = Catalog::parse(DEMO_ELF, Limits::default()).expect("demo ELF symbols");
+        for (name, address) in [
+            (&b"engine"[..], ENGINE_SPEED_RPM),
+            (b"battery_voltage_v", BATTERY_VOLTAGE_V),
+            (b"lambda_ppm", LAMBDA_PPM),
+            (b"cal_fan_on_temp_c", CAL_FAN_ON_TEMP_C),
+            (b"vehicle_speed_kmh", VEHICLE_SPEED_KMH),
+            (b"task_counter_10ms", TASK_COUNTER_10MS),
+            (b"fan_active", FAN_ACTIVE),
+            (b"cal_idle_rpm", CAL_IDLE_RPM),
+        ] {
+            let symbol = catalog.resolve(name).expect("demo symbol");
+            assert_eq!(symbol.value, u64::from(address), "{name:?}");
+        }
+        assert!(u64::from(RAM_BASE) + RAM_LEN as u64 >= u64::from(FAN_ACTIVE) + 1);
+        let _ = (COOLANT_TEMP_DC, THROTTLE_PCT, GEAR);
+    }
+
+    #[test]
+    fn model_is_deterministic_and_reacts_to_the_fan_calibration() {
+        assert_eq!(model(12.3, 95.0), model(12.3, 95.0));
+        let idle = model(1.0, 95.0);
+        assert_eq!((idle.rpm, idle.gear, idle.throttle), (800, 0, 0));
+        let cruise = model(35.0, 95.0);
+        assert_eq!(cruise.gear, 5);
+        assert!(cruise.rpm > 2000);
+        // Warm engine: the fan threshold decides the coolant temperature.
+        let hot = model(600.0, 95.0);
+        let cooler = model(600.0, 85.0);
+        assert!(hot.fan && cooler.fan);
+        assert!(cooler.coolant_dc < hot.coolant_dc);
+        assert!(!model(600.0, 120.0).fan);
+    }
+
+    #[test]
+    fn answers_only_its_route_and_streams_after_start() {
+        let mut ecu = VirtualXcpEcu::new().unwrap();
+        let master = CanId::standard(MASTER_ID).unwrap();
+        let request = |bytes: &[u8]| {
+            CanFrame::new(master, CanFrameFlags::CLASSIC, bytes.len() as u8, bytes).unwrap()
+        };
+        let other = CanFrame::new(
+            CanId::standard(0x123).unwrap(),
+            CanFrameFlags::CLASSIC,
+            2,
+            &[0xff, 0],
+        )
+        .unwrap();
+        assert!(ecu.on_tx(CHANNEL, &other, Duration::ZERO).is_none());
+        assert!(ecu
+            .on_tx(ChannelId::new(1), &request(&[0xff, 0]), Duration::ZERO)
+            .is_none());
+        let connect = ecu
+            .on_tx(CHANNEL, &request(&[0xff, 0]), Duration::ZERO)
+            .unwrap();
+        assert_eq!(connect.id().raw(), u32::from(SLAVE_ID));
+        assert_eq!(connect.data()[..2], [0xff, 0x05]);
+        // engine.engine_speed_rpm (u16) through one dynamic list.
+        for step in [
+            &[0xd6][..],
+            &[0xd5, 0, 1, 0],
+            &[0xd4, 0, 0, 0, 1],
+            &[0xd3, 0, 0, 0, 0, 1],
+            &[0xe2, 0, 0, 0, 0, 0],
+            &[0xe1, 0xff, 2, 0, 0x00, 0x00, 0x00, 0x20],
+            &[0xe0, 0, 0, 0, 0, 0, 1, 0],
+            &[0xde, 1, 0, 0],
+        ] {
+            let reply = ecu.on_tx(CHANNEL, &request(step), Duration::ZERO).unwrap();
+            assert_eq!(reply.data()[0], 0xff, "{step:02x?}");
+        }
+        assert_eq!(ecu.next_wake(), Some(Duration::from_millis(10)));
+        let mut dtos = Vec::new();
+        ecu.tick(Duration::from_millis(35), |frame| dtos.push(frame));
+        assert_eq!(dtos.len(), 3);
+        let rpm = u16::from_le_bytes([dtos[0].data()[1], dtos[0].data()[2]]);
+        assert_eq!(rpm, model(0.035, 95.0).rpm);
+    }
+
+    /// Full product path without hardware: a virtual capture hosts the
+    /// simulated ECU, the authorized dynamic DAQ workflow verifies the build
+    /// ID of the demo ELF, configures DAQ for two ELF symbols and decodes the
+    /// streamed DTOs into measurement samples.
+    #[test]
+    fn virtual_capture_runs_dynamic_daq_against_the_demo_elf() {
+        use crate::{
+            capture::{manual_profile, Capture, PageRequests, Snapshot},
+            recording_ui::RecordingUi,
+            send_engine::{
+                xcp::{DynamicPlan, Expected, Mode, Phase, Probe},
+                TxCommand,
+            },
+        };
+        use canexus_core::{
+            ingest::ResourceManager,
+            measurement::xcp::{XcpSignalDescriptor, XcpSignalKey},
+            xcp::{
+                calibration::{CalibrationSession, Config, MemoryMap},
+                daq::ListSpec,
+                dynamic_daq::Signal,
+                identity::BuildIdContract,
+                metadata::{Definitions, Step, SymbolKey, SymbolRef},
+                scalar::ElementMap,
+                AddressGranularity, Padding,
+            },
+        };
+        use std::{
+            sync::{Arc, Mutex},
+            thread,
+            time::Instant,
+        };
+
+        let wait = |what: &str, mut condition: Box<dyn FnMut() -> bool + '_>| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !condition() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let mut capture = Capture::start(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(32).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingUi::new().tap(),
+            None,
+        )
+        .unwrap();
+        let link = capture.tx();
+        wait(
+            "armed, published virtual capture",
+            Box::new(|| link.probe_status().0 && snapshot.lock().unwrap().epoch != 0),
+        );
+        let generation = snapshot.lock().unwrap().epoch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("canexus.toml");
+        std::fs::write(
+            &manifest,
+            "schema_version = 1\n[project]\nname = \"demo\"\n[resources]\nelf = [\"demo_ecu.elf\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("demo_ecu.elf"), DEMO_ELF).unwrap();
+        let project = canexus_project::load(&manifest).unwrap();
+        let artifact =
+            canexus_project::ElfArtifact::load(&project, 0, canexus_project::MAX_ELF_BYTES)
+                .unwrap();
+        let maps = [MemoryMap {
+            mapping: ElementMap::new(
+                u64::from(RAM_BASE),
+                RAM_LEN as u64,
+                0,
+                RAM_BASE,
+                AddressGranularity::Byte,
+            )
+            .unwrap(),
+            readable: true,
+            writable: false,
+        }];
+        let session = CalibrationSession::new(
+            artifact.bytes(),
+            Definitions::load(&[], Default::default()).unwrap(),
+            Config {
+                endpoint: generation,
+                maps: &maps,
+                identity_contract: BuildIdContract::new(GET_ID_TYPE),
+                max_cto: 8,
+                max_dto: 8,
+                padding: Padding::AllowTrailing,
+                dwarf_limits: Default::default(),
+                ieee754_and_canonical_bool: true,
+            },
+        )
+        .unwrap();
+        let keys = [
+            SymbolKey {
+                root: "engine".into(),
+                unit: Some("demo_ecu.c".into()),
+                scope: Some(vec![]),
+                steps: vec![Step::Member {
+                    name: "engine_speed_rpm".into(),
+                }],
+            },
+            SymbolKey {
+                root: "vehicle_speed_kmh".into(),
+                unit: Some("demo_ecu.c".into()),
+                scope: Some(vec![]),
+                steps: vec![],
+            },
+        ];
+        let symbols: Vec<_> = keys
+            .iter()
+            .map(|key| SymbolRef::Direct {
+                selector: key.clone(),
+            })
+            .collect();
+        let signals: Vec<_> = symbols
+            .iter()
+            .enumerate()
+            .map(|(i, symbol)| Signal {
+                id: i as u64 + 1,
+                symbol,
+            })
+            .collect();
+        let prepared = session.prepare_daq(&signals).unwrap();
+        let build_id = elf_build_id(DEMO_ELF).unwrap().unwrap();
+        let spec = ListSpec {
+            list: 0,
+            event: 0,
+            prescaler: 1,
+            timestamp: true,
+        };
+        let route = Probe {
+            mode: Mode::Daq(spec),
+            identity: Expected::new(GET_ID_TYPE, build_id),
+            generation,
+            source: crate::capture::SOURCE,
+            channel: CHANNEL,
+            master: CanId::standard(MASTER_ID).unwrap(),
+            slave: CanId::standard(SLAVE_ID).unwrap(),
+            exclusive_confirmed: false,
+            allocation_confirmed: false,
+        };
+        let descriptors = keys
+            .iter()
+            .map(|key| XcpSignalDescriptor {
+                key: XcpSignalKey::new(
+                    "demo_ecu.elf".into(),
+                    None,
+                    route.channel,
+                    route.master,
+                    route.slave,
+                    key.clone(),
+                )
+                .unwrap(),
+                unit: String::new(),
+            })
+            .collect();
+        let plan = DynamicPlan::new(route, prepared, artifact.monitor(), descriptors);
+        let target = Probe {
+            mode: Mode::Dynamic(spec, plan.id),
+            exclusive_confirmed: true,
+            allocation_confirmed: true,
+            ..route
+        };
+        link.send(TxCommand::XcpDynamic(target, plan.clone()))
+            .unwrap();
+        wait(
+            "decoded DAQ samples",
+            Box::new(|| {
+                let (_, status) = link.probe_status();
+                assert!(
+                    !matches!(status.phase, Phase::Failed(_)),
+                    "{:?} {:?}",
+                    status.phase,
+                    status.reason
+                );
+                matches!(status.phase, Phase::Measuring { packets, .. } if packets >= 5)
+                    && status.signals.iter().all(|(_, value)| value.is_some())
+            }),
+        );
+        let (_, status) = link.probe_status();
+        assert_eq!(
+            status.compatibility,
+            Some(canexus_core::xcp::identity::Compatibility::Match)
+        );
+        let rpm = status.signals[0].1.unwrap();
+        assert!((800.0..=6500.0).contains(&rpm), "{rpm}");
+        // DTOs are ordinary virtual frames on the slave ID in the Trace.
+        let rows = snapshot.lock().unwrap().rows.clone();
+        assert!(rows
+            .iter()
+            .any(|row| row.channel == CHANNEL && row.value.id().raw() == u32::from(SLAVE_ID)));
+        link.send(TxCommand::XcpEnd(target)).unwrap();
+        wait(
+            "verified stop and disconnect",
+            Box::new(|| matches!(link.probe_status().1.phase, Phase::Verified(_))),
+        );
+        capture.stop();
+        wait("capture end", Box::new(|| capture.is_finished()));
+    }
+}

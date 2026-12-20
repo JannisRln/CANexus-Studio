@@ -498,7 +498,7 @@ impl TxGate {
         if !request.valid() {
             return Err("Invalid NMT confirmation or heartbeat timeout".into());
         }
-        self.nmt = Some(self.begin_diagnostic(service, request.channel.get())?);
+        self.nmt = Some(self.begin_diagnostic(service, request.channel.get(), false)?);
         Ok(())
     }
 
@@ -512,7 +512,8 @@ impl TxGate {
                 "Missing exclusive confirmation or diagnostic operation already in progress".into(),
             );
         }
-        let (client, id, permission) = self.begin_diagnostic(service, probe.channel.get())?;
+        // XCP may also reach the simulated ECU on the in-process virtual bus.
+        let (client, id, permission) = self.begin_diagnostic(service, probe.channel.get(), true)?;
         self.xcp = Some((client, id, permission, probe));
         Ok(())
     }
@@ -521,11 +522,14 @@ impl TxGate {
         &mut self,
         service: &mut AppService,
         channel: u32,
+        allow_virtual: bool,
     ) -> Result<(ClientHandle, OperationId, Permission), String> {
         self.check_start(service, &[channel])?;
         let client = self.client().ok_or("No live TX client")?;
         let endpoint = self.endpoint_of(channel).ok_or("No physical TX endpoint")?;
-        if !matches!(endpoint, TxEndpoint::Physical(_)) {
+        if !(matches!(endpoint, TxEndpoint::Physical(_))
+            || (allow_virtual && matches!(endpoint, TxEndpoint::Virtual(_))))
+        {
             return Err("Diagnostic request requires a physical endpoint".into());
         }
         let scope = Scope::Session(self.session);
@@ -2441,6 +2445,7 @@ pub(crate) mod tests {
                 generation: 1,
                 queue_empty: true,
                 capture_loss: 0,
+                virtual_bus: false,
                 health: Health {
                     phase: WorkerPhase::Running,
                     tx_armed: true,

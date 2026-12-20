@@ -90,6 +90,10 @@ pub(crate) struct Context {
     pub health: Health,
     pub queue_empty: bool,
     pub capture_loss: u64,
+    /// Evidence comes from the in-process virtual bus, not a hardware
+    /// channel: other channels share one capture sequence, and timestamps
+    /// are synthetic. Loss is then taken from `capture_loss` only.
+    pub virtual_bus: bool,
 }
 
 impl Context {
@@ -511,16 +515,26 @@ impl Controller {
             return;
         };
         for frame in frames {
+            if context.virtual_bus && frame.channel != context.channel {
+                // The virtual capture interleaves its channels in one sequence.
+                continue;
+            }
             if frame.id.source != context.source || frame.channel != context.channel {
                 self.loss = true;
                 continue;
             }
-            let expected = self
-                .last_sequence
-                .map_or(Some(0), |last| last.checked_add(1));
-            self.loss |= expected != Some(frame.id.sequence)
-                || frame.timestamp.origin != TimestampOrigin::Hardware
-                || frame.timestamp.quality == TimestampQuality::Discontinuous;
+            if context.virtual_bus {
+                self.loss |= self
+                    .last_sequence
+                    .is_some_and(|last| frame.id.sequence <= last);
+            } else {
+                let expected = self
+                    .last_sequence
+                    .map_or(Some(0), |last| last.checked_add(1));
+                self.loss |= expected != Some(frame.id.sequence)
+                    || frame.timestamp.origin != TimestampOrigin::Hardware
+                    || frame.timestamp.quality == TimestampQuality::Discontinuous;
+            }
             self.last_sequence = Some(frame.id.sequence);
             if !frame.value.id().is_extended() {
                 let id = frame.value.id().raw();
@@ -741,6 +755,7 @@ mod tests {
                 health: self.health,
                 queue_empty: self.bridge.backend().borrow().queued.is_empty(),
                 capture_loss: self.loss,
+                virtual_bus: false,
             });
         }
 

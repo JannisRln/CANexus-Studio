@@ -1145,6 +1145,102 @@ fn virtual_event(fixture: VirtualCanFixture, sequence: u64) -> Result<Observed<C
     Ok(event)
 }
 
+/// Drain evidence of the simulated XCP ECU's virtual channel, the virtual
+/// counterpart of a hardware worker's receive health: the channel counts as
+/// drained once every frame submitted on it was delivered to the TX engine.
+#[derive(Default)]
+struct VirtualEvidence {
+    submitted: Option<u64>,
+    delivered: Option<u64>,
+    empty_polls: u64,
+}
+
+impl VirtualEvidence {
+    fn submitted(&mut self, channel: ChannelId, sequence: u64) {
+        if channel == crate::virtual_xcp::CHANNEL {
+            self.submitted = Some(sequence);
+        }
+    }
+
+    fn delivered(&mut self, events: &[Observed<CanFrame>]) {
+        if let Some(last) = events
+            .iter()
+            .rev()
+            .find(|event| event.channel == crate::virtual_xcp::CHANNEL)
+        {
+            self.delivered = Some(last.id.sequence);
+        }
+    }
+
+    fn context(
+        &mut self,
+        generation: u64,
+        armed: bool,
+        capture_loss: u64,
+    ) -> crate::send_engine::canopen::Context {
+        use canexus_hardware::{worker, BusHealth, BusState, ChannelCaps};
+        let drained = self.submitted == self.delivered;
+        if drained {
+            self.empty_polls = self.empty_polls.saturating_add(1);
+        }
+        let mut health = worker::Health {
+            phase: worker::Phase::Running,
+            caps: Some(ChannelCaps {
+                transmit: true,
+                shared_without_init: false,
+            }),
+            tx_armed: armed,
+            bus: BusHealth {
+                state: BusState::ErrorActive,
+                chip_state_reports: 1,
+                ..BusHealth::default()
+            },
+            last_received_sequence: self.delivered,
+            ..worker::Health::default()
+        };
+        health.rx_drain.empty_polls = self.empty_polls;
+        health.rx_drain.through_sequence = if drained { self.delivered } else { None };
+        crate::send_engine::canopen::Context {
+            source: SOURCE,
+            channel: crate::virtual_xcp::CHANNEL,
+            generation,
+            health,
+            queue_empty: true,
+            capture_loss,
+            virtual_bus: true,
+        }
+    }
+}
+
+/// Submits one frame of the simulated XCP ECU as a virtual Rx observation.
+fn submit_virtual_rx(
+    input: &TypedCaptureInput<CanFrame>,
+    evidence: &mut VirtualEvidence,
+    sequence: &mut u64,
+    tick: u64,
+    frame: CanFrame,
+) -> Result<(), String> {
+    let fixture = VirtualCanFixture {
+        at_tick: tick,
+        channel: crate::virtual_xcp::CHANNEL,
+        direction: EventDirection::Rx,
+        frame,
+    };
+    let event = virtual_event(fixture, *sequence)?;
+    match input.submit(input.generation(), event) {
+        Ok(()) => {
+            evidence.submitted(crate::virtual_xcp::CHANNEL, *sequence);
+            *sequence = sequence
+                .checked_add(1)
+                .ok_or("Virtual sequence exhausted")?;
+            Ok(())
+        }
+        // A dropped response surfaces as capture loss and an XCP timeout.
+        Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => Ok(()),
+        Err(error) => Err(format!("Capture input failed: {error:?}")),
+    }
+}
+
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -2399,6 +2495,7 @@ fn run(
                     health: channel.worker.health(),
                     queue_empty: channel.worker.tx().queued() == 0,
                     capture_loss: 0,
+                    virtual_bus: false,
                 });
         }
     }
@@ -2409,6 +2506,12 @@ fn run(
         backlog: VecDeque::new(),
     };
     trigger_runtime.publish(Duration::ZERO, true);
+    // The virtual bus hosts one simulated XCP ECU; a hardware capture never.
+    let mut virtual_xcp = match (source, hw.is_none()) {
+        (CaptureSource::Virtual, true) => crate::virtual_xcp::VirtualXcpEcu::new().ok(),
+        _ => None,
+    };
+    let mut virtual_evidence = VirtualEvidence::default();
     let mut commands_open = true;
     let mut sequence = 0_u64;
     let mut rx_index = 0_u64;
@@ -2477,8 +2580,10 @@ fn run(
             fixture.at_tick = last_tick;
             let fixture = crate::demo_traffic::animate(fixture);
             let event = virtual_event(fixture, sequence)?;
+            let channel = event.channel;
             match input.submit(input.generation(), event) {
-                Ok(()) | Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => {}
+                Ok(()) => virtual_evidence.submitted(channel, sequence),
+                Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => {}
                 Err(error) => return Err(format!("Capture input failed: {error:?}")),
             }
             sequence = sequence
@@ -2542,6 +2647,7 @@ fn run(
                             health: channel.worker.health(),
                             queue_empty: channel.worker.tx().queued() == 0,
                             capture_loss: capture_runtime.upstream_loss(&receiver),
+                            virtual_bus: false,
                         });
                 }
             }
@@ -2564,6 +2670,15 @@ fn run(
                     .engine
                     .cancel_nmt("NMT channel health or capture evidence lost");
             }
+        }
+        if virtual_xcp.is_some() {
+            runtime
+                .engine
+                .update_canopen_context(virtual_evidence.context(
+                    epoch,
+                    runtime.engine.is_armed(),
+                    capture_runtime.upstream_loss(&receiver),
+                ));
         }
         // Execute due transmit requests on the virtual adapter and loop them
         // back as Tx observations through the same ingest path.
@@ -2592,16 +2707,46 @@ fn run(
             let event = virtual_event(fixture, sequence)?;
             match input.submit(input.generation(), event) {
                 Ok(()) => {
+                    virtual_evidence.submitted(emission.channel, sequence);
                     sequence = sequence
                         .checked_add(1)
                         .ok_or("Virtual sequence exhausted")?;
                     runtime.engine.confirm(emission.request, now);
                     publish_at.get_or_insert(now + PUBLISH_DELAY);
+                    let reply = virtual_xcp
+                        .as_mut()
+                        .and_then(|ecu| ecu.on_tx(emission.channel, &emission.frame, now));
+                    if let Some(frame) = reply {
+                        submit_virtual_rx(
+                            &input,
+                            &mut virtual_evidence,
+                            &mut sequence,
+                            last_tick,
+                            frame,
+                        )?;
+                    }
                 }
                 Err(SessionError::Ingest(IngestError::BatchBudgetExhausted)) => {
                     runtime.engine.fail(emission.request, TxFailure::Rejected);
                 }
                 Err(error) => return Err(format!("Capture input failed: {error:?}")),
+            }
+        }
+        if let Some(ecu) = virtual_xcp.as_mut() {
+            let mut dtos = Vec::new();
+            ecu.tick(now, |frame| dtos.push(frame));
+            if !dtos.is_empty() {
+                last_tick = last_tick.max(millis(now));
+                for frame in dtos {
+                    submit_virtual_rx(
+                        &input,
+                        &mut virtual_evidence,
+                        &mut sequence,
+                        last_tick,
+                        frame,
+                    )?;
+                }
+                publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
         }
         if let Some(hw) = hw.as_deref_mut() {
@@ -2692,6 +2837,7 @@ fn run(
                 canopen.observe(delivery.batch.events(), clock.elapsed());
                 trigger_runtime.feed(&delivery.batch);
                 let checking = runtime.engine.probe_status().busy();
+                virtual_evidence.delivered(delivery.batch.events());
                 runtime.engine.feed_frames(delivery.batch.events(), now);
                 if checking && !runtime.engine.probe_status().busy() {
                     if let Some(hw) = hw.as_deref() {
@@ -2748,6 +2894,9 @@ fn run(
             wake = wake.min(due);
         }
         if let Some(due) = runtime.engine.next_wake() {
+            wake = wake.min(due);
+        }
+        if let Some(due) = virtual_xcp.as_ref().and_then(|ecu| ecu.next_wake()) {
             wake = wake.min(due);
         }
         let wait = wake.saturating_sub(clock.elapsed());

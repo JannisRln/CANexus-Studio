@@ -72,6 +72,7 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
+mod virtual_xcp;
 mod workspace_layout;
 mod write_console;
 #[cfg(test)]

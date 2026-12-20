@@ -272,6 +272,19 @@ impl Setup {
         Ok(())
     }
 
+    /// Read-only identity map of the demo firmware RAM served by the
+    /// simulated ECU of the virtual capture.
+    pub(super) fn apply_simulated_preset(&mut self) {
+        self.mapping = Mapping {
+            start: "20000000".into(),
+            length: "32".into(),
+            extension: "00".into(),
+            address: "20000000".into(),
+            ieee: true,
+        };
+        self.clear();
+    }
+
     pub(super) fn controls(&mut self, ui: &mut egui::Ui, view: &XcpView) {
         self.mapping.show(ui);
         ui.label(format!("{} selected signals · list 0", view.selected.len()));

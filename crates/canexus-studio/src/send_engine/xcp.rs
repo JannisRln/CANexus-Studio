@@ -257,6 +257,8 @@ struct Pending {
     resolution: Option<daq::ResolutionInfo>,
     endpoint: CanEndpoint,
     session: Session,
+    /// The route runs on the in-process virtual bus and its simulated ECU.
+    virtual_bus: bool,
     since: Duration,
     poll: Option<u64>,
     job: Option<JobId>,
@@ -415,7 +417,7 @@ impl TxEngine {
         };
         if !probe.valid()
             || !self.is_armed()
-            || !self.physical
+            || !(self.physical || context.virtual_bus)
             || self.xcp.used
             || context.channel != probe.channel
             || context.source != probe.source
@@ -469,6 +471,7 @@ impl TxEngine {
             resolution: None,
             endpoint,
             session,
+            virtual_bus: context.virtual_bus,
             since: now,
             poll: None,
             job: None,
@@ -620,6 +623,10 @@ impl Controller {
             return Err("ELF binding revoked");
         }
         for event in events {
+            if p.virtual_bus && event.id.source == route.source && event.channel != route.channel {
+                // Other virtual channels share the capture sequence.
+                continue;
+            }
             if event.id.source != route.source || event.channel != route.channel {
                 return Err("Unexpected capture source");
             }
@@ -859,7 +866,7 @@ impl Pending {
             }
         };
         let command = command.map_err(|_| "XCP command refused")?;
-        let auth = TxAuthorization::new([context.channel]).with_allow_physical(true);
+        let auth = TxAuthorization::new([context.channel]).with_allow_physical(!self.virtual_bus);
         self.job = Some(
             self.endpoint
                 .submit(&command, self.session.state(), scheduler, &auth, now)
