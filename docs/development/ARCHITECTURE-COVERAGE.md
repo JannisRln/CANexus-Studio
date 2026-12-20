@@ -1,5 +1,7 @@
 # Architecture coverage and delivery gates
 
+[DEV-044 measurement audit and remaining gates](DEV-044-acceptance.md)
+
 ## DEV-025 package D — Graphics, Numeric Display and Signal Explorer
 
 | Requirement | Implementation / existing contract | Test or acceptance evidence | Coverage |

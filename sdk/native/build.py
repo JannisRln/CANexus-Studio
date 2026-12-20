@@ -13,6 +13,11 @@ ROOT = Path(__file__).resolve().parent
 KINDS = {"protocol": 1, "transport": 2, "format": 3, "panel": 4, "automation": 5}
 EXAMPLES = {
     "protocol": ("protocol", True, [("sample.read", "Read sample", 0, 9)], 2),
+    "measurement": ("protocol", False, [
+        ("measurement.discover", "Discover passive measurements", 0, 65536),
+        ("measurement.start", "Start virtual measurement", 8, 1),
+        ("measurement.poll", "Poll bounded samples", 2, 8214),
+        ("measurement.cancel", "Cancel virtual measurement", 8, 1)], 1),
     "panel": ("panel", False, [("panel.describe", "Describe panels", 0, 4096)], 1),
     "format": ("format", False, [
         ("format.encode", "Encode bytes", 4096, 4096),
@@ -73,6 +78,8 @@ def build(example, destination):
         encoded = ", ".join(str(byte) for byte in descriptor(manifest))
         defines = "#define CX_EXAMPLE_ABI %du\n#define CX_EXAMPLE_KIND %d\n" % (
             EXAMPLES[example][3], KINDS[manifest["kind"]])
+        if example == "measurement":
+            defines += "#define CX_EXAMPLE_MEASUREMENT 1\n"
         if example == "fault-symbol":
             defines += "#define CX_OMIT_INVOKE 1\n"
         (work / "descriptor.h").write_text(

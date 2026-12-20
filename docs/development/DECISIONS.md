@@ -103,3 +103,7 @@ The owner approved on-demand asynchronous preparation, retaining a shared immuta
 ## Owner direction — generic array browsing and demand-loaded cache (2026-12-17)
 
 Supersedes only the project-lifetime retention and no-SSD portions of the 2026-12-15 direction and DEV-DEC-046. Default interactive array searches use generic templates and explicit checked indices. Retain heavy ELF/catalog/index objects only while needed by consumers; release inactive browser ownership after a short grace period (initially 60 seconds). Use the existing versioned cache in machine-local storage, never as live address authority or a portable configuration source. Preserve actual allocation-failure diagnostics, revision fencing, worktree isolation and independent runtime queue limits. Combined delivery in #506; no verification or release-scope promotion.
+
+## DEV-044 external measurement adapter (owner, 2026-12-18)
+
+Use a separately versioned trusted C ABI preview per ADR-011. No TX grant. Keep SDK stabilization gated on DEV-026/033. See [preview](../../sdk/native/MEASUREMENT.md).
