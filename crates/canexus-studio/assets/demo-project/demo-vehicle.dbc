@@ -1,0 +1,76 @@
+VERSION "canexus-demo-vehicle"
+
+NS_ :
+
+BS_:
+
+BU_: EMS ESP BMS BCM
+
+BO_ 200 EMS_EngineData: 8 EMS
+ SG_ EngineSpeed : 0|16@1+ (1,0) [0|8000] "rpm" Vector__XXX
+ SG_ ThrottlePosition : 16|8@1+ (0.4,0) [0|100] "%" Vector__XXX
+ SG_ CoolantTemp : 24|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
+ SG_ Gear : 32|4@1+ (1,0) [0|7] "" Vector__XXX
+ SG_ FanActive : 36|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ EngineRunning : 37|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ AliveCounter : 56|4@1+ (1,0) [0|15] "" Vector__XXX
+
+BO_ 496 ESP_VehicleSpeed: 8 ESP
+ SG_ VehicleSpeed : 0|16@1+ (0.01,0) [0|655.35] "km/h" Vector__XXX
+ SG_ LongitudinalAccel : 16|16@1- (0.001,0) [-32.768|32.767] "m/s2" Vector__XXX
+ SG_ BrakePedalPressed : 32|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ AliveCounter : 56|4@1+ (1,0) [0|15] "" Vector__XXX
+
+BO_ 672 BCM_BodyStatus: 4 BCM
+ SG_ DoorOpenDriver : 0|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ DoorOpenPassenger : 1|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ Headlights : 2|2@1+ (1,0) [0|3] "" Vector__XXX
+ SG_ TurnIndicator : 4|2@1+ (1,0) [0|3] "" Vector__XXX
+ SG_ DriveMode : 8|8@1+ (1,0) [0|2] "" Vector__XXX
+ SG_ AmbientTemp : 16|8@1+ (0.5,-40) [-40|87.5] "degC" Vector__XXX
+
+BO_ 1000 BMS_Battery: 8 BMS
+ SG_ BatteryVoltage : 0|16@1+ (0.001,0) [0|65.535] "V" Vector__XXX
+ SG_ BatteryCurrent : 16|16@1- (0.1,0) [-3276.8|3276.7] "A" Vector__XXX
+ SG_ StateOfCharge : 32|8@1+ (0.5,0) [0|100] "%" Vector__XXX
+
+BO_ 1600 EMS_Diagnostics: 8 EMS
+ SG_ DiagPage M : 0|8@1+ (1,0) [0|2] "" Vector__XXX
+ SG_ OilPressure m0 : 8|16@1+ (0.01,0) [0|10] "bar" Vector__XXX
+ SG_ OilTemperature m1 : 8|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
+ SG_ IntakeAirTemp m2 : 8|8@1+ (1,-40) [-40|215] "degC" Vector__XXX
+
+BO_ 1280 ESP_WheelSpeeds: 32 ESP
+ SG_ WheelSpeedFL : 0|16@1+ (0.01,0) [0|655.35] "km/h" Vector__XXX
+ SG_ WheelSpeedFR : 16|16@1+ (0.01,0) [0|655.35] "km/h" Vector__XXX
+ SG_ WheelSpeedRL : 32|16@1+ (0.01,0) [0|655.35] "km/h" Vector__XXX
+ SG_ WheelSpeedRR : 48|16@1+ (0.01,0) [0|655.35] "km/h" Vector__XXX
+ SG_ YawRate : 64|16@1- (0.01,0) [-327.68|327.67] "deg/s" Vector__XXX
+ SG_ SteeringAngle : 80|16@1- (0.1,0) [-3276.8|3276.7] "deg" Vector__XXX
+
+CM_ "Fabricated demo vehicle network for CANexus Studio. Not a real vehicle.";
+CM_ BO_ 200 "Engine management: speed, load and temperatures (10 ms).";
+CM_ BO_ 496 "Vehicle speed from the stability control (20 ms).";
+CM_ BO_ 672 "Body controller status (100 ms).";
+CM_ BO_ 1000 "Low-voltage battery monitor (100 ms).";
+CM_ BO_ 1600 "Multiplexed engine diagnostics, one page per frame (200 ms).";
+CM_ BO_ 1280 "CAN FD wheel speeds and chassis dynamics (20 ms, CAN 2).";
+CM_ SG_ 200 AliveCounter "Rolling counter, increments every frame.";
+
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 3600000;
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_ "GenMsgCycleTime" BO_ 200 10;
+BA_ "GenMsgCycleTime" BO_ 496 20;
+BA_ "GenMsgCycleTime" BO_ 672 100;
+BA_ "GenMsgCycleTime" BO_ 1000 100;
+BA_ "GenMsgCycleTime" BO_ 1600 200;
+BA_ "GenMsgCycleTime" BO_ 1280 20;
+
+VAL_ 200 Gear 0 "Neutral" 1 "First" 2 "Second" 3 "Third" 4 "Fourth" 5 "Fifth" ;
+VAL_ 200 FanActive 0 "Off" 1 "On" ;
+VAL_ 200 EngineRunning 0 "Stopped" 1 "Running" ;
+VAL_ 496 BrakePedalPressed 0 "Released" 1 "Pressed" ;
+VAL_ 672 Headlights 0 "Off" 1 "Parking" 2 "LowBeam" 3 "HighBeam" ;
+VAL_ 672 TurnIndicator 0 "Off" 1 "Left" 2 "Right" 3 "Hazard" ;
+VAL_ 672 DriveMode 0 "Eco" 1 "Comfort" 2 "Sport" ;
+VAL_ 1600 DiagPage 0 "OilPressure" 1 "OilTemperature" 2 "IntakeAir" ;

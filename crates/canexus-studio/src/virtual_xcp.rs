@@ -55,6 +55,7 @@ const THROTTLE_PCT: u32 = 0x2000_0004;
 const GEAR: u32 = 0x2000_0005;
 const BATTERY_VOLTAGE_V: u32 = 0x2000_0008;
 const LAMBDA_PPM: u32 = 0x2000_000c;
+pub(crate) const DEFAULT_FAN_ON_C: f64 = 95.0;
 const CAL_FAN_ON_TEMP_C: u32 = 0x2000_0010;
 const VEHICLE_SPEED_KMH: u32 = 0x2000_0014;
 const TASK_COUNTER_10MS: u32 = 0x2000_0018;
@@ -148,6 +149,16 @@ impl VirtualXcpEcu {
         }
     }
 
+    /// Fan threshold currently calibrated in ECU memory (`cal_fan_on_temp_c`).
+    pub(crate) fn fan_on_c(&self) -> f64 {
+        self.sim
+            .read(0, CAL_FAN_ON_TEMP_C, 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(|bytes: [u8; 4]| f64::from(f32::from_le_bytes(bytes)))
+            .filter(|value| value.is_finite())
+            .unwrap_or(DEFAULT_FAN_ON_C)
+    }
+
     /// Next DAQ event while a list runs.
     pub(crate) fn next_wake(&self) -> Option<Duration> {
         self.sim.next_event().map(Duration::from_micros)
@@ -161,13 +172,7 @@ impl VirtualXcpEcu {
     /// fan threshold is read back from memory, so a calibration write to
     /// `cal_fan_on_temp_c` changes the simulated behavior.
     fn update(&mut self, now: Duration) {
-        let t = now.as_secs_f64();
-        let fan_on = self
-            .sim
-            .read(0, CAL_FAN_ON_TEMP_C, 4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map_or(95.0, |bytes: [u8; 4]| f64::from(f32::from_le_bytes(bytes)));
-        let state = model(t, fan_on);
+        let state = model(now.as_secs_f64(), self.fan_on_c());
         let sim = &mut self.sim;
         sim.write(0, ENGINE_SPEED_RPM, &state.rpm.to_le_bytes());
         sim.write(0, COOLANT_TEMP_DC, &state.coolant_dc.to_le_bytes());
@@ -185,23 +190,24 @@ fn micros(now: Duration) -> u64 {
     u64::try_from(now.as_micros()).unwrap_or(u64::MAX)
 }
 
-/// Simulated engine state at one instant.
+/// Simulated engine state at one instant, shared with the virtual vehicle
+/// bus ([`crate::vehicle_sim`]) so bus signals and XCP measurements agree.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct EngineState {
-    rpm: u16,
-    coolant_dc: i16,
-    throttle: u8,
-    gear: u8,
-    battery: f32,
-    lambda_ppm: i32,
-    speed: f32,
-    counter: u32,
-    fan: bool,
+pub(crate) struct EngineState {
+    pub(crate) rpm: u16,
+    pub(crate) coolant_dc: i16,
+    pub(crate) throttle: u8,
+    pub(crate) gear: u8,
+    pub(crate) battery: f32,
+    pub(crate) lambda_ppm: i32,
+    pub(crate) speed: f32,
+    pub(crate) counter: u32,
+    pub(crate) fan: bool,
 }
 
 /// Deterministic 60 s drive cycle: idle, acceleration through the gears,
 /// cruise and coast-down. A pure function of time and the fan threshold.
-fn model(t: f64, fan_on_c: f64) -> EngineState {
+pub(crate) fn model(t: f64, fan_on_c: f64) -> EngineState {
     let cycle = t % 60.0;
     let throttle = if cycle < 5.0 {
         0.0
@@ -276,7 +282,7 @@ mod tests {
             let symbol = catalog.resolve(name).expect("demo symbol");
             assert_eq!(symbol.value, u64::from(address), "{name:?}");
         }
-        assert!(u64::from(RAM_BASE) + RAM_LEN as u64 >= u64::from(FAN_ACTIVE) + 1);
+        assert!(u64::from(RAM_BASE) + RAM_LEN as u64 > u64::from(FAN_ACTIVE));
         let _ = (COOLANT_TEMP_DC, THROTTLE_PCT, GEAR);
     }
 
@@ -347,6 +353,16 @@ mod tests {
     /// streamed DTOs into measurement samples.
     #[test]
     fn virtual_capture_runs_dynamic_daq_against_the_demo_elf() {
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::Virtual);
+    }
+
+    /// The busy demo vehicle bus must not hold the drain barrier open.
+    #[test]
+    fn virtual_vehicle_capture_runs_dynamic_daq_against_the_demo_elf() {
+        dynamic_daq_against_the_demo_elf(crate::capture::CaptureSource::VirtualVehicle);
+    }
+
+    fn dynamic_daq_against_the_demo_elf(source: crate::capture::CaptureSource) {
         use crate::{
             capture::{manual_profile, Capture, PageRequests, Snapshot},
             recording_ui::RecordingUi,
@@ -382,12 +398,14 @@ mod tests {
             }
         };
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
-        let mut capture = Capture::start(
+        let mut capture = Capture::start_with_source(
             Arc::clone(&snapshot),
             ResourceManager::new(manual_profile(32).unwrap()),
             Arc::new(Mutex::new(PageRequests::default())),
             RecordingUi::new().tap(),
             None,
+            None,
+            source,
         )
         .unwrap();
         let link = capture.tx();

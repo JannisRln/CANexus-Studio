@@ -1,0 +1,135 @@
+//! Bundled demo project: a simulated vehicle with a DBC, an ELF and one XCP
+//! ECU, written to the per-user state directory so it can be opened like any
+//! other project. Use it with the "Virtual vehicle" capture source.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+
+/// Project-relative path and content of every bundled file.
+pub(crate) const FILES: [(&str, &[u8]); 6] = [
+    (
+        "canexus.toml",
+        include_bytes!("../assets/demo-project/canexus.toml"),
+    ),
+    (
+        "demo-vehicle.dbc",
+        crate::vehicle_sim::DEMO_VEHICLE_DBC.as_bytes(),
+    ),
+    (
+        "canexus/ecus/demo_ecu.toml",
+        include_bytes!("../assets/demo-project/canexus/ecus/demo_ecu.toml"),
+    ),
+    ("firmware/demo_ecu.elf", crate::virtual_xcp::DEMO_ELF),
+    (
+        "canexus/pages/main.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/main.toml"),
+    ),
+    (
+        "canexus/pages/xcp.toml",
+        include_bytes!("../assets/demo-project/canexus/pages/xcp.toml"),
+    ),
+];
+
+/// Default location: `<state dir>/demo-project`.
+pub(crate) fn default_dir() -> Option<PathBuf> {
+    Some(crate::workspace_layout::state_dir()?.join("demo-project"))
+}
+
+/// Writes missing demo files below `dir` and returns its `canexus.toml`.
+///
+/// Existing files are never overwritten, so edits and saved pages survive;
+/// delete the folder to restore the bundled state.
+pub(crate) fn materialize(dir: &Path) -> io::Result<PathBuf> {
+    for (relative, content) in FILES {
+        let path = dir.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => io::Write::write_all(&mut file, content)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(dir.join("canexus.toml"))
+}
+
+/// Materializes the demo project off the GUI thread.
+pub(crate) fn spawn() -> mpsc::Receiver<Result<PathBuf, String>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let result = std::thread::Builder::new()
+        .name("demo-project".into())
+        .spawn(move || {
+            let result = default_dir()
+                .ok_or_else(|| "No per-user state directory for the demo project".to_owned())
+                .and_then(|dir| {
+                    materialize(&dir).map_err(|error| {
+                        format!(
+                            "Cannot write the demo project to {}: {error}",
+                            dir.display()
+                        )
+                    })
+                });
+            let _ = sender.send(result);
+        });
+    if let Err(error) = result {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let _ = sender.send(Err(format!(
+            "Cannot start the demo project writer: {error}"
+        )));
+        return receiver;
+    }
+    receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_project_loads_with_assigned_dbcs_and_an_xcp_ecu() {
+        let dir = std::env::temp_dir().join(format!("canexus-demo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let manifest = materialize(&dir).unwrap();
+        let project = canexus_project::load(&manifest).expect("demo project loads");
+        assert!(project.diagnostics.is_empty(), "{:?}", project.diagnostics);
+        let workspace = project.definition.workspace.as_ref().expect("pages");
+        let pages: Vec<_> = workspace
+            .pages()
+            .iter()
+            .map(|page| page.id.as_str())
+            .collect();
+        assert_eq!(pages, ["main", "xcp"]);
+        let names: Vec<_> = project.definition.channels.keys().cloned().collect();
+        assert_eq!(names, ["can1_powertrain", "can2_chassis"]);
+        for channel in &names {
+            assert_eq!(
+                project.definition.dbc_assignments[channel],
+                ["demo-vehicle.dbc"]
+            );
+        }
+        // Rewriting keeps user edits.
+        fs::write(dir.join("demo-vehicle.dbc"), "edited").unwrap();
+        materialize(&dir).unwrap();
+        assert_eq!(fs::read(dir.join("demo-vehicle.dbc")).unwrap(), b"edited");
+        let ecus = canexus_project::xcp_ecu::ecu_definitions(&project.objects);
+        let [Ok(ecu)] = ecus.as_slice() else {
+            panic!("one discovered demo ECU expected: {ecus:?}");
+        };
+        let transport = ecu.transport.as_ref().expect("XCP on CAN transport");
+        assert_eq!(transport.channel, "can1_powertrain");
+        assert_eq!(
+            transport.master_id,
+            u32::from(crate::virtual_xcp::MASTER_ID)
+        );
+        assert_eq!(transport.slave_id, u32::from(crate::virtual_xcp::SLAVE_ID));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

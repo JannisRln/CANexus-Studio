@@ -1019,6 +1019,8 @@ impl XcpView {
         let runtime = Rc::clone(&self.runtime);
         let mut state = runtime.borrow_mut();
         let mut dynamic_active = false;
+        // The virtual capture hosts a simulated ECU; nothing leaves the host.
+        let simulated = tx.is_some_and(|link| !link.target().is_physical());
         components::toolbar_group(ui, |ui| {
             if let Some((link, status)) = tx
                 .map(|link| (link, link.probe_status().1))
@@ -1029,11 +1031,26 @@ impl XcpView {
                     .is_some_and(|p| matches!(p.mode, crate::send_engine::xcp::Mode::Dynamic(..)));
                 components::status_chip(
                     ui,
-                    StatusKind::Warning,
+                    if simulated {
+                        StatusKind::Info
+                    } else {
+                        StatusKind::Warning
+                    },
                     ToolbarIcon::Connect,
-                    "Physical XCP session active",
+                    if simulated {
+                        "Simulated XCP session active"
+                    } else {
+                        "Physical XCP session active"
+                    },
                 );
                 state.check.toolbar(ui, link, &status);
+            } else if state.tab == Tab::Link && simulated {
+                components::status_chip(
+                    ui,
+                    StatusKind::Info,
+                    ToolbarIcon::Network,
+                    "Virtual CAN · simulated ECU",
+                );
             } else if state.tab == Tab::Link {
                 components::status_chip(
                     ui,
@@ -1069,6 +1086,18 @@ impl XcpView {
             self.ecu_creation_controls(ui, &mut state, project);
         }
         self.poll(&mut state, project);
+        // The link check needs the inspected build ID even when no Symbol
+        // Explorer of this widget ran the inspection.
+        if state.tab == Tab::Link && state.job.is_none() {
+            let revision = self
+                .current_artifact(project)
+                .and_then(|index| project.elf_revision(index));
+            if revision.is_some()
+                && (state.elf_revision != revision || state.attempted_artifact != self.artifact)
+            {
+                self.start(&mut state, project, ui.ctx(), 0);
+            }
+        }
         state.check.dynamic.refresh(project, self);
         if state.tab != Tab::Link {
             state.check.clear_confirmation();
@@ -1102,7 +1131,11 @@ impl XcpView {
                             ui,
                             None,
                             ToolbarIcon::Connect,
-                            "Physical ECU · Classic CAN",
+                            if simulated {
+                                "Simulated ECU · virtual Classic CAN"
+                            } else {
+                                "Physical ECU · Classic CAN"
+                            },
                             None,
                             |ui| check.show(ui, self, snapshot.epoch, tx, build_id, project),
                         )

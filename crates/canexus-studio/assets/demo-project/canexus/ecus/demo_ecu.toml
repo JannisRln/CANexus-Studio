@@ -1,0 +1,20 @@
+# Simulated engine ECU reachable over XCP on CAN in the virtual vehicle.
+schema_version = 1
+id = "demo_ecu"
+name = "Demo engine ECU (simulated)"
+elf = "firmware/demo_ecu.elf"
+
+[transport]
+kind = "xcp_can"
+channel = "can1_powertrain"
+master_id = 2032
+slave_id = 2033
+extended = false
+timeout_ms = 250
+
+[identity]
+kind = "vendor_get_id_build_id"
+get_id_type = 128
+
+[connection]
+mode = "manual"

@@ -10,6 +10,7 @@ mod capture;
 mod channel_map_ui;
 mod craft_next_host;
 mod dbc_library;
+mod demo_project;
 mod demo_traffic;
 mod diagnostics;
 mod diagnostics_panel;
@@ -72,6 +73,7 @@ mod trigger_host;
 mod trigger_model;
 mod trigger_panel;
 mod tx_service;
+mod vehicle_sim;
 mod virtual_xcp;
 mod workspace_layout;
 mod write_console;
@@ -4203,6 +4205,8 @@ enum SourceChoice {
     /// Built-in virtual CAN / CAN FD demo traffic.
     #[default]
     Virtual,
+    /// Simulated demo vehicle with DBC-described traffic and an XCP ECU.
+    VirtualVehicle,
     /// Vector XL hardware channel.
     Vector,
 }
@@ -5261,8 +5265,12 @@ impl App {
     fn source_control(&mut self, ui: &mut egui::Ui, in_menu: bool) {
         let selectable = self.capture.is_none();
         let before = self.source_choice;
-        const CHOICES: [(SourceChoice, &str); 2] = [
+        const CHOICES: [(SourceChoice, &str); 3] = [
             (SourceChoice::Virtual, "Virtual CAN / CAN FD (demo)"),
+            (
+                SourceChoice::VirtualVehicle,
+                "Virtual vehicle (demo DBC + XCP ECU)",
+            ),
             (SourceChoice::Vector, "Vector (XL)"),
         ];
         ui.add_enabled_ui(selectable, |ui| {
@@ -5276,7 +5284,8 @@ impl App {
             egui::ComboBox::from_id_salt("capture-source")
                 .selected_text(match self.source_choice {
                     SourceChoice::Virtual => CHOICES[0].1,
-                    SourceChoice::Vector => CHOICES[1].1,
+                    SourceChoice::VirtualVehicle => CHOICES[1].1,
+                    SourceChoice::Vector => CHOICES[2].1,
                 })
                 .show_ui(ui, |ui| {
                     for (choice, label) in CHOICES {
@@ -6655,6 +6664,9 @@ impl App {
         };
         self.hardware.clear_project_modes();
         let source = match hardware_request {
+            None if self.source_choice == SourceChoice::VirtualVehicle => {
+                capture::CaptureSource::VirtualVehicle
+            }
             None => capture::CaptureSource::Virtual,
             Some(result) => match result {
                 Ok(request) => capture::CaptureSource::Hardware(request),
@@ -7904,6 +7916,10 @@ impl eframe::App for App {
                 Some(project_ui::WelcomeAction::Settings) => self.shell_preferences.open_settings(),
                 Some(project_ui::WelcomeAction::About) => self.execute_command(CommandId::About),
                 None => {}
+            }
+            if self.project.take_demo_requested() && self.capture.is_none() {
+                self.hardware.clear_project_modes();
+                self.source_choice = SourceChoice::VirtualVehicle;
             }
             self.about_dialog(ui.ctx());
             if self.project.is_loading() {
