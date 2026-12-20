@@ -68,6 +68,22 @@ impl<T: HistorySample> LiveHistory<T> {
         }
     }
 
+    /// Rebalance after a control-plane change. Drop oldest history first,
+    /// preserving the independent latest slot and all quality counters.
+    pub(super) fn resize(&mut self, capacity: usize) -> u64 {
+        let capacity = capacity.max(1);
+        let removed = self.samples.len().saturating_sub(capacity);
+        self.samples.drain(..removed);
+        self.evicted = self.evicted.saturating_add(removed as u64);
+        if capacity < self.capacity {
+            self.samples.shrink_to(capacity);
+        } else if capacity > self.capacity {
+            self.samples.reserve_exact(capacity - self.samples.len());
+        }
+        self.capacity = capacity;
+        removed as u64
+    }
+
     /// Admits a time-ordered observation.
     pub fn push(&mut self, sample: T) -> PushOutcome {
         let time = sample.time();

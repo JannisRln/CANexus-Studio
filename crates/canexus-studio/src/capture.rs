@@ -3,7 +3,7 @@ use crate::{
     canopen_live,
     hardware_source::{
         bus_off_active, fatal_text, AuthorizedHardware, BridgeChannel, ChannelRequest,
-        HardwareRequest, HardwareStatus, TxBridge, VECTOR_BACKEND,
+        HardwareRequest, HardwareStatus, RelayQueuePressure, TxBridge, VECTOR_BACKEND,
     },
     recording_controller::{CaptureClock, RecordingTap, CLOCK_DOMAIN, RECORDING_HEADROOM_BATCHES},
     send_engine::{JobRegistry, RowDefinition, RowId, TxCommand, TxEngine, TxStatus, TxTarget},
@@ -29,7 +29,7 @@ use canexus_core::{
         bus_event::{BusEventRing, BusEventSet},
         CanFrame,
     },
-    event::{ChannelId, EventDirection, Observed},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
     ingest::{
         BatchBudget, BoundedIngest, IngestConfig, IngestError, MemoryProfile, ResourceManager,
     },
@@ -306,10 +306,24 @@ pub struct Snapshot {
     pub(crate) query: [Option<Arc<crate::trace_query_view::QueryView>>; 2],
     /// First-frame timestamp per clock, fixed for the capture (REQ-TRACE-015).
     pub(crate) time_origins: crate::trace_format::TimeOrigins,
+    /// Original MDF4 source metadata for frames retained by offline replay.
+    pub(crate) original_provenance: Arc<
+        std::collections::HashMap<
+            (RawEventId, ChannelId),
+            canexus_core::recording::mdf4::provenance::OriginalProvenance,
+        >,
+    >,
+    /// Validated MDF4 calibration results for retained recorded bus events.
+    pub(crate) bus_event_correlations: Arc<
+        std::collections::HashMap<
+            (RawEventId, ChannelId),
+            canexus_core::time::correlation::CorrelatedTimestamp,
+        >,
+    >,
     /// Bus error frames and controller state transitions of this session,
     /// ordered by hardware time (REQ-TRACE-019). Kept beside, never inside,
     /// the frame history. Direct Vector capture also submits these events to
-    /// the separate native recording companion; replay synchronization is not yet available.
+    /// the separate native recording companion; unsupported routes stay independent.
     pub bus_events: BusEventSet,
 }
 
@@ -371,6 +385,9 @@ impl Drop for StoppedHistory {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CapturePressure {
+    pub queue_pending_batches: usize,
+    pub queue_pending_events: u64,
+    pub queue_overflow_events: u64,
     pub queue_peak_batches: usize,
     pub queue_capacity_batches: usize,
     pub shared_batch_target_bytes: usize,
@@ -1204,6 +1221,16 @@ impl ChannelRuntime {
     fn status(&self, health: canexus_hardware::worker::Health) -> HardwareStatus {
         HardwareStatus {
             health,
+            bus_event_queue: self.worker.bus_event_queue_pressure(),
+            relay_queue: self.relay.as_ref().and_then(|relay| {
+                let (status, pending_batches) = relay.receiver.status_and_pending_batches()?;
+                Some(RelayQueuePressure {
+                    pending_batches,
+                    capacity_batches: CAPTURE_QUEUE_BATCHES,
+                    peak_batches: status.peak_pending_batches,
+                    overflow_events: status.overflow_events,
+                })
+            }),
             mode: self.request.mode,
             label: self.request.device_label(),
             desktop_channel: self.request.desktop_channel,
@@ -2570,7 +2597,10 @@ fn run(
         if let Some(hw) = hw.as_deref_mut() {
             hw.bridge.pump_reports(&mut runtime.engine, now);
             hw.bridge.reconcile(&mut runtime.engine, now);
-            if bus_store.drain(hw, tap, input.generation()) {
+            let receipt_boundary = history
+                .newest()
+                .map_or(0, |id| id.sequence.saturating_add(1));
+            if bus_store.drain(hw, tap, input.generation(), receipt_boundary) {
                 publish_at.get_or_insert(now + PUBLISH_DELAY);
             }
             if hw.relays() {
@@ -2817,7 +2847,10 @@ fn run(
                     );
                 }
                 // Events queued between the last pass and the join.
-                bus_store.drain(hw, tap, input.generation());
+                let receipt_boundary = history
+                    .newest()
+                    .map_or(0, |id| id.sequence.saturating_add(1));
+                bus_store.drain(hw, tap, input.generation(), receipt_boundary);
                 *hardware_status
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = hw.statuses();
@@ -3037,12 +3070,16 @@ fn publish(
     bus_events: BusEventSet,
     probe: &canexus_core::trace_query::HistoryProbe<CanFrame>,
 ) -> Result<(), String> {
-    let receiver_status = receiver.status().expect("attached receiver");
+    let (receiver_status, pending_batches) = receiver
+        .status_and_pending_batches()
+        .expect("attached receiver");
     let anchors = *pages.lock().expect("Trace page requests");
     let (rows, comparison_rows) = project_pages(history, anchors)?;
     *output.lock().expect("trace snapshot") = Snapshot {
         rows,
         comparison_rows,
+        original_provenance: Arc::default(),
+        bus_event_correlations: Arc::default(),
         anchors,
         retained: history.stats().retained_events,
         oldest: history.oldest().map(|id| id.sequence),
@@ -3055,6 +3092,9 @@ fn publish(
         last_receiver_loss: receiver_status.delivery.last_loss,
         evicted: history.stats().evicted_events,
         pressure: Some(CapturePressure {
+            queue_pending_batches: pending_batches,
+            queue_pending_events: receiver_status.pending_events,
+            queue_overflow_events: receiver_status.overflow_events,
             queue_peak_batches: receiver_status.peak_pending_batches,
             queue_capacity_batches: CAPTURE_QUEUE_BATCHES,
             shared_batch_target_bytes: budget.target_bytes(),
@@ -3083,6 +3123,7 @@ struct BusEventStore {
     ring: BusEventRing,
     published: Option<u64>,
     set: BusEventSet,
+    receipt_boundary: u64,
 }
 
 impl BusEventStore {
@@ -3091,12 +3132,20 @@ impl BusEventStore {
             ring: BusEventRing::new(BUS_EVENT_RING_CAPACITY),
             published: None,
             set: BusEventSet::default(),
+            receipt_boundary: 0,
         }
     }
 
     /// Moves pending events of every hardware channel into the ring; returns
     /// whether anything arrived.
-    fn drain(&mut self, hw: &HardwareRuntime, tap: &RecordingTap, generation: Generation) -> bool {
+    fn drain(
+        &mut self,
+        hw: &HardwareRuntime,
+        tap: &RecordingTap,
+        generation: Generation,
+        receipt_boundary: u64,
+    ) -> bool {
+        self.receipt_boundary = self.receipt_boundary.max(receipt_boundary);
         let before = self.ring.version();
         let mut upstream = 0_u64;
         for channel in &hw.channels {
@@ -3123,7 +3172,8 @@ impl BusEventStore {
         for _ in 0..MAX_PASSES {
             let mut taken = 0;
             take(BUS_EVENT_DRAIN, &mut |event| {
-                self.ring.push(event);
+                self.ring
+                    .push_at_receipt_boundary(event, self.receipt_boundary);
                 taken += 1;
             });
             if taken < BUS_EVENT_DRAIN {
@@ -3638,6 +3688,7 @@ mod tests {
         assert!(pending.is_empty());
         assert_eq!(store.ring.len(), total);
         assert_eq!(store.ring.dropped(), 0);
+        assert_eq!(store.current().receipt_boundaries.len(), total);
     }
 
     #[test]

@@ -259,6 +259,8 @@ pub struct XcpSignalDescriptor {
 /// loss or artifact change. Consumers do not gain any protocol authority.
 #[derive(Debug)]
 pub struct XcpAcquisition {
+    // Layout IDs can be reused after a reconnect. Order leases separately.
+    pub(super) lease: Option<u64>,
     generation: u64,
     descriptors: Arc<[XcpSignalDescriptor]>,
     active: AtomicBool,
@@ -270,6 +272,7 @@ impl XcpAcquisition {
     #[must_use]
     pub fn new(generation: u64, descriptors: Arc<[XcpSignalDescriptor]>) -> Self {
         Self {
+            lease: super::subscriptions::reserve_ids(1).ok(),
             generation,
             descriptors,
             active: AtomicBool::new(false),
@@ -301,7 +304,7 @@ impl XcpAcquisition {
     /// Whether this acquisition may still publish observations.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.lease.is_some() && self.active.load(Ordering::Acquire)
     }
 }
 
@@ -354,6 +357,7 @@ pub fn daq_observation(
     }
     Some(MeasurementObservation {
         timestamp: frame.timestamp,
+        uncertainty_ns: None,
         provenance: SampleProvenance::XcpDaq {
             event_id: frame.id,
             channel: frame.channel,
@@ -506,6 +510,7 @@ mod tests {
             session: MeasurementSessionId::Replay(ReplaySessionId::allocate().unwrap()),
             source: frame.id.source,
             channel: frame.channel,
+            acquisition_lease: Some(1),
             artifact_revision: 3,
             data_generation: 4,
         };

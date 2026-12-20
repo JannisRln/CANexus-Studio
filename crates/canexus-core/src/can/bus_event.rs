@@ -8,9 +8,12 @@
 //! [`BusEventRing`] whose overflow is counted. Other transports (Ethernet,
 //! plugins) define their own typed events; nothing here assumes CAN for them.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
-use crate::event::Observed;
+use crate::event::{ChannelId, Observed, RawEventId};
 
 /// Protocol error class of a CAN error frame (Vector `XL_CAN_ERRC_*`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -159,6 +162,10 @@ impl CanBusEvent {
 pub struct BusEventSet {
     /// Retained events, ascending by hardware ticks (stable for ties).
     pub events: Arc<[Observed<CanBusEvent>]>,
+    /// Exclusive frame-sequence boundary observed when a live event reached
+    /// the Trace receiver. This is delivery order, not a synchronized bus clock.
+    /// Recorded events without a validated mapping have no entry.
+    pub receipt_boundaries: Arc<HashMap<(RawEventId, ChannelId), u64>>,
     /// Combined unavailable events (queue drops plus history eviction).
     pub dropped: u64,
     /// Events lost before reaching the history ring.
@@ -172,7 +179,7 @@ pub struct BusEventSet {
 /// `capacity` entries.
 #[derive(Debug)]
 pub struct BusEventRing {
-    events: VecDeque<Observed<CanBusEvent>>,
+    events: VecDeque<(Observed<CanBusEvent>, Option<u64>)>,
     capacity: usize,
     overflowed: u64,
     /// Events lost before they reached the ring (for example a full
@@ -197,11 +204,21 @@ impl BusEventRing {
 
     /// Appends an event; evicts and counts the oldest when full.
     pub fn push(&mut self, event: Observed<CanBusEvent>) {
+        self.push_entry(event, None);
+    }
+
+    /// Appends a live event with its exclusive frame receipt boundary.
+    /// A boundary of zero means that no preceding frame was available.
+    pub fn push_at_receipt_boundary(&mut self, event: Observed<CanBusEvent>, boundary: u64) {
+        self.push_entry(event, Some(boundary));
+    }
+
+    fn push_entry(&mut self, event: Observed<CanBusEvent>, boundary: Option<u64>) {
         if self.events.len() == self.capacity {
             self.events.pop_front();
             self.overflowed = self.overflowed.saturating_add(1);
         }
-        self.events.push_back(event);
+        self.events.push_back((event, boundary));
         self.version = self.version.wrapping_add(1);
     }
 
@@ -251,10 +268,18 @@ impl BusEventRing {
     /// only done when [`version`](Self::version) changed.
     #[must_use]
     pub fn snapshot(&self) -> BusEventSet {
-        let mut events: Vec<_> = self.events.iter().copied().collect();
+        let mut events: Vec<_> = self.events.iter().map(|(event, _)| *event).collect();
         events.sort_by_key(|event| event.timestamp.ticks);
+        let receipt_boundaries = self
+            .events
+            .iter()
+            .filter_map(|(event, boundary)| {
+                boundary.map(|boundary| ((event.id, event.channel), boundary))
+            })
+            .collect();
         BusEventSet {
             events: events.into(),
+            receipt_boundaries: Arc::new(receipt_boundaries),
             dropped: self.dropped(),
             upstream_dropped: self.upstream_dropped,
             evicted: self.overflowed,
@@ -373,6 +398,26 @@ mod tests {
             .map(|e| e.id.sequence)
             .collect();
         assert_eq!(sequences, [1, 2, 0]);
+    }
+
+    #[test]
+    fn receipt_boundaries_follow_retention_and_keep_original_timestamps() {
+        let mut ring = BusEventRing::new(2);
+        let first = event(30, 0, STUFF);
+        let second = event(10, 1, STUFF);
+        let offline = event(20, 2, STUFF);
+        ring.push_at_receipt_boundary(first, 5);
+        ring.push_at_receipt_boundary(second, 9);
+        let original = ring.snapshot();
+        assert_eq!(original.events[0], second);
+        assert_eq!(original.receipt_boundaries[&(first.id, first.channel)], 5);
+        assert_eq!(original.receipt_boundaries[&(second.id, second.channel)], 9);
+        ring.push(offline);
+        let retained = ring.snapshot();
+        assert_eq!(&*retained.events, &[second, offline]);
+        assert_eq!(retained.receipt_boundaries.len(), 1);
+        assert_eq!(retained.receipt_boundaries[&(second.id, second.channel)], 9);
+        assert_eq!(original.receipt_boundaries.len(), 2);
     }
 
     #[test]

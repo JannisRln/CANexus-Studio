@@ -8,16 +8,21 @@
 //! two-pointer iterator walks it, so the per-frame cost is `O(log n)` plus the
 //! visible rows and nothing is allocated.
 //!
-//! When frame filtering, sorting, Fixed mode or incompatible clocks prevent
-//! a meaningful merge, an independent retained-event section stays visible.
-//! Frame predicates never silently suppress bus events.
+//! When clocks cannot be correlated, live Sequence order uses a measured
+//! receipt boundary instead. Other independent events remain ordinary table
+//! rows, with an explicit placement marker rather than a second panel.
 
 use crate::toolbar_icons::{icon_button, ToolbarIcon};
-use std::{borrow::Cow, collections::BTreeMap, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
 
 use canexus_core::{
     can::bus_event::{CanBusEvent, CanBusState},
-    event::{EventDirection, Observed},
+    event::{ChannelId, EventDirection, Observed, RawEventId},
+    time::TimestampQuality,
 };
 use canexus_studio::design_system::components::{self, StatusKind};
 use eframe::egui;
@@ -36,11 +41,18 @@ pub(crate) struct BusEventView {
     pub(crate) show: bool,
     show_errors: bool,
     show_states: bool,
-    /// Whether this view could not merge actual bus events on the last page.
+    /// Whether actual events could not be ordered by a common clock on the last page.
     time_merge_blocked: bool,
     /// Bus event selected for the Inspector, if any. Mutually exclusive with
     /// the frame selection of the same view.
     pub(crate) selected: Option<Observed<CanBusEvent>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RowPresentation {
+    pub(crate) placement: Placement,
+    pub(crate) projected_time: Option<canexus_core::time::EventTimestamp>,
+    pub(crate) count: Option<u64>,
 }
 
 impl Default for BusEventView {
@@ -56,12 +68,15 @@ impl Default for BusEventView {
 }
 
 impl BusEventView {
+    pub(crate) fn alignment_blocked(&self) -> bool {
+        self.time_merge_blocked
+    }
+
     /// Whether bus events are merged into the rows for these view settings.
     pub(crate) fn merges(&self, mode: TraceMode, controls: &ModeControls) -> bool {
         self.show
             && mode == TraceMode::Chronological
             && matches!(controls.sort, Column::Sequence | Column::Time)
-            && !controls.any_filter_active()
     }
 
     /// Filter event types independently of message predicates.
@@ -87,7 +102,7 @@ impl BusEventView {
         )
     }
 
-    /// Keep a time-order diagnostic only when there are actual events to separate.
+    /// Keep a time-order diagnostic only when there are actual incompatible events.
     pub(crate) fn visible_events<'a>(
         &mut self,
         rows: &[TraceRow<'_>],
@@ -101,6 +116,244 @@ impl BusEventView {
             events
         }
     }
+
+    fn filter_for<'a>(
+        &self,
+        events: &'a [Observed<CanBusEvent>],
+        controls: &ModeControls,
+    ) -> Cow<'a, [Observed<CanBusEvent>]> {
+        let events = self.filter(events);
+        if controls.channel.trim().is_empty() && controls.dir.is_none() {
+            return events;
+        }
+        let matches = controls.bus_event_predicate();
+        Cow::Owned(
+            events
+                .iter()
+                .copied()
+                .filter(|event| matches(event.channel.get(), event.direction))
+                .collect(),
+        )
+    }
+
+    /// Prepare a single table projection without making incompatible clocks
+    /// comparable or turning controller reports into ordinary CAN frames.
+    pub(crate) fn presentation<'a>(
+        &mut self,
+        snapshot: &'a Snapshot,
+        rows: &[TraceRow<'_>],
+        mode: TraceMode,
+        controls: &ModeControls,
+    ) -> BusRows<'a> {
+        let descending = controls.descending;
+        let offline = snapshot.replay_page_probe.is_some();
+        self.time_merge_blocked = false;
+        let all = &snapshot.bus_events.events;
+        let time_candidate = if !offline && self.merges(mode, controls) {
+            self.filter_for(window(snapshot), controls)
+        } else {
+            Cow::Borrowed(&[][..])
+        };
+        let time_ordered =
+            self.visible_events(rows, &time_candidate, descending).len() == time_candidate.len();
+        if !offline
+            && self.merges(mode, controls)
+            && time_ordered
+            && !(snapshot.rows.is_empty() && snapshot.retained != 0)
+        {
+            return BusRows::ordinary(time_candidate, Placement::Timestamp);
+        }
+
+        let events = self.filter_for(all, controls);
+        if offline && self.merges(mode, controls) && controls.sort == Column::Time {
+            if events.is_empty() {
+                self.time_merge_blocked = false;
+            } else if let Some((events, mapped_times)) =
+                correlated_page(snapshot, rows, &events, descending)
+            {
+                self.time_merge_blocked = false;
+                return BusRows::correlated(events, mapped_times);
+            } else {
+                self.time_merge_blocked = true;
+            }
+        }
+        if mode == TraceMode::Fixed {
+            return BusRows::fixed(&events);
+        }
+        if !offline && controls.sort == Column::Sequence {
+            if let Some((events, boundaries)) = receipt_page(snapshot, rows, &events, descending) {
+                return BusRows {
+                    events: Cow::Owned(events),
+                    boundaries,
+                    mapped_times: Vec::new(),
+                    counts: HashMap::new(),
+                    placement: Placement::Receipt,
+                };
+            }
+        }
+        BusRows::ordinary(events, Placement::Independent)
+    }
+}
+
+/// The time column is always the original observation. The marker explains
+/// whether the row is positioned by clock, delivery boundary or independently.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Placement {
+    Timestamp,
+    Receipt,
+    Correlated,
+    Independent,
+}
+
+impl Placement {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Timestamp => "",
+            Self::Correlated => "~",
+            Self::Receipt | Self::Independent => "*",
+        }
+    }
+
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Timestamp => "Ordered by comparable original timestamps.",
+            Self::Receipt => "Receipt order: positioned at the observed Trace frame delivery boundary, not a synchronized bus time.",
+            Self::Correlated => {
+                "Aligned to replay time using the saved MDF4 calibration; uncertainty intervals do not overlap neighboring rows. The original bus timestamp is preserved."
+            }
+            Self::Independent => "Independent retained event: not aligned with the frame sort or replay time.",
+        }
+    }
+}
+
+/// The bounded event input for the ordinary virtualized table.
+pub(crate) struct BusRows<'a> {
+    events: Cow<'a, [Observed<CanBusEvent>]>,
+    boundaries: Vec<u64>,
+    mapped_times: Vec<u64>,
+    counts: HashMap<(RawEventId, ChannelId), u64>,
+    pub(crate) placement: Placement,
+}
+
+impl<'a> BusRows<'a> {
+    fn ordinary(events: Cow<'a, [Observed<CanBusEvent>]>, placement: Placement) -> Self {
+        Self {
+            events,
+            boundaries: Vec::new(),
+            mapped_times: Vec::new(),
+            counts: HashMap::new(),
+            placement,
+        }
+    }
+
+    fn correlated(events: Vec<Observed<CanBusEvent>>, mapped_times: Vec<u64>) -> Self {
+        debug_assert_eq!(events.len(), mapped_times.len());
+        Self {
+            events: Cow::Owned(events),
+            boundaries: Vec::new(),
+            mapped_times,
+            counts: HashMap::new(),
+            placement: Placement::Correlated,
+        }
+    }
+
+    fn fixed(events: &[Observed<CanBusEvent>]) -> Self {
+        let mut groups = BTreeMap::new();
+        for event in events {
+            let key = (
+                event.id.source.get(),
+                event.channel.get(),
+                direction_name(event.direction),
+                match event.value {
+                    CanBusEvent::ErrorFrame { .. } => event.value.describe(),
+                    CanBusEvent::StateChange { state, .. } => state.label().to_owned(),
+                },
+            );
+            let entry = groups.entry(key).or_insert((0_u64, *event));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = *event;
+        }
+        let mut summary = Vec::with_capacity(groups.len());
+        let mut counts = HashMap::with_capacity(groups.len());
+        for (count, event) in groups.into_values() {
+            counts.insert((event.id, event.channel), count);
+            summary.push(event);
+        }
+        Self {
+            events: Cow::Owned(summary),
+            boundaries: Vec::new(),
+            mapped_times: Vec::new(),
+            counts,
+            placement: Placement::Independent,
+        }
+    }
+
+    pub(crate) fn count(&self, event: &Observed<CanBusEvent>) -> Option<u64> {
+        self.counts.get(&(event.id, event.channel)).copied()
+    }
+
+    pub(crate) fn merged<'b, 's>(
+        &'b self,
+        rows: &'b [TraceRow<'s>],
+        descending: bool,
+    ) -> Merged<'b, 's> {
+        match self.placement {
+            Placement::Timestamp => Merged::new(rows, &self.events, descending),
+            Placement::Receipt => Merged::receipt(rows, &self.events, &self.boundaries, descending),
+            Placement::Correlated => {
+                Merged::correlated(rows, &self.events, &self.mapped_times, descending)
+            }
+            Placement::Independent => Merged::independent(rows, &self.events, descending),
+        }
+    }
+}
+
+/// Use only measured live delivery boundaries. The frame ordering is still
+/// the selected Sequence ordering. Events before the first frame of a
+/// non-oldest page belong to an earlier page; no hardware ticks are compared.
+fn receipt_page(
+    snapshot: &Snapshot,
+    rows: &[TraceRow<'_>],
+    events: &[Observed<CanBusEvent>],
+    descending: bool,
+) -> Option<(Vec<Observed<CanBusEvent>>, Vec<u64>)> {
+    if !rows.windows(2).all(|pair| {
+        if descending {
+            pair[0].first_sequence >= pair[1].first_sequence
+        } else {
+            pair[0].first_sequence <= pair[1].first_sequence
+        }
+    }) {
+        return None;
+    }
+    let low = rows.iter().map(|row| row.first_sequence).min();
+    let high = rows.iter().map(|row| row.first_sequence).max();
+    let mut placed = Vec::with_capacity(events.len());
+    for event in events {
+        let boundary = *snapshot
+            .bus_events
+            .receipt_boundaries
+            .get(&(event.id, event.channel))?;
+        let before_page = low.is_some_and(|low| {
+            snapshot.oldest.is_some_and(|oldest| oldest < low) && boundary <= low
+        });
+        let after_page = high.is_some_and(|high| {
+            snapshot.newest.is_some_and(|newest| high < newest) && boundary > high.saturating_add(1)
+        });
+        if !before_page && !after_page {
+            placed.push((boundary, *event));
+        }
+    }
+    placed.sort_by_key(|(boundary, event)| {
+        (
+            *boundary,
+            event.id.source.get(),
+            event.channel.get(),
+            event.id.sequence,
+        )
+    });
+    let (boundaries, events) = placed.into_iter().unzip();
+    Some((events, boundaries))
 }
 
 /// The events that belong to the frame page of `snapshot`: all of them when
@@ -115,12 +368,14 @@ pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
         return if snapshot.retained > 0 { &[] } else { events };
     }
     // Never clip incomparable hardware clocks using another domain's ticks.
-    let domain = snapshot.rows[0].timestamp.domain;
-    if snapshot
-        .rows
-        .iter()
-        .any(|row| row.timestamp.domain != domain)
-        || events.iter().any(|event| event.timestamp.domain != domain)
+    let first = snapshot.rows[0].timestamp;
+    let comparable = |timestamp: canexus_core::time::EventTimestamp| {
+        timestamp.domain == first.domain
+            && timestamp.resolution == first.resolution
+            && timestamp.quality != TimestampQuality::Discontinuous
+    };
+    if snapshot.rows.iter().any(|row| !comparable(row.timestamp))
+        || events.iter().any(|event| !comparable(event.timestamp))
     {
         return events;
     }
@@ -147,6 +402,147 @@ pub(crate) fn window(snapshot: &Snapshot) -> &[Observed<CanBusEvent>] {
     &events[from.min(to)..to]
 }
 
+#[derive(Clone, Copy)]
+struct ReplayInterval {
+    lower: i128,
+    upper: i128,
+    center: u64,
+}
+
+fn replay_interval(bounds: (i128, i128)) -> Option<ReplayInterval> {
+    let (lower, upper) = bounds;
+    let span = upper.checked_sub(lower)?;
+    if span < 0 {
+        return None;
+    }
+    let center = lower.checked_add(span / 2)?;
+    Some(ReplayInterval {
+        lower,
+        upper,
+        center: u64::try_from(center).ok()?,
+    })
+}
+
+pub(crate) fn projected_timestamp(
+    correlation: canexus_core::time::correlation::CorrelatedTimestamp,
+    mut timeline_timestamp: canexus_core::time::EventTimestamp,
+) -> Option<canexus_core::time::EventTimestamp> {
+    let interval = replay_interval(correlation.bounds_ns())?;
+    timeline_timestamp.ticks = interval.center;
+    Some(timeline_timestamp)
+}
+
+/// Returns bus events aligned to the current MDF4 frame page only when the
+/// persisted calibration maps every retained input and uncertainty bounds
+/// establish an unambiguous merge order.
+fn correlated_page(
+    snapshot: &Snapshot,
+    rows: &[TraceRow<'_>],
+    events: &[Observed<CanBusEvent>],
+    descending: bool,
+) -> Option<(Vec<Observed<CanBusEvent>>, Vec<u64>)> {
+    if rows.is_empty() || events.is_empty() {
+        return None;
+    }
+    let mut frame_intervals = Vec::with_capacity(rows.len());
+    let mut reference = None;
+    for row in rows {
+        let provenance = snapshot
+            .original_provenance
+            .get(&(row.event.id, row.event.channel))?;
+        if reference.is_some_and(|reference| reference != provenance.reference) {
+            return None;
+        }
+        reference = Some(provenance.reference);
+        let interval = replay_interval(provenance.reference_bounds_ns)?;
+        if row.event.timestamp.ticks != interval.center {
+            return None;
+        }
+        frame_intervals.push(interval);
+    }
+    if !rows.windows(2).all(|pair| {
+        if descending {
+            pair[0].event.timestamp.ticks >= pair[1].event.timestamp.ticks
+        } else {
+            pair[0].event.timestamp.ticks <= pair[1].event.timestamp.ticks
+        }
+    }) {
+        return None;
+    }
+
+    let mut mapped = Vec::with_capacity(events.len());
+    for event in events {
+        let timestamp = *snapshot
+            .bus_event_correlations
+            .get(&(event.id, event.channel))?;
+        if Some(timestamp.reference()) != reference {
+            return None;
+        }
+        mapped.push((*event, replay_interval(timestamp.bounds_ns())?));
+    }
+    mapped.sort_by_key(|(event, interval)| {
+        (
+            interval.center,
+            event.id.source.get(),
+            event.channel.get(),
+            event.id.sequence,
+        )
+    });
+
+    let page_low = frame_intervals
+        .iter()
+        .map(|interval| interval.lower)
+        .min()?;
+    let page_high = frame_intervals
+        .iter()
+        .map(|interval| interval.upper)
+        .max()?;
+    let page_first = snapshot
+        .oldest
+        .is_some_and(|oldest| rows.iter().map(|row| row.first_sequence).min() <= Some(oldest));
+    let page_last = snapshot
+        .newest
+        .is_some_and(|newest| rows.iter().map(|row| row.first_sequence).max() >= Some(newest));
+    mapped.retain(|(_, interval)| {
+        (page_first || interval.upper >= page_low) && (page_last || interval.lower <= page_high)
+    });
+
+    let mut ordered = Vec::with_capacity(frame_intervals.len() + mapped.len());
+    ordered.extend(frame_intervals.iter().map(|interval| {
+        (
+            i128::from(interval.center),
+            interval.lower,
+            interval.upper,
+            0_u8,
+        )
+    }));
+    ordered.extend(mapped.iter().map(|(_, interval)| {
+        (
+            i128::from(interval.center),
+            interval.lower,
+            interval.upper,
+            1_u8,
+        )
+    }));
+    ordered.sort_by_key(|(center, _, _, kind)| (*center, *kind));
+    for pair in ordered.windows(2) {
+        let [first, second] = pair else {
+            unreachable!();
+        };
+        let coincident_points = first.1 == first.2 && second.1 == second.2 && first.1 == second.1;
+        if !coincident_points && first.2 >= second.1 {
+            return None;
+        }
+    }
+
+    Some(
+        mapped
+            .into_iter()
+            .map(|(event, interval)| (event, interval.center))
+            .unzip(),
+    )
+}
+
 /// Whether the merge is well defined for these rows: one clock domain for
 /// rows and events and ticks monotonic in display order (non-decreasing, or
 /// non-increasing when `descending`). A discontinuous clock or mixed domains
@@ -156,16 +552,20 @@ pub(crate) fn mergeable(
     events: &[Observed<CanBusEvent>],
     descending: bool,
 ) -> bool {
-    let Some(first) = rows.first() else {
-        return events.first().is_none_or(|first| {
-            events
-                .iter()
-                .all(|event| event.timestamp.domain == first.timestamp.domain)
-        });
+    let first = rows
+        .first()
+        .map(|row| row.event.timestamp)
+        .or_else(|| events.first().map(|event| event.timestamp));
+    let Some(first) = first else {
+        return true;
     };
-    let domain = first.event.timestamp.domain;
-    rows.iter().all(|row| row.event.timestamp.domain == domain)
-        && events.iter().all(|event| event.timestamp.domain == domain)
+    let comparable = |timestamp: canexus_core::time::EventTimestamp| {
+        timestamp.domain == first.domain
+            && timestamp.resolution == first.resolution
+            && timestamp.quality != TimestampQuality::Discontinuous
+    };
+    rows.iter().all(|row| comparable(row.event.timestamp))
+        && events.iter().all(|event| comparable(event.timestamp))
         && rows.windows(2).all(|pair| {
             let (a, b) = (pair[0].event.timestamp.ticks, pair[1].event.timestamp.ticks);
             if descending {
@@ -183,16 +583,23 @@ pub(crate) enum Item<'a, 's> {
     Bus(&'a Observed<CanBusEvent>),
 }
 
-/// A virtual merge of frame rows and bus events by timestamp.
-///
-/// `rows` must already be in display order and sorted by ticks (ascending, or
-/// descending when `descending`); `events` is ascending. A frame precedes an
-/// event with the same timestamp in ascending order (and follows it when the
-/// whole list is shown reversed), so reversing the order reverses the merge.
+/// Ordering contract for the binary merge path.
+#[derive(Clone, Copy)]
+enum MergeOrder<'a> {
+    Timestamp,
+    Receipt(&'a [u64]),
+    Correlated(&'a [u64]),
+    Independent,
+}
+
+/// A virtual merge of frame rows and bus events. Comparable clocks use
+/// ticks; live receipt order uses exclusive frame sequence boundaries.
+/// Independent rows follow frames without asserting a chronological order.
 pub(crate) struct Merged<'a, 's> {
     rows: &'a [TraceRow<'s>],
     events: &'a [Observed<CanBusEvent>],
     descending: bool,
+    order: MergeOrder<'a>,
 }
 
 impl<'a, 's> Merged<'a, 's> {
@@ -205,6 +612,50 @@ impl<'a, 's> Merged<'a, 's> {
             rows,
             events,
             descending,
+            order: MergeOrder::Timestamp,
+        }
+    }
+
+    fn receipt(
+        rows: &'a [TraceRow<'s>],
+        events: &'a [Observed<CanBusEvent>],
+        boundaries: &'a [u64],
+        descending: bool,
+    ) -> Self {
+        debug_assert_eq!(events.len(), boundaries.len());
+        Self {
+            rows,
+            events,
+            descending,
+            order: MergeOrder::Receipt(boundaries),
+        }
+    }
+
+    fn correlated(
+        rows: &'a [TraceRow<'s>],
+        events: &'a [Observed<CanBusEvent>],
+        mapped_times: &'a [u64],
+        descending: bool,
+    ) -> Self {
+        debug_assert_eq!(events.len(), mapped_times.len());
+        Self {
+            rows,
+            events,
+            descending,
+            order: MergeOrder::Correlated(mapped_times),
+        }
+    }
+
+    fn independent(
+        rows: &'a [TraceRow<'s>],
+        events: &'a [Observed<CanBusEvent>],
+        descending: bool,
+    ) -> Self {
+        Self {
+            rows,
+            events,
+            descending,
+            order: MergeOrder::Independent,
         }
     }
 
@@ -218,28 +669,43 @@ impl<'a, 's> Merged<'a, 's> {
     }
 
     fn frame_ticks(&self, index: usize) -> u64 {
-        self.rows[index].event.timestamp.ticks
+        match self.order {
+            MergeOrder::Receipt(_) => self.rows[index].first_sequence,
+            _ => self.rows[index].event.timestamp.ticks,
+        }
     }
 
-    /// Ticks of the `index`-th event in display order.
+    /// Ordering key of the `index`-th event in display order.
     fn event_ticks(&self, index: usize) -> u64 {
-        self.event(index).timestamp.ticks
+        match self.order {
+            MergeOrder::Receipt(boundaries) => boundaries[self.event_index(index)],
+            MergeOrder::Correlated(mapped_times) => mapped_times[self.event_index(index)],
+            _ => self.event(index).timestamp.ticks,
+        }
+    }
+
+    fn event_index(&self, index: usize) -> usize {
+        if self.descending {
+            self.events.len() - 1 - index
+        } else {
+            index
+        }
     }
 
     fn event(&self, index: usize) -> &'a Observed<CanBusEvent> {
-        if self.descending {
-            &self.events[self.events.len() - 1 - index]
-        } else {
-            &self.events[index]
-        }
+        &self.events[self.event_index(index)]
     }
 
     /// Whether the frame is displayed before the event.
     fn frame_first(&self, frame: u64, event: u64) -> bool {
-        if self.descending {
-            frame > event
-        } else {
-            frame <= event
+        match self.order {
+            MergeOrder::Independent => true,
+            MergeOrder::Receipt(_) if self.descending => frame >= event,
+            MergeOrder::Receipt(_) => frame < event,
+            MergeOrder::Correlated(_) if self.descending => frame > event,
+            MergeOrder::Correlated(_) => frame <= event,
+            MergeOrder::Timestamp if self.descending => frame > event,
+            MergeOrder::Timestamp => frame <= event,
         }
     }
 
@@ -340,9 +806,9 @@ pub(crate) fn toolbar(
     let response =
         components::icon_toggle_button(ui, view.show, ToolbarIcon::Bolt, "Bus events", true);
     let response = response.on_hover_text(if mode == TraceMode::Fixed {
-        "Show independent bus-event totals in Fixed mode."
+        "Show retained bus-event totals in the Fixed table."
     } else {
-        "Show CAN error frames and controller state changes. When the frame view cannot merge them safely, a separate event section is shown."
+        "Show CAN error frames and controller state changes in the Trace table. A marked time indicates receipt order or an independent event."
     });
     if comparison {
         response.clone().accessible_name("Comparison Bus events");
@@ -395,18 +861,27 @@ pub(crate) fn draw_row(
     columns: &[(Column, &str, f32)],
     selected: bool,
     view: &ViewContext<'_>,
+    presentation: RowPresentation,
 ) -> bool {
+    let RowPresentation {
+        placement,
+        projected_time,
+        count,
+    } = presentation;
     let tint = color(ui, &event.value);
     let height = crate::trace_signals::line_height(ui);
     let text = |value: String| egui::RichText::new(value).italics().color(tint);
-    let description = event.value.describe();
+    let description = match count {
+        Some(count) => format!("{} × {count} (retained)", event.value.describe()),
+        None => event.value.describe(),
+    };
     let mut clicked = false;
     let mut described = false;
     for &(column, _, width) in columns {
         let response = match column {
             Column::Sequence => ui.add_sized(
                 [width, height],
-                egui::Button::selectable(selected, text("Bus".into()))
+                egui::Button::selectable(selected, text(format!("Bus{}", placement.marker())))
                     .truncate()
                     .corner_radius(0)
                     .frame_when_inactive(false),
@@ -417,7 +892,14 @@ pub(crate) fn draw_row(
                     text(match view.time_mode {
                         // Delta is defined between frame rows only.
                         TimeMode::Delta => "—".to_owned(),
-                        _ => view.time_cell(&event.timestamp),
+                        _ => {
+                            let timestamp = if placement == Placement::Correlated {
+                                projected_time.as_ref().unwrap_or(&event.timestamp)
+                            } else {
+                                &event.timestamp
+                            };
+                            format!("{}{}", view.time_cell(timestamp), placement.marker())
+                        }
                     })
                     .monospace(),
                 )
@@ -433,6 +915,12 @@ pub(crate) fn draw_row(
             Column::Dir => ui.add_sized(
                 [width, height],
                 egui::Label::new(text(direction_name(event.direction).to_owned()))
+                    .truncate()
+                    .sense(egui::Sense::CLICK),
+            ),
+            Column::Count if count.is_some() => ui.add_sized(
+                [width, height],
+                egui::Label::new(text(count.unwrap_or_default().to_string()))
                     .truncate()
                     .sense(egui::Sense::CLICK),
             ),
@@ -453,6 +941,7 @@ pub(crate) fn draw_row(
             ),
         };
         super::paint_trace_cell_divider(ui, response.rect);
+        let response = response.on_hover_text(placement.explanation());
         clicked |= response.clicked();
     }
     if !described {
@@ -468,110 +957,33 @@ pub(crate) fn draw_row(
     clicked
 }
 
-/// Render retained bus events separately when ordinary frame rows cannot be
-/// merged. Fixed mode counts only retained observations, not the entire run.
-pub(crate) fn separate(
-    ui: &mut egui::Ui,
-    events: &[Observed<CanBusEvent>],
-    mode: TraceMode,
-    view: &ViewContext<'_>,
-    recorded: bool,
-) -> Option<Observed<CanBusEvent>> {
-    if events.is_empty() {
-        return None;
-    }
-    let mut selected = None;
-    ui.group(|ui| {
-        ui.strong(format!(
-            "Bus events — {} retained (independent of frame filters)",
-            events.len()
-        ));
-        if recorded {
-            ui.label("Recorded event overview; not synchronized to the replay position.");
-        }
-        if mode == TraceMode::Fixed {
-            ui.label("Retained counts by source, channel, direction and event type");
-            let mut groups = BTreeMap::new();
-            for event in events {
-                let key = (
-                    format!("{:?}", event.id.source),
-                    channel_text(event),
-                    direction_name(event.direction),
-                    match event.value {
-                        CanBusEvent::ErrorFrame { .. } => event.value.describe(),
-                        CanBusEvent::StateChange { state, .. } => state.label().to_owned(),
-                    },
-                );
-                let entry = groups.entry(key).or_insert((0_u64, event));
-                entry.0 += 1;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("fixed-bus-events")
-                .max_height(100.0)
-                .show(ui, |ui| {
-                    for ((source, channel, direction, name), (count, event)) in groups {
-                        let label =
-                            format!("{source} · {channel} · {direction} · {name} × {count}");
-                        if ui
-                            .button(egui::RichText::new(label).color(color(ui, &event.value)))
-                            .clicked()
-                        {
-                            selected = Some(*event);
-                        }
-                    }
-                });
-        } else {
-            ui.label(
-                "Separate event history; timestamps from different clocks are not correlated.",
-            );
-            let height = crate::trace_signals::line_height(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("separate-bus-events")
-                .max_height(100.0)
-                .show_rows(ui, height, events.len(), |ui, range| {
-                    for event in &events[range] {
-                        let label = format!(
-                            "{} · {} · {} · {}",
-                            if recorded {
-                                format!(
-                                    "{} ticks ({:?})",
-                                    event.timestamp.ticks, event.timestamp.domain
-                                )
-                            } else {
-                                view.time_cell(&event.timestamp)
-                            },
-                            channel_text(event),
-                            direction_name(event.direction),
-                            event.value.describe(),
-                        );
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), height],
-                                egui::Button::new(
-                                    egui::RichText::new(label).color(color(ui, &event.value)),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            selected = Some(*event);
-                        }
-                    }
-                });
-        }
-    });
-    selected
-}
-
 /// Inspector content of a selected bus event. Returns whether the user asked
 /// to clear the selection.
 pub(crate) fn inspector(
     ui: &mut egui::Ui,
     event: &Observed<CanBusEvent>,
+    correlation: Option<canexus_core::time::correlation::CorrelatedTimestamp>,
     view: &ViewContext<'_>,
 ) -> bool {
     ui.heading(event.value.describe());
     ui.label(format!("Bus event {}", event.id.sequence));
     ui.label(time_provenance_lines(&event.timestamp, view).join("\n"));
+    if let Some(correlation) = correlation {
+        let (lower, upper) = correlation.bounds_ns();
+        let reference = correlation.reference();
+        ui.strong("Saved MDF4 clock correlation");
+        ui.monospace(format!(
+            "Source epoch {} / {} · reference epoch {} / {}",
+            correlation.source().domain.get(),
+            correlation.source().generation,
+            reference.domain.get(),
+            reference.generation
+        ));
+        ui.monospace(format!(
+            "Projected interval: {lower} to {upper} ns · calibration uncertainty included"
+        ));
+        ui.label("Reference time is relative to the persisted calibration, not a UTC claim.");
+    }
     ui.label(format!("{} · {:?}", channel_text(event), event.direction));
     match event.value {
         CanBusEvent::ErrorFrame { kind } => {
@@ -816,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn events_require_separate_section_when_sorting_by_other_columns_or_filtering() {
+    fn timestamp_merge_requires_a_supported_sort_but_allows_frame_filters() {
         let view = BusEventView::default();
         let mut controls = ModeControls::default();
         assert!(view.merges(TraceMode::Chronological, &controls));
@@ -826,7 +1238,7 @@ mod tests {
         assert!(!view.merges(TraceMode::Chronological, &controls));
         controls.sort = Column::Sequence;
         controls.id = "123".into();
-        assert!(!view.merges(TraceMode::Chronological, &controls));
+        assert!(view.merges(TraceMode::Chronological, &controls));
     }
 
     fn snapshot_with(
@@ -845,6 +1257,120 @@ mod tests {
             },
             ..Snapshot::default()
         }
+    }
+
+    fn correlated_timestamp(
+        timestamp: EventTimestamp,
+        reference: canexus_core::time::correlation::ClockEpoch,
+        uncertainty_ns: u64,
+    ) -> canexus_core::time::correlation::CorrelatedTimestamp {
+        use canexus_core::time::correlation::{ClockCalibration, ClockCorrelation, ClockEpoch};
+
+        ClockCorrelation::new(ClockCalibration {
+            source: ClockEpoch {
+                domain: timestamp.domain,
+                generation: 1,
+            },
+            source_resolution: timestamp.resolution,
+            reference,
+            anchor_tick: 0,
+            anchor_ns: 0,
+            rate: timestamp.resolution,
+            valid_ticks: 0..=100,
+            uncertainty_ns,
+        })
+        .unwrap()
+        .map(
+            ClockEpoch {
+                domain: timestamp.domain,
+                generation: 1,
+            },
+            timestamp,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn offline_events_merge_only_with_matching_saved_reference_and_disjoint_bounds() {
+        use canexus_core::{
+            recording::mdf4::provenance::OriginalProvenance, time::correlation::ClockEpoch,
+        };
+        use std::sync::Arc;
+
+        let (frames, events) = fixture(&[10, 20], &[15]);
+        let reference = ClockEpoch {
+            domain: ClockDomainId::new(9),
+            generation: 1,
+        };
+        let mut snapshot = snapshot_with(&frames, &events, 0, 1);
+        snapshot.original_provenance = Arc::new(
+            frames
+                .iter()
+                .map(|frame| {
+                    (
+                        (frame.id, frame.channel),
+                        OriginalProvenance {
+                            id: RawEventId {
+                                source: frame.id.source,
+                                sequence: frame.id.sequence,
+                            },
+                            channel: frame.channel,
+                            timestamp: frame.timestamp,
+                            reference,
+                            reference_bounds_ns: (
+                                i128::from(frame.timestamp.ticks),
+                                i128::from(frame.timestamp.ticks),
+                            ),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        snapshot.bus_event_correlations = Arc::new(
+            [(
+                (events[0].id, events[0].channel),
+                correlated_timestamp(events[0].timestamp, reference, 0),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let (aligned, times) = correlated_page(&snapshot, &rows, &events, false).unwrap();
+        assert_eq!(aligned, events);
+        assert_eq!(times, [15]);
+        let aligned_rows = BusRows::correlated(aligned, times);
+        let merged = aligned_rows.merged(&rows, false);
+        assert!(matches!(
+            merged.window(1..2).next(),
+            Some(Item::Bus(event)) if event.id == events[0].id
+        ));
+
+        snapshot.bus_event_correlations = Arc::new(
+            [(
+                (events[0].id, events[0].channel),
+                correlated_timestamp(events[0].timestamp, reference, 5),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(correlated_page(&snapshot, &rows, &events, false).is_none());
+
+        snapshot.bus_event_correlations = Arc::new(
+            [(
+                (events[0].id, events[0].channel),
+                correlated_timestamp(
+                    events[0].timestamp,
+                    ClockEpoch {
+                        domain: ClockDomainId::new(10),
+                        generation: 1,
+                    },
+                    0,
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(correlated_page(&snapshot, &rows, &events, false).is_none());
     }
 
     #[test]
@@ -923,6 +1449,82 @@ mod tests {
         let rows = project_rows(frames.iter(), TraceMode::Chronological);
         assert_eq!(view.visible_events(&rows, &events, false).len(), 1);
         assert!(!view.time_merge_blocked);
+    }
+
+    #[test]
+    fn mixed_clocks_use_measured_receipt_boundaries_in_both_directions() {
+        let (frames, mut events) = fixture(&[10, 20, 30, 40], &[900, 1, 200]);
+        events[0].timestamp.domain = ClockDomainId::new(2);
+        events[1].timestamp.domain = ClockDomainId::new(3);
+        let mut snapshot = snapshot_with(&frames, &events, 0, 3);
+        snapshot.bus_events.receipt_boundaries = std::sync::Arc::new(
+            events
+                .iter()
+                .zip([1, 3, 4])
+                .map(|(event, boundary)| ((event.id, event.channel), boundary))
+                .collect(),
+        );
+        let mut view = BusEventView::default();
+        for descending in [false, true] {
+            let mut ordered: Vec<_> = frames.iter().collect();
+            if descending {
+                ordered.reverse();
+            }
+            let rows = project_rows(ordered, TraceMode::Chronological);
+            let controls = ModeControls {
+                descending,
+                ..ModeControls::default()
+            };
+            let prepared = view.presentation(&snapshot, &rows, TraceMode::Chronological, &controls);
+            assert_eq!(prepared.placement, Placement::Receipt);
+            let merged = prepared.merged(&rows, descending);
+            let mut expected = vec!["F10", "E900", "F20", "F30", "E1", "F40", "E200"];
+            if descending {
+                expected.reverse();
+            }
+            assert_eq!(render(&merged, 0..merged.len()), expected);
+            for (index, row) in rows.iter().enumerate() {
+                let position = merged.position_of_frame(index);
+                assert!(matches!(
+                    merged.window(position..position + 1).next(),
+                    Some(Item::Frame(found)) if found.event.id == row.event.id
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn independent_rows_remain_in_the_table_without_invented_clock_order() {
+        let (frames, mut events) = fixture(&[10, 20], &[5, 6]);
+        events[0].timestamp.domain = ClockDomainId::new(2);
+        let snapshot = snapshot_with(&frames, &events, 0, 1);
+        let rows = project_rows(frames.iter(), TraceMode::Chronological);
+        let prepared = BusEventView::default().presentation(
+            &snapshot,
+            &rows,
+            TraceMode::Chronological,
+            &ModeControls::default(),
+        );
+        assert_eq!(prepared.placement, Placement::Independent);
+        let merged = prepared.merged(&rows, false);
+        assert_eq!(render(&merged, 0..4), ["F10", "F20", "E5", "E6"]);
+    }
+
+    #[test]
+    fn channel_filter_and_fixed_counts_apply_to_retained_bus_rows() {
+        let (_, mut events) = fixture(&[], &[1, 2, 3]);
+        events[1].channel = ChannelId::new(2);
+        events[2].channel = ChannelId::new(2);
+        let snapshot = snapshot_with(&[], &events, 0, 0);
+        let controls = ModeControls {
+            channel: "3".into(),
+            ..ModeControls::default()
+        };
+        let mut view = BusEventView::default();
+        let prepared = view.presentation(&snapshot, &[], TraceMode::Fixed, &controls);
+        assert_eq!(prepared.events.len(), 1);
+        assert_eq!(prepared.events[0].channel, ChannelId::new(2));
+        assert_eq!(prepared.count(&prepared.events[0]), Some(2));
     }
 
     #[test]

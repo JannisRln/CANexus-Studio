@@ -185,6 +185,10 @@ fn health(ui: &mut egui::Ui, stats: &BusStatsSnapshot, capture: &Snapshot) {
     ui.label(format!("Accepted events: {}", capture.accepted));
     if let Some(pressure) = capture.pressure {
         ui.label(format!(
+            "Receiver queue current {}/{} batches",
+            pressure.queue_pending_batches, pressure.queue_capacity_batches
+        ));
+        ui.label(format!(
             "Receiver queue peak {}/{} batches",
             pressure.queue_peak_batches, pressure.queue_capacity_batches
         ));

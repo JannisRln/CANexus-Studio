@@ -15,8 +15,9 @@ use std::{
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{Observed, RawEventId},
-    measurement::MeasurementObjectKey as SignalKey,
+    measurement::{MeasurementObjectKey as SignalKey, MeasurementReading, MeasurementScalar},
     statistics::{summarize, SampleStatistics},
+    time::{EventTimestamp, TimestampQuality},
 };
 use canexus_studio::design_system::{
     self,
@@ -51,7 +52,16 @@ pub struct Point {
 
 /// Whether a sample can be drawn (decoded and finite).
 fn plottable(sample: &Sample) -> bool {
-    sample.valid() && sample.value().is_finite()
+    sample.valid()
+        && sample.value().is_finite()
+        && sample.t.is_finite()
+        && sample.observation.timestamp.quality != TimestampQuality::Discontinuous
+}
+
+/// A projected timeline is not a clock correlation. Never join consecutive
+/// samples across a domain, resolution or explicit clock discontinuity.
+fn clock_break(previous: EventTimestamp, next: EventTimestamp) -> bool {
+    next.delta_ticks(previous).is_none_or(|delta| delta < 0)
 }
 
 /// Gap marker: a point with a `NaN` value breaks the line.
@@ -72,8 +82,8 @@ fn push_gap(out: &mut Vec<Point>, t: f64) {
 /// unchanged (plus one neighbour on each side so lines reach the edges).
 /// Otherwise every pixel column keeps its first, minimum, maximum and last
 /// plottable sample in time order, so spikes inside a column are never lost.
-/// Invalid and non-finite samples are gaps: they appear as a marker point
-/// with `NaN` value ([`is_gap`]) and never take part in the extrema.
+/// Invalid, non-finite and clock-discontinuous samples are gaps: they appear
+/// as a marker point with `NaN` value ([`is_gap`]) and never take part in the extrema.
 /// Each retained extremum carries its contiguous valid-run identity so a
 /// reduced column cannot draw through an invalid sample.
 #[must_use]
@@ -91,13 +101,20 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
         let start = first.saturating_sub(1);
         let end = (last + 1).min(samples.len());
         let mut out = Vec::with_capacity(end.saturating_sub(start));
+        let mut previous = None;
         for sample in &samples[start..end] {
             if plottable(sample) {
+                let timestamp = sample.observation.timestamp;
+                if previous.is_some_and(|last| clock_break(last, timestamp)) {
+                    push_gap(&mut out, sample.t);
+                }
+                previous = Some(timestamp);
                 out.push(Point {
                     t: sample.t,
                     v: sample.value(),
                 });
             } else {
+                previous = None;
                 push_gap(&mut out, sample.t);
             }
         }
@@ -108,11 +125,18 @@ pub fn decimate(samples: &[Sample], t0: f64, t1: f64, columns: usize) -> Vec<Poi
     let mut run = 0_usize;
     let mut last_run = None;
     let mut bucket: Option<(usize, [(Point, usize); 4])> = None;
+    let mut previous = None;
     for sample in &samples[first..last] {
         if !plottable(sample) {
+            previous = None;
             run += 1;
             continue;
         }
+        let timestamp = sample.observation.timestamp;
+        if previous.is_some_and(|last| clock_break(last, timestamp)) {
+            run += 1;
+        }
+        previous = Some(timestamp);
         let column = (((sample.t - t0) * scale) as usize).min(columns - 1);
         let point = Point {
             t: sample.t,
@@ -586,8 +610,9 @@ pub struct LegendEntry {
     sample: Option<(RawEventId, f64)>,
     /// Samples currently retained.
     pub samples: usize,
-    /// Invalid samples retained.
+    /// Observations without a valid reading, including explicit gaps.
     pub invalid: u64,
+    timestamp: Option<(EventTimestamp, f64)>,
     /// Samples evicted from the ring.
     pub evicted: u64,
     /// Latest value freshness.
@@ -603,6 +628,7 @@ pub struct Frame {
     pub legend: Vec<LegendEntry>,
     /// Visible time range.
     pub view: (f64, f64),
+    mixed_clock_domains: bool,
     measurements: Vec<RangeSummary>,
 }
 
@@ -623,20 +649,62 @@ pub fn format_value(value: f64) -> String {
     }
 }
 
-fn readout(series: &Series, sample: Option<&Sample>) -> String {
-    let Some(sample) = sample else {
-        return "no data".to_owned();
-    };
-    if !plottable(sample) {
-        return "invalid".to_owned();
+/// Shared quality-aware readout for Graphics, Numeric and Signal Explorer.
+/// Preserve exact integer and boolean values instead of rounding through f64.
+pub(crate) fn reading_text(reading: MeasurementReading, precision: Option<usize>) -> String {
+    match reading {
+        MeasurementReading::Valid { physical, .. } => match physical {
+            MeasurementScalar::Signed(value) => value.to_string(),
+            MeasurementScalar::Unsigned(value) => value.to_string(),
+            MeasurementScalar::Bool(value) => value.to_string(),
+            _ => {
+                let value = physical.as_f64();
+                if !value.is_finite() {
+                    "invalid".to_owned()
+                } else {
+                    precision.map_or_else(
+                        || format_value(value),
+                        |digits| format!("{value:.digits$}", digits = digits.min(9)),
+                    )
+                }
+            }
+        },
+        MeasurementReading::Invalid | MeasurementReading::InvalidRaw(_) => "invalid".to_owned(),
+        MeasurementReading::Stale => "stale".to_owned(),
+        MeasurementReading::Unavailable => "unavailable".to_owned(),
+        MeasurementReading::Gap => "gap".to_owned(),
     }
-    let mut text = format_value(sample.value());
-    if !series.meta.unit.is_empty() {
-        text.push(' ');
-        text.push_str(&series.meta.unit);
-    }
-    if let Some(label) = series.label_of(sample) {
-        text.push_str(&format!(" ({label})"));
+}
+
+/// Render original clock facts separately from the projected timeline.
+pub(crate) fn clock_text(timestamp: EventTimestamp) -> String {
+    format!(
+        "Clock {} · {} ticks × {}/{} ns · {} · {:?}",
+        timestamp.domain.get(),
+        timestamp.ticks,
+        timestamp.resolution.numerator_ns(),
+        timestamp.resolution.denominator(),
+        timestamp.origin.display_text(),
+        timestamp.quality
+    )
+}
+
+/// Value and provider metadata shared by all native measurement readouts.
+pub(crate) fn sample_text(
+    series: &Series,
+    sample: &Sample,
+    unit: &str,
+    precision: Option<usize>,
+) -> String {
+    let mut text = reading_text(sample.observation.reading, precision);
+    if sample.valid() && sample.value().is_finite() {
+        if !unit.is_empty() {
+            text.push(' ');
+            text.push_str(unit);
+        }
+        if let Some(label) = series.label_of(sample) {
+            text.push_str(&format!(" ({label})"));
+        }
     }
     text
 }
@@ -723,6 +791,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
     let mut windows = Vec::new();
     let mut legend = Vec::new();
     let mut measurements = Vec::new();
+    let xcp = state.xcp_catalog();
     for series in state
         .series()
         .iter()
@@ -752,10 +821,14 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             (None, Some(t)) => series.sample_at(t),
             (_, None) => series.latest(),
         };
-        let unit = if series.meta.unit.is_empty() {
+        let physical_unit = xcp
+            .iter()
+            .find(|meta| meta.key == series.meta.key)
+            .map_or(series.meta.unit.as_str(), |meta| meta.unit.as_str());
+        let unit = if physical_unit.is_empty() {
             String::new()
         } else {
-            format!(" [{}]", series.meta.unit)
+            format!(" [{physical_unit}]")
         };
         let bus = format!(
             " @{} · {}",
@@ -772,9 +845,13 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 unit,
                 bus
             ),
-            unit: series.meta.unit.clone(),
-            readout: readout(series, shown),
+            unit: physical_unit.to_owned(),
+            readout: shown.map_or_else(
+                || "no data".to_owned(),
+                |sample| sample_text(series, sample, physical_unit, None),
+            ),
             sample: shown.and_then(|sample| Some((sample.event_id()?, sample.t))),
+            timestamp: shown.map(|sample| (sample.observation.timestamp, sample.t)),
             samples: series.len(),
             invalid: series.invalid(),
             evicted: series.evicted(),
@@ -817,6 +894,7 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
                 "unavailable".to_owned()
             },
             sample: None,
+            timestamp: None,
             samples: 0,
             invalid: 0,
             evicted: 0,
@@ -840,6 +918,14 @@ impl Capture {
     #[must_use]
     pub fn into_frame(self, columns: usize) -> Frame {
         let view = self.view;
+        let mut clocks = self.windows.iter().flat_map(|(_, samples)| {
+            samples
+                .iter()
+                .map(|sample| sample.observation.timestamp.domain)
+        });
+        let mixed_clock_domains = clocks
+            .next()
+            .is_some_and(|first| clocks.any(|domain| domain != first));
         let traces = self
             .windows
             .into_iter()
@@ -860,6 +946,7 @@ impl Capture {
             traces,
             legend: self.legend,
             view,
+            mixed_clock_domains,
             measurements: self
                 .measurements
                 .into_iter()
@@ -1060,8 +1147,16 @@ impl PlotState {
                         }
                         ui.monospace(&entry.readout)
                             .on_hover_text(format!("{} samples retained", entry.samples));
-                        if let Some((id, time)) = entry.sample {
-                            ui.weak(format!("sample {} s", format_value(time)));
+                        if let Some((timestamp, time)) = entry.timestamp {
+                            ui.weak(format!(
+                                "sample {} s · clock {} · {:?}",
+                                format_value(time),
+                                timestamp.domain.get(),
+                                timestamp.quality
+                            ))
+                            .on_hover_text(clock_text(timestamp));
+                        }
+                        if let Some((id, _)) = entry.sample {
                             if ui
                                 .add(small_icon_button(ToolbarIcon::Search, "Inspect sample"))
                                 .clicked()
@@ -1121,11 +1216,11 @@ impl PlotState {
                         if entry.invalid > 0 {
                             ui.colored_label(
                                 ui.visuals().warn_fg_color,
-                                format!("{} invalid", entry.invalid),
+                                format!("{} non-valid readings", entry.invalid),
                             );
                         }
                         if entry.evicted > 0 {
-                            ui.weak(format!("{} older samples dropped", entry.evicted));
+                            ui.weak(format!("{} older samples evicted", entry.evicted));
                         }
                         if ds::button(ui, ButtonKind::Quiet, "Remove", true).clicked() {
                             self.hidden.remove(&entry.key);
@@ -1167,7 +1262,10 @@ impl PlotState {
                                     ui.label("No valid samples in range");
                                 }
                                 if result.invalid > 0 {
-                                    ui.weak(format!("{} invalid samples excluded", result.invalid));
+                                    ui.weak(format!(
+                                        "{} non-plottable samples excluded",
+                                        result.invalid
+                                    ));
                                 }
                                 if result.outside_extent {
                                     ui.weak("Range extends beyond retained sample extent");
@@ -1176,8 +1274,13 @@ impl PlotState {
                         });
                 });
         }
+        if frame.mixed_clock_domains {
+            ui.weak("Multiple source clocks · displayed timeline is not proof of synchronization.");
+        }
         let counters = hub.counters();
         if counters.queue_dropped_frames > 0
+            || counters.queue_dropped_samples > 0
+            || counters.provider_dropped_samples > 0
             || counters.clock_mismatch > 0
             || counters.out_of_order > 0
             || counters.untimed > 0
@@ -1612,6 +1715,61 @@ mod tests {
     }
 
     #[test]
+    fn typed_readouts_distinguish_quality_and_keep_integer_precision() {
+        for (reading, expected) in [
+            (MeasurementReading::Invalid, "invalid"),
+            (MeasurementReading::Stale, "stale"),
+            (MeasurementReading::Unavailable, "unavailable"),
+            (MeasurementReading::Gap, "gap"),
+        ] {
+            assert_eq!(reading_text(reading, None), expected);
+        }
+        let integer = MeasurementReading::Valid {
+            raw: Some(MeasurementScalar::Unsigned(u64::MAX)),
+            physical: MeasurementScalar::Unsigned(u64::MAX),
+        };
+        assert_eq!(reading_text(integer, Some(2)), u64::MAX.to_string());
+        assert_eq!(reading_text(reading(12.345), Some(2)), "12.35");
+        assert_eq!(reading_text(reading(f64::NAN), None), "invalid");
+    }
+
+    #[test]
+    fn both_plot_paths_break_at_domain_changes_and_clock_discontinuities() {
+        let mut samples = ring((0..20).map(|i| (f64::from(i), f64::from(i))));
+        for sample in &mut samples[10..] {
+            sample.observation.timestamp.domain = canexus_core::time::ClockDomainId::new(9);
+        }
+        samples[14].observation.timestamp.quality = TimestampQuality::Discontinuous;
+        let original = samples.clone();
+        for columns in [1, 100] {
+            let points = decimate(&samples, 0.0, 20.0, columns);
+            assert!(points.len() <= columns * 8);
+            assert!(points.iter().any(is_gap));
+            for segment in points.split(is_gap) {
+                for boundary in [10.0, 14.0] {
+                    assert!(
+                        !segment.iter().any(|point| point.t < boundary)
+                            || !segment.iter().any(|point| point.t >= boundary)
+                    );
+                }
+            }
+            assert!(points.iter().all(|point| is_gap(point) || point.t != 14.0));
+        }
+        assert_eq!(samples, original);
+        let text = clock_text(samples[14].observation.timestamp);
+        assert!(text.contains("Clock 9"));
+        assert!(text.contains("Discontinuous"));
+        let frame = Capture {
+            view: (0.0, 20.0),
+            legend: Vec::new(),
+            windows: vec![(0, samples)],
+            measurements: Vec::new(),
+        }
+        .into_frame(10);
+        assert!(frame.mixed_clock_domains);
+    }
+
+    #[test]
     fn non_finite_samples_are_gaps_in_both_paths_and_never_enter_the_range() {
         // Raw path.
         let mut samples = ring((0..6).map(|i| (f64::from(i), f64::from(i))));
@@ -1964,9 +2122,8 @@ mod tests {
             }
         };
         let live_frames: Vec<_> = (0..700).map(frame).collect();
-        hub.feed(FeedOrigin::Live)
-            .bind_fixture()
-            .submit(&live_frames);
+        let (_service, live) = crate::signal_store::live_fixture(&hub);
+        live.submit(&live_frames);
         let live = collect();
         let mut plot = PlotState {
             measurement: Some((0.0, 0.7)),

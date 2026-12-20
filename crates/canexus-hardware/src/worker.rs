@@ -87,16 +87,36 @@ pub struct TxReport {
     pub result: Result<(), TxFault>,
 }
 
+/// Read-only pressure of the bounded worker bus-event hand-off.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BusEventQueuePressure {
+    pub pending: usize,
+    pub capacity: usize,
+    pub peak: usize,
+    pub dropped: u64,
+    pub last_overflow: Option<Instant>,
+}
+
+struct BusEventQueue {
+    events: VecDeque<Observed<CanBusEvent>>,
+    peak: usize,
+    last_overflow: Option<Instant>,
+}
+
 /// Bounded hand-off of bus events from the worker thread to the consumer.
 struct BusEventShared {
-    queue: Mutex<VecDeque<Observed<CanBusEvent>>>,
+    queue: Mutex<BusEventQueue>,
     dropped: AtomicU64,
 }
 
 impl BusEventShared {
     fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::with_capacity(BUS_EVENT_CAPACITY)),
+            queue: Mutex::new(BusEventQueue {
+                events: VecDeque::with_capacity(BUS_EVENT_CAPACITY),
+                peak: 0,
+                last_overflow: None,
+            }),
             dropped: AtomicU64::new(0),
         }
     }
@@ -105,10 +125,23 @@ impl BusEventShared {
     /// event and counts it.
     fn push(&self, event: Observed<CanBusEvent>) {
         let mut queue = lock(&self.queue);
-        if queue.len() >= BUS_EVENT_CAPACITY {
+        if queue.events.len() >= BUS_EVENT_CAPACITY {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            queue.last_overflow = Some(Instant::now());
         } else {
-            queue.push_back(event);
+            queue.events.push_back(event);
+            queue.peak = queue.peak.max(queue.events.len());
+        }
+    }
+
+    fn pressure(&self) -> BusEventQueuePressure {
+        let queue = lock(&self.queue);
+        BusEventQueuePressure {
+            pending: queue.events.len(),
+            capacity: BUS_EVENT_CAPACITY,
+            peak: queue.peak,
+            dropped: self.dropped.load(Ordering::Relaxed),
+            last_overflow: queue.last_overflow,
         }
     }
 }
@@ -490,10 +523,16 @@ impl CaptureWorker {
     /// Vector backend reports them; the PCAN and mock shims report none.
     pub fn drain_bus_events(&self, max: usize, mut sink: impl FnMut(Observed<CanBusEvent>)) {
         let mut queue = lock(&self.bus_events.queue);
-        let count = max.min(queue.len());
-        for event in queue.drain(..count) {
+        let count = max.min(queue.events.len());
+        for event in queue.events.drain(..count) {
             sink(event);
         }
+    }
+
+    /// Samples current depth, high-water mark and overflow evidence together.
+    #[must_use]
+    pub fn bus_event_queue_pressure(&self) -> BusEventQueuePressure {
+        self.bus_events.pressure()
     }
 
     /// Bus events lost because the hand-off queue was full (monotonic).
@@ -824,6 +863,46 @@ mod tests {
             dropped_reports: Mutex::new(0),
             worker: Mutex::new(None),
         }))
+    }
+
+    #[test]
+    fn bus_event_queue_pressure_distinguishes_full_and_dropped() {
+        let shared = BusEventShared::new();
+        let event = Observed {
+            id: canexus_core::event::RawEventId {
+                source: SourceId::new(1),
+                sequence: 0,
+            },
+            channel: ChannelId::new(0),
+            direction: canexus_core::event::EventDirection::Rx,
+            timestamp: canexus_core::time::EventTimestamp::new(
+                0,
+                ClockDomainId::new(1),
+                canexus_core::time::TimestampResolution::new(1, 1).unwrap(),
+                canexus_core::time::TimestampOrigin::Hardware,
+                canexus_core::time::TimestampQuality::Uncorrelated,
+            ),
+            value: CanBusEvent::ErrorFrame {
+                kind: canexus_core::can::bus_event::CanErrorKind::Unspecified,
+            },
+        };
+        for _ in 0..BUS_EVENT_CAPACITY {
+            shared.push(event);
+        }
+        let full = shared.pressure();
+        assert_eq!(full.pending, full.capacity);
+        assert_eq!(full.peak, full.capacity);
+        assert_eq!(full.dropped, 0);
+        assert!(full.last_overflow.is_none());
+        shared.push(event);
+        let overflow = shared.pressure();
+        assert_eq!(overflow.dropped, 1);
+        assert!(overflow.last_overflow.is_some());
+        lock(&shared.queue).events.clear();
+        let drained = shared.pressure();
+        assert_eq!(drained.pending, 0);
+        assert_eq!(drained.peak, BUS_EVENT_CAPACITY);
+        assert_eq!(drained.dropped, 1);
     }
 
     fn request() -> (RequestId, CanFrame) {

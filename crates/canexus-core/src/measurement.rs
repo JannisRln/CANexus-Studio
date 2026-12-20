@@ -5,6 +5,8 @@
 //! qualify it when binding acquisition. Never persist process-local catalog IDs.
 
 pub mod history;
+pub mod runtime;
+pub mod service;
 pub mod subscriptions;
 pub mod xcp;
 
@@ -141,6 +143,9 @@ pub struct MeasurementSourceId {
     pub source: SourceId,
     /// Channel within the acquisition source.
     pub channel: ChannelId,
+    /// Distinct lease for an independently reconnecting provider within
+    /// the capture session. Passive DBC uses the capture session itself.
+    pub acquisition_lease: Option<u64>,
     /// Provider-owned artifact or description revision.
     pub artifact_revision: u64,
     /// Provider-owned data epoch within the session.
@@ -334,6 +339,8 @@ impl SampleProvenance {
 pub struct MeasurementObservation {
     /// Original timestamp, including clock domain, resolution and quality.
     pub timestamp: EventTimestamp,
+    /// Provider-reported clock error bound. None carries no synchronization guarantee.
+    pub uncertainty_ns: Option<u64>,
     /// Source provenance.
     pub provenance: SampleProvenance,
     /// Reading and value quality.
@@ -346,6 +353,7 @@ impl MeasurementObservation {
     pub fn from_dbc_frame(event: &Observed<CanFrame>, reading: MeasurementReading) -> Self {
         Self {
             timestamp: event.timestamp,
+            uncertainty_ns: None,
             provenance: SampleProvenance::CanFrame {
                 event_id: event.id,
                 channel: event.channel,
@@ -524,6 +532,7 @@ mod tests {
                 session: MeasurementSessionId::Live(session),
                 source: event.id.source,
                 channel: event.channel,
+                acquisition_lease: None,
                 artifact_revision: 10,
                 data_generation: 20,
             },

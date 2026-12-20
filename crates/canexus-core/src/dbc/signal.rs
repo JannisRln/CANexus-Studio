@@ -338,7 +338,7 @@ impl DbcSignalLayout {
         }
     }
 
-    fn extract_bits(self, data: &[u8]) -> Result<u64, DbcDecodeError> {
+    pub(crate) fn extract_bits(self, data: &[u8]) -> Result<u64, DbcDecodeError> {
         if data.len() < usize::from(self.required_bytes) {
             return Err(DbcDecodeError::TruncatedPayload {
                 required: self.required_bytes,

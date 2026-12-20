@@ -41,7 +41,7 @@ use canexus_core::{
 };
 use canexus_hardware::{
     status,
-    worker::{Fault, Health, Phase, TxFault, TxHandle, TxReport},
+    worker::{BusEventQueuePressure, Fault, Health, Phase, TxFault, TxHandle, TxReport},
     Adapter, BusState, Device, Error, OpenMode, Timing, VECTOR_DLL_ENV, VECTOR_DLL_NAME,
 };
 use canexus_project::{ChannelDefinition, ChannelKind, DeviceSelector, LoadedProject};
@@ -470,11 +470,24 @@ pub fn describe_tx_fault(fault: TxFault) -> String {
     }
 }
 
+/// Observed software relay queue, distinct from the driver's RX FIFO.
+#[derive(Clone, Copy, Debug)]
+pub struct RelayQueuePressure {
+    pub pending_batches: usize,
+    pub capacity_batches: usize,
+    pub peak_batches: usize,
+    pub overflow_events: u64,
+}
+
 /// Worker-published snapshot of the hardware capture.
 #[derive(Clone, Debug)]
 pub struct HardwareStatus {
     /// Latest worker health.
     pub health: Health,
+    /// Worker bus-event hand-off, not the physical driver's RX FIFO.
+    pub bus_event_queue: BusEventQueuePressure,
+    /// Optional per-channel relay receiver in multi-channel capture.
+    pub relay_queue: Option<RelayQueuePressure>,
     /// Open mode of this lifetime.
     pub mode: OpenMode,
     /// Device label.
@@ -2174,6 +2187,8 @@ mod tests {
         };
         let line = HardwareStatus {
             health,
+            bus_event_queue: BusEventQueuePressure::default(),
+            relay_queue: None,
             mode: OpenMode::Transmit,
             label: "Vector SN 1 ch 0".into(),
             desktop_channel: 1,

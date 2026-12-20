@@ -13,6 +13,7 @@ use eframe::egui;
 
 use crate::{
     dbc_library::DbcSlot,
+    plot::SignalBinding,
     trace_filter_groups::{FilterGroups, FilterKind, Group, Rule, Target, MAX_NAME, MAX_RULES},
 };
 
@@ -24,6 +25,13 @@ pub(crate) enum DragPayload {
         targets: Vec<Target>,
         generation: u64,
         revision: u64,
+    },
+    /// Typed measurement-only binding, never interpreted as a Trace filter.
+    Measurement {
+        binding: SignalBinding,
+        generation: u64,
+        revision: u64,
+        data_generation: u64,
     },
     Move {
         owner: egui::Id,
@@ -87,7 +95,7 @@ pub(crate) fn stage(ui: &egui::Ui, targets: Vec<Target>) {
 fn stage_payload(ui: &egui::Ui, payload: DragPayload) {
     let count = match &payload {
         DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => targets.len(),
-        DragPayload::Move { .. } => 0,
+        DragPayload::Measurement { .. } | DragPayload::Move { .. } => 0,
     };
     ui.ctx().data_mut(|data| {
         if count == 0 || count > MAX_RULES {
@@ -363,7 +371,7 @@ impl GroupEditor<'_> {
                         DragPayload::Add(targets) | DragPayload::Explorer { targets, .. } => {
                             targets.len()
                         }
-                        DragPayload::Move { .. } => 0,
+                        DragPayload::Measurement { .. } | DragPayload::Move { .. } => 0,
                     };
                     if toolbar_labeled(
                         ui,
@@ -649,6 +657,9 @@ pub(crate) fn show(
                     rules,
                 },
             ) if source == owner => groups.move_rules(destination, &rules),
+            Action::Drop(_, DragPayload::Measurement { .. }) => {
+                Err("Measurement bindings are not Trace filters")
+            }
             Action::Drop(_, DragPayload::Move { .. }) => Err("Move rules within the same Trace"),
         };
         selection.notice = result.err().map(str::to_owned);

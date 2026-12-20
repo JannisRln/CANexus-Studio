@@ -1577,7 +1577,8 @@ impl Panels<'_> {
         if let Some(pin) = state.pin {
             ds::status(ui, StatusKind::Info, "Pinned frame · read only");
             if let Some(event) = pin.resolve(source, snapshot) {
-                inspector(ui, name, true, Some(event), &view);
+                let provenance = snapshot.original_provenance.get(&(event.id, event.channel));
+                inspector(ui, name, true, Some(event), provenance, &view);
             } else {
                 ds::status(ui, StatusKind::Warning, "Pinned frame unavailable");
                 ds::empty_state(
@@ -1588,7 +1589,11 @@ impl Panels<'_> {
             return;
         }
         if let Some(event) = trace.bus_events.selected {
-            if trace_bus_events::inspector(ui, &event, &view) {
+            let correlation = snapshot
+                .bus_event_correlations
+                .get(&(event.id, event.channel))
+                .copied();
+            if trace_bus_events::inspector(ui, &event, correlation, &view) {
                 trace.bus_events.selected = None;
             }
         } else {
@@ -1640,8 +1645,17 @@ impl Panels<'_> {
             if let Some(event) = selected.as_ref() {
                 trace.expansion.show_signal_focus(ui, event, view.dbc);
             }
-            let clear_selection =
-                inspector(ui, name, trace.selected.is_some(), selected.as_ref(), &view);
+            let provenance = selected
+                .as_ref()
+                .and_then(|event| snapshot.original_provenance.get(&(event.id, event.channel)));
+            let clear_selection = inspector(
+                ui,
+                name,
+                trace.selected.is_some(),
+                selected.as_ref(),
+                provenance,
+                &view,
+            );
             if clear_selection {
                 trace.selected = None;
                 trace.expansion.clear_signal_focus();
@@ -1731,7 +1745,7 @@ impl Panels<'_> {
             {
                 ui.label(query.state.headline());
             }
-            for warning in query.state.warnings() {
+            for warning in query.state.header_warnings() {
                 ui.label(warning);
             }
             if frozen {
@@ -1799,9 +1813,10 @@ impl Panels<'_> {
         }
         let stale = state.newer_events > 0 || state.released > 0;
         let details = format!(
-            "Refresh search — update the whole-history query.\n{}\n{} events indexed",
+            "Refresh search — update the whole-history query.\n{}\n{} events indexed\n{}",
             state.headline(),
-            state.scanned
+            state.scanned,
+            state.warnings().join("\n")
         );
         if toolbar_icon(
             ui,
@@ -2359,12 +2374,6 @@ impl Panels<'_> {
                                         snapshot.receiver_loss.saturating_add(snapshot.rejected)
                                     ),
                                 );
-                            }
-                            if snapshot.bus_events.evicted != 0 {
-                                ui.label(format!(
-                                    "Bus history evicted: {}",
-                                    snapshot.bus_events.evicted
-                                ));
                             }
                             if let Some(text) = &trace.unseen_label {
                                 ui.label(text);
@@ -2983,20 +2992,7 @@ impl Panels<'_> {
                 Ok(rows) => rows,
                 Err(error) => {
                     ui.label(error);
-                    let events = trace.bus_events.filter(&snapshot.bus_events.events);
-                    if let Some(event) = trace_bus_events::separate(
-                        ui,
-                        &events,
-                        mode,
-                        &view,
-                        snapshot.replay_page_probe.is_some(),
-                    ) {
-                        trace.selected = None;
-                        trace.expansion.clear_signal_focus();
-                        trace.bus_events.selected = Some(event);
-                        *inspector_source = *panel;
-                    }
-                    return;
+                    Vec::new()
                 }
             };
             // Change highlighting runs on presentation time (REQ-TRACE-069).
@@ -3055,55 +3051,23 @@ impl Panels<'_> {
                 let active = trace_tools::TraceTools::is_active(ui.ctx(), *panel);
                 trace.bookmarks.borrow_mut().shortcut(ui.ctx(), *panel, active, selected);
             }
-            if mode == TraceMode::Chronological
-                && (snapshot.last_rejection.is_some() || snapshot.last_receiver_loss.is_some())
-            {
-                ui.collapsing("Capture loss evidence — latest per cause", |ui| {
-                    ui.label("Lost observation timestamps, not the instant the queue overflowed.");
-                    for (title, loss) in [
-                        ("Producer rejection", snapshot.last_rejection),
-                        ("Receiver loss", snapshot.last_receiver_loss),
-                    ] {
-                        if let Some(loss) = loss {
-                            ds::status(ui, StatusKind::Warning, title);
-                            ui.label(loss_details_text(loss));
-                        }
-                    }
-                });
-            }
-            // Bus events are merged into the visible slice by timestamp; an
-            // empty slice keeps the frame rows untouched.
+            // The one virtualized table contains frames and typed bus events.
+            // Detailed loss evidence belongs to System Diagnostics.
             let descending = trace.controls.get(mode).descending;
-            let merge_enabled = snapshot.replay_page_probe.is_none()
-                && trace.bus_events.merges(mode, trace.controls.get(mode));
-            let candidate = if merge_enabled {
-                trace.bus_events.filter(trace_bus_events::window(snapshot))
-            } else {
-                std::borrow::Cow::Borrowed(&[][..])
-            };
-            let bus_slice = trace.bus_events.visible_events(&rows, &candidate, descending);
-            // Do not assign arbitrary timestamps or message IDs to bus events.
-            // If merging is unsafe or incompatible with the frame query, keep
-            // the retained events available in an independently labelled section.
-            if !merge_enabled
-                || (!candidate.is_empty() && bus_slice.is_empty())
-                || (snapshot.rows.is_empty() && snapshot.retained != 0)
-            {
-                let events = trace.bus_events.filter(&snapshot.bus_events.events);
-                if let Some(event) = trace_bus_events::separate(
+            let bus_rows = trace.bus_events.presentation(
+                snapshot,
+                &rows,
+                mode,
+                trace.controls.get(mode),
+            );
+            let merged = bus_rows.merged(&rows, descending);
+            if trace.bus_events.alignment_blocked() {
+                ds::status(
                     ui,
-                    &events,
-                    mode,
-                    &view,
-                    snapshot.replay_page_probe.is_some(),
-                ) {
-                    trace.selected = None;
-                    trace.expansion.clear_signal_focus();
-                    trace.bus_events.selected = Some(event);
-                    *inspector_source = *panel;
-                }
+                    StatusKind::Warning,
+                    "Bus events remain independently placed: saved MDF4 calibration or disjoint timing bounds are unavailable.",
+                );
             }
-            let merged = trace_bus_events::Merged::new(&rows, bus_slice, descending);
             if merged.is_empty() {
                 // A zero-row Trace keeps its ordinary toolbar and column headers.
                 return;
@@ -3214,7 +3178,36 @@ impl Panels<'_> {
                                 let selected = trace.bus_events.selected.as_ref().is_some_and(
                                     |row| row.id == bus.id && row.channel == bus.channel,
                                 );
-                                if trace_bus_events::draw_row(ui, bus, &row_columns, selected, &view) {
+                                let projected_time = if bus_rows.placement
+                                    == trace_bus_events::Placement::Correlated
+                                {
+                                    snapshot
+                                        .bus_event_correlations
+                                        .get(&(bus.id, bus.channel))
+                                        .copied()
+                                        .and_then(|correlation| {
+                                            rows.first().and_then(|row| {
+                                                trace_bus_events::projected_timestamp(
+                                                    correlation,
+                                                    row.event.timestamp,
+                                                )
+                                            })
+                                        })
+                                } else {
+                                    None
+                                };
+                                if trace_bus_events::draw_row(
+                                    ui,
+                                    bus,
+                                    &row_columns,
+                                    selected,
+                                    &view,
+                                    trace_bus_events::RowPresentation {
+                                        placement: bus_rows.placement,
+                                        projected_time,
+                                        count: bus_rows.count(bus),
+                                    },
+                                ) {
                                     trace.selected = None;
                                     trace.expansion.clear_signal_focus();
                                     trace.bus_events.selected = Some(*bus);
@@ -4133,6 +4126,7 @@ fn inspector(
     trace_name: &str,
     has_selection: bool,
     selected: Option<&Observed<CanFrame>>,
+    original_provenance: Option<&canexus_core::recording::mdf4::provenance::OriginalProvenance>,
     view: &ViewContext<'_>,
 ) -> bool {
     use canexus_studio::design_system::{
@@ -4225,6 +4219,48 @@ fn inspector(
                 }
             });
             ui.label(trace_format::time_provenance_lines(&event.timestamp, view).join("\n"));
+            if let Some(provenance) = original_provenance {
+                ui.strong("Original MDF4 provenance");
+                ds::property_grid(ui, "original-frame-provenance", |ui| {
+                    for (label, value) in [
+                        ("Source", provenance.id.source.get().to_string()),
+                        ("Sequence", provenance.id.sequence.to_string()),
+                        (
+                            "Channel",
+                            format!("CAN {}", u64::from(provenance.channel.get()) + 1),
+                        ),
+                        (
+                            "Clock",
+                            format!(
+                                "{} ticks · {}/{} ns · domain {}",
+                                provenance.timestamp.ticks,
+                                provenance.timestamp.resolution.numerator_ns(),
+                                provenance.timestamp.resolution.denominator(),
+                                provenance.timestamp.domain.get()
+                            ),
+                        ),
+                        (
+                            "Origin / quality",
+                            format!(
+                                "{} · {:?}",
+                                provenance.timestamp.origin.display_text(),
+                                provenance.timestamp.quality
+                            ),
+                        ),
+                        (
+                            "Mapped uncertainty",
+                            format!(
+                                "{} to {} ns",
+                                provenance.reference_bounds_ns.0, provenance.reference_bounds_ns.1
+                            ),
+                        ),
+                    ] {
+                        ui.label(label);
+                        ui.monospace(value);
+                        ui.end_row();
+                    }
+                });
+            }
             if let Some(note) = tx_timestamp_note(event) {
                 ds::status(ui, StatusKind::Info, &note);
             }
@@ -4419,6 +4455,7 @@ enum CommandId {
     OpenProject,
     PluginManager,
     About,
+    SystemDiagnostics,
     ShowBusStatistics,
     ShowAccessAudit,
     StopAllTransmit,
@@ -4461,6 +4498,12 @@ const COMMANDS: &[Command] = &[
         id: CommandId::DockFloatingPanels,
         label: "Dock floating panels",
         keywords: "workspace panels dock floating return",
+    },
+    Command {
+        id: CommandId::SystemDiagnostics,
+        label: "System Diagnostics",
+        keywords:
+            "queues overflow drops memory loss retention hardware recorder developer diagnostics",
     },
     Command {
         id: CommandId::ShowBusStatistics,
@@ -5048,6 +5091,8 @@ impl App {
                     self.menu_command(ui, CommandId::OpenSetup(section), section.action());
                 }
                 self.menu_command(ui, CommandId::PluginManager, "Plugin manager");
+                ui.separator();
+                self.menu_command(ui, CommandId::SystemDiagnostics, "System Diagnostics…");
             });
             if self.project_first && self.setup_restore_focus.take().is_some() {
                 tools.response.request_focus();
@@ -5497,7 +5542,7 @@ impl App {
         };
         let mut open_developer = false;
         ds::icon_menu(ui, icon, label, |ui| {
-            if ui.button("Developer diagnostics…").clicked() {
+            if ui.button("System Diagnostics…").clicked() {
                 open_developer = true;
                 ui.close();
             }
@@ -5547,18 +5592,18 @@ impl App {
             }
         });
         if open_developer {
-            self.developer_diagnostics_open = true;
+            self.execute_command(CommandId::SystemDiagnostics);
         }
     }
 
-    /// Developer-only details are read-only and use already published snapshots.
+    /// System diagnostics are read-only and use already published snapshots.
     fn developer_diagnostics_window(&mut self, ctx: &egui::Context, snapshot: &Snapshot) {
         if !self.developer_diagnostics_open {
             return;
         }
         let recording = self.recording.recording_view();
         let mut open = self.developer_diagnostics_open;
-        egui::Window::new("Developer diagnostics")
+        egui::Window::new("System Diagnostics")
             .id(egui::Id::unique("developer-diagnostics"))
             .open(&mut open)
             .default_width(550.0)
@@ -5596,9 +5641,94 @@ impl App {
                 ui.label(format!("Capture receiver drops: {}", snapshot.receiver_loss));
                 ui.label(format!("Memory rejected frames: {}", snapshot.rejected));
                 ui.label(format!("Bus event queue drops: {}", snapshot.bus_events.upstream_dropped));
+                ui.separator();
+                ui.heading("Queue monitoring");
                 if let Some(pressure) = snapshot.pressure {
+                    queue_progress(
+                        ui,
+                        "Trace receiver (batches)",
+                        pressure.queue_pending_batches,
+                        pressure.queue_capacity_batches,
+                        Some(pressure.queue_peak_batches),
+                    );
+                    ui.label(format!(
+                        "Pending observations: {} · Overflow observations: {}",
+                        pressure.queue_pending_events, pressure.queue_overflow_events
+                    ));
                     capture_pressure_status(ui, pressure);
+                } else {
+                    ui.label("Trace receiver queue: N/A (no capture snapshot)");
                 }
+                let hardware = self
+                    .capture
+                    .as_ref()
+                    .map(Capture::hardware_statuses)
+                    .unwrap_or_default();
+                if hardware.is_empty() {
+                    ui.label("Hardware queue samples: N/A (no active hardware capture)");
+                }
+                for channel in hardware {
+                    let name = format!("CAN {}", u64::from(channel.desktop_channel) + 1);
+                    let queue = channel.bus_event_queue;
+                    queue_progress(
+                        ui,
+                        &format!("{name} bus-event hand-off (events)"),
+                        queue.pending,
+                        queue.capacity,
+                        Some(queue.peak),
+                    );
+                    ui.label(format!("Dropped bus events: {}", queue.dropped));
+                    if let Some(last) = queue.last_overflow {
+                        ui.label(format!(
+                            "Last overflow: {:.1} s ago",
+                            last.elapsed().as_secs_f64()
+                        ));
+                    }
+                    if let Some(relay) = channel.relay_queue {
+                        queue_progress(
+                            ui,
+                            &format!("{name} capture relay (batches)"),
+                            relay.pending_batches,
+                            relay.capacity_batches,
+                            Some(relay.peak_batches),
+                        );
+                        ui.label(format!(
+                            "Relay overflow observations: {}",
+                            relay.overflow_events
+                        ));
+                    }
+                    ui.label(format!(
+                        "{name} driver RX FIFO depth: N/A · overflow reports: {}",
+                        channel.health.driver_overflow_reports
+                    ));
+                }
+                if recording.phase == recording_controller::RecordingPhaseView::Recording
+                    && recording.counters_known
+                {
+                    let queue = recording.counters.queue;
+                    queue_progress(
+                        ui,
+                        "Recorder writer (batches)",
+                        queue.queued_batches,
+                        queue.capacity_batches,
+                        None,
+                    );
+                    ui.label(format!(
+                        "Recording lost: {} · rejected: {}",
+                        recording.counters.lost, recording.counters.rejected
+                    ));
+                } else {
+                    ui.label("Recorder writer queue: N/A (no live sample)");
+                }
+                if let Some(spill) = &snapshot.spill {
+                    let stats = spill.stats();
+                    ui.label(format!(
+                        "Trace disk spill: {} queued batches · {} dropped events",
+                        stats.queued_batches, stats.dropped_events
+                    ));
+                    ui.label("Spill queue peak and capacity: N/A");
+                }
+                ui.label("Decoder and protocol queue depth: N/A where not instrumented.");
                 ui.label(self.managed_ram_text());
                 ui.label("Capture drops are not CAN errors. Timestamps refer to lost observations, not the instant of loss. Channel is shown only when unambiguous.");
                 for (title, loss) in [
@@ -6785,6 +6915,7 @@ impl App {
             && !matches!(
                 id,
                 CommandId::About
+                    | CommandId::SystemDiagnostics
                     | CommandId::NewProject
                     | CommandId::OpenProject
                     | CommandId::OpenSetup(SetupSection::Project)
@@ -7119,6 +7250,7 @@ impl App {
                 self.set_setup_section(Some(SetupSection::Project));
             }
             CommandId::PluginManager => self.plugins.open(),
+            CommandId::SystemDiagnostics => self.developer_diagnostics_open = true,
             CommandId::StartCapture => self.start(),
             CommandId::StopCapture => {
                 if let Some(capture) = &mut self.capture {
@@ -8936,7 +9068,7 @@ fn secondary_details_text(snapshot: &Snapshot) -> String {
         text.push('\n');
         text.push_str(&capture_pressure_text(pressure));
     }
-    text.push_str("\nFull details: Diagnostics menu → Developer diagnostics.");
+    text.push_str("\nFull details: Tools → System Diagnostics.");
     text
 }
 
@@ -8975,6 +9107,39 @@ fn capture_pressure_text(pressure: CapturePressure) -> String {
 
 fn capture_pressure_status(ui: &mut egui::Ui, pressure: CapturePressure) {
     ui.label(capture_pressure_text(pressure));
+}
+
+/// A bounded queue sample. Full occupancy is not itself a loss count.
+fn queue_progress(
+    ui: &mut egui::Ui,
+    label: &str,
+    pending: usize,
+    capacity: usize,
+    peak: Option<usize>,
+) {
+    ui.strong(label);
+    if capacity == 0 {
+        ui.label("N/A");
+        return;
+    }
+    let fraction = pending as f32 / capacity as f32;
+    let color = if pending >= capacity {
+        StatusKind::Error.foreground(ui.visuals())
+    } else if fraction >= 0.8 {
+        StatusKind::Warning.foreground(ui.visuals())
+    } else {
+        StatusKind::Success.foreground(ui.visuals())
+    };
+    ui.add(
+        egui::ProgressBar::new(fraction.min(1.0))
+            .fill(color)
+            .text(format!("{pending} / {capacity}")),
+    );
+    if let Some(peak) = peak {
+        ui.label(format!("Peak: {peak} / {capacity}"));
+    } else {
+        ui.label("Peak: N/A");
+    }
 }
 
 fn first_docked_panel(node: &Node<Panel>) -> Option<Panel> {
@@ -9560,6 +9725,22 @@ mod tests {
         assert!(App::new(false, None)
             .command_availability(CommandId::NewProject)
             .is_some());
+    }
+
+    #[test]
+    fn system_diagnostics_command_is_read_only_and_discoverable() {
+        let mut app = App::new(false, None);
+        let before = app.layout.clone();
+        assert!(matching_commands("system diagnostics")
+            .iter()
+            .any(|command| command.id == CommandId::SystemDiagnostics));
+        assert!(app
+            .command_availability(CommandId::SystemDiagnostics)
+            .is_none());
+        app.execute_command(CommandId::SystemDiagnostics);
+        assert!(app.developer_diagnostics_open);
+        assert_eq!(app.layout, before);
+        assert!(app.capture.is_none());
     }
 
     #[test]
@@ -10228,12 +10409,14 @@ mod tests {
                                 "Trace",
                                 true,
                                 Some(&snapshot.rows[0]),
+                                None,
                                 &ViewContext::default(),
                             ));
                             assert!(!inspector(
                                 ui,
                                 "Trace",
                                 false,
+                                None,
                                 None,
                                 &ViewContext::default(),
                             ));
@@ -10415,6 +10598,7 @@ mod tests {
                 "Trace",
                 true,
                 Some(tx),
+                None,
                 &ViewContext::default()
             ));
         });
@@ -10460,12 +10644,18 @@ mod tests {
                     &event,
                     &shown,
                     false,
-                    &ViewContext::default()
+                    &ViewContext::default(),
+                    trace_bus_events::RowPresentation {
+                        placement: trace_bus_events::Placement::Timestamp,
+                        projected_time: None,
+                        count: None,
+                    },
                 ));
             }
             assert!(!trace_bus_events::inspector(
                 ui,
                 &event,
+                None,
                 &ViewContext::default()
             ));
             let mut view = trace_bus_events::BusEventView::default();

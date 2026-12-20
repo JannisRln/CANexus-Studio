@@ -17,7 +17,7 @@
 //! * Replay is virtual: frames only feed analysis views and are never transmitted.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, BufReader, Read},
     path::{Path, PathBuf},
@@ -36,7 +36,7 @@ use canexus_core::{
         bus_event::{BusEventRing, BusEventSet},
         CanFrame,
     },
-    event::{ChannelId, Observed},
+    event::{ChannelId, Observed, RawEventId},
     recording::{
         bus_events::{BusEventReader, NAME as BUS_EVENT_FILE},
         reader::{
@@ -290,6 +290,9 @@ pub struct OpenedRecording {
     pub warnings: Vec<String>,
     /// Original bus-event companion, not mapped to the packet timeline.
     pub(crate) bus_events: BusEventSet,
+    /// Valid MDF4 route correlations for retained bus events.
+    pub(crate) bus_event_correlations:
+        Arc<HashMap<(RawEventId, ChannelId), canexus_core::time::correlation::CorrelatedTimestamp>>,
 }
 
 /// Why an open did not produce a source.
@@ -477,7 +480,8 @@ pub(crate) fn open_recording_in(
         );
     }
     if metadata.is_dir() {
-        let mut opened = if is_mdf4_directory(path, cancel)? {
+        let is_mdf4 = is_mdf4_directory(path, cancel)?;
+        let mut opened = if is_mdf4 {
             open_mdf4_set(path, label, cancel)?
         } else {
             open_set(path, label, cancel, progress, limits)?
@@ -495,6 +499,53 @@ pub(crate) fn open_recording_in(
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error(&companion, &error)),
+        }
+        if is_mdf4 && !opened.bus_events.events.is_empty() {
+            let provenance_path = path.join("mdf4-provenance.cnxp");
+            match fs::symlink_metadata(&provenance_path) {
+                Ok(metadata) if metadata.file_type().is_file() => {
+                    let reader = canexus_core::recording::mdf4::provenance::ProvenanceReader::open(
+                        path,
+                        opened.frames,
+                    )
+                    .map_err(|error| io_error(&provenance_path, &error))?;
+                    let mut mapped = HashMap::new();
+                    let mut unmapped = 0_u64;
+                    for event in opened.bus_events.events.iter() {
+                        if cancel.is_cancelled() {
+                            return Err(OpenError::Cancelled);
+                        }
+                        match reader.correlate_timestamp(
+                            event.id.source,
+                            event.channel,
+                            event.timestamp,
+                        ) {
+                            Ok(timestamp) => {
+                                mapped.insert((event.id, event.channel), timestamp);
+                            }
+                            Err(_) => unmapped = unmapped.saturating_add(1),
+                        }
+                    }
+                    if unmapped > 0 {
+                        opened.warnings.push(format!(
+                            "{unmapped} bus event(s) are outside the saved MDF4 calibration or its routes; they remain independently placed"
+                        ));
+                    }
+                    opened.bus_event_correlations = Arc::new(mapped);
+                }
+                Ok(_) => {
+                    return Err(OpenError::Failed(
+                        "MDF4 provenance companion is not a regular file".into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    opened.warnings.push(
+                        "Bus events have no saved MDF4 route calibration and remain independently placed"
+                            .into(),
+                    );
+                }
+                Err(error) => return Err(io_error(&provenance_path, &error)),
+            }
         }
         Ok(opened)
     } else {
@@ -574,6 +625,7 @@ fn open_mdf4_set(
         },
         warnings: Vec::new(),
         bus_events: BusEventSet::default(),
+        bus_event_correlations: Arc::new(HashMap::new()),
     })
 }
 
@@ -635,6 +687,7 @@ pub(crate) fn open_file(
         metadata,
         warnings,
         bus_events: BusEventSet::default(),
+        bus_event_correlations: Arc::new(HashMap::new()),
     })
 }
 
@@ -686,6 +739,7 @@ fn open_set(
         metadata,
         warnings,
         bus_events: BusEventSet::default(),
+        bus_event_correlations: Arc::new(HashMap::new()),
     })
 }
 
@@ -919,7 +973,14 @@ pub fn range_error_text(error: ReplayError) -> String {
 pub struct OfflinePlayer<S: FrameSource> {
     engine: ReplayEngine<S>,
     window: VecDeque<Observed<CanFrame>>,
+    original_provenance: HashMap<
+        (RawEventId, ChannelId),
+        canexus_core::recording::mdf4::provenance::OriginalProvenance,
+    >,
+    provenance_occurrences: HashMap<(RawEventId, ChannelId), usize>,
     bus_events: BusEventSet,
+    bus_event_correlations:
+        Arc<HashMap<(RawEventId, ChannelId), canexus_core::time::correlation::CorrelatedTimestamp>>,
     page_probe: HistoryProbe<CanFrame>,
     page_epoch: u64,
     scratch: Vec<RecordedFrame>,
@@ -974,7 +1035,10 @@ impl<S: FrameSource> OfflinePlayer<S> {
         Ok(Self {
             engine,
             window: VecDeque::new(),
+            original_provenance: HashMap::new(),
+            provenance_occurrences: HashMap::new(),
             bus_events: BusEventSet::default(),
+            bus_event_correlations: Arc::new(HashMap::new()),
             page_probe: HistoryProbe::new(),
             page_epoch: 0,
             scratch: Vec::new(),
@@ -1091,6 +1155,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
     /// Invalidates pending view requests before changing the replay window.
     fn clear_window(&mut self) {
         self.window.clear();
+        self.original_provenance.clear();
+        self.provenance_occurrences.clear();
         self.page_probe.close();
         self.page_probe = HistoryProbe::new();
         self.page_epoch = self.page_epoch.wrapping_add(1);
@@ -1190,7 +1256,21 @@ impl<S: FrameSource> OfflinePlayer<S> {
             self.timing_dirty = true;
             for frame in self.scratch.drain(..) {
                 if self.window.len() == WINDOW_FRAMES {
-                    self.window.pop_front();
+                    if let Some(evicted) = self.window.pop_front() {
+                        let key = (evicted.id, evicted.channel);
+                        if let Some(count) = self.provenance_occurrences.get_mut(&key) {
+                            *count -= 1;
+                            if *count == 0 {
+                                self.provenance_occurrences.remove(&key);
+                                self.original_provenance.remove(&key);
+                            }
+                        }
+                    }
+                }
+                if let Some(provenance) = frame.original_provenance {
+                    let key = (frame.observed.id, frame.observed.channel);
+                    *self.provenance_occurrences.entry(key).or_default() += 1;
+                    self.original_provenance.insert(key, provenance);
                 }
                 // Only adds clocks not seen before; existing origins stay.
                 let hint = self.wall_hint;
@@ -1305,6 +1385,8 @@ impl<S: FrameSource> OfflinePlayer<S> {
             replay_page_probe: Some(self.page_probe.clone()),
             error: self.error.clone(),
             time_origins: self.time_origins.clone(),
+            original_provenance: Arc::new(self.original_provenance.clone()),
+            bus_event_correlations: Arc::clone(&self.bus_event_correlations),
             bus_events: self.bus_events.clone(),
             ..Snapshot::default()
         }
@@ -1369,10 +1451,12 @@ impl OfflineSession {
             metadata,
             warnings,
             bus_events,
+            bus_event_correlations,
         } = opened;
         let wall_hint = source.wall_hint();
         let mut player = OfflinePlayer::with_wall_hint(source, frames, POLL_BATCH, wall_hint)?;
         player.bus_events = bus_events;
+        player.bus_event_correlations = bus_event_correlations;
         player.set_signal_feed(signals)?;
         let signal_feed = player.signals.clone();
         let (replay_triggers, triggers, triggers_enabled) =
@@ -1804,8 +1888,30 @@ mod tests {
                         kind: ReadErrorKind::InvalidPacket("corrupt"),
                     });
                 }
+                let observed = frame(tick);
                 Ok(Some(RecordedFrame {
-                    observed: frame(tick),
+                    observed,
+                    original_provenance: (tick == 0).then_some(
+                        canexus_core::recording::mdf4::provenance::OriginalProvenance {
+                            id: canexus_core::event::RawEventId {
+                                source: SourceId::new(77),
+                                sequence: 900,
+                            },
+                            channel: ChannelId::new(4),
+                            timestamp: canexus_core::time::EventTimestamp::new(
+                                1234,
+                                canexus_core::time::ClockDomainId::new(88),
+                                canexus_core::time::TimestampResolution::new(125, 2).unwrap(),
+                                canexus_core::time::TimestampOrigin::Hardware,
+                                canexus_core::time::TimestampQuality::Estimated,
+                            ),
+                            reference: canexus_core::time::correlation::ClockEpoch {
+                                domain: canexus_core::time::ClockDomainId::new(89),
+                                generation: 1,
+                            },
+                            reference_bounds_ns: (10, 24),
+                        },
+                    ),
                     timeline_ns: tick * STEP_NS,
                     offset: tick,
                 }))
@@ -1853,6 +1959,16 @@ mod tests {
         let status = player.status(Duration::ZERO);
         assert_eq!(status.state, ReplayState::Finished);
         assert_eq!(status.skipped_invalid, 1);
+        let snapshot = player.snapshot(Default::default());
+        let first = snapshot.rows.first().unwrap();
+        let provenance = snapshot
+            .original_provenance
+            .get(&(first.id, first.channel))
+            .unwrap();
+        assert_eq!(provenance.id.source, SourceId::new(77));
+        assert_eq!(provenance.id.sequence, 900);
+        assert_eq!(provenance.timestamp.ticks, 1234);
+        assert_eq!(provenance.reference_bounds_ns, (10, 24));
         let timing = player.take_timing().unwrap();
         assert_eq!(timing.loss_fences, 1, "one fence for the skipped record");
         let row = &timing.rows[0];
@@ -1861,6 +1977,8 @@ mod tests {
         let periods = row.periods.unwrap();
         assert_eq!(periods.count, 2, "0->256 and 768->1024, not 256->768");
         assert!((periods.mean_ns - 256e6).abs() < 1.0);
+        player.seek(Duration::ZERO, 0);
+        assert!(player.original_provenance.is_empty());
     }
 
     #[test]
