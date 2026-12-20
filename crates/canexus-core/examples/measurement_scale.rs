@@ -1,7 +1,7 @@
 //! Synthetic, unpaced ADR-008 routing benchmark. No hardware or disk writer.
 use canexus_core::measurement::{
     history::HistorySample,
-    service::{ConsumerRequest, Limits, OverflowPolicy, Service},
+    service::{ConsumerId, ConsumerRequest, Limits, OverflowPolicy, Service},
     subscriptions::{Capabilities, DeliveryMode, Request, RequestedRate},
 };
 use std::{num::NonZeroU32, time::Instant};
@@ -39,7 +39,12 @@ fn run(count: usize) {
             .flat_map(|i| {
                 (0..if extra { 4 } else { 3 }).map(move |owner| ConsumerRequest {
                     request: Request {
-                        owner,
+                        // Recorder, slow EverySample client, then latest-value widgets.
+                        owner: match owner {
+                            0 => ConsumerId::Recorder(0),
+                            1 => ConsumerId::Other(1),
+                            n => ConsumerId::Widget(n),
+                        },
                         key: i,
                         rate: RequestedRate::Exact(rate(i)),
                         delivery: if owner < 2 {

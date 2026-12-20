@@ -14,6 +14,17 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SubscriptionId(u64);
 
+/// Reserve disjoint identities across independently owned service instances.
+pub(super) fn reserve_ids(count: usize) -> Result<u64, PlanError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let count = u64::try_from(count).map_err(|_| PlanError::IdentityExhausted)?;
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        id.checked_add(count)
+    })
+    .map_err(|_| PlanError::IdentityExhausted)
+}
+
 /// Acquisition requirement, independent of UI delivery frequency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestedRate {
@@ -182,7 +193,6 @@ pub enum PlanError {
 pub struct Registry<K, O> {
     subscriptions: Vec<Subscription<K, O>>,
     active: Vec<PlannedAcquisition<K>>,
-    next_id: u64,
     max_subscriptions: usize,
     max_acquisitions: usize,
 }
@@ -194,7 +204,6 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         Self {
             subscriptions: Vec::new(),
             active: Vec::new(),
-            next_id: 1,
             max_subscriptions,
             max_acquisitions,
         }
@@ -225,7 +234,6 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         if requests.len() > self.max_subscriptions {
             return Err(PlanError::Capacity);
         }
-        let mut next_id = self.next_id;
         let old_ids: HashMap<_, _> = self
             .subscriptions
             .iter()
@@ -243,9 +251,7 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
             let id = if let Some(&old) = old_ids.get(&(&request.owner, &request.key)) {
                 old
             } else {
-                let id = SubscriptionId(next_id);
-                next_id = next_id.checked_add(1).ok_or(PlanError::IdentityExhausted)?;
-                id
+                SubscriptionId(reserve_ids(1)?)
             };
             subscriptions.push(Subscription { id, request });
         }
@@ -327,7 +333,6 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash> Registry<K, O> {
         }
         self.subscriptions = subscriptions;
         self.active = active;
-        self.next_id = next_id;
         Ok(())
     }
 }

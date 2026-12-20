@@ -166,6 +166,7 @@ impl ExternalAdapter {
                     TimestampOrigin::Synthetic,
                     TimestampQuality::Uncorrelated,
                 ),
+                uncertainty_ns: binding.uncertainty_ns,
                 provenance: SampleProvenance::External {
                     source: source.source,
                     channel: source.channel,

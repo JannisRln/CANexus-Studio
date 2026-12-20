@@ -304,7 +304,7 @@ fn measurement_preview_delivers_typed_observations_and_fences_revocation() {
         measurement::{
             external::{MeasurementService, TimedObservation},
             external_wire::{self as wire, Lifecycle},
-            service::{ConsumerRequest, OverflowPolicy},
+            service::{ConsumerId, ConsumerRequest, OverflowPolicy},
             subscriptions::{Capabilities, DeliveryMode, Request, RequestedRate},
             MeasurementReading, MeasurementScalar, MeasurementSessionId, MeasurementSourceId,
             ReplaySessionId, SampleProvenance,
@@ -322,6 +322,7 @@ fn measurement_preview_delivers_typed_observations_and_fences_revocation() {
         session: MeasurementSessionId::Replay(ReplaySessionId::allocate().unwrap()),
         source: SourceId::new(1),
         channel: ChannelId::new(2),
+        acquisition_lease: None,
         artifact_revision: 1,
         data_generation: 1,
     };
@@ -343,7 +344,7 @@ fn measurement_preview_delivers_typed_observations_and_fences_revocation() {
     let requests = (1..=2)
         .map(|id| ConsumerRequest {
             request: Request {
-                owner: id,
+                owner: ConsumerId::Recorder(u64::from(id)),
                 key: provider.adapter().key(id).unwrap().clone(),
                 rate: RequestedRate::Passive,
                 delivery: DeliveryMode::EverySample,

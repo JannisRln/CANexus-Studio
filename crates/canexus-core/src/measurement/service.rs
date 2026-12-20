@@ -5,6 +5,9 @@
 //! fence its route handles on disconnect/generation change. The recorder owns
 //! durable completion separately; a failed delivery is never a successful log.
 
+mod lifecycle;
+pub use lifecycle::*;
+
 use super::{
     history::{fair_capacity, HistorySample, LiveHistory, PushOutcome},
     subscriptions::{
@@ -31,6 +34,30 @@ pub struct Limits {
     pub history_per_series: usize,
     pub delivery_bytes: usize,
     pub every_sample_capacity: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_acquisitions: 1024,
+            max_subscriptions: 4096,
+            history_bytes: super::history::DEFAULT_HISTORY_BYTES,
+            history_per_series: 16_384,
+            delivery_bytes: 64 * 1024 * 1024,
+            every_sample_capacity: 1024,
+        }
+    }
+}
+
+/// Configured memory reservations per context. Control includes temporary
+/// planning maps and old/new plan overlap. Indirect key/owner data requires
+/// a provider-specific bound supplied at admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryBudget {
+    pub history: usize,
+    pub delivery: usize,
+    pub control: usize,
+    pub total: usize,
 }
 
 /// EverySample overflow behavior, independent of view coalescing.
@@ -78,6 +105,7 @@ pub struct RetiredDelivery {
     pub status: DeliveryStatus,
 }
 
+#[derive(Debug)]
 struct Delivery<S> {
     route: RouteId,
     mode: DeliveryMode,
@@ -144,6 +172,7 @@ pub struct RouteStatus {
     pub observed_hz: Option<f64>,
 }
 
+#[derive(Debug)]
 struct Series<K, S> {
     key: K,
     acquisition: Acquisition,
@@ -158,20 +187,49 @@ struct Series<K, S> {
 /// typed sample with an explicitly chosen per-series timeline. There is no
 /// synchronization on the hot path: a single host worker owns this state.
 /// The provider boundary must verify source provenance before publishing.
+#[derive(Debug)]
 pub struct Service<K, O, S> {
     registry: Registry<K, O>,
     routes: HashMap<RouteId, Series<K, S>>,
     deliveries: HashMap<SubscriptionId, Delivery<S>>,
-    next_route: u64,
     limits: Limits,
     history_capacity: usize,
     queue_capacity: usize,
     metrics: Metrics,
 }
 
-impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O, S> {
+impl<K: Clone + Eq + Hash, O: DeliveryOwner, S: HistorySample> Service<K, O, S> {
+    /// Account for inline storage and bounded dynamic metadata. The control
+    /// estimate allows sixteen copies per entry for hash slack, indexing,
+    /// candidate plans and replacement. This is not a process RSS reading.
+    pub fn budget(limits: Limits, indirect_per_entry: usize) -> Option<MemoryBudget> {
+        let entry = size_of::<(
+            Series<K, S>,
+            Delivery<S>,
+            Request<K, O>,
+            PlannedAcquisition<K>,
+        )>()
+        .checked_add(indirect_per_entry)?;
+        let control = limits
+            .max_acquisitions
+            .checked_add(limits.max_subscriptions)?
+            .checked_mul(entry)?
+            .checked_mul(16)?;
+        let total = limits
+            .history_bytes
+            .checked_add(limits.delivery_bytes)?
+            .checked_add(control)?;
+        (total <= isize::MAX as usize).then_some(MemoryBudget {
+            history: limits.history_bytes,
+            delivery: limits.delivery_bytes,
+            control,
+            total,
+        })
+    }
+
     /// Reject impossible quotas before allocating any data queues.
     pub fn new(limits: Limits) -> Option<Self> {
+        Self::budget(limits, 0)?;
         let history_capacity = fair_capacity::<S>(
             limits.history_bytes,
             limits.max_acquisitions,
@@ -189,12 +247,26 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
             registry: Registry::new(limits.max_subscriptions, limits.max_acquisitions),
             routes: HashMap::new(),
             deliveries: HashMap::new(),
-            next_route: 1,
             limits,
             history_capacity,
             queue_capacity,
             metrics: Metrics::default(),
         })
+    }
+
+    /// Reassign a passive shard's share when another bus appears.
+    pub(super) fn set_single_route_capacity(&mut self, capacity: usize) -> u64 {
+        debug_assert_eq!(self.limits.max_acquisitions, 1);
+        self.limits.history_bytes = (capacity + 1) * size_of::<S>().max(1);
+        self.limits.history_per_series = capacity;
+        self.history_capacity = capacity;
+        let evicted = self
+            .routes
+            .values_mut()
+            .map(|series| series.history.resize(capacity))
+            .sum();
+        self.metrics.history_evictions = self.metrics.history_evictions.saturating_add(evicted);
+        evicted
     }
 
     /// Atomically replace the requested owner set. Existing data/deliveries
@@ -210,17 +282,15 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
             return Err(PlanError::Capacity);
         }
         // Preflight enough identities even if every acquisition changes.
-        self.next_route
-            .checked_add(
-                u64::try_from(self.limits.max_acquisitions)
-                    .map_err(|_| PlanError::IdentityExhausted)?,
-            )
-            .ok_or(PlanError::IdentityExhausted)?;
+        let mut next_route =
+            super::subscriptions::reserve_ids(requests.len().min(self.limits.max_acquisitions))?;
         let mut policies = Vec::with_capacity(requests.len());
         let mut plain = Vec::with_capacity(requests.len());
         for entry in requests {
-            if entry.overflow == OverflowPolicy::FailClosed
-                && entry.request.delivery != DeliveryMode::EverySample
+            if (entry.request.owner.requires_recording()
+                && entry.overflow != OverflowPolicy::FailClosed)
+                || (entry.overflow == OverflowPolicy::FailClosed
+                    && entry.request.delivery != DeliveryMode::EverySample)
             {
                 return Err(PlanError::InvalidDelivery);
             }
@@ -246,14 +316,26 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
             })
             .collect();
         old_routes.retain(|id, _| retained.contains(id));
+        if let Some(capacity) = fair_capacity::<S>(
+            self.limits.history_bytes,
+            self.registry.active().len(),
+            self.limits.history_per_series,
+        ) {
+            self.history_capacity = capacity;
+            for series in old_routes.values_mut() {
+                let removed = series.history.resize(capacity);
+                self.metrics.history_evictions =
+                    self.metrics.history_evictions.saturating_add(removed);
+            }
+        }
         let mut sub_routes = HashMap::new();
         for plan in self.registry.active() {
             let id = by_object
                 .get(&(plan.key.clone(), plan.acquisition))
                 .copied()
                 .unwrap_or_else(|| {
-                    let id = RouteId(self.next_route);
-                    self.next_route += 1;
+                    let id = RouteId(next_route);
+                    next_route += 1;
                     id
                 });
             let mut series = old_routes.remove(&id).unwrap_or_else(|| Series {
@@ -288,12 +370,15 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
             };
             let previous = old_deliveries.remove(&subscription.id);
             let delivery = match previous {
-                Some(delivery)
-                    if delivery.route == route
+                Some(mut delivery)
+                    if (delivery.route == route || mode == DeliveryMode::EverySample)
                         && delivery.mode == mode
                         && delivery.interval_ns == interval_ns
                         && delivery.overflow == overflow =>
                 {
+                    // A shared rate change fences the producer but the same
+                    // owner/key still owes every queued item to its writer.
+                    delivery.route = route;
                     delivery
                 }
                 previous => {
@@ -350,6 +435,16 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
     /// Publish only to a currently admitted token and its exact qualified key.
     /// A history ordering rejection does not suppress EverySample delivery.
     pub fn publish(&mut self, route: RouteId, key: &K, sample: S, received_ns: u64) -> bool {
+        self.admit(route, key, sample, received_ns).is_some()
+    }
+
+    pub(super) fn admit(
+        &mut self,
+        route: RouteId,
+        key: &K,
+        sample: S,
+        received_ns: u64,
+    ) -> Option<PushOutcome> {
         let Some(series) = self
             .routes
             .get_mut(&route)
@@ -357,7 +452,7 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
         else {
             self.metrics.stale_route_rejections =
                 self.metrics.stale_route_rejections.saturating_add(1);
-            return false;
+            return None;
         };
         self.metrics.received = self.metrics.received.saturating_add(1);
         series.first_ns.get_or_insert(received_ns);
@@ -386,7 +481,7 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
                 delivery.push(sample);
             }
         }
-        true
+        Some(outcome)
     }
 
     /// Observed host arrival rate is not the configured ECU/DAQ rate.
@@ -405,6 +500,20 @@ impl<K: Clone + Eq + Hash, O: Clone + Eq + Hash, S: HistorySample> Service<K, O,
             observed_samples: series.observed,
             observed_hz,
         })
+    }
+
+    /// Read the current value and quality without touching the ring.
+    pub fn latest(&self, route: RouteId) -> Option<&S> {
+        self.history(route)?.latest()
+    }
+
+    /// Read the shared timeline only for an active History subscription.
+    pub fn timeline(&self, id: SubscriptionId) -> Option<&LiveHistory<S>> {
+        let delivery = self.deliveries.get(&id)?;
+        if delivery.mode != DeliveryMode::History {
+            return None;
+        }
+        self.history(delivery.route)
     }
 
     /// Latest slot and history are independent of individual view cadence.
@@ -445,6 +554,12 @@ mod tests {
         }
         fn is_valid(&self) -> bool {
             self.valid
+        }
+    }
+
+    impl DeliveryOwner for u32 {
+        fn requires_recording(&self) -> bool {
+            false
         }
     }
 
@@ -493,6 +608,51 @@ mod tests {
     }
     fn reading(tick: u32) -> Reading {
         Reading { tick, valid: true }
+    }
+
+    #[test]
+    fn fair_rebalance_retains_latest_and_context_tokens_never_alias() {
+        let mut limits = service().limits;
+        limits.history_per_series = 100;
+        let budget = TestService::budget(limits, 32).unwrap();
+        assert_eq!(
+            budget.total,
+            budget.control + budget.history + budget.delivery
+        );
+        assert!(TestService::budget(limits, usize::MAX).is_none());
+        let mut a = TestService::new(limits).unwrap();
+        let mut b = TestService::new(limits).unwrap();
+        let key = (1, 1);
+        let first = request(
+            1,
+            key,
+            100,
+            DeliveryMode::History,
+            None,
+            OverflowPolicy::ReportGap,
+        );
+        let id = a.subscribe(first.clone(), caps, |_| true).unwrap().id;
+        let foreign = b.subscribe(first, caps, |_| true).unwrap().id;
+        let route = a.route(id).unwrap();
+        assert!(a.route(foreign).is_none());
+        assert!(!b.publish(route, &key, reading(1), 1));
+        for tick in 1..=15 {
+            assert!(a.publish(route, &key, reading(tick), tick.into()));
+        }
+        assert_eq!(a.timeline(id).unwrap().samples().len(), 15);
+        let second = request(
+            2,
+            (2, 1),
+            100,
+            DeliveryMode::Latest,
+            None,
+            OverflowPolicy::ReportGap,
+        );
+        let other = a.subscribe(second, caps, |_| true).unwrap().id;
+        assert!(a.timeline(other).is_none());
+        assert_eq!(a.timeline(id).unwrap().samples().len(), 7);
+        assert_eq!(a.latest(route), Some(&reading(15)));
+        assert_eq!(a.metrics().history_evictions, 8);
     }
 
     #[test]
