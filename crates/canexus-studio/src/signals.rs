@@ -24,7 +24,8 @@ use canexus_core::{
     },
     event::{Observed, RawEventId},
     measurement::{
-        subscriptions::{Capabilities, DeliveryMode, Registry, Request, RequestedRate},
+        service::ConsumerId,
+        subscriptions::{DeliveryMode, Request, RequestedRate},
         MeasurementObjectKey as SignalKey,
     },
     time::EventTimestamp,
@@ -48,7 +49,7 @@ use crate::{
     },
     signal_store::{
         type_label, FeedOrigin, Freshness, SelectError, SeriesMeta, SignalFeed, SignalHub,
-        MAX_SELECTED,
+        MAX_OBJECTS, MAX_SELECTED,
     },
     trace_filter_groups::{Target, MAX_RULES},
     trace_filter_ui::DragPayload,
@@ -487,27 +488,12 @@ impl GraphicsInstance {
     }
 }
 
+#[derive(Default)]
 struct ProjectGraphics {
     instances: Vec<GraphicsInstance>,
     active: Vec<(Panel, String, bool)>,
     target: Option<Panel>,
     navigation_target: Option<Panel>,
-    subscriptions: Registry<SignalKey, Panel>,
-}
-
-impl Default for ProjectGraphics {
-    fn default() -> Self {
-        Self {
-            instances: Vec::new(),
-            active: Vec::new(),
-            target: None,
-            navigation_target: None,
-            subscriptions: Registry::new(
-                canexus_project::MAX_WORKSPACE_WIDGETS * MAX_SELECTED,
-                MAX_SELECTED,
-            ),
-        }
-    }
 }
 
 impl ProjectGraphics {
@@ -579,7 +565,7 @@ impl ProjectGraphics {
             if !bindings.contains(&binding) {
                 bindings.push(binding);
             }
-            if bindings.len() > MAX_SELECTED || keys.len() > MAX_SELECTED {
+            if bindings.len() > MAX_SELECTED || keys.len() > MAX_OBJECTS {
                 return Err("Signal binding or shared decoder limit reached.");
             }
         }
@@ -645,10 +631,13 @@ impl ProjectGraphics {
                 .retain(|binding, _| view.bindings.contains(binding));
             for binding in &view.bindings {
                 if let Some(meta) = resolve_binding(slots, binding) {
-                    if keys.contains(&meta.key) || keys.len() < MAX_SELECTED {
+                    if keys.contains(&meta.key) || keys.len() < MAX_OBJECTS {
                         if view.resolved.insert(meta.key.clone()) {
                             requests.push(Request {
-                                owner: view.panel,
+                                owner: match view.panel {
+                                    Panel::ProjectWidget(id) => ConsumerId::Widget(u64::from(id)),
+                                    _ => continue,
+                                },
                                 key: meta.key.clone(),
                                 rate: RequestedRate::Passive,
                                 delivery,
@@ -671,49 +660,21 @@ impl ProjectGraphics {
                 view.plot.set_display_settings(key, settings);
             }
         }
-        if let Err(error) =
-            self.subscriptions
-                .replace(requests, |_| Some(Capabilities::passive()), |_| true)
-        {
-            // The previous acquisition set remains applied on failure.
-            for view in &mut self.instances {
-                view.resolved.retain(|key| {
-                    self.subscriptions
-                        .subscriptions()
-                        .iter()
-                        .any(|subscription| {
-                            subscription.request.owner == view.panel
-                                && &subscription.request.key == key
-                        })
-                });
-                view.plot.set_selection(view.resolved.clone());
-                view.drop_notice = Some((
-                    StatusKind::Error,
-                    format!("Measurement subscription rejected: {error:?}"),
-                ));
-            }
-            return;
-        }
-        let acquired: HashSet<_> = self
-            .subscriptions
-            .active()
-            .iter()
-            .map(|acquisition| &acquisition.key)
-            .collect();
         if let Some(hub) = hub {
             hub.with_state(|state| {
-                let unused: Vec<_> = state
-                    .selection()
-                    .iter()
-                    .filter(|meta| !acquired.contains(&meta.key))
-                    .map(|meta| meta.key.clone())
-                    .collect();
-                for key in unused {
-                    state.deselect(&key);
-                }
-                for meta in wanted {
-                    if acquired.contains(&meta.key) && !state.is_selected(&meta.key) {
-                        let _ = state.select(meta);
+                if let Err(error) = state.replace_views(requests, wanted) {
+                    for view in &mut self.instances {
+                        view.resolved.retain(|key| match view.panel {
+                            Panel::ProjectWidget(id) => {
+                                state.view_contains(ConsumerId::Widget(u64::from(id)), key)
+                            }
+                            _ => false,
+                        });
+                        view.plot.set_selection(view.resolved.clone());
+                        view.drop_notice = Some((
+                            StatusKind::Error,
+                            format!("Measurement subscription rejected: {error:?}"),
+                        ));
                     }
                 }
             });
@@ -1469,7 +1430,7 @@ impl SignalWorkspace {
                 .response
                 .on_hover_text(format!(
                     "Signal checkboxes edit the selected measurement widget. \
-                     Shared decoder budget: {MAX_SELECTED} distinct signals."
+                     Shared decoder budget: {MAX_OBJECTS} distinct signals."
                 ));
             });
         } else {
@@ -1774,7 +1735,11 @@ impl SignalWorkspace {
     }
 
     pub(crate) fn leave_project_graphics(&mut self) {
-        self.project_graphics = None;
+        if self.project_graphics.take().is_some() {
+            if let Some(hub) = &self.hub {
+                hub.with_state(|state| state.clear_views());
+            }
+        }
     }
 
     pub(crate) fn has_project_graphics(&self, panel: Panel) -> bool {

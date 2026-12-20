@@ -2122,9 +2122,8 @@ mod tests {
             }
         };
         let live_frames: Vec<_> = (0..700).map(frame).collect();
-        hub.feed(FeedOrigin::Live)
-            .bind_fixture()
-            .submit(&live_frames);
+        let (_service, live) = crate::signal_store::live_fixture(&hub);
+        live.submit(&live_frames);
         let live = collect();
         let mut plot = PlotState {
             measurement: Some((0.0, 0.7)),
