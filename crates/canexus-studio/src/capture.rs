@@ -65,6 +65,8 @@ pub(crate) const SOURCE: SourceId = SourceId::new(1);
 pub const ROW_LIMIT: usize = 2048;
 const PERIOD: Duration = Duration::from_millis(75);
 const CAPTURE_QUEUE_BATCHES: usize = 128;
+/// Longest wait for the signal decoder when a capture stops.
+const SIGNAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// One optional read-only J1939 subscription on the primary capture source.
 pub(crate) const J1939_QUEUE_BATCHES: usize = 16;
 /// Batches the spill writer may queue; reserved in the RAM headroom.
@@ -2318,6 +2320,11 @@ fn run(
         HistoryLimits::from_ingest_budget::<CanFrame>(retention_bytes, config.ingest, ROW_LIMIT)
             .map_err(|error| format!("Cannot size Trace retention: {error:?}"))?;
     let mut history = TraceHistory::new(SOURCE, limits);
+    if let Some(feed) = signals {
+        // The decoder may lag by everything the history and the capture
+        // queue still hold (DEV-DEC-050).
+        feed.reserve_queue(limits.max_batches().saturating_add(CAPTURE_QUEUE_BATCHES));
+    }
     let mut time_origins = crate::trace_format::TimeOrigins::default();
     let fixtures = fixtures::mixed_classic_fd();
     let input = capture_runtime.input();
@@ -2835,6 +2842,11 @@ fn run(
         stop.join()
             .map_err(|_| "Capture stop worker panicked".to_owned())?
     })?;
+    if let Some(feed) = signals {
+        // Let the decoder read the final batches before the history that
+        // holds them is released (DEV-DEC-050).
+        feed.drain(SIGNAL_DRAIN_TIMEOUT);
+    }
     let mut final_relay_loss = 0;
     if let Some(driver) = &driver {
         debug_assert!(driver.is_closed(), "the service closed the device");
@@ -2970,13 +2982,15 @@ fn apply_safety_flags(
     flags
 }
 
-/// Offers a delivered batch to the signal decoder without ever blocking.
+/// Offers a delivered batch to the signal decoder without ever blocking or
+/// copying it. The decoder reads it from the retained Trace history
+/// (DEV-DEC-050), so call this before the history admits the batch.
 fn submit_signals(
     signals: Option<&SignalFeed>,
     batch: &canexus_core::ingest::SharedBatch<CanFrame>,
 ) {
     if let Some(feed) = signals {
-        feed.submit(batch.events());
+        feed.submit_batch(batch);
     }
 }
 
@@ -3581,6 +3595,76 @@ mod tests {
             last.rows.iter().filter(|row| row.observations >= 3).count(),
             2
         );
+    }
+
+    /// DEV-DEC-050: a stalled decoder catches up from the retained history
+    /// and decodes every frame, including those delivered while stopping.
+    #[test]
+    fn stalled_decoder_loses_no_live_frames() {
+        use crate::{
+            dbc_library::{import_text, ChannelScope, DbcLibrary, DEMO_DBC},
+            signal_store::{FeedOrigin, SeriesMeta, SignalHub},
+        };
+        let mut library = DbcLibrary::default();
+        let id = library.allocate_id();
+        library
+            .add(
+                import_text(id, "demo".into(), None, DEMO_DBC, false).unwrap(),
+                ChannelScope::All,
+            )
+            .unwrap();
+        let slots = library.snapshot();
+        let hub = SignalHub::with_capacity(4096).unwrap();
+        hub.with_state(|state| {
+            state.set_dbc(Arc::clone(&slots));
+            let can_id = canexus_core::can::CanId::standard(0x123).unwrap();
+            let message = slots[0].entry.message(can_id).unwrap();
+            let signal = message
+                .message
+                .signals
+                .iter()
+                .find(|signal| signal.name == "Throttle")
+                .unwrap();
+            state
+                .select(SeriesMeta::new(id.get(), can_id, &message.message, signal))
+                .unwrap();
+        });
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let mut capture = Capture::start(
+            Arc::clone(&snapshot),
+            ResourceManager::new(manual_profile(16).unwrap()),
+            Arc::new(Mutex::new(PageRequests::default())),
+            RecordingTap::new(),
+            Some(hub.feed(FeedOrigin::Live)),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while snapshot.lock().unwrap().accepted < 8 {
+            assert!(Instant::now() < deadline, "no frames");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Stall the decoder while frames keep arriving, then stop.
+        hub.with_state(|_| thread::sleep(Duration::from_secs(1)));
+        capture.stop();
+        while !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let accepted = snapshot.lock().unwrap().accepted;
+        // Frame i of the virtual fixture is ID 0x123 when i % 4 == 0.
+        let expected = accepted.div_ceil(4) as usize;
+        let decoded = loop {
+            let decoded = hub.with_state(|state| state.series().first().map_or(0, |s| s.len()));
+            if decoded >= expected || Instant::now() >= deadline {
+                break decoded;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let counters = hub.counters();
+        assert_eq!(decoded, expected, "{counters:?}");
+        assert_eq!(counters.queue_dropped_frames, 0);
+        assert_eq!(counters.retention_lost_frames, 0);
+        assert_eq!(counters.discontinuities, 0);
     }
 
     #[test]

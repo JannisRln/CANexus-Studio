@@ -262,6 +262,34 @@ impl<T> SharedBatch<T> {
     pub fn shares_storage_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// A handle that neither pins the events nor holds the batch's budget
+    /// credit. It resolves only while another owner, such as the retained
+    /// trace history, still keeps the batch.
+    #[must_use]
+    pub fn downgrade(&self) -> WeakBatch<T> {
+        WeakBatch(Arc::downgrade(&self.0))
+    }
+}
+
+/// Non-owning reference to a [`SharedBatch`]. Once every owner released the
+/// batch, its events and budget credit are freed and [`Self::upgrade`]
+/// returns `None`; only the small shared control block stays allocated.
+#[derive(Debug)]
+pub struct WeakBatch<T>(std::sync::Weak<BatchStorage<T>>);
+
+impl<T> Clone for WeakBatch<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::Weak::clone(&self.0))
+    }
+}
+
+impl<T> WeakBatch<T> {
+    /// The batch, if it is still retained elsewhere.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<SharedBatch<T>> {
+        self.0.upgrade().map(SharedBatch)
+    }
 }
 
 struct Consumer<T> {
@@ -636,6 +664,29 @@ mod tests {
             )
             .unwrap(),
         }
+    }
+
+    #[test]
+    fn weak_batch_neither_pins_events_nor_budget() {
+        let config = config(2, 2, 1);
+        let budget = BatchBudget::new(BoundedIngest::<CanFrame>::batch_bytes(config).unwrap());
+        let mut ingest =
+            BoundedIngest::with_budget(SourceId::new(7), config, budget.clone()).unwrap();
+        let (_, receiver) = ingest.subscribe(OverflowPolicy::DropNewest, 2).unwrap();
+        ingest.start().unwrap();
+        ingest.push(frame_event(0)).unwrap();
+        ingest.flush().unwrap();
+        let batch = receiver.try_recv().unwrap();
+        let weak = batch.downgrade();
+        assert_eq!(weak.upgrade().unwrap().events()[0].id.sequence, 0);
+        assert_eq!(budget.available_bytes(), 0);
+        drop(batch);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            budget.available_bytes(),
+            budget.limit_bytes(),
+            "credit returned"
+        );
     }
 
     #[test]
