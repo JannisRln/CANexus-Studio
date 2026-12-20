@@ -2564,6 +2564,9 @@ fn run(
         if let (Some(batch), Some(feed)) = (runtime.engine.take_xcp_measurements(), signals) {
             feed.submit_xcp(batch);
         }
+        if let Some(context) = runtime.engine.take_xcp_context() {
+            tap.note_daq_context(context);
+        }
         let emissions = match hw.as_deref() {
             Some(hw) => {
                 hw.bridge.execute(&mut runtime.engine, emissions, now);

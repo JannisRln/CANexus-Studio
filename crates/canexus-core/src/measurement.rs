@@ -11,6 +11,7 @@ pub mod runtime;
 pub mod service;
 pub mod subscriptions;
 pub mod xcp;
+pub mod xcp_replay;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -25,6 +25,7 @@ use canexus_core::{
     can::CanId,
     event::ChannelId,
     ingest::BatchBudget,
+    measurement::xcp_replay::{append_context, ContextError, XcpDaqDecodeContext, MAX_CONTEXTS},
     recording::{
         bus_events::{BusEventRecorder, BusObservation},
         mdf4::{
@@ -89,6 +90,16 @@ pub struct RecordingTap {
     /// Desktop channels of the running capture (the interface table of
     /// recordings and the disk history); empty means the virtual defaults.
     channels: Mutex<Vec<u32>>,
+    /// XCP DAQ decode contexts of this capture, saved with every recording
+    /// finalized during it (DEV-DEC-049). Memory only; bounded.
+    daq_contexts: Mutex<DaqContexts>,
+}
+
+/// Decode contexts noted by the capture worker, or the first capture failure.
+#[derive(Default)]
+struct DaqContexts {
+    contexts: Vec<Arc<XcpDaqDecodeContext>>,
+    error: Option<String>,
 }
 
 /// Clock of the running capture: which tick of which resolution sits at the
@@ -129,7 +140,33 @@ impl RecordingTap {
         self.observed_bus_loss.store(0, Ordering::SeqCst);
         *lock(&self.clock) = CaptureClock::default();
         lock(&self.channels).clear();
+        *lock(&self.daq_contexts) = DaqContexts::default();
         self.awaiting_first_frame.store(false, Ordering::SeqCst);
+    }
+
+    /// Notes the decode context of a started XCP DAQ acquisition, or why it
+    /// could not be captured. Bounded in-memory work on the capture thread.
+    pub fn note_daq_context(&self, context: Result<XcpDaqDecodeContext, ContextError>) {
+        let mut slot = lock(&self.daq_contexts);
+        match context {
+            Ok(context) if slot.contexts.len() < MAX_CONTEXTS => {
+                slot.contexts.push(Arc::new(context));
+            }
+            Ok(_) => {
+                slot.error
+                    .get_or_insert_with(|| "too many XCP DAQ acquisitions in one capture".into());
+            }
+            Err(error) => {
+                slot.error.get_or_insert_with(|| {
+                    format!("XCP DAQ decode context unavailable: {error:?}")
+                });
+            }
+        }
+    }
+
+    fn daq_contexts(&self) -> (Vec<Arc<XcpDaqDecodeContext>>, Option<String>) {
+        let slot = lock(&self.daq_contexts);
+        (slot.contexts.clone(), slot.error.clone())
     }
 
     /// Binds subsequent deliveries to the actual capture session.
@@ -1107,6 +1144,8 @@ impl RecordingController {
         let last = Counters::sample(&recorder.writer);
         let result = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
+        let (daq_contexts, daq_error) = self.tap.daq_contexts();
+        let run_directory = directory.clone();
         let spawned = thread::Builder::new()
             .name("recording-finalize".into())
             .spawn(move || {
@@ -1117,6 +1156,19 @@ impl RecordingController {
                         error.get_or_insert_with(|| {
                             format!("CAN bus event recording failed: {failure}")
                         });
+                    }
+                }
+                // The raw recording is decodable only with its DAQ contexts
+                // (DEV-DEC-049): write them before any completion marker.
+                if error.is_none() {
+                    error = daq_error;
+                }
+                if error.is_none() {
+                    for context in &daq_contexts {
+                        if let Err(failure) = append_context(&run_directory, context) {
+                            error = Some(format!("XCP DAQ decode context not written: {failure}"));
+                            break;
+                        }
                     }
                 }
                 if error.is_none() && status.phase == RecordingPhase::Complete {
@@ -1783,6 +1835,49 @@ mod tests {
         let view = controller.view();
         assert_eq!(view.phase, RecordingPhaseView::Failed);
         assert!(view.error.unwrap().contains("fixture disconnected"));
+        assert!(!view.directory.unwrap().join("recording.complete").exists());
+    }
+
+    #[test]
+    fn xcp_daq_contexts_are_written_before_the_completion_marker() {
+        use canexus_core::measurement::xcp_replay::load_contexts;
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig();
+        let mut controller = controller(&rig, dir.path(), 4096);
+        start_recording(&mut controller, &rig);
+        wait_until("some frames", || controller.view().counters.frames >= 4);
+        let context = crate::recording_fixtures::xcp_context(3);
+        rig.tap.note_daq_context(Ok(context.clone()));
+        controller.stop();
+        rig.finish();
+        wait_until("finalized", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Finalizing
+        });
+        let view = controller.view();
+        assert_eq!(view.phase, RecordingPhaseView::Complete, "{:?}", view.error);
+        let directory = view.directory.unwrap();
+        assert!(directory.join("recording.complete").exists());
+        assert_eq!(load_contexts(&directory).unwrap(), vec![context]);
+    }
+
+    #[test]
+    fn missing_xcp_daq_context_fails_the_recording_visibly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = rig();
+        let mut controller = controller(&rig, dir.path(), 4096);
+        start_recording(&mut controller, &rig);
+        wait_until("some frames", || controller.view().counters.frames >= 4);
+        rig.tap.note_daq_context(Err(ContextError::Timestamp));
+        controller.stop();
+        rig.finish();
+        wait_until("finalized", || {
+            controller.poll();
+            controller.view().phase != RecordingPhaseView::Finalizing
+        });
+        let view = controller.view();
+        assert_eq!(view.phase, RecordingPhaseView::Failed);
+        assert!(view.error.unwrap().contains("XCP DAQ decode context"));
         assert!(!view.directory.unwrap().join("recording.complete").exists());
     }
 

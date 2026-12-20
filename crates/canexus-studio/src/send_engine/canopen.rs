@@ -1593,15 +1593,37 @@ mod tests {
             }
             exchange(&mut f, 390, &[0xdf, 0, 0, 0], &[0xff, 0, 0, 0, 3, 0, 1, 0]);
             exchange(&mut f, 400, &[0xde, 1, 0, 0], &[0xff, 0x21]);
-            f.observe(
+            let dto = f.event(
                 EventDirection::Rx,
                 frame(0x601, &[0x21, 0x34, 0x12, 0, 0]),
                 405,
             );
+            f.engine.feed_frames(&[dto], ms(405));
             f.tick(406);
             assert_eq!(
                 f.engine.snapshot().xcp.signals.as_ref(),
                 &[("speed".to_owned(), Some(4660.0))]
+            );
+            // DEV-DEC-049: the decode context is handed out once and decodes
+            // the recorded raw DTO to the same value as the live session.
+            let context = f.engine.take_xcp_context().unwrap().unwrap();
+            assert!(f.engine.take_xcp_context().is_none());
+            assert!(context.from_sequence < dto.id.sequence);
+            let mut replay =
+                canexus_core::measurement::xcp_replay::XcpReplayDecoder::new(vec![context])
+                    .unwrap();
+            replay.offer(&dto, 7);
+            let replayed = replay.take_batches();
+            assert_eq!(replayed.len(), 1);
+            assert_eq!(replayed[0].1, vec![7]);
+            assert_eq!(
+                replayed[0].0.samples[0]
+                    .1
+                    .reading
+                    .physical()
+                    .unwrap()
+                    .as_f64(),
+                4660.0
             );
             let batch = f.engine.take_xcp_measurements().unwrap();
             assert_eq!(batch.samples.len(), 1);
