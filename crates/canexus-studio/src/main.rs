@@ -2938,16 +2938,14 @@ impl Panels<'_> {
             // layout is empty when no frame is expanded.
             // Fixed rows replace their predecessor, so their signals always show
             // it; chronological rows only together with the Change column.
-            let comparison_width = (pins_apply
+            let compare_signals = pins_apply
                 || row_columns
                     .iter()
-                    .any(|(column, _, _)| *column == Column::Change))
-                .then(|| {
-                    trace_signals::DISCLOSURE_WIDTH
-                        + row_columns.iter().map(|(_, _, width)| width).sum::<f32>()
-                });
+                    .any(|(column, _, _)| *column == Column::Change);
+            let signals_width = trace_signals::DISCLOSURE_WIDTH
+                + row_columns.iter().map(|(_, _, width)| width).sum::<f32>();
             let layout = trace_signals::build_layout(
-                &trace.expansion, &rows, &merged, dbc, comparison_width.is_some(),
+                &trace.expansion, &rows, &merged, dbc,
             );
             let total_lines = layout.total(merged.len());
             let mut scroll = egui::ScrollArea::vertical()
@@ -3001,7 +2999,7 @@ impl Panels<'_> {
                         // Only child lines of this frame are on screen.
                         if let trace_bus_events::Item::Frame(row) = item {
                             let child = trace_signals::draw_children(
-                                ui, item_lines, row, dbc, &mut trace.expansion, comparison_width,
+                                ui, item_lines, row, dbc, &mut trace.expansion, signals_width, compare_signals,
                             );
                             if child.signal_selected {
                                 trace.select(*row.event);
@@ -3403,7 +3401,7 @@ impl Panels<'_> {
                             .set(background, egui::Shape::rect_filled(scope.response.rect, 0.0, fill));
                     }
                     let child = trace_signals::draw_children(
-                        ui, item_lines, row, dbc, &mut trace.expansion, comparison_width,
+                        ui, item_lines, row, dbc, &mut trace.expansion, signals_width, compare_signals,
                     );
                     if child.signal_selected {
                         trace.select(*event);

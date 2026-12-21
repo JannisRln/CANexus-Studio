@@ -20,7 +20,7 @@ use canexus_core::{
     can::{CanFrame, CanId},
     dbc::{
         import::{DbcMessage, DbcSignal},
-        signal::{DbcDecodeError, DbcRawValue, DbcSignalRaw},
+        signal::{DbcByteOrder, DbcDecodeError, DbcRawValue, DbcSignalLayout, DbcSignalRaw},
     },
     event::{ChannelId, Observed, RawEventId},
     SourceId,
@@ -75,6 +75,8 @@ pub(crate) fn find_message(
 pub(crate) struct SignalEntry {
     pub(crate) name: String,
     pub(crate) unit: String,
+    /// Position in the payload.
+    pub(crate) layout: DbcSignalLayout,
     pub(crate) outcome: Result<SignalValue, String>,
 }
 
@@ -85,6 +87,8 @@ pub(crate) struct SignalValue {
     /// Decoded physical value before display rounding.
     pub(crate) numeric: f64,
     pub(crate) raw: String,
+    /// Payload bits of the signal as hexadecimal.
+    pub(crate) raw_hex: String,
     pub(crate) label: Option<String>,
 }
 
@@ -161,6 +165,21 @@ fn format_raw(raw: DbcSignalRaw) -> String {
     }
 }
 
+/// Unscaled signal bits in hexadecimal, padded to the signal width. Negative
+/// values show their two's complement, floats their IEEE-754 bits.
+fn format_raw_hex(raw: DbcSignalRaw, layout: DbcSignalLayout) -> String {
+    let length = u32::from(layout.bit_length());
+    let bits = match raw {
+        DbcSignalRaw::Integer(DbcRawValue::Unsigned(value)) => value,
+        DbcSignalRaw::Integer(DbcRawValue::Signed(value)) => {
+            value as u64 & (u64::MAX >> (64 - length))
+        }
+        DbcSignalRaw::Float(value) if length == 32 => u64::from((value as f32).to_bits()),
+        DbcSignalRaw::Float(value) => value.to_bits(),
+    };
+    format!("0x{bits:0digits$X}", digits = length.div_ceil(4) as usize)
+}
+
 /// Decodes the active signals of `message` for `event`, at most `limit`.
 fn decode_message(
     message: &DbcMessage,
@@ -178,11 +197,13 @@ fn decode_message(
         .map(|outcome| SignalEntry {
             name: outcome.signal.name.clone(),
             unit: outcome.signal.unit.clone(),
+            layout: outcome.signal.layout,
             outcome: match outcome.result {
                 Ok(value) => Ok(SignalValue {
                     physical: format_physical(value.physical),
                     numeric: value.physical,
                     raw: format_raw(value.raw),
+                    raw_hex: format_raw_hex(value.raw, outcome.signal.layout),
                     label: value.label.map(str::to_owned),
                 }),
                 Err(error) => Err(describe_error(error)),
@@ -639,7 +660,6 @@ pub(crate) fn build_layout(
     rows: &[TraceRow<'_>],
     merged: &Merged<'_, '_>,
     slots: &[DbcSlot],
-    comparison_columns: bool,
 ) -> LineLayout {
     if !expansion.active() {
         return LineLayout::default();
@@ -653,7 +673,8 @@ pub(crate) fn build_layout(
         let estimate = estimated_child_lines(slots, row.event.channel, row.event.value.id());
         blocks.push(Block {
             merged_index: merged.position_of_frame(index),
-            children: expansion.child_count(&key, estimate) + usize::from(comparison_columns),
+            // One header line above the signals.
+            children: expansion.child_count(&key, estimate) + 1,
         });
     }
     LineLayout::new(blocks)
@@ -808,11 +829,57 @@ fn comparison_cells(current: &SignalEntry, previous: Result<&[SignalEntry], &str
     ]
 }
 
-/// Column widths of the signal comparison. The upper bound keeps the values
-/// next to their names and the delta on screen in wide tables.
-fn comparison_widths(width: f32) -> [f32; 4] {
-    let width = (width - DISCLOSURE_WIDTH * 2.0).clamp(480.0, 800.0);
-    [width * 0.3, width * 0.225, width * 0.225, width * 0.25]
+/// Headers and widths of the expanded signal table. The bounds keep the
+/// values next to their names and every column on screen in wide tables.
+fn signal_columns(width: f32, compare: bool) -> Vec<(&'static str, f32)> {
+    let width = width - DISCLOSURE_WIDTH * 2.0;
+    let (width, columns): (f32, &[(&str, f32)]) = if compare {
+        (
+            width.clamp(560.0, 1000.0),
+            &[
+                ("Signal", 0.23),
+                ("Previous", 0.17),
+                ("Current", 0.17),
+                ("Delta", 0.17),
+                ("Raw", 0.16),
+                ("Bits", 0.10),
+            ],
+        )
+    } else {
+        (
+            width.clamp(480.0, 800.0),
+            &[
+                ("Signal", 0.3),
+                ("Value", 0.3),
+                ("Raw", 0.25),
+                ("Bits", 0.15),
+            ],
+        )
+    };
+    columns
+        .iter()
+        .map(|&(label, share)| (label, share * width))
+        .collect()
+}
+
+/// Raw and Bits cells of one signal, each with its explanation on hover.
+fn raw_cells(entry: &SignalEntry) -> [(String, String); 2] {
+    let raw = match &entry.outcome {
+        Ok(value) => (value.raw_hex.clone(), format!("Raw value {}", value.raw)),
+        Err(error) => ("—".to_owned(), format!("Unavailable: {error}")),
+    };
+    let (start, length) = (entry.layout.start_bit(), entry.layout.bit_length());
+    let order = match entry.layout.byte_order() {
+        DbcByteOrder::Intel => "Intel (little endian)",
+        DbcByteOrder::Motorola => "Motorola (big endian)",
+    };
+    [
+        raw,
+        (
+            format!("{start}|{length}"),
+            format!("Start bit {start}, length {length} bit, {order}"),
+        ),
+    ]
 }
 
 /// Emphasis of one comparison cell.
@@ -824,7 +891,14 @@ enum CellStyle {
     Quiet,
 }
 
-fn comparison_cell(ui: &mut egui::Ui, width: f32, height: f32, text: &str, style: CellStyle) {
+fn signal_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    text: &str,
+    hover: &str,
+    style: CellStyle,
+) {
     let rich = match style {
         CellStyle::Header => egui::RichText::new(text).color(ui.visuals().weak_text_color()),
         CellStyle::Value => egui::RichText::new(text).monospace(),
@@ -832,16 +906,7 @@ fn comparison_cell(ui: &mut egui::Ui, width: f32, height: f32, text: &str, style
             .monospace()
             .color(ui.visuals().weak_text_color()),
     };
-    crate::aligned_cell(ui, width, height, rich, egui::Align::Min).on_hover_text(text);
-}
-
-/// Signal line with the values of all signals in one column (monospace).
-fn aligned_line(entry: &SignalEntry, line: &str, name_chars: usize) -> String {
-    let value = line
-        .strip_prefix(entry.name.as_str())
-        .and_then(|rest| rest.strip_prefix(" = "))
-        .unwrap_or(line);
-    format!("{:<name_chars$}   {value}", entry.name)
+    crate::aligned_cell(ui, width, height, rich, egui::Align::Min).on_hover_text(hover);
 }
 
 /// Draws the visible child lines belonging to one merged item. The frame
@@ -852,7 +917,8 @@ pub(crate) fn draw_children(
     row: &TraceRow<'_>,
     slots: &[DbcSlot],
     expansion: &mut Expansion,
-    comparison_width: Option<f32>,
+    width: f32,
+    compare: bool,
 ) -> ChildResponse {
     let event = row.event;
     let key = (event.id.source, row.first_sequence);
@@ -868,8 +934,8 @@ pub(crate) fn draw_children(
         return result;
     }
     let decoded = decode_frame(slots, event, MAX_CHILD_LINES + 1);
-    let widths = comparison_width.map(comparison_widths);
-    let previous = widths.map(|_| {
+    let columns = signal_columns(width, compare);
+    let previous = compare.then(|| {
         crate::trace_change::comparable_previous(row)
             .map(|event| decode_frame(slots, event, MAX_CHILD_LINES + 1))
             .map_err(|change| change.text())
@@ -896,12 +962,6 @@ pub(crate) fn draw_children(
         } => entries.as_slice(),
         _ => &[],
     };
-    let name_chars = entries
-        .iter()
-        .take(MAX_CHILD_LINES)
-        .map(|entry| entry.name.chars().count())
-        .max()
-        .unwrap_or(0);
     let selection_id = ui.make_persistent_id("trace-child-filter-source");
     let mut selection = ui
         .ctx()
@@ -912,24 +972,16 @@ pub(crate) fn draw_children(
     result.layout_changed = expansion.record_count(&key, text.len());
     let height = line_height(ui);
     for display_index in visible {
-        let index = if let Some(widths) = widths {
-            let Some(index) = display_index.checked_sub(1) else {
-                let id = ui.make_persistent_id(("signal-comparison-header", key));
-                let builder = row_builder(ui, id);
-                ui.scope_builder(builder, |ui| {
-                    ui.add_space(DISCLOSURE_WIDTH * 2.0);
-                    for (width, label) in widths
-                        .into_iter()
-                        .zip(["Signal", "Previous", "Current", "Delta"])
-                    {
-                        comparison_cell(ui, width, height, label, CellStyle::Header);
-                    }
-                });
-                continue;
-            };
-            index
-        } else {
-            display_index
+        let Some(index) = display_index.checked_sub(1) else {
+            let id = ui.make_persistent_id(("signal-header", key));
+            let builder = row_builder(ui, id);
+            ui.scope_builder(builder, |ui| {
+                ui.add_space(DISCLOSURE_WIDTH * 2.0);
+                for &(label, width) in &columns {
+                    signal_cell(ui, width, height, label, label, CellStyle::Header);
+                }
+            });
+            continue;
         };
         let id = ui.make_persistent_id(("signal-child", key, index));
         let builder = row_builder(ui, id);
@@ -939,16 +991,12 @@ pub(crate) fn draw_children(
             let width = ui.available_width().max(120.0);
             if index < entries.len().min(MAX_CHILD_LINES) {
                 let entry = &entries[index];
-                let (name, name_width) = match widths {
-                    Some(widths) => (entry.name.clone(), widths[0]),
-                    None => (aligned_line(entry, line, name_chars), width),
-                };
                 let response = ui
                     .add_sized(
-                        [name_width, height],
+                        [columns[0].1, height],
                         egui::Button::selectable(
                             selection.revision == revision && selection.contains(index),
-                            egui::RichText::new(name).monospace(),
+                            egui::RichText::new(&entry.name).monospace(),
                         )
                         // An empty trailing part pushes the name to the left.
                         .right_text("")
@@ -959,11 +1007,7 @@ pub(crate) fn draw_children(
                     .on_hover_text(
                         "Ctrl/Shift to select signals; drag to a Trace filter, Graphics or Numeric",
                     )
-                    .accessible_name(if widths.is_some() {
-                        entry.name.as_str()
-                    } else {
-                        line
-                    });
+                    .accessible_name(line);
                 if response.clicked() || response.drag_started() {
                     selection.reset_if_changed(revision);
                     selection.respond(ui, &response, index, target);
@@ -974,20 +1018,32 @@ pub(crate) fn draw_children(
                         result.signal_selected = true;
                     }
                 }
-                if let Some(widths) = widths {
-                    let cells = comparison_cells(entry, previous_entries);
-                    let unchanged = cells[0] == cells[1] && !cells[2].contains("raw changed");
-                    for (index, (width, text)) in
-                        widths[1..].iter().copied().zip(&cells).enumerate()
-                    {
-                        // The current value always stays fully readable.
-                        let style = if index == 0 || (index == 2 && unchanged) {
-                            CellStyle::Quiet
-                        } else {
-                            CellStyle::Value
-                        };
-                        comparison_cell(ui, width, height, text, style);
-                    }
+                let mut cells: Vec<(String, String, CellStyle)> = Vec::with_capacity(5);
+                if compare {
+                    let texts = comparison_cells(entry, previous_entries);
+                    let unchanged = texts[0] == texts[1] && !texts[2].contains("raw changed");
+                    // The current value always stays fully readable.
+                    let delta = if unchanged {
+                        CellStyle::Quiet
+                    } else {
+                        CellStyle::Value
+                    };
+                    let styles = [CellStyle::Quiet, CellStyle::Value, delta];
+                    cells.extend(
+                        texts
+                            .into_iter()
+                            .zip(styles)
+                            .map(|(text, style)| (text.clone(), text, style)),
+                    );
+                } else {
+                    let value = comparison_value(entry, false);
+                    cells.push((value.clone(), value, CellStyle::Value));
+                }
+                let [raw, bits] = raw_cells(entry);
+                cells.push((raw.0, raw.1, CellStyle::Value));
+                cells.push((bits.0, bits.1, CellStyle::Quiet));
+                for (&(_, width), (text, hover, style)) in columns[1..].iter().zip(&cells) {
+                    signal_cell(ui, width, height, text, hover, *style);
                 }
             } else {
                 crate::aligned_cell(
