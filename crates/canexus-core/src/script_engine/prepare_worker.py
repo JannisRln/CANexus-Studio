@@ -15,6 +15,7 @@ def _prepare():
             raise RuntimeError("measurement hooks are frozen after preparation")
         if not callable(function) or len(hooks[kind]) >= _MAX_HOOKS:
             raise ValueError("invalid or excessive measurement hooks")
+        _EventRegistry._validate_handler(function)
         hooks[kind].append(function)
         return function
 
@@ -40,10 +41,10 @@ def _prepare():
         sys.modules[module.__name__] = module
         exec(code, module.__dict__)
         for hook in tuple(hooks["prepare"]):
-            hook()
+            _EventRegistry._invoke(hook)
         if plan["warmup"]:
             for hook in tuple(hooks["warmup"]):
-                hook()
+                _EventRegistry._invoke(hook)
         frozen = True
         _call("prepare_ready", {
             "source_sha256": digest,
@@ -56,6 +57,7 @@ def _prepare():
         })
     except BaseException as error:
         detail = "".join(traceback.format_exception(error, limit=8))
+        detail += f"Script: {os.path.basename(script)[:128]}"
         detail = detail.encode("utf-8", errors="replace")[-512:].decode(
             "utf-8", errors="ignore"
         )
@@ -64,7 +66,7 @@ def _prepare():
     # The host installed the exact session binding before replying to Ready.
     # No application-controlled compile/import/startup occurs after the barrier.
     for hook in tuple(hooks["start"]):
-        hook()
+        _EventRegistry._invoke(hook)
 
 
 _prepare()

@@ -1,0 +1,7 @@
+{
+  "channels": {"CAN1": "engine.dbc"},
+  "frames": [
+    {"channel": "CAN1", "can_id": 291, "data": [42]},
+    {"channel": "CAN1", "can_id": 291, "data": [60]}
+  ]
+}

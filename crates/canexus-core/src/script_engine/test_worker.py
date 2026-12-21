@@ -88,6 +88,8 @@ def _execute_tests():
                 result = function(canexus=sdk)
             else:
                 raise TypeError("test must accept no arguments or the canexus fixture")
+            if inspect.iscoroutine(result):
+                result.close()
             if result is not None:
                 raise TypeError("test functions must return None")
             outcome = "passed"
