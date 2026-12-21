@@ -2,14 +2,18 @@
 
 ## DEV-025 — Trace table readability and default columns (2026-12-21)
 
-- In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-059/060.
+- In Progress; owner/session: Claude Code session; branch `claude/dazzling-wright-w9qxek`; base `cb52c05`. Scope: Trace table drawing in `main.rs`, `trace_profile.rs`, `trace_signals.rs`, `trace_bus_events.rs`, `workspace_layout.rs` (REQ-TRACE-003/004/062/063). Behavior: [semantic Trace](DEV-025-semantic-trace.md), DEV-DEC-060/061.
 - Expanded rows also show the raw hexadecimal value and bit position of each signal; `DbcSignalLayout` gained `start_bit()` and `byte_order()`.
 - Local Linux (1.100.0): workspace Clippy with `-D warnings` and tests (2832 passed, 61 ignored), project-state check. X11 `--trace-filters` passed (one earlier run failed without captured events while the workspace build ran in parallel; two runs without load passed). The `--trace-columns`, `--trace-preferences` and default X11 workflows fail in this container on unchanged main as well; `--trace-columns` passed in a reduced copy without one width drag and the live capture step.
 - Remaining: native Linux/Windows CI, manual keyboard/screen-reader check of the new selection cell, light theme and comfortable density review.
 
+## DEV-014 — Hardware signal generator (In Progress)
+
+Codex on `feat/DEV-014-hardware-generator`, base `cb52c05`, owns Send panel, TX engine and capture regression coverage for REQ-GEN-001/004/005/006. Depends on DEV-010/012/017 adapter and service contracts. Linux Rust 1.100.0 desktop generator tests passed (6), as did all 5 capture tests with the native mock ABI, including a DBC value of 42 on the second of two channels. Physical bench acceptance remains open.
+
 ## DEV-014 — Signal Generator lifecycle (In Progress)
 
-Codex on `feat/DEV-014-generator-lifecycle`, base `94d81db5`, owns core transmit, Send engine and editor for REQ-GEN-001–009. Reuses DEV-011/012 codec and scheduler. Native acceptance and integration pending.
+Codex on `feat/DEV-014-generator-lifecycle`, base `94d81db5`, owns core transmit, Send engine and editor for REQ-GEN-001–009. Reuses DEV-011/012 codec and scheduler. Merged in #528 at `febd43bb`. Windows and Linux CI and native workflows passed on the PR and main.
 Linux isolated core workspace (same sources and locked dependency versions), Rust 1.100.0. `cargo test --offline -p canexus-core --lib --test transmit_scheduler` passed 330 unit and 28 integration tests, 22 ignored. Clippy with `-D warnings` passed for these targets. See [generator guide](DEV-014-signal-generator.md) for behavior and remaining gates.
 
 
@@ -1466,3 +1470,11 @@ Integration candidate: prior combined head `8636376f` failed only the two report
 - XCP DAQ raw-recording replay (DEV-DEC-049, REQ-MEAS-019/028), owner/session: Claude Code, branch `feat/DEV-044-xcp-daq-replay-context`, base `c6a0557`. Owned: `measurement/xcp_replay.rs`, replay timeline submission in `measurement/runtime.rs`, context hand-off in `send_engine/xcp.rs`, `capture.rs`, `recording_controller.rs` and replay in `offline_source.rs`. Linux Rust 1.100.0: fmt, workspace Clippy `-D warnings` and `cargo test --locked --workspace --all-targets` (2774 passed, 0 failed). Native GUI, real ECU recording and reference throughput not run.
 - ADR-008 acceptance cases 11 and 13 (REQ-MEAS-011–017/022), owner/session: Claude Code, branch `feat/DEV-044-decoder-gap-recovery`, stacked on #519. Passive decoder marks input loss with `MeasurementReading::Gap` and new `Counters::discontinuities`; XCP capture loss yields unavailable series. Case 16 remains covered by service lifecycle and device-close tests only; Studio end-to-end close-under-load responsiveness is not automated. Linux Rust 1.100.0: fmt, workspace Clippy `-D warnings`, workspace tests 2776 passed, 0 failed.
 - Lossless decoder input (DEV-DEC-050, REQ-MEAS-017/029, REQ-CORE-003/006), owner/session: Claude Code, branch `feat/DEV-044-decoder-history-cursor`, base `8ddcd40`. Owned: `ingest.rs` (`WeakBatch`), `measurement/runtime.rs` (decode queue, batch input, replay backpressure, drain) and capture wiring in `capture.rs`. Tests: weak batch releases budget, live burst of 80,000 frames with stalled decoder (2.4 times the former queue) without loss, retention release becomes a gap, replay waits instead of dropping, Studio virtual capture with 1 s decoder stall decodes every frame. Reference-throughput and Ethernet evidence not run.
+
+## DEV-042 worker completion
+Codex on `feat/DEV-042-worker-completion` from `94d81db` owns the Python worker changes, regression fixtures and Script engine CI discovery for REQ-SCR-015/028/030/035. Existing IPC remains unchanged. Single-channel and typed batch callbacks now share the synchronous handler checks used by multi-channel delivery. Preparation rejects deferred hooks and reports the script name. Test cases returning coroutines remain errors and release the coroutine.
+
+Linux CPython 3.12.14 passed 18 Python worker tests, 44 core script tests and 6 CLI integration tests. The required NumPy buffer rerun passed with 2.3.5. Pending independent review, Windows/Linux CI on the merge revision and broader DEV-042 desktop, hardware and performance qualification. No requirement promotion.
+
+## DEV-042 offline preflight
+Codex on feat/DEV-042-offline-preflight from 9f17003 owns the offline Python tool, worker bootstrap and regression tests (REQ-SCR-014/028/030). Linux CPython 3.12 passed 22 Python tests including DBC decoding with cantools 46.0.0, 44 core script tests and 6 CLI tests. The offline example decoded 22 and 31 km/h. Pending review and Windows CI. Manual fixture-based CLI only, with no automatic desktop gate or hardware qualification.
