@@ -823,12 +823,16 @@ impl Controller {
                         };
                         d.decode(event, list, first_pid, ecu_timestamp, bytes)?;
                     }
-                    if first && list == 0 {
-                        if stream.history.len() == HISTORY {
-                            stream.history.pop_front();
+                    if first {
+                        // Raw history and the latest packet follow list 0;
+                        // the count covers every list.
+                        if list == 0 {
+                            if stream.history.len() == HISTORY {
+                                stream.history.pop_front();
+                            }
+                            stream.history.push_back((event.id.sequence, event.value));
+                            stream.latest = Some(event.value);
                         }
-                        stream.history.push_back((event.id.sequence, event.value));
-                        stream.latest = Some(event.value);
                         stream.packets = stream.packets.saturating_add(1);
                     }
                     continue;

@@ -125,6 +125,8 @@ pub(crate) struct EcuMeasurements {
     /// Definitions of the last update, in identity order.
     definitions: Vec<EcuDefinition>,
     request: Option<Request>,
+    /// XCP signals shown in the last update, for the ECU setup.
+    shown: Vec<XcpSignalKey>,
 }
 
 /// Inputs of one update.
@@ -210,10 +212,24 @@ fn assess(
     let revision = project
         .elf_revision(index)
         .ok_or_else(|| setup("The firmware is not loaded yet."))?;
-    let event = definition
-        .daq
-        .event
-        .ok_or_else(|| setup("Set the DAQ event channel in the ECU setup."))?;
+    // One DAQ list per rate (event channel); signals without their own rate
+    // use the ECU's default event.
+    let events = signals
+        .iter()
+        .map(|key| definition.daq.event_of(key.name()))
+        .collect::<Option<Vec<u16>>>()
+        .ok_or_else(|| setup("Set the default DAQ rate (event channel) in the ECU setup."))?;
+    let event = *events.iter().min().expect("at least one signal");
+    let mut distinct = events.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() > canexus_core::xcp::dynamic_daq::MAX_LISTS {
+        return Err(setup(&format!(
+            "The shown signals use {} rates; dynamic DAQ supports at most {} per ECU.",
+            distinct.len(),
+            canexus_core::xcp::dynamic_daq::MAX_LISTS
+        )));
+    }
     let mapping = dynamic::ecu_ranges(&definition.daq.ranges).map_err(setup)?;
     let identity = match definition.identity {
         IdentityContract::Epk {
@@ -262,6 +278,7 @@ fn assess(
             route,
             mapping,
             ieee: definition.daq.ieee754,
+            events,
         },
         channel,
         signals,
@@ -269,6 +286,20 @@ fn assess(
 }
 
 impl EcuMeasurements {
+    /// Qualified paths of the signals of `ecu` shown in plots and value
+    /// displays, sorted and unique.
+    pub(crate) fn shown_paths(&self, ecu: &str) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .shown
+            .iter()
+            .filter(|key| key.ecu().map(|key| key.as_str()) == Some(ecu))
+            .map(|key| key.name().to_owned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     /// Re-evaluates every ECU and issues at most the commands this frame
     /// needs. Called once per frame with the current capture link.
     pub(crate) fn update(&mut self, ctx: &egui::Context, inputs: Inputs<'_>) {
@@ -290,6 +321,7 @@ impl EcuMeasurements {
             .unwrap_or_default();
         self.ecus
             .retain(|id, _| self.definitions.iter().any(|d| d.id == *id));
+        self.shown.clone_from(&inputs.shown);
         let now = Instant::now();
         for definition in &self.definitions {
             let ecu = self.ecus.entry(definition.id.clone()).or_default();
@@ -654,9 +686,21 @@ fn details(
     }
     if let Some((_, signals)) = &ecu.sent {
         ui.collapsing(format!("{} signals", signals.len()), |ui| {
-            for key in signals {
-                ui.monospace(key.name());
-            }
+            egui::Grid::new(("ecu-signal-rates", &definition.id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for key in signals {
+                        ui.monospace(key.name());
+                        ui.weak(
+                            definition
+                                .daq
+                                .event_of(key.name())
+                                .map(|event| definition.daq.event_name(event))
+                                .unwrap_or_default(),
+                        );
+                        ui.end_row();
+                    }
+                });
         });
     }
     ui.separator();

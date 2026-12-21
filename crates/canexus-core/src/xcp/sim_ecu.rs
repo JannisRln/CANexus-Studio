@@ -332,7 +332,7 @@ impl SimEcu {
             let list = &mut self.lists.as_mut().expect("lists")[index];
             list.next_us = at + period;
             list.cycles += 1;
-            if list.cycles % u64::from(list.prescaler.max(1)) != 0 {
+            if !list.cycles.is_multiple_of(u64::from(list.prescaler.max(1))) {
                 continue;
             }
             let lists = self.lists.as_ref().expect("lists");

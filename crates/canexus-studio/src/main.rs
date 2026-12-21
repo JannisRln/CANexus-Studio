@@ -6618,7 +6618,8 @@ impl App {
                     }
                     SetupSection::Ecus => {
                         let measuring = self.capture.is_some();
-                        self.ecu_setup.ui(ui, &mut self.project, measuring);
+                        self.ecu_setup
+                            .ui(ui, &mut self.project, measuring, &self.ecu_measure);
                     }
                     SetupSection::Recording => self.recording.setup(ui),
                     SetupSection::History => {

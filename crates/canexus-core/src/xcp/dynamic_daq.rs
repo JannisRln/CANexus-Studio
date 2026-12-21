@@ -252,12 +252,15 @@ pub(super) struct Transaction {
 /// timestamp: pack first a signal that fits next to it; the others keep
 /// their order. Entries carry their signal ID, so decoding does not depend
 /// on this order.
+/// Entries per ODT and their mapped scalars, in ODT order.
+type Packed = (Vec<Vec<Entry>>, Vec<Vec<MappedScalar>>);
+
 fn pack(
     targets: &[&Target],
     capacity: usize,
     timestamp: usize,
     resolution: ResolutionInfo,
-) -> Result<(Vec<Vec<Entry>>, Vec<Vec<MappedScalar>>), daq::Error> {
+) -> Result<Packed, daq::Error> {
     let mut entries: Vec<Vec<Entry>> = vec![Vec::new()];
     let mut mapped: Vec<Vec<MappedScalar>> = vec![Vec::new()];
     let mut used = 1 + timestamp;

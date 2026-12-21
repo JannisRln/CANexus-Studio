@@ -63,6 +63,10 @@ struct Form {
     ieee754: bool,
     timestamp: bool,
     ranges: Vec<Range>,
+    /// Named event channels offered as rates.
+    events: Vec<xcp_ecu::DaqEvent>,
+    /// Event channel per signal path; other signals use `event`.
+    rates: std::collections::BTreeMap<String, u16>,
     error: Option<String>,
 }
 
@@ -133,6 +137,8 @@ impl Form {
                     ecu_start: range.ecu_start.map(hex).unwrap_or_default(),
                 })
                 .collect(),
+            events: ecu.daq.events.clone(),
+            rates: ecu.daq.rates.clone(),
             error: None,
         }
     }
@@ -269,6 +275,27 @@ impl Form {
         if !ranges.is_empty() {
             daq.insert("ranges".into(), Value::Array(ranges));
         }
+        if !self.events.is_empty() {
+            let events = self
+                .events
+                .iter()
+                .map(|event| {
+                    let mut entry = Table::new();
+                    entry.insert("id".into(), Value::Integer(event.id.into()));
+                    entry.insert("name".into(), Value::String(event.name.trim().into()));
+                    Value::Table(entry)
+                })
+                .collect();
+            daq.insert("events".into(), Value::Array(events));
+        }
+        if !self.rates.is_empty() {
+            let rates = self
+                .rates
+                .iter()
+                .map(|(path, event)| (path.clone(), Value::Integer((*event).into())))
+                .collect();
+            daq.insert("rates".into(), Value::Table(rates));
+        }
         table.insert("daq".into(), Value::Table(daq));
         let text = toml::to_string(&table).map_err(|error| error.to_string())?;
         xcp_ecu::parse_ecu(&self.id, &text).map_err(|error| {
@@ -297,7 +324,13 @@ impl EcuSetup {
     }
 
     /// Shows the ECU list and the editor of the selected ECU.
-    pub(crate) fn ui(&mut self, ui: &mut egui::Ui, project: &mut ProjectUi, measuring: bool) {
+    pub(crate) fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut ProjectUi,
+        measuring: bool,
+        measurements: &super::measure::EcuMeasurements,
+    ) {
         let Some(opened) = project.open_project() else {
             ui.label("Open a project to configure its ECUs.");
             return;
@@ -413,7 +446,8 @@ impl EcuSetup {
                 "Changes apply to the next measurement after Save Project; a running DAQ keeps its configuration.",
             );
         }
-        form_ui(ui, form, &channels, &directory);
+        let shown = measurements.shown_paths(&id);
+        form_ui(ui, form, &channels, &directory, &shown);
         // Compare meaning, not formatting: key order and implicit defaults
         // are no change.
         let parsed = |table: &Table| {
@@ -471,7 +505,186 @@ impl EcuSetup {
     }
 }
 
-fn form_ui(ui: &mut egui::Ui, form: &mut Form, channels: &[String], directory: &std::path::Path) {
+/// Label of an event channel: its name and number.
+fn event_label(events: &[xcp_ecu::DaqEvent], id: u16) -> String {
+    events.iter().find(|event| event.id == id).map_or_else(
+        || format!("Event {id}"),
+        |event| format!("{} (event {id})", event.name),
+    )
+}
+
+/// Rates: named event channels, the default rate and the rate per signal.
+/// Each rate in use becomes one DAQ list on the ECU.
+fn rates_ui(ui: &mut egui::Ui, form: &mut Form, shown: &[String]) {
+    ui.label("Rates").on_hover_text(
+        "Event channels of the ECU (A2L EVENT), e.g. its 1 ms, 10 ms and 100 ms tasks. Each rate in use is measured as its own DAQ list.",
+    );
+    let mut remove = None;
+    for (index, event) in form.events.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.small("Event");
+            ui.add(egui::DragValue::new(&mut event.id).range(0..=u16::MAX));
+            ui.small("Name");
+            ui.add_sized(
+                [120.0, ui.spacing().interact_size.y],
+                egui::TextEdit::singleline(&mut event.name)
+                    .char_limit(64)
+                    .hint_text("10 ms"),
+            );
+            if ui
+                .add(crate::toolbar_icons::icon_button(
+                    ToolbarIcon::Close,
+                    "Remove rate",
+                ))
+                .clicked()
+            {
+                remove = Some(index);
+            }
+        });
+    }
+    if let Some(index) = remove {
+        let id = form.events.remove(index).id;
+        form.rates.retain(|_, event| *event != id);
+    }
+    if form.events.len() < xcp_ecu::MAX_DAQ_EVENTS
+        && ui
+            .add(crate::toolbar_icons::icon_button(
+                ToolbarIcon::Add,
+                "Add rate",
+            ))
+            .clicked()
+    {
+        let id = (0..=u16::MAX)
+            .find(|id| form.events.iter().all(|event| event.id != *id))
+            .unwrap_or_default();
+        form.events.push(xcp_ecu::DaqEvent {
+            id,
+            name: format!("Event {id}"),
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Default rate")
+            .on_hover_text("Used by every signal without its own rate.");
+        if form.events.is_empty() {
+            ui.add(
+                egui::TextEdit::singleline(&mut form.event)
+                    .char_limit(5)
+                    .desired_width(60.0)
+                    .hint_text("event, e.g. 0"),
+            );
+        } else {
+            let current = form.event.trim().parse::<u16>().ok();
+            egui::ComboBox::from_id_salt("ecu-setup-default-rate")
+                .selected_text(
+                    current.map_or_else(|| "Choose".to_owned(), |id| event_label(&form.events, id)),
+                )
+                .show_ui(ui, |ui| {
+                    for event in &form.events {
+                        if ui
+                            .selectable_label(
+                                current == Some(event.id),
+                                event_label(&form.events, event.id),
+                            )
+                            .clicked()
+                        {
+                            form.event = event.id.to_string();
+                        }
+                    }
+                });
+        }
+    });
+    // Shown signals first, then configured rates of signals not shown now.
+    let mut paths: Vec<&str> = shown.iter().map(String::as_str).collect();
+    let hidden: Vec<String> = form
+        .rates
+        .keys()
+        .filter(|path| !shown.contains(path))
+        .cloned()
+        .collect();
+    if paths.is_empty() && hidden.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                "Signal rates appear here once signals of this ECU are in a plot or value display.",
+            )
+            .small()
+            .color(ui.visuals().weak_text_color()),
+        );
+        return;
+    }
+    paths.extend(hidden.iter().map(String::as_str));
+    let default = form.event.trim().parse::<u16>().ok();
+    let default_text = default.map_or_else(
+        || "Default (not set)".to_owned(),
+        |id| format!("Default · {}", event_label(&form.events, id)),
+    );
+    let mut forget = None;
+    egui::Grid::new("ecu-setup-signal-rates")
+        .num_columns(3)
+        .striped(true)
+        .show(ui, |ui| {
+            for path in paths {
+                let visible = shown.iter().any(|other| other == path);
+                let text = egui::RichText::new(path).monospace();
+                ui.label(if visible { text } else { text.weak() })
+                    .on_hover_text(if visible {
+                        "Shown in a plot or value display"
+                    } else {
+                        "Not shown at the moment; its rate is kept"
+                    });
+                let current = form.rates.get(path).copied();
+                let mut choice = current;
+                egui::ComboBox::from_id_salt(("ecu-setup-rate", path))
+                    .selected_text(
+                        current.map_or_else(
+                            || default_text.clone(),
+                            |id| event_label(&form.events, id),
+                        ),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut choice, None, default_text.clone());
+                        for event in &form.events {
+                            ui.selectable_value(
+                                &mut choice,
+                                Some(event.id),
+                                event_label(&form.events, event.id),
+                            );
+                        }
+                    });
+                if choice != current {
+                    match choice {
+                        Some(id) => {
+                            form.rates.insert(path.to_owned(), id);
+                        }
+                        None => {
+                            form.rates.remove(path);
+                        }
+                    }
+                }
+                if !visible
+                    && ui
+                        .add(crate::toolbar_icons::icon_button(
+                            ToolbarIcon::Close,
+                            "Forget this rate",
+                        ))
+                        .clicked()
+                {
+                    forget = Some(path.to_owned());
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(path) = forget {
+        form.rates.remove(&path);
+    }
+}
+
+fn form_ui(
+    ui: &mut egui::Ui,
+    form: &mut Form,
+    channels: &[String],
+    directory: &std::path::Path,
+    shown: &[String],
+) {
     components::section(ui, None, ToolbarIcon::Plugin, "Firmware", None, |ui| {
         components::text_field(
             ui,
@@ -615,16 +828,10 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, channels: &[String], directory: &
         .on_hover_text(
             "With the measurement: DAQ starts when the measurement starts and retries while the ECU does not answer. Manually: start it from the ECU chip in the status bar.",
         );
+            rates_ui(ui, form, shown);
             egui::Grid::new("ecu-setup-daq")
                 .num_columns(4)
                 .show(ui, |ui| {
-                    ui.label("Event channel");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut form.event)
-                            .char_limit(5)
-                            .desired_width(60.0)
-                            .hint_text("e.g. 0"),
-                    );
                     ui.label("Prescaler");
                     ui.add(egui::DragValue::new(&mut form.prescaler).range(1..=255));
                     ui.end_row();
@@ -748,6 +955,30 @@ mod tests {
         form.ranges[1].length = "64".into();
         form.master = "xyz".into();
         assert!(form.table().unwrap_err().contains("Master CAN ID"));
+    }
+
+    #[test]
+    fn signal_rates_and_events_are_written_and_validated() {
+        let mut form = form();
+        form.rates.insert("vehicle_speed_kmh".into(), 2);
+        form.rates.remove("battery_voltage_v");
+        let edited = form.table().unwrap();
+        let ecu = xcp_ecu::parse_ecu("demo_ecu", &toml::to_string(&edited).unwrap()).unwrap();
+        assert_eq!(ecu.daq.event_of("vehicle_speed_kmh"), Some(2));
+        assert_eq!(ecu.daq.event_of("battery_voltage_v"), Some(0));
+        assert_eq!(ecu.daq.events.len(), 3);
+        // Two rates on the same event channel are refused.
+        form.events[1].id = 0;
+        assert!(form.table().unwrap_err().contains("daq.events.id"));
+        form.events[1].id = 1;
+        form.events[1].name = " ".into();
+        assert!(form.table().unwrap_err().contains("daq.events.name"));
+        // Without named rates and rates nothing extra is written.
+        form.events.clear();
+        form.rates.clear();
+        let edited = form.table().unwrap();
+        let daq = edited["daq"].as_table().unwrap();
+        assert!(!daq.contains_key("events") && !daq.contains_key("rates"));
     }
 
     #[test]
