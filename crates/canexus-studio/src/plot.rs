@@ -10,12 +10,15 @@ use crate::toolbar_icons::{compact_icon, ToolbarIcon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use canexus_core::{
     can::{CanFrame, CanId},
     event::{Observed, RawEventId},
-    measurement::{MeasurementObjectKey as SignalKey, MeasurementReading, MeasurementScalar},
+    measurement::{
+        runtime::Bus, MeasurementObjectKey as SignalKey, MeasurementReading, MeasurementScalar,
+    },
     statistics::{summarize, SampleStatistics},
     time::{EventTimestamp, TimestampQuality},
 };
@@ -35,6 +38,17 @@ const MAX_SPAN_S: f64 = 1e6;
 const DEFAULT_FOLLOW_WINDOW_S: f64 = 30.0;
 /// Gutter for the Y-axis title and tick labels.
 const LEFT_MARGIN: f32 = 76.0;
+/// Strip below the plot that shows all retained data.
+const OVERVIEW_HEIGHT: f32 = 36.0;
+const OVERVIEW_GAP: f32 = 4.0;
+/// Shorter plots keep their height instead of showing the overview.
+const MIN_HEIGHT_WITH_OVERVIEW: f32 = 150.0;
+/// The overview reads the complete history, so it refreshes less often.
+const OVERVIEW_INTERVAL: Duration = Duration::from_millis(250);
+/// Pointer distance at which cursors and window edges can be grabbed.
+const GRAB_DISTANCE: f32 = 6.0;
+/// Wheel distance that one press of `+` or `-` stands for.
+const KEY_ZOOM: f32 = 200.0;
 /// Largest pointer distance at which a click selects a trace.
 const TRACE_HIT_DISTANCE: f32 = 8.0;
 const BOTTOM_MARGIN: f32 = 20.0;
@@ -375,6 +389,15 @@ pub(crate) struct BindingDisplay {
     pub(crate) settings: SignalDisplay,
 }
 
+fn enabled() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Signature required by serde.
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
 /// Plot preferences, independent of the current data epoch.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -384,6 +407,9 @@ pub(crate) struct PlotPreferences {
     pub(crate) follow_window: f64,
     #[serde(default, skip_serializing_if = "LegendSide::is_default")]
     pub(crate) legend: LegendSide,
+    /// Shows the strip with the complete retained time range.
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub(crate) overview: bool,
     /// Decimal precision for Numeric Display; absent means automatic formatting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) numeric_precision: Option<usize>,
@@ -400,6 +426,7 @@ impl Default for PlotPreferences {
             follow: true,
             follow_window: DEFAULT_FOLLOW_WINDOW_S,
             legend: LegendSide::default(),
+            overview: true,
             numeric_precision: None,
             bindings: Vec::new(),
             binding_display: Vec::new(),
@@ -434,6 +461,61 @@ impl PlotPreferences {
     }
 }
 
+/// What a pointer drag inside the plot changes, fixed when it starts.
+#[derive(Clone, Debug, PartialEq)]
+enum PlotDrag {
+    /// Moves the time range.
+    Time,
+    /// Moves the value range of one signal.
+    Values(SignalKey),
+    /// Selects the area to zoom into, from this corner.
+    Area(Pos2),
+    /// Moves measurement cursor A.
+    CursorA,
+    /// Moves measurement cursor B.
+    CursorB,
+}
+
+/// Part of the overview window held by the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Grab {
+    Start,
+    End,
+    /// Whole window, held this many seconds after its start.
+    Window(f64),
+}
+
+impl Grab {
+    /// Window after moving the held part to time `t`. The whole window stays
+    /// inside `extent` while it fits.
+    fn apply(self, view: (f64, f64), extent: (f64, f64), t: f64) -> (f64, f64) {
+        match self {
+            Self::Start => (t.min(view.1 - MIN_SPAN_S), view.1),
+            Self::End => (view.0, t.max(view.0 + MIN_SPAN_S)),
+            Self::Window(offset) => {
+                let span = view.1 - view.0;
+                let mut start = t - offset;
+                if span <= extent.1 - extent.0 {
+                    start = start.clamp(extent.0, (extent.1 - span).max(extent.0));
+                }
+                (start, start + span)
+            }
+        }
+    }
+}
+
+/// Decimated traces of the complete retained history.
+#[derive(Debug)]
+struct Overview {
+    generation: Option<u64>,
+    columns: usize,
+    extent: (f64, f64),
+    series: Vec<SeriesId>,
+    traces: Vec<Trace>,
+    built: Instant,
+    cost: Duration,
+}
+
 /// User-controlled plot view state.
 #[derive(Debug)]
 pub struct PlotState {
@@ -447,7 +529,12 @@ pub struct PlotState {
     pub legend: LegendSide,
     legend_width: f32,
     /// Signal chosen by the user; see [`PlotState::active_index`].
-    active: Option<SignalKey>,
+    active: Option<SeriesId>,
+    drag: Option<PlotDrag>,
+    /// Shows the strip with the complete retained time range.
+    pub show_overview: bool,
+    overview: Option<Overview>,
+    overview_grab: Option<Grab>,
     /// Explicit view when not following; `None` fits all data.
     pub view: Option<(f64, f64)>,
     cursor_t: Option<f64>,
@@ -472,6 +559,10 @@ impl Default for PlotState {
             legend: LegendSide::default(),
             legend_width: LEGEND_WIDTH,
             active: None,
+            drag: None,
+            show_overview: true,
+            overview: None,
+            overview_grab: None,
             view: None,
             cursor_t: None,
             measurement: None,
@@ -561,6 +652,7 @@ impl PlotState {
             follow: self.follow,
             follow_window: self.follow_window,
             legend: self.legend,
+            overview: self.show_overview,
             numeric_precision: None,
             bindings: Vec::new(),
             binding_display: Vec::new(),
@@ -575,6 +667,7 @@ impl PlotState {
         self.follow = preferences.follow;
         self.follow_window = preferences.follow_window;
         self.legend = preferences.legend;
+        self.show_overview = preferences.overview;
     }
 
     fn sync_generation(&mut self, generation: u64) {
@@ -650,10 +743,10 @@ impl PlotState {
         self.manual_y.clear();
     }
 
-    /// Handles the plain `B` and `F` keys for the plot under the pointer, or
+    /// Handles the plain `B`, `F`, `+` and `-` keys for the plot under the pointer, or
     /// the one with keyboard focus. Any other focused widget, such as a text
     /// field, keeps its keys.
-    fn handle_keys(&mut self, ui: &egui::Ui, body: Rect, plot: egui::Id) {
+    fn handle_keys(&mut self, ui: &egui::Ui, body: Rect, plot: egui::Id, view: (f64, f64)) {
         let active = match ui.memory(|memory| memory.focused()) {
             Some(focused) => focused == plot,
             None => ui.rect_contains_pointer(body),
@@ -673,7 +766,14 @@ impl PlotState {
         if fit {
             self.fit_signals();
         }
-        if bands || fit {
+        let steps = ui.input_mut(|input| {
+            let mut count = |key| input.count_and_consume_key(egui::Modifiers::NONE, key) as f32;
+            count(egui::Key::Plus) + count(egui::Key::Equals) - count(egui::Key::Minus)
+        });
+        if steps != 0.0 {
+            self.zoom_time(view, 0.5, steps * KEY_ZOOM);
+        }
+        if bands || fit || steps != 0.0 {
             // This frame is already painted with the previous arrangement.
             ui.ctx().request_repaint();
         }
@@ -706,11 +806,30 @@ pub struct Trace {
     pub y: Option<(f64, f64)>,
 }
 
+impl Trace {
+    fn new(color: usize, samples: &[Sample], view: (f64, f64), columns: usize) -> Self {
+        let points = decimate(samples, view.0, view.1, columns);
+        let y = points.iter().filter(|point| !is_gap(point)).fold(
+            None,
+            |acc: Option<(f64, f64)>, point| {
+                Some(acc.map_or((point.v, point.v), |(lo, hi)| {
+                    (lo.min(point.v), hi.max(point.v))
+                }))
+            },
+        );
+        Self { color, points, y }
+    }
+}
+
 /// Legend line of one signal.
 #[derive(Debug)]
 pub struct LegendEntry {
     /// Signal identity.
     pub key: SignalKey,
+    /// Bus the samples came from; `None` before the first sample.
+    bus: Option<Bus>,
+    /// Signal name, with its bus when the same signal arrives on several.
+    label: String,
     /// Palette slot.
     pub color: usize,
     /// `Message.Signal [unit]`.
@@ -729,6 +848,19 @@ pub struct LegendEntry {
     pub evicted: u64,
     /// Latest value freshness.
     pub freshness: Freshness,
+}
+
+/// One plotted series: the same signal may arrive on several buses.
+type SeriesId = (SignalKey, Option<Bus>);
+
+impl LegendEntry {
+    fn id(&self) -> SeriesId {
+        (self.key.clone(), self.bus)
+    }
+
+    fn is(&self, id: &SeriesId) -> bool {
+        self.key == id.0 && self.bus == id.1
+    }
 }
 
 /// Everything the painter needs for one frame.
@@ -949,6 +1081,8 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         );
         legend.push(LegendEntry {
             key: series.meta.key.clone(),
+            bus: Some(series.bus),
+            label: series.meta.key.name().to_owned(),
             color: series.meta.color,
             title: format!(
                 "{}.{}{}{}",
@@ -992,6 +1126,8 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
         }
         legend.push(LegendEntry {
             key: meta.key.clone(),
+            bus: None,
+            label: meta.key.name().to_owned(),
             color: meta.color,
             title: format!(
                 "{}.{} · {}",
@@ -1017,6 +1153,13 @@ pub fn capture(state: &StoreState, plot: &PlotState, cursor: Option<f64>) -> Cap
             },
         });
     }
+    for index in 0..legend.len() {
+        let entry: &LegendEntry = &legend[index];
+        let repeated = legend.iter().filter(|other| other.key == entry.key).count() > 1;
+        if let Some(bus) = entry.bus.filter(|_| repeated) {
+            legend[index].label = format!("{} @{}", entry.key.name(), bus.label());
+        }
+    }
     Capture {
         view,
         legend,
@@ -1041,18 +1184,7 @@ impl Capture {
         let traces = self
             .windows
             .into_iter()
-            .map(|(color, samples)| {
-                let points = decimate(&samples, view.0, view.1, columns);
-                let y = points.iter().filter(|point| !is_gap(point)).fold(
-                    None,
-                    |acc: Option<(f64, f64)>, point| {
-                        Some(acc.map_or((point.v, point.v), |(lo, hi)| {
-                            (lo.min(point.v), hi.max(point.v))
-                        }))
-                    },
-                );
-                Trace { color, points, y }
-            })
+            .map(|(color, samples)| Trace::new(color, &samples, view, columns))
             .collect();
         Frame {
             traces,
@@ -1174,6 +1306,12 @@ impl PlotState {
             if compact_icon(ui, icon, name, name).clicked() {
                 self.legend = side;
             }
+            if ds::toggle_button(ui, self.show_overview, "Overview", true)
+                .on_hover_text("Show all retained data below the plot")
+                .clicked()
+            {
+                self.show_overview = !self.show_overview;
+            }
             if ds::button(ui, ButtonKind::Secondary, "Measure visible range", true).clicked() {
                 measure_visible = true;
             }
@@ -1192,8 +1330,13 @@ impl PlotState {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // The window width is measured below; show the previous frame's value.
                 if let Some(window) = ui.data(|data| data.get_temp::<String>(window_id)) {
-                    ui.monospace(window)
-                        .on_hover_text("Visible time window. Wheel: zoom · Drag: pan · Click: pin");
+                    ui.monospace(window).on_hover_text(
+                        "Visible time window\n\
+                             Wheel or + / -: zoom time\n\
+                             Wheel on the Y axis: zoom values, double-click: automatic\n\
+                             Drag: pan · Shift+drag: zoom to area\n\
+                             Click: pin cursor · Double-click: reset view",
+                    );
                 }
             });
         });
@@ -1214,9 +1357,11 @@ impl PlotState {
                 if !b.is_finite() {
                     *b = previous;
                 }
+                ui.monospace(format!("Δt (B − A): {} s", format_value(*b - *a)));
+                ui.weak("Drag A and B in the plot");
             });
         }
-        let captured = hub.with_state(|state| {
+        let (captured, extent) = hub.with_state(|state| {
             self.sync_generation(state.data_generation());
             self.hidden
                 .retain(|key| state.selection().iter().any(|meta| &meta.key == key));
@@ -1225,7 +1370,10 @@ impl PlotState {
             if measure_visible {
                 self.measurement = Some(self.resolve_view(data_extent(state, self)));
             }
-            capture(state, self, self.pinned_t.or(self.cursor_t))
+            (
+                capture(state, self, self.pinned_t.or(self.cursor_t)),
+                data_extent(state, self),
+            )
         });
         let frame = captured.into_frame(width as usize);
         let window_text = format!("Window: {} s", format_value(frame.view.1 - frame.view.0));
@@ -1245,49 +1393,8 @@ impl PlotState {
             show_empty_bindings(ui);
             return removed;
         }
-        if let Some((a, b)) = self.measurement {
-            ui.label(format!(
-                "A: {} s · B: {} s · Δt (B − A): {} s",
-                format_value(a),
-                format_value(b),
-                format_value(b - a)
-            ));
-            ui.weak("Retained samples only; arithmetic sample mean; delta = last − first.");
-            egui::CollapsingHeader::new("Measurement results")
-                .default_open(true)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(120.0)
-                        .show(ui, |ui| {
-                            for (entry, result) in frame.legend.iter().zip(&frame.measurements) {
-                                ui.label(&entry.title);
-                                if let Some(stats) = result.statistics {
-                                    let delta = stats
-                                        .endpoint_difference
-                                        .map_or_else(|| "overflow".to_owned(), format_value);
-                                    ui.monospace(format!(
-                                        "n={} · min={} · max={} · mean={} · Δ={}",
-                                        stats.count,
-                                        format_value(stats.minimum),
-                                        format_value(stats.maximum),
-                                        format_value(stats.mean),
-                                        delta
-                                    ));
-                                } else {
-                                    ui.label("No valid samples in range");
-                                }
-                                if result.invalid > 0 {
-                                    ui.weak(format!(
-                                        "{} non-plottable samples excluded",
-                                        result.invalid
-                                    ));
-                                }
-                                if result.outside_extent {
-                                    ui.weak("Range extends beyond retained sample extent");
-                                }
-                            }
-                        });
-                });
+        if self.measurement.is_some() {
+            show_measurements(ui, &frame);
         }
         if frame.mixed_clock_domains {
             ui.weak("Multiple source clocks · displayed timeline is not proof of synchronization.");
@@ -1351,7 +1458,17 @@ impl PlotState {
                 self.show_legend(ui, &frame, &mut removed);
             },
         );
-        let outer = layout.plot;
+        let mut outer = layout.plot;
+        let overview = extent
+            .filter(|(lo, hi)| {
+                self.show_overview && hi > lo && outer.height() >= MIN_HEIGHT_WITH_OVERVIEW
+            })
+            .map(|extent| {
+                let top = outer.bottom() - OVERVIEW_HEIGHT;
+                let strip = Rect::from_min_max(Pos2::new(outer.left(), top), outer.max);
+                outer.max.y = top - OVERVIEW_GAP;
+                (extent, strip)
+            });
         let response = ui.interact(
             outer,
             ui.scope_id().with("plot-area"),
@@ -1361,10 +1478,10 @@ impl PlotState {
             egui::WidgetInfo::labeled(
                 egui::Role::Canvas,
                 true,
-                "Signal plot. B: arrange signals in lanes. F: fit all signals.",
+                "Signal plot. B: arrange signals in lanes. F: fit all signals. Plus and minus: zoom time.",
             )
         });
-        self.handle_keys(ui, body, response.id);
+        self.handle_keys(ui, body, response.id, frame.view);
         let plot = Rect::from_min_max(
             Pos2::new(
                 outer.left() + LEFT_MARGIN.min(outer.width() * 0.35),
@@ -1375,13 +1492,17 @@ impl PlotState {
         if !plot.is_positive() {
             return removed;
         }
-        self.interact(ui, &response, plot, frame.view);
+        self.interact(ui, &response, plot, &frame);
+        if let Some((extent, strip)) = overview {
+            let strip = Rect::from_x_y_ranges(plot.x_range(), strip.y_range());
+            self.overview_strip(ui, hub, &frame, extent, strip);
+        }
         if let Some(pos) = response
             .interact_pointer_pos()
             .filter(|pos| response.clicked() && plot.contains(*pos))
         {
-            if let Some(key) = self.signal_at(&frame, plot, pos) {
-                self.active = Some(key);
+            if let Some(id) = self.signal_at(&frame, plot, pos) {
+                self.active = Some(id);
             }
         }
         paint(
@@ -1392,10 +1513,26 @@ impl PlotState {
             self,
             self.pinned_t.or(self.cursor_t),
         );
+        if let Some(PlotDrag::Area(start)) = &self.drag {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let area = Rect::from_two_pos(*start, pos).intersect(plot);
+                let color = ui.visuals().selection.stroke.color;
+                ui.painter().rect(
+                    area,
+                    0.0,
+                    color.gamma_multiply(0.2),
+                    Stroke::new(1.0, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
         if let Some((a, b)) = self.measurement {
             let painter = ui.painter_at(plot);
             let span = frame.view.1 - frame.view.0;
-            for (label, time) in [("A", a), ("B", b)] {
+            for (label, time, offset, align) in [
+                ("A", a, 4.0, Align2::LEFT_BOTTOM),
+                ("B", b, -4.0, Align2::RIGHT_BOTTOM),
+            ] {
                 if (frame.view.0..=frame.view.1).contains(&time) {
                     let x = plot.left() + ((time - frame.view.0) / span) as f32 * plot.width();
                     painter.line_segment(
@@ -1403,8 +1540,8 @@ impl PlotState {
                         Stroke::new(2.0, ui.visuals().selection.stroke.color),
                     );
                     painter.text(
-                        Pos2::new(x, plot.bottom() - 3.0),
-                        Align2::CENTER_BOTTOM,
+                        Pos2::new(x + offset, plot.bottom() - 3.0),
+                        align,
                         label,
                         FontId::monospace(12.0),
                         ui.visuals().text_color(),
@@ -1424,7 +1561,7 @@ impl PlotState {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let active = self.active_index(&frame.legend);
                 for (index, (entry, trace)) in frame.legend.iter().zip(&frame.traces).enumerate() {
-                    ui.push_id(&entry.key, |ui| {
+                    ui.push_id((&entry.key, index), |ui| {
                         self.show_legend_entry(ui, entry, trace, active == Some(index), removed);
                     });
                 }
@@ -1440,7 +1577,7 @@ impl PlotState {
         removed: &mut Vec<SignalKey>,
     ) {
         let color = palette(entry.color, ui.visuals().dark_mode);
-        let name = entry.key.name();
+        let name = entry.label.as_str();
         let mut visible = !self.hidden.contains(&entry.key);
         let range = self.y_range(entry, trace);
         let manual = self.manual_y.contains_key(&entry.key);
@@ -1540,7 +1677,7 @@ impl PlotState {
                         );
                     }
                     if response.on_hover_ui(details).clicked() {
-                        self.active = Some(entry.key.clone());
+                        self.active = Some(entry.id());
                     }
                 });
             });
@@ -1589,7 +1726,7 @@ impl PlotState {
 
     /// Signal under a click: the lane's signal, or in overlay mode the nearest
     /// trace within [`TRACE_HIT_DISTANCE`].
-    fn signal_at(&self, frame: &Frame, plot: Rect, pos: Pos2) -> Option<SignalKey> {
+    fn signal_at(&self, frame: &Frame, plot: Rect, pos: Pos2) -> Option<SeriesId> {
         let shown: Vec<_> = frame
             .traces
             .iter()
@@ -1599,11 +1736,11 @@ impl PlotState {
         if self.lanes == LaneMode::Lanes {
             let index = (0..shown.len())
                 .find(|index| signal_area(plot, self.lanes, *index, shown.len()).contains(pos))?;
-            return Some(shown[index].1.key.clone());
+            return Some(shown[index].1.id());
         }
         let inner = value_area(plot);
         let (t0, t1) = frame.view;
-        let mut best: Option<(f32, &SignalKey)> = None;
+        let mut best: Option<(f32, &LegendEntry)> = None;
         for (trace, entry) in shown {
             let Some((lo, hi)) = self.y_range(entry, trace) else {
                 continue;
@@ -1624,21 +1761,27 @@ impl PlotState {
                     let next = &segment[(index + 1).min(last)];
                     let distance = segment_distance(place(point), place(next), pos);
                     if distance <= TRACE_HIT_DISTANCE && best.is_none_or(|(d, _)| distance < d) {
-                        best = Some((distance, &entry.key));
+                        best = Some((distance, entry));
                     }
                 }
             }
         }
-        best.map(|(_, key)| key.clone())
+        best.map(|(_, entry)| entry.id())
     }
 
     /// Index of the signal whose scale labels the Y axis: the selected one, or
     /// the first shown signal while none is selected or it is hidden.
     fn active_index(&self, legend: &[LegendEntry]) -> Option<usize> {
         let shown = |entry: &LegendEntry| !self.hidden.contains(&entry.key);
-        legend
-            .iter()
-            .position(|entry| self.active.as_ref() == Some(&entry.key) && shown(entry))
+        let find = |matches: &dyn Fn(&LegendEntry, &SeriesId) -> bool| {
+            let id = self.active.as_ref()?;
+            legend
+                .iter()
+                .position(|entry| shown(entry) && matches(entry, id))
+        };
+        find(&LegendEntry::is)
+            // The bus becomes known only with the first sample.
+            .or_else(|| find(&|entry, id| entry.key == id.0))
             .or_else(|| legend.iter().position(shown))
     }
 
@@ -1650,41 +1793,438 @@ impl PlotState {
             .or_else(|| trace.y.and_then(padded_y_range))
     }
 
-    fn interact(&mut self, ui: &egui::Ui, response: &egui::Response, plot: Rect, view: (f64, f64)) {
-        let span = view.1 - view.0;
+    /// Zooms the time range; while following, the right edge stays live.
+    fn zoom_time(&mut self, view: (f64, f64), anchor: f64, scroll: f32) {
+        if self.follow {
+            self.follow_window = zoom_follow_window(self.follow_window, scroll);
+        } else {
+            self.view = Some(zoom(view, anchor, scroll));
+        }
+    }
+
+    /// Indices of the shown signals in drawing order.
+    fn shown(&self, frame: &Frame) -> Vec<usize> {
+        (0..frame.legend.len())
+            .filter(|index| !self.hidden.contains(&frame.legend[*index].key))
+            .collect()
+    }
+
+    /// Signal whose Y axis is at height `y`, with its area and value range.
+    fn axis_at(&self, frame: &Frame, plot: Rect, y: f32) -> Option<(SignalKey, Rect, (f64, f64))> {
+        let shown = self.shown(frame);
+        let (index, area) = match self.lanes {
+            LaneMode::Overlay => (self.active_index(&frame.legend)?, plot),
+            LaneMode::Lanes => shown.iter().enumerate().find_map(|(lane, index)| {
+                let area = signal_area(plot, self.lanes, lane, shown.len());
+                area.y_range().contains(y).then_some((*index, area))
+            })?,
+        };
+        let entry = &frame.legend[index];
+        let range = self.y_range(entry, &frame.traces[index])?;
+        Some((entry.key.clone(), value_area(area), range))
+    }
+
+    /// Measurement cursor within reach of `pos`.
+    fn cursor_at(&self, view: (f64, f64), plot: Rect, pos: Pos2) -> Option<PlotDrag> {
+        let (a, b) = self.measurement?;
+        let distance = |t: f64| (time_to_x(t, view, plot) - pos.x).abs();
+        let (drag, reach) = if distance(a) < distance(b) {
+            (PlotDrag::CursorA, distance(a))
+        } else {
+            (PlotDrag::CursorB, distance(b))
+        };
+        (plot.contains(pos) && reach <= GRAB_DISTANCE).then_some(drag)
+    }
+
+    fn interact(&mut self, ui: &egui::Ui, response: &egui::Response, plot: Rect, frame: &Frame) {
+        let view = frame.view;
+        let on_axis = |pos: &Pos2| pos.x < plot.left() && plot.y_range().contains(pos.y);
         if response.double_clicked() {
-            self.reset_view();
+            match response.interact_pointer_pos().filter(on_axis) {
+                Some(pos) => {
+                    if let Some((key, ..)) = self.axis_at(frame, plot, pos.y) {
+                        self.manual_y.remove(&key);
+                    }
+                }
+                None => self.reset_view(),
+            }
             return;
         }
-        let hover = response.hover_pos().filter(|pos| plot.contains(*pos));
-        self.cursor_t = hover
-            .map(|pos| view.0 + span * f64::from((pos.x - plot.left()) / plot.width().max(1.0)));
+        let pointer = response.hover_pos();
+        let hover = pointer.filter(|pos| plot.contains(*pos));
+        self.cursor_t = hover.map(|pos| x_to_time(pos.x, view, plot));
         if response.clicked() && self.cursor_t.is_some() {
             self.pinned_t = self.cursor_t;
             self.pinned_event = None;
             self.link_status = None;
         }
-        if let Some(pos) = hover {
-            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-            if scroll != 0.0 {
+        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        if scroll != 0.0 {
+            if let Some(pos) = pointer.filter(on_axis) {
+                if let Some((key, area, range)) = self.axis_at(frame, plot, pos.y) {
+                    let anchor = f64::from((area.bottom() - pos.y) / area.height().max(1.0));
+                    if let Some(range) = zoom_values(range, anchor, scroll) {
+                        self.manual_y.insert(key, range);
+                    }
+                }
+            } else if let Some(pos) = hover {
                 let anchor = f64::from((pos.x - plot.left()) / plot.width().max(1.0));
-                if self.follow {
-                    // The right edge stays live; only the window changes.
-                    self.follow_window = zoom_follow_window(self.follow_window, scroll);
+                self.zoom_time(view, anchor, scroll);
+            }
+        }
+        if response.drag_started() {
+            let (origin, shift) =
+                ui.input(|input| (input.pointer.press_origin(), input.modifiers.shift));
+            self.drag = origin.map(|origin| {
+                if on_axis(&origin) {
+                    self.axis_at(frame, plot, origin.y)
+                        .map_or(PlotDrag::Time, |(key, ..)| PlotDrag::Values(key))
+                } else if shift {
+                    PlotDrag::Area(plot.clamp(origin))
                 } else {
-                    self.view = Some(zoom(view, anchor, scroll));
+                    self.cursor_at(view, plot, origin).unwrap_or(PlotDrag::Time)
+                }
+            });
+        }
+        if matches!(self.drag, Some(PlotDrag::CursorA | PlotDrag::CursorB))
+            || pointer.is_some_and(|pos| self.cursor_at(view, plot, pos).is_some())
+        {
+            ui.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if pointer.is_some_and(|pos| on_axis(&pos)) {
+            ui.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        let position = response.interact_pointer_pos();
+        if response.dragged() {
+            let delta = response.drag_delta();
+            match (self.drag.clone(), position) {
+                (Some(PlotDrag::Time), _) if delta.x != 0.0 => {
+                    self.follow = false;
+                    let fraction = -f64::from(delta.x / plot.width().max(1.0));
+                    self.view = Some(pan(self.view.unwrap_or(view), fraction));
+                }
+                (Some(PlotDrag::Values(key)), _) if delta.y != 0.0 => {
+                    let range = frame
+                        .legend
+                        .iter()
+                        .zip(&frame.traces)
+                        .find(|(entry, _)| entry.key == key)
+                        .and_then(|(entry, trace)| self.y_range(entry, trace));
+                    let lanes = match self.lanes {
+                        LaneMode::Overlay => 1,
+                        LaneMode::Lanes => self.shown(frame).len(),
+                    };
+                    let height = value_area(signal_area(plot, self.lanes, 0, lanes)).height();
+                    if let Some((lo, hi)) = range {
+                        let (lo, hi) = pan((lo, hi), f64::from(delta.y / height.max(1.0)));
+                        if valid_y_range(lo, hi) {
+                            self.manual_y.insert(key, (lo, hi));
+                        }
+                    }
+                }
+                (Some(drag @ (PlotDrag::CursorA | PlotDrag::CursorB)), Some(pos)) => {
+                    let t = x_to_time(pos.x.clamp(plot.left(), plot.right()), view, plot);
+                    if let Some((a, b)) = &mut self.measurement {
+                        *(if drag == PlotDrag::CursorA { a } else { b }) = t;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if response.drag_stopped() {
+            if let (Some(PlotDrag::Area(start)), Some(end)) = (self.drag.take(), position) {
+                self.zoom_to_area(frame, plot, start, plot.clamp(end));
+            }
+            self.drag = None;
+        }
+    }
+
+    /// Shows only the selected area: its time range and, unless the selection
+    /// is flat, its value range for every signal it covers.
+    fn zoom_to_area(&mut self, frame: &Frame, plot: Rect, start: Pos2, end: Pos2) {
+        let area = Rect::from_two_pos(start, end);
+        if area.height() >= TRACE_HIT_DISTANCE {
+            let shown = self.shown(frame);
+            for (lane, index) in shown.iter().enumerate() {
+                let lane = signal_area(plot, self.lanes, lane, shown.len());
+                if !lane.contains(start) {
+                    continue;
+                }
+                let entry = &frame.legend[*index];
+                let Some((lo, hi)) = self.y_range(entry, &frame.traces[*index]) else {
+                    continue;
+                };
+                let inner = value_area(lane);
+                let value = |y: f32| {
+                    let y = y.clamp(lane.top(), lane.bottom());
+                    lo + (hi - lo) * f64::from((inner.bottom() - y) / inner.height().max(1.0))
+                };
+                let range = (value(area.bottom()), value(area.top()));
+                if valid_y_range(range.0, range.1) {
+                    self.manual_y.insert(entry.key.clone(), range);
                 }
             }
         }
-        if response.dragged() {
-            let dx = response.drag_delta().x;
-            if dx != 0.0 {
-                self.follow = false;
-                let fraction = -f64::from(dx / plot.width().max(1.0));
-                self.view = Some(pan(self.view.unwrap_or(view), fraction));
-            }
+        if area.width() >= TRACE_HIT_DISTANCE {
+            let from = x_to_time(area.left(), frame.view, plot);
+            let to = x_to_time(area.right(), frame.view, plot);
+            self.follow = false;
+            self.view = Some((from, to.max(from + MIN_SPAN_S)));
         }
     }
+
+    /// Rebuilds the overview when its data changed and it is old enough. The
+    /// store is locked for one series at a time, and slow rebuilds run less
+    /// often, so the strip never takes a large share of the frame time.
+    fn refresh_overview(
+        &mut self,
+        ctx: &egui::Context,
+        hub: &SignalHub,
+        frame: &Frame,
+        extent: (f64, f64),
+        columns: usize,
+    ) {
+        let series: Vec<_> = self
+            .shown(frame)
+            .into_iter()
+            .map(|index| frame.legend[index].id())
+            .collect();
+        if let Some(old) = &self.overview {
+            let same = old.generation == self.data_generation
+                && old.columns == columns
+                && old.series == series;
+            if same && old.extent == extent {
+                return;
+            }
+            let wait = OVERVIEW_INTERVAL.max(old.cost * 20);
+            if let Some(rest) = wait.checked_sub(old.built.elapsed()).filter(|_| same) {
+                ctx.request_repaint_after(rest);
+                return;
+            }
+        }
+        let started = Instant::now();
+        let traces = series
+            .iter()
+            .map(|(key, bus)| {
+                let (color, samples) = hub
+                    .with_state(|state| {
+                        let series = state
+                            .series()
+                            .iter()
+                            .find(|series| &series.meta.key == key && Some(series.bus) == *bus)?;
+                        let samples: Vec<_> = series.samples().iter().copied().collect();
+                        Some((series.meta.color, samples))
+                    })
+                    .unwrap_or_default();
+                Trace::new(color, &samples, extent, columns)
+            })
+            .collect();
+        self.overview = Some(Overview {
+            generation: self.data_generation,
+            columns,
+            extent,
+            series,
+            traces,
+            built: Instant::now(),
+            cost: started.elapsed(),
+        });
+    }
+
+    /// Strip with all retained data. The highlighted window is the visible
+    /// time range and can be moved, resized or placed by a click.
+    fn overview_strip(
+        &mut self,
+        ui: &egui::Ui,
+        hub: &SignalHub,
+        frame: &Frame,
+        extent: (f64, f64),
+        strip: Rect,
+    ) {
+        self.refresh_overview(ui.ctx(), hub, frame, extent, strip.width() as usize);
+        let response = ui.interact(
+            strip,
+            ui.scope_id().with("plot-overview"),
+            Sense::click_and_drag(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Canvas,
+                true,
+                "Overview of all retained data. Drag the window to move the plot.",
+            )
+        });
+        let edges = [frame.view.0, frame.view.1]
+            .map(|t| time_to_x(t, extent, strip).clamp(strip.left(), strip.right()));
+        let grab_at = |x: f32| {
+            let [start, end] = edges.map(|edge| (edge - x).abs());
+            if start.min(end) <= GRAB_DISTANCE {
+                if start < end {
+                    Grab::Start
+                } else {
+                    Grab::End
+                }
+            } else if (edges[0]..=edges[1]).contains(&x) {
+                Grab::Window(x_to_time(x, extent, strip) - frame.view.0)
+            } else {
+                Grab::Window((frame.view.1 - frame.view.0) / 2.0)
+            }
+        };
+        if response.double_clicked() {
+            self.fit();
+        } else if response.drag_started() {
+            let origin = ui.input(|input| input.pointer.press_origin());
+            self.overview_grab = origin.map(|origin| grab_at(origin.x));
+        }
+        let held = if response.clicked() && !response.double_clicked() {
+            Some(Grab::Window((frame.view.1 - frame.view.0) / 2.0))
+        } else {
+            self.overview_grab.filter(|_| response.dragged())
+        };
+        if let (Some(grab), Some(pos)) = (held, response.interact_pointer_pos()) {
+            let t = x_to_time(pos.x.clamp(strip.left(), strip.right()), extent, strip);
+            self.follow = false;
+            self.view = Some(grab.apply(frame.view, extent, t));
+        }
+        if let Some(pos) = response.hover_pos() {
+            let icon = match self.overview_grab.unwrap_or_else(|| grab_at(pos.x)) {
+                Grab::Start | Grab::End => egui::CursorIcon::ResizeHorizontal,
+                Grab::Window(_) => egui::CursorIcon::Grab,
+            };
+            ui.set_cursor_icon(icon);
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                self.zoom_time(frame.view, 0.5, scroll);
+            }
+        }
+        if response.drag_stopped() {
+            self.overview_grab = None;
+        }
+
+        let tokens = design_system::theme_for(ui.visuals());
+        let painter = ui.painter_at(strip);
+        painter.rect_filled(strip, 0.0, tokens.surface_container_lowest);
+        let inner = strip.shrink2(egui::vec2(0.0, 3.0));
+        for trace in self.overview.iter().flat_map(|overview| &overview.traces) {
+            let Some((lo, hi)) = trace.y.and_then(padded_y_range) else {
+                continue;
+            };
+            let color = palette(trace.color, ui.visuals().dark_mode);
+            for segment in trace.points.split(is_gap) {
+                let place = |point: &Point| {
+                    Pos2::new(
+                        time_to_x(point.t, extent, strip),
+                        inner.bottom() - axis_fraction(point.v, lo, hi) * inner.height(),
+                    )
+                };
+                match segment {
+                    [] => {}
+                    [point] => {
+                        painter.circle_filled(place(point), 1.5, color);
+                    }
+                    points => {
+                        let points = points.iter().map(place).collect();
+                        painter.add(Shape::line(points, Stroke::new(1.0, color)));
+                    }
+                }
+            }
+        }
+        let shade = tokens.surface.gamma_multiply(0.7);
+        let [start, end] = edges;
+        for range in [strip.left()..=start, end..=strip.right()] {
+            painter.rect_filled(Rect::from_x_y_ranges(range, strip.y_range()), 0.0, shade);
+        }
+        let window = Rect::from_x_y_ranges(start..=end.max(start + 2.0), strip.y_range());
+        let accent = ui.visuals().selection.stroke.color;
+        painter.rect_stroke(
+            window,
+            0.0,
+            Stroke::new(1.5, accent),
+            egui::StrokeKind::Inside,
+        );
+        for t in self.measurement.iter().flat_map(|(a, b)| [*a, *b]) {
+            painter.vline(
+                time_to_x(t, extent, strip),
+                strip.y_range(),
+                Stroke::new(1.0, ui.visuals().text_color()),
+            );
+        }
+    }
+}
+
+/// Statistics between the measurement cursors, one line per signal. The table
+/// scrolls so that the plot keeps most of the height.
+fn show_measurements(ui: &mut egui::Ui, frame: &Frame) {
+    let height = (ui.available_height() * 0.3).clamp(40.0, 140.0);
+    egui::ScrollArea::both()
+        .id_salt("plot-measurements")
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new("plot-measurement-table")
+                .striped(true)
+                .spacing(egui::vec2(16.0, 1.0))
+                .min_row_height(0.0)
+                .show(ui, |ui| {
+                    ui.weak("Signal").on_hover_text(
+                        "Retained samples between A and B only; arithmetic sample mean; \
+                         Δ = last − first",
+                    );
+                    for title in ["n", "Min", "Max", "Mean", "Δ", "Unit", ""] {
+                        ui.weak(title);
+                    }
+                    ui.end_row();
+                    for (entry, result) in frame.legend.iter().zip(&frame.measurements) {
+                        ui.label(&entry.label).on_hover_text(&entry.title);
+                        if let Some(stats) = result.statistics {
+                            ui.monospace(stats.count.to_string());
+                            for value in [stats.minimum, stats.maximum, stats.mean] {
+                                ui.monospace(format_value(value));
+                            }
+                            ui.monospace(
+                                stats
+                                    .endpoint_difference
+                                    .map_or_else(|| "overflow".to_owned(), format_value),
+                            );
+                        } else {
+                            ui.monospace("0");
+                            for _ in 0..4 {
+                                ui.monospace("–");
+                            }
+                        }
+                        ui.label(&entry.unit);
+                        let mut notes = Vec::new();
+                        if result.invalid > 0 {
+                            notes
+                                .push(format!("{} non-plottable samples excluded", result.invalid));
+                        }
+                        if result.outside_extent {
+                            notes.push("Range extends beyond retained samples".to_owned());
+                        }
+                        ui.weak(notes.join(" · "));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// Horizontal position of time `t` when `view` spans `area`.
+fn time_to_x(t: f64, view: (f64, f64), area: Rect) -> f32 {
+    area.left() + axis_fraction(t, view.0, view.1) * area.width()
+}
+
+/// Time at horizontal position `x` when `view` spans `area`.
+fn x_to_time(x: f32, view: (f64, f64), area: Rect) -> f64 {
+    view.0 + (view.1 - view.0) * f64::from((x - area.left()) / area.width().max(1.0))
+}
+
+/// Zooms a value range around `anchor` (0 = bottom, 1 = top), or `None` when
+/// the result would exceed the precision or range of `f64`.
+fn zoom_values((lo, hi): (f64, f64), anchor: f64, scroll: f32) -> Option<(f64, f64)> {
+    let anchor = anchor.clamp(0.0, 1.0);
+    let span = (hi - lo) * (-f64::from(scroll) * 0.0015).exp();
+    let at = lo + (hi - lo) * anchor;
+    let range = (at - span * anchor, at + span * (1.0 - anchor));
+    let resolvable = span > 1e-12 * lo.abs().max(hi.abs());
+    (resolvable && valid_y_range(range.0, range.1)).then_some(range)
 }
 
 /// Reasons to distrust a legend value, or `None` for fresh valid data. States
@@ -1849,7 +2389,7 @@ fn paint_y_axis(
         );
     }
     // The longest title that fits runs vertically along the outer edge.
-    let name = entry.key.name();
+    let name = entry.label.as_str();
     let titles = if entry.unit.is_empty() {
         vec![name.to_owned()]
     } else {
@@ -1923,7 +2463,7 @@ fn paint(
     let count = visible().count();
     let active = state
         .active_index(&frame.legend)
-        .map(|index| &frame.legend[index].key);
+        .map(|index| frame.legend[index].id());
     if state.lanes == LaneMode::Lanes {
         for index in 1..count {
             let y = signal_area(plot, state.lanes, index, count).top()
@@ -1933,13 +2473,14 @@ fn paint(
     }
     // The active signal comes last so that no other trace covers it.
     let mut order: Vec<_> = visible().enumerate().collect();
-    order.sort_by_key(|(_, (_, entry))| active == Some(&entry.key));
+    let is_active = |entry: &LegendEntry| active.as_ref().is_some_and(|id| entry.is(id));
+    order.sort_by_key(|(_, (_, entry))| is_active(entry));
     for (index, (trace, entry)) in order {
         let area = signal_area(plot, state.lanes, index, count);
         let Some((lo, hi)) = state.y_range(entry, trace) else {
             continue;
         };
-        let is_active = active == Some(&entry.key);
+        let is_active = is_active(entry);
         let width = if is_active && count > 1 { 2.5 } else { 1.5 };
         let inner = value_area(area);
         let y_of = |v: f64| inner.bottom() - axis_fraction(v, lo, hi) * inner.height();
@@ -2253,9 +2794,9 @@ mod tests {
         let mut plot = PlotState::default();
         plot.fit();
         let frame = hub.with_state(|state| build_frame(state, &plot, 50, None));
-        let index = |key: &SignalKey| frame.legend.iter().position(|e| &e.key == key).unwrap();
+        let index = |id: &SeriesId| frame.legend.iter().position(|e| e.is(id)).unwrap();
         assert_eq!(plot.active_index(&frame.legend), Some(0));
-        plot.active = Some(frame.legend[1].key.clone());
+        plot.active = Some(frame.legend[1].id());
         assert_eq!(plot.active_index(&frame.legend), Some(1));
         plot.hidden.insert(frame.legend[1].key.clone());
         assert_eq!(plot.active_index(&frame.legend), Some(0));
@@ -2277,6 +2818,117 @@ mod tests {
         assert_eq!(index(&hit(&plot, 100.0).unwrap()), 0);
         assert_eq!(index(&hit(&plot, 188.0).unwrap()), 1);
         assert_eq!(hit(&plot, 30.0), None);
+    }
+
+    #[test]
+    fn overview_window_moves_resizes_and_stays_inside_the_data() {
+        let extent = (0.0, 100.0);
+        let view = (40.0, 60.0);
+        assert_eq!(Grab::Start.apply(view, extent, 10.0), (10.0, 60.0));
+        assert_eq!(Grab::End.apply(view, extent, 90.0), (40.0, 90.0));
+        assert_eq!(Grab::Window(5.0).apply(view, extent, 55.0), (50.0, 70.0));
+        assert_eq!(Grab::Window(5.0).apply(view, extent, 1.0), (0.0, 20.0));
+        assert_eq!(Grab::Window(5.0).apply(view, extent, 99.0), (80.0, 100.0));
+        // Edges never cross, and an oversized window still moves.
+        let (start, end) = Grab::Start.apply(view, extent, 80.0);
+        assert!(start < end);
+        let (start, end) = Grab::End.apply(view, extent, 0.0);
+        assert!(start < end);
+        let wide = Grab::Window(0.0).apply((0.0, 200.0), extent, 10.0);
+        assert_eq!(wide, (10.0, 210.0));
+    }
+
+    #[test]
+    fn overview_covers_all_retained_samples_and_is_reused_while_unchanged() {
+        let (hub, _) = demo_hub();
+        let mut plot = PlotState {
+            follow: false,
+            view: Some((0.1, 0.2)),
+            ..PlotState::default()
+        };
+        let (frame, extent) = hub.with_state(|state| {
+            plot.sync_generation(state.data_generation());
+            (
+                build_frame(state, &plot, 50, None),
+                data_extent(state, &plot).unwrap(),
+            )
+        });
+        let ctx = egui::Context::default();
+        plot.refresh_overview(&ctx, &hub, &frame, extent, 50);
+        let overview = plot.overview.as_ref().unwrap();
+        let built = overview.built;
+        assert_eq!(overview.traces.len(), 2);
+        for trace in &overview.traces {
+            assert!(trace.points.len() <= 50 * 8);
+            assert!(trace.points.first().unwrap().t < 0.1);
+            assert!(trace.points.last().unwrap().t > 0.2);
+        }
+        plot.refresh_overview(&ctx, &hub, &frame, extent, 50);
+        assert_eq!(plot.overview.as_ref().unwrap().built, built);
+        plot.hidden.insert(frame.legend[0].key.clone());
+        plot.refresh_overview(&ctx, &hub, &frame, extent, 50);
+        assert_eq!(plot.overview.as_ref().unwrap().traces.len(), 1);
+    }
+
+    #[test]
+    fn value_zoom_keeps_the_anchor_and_rejects_unusable_ranges() {
+        let (lo, hi) = zoom_values((0.0, 100.0), 0.25, 200.0).unwrap();
+        assert!(hi - lo < 100.0);
+        assert!((lo + (hi - lo) * 0.25 - 25.0).abs() < 1e-9);
+        assert!(zoom_values((1.0, 1.0 + 1e-15), 0.5, 200.0).is_none());
+        assert!(zoom_values((-1e308, 0.7e308), 0.5, -1e4).is_none());
+    }
+
+    #[test]
+    fn area_zoom_sets_time_and_values_and_cursors_can_be_grabbed() {
+        let (hub, _) = demo_hub();
+        let mut plot = PlotState {
+            follow: false,
+            view: Some((0.0, 4.0)),
+            ..PlotState::default()
+        };
+        let frame = hub.with_state(|state| build_frame(state, &plot, 50, None));
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 200.0));
+        for entry in &frame.legend {
+            plot.manual_y.insert(entry.key.clone(), (0.0, 90.0));
+        }
+        // The value range covers 180 of 200 points, 10 below the top.
+        plot.zoom_to_area(
+            &frame,
+            area,
+            Pos2::new(100.0, 100.0),
+            Pos2::new(300.0, 10.0),
+        );
+        assert_eq!(plot.view, Some((1.0, 3.0)));
+        for entry in &frame.legend {
+            let (lo, hi) = plot.manual_y[&entry.key];
+            assert!((lo - 45.0).abs() < 1e-3 && (hi - 90.0).abs() < 1e-3);
+        }
+        // A flat selection changes only the time range.
+        let values = plot.manual_y.clone();
+        plot.zoom_to_area(&frame, area, Pos2::new(0.0, 50.0), Pos2::new(100.0, 52.0));
+        assert_eq!(plot.view, Some((0.0, 1.0)));
+        assert_eq!(plot.manual_y, values);
+
+        plot.measurement = Some((1.0, 3.0));
+        let at = |x| plot.cursor_at((0.0, 4.0), area, Pos2::new(x, 50.0));
+        assert_eq!(at(103.0), Some(PlotDrag::CursorA));
+        assert_eq!(at(297.0), Some(PlotDrag::CursorB));
+        assert_eq!(at(200.0), None);
+    }
+
+    #[test]
+    fn the_same_signal_on_two_buses_keeps_separate_legend_entries() {
+        let (hub, _) = demo_hub();
+        let mut plot = PlotState::default();
+        let mut frame = hub.with_state(|state| build_frame(state, &plot, 50, None));
+        let key = frame.legend[0].key.clone();
+        frame.legend[1].key = key.clone();
+        frame.legend[1].bus = None;
+        plot.active = Some(frame.legend[1].id());
+        assert_eq!(plot.active_index(&frame.legend), Some(1));
+        plot.active = Some(frame.legend[0].id());
+        assert_eq!(plot.active_index(&frame.legend), Some(0));
     }
 
     #[test]
@@ -2709,6 +3361,7 @@ mod tests {
             follow: false,
             follow_window: 12.5,
             legend: LegendSide::Right,
+            overview: false,
             numeric_precision: None,
             bindings: Vec::new(),
             binding_display: Vec::new(),
