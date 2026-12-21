@@ -22,10 +22,7 @@ use std::{
 use canexus_core::{
     can::CanId, event::ChannelId, measurement::xcp::XcpSignalKey, xcp::daq::ListSpec,
 };
-use canexus_project::{
-    xcp_ecu::{self, DaqStart, EcuDefinition, IdentityContract},
-    FileRevision,
-};
+use canexus_project::xcp_ecu::{self, DaqStart, EcuDefinition, IdentityContract};
 use canexus_studio::design_system::components::{self, ButtonKind, StatusKind};
 use eframe::egui;
 
@@ -52,21 +49,11 @@ pub(crate) enum Request {
 }
 
 /// What the user confirmed for one ECU in this application session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Consent {
-    artifact: String,
-    revision: FileRevision,
-    identity: Expected,
-    channel: ChannelId,
-    master: CanId,
-    slave: CanId,
-}
-
 /// Everything needed to measure one ECU right now.
 #[derive(Clone, Debug)]
 struct Ready {
     key: dynamic::Key,
-    consent: Consent,
+    channel: ChannelId,
     signals: Vec<XcpSignalKey>,
 }
 
@@ -97,9 +84,6 @@ struct Ecu {
     wanted: bool,
     /// Auto mode: the user stopped DAQ in this capture generation.
     stopped: Option<u64>,
-    consent: Option<Consent>,
-    /// The confirmation dialog is open for this ECU.
-    asking: Option<Ask>,
     /// The session this controller started, with its signals.
     sent: Option<(Probe, Vec<XcpSignalKey>)>,
     /// This controller asked the session to end (stop or restart).
@@ -111,14 +95,6 @@ struct Ecu {
     view: View,
 }
 
-/// The confirmation dialog's state.
-#[derive(Clone, Debug, Default)]
-struct Ask {
-    bench: bool,
-    free_daq: bool,
-    unverified: bool,
-}
-
 /// Display state of one ECU.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum View {
@@ -128,12 +104,13 @@ enum View {
     /// Ready; DAQ starts on request.
     Startable(usize),
     Preparing,
-    Confirm,
     Connecting(&'static str),
     Measuring {
         signals: usize,
         packets: u64,
         changed: bool,
+        /// No identity check is configured for this ECU.
+        unverified: bool,
     },
     Waiting(String),
     Failed(String),
@@ -148,6 +125,8 @@ pub(crate) struct EcuMeasurements {
     /// Definitions of the last update, in identity order.
     definitions: Vec<EcuDefinition>,
     request: Option<Request>,
+    /// XCP signals shown in the last update, for the ECU setup.
+    shown: Vec<XcpSignalKey>,
 }
 
 /// Inputs of one update.
@@ -233,10 +212,24 @@ fn assess(
     let revision = project
         .elf_revision(index)
         .ok_or_else(|| setup("The firmware is not loaded yet."))?;
-    let event = definition
-        .daq
-        .event
-        .ok_or_else(|| setup("Set the DAQ event channel in the ECU setup."))?;
+    // One DAQ list per rate (event channel); signals without their own rate
+    // use the ECU's default event.
+    let events = signals
+        .iter()
+        .map(|key| definition.daq.event_of(key.name()))
+        .collect::<Option<Vec<u16>>>()
+        .ok_or_else(|| setup("Set the default DAQ rate (event channel) in the ECU setup."))?;
+    let event = *events.iter().min().expect("at least one signal");
+    let mut distinct = events.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() > canexus_core::xcp::dynamic_daq::MAX_LISTS {
+        return Err(setup(&format!(
+            "The shown signals use {} rates; dynamic DAQ supports at most {} per ECU.",
+            distinct.len(),
+            canexus_core::xcp::dynamic_daq::MAX_LISTS
+        )));
+    }
     let mapping = dynamic::ecu_ranges(&definition.daq.ranges).map_err(setup)?;
     let identity = match definition.identity {
         IdentityContract::Epk {
@@ -285,20 +278,28 @@ fn assess(
             route,
             mapping,
             ieee: definition.daq.ieee754,
+            events,
         },
-        consent: Consent {
-            artifact,
-            revision,
-            identity,
-            channel,
-            master,
-            slave,
-        },
+        channel,
         signals,
     })
 }
 
 impl EcuMeasurements {
+    /// Qualified paths of the signals of `ecu` shown in plots and value
+    /// displays, sorted and unique.
+    pub(crate) fn shown_paths(&self, ecu: &str) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .shown
+            .iter()
+            .filter(|key| key.ecu().map(|key| key.as_str()) == Some(ecu))
+            .map(|key| key.name().to_owned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     /// Re-evaluates every ECU and issues at most the commands this frame
     /// needs. Called once per frame with the current capture link.
     pub(crate) fn update(&mut self, ctx: &egui::Context, inputs: Inputs<'_>) {
@@ -320,6 +321,7 @@ impl EcuMeasurements {
             .unwrap_or_default();
         self.ecus
             .retain(|id, _| self.definitions.iter().any(|d| d.id == *id));
+        self.shown.clone_from(&inputs.shown);
         let now = Instant::now();
         for definition in &self.definitions {
             let ecu = self.ecus.entry(definition.id.clone()).or_default();
@@ -342,7 +344,6 @@ impl EcuMeasurements {
             ecu.sent = None;
             ecu.retry_at = None;
             ecu.backoff = Duration::ZERO;
-            ecu.asking = None;
             ecu.builder.clear();
             return match ready {
                 Err(Blocker::NoSignals) => View::Idle,
@@ -377,6 +378,7 @@ impl EcuMeasurements {
                         signals: signals.len(),
                         packets: *packets,
                         changed,
+                        unverified: definition.identity == xcp_ecu::IdentityContract::None,
                     }
                 }
                 Phase::Preparing(step) => View::Connecting(step),
@@ -428,17 +430,16 @@ impl EcuMeasurements {
             ecu.wanted
         };
         if !wanted {
-            ecu.asking = None;
             return match &ecu.note {
                 Some(note) => View::Failed(note.clone()),
                 None => View::Startable(ready.signals.len()),
             };
         }
-        let channel = ready.consent.channel.get();
+        let channel = ready.channel.get();
         if !armed || !link.target().transmit_channels().contains(&channel) {
             return View::Blocked(Blocker::NotTransmitting(format!(
                 "Enable transmission on {} for this measurement.",
-                can_name(ready.consent.channel)
+                can_name(ready.channel)
             )));
         }
         if status.busy() {
@@ -462,13 +463,12 @@ impl EcuMeasurements {
             Build::Failed(message) => return View::Failed(message),
             Build::Ready(plan) => plan,
         };
-        if ecu.consent.as_ref() != Some(&ready.consent) {
-            ecu.asking.get_or_insert_with(Ask::default);
-            return View::Confirm;
-        }
         let Mode::Daq(spec) = ready.key.route.mode else {
             return View::Failed("Invalid DAQ settings".into());
         };
+        // Defining the ECU with its XCP route in the project and measuring
+        // with transmission enabled on that channel authorizes XCP, the
+        // exclusive route and FREE_DAQ (DEV-DEC-057); no dialog is shown.
         let probe = Probe {
             mode: Mode::Dynamic(spec, plan.id),
             exclusive_confirmed: true,
@@ -514,7 +514,6 @@ impl EcuMeasurements {
             ecu.wanted = false;
             ecu.stopped = Some(generation);
             ecu.retry_at = None;
-            ecu.asking = None;
         }
     }
 
@@ -559,138 +558,6 @@ impl EcuMeasurements {
             None => {}
         }
     }
-
-    /// The confirmation dialog of the first ECU that needs one.
-    pub(crate) fn dialogs(&mut self, ctx: &egui::Context, physical: bool) {
-        let Some((id, definition)) = self.definitions.iter().find_map(|d| {
-            self.ecus
-                .get(&d.id)
-                .filter(|ecu| ecu.asking.is_some() && ecu.view == View::Confirm)
-                .map(|_| (d.id.clone(), d.clone()))
-        }) else {
-            return;
-        };
-        let ecu = self.ecus.get_mut(&id).expect("found above");
-        let Some(key) = ecu.builder_key() else {
-            return;
-        };
-        let mut ask = ecu.asking.clone().unwrap_or_default();
-        let unverified = key.route.identity == Some(Expected::Unverified);
-        let mut decision = None;
-        let title = format!(
-            "Start measurement · {}",
-            definition.name.as_deref().unwrap_or(&definition.id)
-        );
-        let response = components::dialog(
-            ctx,
-            egui::Id::unique(("ecu-consent", &id)),
-            &title,
-            |ui| {
-                ui.set_width(460.0);
-                ui.label(format!(
-                    "{} · {} · {:X} → {:X} · {} signals · firmware {}",
-                    can_name(key.route.channel),
-                    if key.route.master.is_extended() {
-                        "29-bit"
-                    } else {
-                        "11-bit"
-                    },
-                    key.route.master.raw(),
-                    key.route.slave.raw(),
-                    key.selected.len(),
-                    key.artifact,
-                ));
-                match key.route.identity {
-                    Some(Expected::Epk {
-                        address, length, ..
-                    }) => {
-                        components::status(
-                        ui,
-                        StatusKind::Info,
-                        &format!(
-                            "The EPK at {address:08X} ({length} bytes) is compared with the ELF before any DAQ change."
-                        ),
-                    );
-                    }
-                    _ => {
-                        components::status(
-                        ui,
-                        StatusKind::Warning,
-                        "No identity check is configured: the ECU could run other firmware and values could be wrong.",
-                    );
-                    }
-                }
-                components::status(
-                ui,
-                StatusKind::Warning,
-                "FREE_DAQ clears every dynamic DAQ list on this ECU. Previous lists are not restored.",
-            );
-                if definition.daq.start == DaqStart::WithMeasurement {
-                    ui.small("This confirmation holds for this ECU and firmware until the application closes: DAQ then starts with each measurement and is retried while the ECU does not answer.");
-                }
-                if physical {
-                    ui.small("Use an exclusive, authorized bench with hardware TX echo.");
-                }
-                ui.separator();
-                components::checkbox(
-                    ui,
-                    &mut ask.bench,
-                    "I confirm exclusive bench access and authorize XCP on this route",
-                );
-                components::checkbox(
-                    ui,
-                    &mut ask.free_daq,
-                    "I control all DAQ lists and authorize FREE_DAQ",
-                );
-                if unverified {
-                    components::checkbox(
-                        ui,
-                        &mut ask.unverified,
-                        "I accept measuring without ECU identity proof",
-                    );
-                }
-                ui.horizontal(|ui| {
-                    if components::button(ui, ButtonKind::Secondary, "Cancel", true).clicked() {
-                        decision = Some(false);
-                    }
-                    let allowed = ask.bench && ask.free_daq && (!unverified || ask.unverified);
-                    if components::button(ui, ButtonKind::Destructive, "Start DAQ", allowed)
-                        .clicked()
-                    {
-                        decision = Some(true);
-                    }
-                });
-            },
-        );
-        if response.should_close() && decision.is_none() {
-            decision = Some(false);
-        }
-        match decision {
-            Some(true) => {
-                ecu.consent = Some(Consent {
-                    artifact: key.artifact.clone(),
-                    revision: key.revision,
-                    identity: key.route.identity.unwrap_or(Expected::Unverified),
-                    channel: key.route.channel,
-                    master: key.route.master,
-                    slave: key.route.slave,
-                });
-                ecu.asking = None;
-            }
-            Some(false) => {
-                ecu.asking = None;
-                ecu.wanted = false;
-                ecu.stopped = Some(key.route.generation);
-            }
-            None => ecu.asking = Some(ask),
-        }
-    }
-}
-
-impl Ecu {
-    fn builder_key(&self) -> Option<dynamic::Key> {
-        self.builder.key().cloned()
-    }
 }
 
 enum Action {
@@ -724,11 +591,6 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
             ToolbarIcon::Refresh,
             format!("{id} · preparing"),
         ),
-        View::Confirm => (
-            StatusKind::Warning,
-            ToolbarIcon::Warning,
-            format!("{id} · confirm start"),
-        ),
         View::Connecting(step) => (
             StatusKind::Info,
             ToolbarIcon::Connect,
@@ -742,6 +604,15 @@ fn summary(id: &str, view: &View) -> (StatusKind, ToolbarIcon, String) {
             StatusKind::Warning,
             ToolbarIcon::Pulse,
             format!("{id} · DAQ {signals} · signals changed"),
+        ),
+        View::Measuring {
+            signals,
+            unverified: true,
+            ..
+        } => (
+            StatusKind::Warning,
+            ToolbarIcon::Pulse,
+            format!("{id} · DAQ {signals} signals · identity unchecked"),
         ),
         View::Measuring { signals, .. } => (
             StatusKind::Success,
@@ -786,16 +657,19 @@ fn details(
         View::Blocked(blocker) => blocker.text().to_owned(),
         View::Startable(n) => format!("{n} shown signals are ready to measure."),
         View::Preparing => "Checking the ELF and the address map…".to_owned(),
-        View::Confirm => "Waiting for your confirmation.".to_owned(),
         View::Connecting(step) => format!("{step}…"),
         View::Measuring {
             signals,
             packets,
             changed,
+            unverified,
         } => {
             let mut text = format!("Measuring {signals} signals · {packets} packets.");
             if *changed {
                 text.push_str(" The shown signals changed: restart DAQ to apply them.");
+            }
+            if *unverified {
+                text.push_str(" No identity check is configured: the ECU could run other firmware. Set the EPK in the ECU setup.");
             }
             text
         }
@@ -812,9 +686,21 @@ fn details(
     }
     if let Some((_, signals)) = &ecu.sent {
         ui.collapsing(format!("{} signals", signals.len()), |ui| {
-            for key in signals {
-                ui.monospace(key.name());
-            }
+            egui::Grid::new(("ecu-signal-rates", &definition.id))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for key in signals {
+                        ui.monospace(key.name());
+                        ui.weak(
+                            definition
+                                .daq
+                                .event_of(key.name())
+                                .map(|event| definition.daq.event_name(event))
+                                .unwrap_or_default(),
+                        );
+                        ui.end_row();
+                    }
+                });
         });
     }
     ui.separator();
@@ -822,11 +708,7 @@ fn details(
     ui.horizontal_wrapped(|ui| {
         let measuring = matches!(
             ecu.view,
-            View::Measuring { .. }
-                | View::Connecting(_)
-                | View::Waiting(_)
-                | View::Preparing
-                | View::Confirm
+            View::Measuring { .. } | View::Connecting(_) | View::Waiting(_) | View::Preparing
         );
         if measuring {
             if components::button(ui, ButtonKind::Secondary, "Stop DAQ", true).clicked() {
@@ -864,7 +746,6 @@ mod tests {
             View::Blocked(Blocker::NoSignals),
             View::Startable(2),
             View::Preparing,
-            View::Confirm,
             View::Connecting("Connecting"),
             View::Waiting("No answer".into()),
             View::Failed("x".into()),
@@ -880,9 +761,25 @@ mod tests {
                 signals: 3,
                 packets: 1,
                 changed: false,
+                unverified: false,
             },
         );
         assert_eq!(kind, StatusKind::Success);
         assert_eq!(text, "motor · DAQ 3 signals");
+        let (kind, _, text) = summary(
+            "motor",
+            &View::Measuring {
+                signals: 3,
+                packets: 1,
+                changed: false,
+                unverified: true,
+            },
+        );
+        assert_eq!(
+            kind,
+            StatusKind::Warning,
+            "unchecked identity is never plain success"
+        );
+        assert!(text.ends_with("identity unchecked"));
     }
 }

@@ -4,7 +4,8 @@
 //! Interprets the candidate provider fields `[transport]` (`kind =
 //! "xcp_can"`), `[identity]` and `[connection]` of the storage contract.
 //! `[daq]` holds the dynamic DAQ defaults (event, prescaler, start mode and
-//! the read-only address map). The result is
+//! the read-only address map), the named event channels (`[[daq.events]]`)
+//! and the per-signal rates (`[daq.rates]`: qualified signal path to event). The result is
 //! configuration only: it never grants TX permission, opens a device or
 //! changes the file. A logical transport channel must still be mapped to a
 //! physical channel by the local mapping and authorized at runtime. Tables
@@ -198,6 +199,21 @@ impl IdentityContract {
 
 /// Most read-only ranges of one ECU (TriCore: DSPRs of several cores, LMU).
 pub const MAX_DAQ_RANGES: usize = 8;
+/// Most named event channels of one ECU. At most eight of them can be in
+/// use at once: one DAQ list is used per event.
+pub const MAX_DAQ_EVENTS: usize = 32;
+/// Most per-signal rates of one ECU.
+pub const MAX_DAQ_RATES: usize = 256;
+/// Longest event name and signal path.
+pub const MAX_DAQ_TEXT: usize = 512;
+
+/// A named ECU event channel offered as a measurement rate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaqEvent {
+    pub id: u16,
+    /// Display name, e.g. "10 ms"; it does not change the ECU behavior.
+    pub name: String,
+}
 
 /// When the measurement of an ECU starts. Neither mode stores a TX grant:
 /// the first start in an application session is always confirmed.
@@ -234,6 +250,28 @@ pub struct DaqSettings {
     /// Request ECU timestamps in DAQ packets.
     pub timestamp: bool,
     pub ranges: Vec<DaqRange>,
+    /// Named event channels, in file order.
+    pub events: Vec<DaqEvent>,
+    /// Event channel per qualified signal path (`scope::root.member[i]`);
+    /// other signals use `event`.
+    pub rates: std::collections::BTreeMap<String, u16>,
+}
+
+impl DaqSettings {
+    /// Event channel of a signal: its rate or the default event.
+    #[must_use]
+    pub fn event_of(&self, path: &str) -> Option<u16> {
+        self.rates.get(path).copied().or(self.event)
+    }
+
+    /// Display name of an event channel.
+    #[must_use]
+    pub fn event_name(&self, id: u16) -> String {
+        self.events
+            .iter()
+            .find(|event| event.id == id)
+            .map_or_else(|| format!("Event {id}"), |event| event.name.clone())
+    }
 }
 
 impl Default for DaqSettings {
@@ -245,6 +283,8 @@ impl Default for DaqSettings {
             ieee754: false,
             timestamp: false,
             ranges: Vec::new(),
+            events: Vec::new(),
+            rates: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -583,6 +623,8 @@ fn parse_daq(table: &Table, err: ErrFn) -> Result<DaqSettings, EcuError> {
             "ieee754",
             "timestamp",
             "ranges",
+            "events",
+            "rates",
         ],
         err,
     )?;
@@ -609,6 +651,47 @@ fn parse_daq(table: &Table, err: ErrFn) -> Result<DaqSettings, EcuError> {
         Some(Value::Array(_)) => return Err(err("daq.ranges", EcuErrorReason::OutOfRange)),
         Some(_) => return Err(err("daq.ranges", EcuErrorReason::WrongType)),
     };
+    let events = match table.get("events") {
+        None => Vec::new(),
+        Some(Value::Array(items)) if items.len() <= MAX_DAQ_EVENTS => {
+            let mut events: Vec<DaqEvent> = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::Table(entry) = item else {
+                    return Err(err("daq.events", EcuErrorReason::WrongType));
+                };
+                let event = parse_event(entry, err)?;
+                if events.iter().any(|other| other.id == event.id) {
+                    return Err(err("daq.events.id", EcuErrorReason::InvalidValue));
+                }
+                events.push(event);
+            }
+            events
+        }
+        Some(Value::Array(_)) => return Err(err("daq.events", EcuErrorReason::OutOfRange)),
+        Some(_) => return Err(err("daq.events", EcuErrorReason::WrongType)),
+    };
+    let rates = match table.get("rates") {
+        None => std::collections::BTreeMap::new(),
+        Some(Value::Table(rates)) if rates.len() <= MAX_DAQ_RATES => rates
+            .iter()
+            .map(|(path, value)| {
+                if path.trim().is_empty()
+                    || path.len() > MAX_DAQ_TEXT
+                    || path.chars().any(char::is_control)
+                {
+                    return Err(err("daq.rates", EcuErrorReason::InvalidValue));
+                }
+                match value {
+                    Value::Integer(event) => u16::try_from(*event)
+                        .map(|event| (path.clone(), event))
+                        .map_err(|_| err("daq.rates", EcuErrorReason::OutOfRange)),
+                    _ => Err(err("daq.rates", EcuErrorReason::WrongType)),
+                }
+            })
+            .collect::<Result<_, _>>()?,
+        Some(Value::Table(_)) => return Err(err("daq.rates", EcuErrorReason::OutOfRange)),
+        Some(_) => return Err(err("daq.rates", EcuErrorReason::WrongType)),
+    };
     Ok(DaqSettings {
         event,
         prescaler,
@@ -616,6 +699,25 @@ fn parse_daq(table: &Table, err: ErrFn) -> Result<DaqSettings, EcuError> {
         ieee754: boolean(table, S, "ieee754", err)?.unwrap_or(false),
         timestamp: boolean(table, S, "timestamp", err)?.unwrap_or(false),
         ranges,
+        events,
+        rates,
+    })
+}
+
+fn parse_event(table: &Table, err: ErrFn) -> Result<DaqEvent, EcuError> {
+    const S: &str = "daq.events";
+    reject_unknown(table, S, &["id", "name"], err)?;
+    let id = integer(table, S, "id", err)?
+        .ok_or_else(|| err("daq.events.id", EcuErrorReason::Missing))?;
+    let id = u16::try_from(id).map_err(|_| err("daq.events.id", EcuErrorReason::OutOfRange))?;
+    let name = text(table, S, "name", err)?
+        .ok_or_else(|| err("daq.events.name", EcuErrorReason::Missing))?;
+    if name.trim().is_empty() || name.len() > MAX_DAQ_TEXT || name.chars().any(char::is_control) {
+        return Err(err("daq.events.name", EcuErrorReason::InvalidValue));
+    }
+    Ok(DaqEvent {
+        id,
+        name: name.to_owned(),
     })
 }
 
@@ -697,6 +799,14 @@ prescaler = 4
 start = "with_measurement"
 ieee754 = true
 timestamp = true
+[[daq.events]]
+id = 2
+name = "10 ms"
+[[daq.events]]
+id = 5
+name = "100 ms"
+[daq.rates]
+"engine.speed" = 5
 [[daq.ranges]]
 elf_start = 0x70000000
 length = 0x18000
@@ -760,8 +870,23 @@ mode = "automatic"
                         ecu_start: Some(0x6000_0000),
                     },
                 ],
+                events: vec![
+                    DaqEvent {
+                        id: 2,
+                        name: "10 ms".into(),
+                    },
+                    DaqEvent {
+                        id: 5,
+                        name: "100 ms".into(),
+                    },
+                ],
+                rates: [("engine.speed".to_owned(), 5)].into(),
             }
         );
+        assert_eq!(ecu.daq.event_of("engine.speed"), Some(5));
+        assert_eq!(ecu.daq.event_of("other"), Some(2));
+        assert_eq!(ecu.daq.event_name(5), "100 ms");
+        assert_eq!(ecu.daq.event_name(9), "Event 9");
         assert_eq!(
             ecu.identity,
             IdentityContract::VendorGetIdBuildId { get_id_type: 200 }
@@ -1037,6 +1162,14 @@ mode = "automatic"
             ("[daq]\nprescaler = 0", "daq.prescaler"),
             ("[daq]\nstart = \"always\"", "daq.start"),
             ("[daq]\nmode = \"automatic\"", "daq.mode"),
+            (
+                "[[daq.events]]\nid = 1\nname = \"a\"\n[[daq.events]]\nid = 1\nname = \"b\"",
+                "daq.events.id",
+            ),
+            ("[[daq.events]]\nid = 1\nname = \" \"", "daq.events.name"),
+            ("[[daq.events]]\nname = \"a\"", "daq.events.id"),
+            ("[daq.rates]\n\"speed\" = 70000", "daq.rates"),
+            ("[daq.rates]\n\"speed\" = \"fast\"", "daq.rates"),
             (
                 "[[daq.ranges]]\nelf_start = 0\nlength = 0",
                 "daq.ranges.length",

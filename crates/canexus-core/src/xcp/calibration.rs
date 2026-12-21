@@ -283,7 +283,7 @@ impl PreparedDaq {
     pub fn begin(
         &self,
         session: &mut Session,
-        spec: super::daq::ListSpec,
+        lists: &[super::dynamic_daq::ListRequest],
         identity: IdentityEvidence<'_>,
         exclusive: bool,
     ) -> Result<Command, Error> {
@@ -296,13 +296,28 @@ impl PreparedDaq {
         for target in &self.targets {
             target.mapped.check_session(session)?;
         }
-        let command = session.begin_dynamic_daq(spec, &self.targets)?;
+        let command = session.begin_dynamic_daq(lists, &self.targets)?;
         let transaction = session
             .dynamic_daq
             .as_mut()
             .ok_or(super::Error::DaqConfigurationUnverified)?;
         transaction.owner = Some(self.token.clone());
         Ok(command)
+    }
+
+    /// One list with every prepared signal, in preparation order.
+    #[must_use]
+    pub fn single_list(&self, spec: super::daq::ListSpec) -> Vec<super::dynamic_daq::ListRequest> {
+        vec![super::dynamic_daq::ListRequest {
+            spec,
+            signals: self.targets.iter().map(|target| target.id).collect(),
+        }]
+    }
+
+    /// Target IDs of this plan, in preparation order.
+    #[must_use]
+    pub fn signal_ids(&self) -> Vec<u64> {
+        self.targets.iter().map(|target| target.id).collect()
     }
 
     fn transaction<'s>(&self, session: &'s Session) -> Option<&'s super::dynamic_daq::Transaction> {
@@ -701,7 +716,11 @@ impl<'a> CalibrationSession<'a> {
             return Err(Error::DynamicDaqIdentityRequired);
         }
         let targets = self.daq_targets(signals, Some(&self.session))?;
-        Ok(self.session.begin_dynamic_daq(spec, &targets)?)
+        let lists = [super::dynamic_daq::ListRequest {
+            spec,
+            signals: targets.iter().map(|target| target.id).collect(),
+        }];
+        Ok(self.session.begin_dynamic_daq(&lists, &targets)?)
     }
 
     /// Advance only the acknowledged transaction; arbitrary wire steps are refused.
@@ -1059,7 +1078,8 @@ mod prepared_tests {
         let plan = prepared();
         let mut session = session();
         assert_eq!(
-            plan.begin(&mut session, SPEC, ID, false).unwrap_err(),
+            plan.begin(&mut session, &plan.single_list(SPEC), ID, false)
+                .unwrap_err(),
             Error::DynamicDaqConsentRequired
         );
         for id in [
@@ -1079,7 +1099,8 @@ mod prepared_tests {
             IdentityEvidence::UnverifiedAcknowledged,
         ] {
             assert_eq!(
-                plan.begin(&mut session, SPEC, id, true).unwrap_err(),
+                plan.begin(&mut session, &plan.single_list(SPEC), id, true)
+                    .unwrap_err(),
                 Error::DynamicDaqIdentityRequired
             );
             assert!(session.pending_command().is_none());
@@ -1104,12 +1125,18 @@ mod prepared_tests {
             ID,
         ] {
             assert_eq!(
-                epk.begin(&mut epk_session, SPEC, wrong, true).unwrap_err(),
+                epk.begin(&mut epk_session, &epk.single_list(SPEC), wrong, true)
+                    .unwrap_err(),
                 Error::DynamicDaqIdentityRequired
             );
         }
         assert!(epk
-            .begin(&mut epk_session, SPEC, IdentityEvidence::Epk(b"EPK1"), true)
+            .begin(
+                &mut epk_session,
+                &epk.single_list(SPEC),
+                IdentityEvidence::Epk(b"EPK1"),
+                true
+            )
             .is_ok());
 
         let mut unverified = prepared();
@@ -1120,7 +1147,7 @@ mod prepared_tests {
             unverified
                 .begin(
                     &mut session,
-                    SPEC,
+                    &unverified.single_list(SPEC),
                     IdentityEvidence::UnverifiedAcknowledged,
                     false
                 )
@@ -1128,13 +1155,15 @@ mod prepared_tests {
             Error::DynamicDaqConsentRequired
         );
         assert_eq!(
-            unverified.begin(&mut session, SPEC, ID, true).unwrap_err(),
+            unverified
+                .begin(&mut session, &unverified.single_list(SPEC), ID, true)
+                .unwrap_err(),
             Error::DynamicDaqIdentityRequired
         );
         assert!(unverified
             .begin(
                 &mut session,
-                SPEC,
+                &unverified.single_list(SPEC),
                 IdentityEvidence::UnverifiedAcknowledged,
                 true
             )
@@ -1157,7 +1186,10 @@ mod prepared_tests {
         let plan = prepared();
         let other = prepared();
         let mut session = session();
-        let mut command = Some(plan.begin(&mut session, SPEC, ID, true).unwrap());
+        let mut command = Some(
+            plan.begin(&mut session, &plan.single_list(SPEC), ID, true)
+                .unwrap(),
+        );
         for opcode in [0xd6, 0xd5, 0xd4, 0xd3, 0xe2, 0xe1, 0xe0] {
             assert_eq!(command.unwrap().as_bytes()[0], opcode);
             assert!(plan.layout(&session, route).is_none());
@@ -1167,10 +1199,100 @@ mod prepared_tests {
             command = plan.advance(&mut session).unwrap();
         }
         assert!(command.is_none());
-        assert_eq!(plan.layout(&session, route).unwrap().spec(), SPEC);
+        assert_eq!(plan.layout(&session, route).unwrap().lists()[0].spec, SPEC);
         assert!(other.layout(&session, route).is_none());
         session.invalidate();
         assert!(plan.layout(&session, route).is_none());
         assert!(plan.advance(&mut session).is_err());
+    }
+
+    #[test]
+    fn prepared_daq_allocates_one_list_per_request() {
+        let map = ElementMap::new(0x2000, 4, 2, 0x204, AddressGranularity::Byte).unwrap();
+        let codec = Codec::new(ScalarType::Unsigned(Width::Four), ByteOrder::LittleEndian);
+        let mut plan = prepared();
+        plan.targets.push(super::super::dynamic_daq::Target {
+            id: 9,
+            mapped: map.map(0x2000, codec).unwrap(),
+            conversion: Default::default(),
+        });
+        let route = CanEndpoint::new(Route {
+            source: SourceId::new(1),
+            channel: ChannelId::new(2),
+            request_id: CanId::standard(0x700).unwrap(),
+            response_id: CanId::standard(0x701).unwrap(),
+            format: CanFormat::Classic,
+            bit_rate_switch: false,
+            max_dlc: 8,
+            padding: TxPadding::Minimal { byte: 0 },
+        })
+        .unwrap();
+        let mut session = session();
+        session.daq_control(Control::EventInfo(2)).unwrap();
+        session.receive(&[0xff, 4, 1, 0, 100, 6, 0]).unwrap();
+        session.get_status().unwrap();
+        session.receive(&[0xff, 0, 0, 0, 0, 0]).unwrap();
+        use super::super::dynamic_daq::ListRequest;
+        let fast = ListRequest {
+            spec: SPEC,
+            signals: vec![8],
+        };
+        let slow = ListRequest {
+            spec: ListSpec {
+                list: 1,
+                event: 2,
+                prescaler: 1,
+                timestamp: false,
+            },
+            signals: vec![9],
+        };
+        // Every target exactly once, lists numbered in order, known events.
+        for invalid in [
+            vec![fast.clone()],
+            vec![slow.clone(), fast.clone()],
+            vec![
+                fast.clone(),
+                ListRequest {
+                    signals: vec![8],
+                    ..slow.clone()
+                },
+            ],
+            vec![
+                fast.clone(),
+                ListRequest {
+                    signals: vec![8, 9],
+                    ..slow.clone()
+                },
+            ],
+            vec![
+                fast.clone(),
+                ListRequest {
+                    spec: ListSpec {
+                        event: 6,
+                        ..slow.spec
+                    },
+                    ..slow.clone()
+                },
+            ],
+        ] {
+            assert!(plan.begin(&mut session, &invalid, ID, true).is_err());
+        }
+        let mut command = Some(
+            plan.begin(&mut session, &[fast, slow.clone()], ID, true)
+                .unwrap(),
+        );
+        for opcode in [
+            0xd6, 0xd5, 0xd4, 0xd4, 0xd3, 0xd3, 0xe2, 0xe1, 0xe2, 0xe1, 0xe0, 0xe0,
+        ] {
+            let bytes = command.unwrap();
+            assert_eq!(bytes.as_bytes()[0], opcode);
+            session.receive(&[0xff]).unwrap();
+            command = plan.advance(&mut session).unwrap();
+        }
+        assert!(command.is_none());
+        let layout = plan.layout(&session, route).unwrap();
+        assert_eq!(layout.lists().len(), 2);
+        assert_eq!(layout.lists()[1].spec, slow.spec);
+        assert_eq!(layout.lists()[1].event.cycle, 100);
     }
 }
