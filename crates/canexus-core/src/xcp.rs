@@ -52,6 +52,9 @@ pub mod symbols;
 /// Virtual ECU and deterministic link fixtures; writes are opt-in.
 pub mod virtual_ecu;
 
+/// Simulated XCP slave with owned live memory and dynamic DAQ.
+pub mod sim_ecu;
+
 /// Exact target scalar representation and explicit address mapping.
 pub mod scalar;
 

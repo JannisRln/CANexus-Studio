@@ -476,6 +476,11 @@ pub struct ProjectUi {
     channel_message: Option<String>,
     close_pending: bool,
     error: Option<String>,
+    /// Writes the bundled demo project off the GUI thread.
+    demo_job: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    /// Set once the demo project was requested for opening; the host takes it
+    /// to select the matching capture source.
+    demo_requested: bool,
     channels: ChannelMapUi,
     watch: Option<Arc<ResourceWatch>>,
     manifest_watch: Option<Arc<ManifestWatch>>,
@@ -556,6 +561,8 @@ impl ProjectUi {
             channel_message: None,
             close_pending: false,
             error: None,
+            demo_job: None,
+            demo_requested: false,
             channels: ChannelMapUi::new(store_path),
             watch: None,
             manifest_watch: None,
@@ -575,6 +582,7 @@ impl ProjectUi {
     #[must_use]
     pub fn is_loading(&self) -> bool {
         self.close_pending
+            || self.demo_job.is_some()
             || self.job.is_some()
             || self.workspace_save.is_some()
             || self.dbc_reload.is_some()
@@ -1730,6 +1738,7 @@ impl ProjectUi {
     ///
     /// Returns an application-level request (settings, About) for the host.
     pub(crate) fn welcome(&mut self, ui: &mut egui::Ui) -> Option<WelcomeAction> {
+        self.poll_demo();
         let mut action = None;
         design_system::native_scope(ui, |ui| {
             let tokens = design_system::theme_for(ui.visuals());
@@ -1774,6 +1783,33 @@ impl ProjectUi {
             }
         });
         action
+    }
+
+    /// Opens the demo project once its files are written.
+    fn poll_demo(&mut self) {
+        let Some(job) = &self.demo_job else {
+            return;
+        };
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("The demo project writer stopped".to_owned())
+            }
+        };
+        self.demo_job = None;
+        match result {
+            Ok(path) => {
+                self.request_open(&path.to_string_lossy());
+                self.demo_requested = self.error.is_none();
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// True once after the demo project was requested for opening.
+    pub(crate) fn take_demo_requested(&mut self) -> bool {
+        std::mem::take(&mut self.demo_requested)
     }
 
     /// Brand, primary start actions, the active form and application links.
@@ -1827,6 +1863,24 @@ impl ProjectUi {
                     .clicked()
                     {
                         self.show_new_project(false);
+                    }
+                    ui.add_space(Spacing::GutterSm.points());
+                    if icon_action(
+                        ui,
+                        ToolbarIcon::OpenProject,
+                        "Open demo project",
+                        None,
+                        None,
+                        self.demo_job.is_none(),
+                    )
+                    .on_hover_text(
+                        "Simulated vehicle with a DBC, an ELF and an XCP ECU; \
+                         measures from the \"Virtual vehicle\" source",
+                    )
+                    .clicked()
+                    {
+                        self.error = None;
+                        self.demo_job = Some(crate::demo_project::spawn());
                     }
                     ui.add_space(Spacing::GutterLg.points());
                     let tokens = design_system::theme_for(ui.visuals());

@@ -990,6 +990,18 @@ impl TxEngine {
 
     /// Reports that the virtual adapter emitted the frame at adapter time `at`.
     pub fn confirm(&mut self, request: RequestId, at: Duration) {
+        // An XCP request to the simulated ECU of the virtual bus.
+        if self.xcp.report(request) {
+            if self
+                .scheduler
+                .confirm(request, at, TimestampOrigin::Synthetic)
+                .is_err()
+            {
+                self.cancel_probe("Stale adapter report");
+            }
+            self.collect_events();
+            return;
+        }
         self.confirm_with(request, at, TimestampOrigin::Synthetic);
     }
 

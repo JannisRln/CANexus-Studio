@@ -16,6 +16,31 @@ Use **EDS / DCF** to assign a device description. The **Object Dictionary** sepa
 
 Install the Windows x64 or Ubuntu 24.04 amd64 package from that build. The preview includes virtual Classic CAN and CAN FD live capture, Start/Stop, a filterable Trace, and a frame inspector. See the [install and build guide](crates/canexus-studio/README.md).
 
+## Demo vehicle: Trace decoding and XCP
+
+On the start screen choose **Open demo project**. Studio writes a small project
+(DBC, Cortex-M4 demo ELF, one XCP ECU object and two prepared pages) to the
+per-user state folder (`~/.local/state/canexus-studio/demo-project` or
+`%LOCALAPPDATA%\CANexus Studio\demo-project`), opens it and selects the capture
+source **Virtual vehicle (demo DBC + XCP ECU)**. Existing files there are never
+overwritten; delete the folder to restore the bundled state. All data is
+synthetic.
+
+- **Main** page, **Start**: the Trace shows the simulated powertrain bus
+  (Classic CAN, `can1_powertrain`) and chassis bus (CAN FD with BRS,
+  `can2_chassis`). Pick the **Combined** or **Semantic** profile to see message
+  names and decoded signals, including value tables and a multiplexed message.
+- **XCP Workspace** page: the simulated ECU answers on CAN 1, master `7F0`,
+  slave `7F1`. In **XCP Session Manager** press **Simulated ECU route**, then
+  **Use simulated ECU settings**, **Validate dynamic DAQ mapping**, confirm both
+  checkboxes and start. The session checks the ECU build ID against the ELF,
+  configures a dynamic DAQ list from the symbols selected in **Symbol
+  Explorer** and streams live values. The bus signals and the XCP values come
+  from the same engine model.
+
+The plain **Virtual CAN / CAN FD (demo)** source keeps its fixed fixture
+traffic and also hosts the simulated XCP ECU on channel 0.
+
 ## Native file dialogs
 
 Studio uses Windows system dialogs and the XDG Desktop Portal on Linux. On Linux, install the file chooser backend for your desktop (for example, `xdg-desktop-portal-gtk` or `xdg-desktop-portal-kde`). Zenity is a fallback. You can also paste paths directly into the fields.

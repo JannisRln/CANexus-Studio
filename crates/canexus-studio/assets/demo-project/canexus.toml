@@ -1,0 +1,24 @@
+# CANexus Studio demo project: a simulated vehicle with two buses and one
+# XCP-capable engine ECU. Start a measurement with the capture source
+# "Virtual vehicle (demo DBC + XCP ECU)". All data is synthetic.
+schema_version = 1
+
+[project]
+name = "CANexus Demo Vehicle"
+
+[resources]
+dbc = ["demo-vehicle.dbc"]
+elf = ["firmware/demo_ecu.elf"]
+
+# Channels are ordered by name: can1_powertrain is virtual channel 0 (Classic
+# CAN, carries XCP on 0x7F0/0x7F1), can2_chassis is virtual channel 1 (CAN FD).
+[channels.can1_powertrain]
+type = "can"
+bitrate = 500000
+dbc = ["demo-vehicle.dbc"]
+
+[channels.can2_chassis]
+type = "canfd"
+bitrate = 500000
+data_bitrate = 2000000
+dbc = ["demo-vehicle.dbc"]

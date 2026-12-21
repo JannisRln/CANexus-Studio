@@ -1,0 +1,27 @@
+schema_version = 1
+order = 4294967296
+
+[page]
+id = "main"
+name = "Main"
+floating = false
+root = "root"
+
+[[page.widgets]]
+id = "3a22587e-1eb6-4780-92f8-308c13176e1a"
+type = "builtin.trace"
+title = "Trace"
+configuration_version = 1
+configuration = "{\"fixed\":false,\"columns\":{\"time\":true,\"channel\":true,\"id\":true,\"format\":true,\"data\":true,\"count\":true,\"cycle\":true,\"delta\":false,\"dir\":false,\"name\":false,\"dlc\":false,\"length\":false,\"flags\":false,\"order\":[\"sequence\",\"time\",\"delta\",\"channel\",\"dir\",\"id\",\"name\",\"format\",\"flags\",\"dlc\",\"length\",\"data\",\"count\",\"cycle\"],\"width_sequence\":112.0,\"width_time\":90.0,\"width_channel\":72.0,\"width_id\":100.0,\"width_format\":85.0,\"width_data\":240.0,\"width_count\":72.0,\"width_cycle\":90.0,\"width_delta\":100.0,\"width_dir\":52.0,\"width_name\":150.0,\"width_dlc\":48.0,\"width_length\":64.0,\"width_flags\":100.0},\"preferences\":{\"chronological\":{\"sequence\":\"\",\"time_ms\":\"\",\"channel\":\"\",\"id\":\"\",\"format\":null,\"data\":\"\",\"count\":\"\",\"cycle_ms\":\"\",\"dir\":null,\"name\":\"\",\"dlc\":\"\",\"signal\":\"\",\"sort\":\"sequence\",\"descending\":false},\"fixed\":{\"sequence\":\"\",\"time_ms\":\"\",\"channel\":\"\",\"id\":\"\",\"format\":null,\"data\":\"\",\"count\":\"\",\"cycle_ms\":\"\",\"dir\":null,\"name\":\"\",\"dlc\":\"\",\"signal\":\"\",\"sort\":\"sequence\",\"descending\":false},\"time_mode\":\"relative\",\"number_base\":\"hex\",\"time_utc\":false,\"time_filter_version\":1,\"profile\":\"combined\",\"summary\":\"selected\"},\"side_tools\":false}"
+
+[[page.widgets]]
+id = "b5cc8c5b-b6da-4b18-a4b0-9c4af8180f1b"
+type = "builtin.signals"
+title = "Signal Explorer"
+configuration_version = 1
+configuration = ""
+
+[[page.nodes]]
+id = "root"
+kind = "tabs"
+widgets = ["3a22587e-1eb6-4780-92f8-308c13176e1a", "b5cc8c5b-b6da-4b18-a4b0-9c4af8180f1b"]

@@ -62,10 +62,23 @@ implementation and example command exchange
 https://github.com/christoph2/pyxcp/blob/master/pyxcp/types.py).
 No third-party source code copied.
 
+## Simulated ECU (2026-12-20)
+
+`canexus_core::xcp::sim_ecu::SimEcu` is a deterministic slave model for
+CONNECT, GET_STATUS, GET_ID (vendor build ID), UPLOAD and the dynamic DAQ
+command set with DTO timestamps. The desktop hosts it on virtual channel 0
+(`virtual_xcp.rs`, master `7F0`, slave `7F1`) over the bundled Cortex-M4 demo
+ELF (`crates/canexus-studio/assets/demo-firmware`). Capture tests run the full
+Studio dynamic DAQ path against it, on the plain virtual source and on the busy
+virtual vehicle bus. The virtual drain evidence gates only route-relevant
+frames (local transmissions and simulated ECU responses); background bus
+traffic on other IDs never holds the barrier open. Physical-target gates are
+unchanged. The simulation is not physical ECU qualification.
+
 ## Remaining scope
 
 Shared sample publication, persisted per-ECU project configuration
 including maps/identity contract, multi-list and alternate identification
-modes, event name upload, virtual ECU DAQ implementation, physical ECU
+modes, event name upload, physical ECU
 qualification, synchronized clock and common recording/Graphics/Numeric
 subscriptions remain open. No requirement promoted.

@@ -89,11 +89,12 @@ impl Check {
         build: Option<&[u8]>,
         project: &super::ProjectUi,
     ) -> Option<u8> {
-        let Some(link) = tx.filter(|link| link.target().is_physical()) else {
+        let Some(link) = tx else {
             self.clear_confirmation();
-            components::empty_state(ui, "Start a live measurement with a single physical Classic CAN channel. For offline practice use Virtual ECU.");
+            components::empty_state(ui, "Start a live measurement: a single physical Classic CAN channel, or Virtual CAN with its simulated XCP ECU on CAN 1.");
             return None;
         };
+        let simulated = !link.target().is_physical();
         let (armed, status) = link.probe_status();
         if let Some(target) = status.probe {
             self.clear_confirmation();
@@ -104,9 +105,24 @@ impl Check {
             return session(ui, view, generation, target, &status, build, &mut self.live);
         }
         self.stop_error = None;
-        ui.small(
-            "Use an exclusive, authorized bench with hardware TX echo. One session per capture.",
-        );
+        if simulated {
+            ui.small(format!(
+                "Virtual CAN: a simulated XCP ECU answers on CAN {} with request ID {:X} and response ID {:X}. It serves the bundled demo firmware ELF. One session per capture.",
+                crate::virtual_xcp::CHANNEL.get() + 1,
+                crate::virtual_xcp::MASTER_ID,
+                crate::virtual_xcp::SLAVE_ID,
+            ));
+            if components::button(ui, ButtonKind::Secondary, "Use simulated ECU settings", true)
+                .on_hover_text("Dynamic DAQ on event 0 with timestamps, GET_ID type 128 and the demo firmware's RAM mapping")
+                .clicked()
+            {
+                self.apply_simulated_preset();
+            }
+        } else {
+            ui.small(
+                "Use an exclusive, authorized bench with hardware TX echo. One session per capture.",
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.intent, Intent::Check, "Connection test");
             ui.selectable_value(&mut self.intent, Intent::Session, "Stay connected");
@@ -162,8 +178,13 @@ impl Check {
         }
         let Some(route) = proposal(view, generation).filter(|p| {
             armed
-                && link.target().transmit_channels() == [p.channel.get()]
-                && link.target().channels().len() == 1
+                && if simulated {
+                    p.channel == crate::virtual_xcp::CHANNEL
+                        && link.target().transmit_channels().contains(&p.channel.get())
+                } else {
+                    link.target().transmit_channels() == [p.channel.get()]
+                        && link.target().channels().len() == 1
+                }
         }) else {
             self.clear_confirmation();
             ui.label("Select the exact live source and channel. Start a fresh TX-enabled measurement with no other transmit jobs.");
@@ -273,6 +294,18 @@ impl Check {
                 self.timestamp = view.timestamp_bytes != 0;
             }
         });
+    }
+
+    /// Fills the list, identity and mapping settings that match the simulated
+    /// ECU of the virtual capture. Consent stays explicit.
+    fn apply_simulated_preset(&mut self) {
+        self.intent = Intent::Dynamic;
+        self.event = "0".into();
+        self.prescaler = 1;
+        self.timestamp = true;
+        self.kind = crate::virtual_xcp::GET_ID_TYPE.to_string();
+        self.dynamic.apply_simulated_preset();
+        self.clear_confirmation();
     }
 
     fn configure(&self, mut route: Probe, build: Option<&[u8]>) -> Result<Probe, &'static str> {
