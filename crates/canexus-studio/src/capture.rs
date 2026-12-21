@@ -5868,6 +5868,70 @@ mod tests {
         assert!(tx.status().disposed && !tx.status().armed);
     }
 
+    #[test]
+    #[ignore = "needs CANEXUS_TEST_SHIM"]
+    fn hardware_dbc_generator_submits_and_echoes_on_assigned_channel() {
+        use canexus_core::{
+            dbc::{import::parse_dbc_source, DbcSourceId},
+            transmit::generator::{
+                CompiledGenerator, GeneratorRun, GeneratorTarget, SignalWaveform, Waveform,
+            },
+        };
+        use std::num::NonZeroU32;
+
+        let dbc = "BO_ 1957 Wave: 1 ECU\n SG_ A : 0|8@1+ (1,0) [0|255] \"\" ECU\n";
+        let source = parse_dbc_source(DbcSourceId::new(1), true, dbc).unwrap();
+        let id = CanId::standard(TEST_ID).unwrap();
+        let program = CompiledGenerator::compile(
+            GeneratorTarget {
+                channel: ChannelId::new(1),
+                id,
+                flags: CanFrameFlags::CLASSIC,
+                message: source.message(id).unwrap(),
+            },
+            Duration::from_millis(100),
+            1,
+            &[SignalWaveform {
+                name: "A".to_owned(),
+                waveform: Waveform::Constant(42.0),
+                phase_slots: 0,
+            }],
+        )
+        .unwrap();
+        let (mut capture, snapshot) =
+            start_multi_capture(&[OpenMode::Transmit, OpenMode::Transmit]);
+        let tx = capture.tx();
+        wait_until("hardware generator readiness", || tx.status().armed);
+        tx.send(TxCommand::Start {
+            row: 1,
+            job: RowJob::Generator {
+                program,
+                run: GeneratorRun {
+                    initial_delay: Duration::ZERO,
+                    cycles: NonZeroU32::new(1),
+                },
+            },
+        })
+        .unwrap();
+        wait_until("hardware generator echo", || {
+            snapshot.lock().unwrap().rows.iter().any(|row| {
+                row.direction == EventDirection::Tx
+                    && row.channel == ChannelId::new(1)
+                    && row.value.id() == id
+                    && row.value.data() == [42]
+            })
+        });
+        wait_until("hardware generator completion", || {
+            tx.status()
+                .rows
+                .get(&1)
+                .is_some_and(|row| row.confirmed == 1)
+        });
+        assert_eq!(tx_frames(&snapshot), 1);
+        stop_and_wait(&mut capture);
+        assert!(tx.status().disposed && !tx.status().armed);
+    }
+
     fn frame_start(row: RowId, channel: u32) -> TxCommand {
         TxCommand::Start {
             row,

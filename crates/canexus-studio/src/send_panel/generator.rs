@@ -349,7 +349,7 @@ impl GeneratorPanel {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         ui.collapsing("Signal generator", |ui| {
-            ui.label("Virtual CAN only. Select an existing DBC send row; edit waveforms, build a preview, then start explicitly.");
+            ui.label("Select a DBC send row and build a preview. Preview does not transmit.");
             let label = rows
                 .iter()
                 .find(|row| Some(row.id) == self.selected && row.dbc.is_some())
@@ -435,15 +435,30 @@ impl GeneratorPanel {
             }
             let running = status.rows.get(&row.id).is_some_and(|s| s.state == RowState::Running);
             let active = status.active.iter().find(|job| job.row == row.id && job.generator);
-            let ready = armed && row.enabled && current
-                && link.is_some_and(|link| !link.target().is_physical() && link.target().channel_problem(row.channel).is_none());
+            let channel = active.map_or(row.channel, |job| job.channel);
+            let problem = link.and_then(|link| link.target().channel_problem(channel));
+            let ready = armed && row.enabled && current && link.is_some() && problem.is_none();
+            if let Some(reason) = problem {
+                ui.colored_label(ui.visuals().error_fg_color, reason);
+            } else if let Some(link) = link {
+                match link.target() {
+                    crate::send_engine::TxTarget::Physical { channels } => {
+                        if let Some(device) = channels.iter().find(|c| c.channel == channel) {
+                            ui.colored_label(ui.visuals().warn_fg_color, format!("Live hardware · CAN {} · {} · Start and Resume transmit on the physical bus.", channel + 1, device.label));
+                        }
+                    }
+                    crate::send_engine::TxTarget::Virtual => {
+                        ui.label(format!("Virtual CAN {}", channel + 1));
+                    }
+                }
+            }
             let startable = ready && !running && active.is_none() && self.preview.is_some() && timing.is_ok();
             if let Some(job) = active {
                 let state = if job.paused { "Paused" } else { "Running" };
                 ui.strong(format!("{state} · generator #{}", job.id));
                 ui.label("Edits apply on the next start. Resume continues the original pattern.");
             } else if self.preview.is_some() && !ready {
-                ui.label("To start, enable the row and run a Virtual CAN measurement on its channel.");
+                ui.label("Enable the row and start a measurement with TX available on its channel.");
             }
             let mut command = None;
             ui.horizontal_wrapped(|ui| {
